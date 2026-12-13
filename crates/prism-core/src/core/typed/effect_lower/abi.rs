@@ -608,20 +608,66 @@ pub fn ebind_fn() -> TypedCoreFn {
     )
 }
 
+/// Apply the first queue entry and bind its answer and the untouched tail.
+/// An ordinary continuation appends the tail to a suspended operation. A
+/// cleanup driver must also preserve that tail if the operation is dropped.
+pub(super) fn queue_step(
+    residual: &EffRow,
+    pending: TypedValue,
+    answer: TypedValue,
+    applied: TypedBinder,
+    rest: TypedBinder,
+    next: TypedComp,
+) -> TypedComp {
+    let view = binder(names::ERR, queue_view(residual.clone()));
+
+    let nil_arm = (
+        ctor_pattern(TQNIL, row_instantiation(residual.clone()), Vec::new()),
+        epure(answer.clone(), residual.clone()),
+    );
+
+    let g = binder(names::CONT, kont(residual.clone()));
+    let run_head = apply(
+        force(var(names::CONT, g.ty().clone())),
+        vec![answer],
+        eff(residual.clone()),
+        residual.clone(),
+    );
+    let cons_arm = (
+        ctor_pattern(TQCONS, row_instantiation(residual.clone()), vec![g, rest]),
+        TypedComp::new(
+            CompSig::new(eff(residual.clone()), residual.clone()),
+            TypedCompKind::Bind(Box::new(run_head), applied, Box::new(next)),
+        ),
+    );
+
+    let uncons = TypedComp::new(
+        pure(queue_view(residual.clone())),
+        TypedCompKind::StrBuiltin {
+            op: Builtin::TaqUncons,
+            instantiation: row_instantiation(residual.clone()),
+            args: vec![pending],
+        },
+    );
+    let cases = TypedComp::new(
+        CompSig::new(eff(residual.clone()), residual.clone()),
+        TypedCompKind::Case(
+            var(names::ERR, queue_view(residual.clone())),
+            vec![nil_arm, cons_arm],
+        ),
+    );
+    TypedComp::new(
+        CompSig::new(eff(residual.clone()), residual.clone()),
+        TypedCompKind::Bind(Box::new(uncons), view, Box::new(cases)),
+    )
+}
+
 #[must_use]
 pub fn qapply_fn() -> TypedCoreFn {
     let row = abi_row();
     let residual = EffRow::Var(row);
     let q = binder(names::EBIND_FN, queue(residual.clone()));
     let v = binder(names::RET, word());
-    let view = binder(names::ERR, queue_view(residual.clone()));
-
-    let nil_arm = (
-        ctor_pattern(TQNIL, row_instantiation(residual.clone()), Vec::new()),
-        epure(var(names::RET, word()), residual.clone()),
-    );
-
-    let g = binder(names::CONT, kont(residual.clone()));
     let rest = binder(names::RESUME_KONT, queue(residual.clone()));
     let applied = binder(names::STATE, eff(residual.clone()));
     let w = binder(names::COMPOSE, word());
@@ -682,38 +728,13 @@ pub fn qapply_fn() -> TypedCoreFn {
             vec![pure_applied, op_applied],
         ),
     );
-    let run_head = apply(
-        force(var(names::CONT, g.ty().clone())),
-        vec![var(names::RET, word())],
-        eff(residual.clone()),
-        residual.clone(),
-    );
-    let cons_arm = (
-        ctor_pattern(TQCONS, row_instantiation(residual.clone()), vec![g, rest]),
-        TypedComp::new(
-            CompSig::new(eff(residual.clone()), residual.clone()),
-            TypedCompKind::Bind(Box::new(run_head), applied, Box::new(applied_case)),
-        ),
-    );
-
-    let uncons = TypedComp::new(
-        pure(queue_view(residual.clone())),
-        TypedCompKind::StrBuiltin {
-            op: Builtin::TaqUncons,
-            instantiation: row_instantiation(residual.clone()),
-            args: vec![var(names::EBIND_FN, queue(residual.clone()))],
-        },
-    );
-    let cases = TypedComp::new(
-        CompSig::new(eff(residual.clone()), residual.clone()),
-        TypedCompKind::Case(
-            var(names::ERR, queue_view(residual.clone())),
-            vec![nil_arm, cons_arm],
-        ),
-    );
-    let body = TypedComp::new(
-        CompSig::new(eff(residual.clone()), residual.clone()),
-        TypedCompKind::Bind(Box::new(uncons), view, Box::new(cases)),
+    let body = queue_step(
+        &residual,
+        var(names::EBIND_FN, q.ty().clone()),
+        var(names::RET, word()),
+        applied,
+        rest,
+        applied_case,
     );
     TypedCoreFn::new(
         Sym::from(QAPPLY),

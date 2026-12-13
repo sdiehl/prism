@@ -1,5 +1,7 @@
 //! Handler capture analysis and free-monad driver construction.
 
+use std::slice;
+
 use super::{
     abi, forced_var, free_comp_vars, free_value_vars, function_applied_once_tail, names,
     state_clause, state_return, union_effects, walk, BTreeSet, Builtin, CompSig, CoreFnSig, CoreOp,
@@ -999,15 +1001,18 @@ impl<'a> Monadic<'a> {
         // In a program with a cleanup clause the operation's word is the
         // argument beside its pending cleanups: forwarding passes the pair on
         // untouched, and only a clause that catches it opens it.
-        let pending = self.cleanups.then(|| {
-            (
+        let pending = if self.cleanups {
+            Some((
                 TypedBinder::new(self.mint("arg"), abi::word()),
                 TypedBinder::new(self.mint("pend"), abi::word()),
-            )
-        });
+                self.pending_driver()?,
+            ))
+        } else {
+            None
+        };
         let carried = pending
             .as_ref()
-            .map_or_else(|| argument.clone(), |(packed, _)| packed.clone());
+            .map_or_else(|| argument.clone(), |(packed, _, _)| packed.clone());
 
         let resume_value = TypedBinder::new(Sym::from(names::RESUME_VAL), abi::word());
         let resumed = TypedBinder::new(Sym::from(names::RESUME_KONT), abi::eff(self.row.clone()));
@@ -1096,8 +1101,12 @@ impl<'a> Monadic<'a> {
                 );
             }
 
-            if let Some((_, cleanups)) = &pending {
-                handled = self.run_pending(handled, cleanups)?;
+            if let Some((_, cleanups, drain)) = &pending {
+                let rest = abi::unpack_queue_word(
+                    Self::var(cleanups.name(), cleanups.ty().clone()),
+                    self.row.clone(),
+                )?;
+                handled = self.enter_exit_driver(*drain, handled, vec![rest])?;
             }
 
             let selected = if open {
@@ -1192,7 +1201,7 @@ impl<'a> Monadic<'a> {
             );
         }
 
-        if let Some((_, cleanups)) = &pending {
+        if let Some((_, cleanups, _)) = &pending {
             dispatch = TypedComp::new(
                 dispatch.sig().clone(),
                 TypedCompKind::Case(
@@ -1274,23 +1283,33 @@ impl<'a> Monadic<'a> {
         )
     }
 
-    /// A catching clause's answer, after the cleanups its operation left
-    /// pending. Each pending cleanup answers with the value it was given, so
-    /// the queue applied to the clause's answer runs them innermost first and
-    /// hands the answer back; one whose resumption the clause took is disarmed
-    /// and passes it straight on.
-    fn run_pending(&mut self, handled: TypedComp, cleanups: &TypedBinder) -> Option<TypedComp> {
-        let answer = TypedBinder::new(self.mint("x"), abi::word());
-        let pending = abi::unpack_queue_word(
-            Self::var(cleanups.name(), cleanups.ty().clone()),
-            self.row.clone(),
-        )?;
-        let run = abi::qapply(
-            pending,
-            Self::var(answer.name(), answer.ty().clone()),
-            self.row.clone(),
-        );
-        Some(self.ebind_then(handled, answer, run))
+    /// A clause can itself be abandoned, as can any cleanup it starts.
+    /// Hold the remaining queue across each operation using the same armed
+    /// entry a source bracket uses. Resumption disarms the entry and returns
+    /// to this driver. Abandonment runs it after the new catching clause.
+    fn pending_driver(&mut self) -> Option<Sym> {
+        let rest = TypedBinder::new(self.mint("rest"), abi::queue(self.row.clone()));
+        self.exit_driver(slice::from_ref(&rest), |this, driver, answer| {
+            // Remove the head before entering it. A second abandonment
+            // transfers just the suffix, never a cleanup already started.
+            let cell = TypedBinder::new(this.mint("cell"), abi::eff(this.row.clone()));
+            let tail = TypedBinder::new(this.mint("tail"), rest.ty().clone());
+            let next = this.call(
+                driver,
+                vec![
+                    Self::var(cell.name(), cell.ty().clone()),
+                    Self::var(tail.name(), tail.ty().clone()),
+                ],
+            )?;
+            Some(abi::queue_step(
+                &this.row,
+                Self::var(rest.name(), rest.ty().clone()),
+                Self::var(answer.name(), answer.ty().clone()),
+                cell,
+                tail,
+                next,
+            ))
+        })
     }
 
     /// The cleanup body, then `value` as the answer.
@@ -1364,6 +1383,23 @@ impl<'a> Monadic<'a> {
             .map(|name| Some(TypedBinder::new(name, self.locals.get(&name)?.clone())))
             .collect::<Option<Vec<_>>>()?;
 
+        let driver = self.exit_driver(&captures, |this, _, value| {
+            this.cleanup_then(cleanup, &captures, value)
+        })?;
+        let args = captures
+            .iter()
+            .map(|capture| self.value(&Self::var(capture.name(), capture.ty().clone())))
+            .collect::<Option<Vec<_>>>()?;
+        self.enter_exit_driver(driver, inner, args)
+    }
+
+    /// Both a bracket and a partially drained queue owe an action on exit.
+    /// Build it at the normal return and at the armed abandonment entry.
+    fn exit_driver(
+        &mut self,
+        captures: &[TypedBinder],
+        on_exit: impl Fn(&mut Self, Sym, &TypedBinder) -> Option<TypedComp>,
+    ) -> Option<Sym> {
         let driver = self.mint_driver(FreeMonadDriver::Handle);
         let result = TypedBinder::new(self.mint("res"), abi::eff(self.row.clone()));
         let mut driver_params = vec![result.ty().clone()];
@@ -1383,7 +1419,7 @@ impl<'a> Monadic<'a> {
         };
 
         let pure_value = TypedBinder::new(self.mint("x"), abi::word());
-        let pure_body = self.cleanup_then(cleanup, &captures, &pure_value)?;
+        let pure_body = on_exit(self, driver, &pure_value)?;
         let pure_arm = (abi::epure_pattern(self.row.clone(), pure_value), pure_body);
 
         let id = TypedBinder::new(self.mint("id"), CoreType::Source(Type::Int));
@@ -1432,7 +1468,7 @@ impl<'a> Monadic<'a> {
 
         // The pending entry: the cleanup while still armed, then its input.
         let passed = TypedBinder::new(self.mint("x"), abi::word());
-        let run = self.cleanup_then(cleanup, &captures, &passed)?;
+        let run = on_exit(self, driver, &passed)?;
         let skipped = abi::epure(
             Self::var(passed.name(), passed.ty().clone()),
             self.row.clone(),
@@ -1534,14 +1570,18 @@ impl<'a> Monadic<'a> {
             0,
         ));
 
+        Some(driver)
+    }
+
+    fn enter_exit_driver(
+        &mut self,
+        driver: Sym,
+        inner: TypedComp,
+        args: Vec<TypedValue>,
+    ) -> Option<TypedComp> {
         let initial = TypedBinder::new(self.mint("r0"), abi::eff(self.row.clone()));
         let mut driver_args = vec![Self::var(initial.name(), initial.ty().clone())];
-        driver_args.extend(
-            captures
-                .iter()
-                .map(|capture| self.value(&Self::var(capture.name(), capture.ty().clone())))
-                .collect::<Option<Vec<_>>>()?,
-        );
+        driver_args.extend(args);
         let driver_call = self.call(driver, driver_args)?;
         Some(TypedComp::new(
             driver_call.sig().clone(),

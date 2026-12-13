@@ -204,6 +204,7 @@ pub fn thread_program(
         drift,
         retyped: Retyped::new(),
         evidence_types: BTreeMap::new(),
+        shadows: BTreeMap::new(),
         signatures: BTreeMap::new(),
         cells,
         reified: answered,
@@ -791,6 +792,7 @@ fn threaded_signature(
                 env,
                 Some(&row),
                 Some(f.sig().body().effects()),
+                Some(sig),
             )?
         };
     }
@@ -813,6 +815,7 @@ fn threaded_signature(
                     env,
                     Some(&EffRow::Var(ambient)),
                     Some(f.sig().body().effects()),
+                    None,
                 )?
             } else {
                 threaded_thunk_type(
@@ -823,6 +826,7 @@ fn threaded_signature(
                     env,
                     None,
                     Some(f.sig().body().effects()),
+                    None,
                 )?
             };
             Ok(CoreFnSig::new(
@@ -891,6 +895,7 @@ fn thread_function(
         |producer| producer.row.clone(),
     );
     threader.evidence_types.clear();
+    threader.shadows.clear();
     // Source binder names are lexical, so the retype map is
     // declaration-local: a widened `g` from one instance method must not
     // leak into the next method's differently-shaped `g`.
@@ -927,6 +932,7 @@ fn thread_function(
                 env,
                 Some(&row),
                 Some(f.sig().body().effects()),
+                Some(sig),
             )
             .ok()?
         };
@@ -991,6 +997,13 @@ fn thread_function(
             threader
                 .evidence_types
                 .insert(binder.name(), binder.ty().clone());
+        }
+        // Each handler's evidence hides the next one out: a mask in the body
+        // reads through this chain to the handler it reaches.
+        for outer in &producer.evidence {
+            if let Some(inner) = names::ev_inner(outer.name().as_str()) {
+                threader.shadows.insert(Sym::from(inner), outer.name());
+            }
         }
         threader.row = producer.row.clone();
         // A top-level producer in an early-exit program threads a stepped

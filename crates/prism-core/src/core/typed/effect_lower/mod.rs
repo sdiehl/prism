@@ -897,7 +897,9 @@ fn cascade(
         plan: &plan,
     };
     if options.rung_enabled(EffectStrategy::LocalPartial) {
-        if let Some(local) = try_local_partial(&fns, env, ctors, &analysis, &drift, &mut fresh)? {
+        if let Some(local) =
+            try_local_partial(&fns, env, ctors, options, &analysis, &drift, &mut fresh)?
+        {
             return Ok(with_state_decline(local, &state_analysis));
         }
     }
@@ -1072,6 +1074,7 @@ fn try_local_partial(
     fns: &[TypedCoreFn],
     env: &VerifyEnv,
     ctors: &BTreeMap<String, CtorInfo>,
+    options: &EffectLowerOptions,
     analysis: &LoweringAnalysis<'_>,
     drift: &DriftLog,
     fresh: &mut prism_common::fresh::Fresh,
@@ -1119,6 +1122,7 @@ fn try_local_partial(
         region: &region,
         entries: &entries,
     };
+    trip(options, "lower_region")?;
     let Some(artifacts) = assemble_local_partial(fns, fused, env, ctors, analysis, &split, fresh)?
     else {
         return Ok(None);
@@ -1224,6 +1228,19 @@ pub fn monadic_fallback(
     )
 }
 
+/// Refuse to enter a free-monad translator under `PRISM_LEGACY_TRIP`.
+fn trip(
+    options: &EffectLowerOptions,
+    translator: &str,
+) -> Result<(), TypedCoreEffectLoweringFailure> {
+    if options.legacy_trip() {
+        return Err(TypedCoreEffectLoweringFailure::Internal {
+            msg: format!("legacy translator entered: {translator}"),
+        });
+    }
+    Ok(())
+}
+
 fn monadic_fallback_with_options(
     fns: &[TypedCoreFn],
     env: &VerifyEnv,
@@ -1291,6 +1308,14 @@ fn attempt_monadic(
     let residual = residual::plan(fns, analysis.ops, env)
         .map_err(|msg| TypedCoreEffectLoweringFailure::Internal { msg })?;
     let whole = plan.scope == analysis::MonadicScope::WholeProgram;
+    trip(
+        options,
+        if whole {
+            "lower_whole"
+        } else {
+            "lower_selective"
+        },
+    )?;
     let output = match plan.scope {
         analysis::MonadicScope::Selective => monadic::lower_selective(
             fns,

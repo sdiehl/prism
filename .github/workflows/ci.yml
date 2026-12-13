@@ -220,7 +220,7 @@ jobs:
       # CI here instead of every example in the shipped playground.
       - name: Install wasm-bindgen test runner
         if: ${{ matrix.wasm }}
-        run: cargo install wasm-bindgen-cli --version 0.2.126 --locked
+        run: cargo install wasm-bindgen-cli --version 0.2.129 --locked
       - name: Run playground smoke on wasm
         if: ${{ matrix.wasm }}
         env:
@@ -587,7 +587,7 @@ jobs:
       # wasm-bindgen directly, since wasm-pack requires cdylib in the manifest. The
       # CLI version must match the wasm-bindgen crate; bump both together.
       - name: Install wasm-bindgen-cli
-        run: cargo install wasm-bindgen-cli --version 0.2.126 --locked
+        run: cargo install wasm-bindgen-cli --version 0.2.129 --locked
 
       - name: Build wasm bundle
         run: |
@@ -969,7 +969,7 @@ jobs:
       - uses: actions/checkout@v7
 
       - name: Install Nix
-        uses: cachix/install-nix-action@v31
+        uses: cachix/install-nix-action@v32
         with:
           extra_nix_config: |
             experimental-features = nix-command flakes
@@ -978,7 +978,7 @@ jobs:
       # anything newly built. A cache miss or Cachix outage only makes this job
       # slower (falls back to cache.nixos.org + local build), never wrong.
       - name: Cachix
-        uses: cachix/cachix-action@v17
+        uses: cachix/cachix-action@v18
         with:
           name: prism-lang
           authToken: '${{ secrets.CACHIX_AUTH_TOKEN }}'

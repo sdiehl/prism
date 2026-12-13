@@ -11,8 +11,8 @@ use super::{
     TypedCoreFn, TypedHandleOp, TypedPattern, TypedValue, TypedValueKind, VerifyEnv,
 };
 
-/// The eligibility prologue: a program can fuse only if it has no masks, lets
-/// nothing latent escape untrackably, keeps `main`'s row closed, and installs
+/// The eligibility prologue: a program can fuse only if it lets nothing latent
+/// escape untrackably, keeps `main`'s row closed, and installs
 /// at least one handler.
 ///
 /// Returns the program's handles for the caller's own per-handler shape check.
@@ -26,9 +26,6 @@ pub(super) fn fusion_handles<'a>(
     flow: &ThunkFlow,
     widen: bool,
 ) -> Result<Vec<&'a TypedComp>, String> {
-    if fns.iter().any(|f| walk::contains_mask(f.body())) {
-        return Err("the program masks an effect".into());
-    }
     // The flow tracks where a thunk is forced so the fused state can be handed
     // to it there. A thunk stored in data outruns that tracking, and the widened
     // convention answers by type instead: a thunk whose row carries a fused

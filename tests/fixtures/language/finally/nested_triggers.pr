@@ -1,0 +1,46 @@
+effect Quit
+  never quit(Int) : Int
+
+effect Halt
+  never halt(Int) : Int
+
+fn scope(name : String, body : () -> Int ! {Quit, IO}) : Int ! {Quit, IO} =
+  handle body() with
+    return x => x
+    finally => println("leave {name}")
+
+fn held(name : String, body : () -> Int ! {Halt, IO}) : Int ! {Halt, IO} =
+  handle body() with
+    return x => x
+    finally => println("leave {name}")
+
+fn inner(n : Int) : Int ! {IO} =
+  handle scope("b", \() -> quit(n + 1)) with
+    never quit(m) =>
+      println("inner caught {m}")
+      m + 1
+    return r => r
+
+-- A catching clause abandons a bracket of its own: its trigger sits above the
+-- one the outer catcher armed, and drains first.
+fn inside() : Int ! {IO} =
+  handle scope("a", \() -> quit(1)) with
+    never quit(n) => inner(n)
+    return r => r
+
+-- The same, with the inner abort escaping both catchers.
+fn across() : Int ! {Halt, IO} =
+  handle scope("c", \() -> quit(1)) with
+    never quit(n) => held("d", \() -> halt(n + 10))
+    return r => r
+
+fn run() : Int ! {IO} =
+  handle across() with
+    never halt(n) =>
+      println("halted {n}")
+      n
+    return r => r
+
+fn main() : Unit ! {IO} =
+  println(inside())
+  println(run())

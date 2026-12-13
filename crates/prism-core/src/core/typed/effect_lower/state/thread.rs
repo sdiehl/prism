@@ -16,15 +16,15 @@ use super::uniformity::{
 };
 use super::{
     accumulator_type, bound_producer_result, carried_result, carried_value, carrier_ops,
-    clause_type, core_subtype, flow, free_comp_vars, free_value_vars, instantiate_constructor,
-    instantiate_fn, is_fold, is_id_transformer, label_args, label_instantiation, mem, names,
-    on_core_stack, pair_parts, pair_type, pair_value, passes_return, produces, source_type,
-    substitute_core_type, substitute_terms, substitute_witnesses, tail_kind, union_rows,
-    value_clause_type, widen_argument, widen_buried, widen_stored, Abort, Accumulator, BTreeMap,
-    BTreeSet, CompSig, CoreFnSig, CoreInstantiation, CoreQuantifier, CoreType, DriftLog, EffRow,
-    FoldAKind, FoldPlan, Latent, Loc, OpIds, Retyped, Sig, StateAnswerMode, StepAt, Sym, ThunkFlow,
-    Type, TypedBinder, TypedComp, TypedCompKind, TypedHandleOp, TypedPattern, TypedValue,
-    TypedValueKind, VerifyEnv, STATE_ACC,
+    clause_type, core_subtype, evidence_depth, flow, free_comp_vars, free_value_vars,
+    instantiate_constructor, instantiate_fn, is_fold, is_id_transformer, label_args,
+    label_instantiation, mem, names, on_core_stack, pair_parts, pair_type, pair_value,
+    passes_return, produces, source_type, substitute_core_type, substitute_terms,
+    substitute_witnesses, tail_kind, union_rows, value_clause_type, widen_argument, widen_buried,
+    widen_stored, Abort, Accumulator, BTreeMap, BTreeSet, CompSig, CoreFnSig, CoreInstantiation,
+    CoreQuantifier, CoreType, DriftLog, EffRow, FoldAKind, FoldPlan, Latent, Loc, OpIds, Retyped,
+    Sig, StateAnswerMode, StepAt, Sym, ThunkFlow, Type, TypedBinder, TypedComp, TypedCompKind,
+    TypedHandleOp, TypedPattern, TypedValue, TypedValueKind, VerifyEnv, STATE_ACC,
 };
 use super::{generic_quantifiers, residual_row, unit_source, value_scheme, Channel};
 use crate::core::TypedHandler;
@@ -200,6 +200,10 @@ pub(super) struct Threader<'a> {
     /// parameters, or the local binds a handle introduced. Fabricating a type
     /// a second time at a use site is how a witness drifts from its binder.
     pub evidence_types: BTreeMap<Sym, CoreType>,
+    /// The evidence a handle's own binder hides, by that binder's name: the
+    /// enclosing handler's evidence for the same operation. A mask inside the
+    /// handle reaches past it to exactly this binder.
+    pub shadows: BTreeMap<Sym, Sym>,
     /// Every function's transformed signature, computed before any body is
     /// rewritten: the authority a call site rebuilds its result and arguments
     /// from. Reading the pre-threading witness at a call, or retagging its
@@ -788,7 +792,8 @@ impl Threader<'_> {
             .iter()
             .map(|arg| self.rewrite_value(arg, loc, evs))
             .collect::<Option<_>>()?;
-        a.extend(self.evidence_args(evs, &callee_ops, st.ty())?);
+        let callee_sig = self.latent.get(&callee).cloned();
+        a.extend(self.evidence_args(evs, &callee_ops, callee_sig.as_ref(), st.ty())?);
         // A producer of value-channel operations alone takes no accumulator
         // and answers with its own value, stepped over the abort's payload
         // when one of them aborts: the accumulator runs straight through it,
@@ -1220,12 +1225,13 @@ impl Threader<'_> {
                 // value-channel operation beside the accumulator's takes
                 // both, and narrowing to the operations this scope threads
                 // would drop the first.
-                let carried: BTreeSet<Sym> = flow::value_sig_in(v, loc, self.latent, self.flow)
-                    .into_iter()
+                let flowed = flow::value_sig_in(v, loc, self.latent, self.flow);
+                let carried: BTreeSet<Sym> = flowed
+                    .iter()
                     .map(|masked| masked.id)
                     .filter(|operation| self.plan.ops.contains(operation))
                     .collect();
-                a.extend(self.evidence_args(evs, &carried, st.ty())?);
+                a.extend(self.evidence_args(evs, &carried, Some(&flowed), st.ty())?);
                 a.push(binder_var(st));
                 let mut inst = instantiation.clone();
                 for q in fun.quantifiers().iter().skip(instantiation.len()) {
@@ -1450,6 +1456,7 @@ impl Threader<'_> {
             CoreType::Thunk(Box::new(lam.sig().clone())),
         );
         self.evidence_types.insert(inner.name(), inner.ty().clone());
+        self.shadow(evs, clause.name(), inner.name());
         let thunk = TypedValue::new(inner.ty().clone(), TypedValueKind::Thunk(Box::new(lam)));
 
         // Shadow the forwarded operation's evidence with that fresh source
@@ -2361,6 +2368,7 @@ impl Threader<'_> {
             ])),
             TypedValueKind::Tuple(vec![binder_var(st), seed.clone()]),
         ));
+        self.shadow(evs, op, evt.name());
         let mut evs_src = evs.clone();
         evs_src.insert(op, evt.name());
         let saved_step = self.step.replace(step.clone());

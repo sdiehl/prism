@@ -1,0 +1,35 @@
+effect Pause
+  pause(String) : Unit
+
+effect Quit
+  never quit(Unit) : Int
+
+fn scope(
+  name : String,
+  body : () -> Int ! {Quit, Pause, IO}
+) : Int ! {Quit, Pause, IO} =
+  handle body() with
+    return x => x
+    finally =>
+      println("leave {name} begins")
+      pause(name)
+      println("leave {name} ends")
+
+fn caught() : Int ! {Pause, IO} =
+  handle scope("outer", \() -> scope("inner", \() -> quit(()))) with
+    never quit(u) =>
+      println("caught")
+      7
+    return r => r
+
+-- The first cleanup the catcher drains pauses after a visible prefix, and
+-- the handler that answers the pause resumes it: the rest of that cleanup,
+-- then the one still owed after it, run before the answer flows on.
+fn run() : Int ! {IO} =
+  handle caught() with
+    pause(s) resume k =>
+      println("paused {s}")
+      k(())
+    return r => r + 100
+
+fn main() : Unit ! {IO} = println(run())

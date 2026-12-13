@@ -66,12 +66,12 @@ examples/interaction.pr	8733	79
 examples/interp.pr	79878	2981
 examples/json.pr	32812	206
 examples/lambda.pr	408	26
-examples/leaderboard.pr	199103	120513
+examples/leaderboard.pr	199103	4492
 examples/lens_derive.pr	121	2
 examples/lexer.pr	7548	42
 examples/life.pr	204330	3860
 examples/map.pr	8273	127
-examples/mask.pr	150	138
+examples/mask.pr	150	6
 examples/max_segment_sum.pr	29295	369
 examples/memo.pr	46193	987
 examples/mergesort.pr	3895	43
@@ -228,7 +228,7 @@ tests/cases/run/handler_partial_forward.pr	69	7
 tests/cases/run/higher.pr	2734	38
 tests/cases/run/ho_row_inst.pr	322	13
 tests/cases/run/identifiable.pr	1618	26
-tests/cases/run/incr_diff.pr	140269	83759
+tests/cases/run/incr_diff.pr	140269	3828
 tests/cases/run/indexing_ops.pr	1084	46
 tests/cases/run/int_boundary.pr	261	0
 tests/cases/run/int_low64_neg.pr	9766	4
@@ -265,7 +265,7 @@ tests/cases/run/looptest.pr	1437	3
 tests/cases/run/main_heap_result.pr	2	0
 tests/cases/run/main_returns_int.pr	33	0
 tests/cases/run/map_newtype.pr	1151	42
-tests/cases/run/mask.pr	248	211
+tests/cases/run/mask.pr	248	11
 tests/cases/run/math_constants.pr	169	10
 tests/cases/run/mergesort.pr	4031	51
 tests/cases/run/multishot_thunk_param.pr	546	146

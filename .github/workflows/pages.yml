@@ -51,7 +51,7 @@ jobs:
       # build-site.sh drives wasm-bindgen directly (cdylib via cargo rustc, since
       # Cargo.toml is rlib-only); the CLI version must match the wasm-bindgen crate.
       - name: Install wasm-bindgen-cli
-        run: cargo install wasm-bindgen-cli --version 0.2.126 --locked
+        run: cargo install wasm-bindgen-cli --version 0.2.129 --locked
 
       - name: Install mdbook + mdbook-tabs
         run: cargo install mdbook mdbook-tabs

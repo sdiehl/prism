@@ -1,0 +1,54 @@
+effect Veto
+  veto() : Unit
+
+effect Quit
+  never quit(Unit) : Int
+
+fn inner() : Int ! {Quit, Veto, IO} =
+  handle quit(()) with
+    return x => x
+    finally =>
+      println("leave inner")
+      veto()
+      println("never printed")
+
+fn outer() : Int ! {Quit, Veto, IO} =
+  handle inner() with
+    return x => x
+    finally => println("leave outer")
+
+-- The inner cleanup is abandoned while the catcher drains it: the outer
+-- cleanup it still owed passes to the handler that abandoned it.
+fn caught() : Int ! {Veto, IO} =
+  handle outer() with
+    never quit(u) => 7
+    return r => r
+
+fn quiet(
+  name : String,
+  body : () -> Int ! {Quit, Veto, IO}
+) : Int ! {Quit, Veto, IO} =
+  handle body() with
+    return x => x
+    finally => println("leave {name}")
+
+-- The catching clause is abandoned before it finishes: both cleanups pass
+-- to the handler that abandoned it.
+fn refused() : Int ! {Veto, IO} =
+  handle quiet("first", \() -> quiet("second", \() -> quit(()))) with
+    never quit(u) =>
+      println("refusing")
+      veto()
+      7
+    return r => r
+
+fn run(body : () -> Int ! {Veto, IO}) : Int ! {IO} =
+  handle body() with
+    veto() resume k =>
+      println("vetoed")
+      -1
+    return r => r
+
+fn main() : Unit ! {IO} =
+  println(run(caught))
+  println(run(refused))

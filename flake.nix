@@ -142,9 +142,19 @@
             targets = [ "wasm32-unknown-unknown" ];
           };
           craneWasm = (crane.mkLib pkgs).overrideToolchain rustWasm;
-          # nixpkgs ships versioned wasm-bindgen-cli attrs; pick the one matching
-          # the wasm-bindgen crate in Cargo.lock (0.2.126). Bump both together.
-          wasmBindgen = pkgs.wasm-bindgen-cli_0_2_126;
+          # The pinned nixpkgs predates this CLI. Build its published crate
+          # with its own lockfile and the same Rust toolchain as the compiler.
+          bindgen = builtins.head (builtins.filter (pkg: pkg.name == "wasm-bindgen")
+            (builtins.fromTOML (builtins.readFile ./Cargo.lock)).package);
+          wasmBindgen = craneLib.buildPackage {
+            pname = "wasm-bindgen-cli";
+            inherit (bindgen) version;
+            src = builtins.fetchTarball {
+              url = "https://static.crates.io/crates/wasm-bindgen-cli/wasm-bindgen-cli-${bindgen.version}.crate";
+              sha256 = "sha256-pcecKQd7E8Opw6bkFoE569epUi7gh5qpQF1e5PJY6V8=";
+            };
+            doCheck = false;
+          };
           wasmArgs = {
             inherit src;
             strictDeps = true;

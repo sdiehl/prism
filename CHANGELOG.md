@@ -1,106 +1,71 @@
 # Changelog
 
+## Unreleased
+
+## 0.25.0 - Amethyst
+
+- Language: a list literal can construct a fixed-size `Vec` when the expected length matches.
+- Native builds: state fusion resolves `mask<E>` across function calls and thunk boundaries.
+- Native builds: repeated effect labels in a row select the right handler at each mask depth.
+- Native builds: masks that skip a handler threading an accumulator still use the fallback.
+- Native builds: `Incr.memo` can read nodes and print or call `fail()` under state fusion.
+- Performance: the leaderboard example now allocates 4,492 native cells, down from 120,513.
+- Handlers: an abort that escapes a catching clause preserves the cleanups the clause owes.
+- Handlers: abandoning a cleanup runs the remaining `finally` clauses in innermost-first order.
+- Diagnostics: `prism dump tier-explain` gives the reason state fusion declined a program.
+- Testing: native parity checks can reuse interpreter results across forced effect tiers.
+
 ## 0.24.0 - Lavender
 
 - Language: `h :: t` is list cons in patterns and expressions, right associative, below `+`.
 - Language: `a </> b` joins paths through the prelude `PathJoin` class, left associative.
-- Stdlib: `Path` has `PathJoin`, `Semigroup`, and `Monoid` instances; `mempty()` is `.`.
-- Formatter: a negated or operator receiver of `.field` or `[i]` keeps its parentheses.
-- Formatter: `prism fmt` prints `Cons` and `Nil` patterns as `[]`, `[a, b]`, or `x :: rest`.
-- Language: handlers accept a `finally => body` cleanup clause, printed last by `prism fmt`.
-- Language: a handler without a `finally` clause keeps its Core digest and store bytes.
-- Interpreter: a `finally` clause runs once each time its handler is left, innermost first.
-- Interpreter: a suspended continuation that still owes a cleanup refuses to serialize.
-- Native builds: `finally` compiles natively with the interpreter's observations.
-- Native builds: an operation leaving a handler carries its pending cleanup to its catcher.
-- Native builds: a bracket that performs nothing lowers pure; programs without one are unchanged.
-- Native builds: state fusion honours `finally` when every abandoning clause performs nothing.
-- Stdlib: `Net` TCP helpers close their socket in a `finally` clause, even on `fail()` or cancel.
-- Stdlib: `Path` is a lexical path type: joining, normalization, and parent, name, and extension.
-- Stdlib: `Path` operations never touch the filesystem.
-- Stdlib: `Proc` runs a child process under a `Proc` capability: `command`, `exec`, `check`, `text`.
-- Stdlib: `Proc` takes capture limits, a deadline, an environment, input, and a working directory.
+- Language: handlers accept a `finally => body` cleanup clause, run once per exit, innermost first.
+- Native builds: `finally` compiles natively, cleanups travel with operations that leave a handler.
+- Native builds: pure brackets and state fusion honour `finally` without touching other programs.
+- Mobility: a continuation that still owes a cleanup refuses to serialize or teleport (`Bracketed`).
+- Stdlib: `Path` is a lexical path type with joining, normalization, parent, name, and extension.
+- Stdlib: `Proc` runs child processes under a capability with limits, deadline, env, input, and cwd.
 - Stdlib: `Proc` answers the same `Outcome` on both tiers; replay serves it without spawning.
-- Stdlib: a replayable function may not perform `Proc`.
-- Stdlib: `Proc.collect_pipeline` runs a `Pipeline` under one deadline, every stage's status kept.
-- Stdlib: `check_last`, `check_all`, and `check_pipefail` decide which pipeline failures count.
-- Stdlib: `Shell` adds script helpers over `Proc` and `Path`.
-- Stdlib: `Shell.unsafe_shell` is the one way to hand a string to `/bin/sh`.
-- Typechecker: a handler around an unannotated thunk parameter discharges its labels from that row.
+- Stdlib: `Proc.collect_pipeline` runs a `Pipeline` under one deadline with per-stage statuses.
+- Stdlib: `Shell` adds script helpers, and `Shell.unsafe_shell` is the one path to `/bin/sh`.
+- Stdlib: `Net` TCP helpers close their socket in a `finally` clause, even on `fail()` or cancel.
 - Stdlib: `optional`, `default`, `record`, `replay`, and `durable` name their action's effects.
-- Formatter: `prism fmt` moves an `import` written below other declarations to the module top.
-- Stdlib: `Teleport.MoveError` gains `Bracketed`, refusing a continuation that owes a cleanup.
-- Stdlib: a handler that carries `finally` and owes nothing teleports like any other.
-- Tooling: `prism dump occurrences` records local binders and their uses, keyed by binder offset.
-- Compiler: inferred borrow masks are checked on every build, even with `borrow-infer` off.
-- Native builds: the whole-program emitter checks its closure summary like the sharded backend.
-- Tooling: `prism dump occurrences` carries a `defs` table locating every definition's name.
-- Diagnostics: an error inside an imported module points into that module, not the prelude.
-- Library: `Error::origin` names the module an error was raised in, with its source.
-- Library: `prism::search_path` resolves a file's module roots and prelude as `prism check` does.
-- Library: manifest and package modules sit behind a `project` feature, without native codegen.
-- Diagnostics: hovers no longer print a label-free open row no caller can see.
-- Syntax: constructors, effect operations, and class methods carry the span of their name.
-- Syntax: the `surface-syntax` dump is `prism-surface-syntax-v2`; v1 documents still decode.
-- Parser: the self-hosted parser reproduces member name spans.
-- API: `prism::analyze` checks a source once and returns its program, type spans, and occurrences.
-- API: a front that collects hover types keeps its lints and warnings.
-- Tooling: `dump tier-explain` prints the shortest chain from `main` to each costing definition.
-- Testing: the tier equivalence gate counts shared work, so a tier that recomputes a value fails.
-- Testing: `Test.fail_with`, `expect`, `expect_equal`, and `expect_text` report structured failures.
-- Testing: a failing `expect_equal` shows expected and actual values, diffing multi-line ones.
-- Testing: `-- test: skip(reason)` and `-- test: tags(a, b)` pragmas, with `prism test --tag`.
-- Testing: `prism test --junit PATH` writes a deterministic JUnit XML report.
-- Testing: package tests assert through `expect` forms instead of hand-rolled equality checks.
-- Native builds: `Map(k, v)` constructor fields build natively, not only under `run` and `check`.
-- Diagnostics: names from other languages suggest the Prism spelling, such as `Maybe` for `Option`.
-- Diagnostics: parse errors name the reserved keyword they tripped on.
-- Portability: a `let` of a portable type, written or inferred, may be captured by `@ portable`.
-- Parser: the self-hosted parser accepts `fip(n)`, `@ bounded_stack`, and `@ linear`.
-- Parser: the self-hosted parser's end-of-input expected set matches the compiler's more often.
-- Formatter: `prism fmt --stdout FILE` prints the formatted source instead of rewriting the file.
-- Spectra: `spectra check` and `spectra build` take `--prism BIN` for every compiler step.
-- Native builds: a C compiler that rejects emitted IR gets a note naming both LLVM versions.
-- Native builds: the MLIR backend checks `musttail` calls; malformed continuation rows are errors.
-- Native builds: cached build outputs from another checkout can no longer poison a build.
-- Replay: `write_file` and `write_bytes` events digest the bytes written, not a re-read of the file.
+- Typechecker: a handler around an unannotated thunk parameter discharges its labels from that row.
 - Typechecker: an escaped skolem solution is an internal error in release builds, not a silent pass.
-- Store: a malformed content hash in an object, certificate, lock, or package log is refused.
-- Store: protocol format tags are validated types, checked when the crate compiles.
-- Store: readers refuse a malformed tag and tell a foreign format from another of its versions.
-- Packages: a lock row under a foreign hash scheme is refused before its hash is read.
-- Library: artifact identities take an `ArtifactBackend`, not a label; fingerprints are unchanged.
-- Library: `dump`, `dump_at`, and `dump_on` take a `DumpPhase`; `prism dump` lists every phase.
-- Library: record readers, replay codec, index diffs, pipelines, and `[flags]` return typed errors.
-- Library: those typed errors keep their messages and error codes.
-- Tooling: one `just accept` suffices after a standard library change.
-- Tooling: the parser oracle is pinned by content identity rather than by commit.
-- Tooling: the scoreboard publishes each crate's undocumented public item count.
+- Formatter: list patterns print as `[]`, `[a, b]`, or `x :: rest`; stray imports move to the top.
+- Formatter: `prism fmt --stdout FILE` prints the formatted source instead of rewriting the file.
+- Testing: `expect`, `expect_equal`, and `expect_text` report structured failures with diffs.
+- Testing: `skip(reason)` and `tags(a, b)` pragmas, `prism test --tag`, and `--junit PATH` reports.
+- Testing: the tier equivalence gate counts shared work, so a tier that recomputes a value fails.
+- Diagnostics: errors in imported modules point into that module, and parse errors name keywords.
+- Diagnostics: names from other languages suggest the Prism spelling, such as `Maybe` for `Option`.
+- Native builds: `Map(k, v)` constructor fields build natively, not only under `run` and `check`.
+- Native builds: cached outputs from another checkout no longer poison a build.
+- Native builds: the MLIR backend checks `musttail` calls; malformed continuation rows are errors.
+- Portability: a `let` of a portable type, written or inferred, may be captured by `@ portable`.
+- API: `prism::analyze` checks a source once and returns its program, type spans, and occurrences.
+- API: `prism::search_path` and `Error::origin` resolve module roots and name an error's module.
+- Tooling: `prism dump occurrences` records binders, uses, and definition sites by offset.
+- Tooling: `dump tier-explain` prints the shortest chain from `main` to each costing definition.
+- Syntax: names carry their own spans; the `surface-syntax` dump is v2 and still decodes v1.
+- Store: malformed hashes, format tags, and foreign-scheme lock rows are refused before use.
+- Replay: `write_file` and `write_bytes` events digest the bytes written, not a re-read of the file.
+- Spectra: `spectra check` and `spectra build` take `--prism BIN` for every compiler step.
 
 ## 0.23.0 - Indigo
 
 - Effect lowering: the consolidated state route with reified continuations is now the default.
-- Effect lowering: unsupported shapes keep the legacy fallback; the evidence engine is retired.
-- Effect lowering: direct handler operations from the evidence engine now lower through state.
+- Effect lowering: the evidence engine is retired; unsupported shapes keep the legacy fallback.
 - Handlers: lowering covers non-tail and multishot resumptions, nested state, aborts, and callbacks.
-- Callable conventions: representation survives polymorphic instantiation and constructor fields.
-- Callable conventions: stored resumptions and separate handler scopes keep their representation.
+- Callable conventions: representation survives instantiation, constructor fields, and resumptions.
 - Typechecker: handler clause effect arguments must match the action, rejecting mismatched streams.
 - Typechecker: every effect-operation type variable is quantified, clauses get fresh rigid names.
 - Specification: operation type variables instantiate per perform site, effect parameters per row.
 - Stack safety: trampolines handle indirect calls, forwarded resumptions, and mixed-arity cycles.
-- Stack safety: deep native regression tests guard the repaired trampoline paths.
 - Optimizer: known products consumed after an effectful sequence no longer allocate per iteration.
-- Resumptions: pure closures over reified resumptions recover their declared result representation.
-- Verification: lowered functions carry constructor environments, callable and row checks tighten.
-- Testing: cross-tier coverage for callable storage, masking, handler bounds, and optimizer levels.
 - Performance: free-monad tier programs fell from 119 to four; 167 of 171 take the state route.
 - Allocation costs: of 363 manifest entries 130 fell, 230 held, and three rose, `mask.pr` most.
-- Allocation certificates: boxed literals, branch scrutinees, and shared-cell reuse are accounted.
 - Allocation certificates: unsound `noalloc` claims accepted before now fail with a diagnostic.
-- Viewer: revision fields show as diffs, changes open by default, and bulk review controls exist.
-- Dependencies: incorporated the dependency updates from public main.
-- Tooling: artifact acceptance runs retain complete failure diagnostics.
 
 ## 0.22.0 - Ultramarine
 

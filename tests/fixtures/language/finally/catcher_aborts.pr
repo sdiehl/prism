@@ -1,0 +1,36 @@
+effect Quit
+  never quit(Int) : Int
+
+effect Bail
+  never bail(Int) : Int
+
+fn scope(
+  name : String,
+  body : () -> Int ! {Quit, Bail, IO}
+) : Int ! {Quit, Bail, IO} =
+  handle body() with
+    return x => x
+    finally => println("leave {name}")
+
+-- The catching clause aborts outward, so the cleanup it owes and the one
+-- around it both run after the outer clause, innermost first.
+fn catcher() : Int ! {Bail, IO} =
+  handle scope("inner", \() -> quit(1)) with
+    never quit(n) =>
+      println("caught quit {n}")
+      bail(n + 1)
+    return r => r
+
+fn middle() : Int ! {Bail, IO} =
+  handle catcher() with
+    return x => x
+    finally => println("leave middle")
+
+fn run() : Int ! {IO} =
+  handle middle() with
+    never bail(n) =>
+      println("caught bail {n}")
+      n * 10
+    return r => r
+
+fn main() : Unit ! {IO} = println(run())

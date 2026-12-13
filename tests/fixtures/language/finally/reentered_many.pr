@@ -1,0 +1,27 @@
+effect Choose
+  choose() : Bool
+
+effect Quit
+  never quit(Int) : Int
+
+fn bracketed() : Int ! {Choose, Quit, IO} =
+  handle if choose() then 10 else quit(20) with
+    return x => x
+    finally => println("cleanup")
+
+-- The bracket and the catcher are both in the continuation an outer clause
+-- resumes twice: each run reinstates the bracket, and the abandoned run
+-- drains it after its catching clause.
+fn go() : Int ! {Choose, IO} =
+  handle bracketed() with
+    never quit(n) =>
+      println("caught {n}")
+      n
+    return r => r
+
+fn run() : Int ! {IO} =
+  handle go() with
+    choose() resume k => k(true) + k(false)
+    return r => r
+
+fn main() : Unit ! {IO} = println(run())

@@ -977,6 +977,7 @@ pub(crate) fn typed_tier_explain(src: &str, roots: &[Root], cfg: &Config) -> Res
         &facts.plan,
         facts.strategy,
         facts.declined,
+        facts.state_declined.as_deref(),
     ))
 }
 

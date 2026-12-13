@@ -39,9 +39,9 @@ examples/indexing.pr: state-fusion
 examples/interaction.pr: state-fusion
 examples/interp.pr: state-fusion
 examples/lambda.pr: state-fusion
-examples/leaderboard.pr: whole-program-free-monad
+examples/leaderboard.pr: state-fusion
 examples/life.pr: state-fusion
-examples/mask.pr: whole-program-free-monad
+examples/mask.pr: state-fusion
 examples/memo.pr: state-fusion
 examples/moore.pr: state-fusion
 examples/named_handlers.pr: state-fusion
@@ -79,7 +79,7 @@ tests/cases/errors_unhandled.pr: state-fusion
 tests/cases/fail_unhandled.pr: state-fusion
 tests/cases/fip_budget.pr: whole-program-free-monad
 tests/cases/higher_eff.pr: state-fusion
-tests/cases/mask_tunnels_to_outer.pr: whole-program-free-monad
+tests/cases/mask_tunnels_to_outer.pr: state-fusion
 tests/cases/multishot.pr: state-fusion
 tests/cases/run/adapter_observation.pr: state-fusion
 tests/cases/run/arena_mixed.pr: state-fusion
@@ -132,7 +132,7 @@ tests/cases/run/handler_arms_answer_apart.pr: state-fusion
 tests/cases/run/handler_funval.pr: state-fusion
 tests/cases/run/handler_implicit_return.pr: state-fusion
 tests/cases/run/handler_partial_forward.pr: state-fusion
-tests/cases/run/incr_diff.pr: whole-program-free-monad
+tests/cases/run/incr_diff.pr: state-fusion
 tests/cases/run/indexing_ops.pr: state-fusion
 tests/cases/run/interp_effects.pr: state-fusion
 tests/cases/run/interp_show.pr: state-fusion
@@ -150,7 +150,7 @@ tests/cases/run/local_mono_nontail_effect.pr: state-fusion
 tests/cases/run/local_mono_nontail_resume.pr: state-fusion
 tests/cases/run/local_mono_state_rest.pr: state-fusion
 tests/cases/run/local_mono_two_entries.pr: state-fusion
-tests/cases/run/mask.pr: whole-program-free-monad
+tests/cases/run/mask.pr: state-fusion
 tests/cases/run/multishot_thunk_param.pr: state-fusion
 tests/cases/run/named_handlers.pr: state-fusion
 tests/cases/run/nursery_name_collision.pr: state-fusion

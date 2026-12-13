@@ -173,39 +173,14 @@
       }
     },
     {
-      "id": "sha256:90e96e46f8772dc8e012e282d32c451de18ff1e25a36ecf3e6dbdd50b1de6778",
-      "kind": "doctest",
-      "payload": {
-        "location": "Spectra (module)",
-        "output_scheme": "sha256",
-        "output_digest": "185f8db32271fe25f561a6fc938b2e264306ec304eda518007d1764826381969"
-      }
-    },
-    {
-      "id": "sha256:a585115b146f6129c84d7efd10e8df6653d2b9c64a9ce8592346abde61044f4a",
-      "kind": "doctest",
-      "payload": {
-        "location": "Backend (module)",
-        "output_scheme": "sha256",
-        "output_digest": "995043e2e9440ad1be95a4583da362a4733e91138f3e202f23c5280238889010"
-      }
-    },
-    {
-      "id": "sha256:b14459c46a9b08f899aac1db9bca2e4911615305744b36e56bbcbf5be135ecc7",
-      "kind": "docs-generator",
-      "payload": {
-        "format": "prism-docs-markdown-v1"
-      }
-    },
-    {
-      "id": "sha256:ccb60a3ff74c5e54d6bf6988e3463edd3ba73860270668f7a87f38e4c0d634f3",
+      "id": "sha256:8e96dedd38386ec804ef9bf01d0cce6e402d0b7011511d30d5c0d932dad0da52",
       "kind": "compiler-identity",
       "payload": {
-        "fingerprint": "compiler=0.24.0;hash-scheme=prism-core-hash-v2;target=aarch64-apple-darwin;backend=docs;source-root=prism-core-hash-v2:a5e952a8008ac905e208c0bd3fc2407c93871c3ee5ec2b4f6ab46dd95e766665;stdlib-root=prism-core-hash-v2:72a01927a559833c587ce287356c2c56aab1765d809840876ef61ffed2751146;opt=O1;passes=level-default;disabled=none;backend-opt=2;scheduler=cooperative;effect-tier=auto;reify=true;erasures=true;native-effects=true;trampoline=true;fuse=false;borrow-infer=true;rt-checks=false;native-kont-frames=false;",
+        "fingerprint": "compiler=0.25.0;hash-scheme=prism-core-hash-v2;target=aarch64-apple-darwin;backend=docs;source-root=prism-core-hash-v2:a5e952a8008ac905e208c0bd3fc2407c93871c3ee5ec2b4f6ab46dd95e766665;stdlib-root=prism-core-hash-v2:72a01927a559833c587ce287356c2c56aab1765d809840876ef61ffed2751146;opt=O1;passes=level-default;disabled=none;backend-opt=2;scheduler=cooperative;effect-tier=auto;reify=true;erasures=true;native-effects=true;trampoline=true;fuse=false;borrow-infer=true;rt-checks=false;native-kont-frames=false;",
         "rows": [
           {
             "key": "compiler",
-            "value": "0.24.0"
+            "value": "0.25.0"
           },
           {
             "key": "hash-scheme",
@@ -284,6 +259,31 @@
             "value": "false"
           }
         ]
+      }
+    },
+    {
+      "id": "sha256:90e96e46f8772dc8e012e282d32c451de18ff1e25a36ecf3e6dbdd50b1de6778",
+      "kind": "doctest",
+      "payload": {
+        "location": "Spectra (module)",
+        "output_scheme": "sha256",
+        "output_digest": "185f8db32271fe25f561a6fc938b2e264306ec304eda518007d1764826381969"
+      }
+    },
+    {
+      "id": "sha256:a585115b146f6129c84d7efd10e8df6653d2b9c64a9ce8592346abde61044f4a",
+      "kind": "doctest",
+      "payload": {
+        "location": "Backend (module)",
+        "output_scheme": "sha256",
+        "output_digest": "995043e2e9440ad1be95a4583da362a4733e91138f3e202f23c5280238889010"
+      }
+    },
+    {
+      "id": "sha256:b14459c46a9b08f899aac1db9bca2e4911615305744b36e56bbcbf5be135ecc7",
+      "kind": "docs-generator",
+      "payload": {
+        "format": "prism-docs-markdown-v1"
       }
     },
     {
@@ -383,6 +383,11 @@
     },
     {
       "from": "sha256:74a1cd777e5655c768c539280cb1b06cdcad6c1b175d1102099623f66ceff337",
+      "to": "sha256:8e96dedd38386ec804ef9bf01d0cce6e402d0b7011511d30d5c0d932dad0da52",
+      "kind": "identified-by"
+    },
+    {
+      "from": "sha256:74a1cd777e5655c768c539280cb1b06cdcad6c1b175d1102099623f66ceff337",
       "to": "sha256:90e96e46f8772dc8e012e282d32c451de18ff1e25a36ecf3e6dbdd50b1de6778",
       "kind": "produced"
     },
@@ -394,11 +399,6 @@
     {
       "from": "sha256:74a1cd777e5655c768c539280cb1b06cdcad6c1b175d1102099623f66ceff337",
       "to": "sha256:b14459c46a9b08f899aac1db9bca2e4911615305744b36e56bbcbf5be135ecc7",
-      "kind": "identified-by"
-    },
-    {
-      "from": "sha256:74a1cd777e5655c768c539280cb1b06cdcad6c1b175d1102099623f66ceff337",
-      "to": "sha256:ccb60a3ff74c5e54d6bf6988e3463edd3ba73860270668f7a87f38e4c0d634f3",
       "kind": "identified-by"
     },
     {

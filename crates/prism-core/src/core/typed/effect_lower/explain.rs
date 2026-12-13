@@ -77,14 +77,15 @@ const AN_OPERATION: &str = "an operation";
 /// Explain one program's lowering: the rung the cascade took, then one sentence
 /// per definition it classified, in name order.
 ///
-/// `strategy` and `declined` come from the lowering that decided them; `plan`
-/// is the plan for the same prepared tree.
+/// `strategy`, `declined` and `state_declined` come from the lowering that
+/// decided them; `plan` is the plan for the same prepared tree.
 #[must_use]
 pub fn explain(
     functions: &[TypedCoreFn],
     plan: &EffectPlan,
     strategy: EffectStrategy,
     declined: Option<Decline>,
+    state_declined: Option<&str>,
 ) -> String {
     let region = region(functions, plan, strategy);
     let mut out = String::new();
@@ -94,6 +95,17 @@ pub fn explain(
         program_cause(plan, declined)
     )
     .unwrap();
+    // Below state fusion, the reason that engine refused is the one to act on:
+    // the confined refusal above names why the cheaper fallback failed, not why
+    // the program left the consolidated route.
+    if let Some(why) = state_declined.filter(|_| strategy > EffectStrategy::StateFusion) {
+        writeln!(
+            out,
+            "{}: declined because {why}.",
+            EffectStrategy::StateFusion
+        )
+        .unwrap();
+    }
     let reach = crate::core::cbpv::reach(&Core {
         fns: functions.iter().cloned().map(TypedCoreFn::erase).collect(),
     });

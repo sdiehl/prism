@@ -59,7 +59,7 @@ mod state_placement;
 #[path = "native/symbol_namespace.rs"]
 mod symbol_namespace;
 #[path = "native/tier_cross.rs"]
-mod tier_cross;
+pub mod tier_cross;
 #[path = "native/tier_handler_parity.rs"]
 mod tier_handler_parity;
 #[path = "native/tier_parity.rs"]
