@@ -65,12 +65,12 @@ examples/interaction.pr	state-fusion
 examples/interp.pr	state-fusion
 examples/json.pr	pure
 examples/lambda.pr	state-fusion
-examples/leaderboard.pr	whole-program-free-monad
+examples/leaderboard.pr	state-fusion
 examples/lens_derive.pr	pure
 examples/lexer.pr	pure
 examples/life.pr	state-fusion
 examples/map.pr	pure
-examples/mask.pr	whole-program-free-monad
+examples/mask.pr	state-fusion
 examples/max_segment_sum.pr	pure
 examples/memo.pr	state-fusion
 examples/mergesort.pr	pure
@@ -227,7 +227,7 @@ tests/cases/run/handler_partial_forward.pr	state-fusion
 tests/cases/run/higher.pr	pure
 tests/cases/run/ho_row_inst.pr	pure
 tests/cases/run/identifiable.pr	pure
-tests/cases/run/incr_diff.pr	whole-program-free-monad
+tests/cases/run/incr_diff.pr	state-fusion
 tests/cases/run/indexing_ops.pr	state-fusion
 tests/cases/run/int_boundary.pr	pure
 tests/cases/run/int_low64_neg.pr	pure
@@ -264,7 +264,7 @@ tests/cases/run/looptest.pr	pure
 tests/cases/run/main_heap_result.pr	pure
 tests/cases/run/main_returns_int.pr	pure
 tests/cases/run/map_newtype.pr	pure
-tests/cases/run/mask.pr	whole-program-free-monad
+tests/cases/run/mask.pr	state-fusion
 tests/cases/run/math_constants.pr	pure
 tests/cases/run/mergesort.pr	pure
 tests/cases/run/multishot_thunk_param.pr	state-fusion

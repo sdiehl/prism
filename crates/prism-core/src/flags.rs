@@ -205,6 +205,7 @@ pub struct EffectLowerOptions {
     thread_nontail: bool,
     consolidate: bool,
     reify: bool,
+    legacy_trip: bool,
 }
 
 impl Default for EffectLowerOptions {
@@ -219,6 +220,7 @@ impl Default for EffectLowerOptions {
             thread_nontail: true,
             consolidate: true,
             reify: true,
+            legacy_trip: false,
         }
     }
 }
@@ -275,6 +277,13 @@ impl EffectLowerOptions {
         self.reify
     }
 
+    /// Whether entering a free-monad translator is a compile error rather
+    /// than a route.
+    #[must_use]
+    pub const fn legacy_trip(self) -> bool {
+        self.legacy_trip
+    }
+
     /// Return the same lowering policy with presentation noise suppressed.
     #[must_use]
     pub const fn silently(mut self) -> Self {
@@ -295,6 +304,7 @@ impl From<&DynFlags> for EffectLowerOptions {
             thread_nontail: flags.thread_nontail,
             consolidate: flags.consolidate,
             reify: flags.reify,
+            legacy_trip: flags.legacy_trip,
         }
     }
 }
@@ -580,6 +590,12 @@ pub struct DynFlags {
     /// declining to the free monad. Set to `0` to measure the free-monad
     /// route under it; the knob goes away when reification is the only route.
     pub reify: bool,
+    /// `PRISM_LEGACY_TRIP` (default off): make entering a free-monad
+    /// translator (the confined region, the selective region, or the whole
+    /// program) a compile error naming it, so a sweep counts the programs that
+    /// still need one by entry rather than by the strategy they end on. Off is
+    /// the shipping cascade.
+    pub legacy_trip: bool,
     /// `PRISM_COMPILER_CACHE` (default on): reuse byte-identical compiler
     /// artifacts from the content-addressed query store. Set to `0` for the
     /// from-scratch oracle or when investigating invalidation.
@@ -675,6 +691,7 @@ impl Default for DynFlags {
             thread_nontail: true,
             consolidate: true,
             reify: true,
+            legacy_trip: false,
             compiler_cache: true,
             store: false,
             store_path: None,
@@ -758,6 +775,7 @@ impl DynFlags {
             thread_nontail: env_bool("PRISM_THREAD_NONTAIL", base.thread_nontail),
             consolidate: env_bool("PRISM_CONSOLIDATE", base.consolidate),
             reify: env_bool("PRISM_REIFY", base.reify),
+            legacy_trip: env_bool("PRISM_LEGACY_TRIP", base.legacy_trip),
             compiler_cache: env_bool("PRISM_COMPILER_CACHE", base.compiler_cache),
             store: base.store || env_present("PRISM_STORE"),
             store_path: env::var_os("PRISM_STORE_PATH")

@@ -200,7 +200,11 @@ fn tier_run(
 
 /// Build and run every surviving grid point for `case` and require the runs to
 /// agree with each other on the full trace and on leak freedom.
-fn diff_survivors(
+///
+/// # Errors
+/// Reports the failing configuration on a build error, process fault, leak,
+/// or difference in the observed trace.
+pub fn diff_survivors(
     case: &Path,
     full: &str,
     roots: &[Root],

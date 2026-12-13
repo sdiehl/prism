@@ -11,14 +11,15 @@
 
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Write as _;
 use std::io::Write;
 use std::mem::size_of;
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use std::{env, fs, thread};
 
 use prism::error::Error;
@@ -151,6 +152,39 @@ fn counter_reports_are_registered() {
         stale.is_empty(),
         "these registered suffixes are no longer emitted by the runtime: {stale:?}"
     );
+}
+
+/// The memo has to hand back exactly what the interpreter said, including a
+/// terminal output with blank lines and no final newline, and a refusal has to
+/// stay a refusal: a decode that dropped either would quietly change the
+/// reference every native oracle diffs against.
+#[test]
+fn interpreter_memo_round_trips() {
+    let dir = env::temp_dir().join(format!("prism-reference-memo-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).expect("memo directory");
+    let identity = GateCacheIdentity::new("memo-test".to_string());
+    let runs = r#"fn main() =
+  println("a")
+  println("")
+  print("b")
+"#;
+    let refused = r"fn main() =
+  println(undefined_name)
+";
+
+    let (first, served) = reference_in(Some(&dir), &identity, runs, true).expect("runs");
+    assert_eq!(served, Served::Interpreted);
+    assert_eq!(first.term, "a\n\nb");
+    let (second, served) = reference_in(Some(&dir), &identity, runs, true).expect("memo");
+    assert_eq!((second, served), (first, Served::Memo));
+
+    let cold = reference_in(Some(&dir), &identity, refused, true).expect_err("refused");
+    let before = INTERPRETATIONS.load(Ordering::Relaxed);
+    let warm = reference_in(Some(&dir), &identity, refused, true).expect_err("memo refusal");
+    assert_eq!(warm, cold);
+    assert_eq!(INTERPRETATIONS.load(Ordering::Relaxed), before);
+    let _ = fs::remove_dir_all(&dir);
 }
 
 /// The value the runtime reported for the counter named by `suffix`, or `None`
@@ -354,9 +388,215 @@ pub fn source(path: &Path) -> String {
 
 /// The interpreter's real terminal output, byte-for-byte what a native binary's
 /// stdout must equal. `term` (not a join over `out`) preserves the
-/// print/println distinction: a bare `print` adds no newline.
+/// print/println distinction: a bare `print` adds no newline. Never memoized:
+/// the capability suites call this to exercise the interpreter itself.
 pub fn interpreted(full: &str) -> String {
     prism::interpret(full).unwrap().term
+}
+
+/// Everything a native oracle compares against the interpreter, and nothing
+/// derived from wall time: the terminal output, the exit status the native
+/// `main` shim would report, and the machine steps the cost manifest pins.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Reference {
+    pub term: String,
+    pub exit: u8,
+    pub steps: usize,
+}
+
+impl Reference {
+    fn of(run: &Run) -> Self {
+        Self {
+            term: run.term.clone(),
+            exit: canonical_exit(run),
+            steps: run.steps,
+        }
+    }
+
+    fn encode(&self) -> String {
+        format!("{}\n{}\n{}", self.exit, self.steps, self.term)
+    }
+
+    fn decode(record: &str) -> Option<Self> {
+        let mut fields = record.splitn(REFERENCE_FIELDS, '\n');
+        let exit = fields.next()?.parse().ok()?;
+        let steps = fields.next()?.parse().ok()?;
+        let term = fields.next()?.to_string();
+        Some(Self { term, exit, steps })
+    }
+}
+
+/// Lines in an encoded [`Reference`]: exit, steps, then the terminal output,
+/// which may itself contain newlines and so comes last.
+const REFERENCE_FIELDS: usize = 3;
+/// The gate-cache subdirectory holding interpreter references.
+const REFERENCE_MEMO_DIR: &str = "interpreter";
+/// The oracle tag that keys a reference apart from every native verdict.
+const REFERENCE_MEMO_TAG: &str = "interpreter-reference";
+
+/// Interpretations actually performed by this process through the corpus
+/// helpers, memo hits excluded. Reported in the oracle timing split so a warm
+/// run can show it interpreted nothing.
+static INTERPRETATIONS: AtomicUsize = AtomicUsize::new(0);
+
+/// Staging-file counter, so concurrent writers in one process never collide.
+static MEMO_WRITES: AtomicUsize = AtomicUsize::new(0);
+
+/// Whether a reference came from the memo or from running the interpreter.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Served {
+    Memo,
+    Interpreted,
+}
+
+/// The interpreter reference memo directory, present exactly when the gate
+/// cache is: the cold gate stays cold, and `gate-fast` and CI share one
+/// interpretation per program per compiler fingerprint.
+fn reference_memo_dir() -> Option<PathBuf> {
+    let dir = gate_cache_dir()?.join(REFERENCE_MEMO_DIR);
+    fs::create_dir_all(&dir).ok()?;
+    Some(dir)
+}
+
+fn interpret_reference(full: &str) -> Result<Reference, String> {
+    INTERPRETATIONS.fetch_add(1, Ordering::Relaxed);
+    timed(OracleStep::Interpret, || prism::interpret(full))
+        .map(|run| Reference::of(&run))
+        .map_err(|e| e.to_string())
+}
+
+/// A memo record that is not a [`Reference`]: the interpreter refused the
+/// program, followed by its error.
+const REFUSED_RECORD: &str = "refused\n";
+
+/// Read the interpreter's verdict on `full` from `dir`, or interpret it. Only
+/// the corpus membership check passes `record = true`, after its off-platform
+/// filter, so the memo holds verdicts for on-platform programs alone. A refusal
+/// is recorded too: the interpreter is a pure function of the program, and a
+/// warm membership pass that re-ran every library file and error case would
+/// not be warm.
+pub fn reference_in(
+    dir: Option<&Path>,
+    identity: &GateCacheIdentity,
+    full: &str,
+    record: bool,
+) -> Result<(Reference, Served), String> {
+    let path = dir.map(|d| d.join(cache_key_with_identity(full, REFERENCE_MEMO_TAG, identity)));
+    if let Some(found) = path.as_ref().and_then(|p| fs::read_to_string(p).ok()) {
+        if let Some(refusal) = found.strip_prefix(REFUSED_RECORD) {
+            return Err(refusal.to_string());
+        }
+        if let Some(reference) = Reference::decode(&found) {
+            return Ok((reference, Served::Memo));
+        }
+    }
+    let verdict = interpret_reference(full);
+    if let (true, Some(path)) = (record, &path) {
+        let encoded = match &verdict {
+            Ok(reference) => reference.encode(),
+            Err(e) => format!("{REFUSED_RECORD}{e}"),
+        };
+        // Write beside the target and rename, so a concurrent reader sees the
+        // whole record or none of it.
+        let n = MEMO_WRITES.fetch_add(1, Ordering::Relaxed);
+        let staging = path.with_extension(format!("{}-{n}", std::process::id()));
+        if fs::write(&staging, encoded).is_ok() {
+            let _ = fs::rename(&staging, path);
+        }
+    }
+    verdict.map(|reference| (reference, Served::Interpreted))
+}
+
+fn memo_reference(full: &str, record: bool) -> Result<Reference, String> {
+    let dir = reference_memo_dir();
+    let identity = dir.as_ref().map_or_else(
+        || GateCacheIdentity::new(String::new()),
+        |_| compiler_fingerprint().clone(),
+    );
+    reference_in(dir.as_deref(), &identity, full, record).map(|(r, _)| r)
+}
+
+/// Which part of a native oracle's work a duration belongs to, for the
+/// `PRISM_ORACLE_TIMING` split.
+#[derive(Clone, Copy, Debug)]
+pub enum OracleStep {
+    /// The off-platform filter of corpus membership.
+    Platform,
+    /// One interpreter run, for membership or for the parity reference.
+    Interpret,
+    /// The natural effect plan.
+    PlanAuto,
+    /// The effect plan with the consolidated route off.
+    PlanCascade,
+    /// The effect plan under the forced configuration.
+    PlanForced,
+    /// A native build.
+    Build,
+    /// Running the native binary.
+    Run,
+}
+
+const ORACLE_STEPS: [OracleStep; 7] = [
+    OracleStep::Platform,
+    OracleStep::Interpret,
+    OracleStep::PlanAuto,
+    OracleStep::PlanCascade,
+    OracleStep::PlanForced,
+    OracleStep::Build,
+    OracleStep::Run,
+];
+
+impl OracleStep {
+    const fn label(self) -> &'static str {
+        match self {
+            Self::Platform => "platform",
+            Self::Interpret => "interpret",
+            Self::PlanAuto => "plan-auto",
+            Self::PlanCascade => "plan-cascade",
+            Self::PlanForced => "plan-forced",
+            Self::Build => "build",
+            Self::Run => "run",
+        }
+    }
+}
+
+/// Worker time spent per [`OracleStep`], summed across the pool, in microseconds.
+static STEP_MICROS: [AtomicU64; ORACLE_STEPS.len()] =
+    [const { AtomicU64::new(0) }; ORACLE_STEPS.len()];
+
+/// Run `f`, charging its duration to `step`.
+pub fn timed<T>(step: OracleStep, f: impl FnOnce() -> T) -> T {
+    let started = Instant::now();
+    let out = f();
+    let micros = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
+    STEP_MICROS[step as usize].fetch_add(micros, Ordering::Relaxed);
+    out
+}
+
+/// Env var naming a file that a native oracle appends its time split to, one
+/// `<tag>\t<row>\t<value>` line per row: worker microseconds per step (summed
+/// across the pool, so they can exceed wall time), wall microseconds per phase,
+/// and the number of interpretations actually performed.
+const ORACLE_TIMING_ENV: &str = "PRISM_ORACLE_TIMING";
+
+/// Append this process's step totals and the caller's phase walls under `tag`.
+pub fn report_oracle_timing(tag: &str, phases: &[(&str, Duration)]) {
+    let Some(path) = env::var_os(ORACLE_TIMING_ENV) else {
+        return;
+    };
+    let mut out = String::new();
+    for step in ORACLE_STEPS {
+        let micros = STEP_MICROS[step as usize].load(Ordering::Relaxed);
+        let _ = writeln!(out, "{tag}\tstep:{}\t{micros}", step.label());
+    }
+    for (phase, wall) in phases {
+        let _ = writeln!(out, "{tag}\twall:{phase}\t{}", wall.as_micros());
+    }
+    let interpretations = INTERPRETATIONS.load(Ordering::Relaxed);
+    let _ = writeln!(out, "{tag}\tinterpretations\t{interpretations}");
+    if let Ok(mut file) = fs::OpenOptions::new().create(true).append(true).open(path) {
+        let _ = file.write_all(out.as_bytes());
+    }
 }
 
 /// The process exit code the interpreter's result implies, matching native's
@@ -457,9 +697,23 @@ pub fn corpus_candidates() -> Vec<PathBuf> {
 /// that block on input; the off-platform arm excludes IO whose native and
 /// interpreted runs are not a pure function of the source.
 fn runnable(full: &str, root: &Path) -> bool {
-    let on_platform = prism::off_platform_builtins(full, &prism::resolve::default_roots(root))
-        .is_ok_and(|ops| ops.is_empty());
-    on_platform && prism::interpret(full).is_ok()
+    let on_platform = timed(OracleStep::Platform, || {
+        prism::off_platform_builtins(full, &prism::resolve::default_roots(root))
+            .is_ok_and(|ops| ops.is_empty())
+    });
+    on_platform && memo_reference(full, true).is_ok()
+}
+
+/// Keep the `paths` that are runnable, across the worker pool, in their given
+/// order. Membership interprets every candidate, so filling a cold memo one
+/// program at a time would leave the pool idle behind the slowest async case.
+fn runnable_filter(paths: Vec<PathBuf>) -> Vec<PathBuf> {
+    let indexed: Vec<(usize, PathBuf)> = paths.into_iter().enumerate().collect();
+    let (_, mut kept) = parallel_each(&indexed, |(i, path)| {
+        Ok(runnable_corpus_source(&source(path)).then(|| (*i, path.clone())))
+    });
+    kept.sort_unstable_by_key(|entry| entry.as_ref().map(|(i, _)| *i));
+    kept.into_iter().flatten().map(|(_, path)| path).collect()
 }
 
 /// Whether a prelude-complete source belongs to the runnable corpus. Exposed for
@@ -471,10 +725,7 @@ pub fn runnable_corpus_source(full: &str) -> bool {
 
 /// The runnable corpus: every candidate satisfying `runnable`.
 pub fn corpus() -> Vec<PathBuf> {
-    corpus_candidates()
-        .into_iter()
-        .filter(|path| runnable_corpus_source(&source(path)))
-        .collect()
+    runnable_filter(corpus_candidates())
 }
 
 /// The runnable corpus assigned to this CI shard.
@@ -484,10 +735,7 @@ pub fn corpus() -> Vec<PathBuf> {
 /// and coverage, while each shard now discovers only its own quarter instead of
 /// discovering the full corpus and throwing three quarters away afterward.
 pub fn sharded_corpus() -> Vec<PathBuf> {
-    sentinel_filter(shard(corpus_candidates()))
-        .into_iter()
-        .filter(|path| runnable_corpus_source(&source(path)))
-        .collect()
+    runnable_filter(sentinel_filter(shard(corpus_candidates())))
 }
 
 /// Env var selecting the committed sentinel subset for fast local gates. The
@@ -1207,14 +1455,16 @@ fn check_native_parity_uncached(
 ) -> Result<CaseCost, String> {
     let stem = case.file_stem().unwrap().to_string_lossy();
     let bin = temp_bin(tag, &stem);
-    if let Err(e) = build(full, &bin) {
+    if let Err(e) = timed(OracleStep::Build, || build(full, &bin)) {
         cleanup_bin(&bin);
         return Err(format!("{}: {tag} build failed: {e}", case.display()));
     }
-    let run = Command::new(&bin)
-        .env(CHECK_LEAKS, "1")
-        .env(ALLOC_STATS, "1")
-        .output();
+    let run = timed(OracleStep::Run, || {
+        Command::new(&bin)
+            .env(CHECK_LEAKS, "1")
+            .env(ALLOC_STATS, "1")
+            .output()
+    });
     cleanup_bin(&bin);
     let out = match run {
         Ok(o) => o,
@@ -1222,7 +1472,8 @@ fn check_native_parity_uncached(
     };
     // The interpreter reference: its streamed stdout and the exit code its result
     // implies (`canonical_exit`), both compared against the native process.
-    let reference = prism::interpret(full).unwrap();
+    let reference = memo_reference(full, false)
+        .unwrap_or_else(|e| panic!("{}: interpreter reference failed: {e}", case.display()));
     let want = &reference.term;
     // A program whose `main` returns a tagged-immediate value exits with that
     // value as its code; `canonical_exit` reconstructs it the way the native
@@ -1230,7 +1481,7 @@ fn check_native_parity_uncached(
     // seam exposed) is now inside the oracle for every instance.
     // A crash by signal reports no code and diverges here as well as truncating
     // stdout above.
-    let want_exit = canonical_exit(&reference);
+    let want_exit = reference.exit;
     let Some(got_exit) = out.status.code() else {
         return Err(format!(
             "{tag} process faulted for {} without an exit code",

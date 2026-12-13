@@ -16,11 +16,11 @@ use super::super::super::{union_effects, union_rows};
 use super::super::resume::strip_resume;
 use super::super::{value_abort, value_clause_type, value_scheme, Abort};
 use super::{
-    binder_var, flow, generic_quantifiers, instantiate_fn, label_args, mem, names, on_core_stack,
-    passes_return, produces, residual_row, source_type, unit_source, unit_value, BTreeMap,
-    BTreeSet, CompSig, CoreFnSig, CoreInstantiation, CoreQuantifier, CoreType, EffRow, Loc, StepAt,
-    Sym, Threader, Type, TypedBinder, TypedComp, TypedCompKind, TypedPattern, TypedValue,
-    TypedValueKind,
+    binder_var, evidence_depth, flow, generic_quantifiers, instantiate_fn, label_args, mem, names,
+    on_core_stack, passes_return, produces, residual_row, source_type, unit_source, unit_value,
+    BTreeMap, BTreeSet, CompSig, CoreFnSig, CoreInstantiation, CoreQuantifier, CoreType, EffRow,
+    Loc, Sig, StepAt, Sym, Threader, Type, TypedBinder, TypedComp, TypedCompKind, TypedPattern,
+    TypedValue, TypedValueKind,
 };
 
 /// An abort's payload: its parameters tupled, one alone, or unit.
@@ -241,7 +241,8 @@ impl Threader<'_> {
                     (inst, applied)
                 };
                 let mut a = self.call_args(args, Some(&applied), Some(*callee), loc, evs)?;
-                a.extend(self.value_evidence_args(evs, &callee_ops)?);
+                let callee_sig = self.latent.get(callee).cloned();
+                a.extend(self.value_evidence_args(evs, &callee_ops, callee_sig.as_ref())?);
                 let call = TypedComp::new(
                     applied.body().clone(),
                     TypedCompKind::Call {
@@ -283,8 +284,9 @@ impl Threader<'_> {
                 let CoreType::Function(fun) = thunk.result() else {
                     return None;
                 };
-                let carried: BTreeSet<Sym> = flow::value_sig_in(v, loc, self.latent, self.flow)
-                    .into_iter()
+                let flowed = flow::value_sig_in(v, loc, self.latent, self.flow);
+                let carried: BTreeSet<Sym> = flowed
+                    .iter()
                     .map(|masked| masked.id)
                     .filter(|operation| ops.contains(operation))
                     .collect();
@@ -296,7 +298,7 @@ impl Threader<'_> {
                 let inst = self.producer_instantiation(fun, instantiation)?;
                 let applied = instantiate_fn(fun, &inst).ok()?;
                 let mut a = self.call_args(args, Some(&applied), None, loc, evs)?;
-                a.extend(self.value_evidence_args(evs, &carried)?);
+                a.extend(self.value_evidence_args(evs, &carried, Some(&flowed))?);
                 let force = TypedComp::new(thunk.as_ref().clone(), TypedCompKind::Force(v2));
                 let app = TypedComp::new(
                     applied.body().clone(),
@@ -317,6 +319,10 @@ impl Threader<'_> {
             _ if !produces(c, loc, &ops, self.latent, self.flow) => {
                 let c2 = self.rewrite(c, loc, evs)?;
                 self.lift(c2, early, false)?
+            }
+            TypedCompKind::Mask(masked, body) => {
+                let under = self.masked_evidence(evs, masked)?;
+                self.thread_val(body, &under, loc, early)?
             }
             // A handle inside a value-threaded scope is not fused yet.
             _ => return self.bail(format!("a {} in a value scope", kind_name(c.kind()))),
@@ -625,6 +631,7 @@ impl Threader<'_> {
             CoreType::Thunk(Box::new(lam.sig().clone())),
         );
         self.evidence_types.insert(inner.name(), inner.ty().clone());
+        self.shadow(evs, clause.name(), inner.name());
         let thunk = TypedValue::new(inner.ty().clone(), TypedValueKind::Thunk(Box::new(lam)));
         let mut evs2 = evs.clone();
         evs2.insert(clause.name(), inner.name());
@@ -946,19 +953,16 @@ impl Threader<'_> {
     }
 
     fn value_evidence_args(
-        &self,
+        &mut self,
         evs: &BTreeMap<Sym, Sym>,
         operations: &BTreeSet<Sym>,
+        sig: Option<&Sig>,
     ) -> Option<Vec<TypedValue>> {
-        let mut ordered: Vec<(i64, Sym)> = operations
-            .iter()
-            .map(|op| Some((self.ids.id(*op)?, *op)))
-            .collect::<Option<_>>()?;
-        ordered.sort_unstable();
-        ordered
-            .into_iter()
-            .map(|(_, op)| Some(binder_var(&self.value_evidence(evs, op)?)))
-            .collect()
+        let mut args = Vec::new();
+        for (at, op) in self.reaching(evs, operations, sig)? {
+            args.push(binder_var(&self.value_evidence(&at, op)?));
+        }
+        Some(args)
     }
 
     /// Apply a value clause; the result is the clause's own, instantiated
@@ -1094,8 +1098,43 @@ impl Threader<'_> {
                 name
             };
             if self.evidence_types.contains_key(&canonical) {
-                out.insert(clause.name(), self.mint("ev"));
+                let fresh = self.mint("ev");
+                self.shadow(evs, clause.name(), fresh);
+                out.insert(clause.name(), fresh);
             }
+        }
+        Some(out)
+    }
+
+    /// Record that `inner`, a handle's evidence for `op`, hides the evidence
+    /// `evs` already holds for it, so a mask under the handle can reach past.
+    pub(super) fn shadow(&mut self, evs: &BTreeMap<Sym, Sym>, op: Sym, inner: Sym) {
+        if let Some(outer) = evs.get(&op) {
+            self.shadows.insert(inner, *outer);
+        }
+    }
+
+    /// The evidence map a mask's body threads under: each masked operation
+    /// bound to the evidence its innermost handler hides, so the body's
+    /// performs reach the next handler out, which is what a mask means.
+    /// Both handlers are then fixed binders in scope and the mask itself
+    /// lowers to nothing. A masked operation whose hidden evidence this scope
+    /// cannot name, because the handler it skips lies outside the function, or
+    /// one this scope does not thread at all, is not resolved here.
+    pub(super) fn masked_evidence(
+        &mut self,
+        evs: &BTreeMap<Sym, Sym>,
+        masked: &[Sym],
+    ) -> Option<BTreeMap<Sym, Sym>> {
+        let mut out = evs.clone();
+        for op in masked {
+            let Some(outer) = evs.get(op).and_then(|ev| self.shadows.get(ev)).copied() else {
+                return self.bail(format!(
+                    "a mask of `{}` whose skipped handler this scope does not hold",
+                    op.as_str()
+                ));
+            };
+            out.insert(*op, outer);
         }
         Some(out)
     }
@@ -1157,13 +1196,16 @@ impl Threader<'_> {
     }
 
     /// The evidence a value-threaded escaping thunk gains at `row`, and the
-    /// abort its body threads under.
+    /// abort its body threads under. An operation its body (`sig`) masks past
+    /// the innermost handler takes one binder per handler it reaches, each
+    /// recorded as hidden by the one inside it, as a producer's are.
     pub(super) fn value_thunk_params(
         &mut self,
         source_fun: &CoreFnSig,
         carried_evs: &BTreeMap<Sym, Sym>,
         numbered: &[i64],
         row: &EffRow,
+        sig: Option<&Sig>,
     ) -> Option<(Vec<TypedBinder>, BTreeMap<Sym, Sym>, Abort)> {
         let carried: BTreeSet<Sym> = carried_evs.keys().copied().collect();
         let abort = value_abort(self.plan, &carried, numbered)?;
@@ -1175,14 +1217,19 @@ impl Threader<'_> {
                 .as_ref()
                 .filter(|(a, _)| self.plan.raises(*a, op))
                 .map(|(_, d)| d);
-            let binder = TypedBinder::new(
-                Sym::from(prism_syntax::names::ev(id)),
-                value_clause_type(op, done, row, &inst, self.env)?,
-            );
-            evs2.insert(op, binder.name());
-            self.evidence_types
-                .insert(binder.name(), binder.ty().clone());
-            params.push(binder);
+            let ty = value_clause_type(op, done, row, &inst, self.env)?;
+            for depth in 0..evidence_depth(sig, op) {
+                let binder =
+                    TypedBinder::new(Sym::from(prism_syntax::names::ev_at(id, depth)), ty.clone());
+                if depth == 0 {
+                    evs2.insert(op, binder.name());
+                } else if let Some(inner) = prism_syntax::names::ev_inner(binder.name().as_str()) {
+                    self.shadows.insert(Sym::from(inner), binder.name());
+                }
+                self.evidence_types
+                    .insert(binder.name(), binder.ty().clone());
+                params.push(binder);
+            }
         }
         Some((params, evs2, abort))
     }

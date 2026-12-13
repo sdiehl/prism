@@ -10,7 +10,7 @@ use super::super::reify::residual_type;
 use super::super::retype::{graft_arrow, innermost};
 use super::super::{op_list, Channel};
 use super::{
-    accumulator_type, body_folds, carrier_ops, clause_type, core_subtype, flow,
+    accumulator_type, body_folds, carrier_ops, clause_type, core_subtype, evidence_depth, flow,
     instantiate_constructor, instantiate_fn, label_instantiation, mem, names, on_core_stack,
     residual_row, tail_kind, thunk_row, union_rows, unit_value, value_clause_type, widen_argument,
     widen_buried, widen_stored, BTreeMap, BTreeSet, CompSig, CoreFnSig, CoreInstantiation,
@@ -425,6 +425,15 @@ impl Threader<'_> {
             let forced = callee.map_or_else(BTreeSet::new, |callee| self.param_carried(callee, i));
             let a =
                 self.rewrite_value_forced(a, loc, evs, want.as_ref().and_then(thunk_row), &forced)?;
+            let cells = callee.is_some_and(|callee| {
+                self.cells
+                    .get(&callee)
+                    .is_some_and(|positions| positions.contains(&i))
+            });
+            let a = match &want {
+                Some(want) if cells => rebridge(a, want),
+                _ => a,
+            };
             if let Some(want) = &want {
                 self.accepts(&a, want)?;
             }
@@ -482,6 +491,12 @@ impl Threader<'_> {
         if let TypedValueKind::LoweredRepr { value, proof } = &v.kind {
             let value2 = self.rewrite_value_forced(value, loc, evs, expected, forced)?;
             let target = graft_arrow(v.ty(), innermost(value).ty(), innermost(&value2).ty());
+            // Threading may already have given the value the type the bridge
+            // reached for, a cell's row widened by the ambient: nothing is
+            // left to convert.
+            if *value2.ty() == target {
+                return Some(value2);
+            }
             if !proof.validates(value2.ty(), &target) {
                 return self.bail("a threaded lambda the lowered bridge does not carry");
             }
@@ -497,8 +512,9 @@ impl Threader<'_> {
         let returning = mem::take(&mut self.returning);
         // What the lambda performs, and what its receiver's position
         // promises evidence for whether or not it is performed.
-        let carried: BTreeSet<Sym> = flow::value_sig_in(v, loc, self.latent, self.flow)
-            .into_iter()
+        let performed = flow::value_sig_in(v, loc, self.latent, self.flow);
+        let carried: BTreeSet<Sym> = performed
+            .iter()
             .map(|masked| masked.id)
             .chain(forced.iter().copied())
             .filter(|operation| ops.contains(operation))
@@ -538,6 +554,7 @@ impl Threader<'_> {
                     // the evidence types in particular, because the thunk's
                     // own evidence binders shadow the scope's by name.
                     let saved_evidence = self.evidence_types.clone();
+                    let saved_shadows = self.shadows.clone();
                     // The thunk's body sees the scope's whole evidence map
                     // with the thunk's own binders on top: a thunk nested
                     // inside performs what it performs whether or not this
@@ -551,6 +568,13 @@ impl Threader<'_> {
                             if abi::answers_with_effect_cell(source_fun.body().result()) =>
                         {
                             self.bail("a cells thunk carrying a state accumulator")
+                        }
+                        Channel::State
+                            if carried
+                                .iter()
+                                .any(|op| evidence_depth(Some(&performed), *op) > 1) =>
+                        {
+                            self.bail("a thunk masking past a handler that threads an accumulator")
                         }
                         Channel::State => {
                             // The thunk runs at the row its receiver expects,
@@ -675,8 +699,13 @@ impl Threader<'_> {
                                 .map(|(operation, evidence)| (*operation, *evidence))
                                 .collect();
                             let numbered = self.numbered(&handed)?;
-                            let (evidence, own, abort) =
-                                self.value_thunk_params(source_fun, &handed, &numbered, &row)?;
+                            let (evidence, own, abort) = self.value_thunk_params(
+                                source_fun,
+                                &handed,
+                                &numbered,
+                                &row,
+                                Some(&performed),
+                            )?;
                             let abort = abort.or_else(|| {
                                 self.abort.clone().filter(|(operation, _)| {
                                     carried.contains(operation) && !handed.contains_key(operation)
@@ -698,6 +727,7 @@ impl Threader<'_> {
                         }
                     })();
                     self.evidence_types = saved_evidence;
+                    self.shadows = saved_shadows;
                     let (body, lam_row) = threaded?;
                     let lam_row = lam_row.unwrap_or_else(|| body.sig().effects().clone());
                     let lam_sig = CoreFnSig::new(
@@ -1233,8 +1263,7 @@ impl Threader<'_> {
         Some(match c.kind() {
             // A handle here is a consumer: a fold, or the control consumer that
             // is the take slice. A `do` would be an operation the threading
-            // missed, and a mask cannot reach here at all, because the gate
-            // declines any program containing one.
+            // missed.
             TypedCompKind::Handle { .. } => {
                 let judged = match judge_handle(c, self.latent, self.plan.widen, self.plan.reify) {
                     Ok(judged) => judged,
@@ -1311,7 +1340,10 @@ impl Threader<'_> {
             TypedCompKind::Do { operation, .. } => {
                 return self.bail(format!("`{}` performed by a consumer", operation.as_str()))
             }
-            TypedCompKind::Mask(..) => return self.bail("a mask"),
+            TypedCompKind::Mask(masked, body) => {
+                let under = self.masked_evidence(evs, masked)?;
+                self.rewrite(body, loc, &under)?
+            }
             TypedCompKind::Bind(m, x, n) => {
                 let m2 = self.rewrite_head(m, x, n, loc, evs)?;
                 let x2 = self.rebound(x, &m2);
@@ -1462,22 +1494,53 @@ impl Threader<'_> {
     }
 
     /// The evidence a producer call passes, one per fused operation in ascending
-    /// operation-id order, using the evidence active here.
+    /// operation-id order, using the evidence active here. An operation the
+    /// callee masks past its innermost handler takes the evidence of every
+    /// handler it reaches, read outward through what each one hides.
     pub(super) fn evidence_args(
-        &self,
+        &mut self,
         evs: &BTreeMap<Sym, Sym>,
         operations: &BTreeSet<Sym>,
+        sig: Option<&Sig>,
         acc: &CoreType,
     ) -> Option<Vec<TypedValue>> {
+        let mut args = Vec::new();
+        for at in self.reaching(evs, operations, sig)? {
+            args.push(binder_var(&self.evidence(&at.0, at.1, acc)?));
+        }
+        Some(args)
+    }
+
+    /// The scopes a producer call reads its evidence in, in the order its
+    /// signature lays the evidence out: per operation by ascending id, the
+    /// active binder and then each one it hides, as deep as `sig` masks.
+    pub(super) fn reaching(
+        &mut self,
+        evs: &BTreeMap<Sym, Sym>,
+        operations: &BTreeSet<Sym>,
+        sig: Option<&Sig>,
+    ) -> Option<Vec<(BTreeMap<Sym, Sym>, Sym)>> {
         let mut ordered: Vec<(i64, Sym)> = operations
             .iter()
             .map(|op| Some((self.ids.id(*op)?, *op)))
             .collect::<Option<_>>()?;
         ordered.sort_unstable();
-        ordered
-            .into_iter()
-            .map(|(_, op)| Some(binder_var(&self.evidence(evs, op, acc)?)))
-            .collect()
+        let mut out = Vec::new();
+        for (_, op) in ordered {
+            let mut at = evs.clone();
+            out.push((at.clone(), op));
+            for _ in 1..evidence_depth(sig, op) {
+                let Some(hidden) = at.get(&op).and_then(|ev| self.shadows.get(ev)).copied() else {
+                    return self.bail(format!(
+                        "a call masking `{}` past a handler this scope does not hold",
+                        op.as_str()
+                    ));
+                };
+                at.insert(op, hidden);
+                out.push((at.clone(), op));
+            }
+        }
+        Some(out)
     }
 
     /// The evidence binder active for `op` here, which a forwarding handler may
@@ -1710,5 +1773,30 @@ fn is_data(v: &TypedValue) -> bool {
             | TypedValueKind::Tuple(_)
             | TypedValueKind::UnboxedTuple(_)
             | TypedValueKind::UnboxedRecord(_)
+    )
+}
+
+/// A cell the reified rewrite erased to a word, read back at `want`.
+///
+/// The rewrite bridged the word to the receiving parameter as the source
+/// instantiation spelled it, fused labels and all. The cell reads the evidence
+/// of the scope that built it, so the threaded spelling of that parameter is
+/// as true of it as the source one, and a cells position is typed by the
+/// threaded callee: the bridge is re-aimed there. Anything else is returned as
+/// it is, for the caller to judge.
+fn rebridge(a: TypedValue, want: &CoreType) -> TypedValue {
+    let TypedValueKind::LoweredRepr { proof, .. } = &a.kind else {
+        return a;
+    };
+    let word = innermost(&a);
+    if *word.ty() != abi::word() || !proof.validates(word.ty(), want) {
+        return a;
+    }
+    TypedValue::new(
+        want.clone(),
+        TypedValueKind::LoweredRepr {
+            value: Box::new(word.clone()),
+            proof: proof.clone(),
+        },
     )
 }

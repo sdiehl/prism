@@ -687,6 +687,27 @@ pub fn ev(id: i64) -> String {
     format!("ev@{id}")
 }
 
+// Evidence binder for the handler `depth` places outside the innermost one for
+// the op with the given id, which a mask reaches past that innermost handler.
+// Depth zero is the plain binder, so a signature that never masks keeps it.
+#[must_use]
+pub fn ev_at(id: i64, depth: u32) -> String {
+    if depth == 0 {
+        ev(id)
+    } else {
+        format!("ev@{id}^{depth}")
+    }
+}
+
+// The binder one handler further in than an `ev_at` binder of positive depth,
+// the one whose evidence hides it; `None` for a plain binder.
+#[must_use]
+pub fn ev_inner(name: &str) -> Option<String> {
+    let (id, depth) = name.strip_prefix("ev@")?.split_once('^')?;
+    let depth: u32 = depth.parse().ok()?;
+    Some(ev_at(id.parse().ok()?, depth.checked_sub(1)?))
+}
+
 // The threaded accumulator parameter every state-mode producer gains, trailing
 // its evidence parameters. It sits beside `ev` because the two are laid out
 // together on every fused producer, and one home keeps the state passes from

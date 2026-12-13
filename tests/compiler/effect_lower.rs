@@ -1967,6 +1967,44 @@ fn thunk_valued_performer_reifies_at_its_declared_type() {
     );
 }
 
+// A memo thunk handed to `Incr.memo` is stored and forced later, so it reaches
+// the parameter as a cell bridged at the source row, `Fail` included. The
+// threaded callee spells that row without the fused label, and the bridge is
+// re-aimed at it.
+#[test]
+fn a_memo_thunk_that_may_fail_lands_on_the_state_route() {
+    assert_reified_landing(
+        r"import Incr (..)
+
+fn main() =
+  let r =
+    run_incr() fn
+      let a = input(10)
+      let b = memo(\() -> get(a) * 2)
+      get(b)
+  println(r)
+",
+    );
+}
+
+// The same shape with a memo thunk that also prints: its cell widens to the
+// ambient row while threading, which leaves its bridge an identity.
+#[test]
+fn a_memo_thunk_that_prints_lands_on_the_state_route() {
+    assert_reified_landing(
+        r#"import Incr (..)
+
+fn twice(a) = get(a) * 2
+
+fn main() =
+  run_incr() fn
+    let a = input(10)
+    let b = memo(\() -> let _ = println("forcing b") in twice(a))
+    println(get(b))
+"#,
+    );
+}
+
 // A handler over a thunk parameter typed over a bare row variable, whose
 // result mentions that variable: the parameter is read as cells because the
 // flow says every thunk reaching it is rebuilt, and the driver is quantified
@@ -2718,14 +2756,172 @@ fn a_payload_forwarder_with_a_generic_clause_row_reifies() {
     assert_reified_landing("effect Out\n  out(Int) : Unit\n\neffect Wrap\n  wrap(() -> Int ! {Wrap | e}) : Int\n\nfn run_wrap(action : () -> a ! {Wrap | e}) : a ! {| e} =\n  handle action() with\n    wrap(th) resume k => k(run_wrap(th))\n    return x => x\n\nfn inner() : Int ! {Out} =\n  out(7)\n  3\n\nfn driver() : Int ! {Wrap, Out} = wrap(inner)\n\nfn main() =\n  println(handle run_wrap(driver) with {\n    out(n) resume k => let _ = println(n) in k(()),\n    return r => r\n  })\n");
 }
 
-// A mask has no threading arm yet: the program declines before any plan.
+// A mask resolves statically on the state route: its body threads under the
+// evidence the innermost handler hides, here `outer`'s parameter, so the call
+// to `inner` reaches `main`'s handler and the mask lowers to nothing.
 #[test]
-fn a_masked_effect_declines_by_name() {
-    let src = "effect Tick\n  tick() : Int\n\nfn inner() : Int ! {Tick} = tick()\n\nfn outer() : Int ! {Tick} =\n  handle mask<Tick>(inner()) with\n    tick() resume k => k(100)\n    return r => r\n\nfn main() =\n  let r =\n    handle outer() with\n      tick() resume k => k(1)\n      return r => r\n  println(r)\n";
+fn a_masked_effect_threads_the_skipped_handlers_evidence() {
+    let src = r"effect Tick
+  tick() : Int
+
+fn inner() : Int ! {Tick} = tick()
+
+fn outer() : Int ! {Tick} =
+  handle mask<Tick>(inner()) with
+    tick() resume k => k(100)
+    return r => r
+
+fn main() =
+  let r =
+    handle outer() with
+      tick() resume k => k(1)
+      return r => r
+  println(r)
+";
+    let (source, env, ctors, grades) = typed_from_program(src);
+    let out = assert_typed_lowering(source, &env, &ctors, &reify_flags(), &grades);
+    assert_eq!(out.state_decline(), None);
+    assert_eq!(out.strategy(), StateFusion);
+}
+
+// A mask whose skipped handler lies outside the function takes that
+// handler's evidence as a second parameter for the same operation, the one
+// its innermost evidence hides, so the caller hands both handlers in.
+#[test]
+fn a_mask_past_the_functions_own_handlers_takes_both_evidences() {
+    let src = r"effect Tick
+  tick() : Int
+
+fn twice() : Int ! {Tick, Tick} = tick() + mask<Tick>(tick())
+
+fn main() =
+  let r =
+    handle (handle twice() with {
+        tick() resume k => k(10),
+        return r => r
+      }) with
+      tick() resume k => k(1)
+      return r => r
+  println(r)
+";
+    let (source, env, ctors, grades) = typed_from_program(src);
+    let out = assert_typed_lowering(source, &env, &ctors, &reify_flags(), &grades);
+    assert_eq!(out.state_decline(), None);
+    assert_eq!(out.strategy(), StateFusion);
+}
+
+// A recursive masking function hands its own two evidences to itself.
+#[test]
+fn a_recursive_mask_hands_both_evidences_down() {
+    let src = r"effect Ask
+  ask() : Int
+
+fn walk(n : Int) : Int ! {Ask, Ask} =
+  if n == 0 then 0 else ask() + 10 * mask<Ask>(ask()) + walk(n - 1)
+
+fn main() =
+  let r =
+    handle (handle walk(3) with {
+        ask() resume k => k(1),
+        return r => r
+      }) with
+      ask() resume k => k(2)
+      return r => r
+  println(r)
+";
+    let (source, env, ctors, grades) = typed_from_program(src);
+    let out = assert_typed_lowering(source, &env, &ctors, &reify_flags(), &grades);
+    assert_eq!(out.state_decline(), None);
+    assert_eq!(out.strategy(), StateFusion);
+}
+
+// A masking lambda handed to a parameter typed with the doubled row: the
+// parameter carries one evidence slot per occurrence of the label.
+#[test]
+fn a_masking_thunk_crosses_a_doubled_row_parameter() {
+    let src = r"effect Ask
+  ask() : Int
+
+fn run_both(g : () -> Int ! {Ask, Ask}) : Int ! {Ask, Ask} = g() + g()
+
+fn main() =
+  let g = \() -> ask() + 100 * mask<Ask>(ask())
+  let r =
+    handle (handle run_both(g) with {
+        ask() resume k => k(3),
+        return r => r
+      }) with
+      ask() resume k => k(4)
+      return r => r
+  println(r)
+";
+    let (source, env, ctors, grades) = typed_from_program(src);
+    let out = assert_typed_lowering(source, &env, &ctors, &reify_flags(), &grades);
+    assert_eq!(out.state_decline(), None);
+    assert_eq!(out.strategy(), StateFusion);
+}
+
+// A mask under an open tail reaches the outer handler while the tail's own
+// effect passes through to its handler further out.
+#[test]
+fn a_mask_under_an_open_tail_reaches_the_outer_handler() {
+    let src = r"effect Ask
+  ask() : Int
+
+effect Log
+  log(Int) : Unit
+
+fn pair_up(action : () -> Int ! {Ask | e}) : Int ! {Ask, Ask | e} =
+  action() + 10 * mask<Ask>(ask())
+
+fn act() : Int ! {Ask, Log} =
+  log(7)
+  ask()
+
+fn main() =
+  let r =
+    handle (handle (handle pair_up(act) with {
+        ask() resume k => k(1),
+        return r => r
+      }) with {
+        ask() resume k => k(2),
+        return r => r
+      }) with
+      log(n) resume k =>
+        println(n)
+        k(())
+      return r => r
+  println(r)
+";
+    let (source, env, ctors, grades) = typed_from_program(src);
+    let out = assert_typed_lowering(source, &env, &ctors, &reify_flags(), &grades);
+    assert_eq!(out.state_decline(), None);
+    assert_eq!(out.strategy(), StateFusion);
+}
+
+// A mask past a handler that threads an accumulator would need two
+// accumulators for one operation, so the state route declines it.
+#[test]
+fn a_mask_past_a_state_handler_declines() {
+    let src = r"effect Tick
+  tick() : Int
+
+fn twice() : Int ! {Tick, Tick} = tick() + mask<Tick>(tick())
+
+fn main() =
+  let f =
+    handle (handle twice() with {
+        tick() resume k => k(10),
+        return r => r
+      }) with
+      tick() resume k => \(n) -> k(n)(n + 1)
+      return r => \(n) -> r + n
+  println(f(5))
+";
     let (source, env, ctors, grades) = typed_from_program(src);
     let out = assert_typed_lowering(source, &env, &ctors, &reify_flags(), &grades);
     assert_ne!(out.strategy(), StateFusion);
-    assert_eq!(out.state_decline(), Some("the program masks an effect"));
+    assert!(out.state_decline().is_some());
 }
 
 // A state producer with an open declared row names its own ambient, so a

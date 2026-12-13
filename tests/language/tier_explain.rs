@@ -126,6 +126,24 @@ fn escaping_computations_use_the_consolidated_route_by_default() {
     }
 }
 
+// A program below state fusion names why that route refused, beside the
+// cheaper fallback's own refusal: the cleanup prints while an abort is in
+// flight, which the consolidated route cannot yet order.
+#[test]
+fn a_costlier_rung_names_the_state_decline() {
+    let src = include_str!("../fixtures/language/finally/loud_catcher.pr");
+    let out = explain(src);
+    let rung = EffectStrategy::StateFusion.to_string();
+    assert!(
+        line(&out, &rung).contains("declined because a cleanup beside an abort clause"),
+        "{out}"
+    );
+    assert!(
+        !explain(STATE_SRC).contains(&format!("{rung}: declined")),
+        "a program on state fusion has no state decline to report"
+    );
+}
+
 // Every line is a cause sentence, or the witness chain under the sentence of a
 // definition carrying a costing fact.
 #[test]

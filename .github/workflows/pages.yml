@@ -24,7 +24,7 @@ jobs:
   # github-pages". With the upload confined to this job that `deploy` depends on,
   # each run resolves to exactly one artifact.
   build:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04  # Match the Noble LLVM repository
     env:
       LLVM_SYS_221_PREFIX: /usr/lib/llvm-22
       PRISM_CC: /usr/lib/llvm-22/bin/clang
@@ -51,7 +51,7 @@ jobs:
       # build-site.sh drives wasm-bindgen directly (cdylib via cargo rustc, since
       # Cargo.toml is rlib-only); the CLI version must match the wasm-bindgen crate.
       - name: Install wasm-bindgen-cli
-        run: cargo install wasm-bindgen-cli --version 0.2.126 --locked
+        run: cargo install wasm-bindgen-cli --version 0.2.129 --locked
 
       - name: Install mdbook + mdbook-tabs
         run: cargo install mdbook mdbook-tabs

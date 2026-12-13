@@ -1,0 +1,32 @@
+effect Log
+  log(String) : Unit
+
+effect Quit
+  never quit(Unit) : Int
+
+fn scope(
+  name : String,
+  body : () -> Int ! {Quit, Log, IO}
+) : Int ! {Quit, Log, IO} =
+  handle body() with
+    return x => x
+    finally => log("leave {name}")
+
+fn caught() : Int ! {Log, IO} =
+  handle scope("outer", \() -> scope("inner", \() -> quit(()))) with
+    never quit(u) =>
+      log("caught")
+      7
+    return r => r
+
+-- The catching clause and each cleanup perform an operation answered
+-- outside the catcher. The cleanups still owed, and the answer the catcher
+-- holds while it drains them, survive each resumption.
+fn run() : Int ! {IO} =
+  handle caught() with
+    log(s) resume k =>
+      println(s)
+      k(())
+    return r => r + 100
+
+fn main() : Unit ! {IO} = println(run())

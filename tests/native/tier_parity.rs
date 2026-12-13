@@ -27,6 +27,7 @@
 use prism::DumpPhase;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
+use std::time::Instant;
 
 use prism::{build_on, default_roots, Config, CorePass, DynFlags, EffectTier, ObservationTrace};
 
@@ -34,8 +35,8 @@ use super::{effect_plan, forced};
 
 use crate::support::{
     check_native_parity, cleanup_bin, corpus_is_sharded, heavy_corpus_delegated, leak_free,
-    parallel_check, parallel_collect, program_stderr, require_cc, sharded_corpus, source, temp_bin,
-    CHECK_LEAKS,
+    parallel_check, parallel_collect, program_stderr, report_oracle_timing, require_cc,
+    sharded_corpus, source, temp_bin, timed, OracleStep, CHECK_LEAKS,
 };
 
 const PROCESS_FAULT_EXIT: i32 = -1;
@@ -79,12 +80,21 @@ fn run_forced(tier: EffectTier, erasures: bool, floor_count: usize) {
     let roots = default_roots(base);
     // Planning costs three elaborations per case, so selection runs on the
     // worker pool too; the sort restores corpus order for the build pass.
+    let started = Instant::now();
     let corpus = sharded_corpus();
+    let membership = started.elapsed();
+    let started = Instant::now();
     let (_, moved) = parallel_collect(&corpus, |case| {
         let full = source(case);
-        let auto = effect_plan(&full, &roots, &auto_cfg);
-        let cascade = effect_plan(&full, &roots, &cascade_cfg);
-        let hard = effect_plan(&full, &roots, &forced_cfg);
+        let auto = timed(OracleStep::PlanAuto, || {
+            effect_plan(&full, &roots, &auto_cfg)
+        });
+        let cascade = timed(OracleStep::PlanCascade, || {
+            effect_plan(&full, &roots, &cascade_cfg)
+        });
+        let hard = timed(OracleStep::PlanForced, || {
+            effect_plan(&full, &roots, &forced_cfg)
+        });
         let moved = match (auto, cascade, hard) {
             (Ok(a), Ok(c), Ok(h)) => a != h || c != h,
             // A planning error under exactly one config is itself a tier
@@ -95,16 +105,26 @@ fn run_forced(tier: EffectTier, erasures: bool, floor_count: usize) {
     });
     let mut cases: Vec<PathBuf> = moved.into_iter().flatten().collect();
     cases.sort();
+    let selection = started.elapsed();
     assert!(
         corpus_is_sharded() || cases.len() >= floor_count,
         r"forcing {tag} moved only {} corpus programs off their natural lowering (floor {floor_count}); the forcing knob or the effect planner likely broke",
         cases.len()
     );
+    let started = Instant::now();
     let fails = parallel_check(&cases, |case| {
         check_native_parity(case, tag, |full, bin| {
             build_on(full, &roots, bin, &forced_cfg)
         })
     });
+    report_oracle_timing(
+        &format!("forced-{tag}"),
+        &[
+            ("membership", membership),
+            ("selection", selection),
+            ("parity", started.elapsed()),
+        ],
+    );
     assert!(
         fails.is_empty(),
         "{} of {} forced-{tag} cases diverged from the interpreter:\n{}",

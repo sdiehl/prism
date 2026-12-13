@@ -337,6 +337,7 @@ fn a_quantified_escaping_thunk_keeps_its_source_scheme() {
         drift: &DriftLog::new(true),
         retyped: Retyped::new(),
         evidence_types: BTreeMap::new(),
+        shadows: BTreeMap::new(),
         signatures: BTreeMap::new(),
         step: None,
         abort: None,
@@ -352,7 +353,7 @@ fn a_quantified_escaping_thunk_keeps_its_source_scheme() {
     let rewritten = threader
         .rewrite_value(&thunk, &Loc::new(), &evs)
         .expect("the quantified producer thunk threads");
-    let expected = threaded_thunk_type(thunk.ty(), &plan.ops, &plan, &ids, &env, None, None)
+    let expected = threaded_thunk_type(thunk.ty(), &plan.ops, &plan, &ids, &env, None, None, None)
         .expect("the signature prepass types the same thunk");
 
     assert_eq!(rewritten.ty(), &expected);
@@ -407,7 +408,7 @@ fn an_unlabelled_forwarded_thunk_does_not_guess_from_a_same_spelled_binder() {
         EffRow::Empty,
     )));
 
-    let threaded = threaded_thunk_type(&declared, &plan.ops, &plan, &ids, &env, None, None)
+    let threaded = threaded_thunk_type(&declared, &plan.ops, &plan, &ids, &env, None, None, None)
         .expect("the forwarded thunk has a threaded type");
     let CoreType::Thunk(thunk) = threaded else {
         panic!("the result remains a thunk: {threaded:?}");
@@ -482,7 +483,7 @@ fn top_level_instantiation_preserves_a_nested_same_spelled_thunk_scheme() {
         ))),
         EffRow::Empty,
     )));
-    let threaded = threaded_thunk_type(&declared, &plan.ops, &plan, &ids, &env, None, None)
+    let threaded = threaded_thunk_type(&declared, &plan.ops, &plan, &ids, &env, None, None, None)
         .expect("the nested thunk receives typed evidence");
     let top = CoreFnSig::new(
         vec![CoreQuantifier::Type(outer_element)],
@@ -766,6 +767,7 @@ fn a_read_in_tail_position_forces_its_evidence_on_the_accumulator() {
         drift: &DriftLog::new(true),
         retyped: Retyped::new(),
         evidence_types: BTreeMap::new(),
+        shadows: BTreeMap::new(),
         signatures: BTreeMap::new(),
         step: None,
         abort: None,
@@ -946,6 +948,7 @@ fn a_read_binds_the_accumulator_that_was_live_before_it() {
         drift: &DriftLog::new(true),
         retyped: Retyped::new(),
         evidence_types: BTreeMap::new(),
+        shadows: BTreeMap::new(),
         signatures: BTreeMap::new(),
         step: None,
         abort: None,

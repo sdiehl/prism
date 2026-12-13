@@ -8,6 +8,7 @@
 examples/boids.pr
 examples/chaos_swarm.pr
 examples/clock.pr
+examples/collatz.pr
 examples/condition.pr
 examples/deep_tco.pr
 examples/delim.pr
@@ -20,8 +21,6 @@ examples/errors.pr
 examples/hangman.pr
 examples/interp.pr
 examples/lambda.pr
-examples/leaderboard.pr
-examples/mask.pr
 examples/memo.pr
 examples/moore.pr
 examples/named_handlers.pr
@@ -35,6 +34,7 @@ examples/scheduler_policy.pr
 examples/systemf.pr
 examples/systemf_dk.pr
 examples/trmc.pr
+examples/world.pr
 tests/cases/run/big_drop.pr
 tests/cases/run/big_show_overflow.pr
 tests/cases/run/combine_effects.pr
@@ -50,17 +50,17 @@ tests/cases/run/handler_arms_answer_apart.pr
 tests/cases/run/handler_funval.pr
 tests/cases/run/handler_implicit_return.pr
 tests/cases/run/handler_partial_forward.pr
-tests/cases/run/incr_diff.pr
 tests/cases/run/intmap.pr
 tests/cases/run/law_checked.pr
+tests/cases/run/law_names.pr
 tests/cases/run/law_reader.pr
 tests/cases/run/law_ufp.pr
 tests/cases/run/local_mono_effectful_helper.pr
 tests/cases/run/local_mono_multishot.pr
 tests/cases/run/local_mono_two_entries.pr
 tests/cases/run/main_heap_result.pr
-tests/cases/run/mask.pr
 tests/cases/run/stable_ladder.pr
+tests/cases/run/syntax_hostile.pr
 tests/cases/run/thunk_effect_absorb.pr
 tests/cases/run/trmc.pr
 tests/cases/run/while_state.pr

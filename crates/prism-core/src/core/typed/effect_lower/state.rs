@@ -627,6 +627,8 @@ pub struct ProducerPlan {
     pub row: EffRow,
     /// The evidence this producer takes, one per fused operation in ascending
     /// operation-id order, which is the one order evidence is ever laid out in.
+    /// An operation the body masks past its innermost handler takes one binder
+    /// per handler it reaches, innermost first, all beside its own.
     pub evidence: Vec<TypedBinder>,
     /// The trailing accumulator parameter, after the evidence; absent in the
     /// value channel.
@@ -730,6 +732,15 @@ fn plan_producer(
                 .ok_or_else(|| format!("no accumulator type for {}", op_list(ops)))?;
             let accumulator = threading.ty;
             let done = threading.step.as_ref().map(|at| &at.done);
+            if let Some(op) = ops
+                .iter()
+                .find(|op| evidence_depth(latent.get(&f.name()), **op) > 1)
+            {
+                return Err(format!(
+                    "a mask of `{}` past a handler that threads an accumulator",
+                    op.as_str()
+                ));
+            }
             let evidence: Vec<TypedBinder> = numbered
                 .iter()
                 .map(|id| {
@@ -794,9 +805,15 @@ fn plan_producer(
                         .map(|(_, d)| d);
                     let ty = value_clause_type(op, done, &row, &inst_of(op), env)
                         .ok_or_else(|| no_clause_type(op))?;
-                    Ok(TypedBinder::new(Sym::from(names::ev(*id)), ty))
+                    let depth = evidence_depth(latent.get(&f.name()), op);
+                    Ok((0..depth)
+                        .map(|d| TypedBinder::new(Sym::from(names::ev_at(*id, d)), ty.clone()))
+                        .collect::<Vec<_>>())
                 })
-                .collect::<Result<_, String>>()?;
+                .collect::<Result<Vec<_>, String>>()?
+                .into_iter()
+                .flatten()
+                .collect();
             if let Some((_, Type::Var(done))) = &abort {
                 quantifiers.push(CoreQuantifier::Type(*done));
             }
@@ -1132,6 +1149,21 @@ pub(super) fn label_instantiation(
         .collect()
 }
 
+/// How many handlers' evidence an operation takes where `sig` is latent: one
+/// per handler it reaches, so a body performing `ask()` and `mask<Ask>(ask())`
+/// takes the innermost handler's evidence and the one behind it. The extra
+/// binders follow the operation's own, so a signature that never masks keeps
+/// exactly the layout it had.
+pub(super) fn evidence_depth(sig: Option<&Sig>, op: Sym) -> u32 {
+    sig.into_iter()
+        .flatten()
+        .filter(|m| m.id == op)
+        .map(|m| m.depth + 1)
+        .max()
+        .unwrap_or(1)
+}
+
+#[allow(clippy::too_many_arguments)]
 fn threaded_thunk_type(
     declared: &CoreType,
     ops: &BTreeSet<Sym>,
@@ -1140,6 +1172,7 @@ fn threaded_thunk_type(
     env: &VerifyEnv,
     ambient: Option<&EffRow>,
     enclosing: Option<&EffRow>,
+    flowed: Option<&Sig>,
 ) -> Result<CoreType, String> {
     let mut numbered: Vec<i64> = ops
         .iter()
@@ -1208,6 +1241,12 @@ fn threaded_thunk_type(
             let done = threading.step.as_ref().map(|at| &at.done);
             for id in &numbered {
                 let op = ids.op(*id).ok_or("an operation without an id")?;
+                if evidence_depth(flowed, op) > 1 {
+                    return Err(format!(
+                        "a carrying position masking `{}` past a handler that threads an accumulator",
+                        op.as_str()
+                    ));
+                }
                 params.push(
                     if plan.value_shaped(op) {
                         value_clause_type(op, done, &row, &inst_of(op), env)
@@ -1271,10 +1310,9 @@ fn threaded_thunk_type(
                     .as_ref()
                     .filter(|(a, _)| plan.raises(*a, op))
                     .map(|(_, d)| d);
-                params.push(
-                    value_clause_type(op, done, &row, &inst_of(op), env)
-                        .ok_or_else(|| format!("no clause type for `{}`", op.as_str()))?,
-                );
+                let ty = value_clause_type(op, done, &row, &inst_of(op), env)
+                    .ok_or_else(|| format!("no clause type for `{}`", op.as_str()))?;
+                params.extend((0..evidence_depth(flowed, op)).map(|_| ty.clone()));
             }
             if let Some((_, Type::Var(done))) = &abort {
                 quantifiers.push(CoreQuantifier::Type(*done));
@@ -1374,7 +1412,7 @@ pub(super) fn widen_carrier(
     if carried.is_empty() {
         return Ok(ty.clone());
     }
-    threaded_thunk_type(ty, &carried, plan, ids, env, None, None)
+    threaded_thunk_type(ty, &carried, plan, ids, env, None, None, None)
 }
 
 /// `declared` with every arrow buried inside it widened.
