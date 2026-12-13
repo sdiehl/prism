@@ -17,7 +17,10 @@ runs:
   using: composite
   steps:
     - name: Add LLVM 22 apt repo
+      id: llvm
       shell: bash
+      env:
+        EXTRA_PACKAGES: ${{ inputs.packages }}
       run: |
         wget -qO- https://apt.llvm.org/llvm-snapshot.gpg.key \
           | sudo tee /etc/apt/trusted.gpg.d/apt.llvm.org.asc > /dev/null
@@ -28,6 +31,7 @@ runs:
         # install) exits 100 "Unable to locate package" on a cache miss and aborts
         # with "Packages argument is empty".
         sudo apt-get update
+        echo "packages=llvm-22-dev libpolly-22-dev clang-22 lld-22 $EXTRA_PACKAGES" >> "$GITHUB_OUTPUT"
 
     # Caches the resolved .deb set keyed by the package list, so the download
     # (the slow part) is skipped on a hit. Pinned to a version tag; pin to a
@@ -35,10 +39,25 @@ runs:
     - name: Install LLVM 22 (cached)
       uses: awalsh128/cache-apt-pkgs-action@v1
       with:
-        packages: llvm-22-dev libpolly-22-dev clang-22 lld-22 ${{ inputs.packages }}
-        # Bumped whenever the base package set changes, so a cache entry resolved
-        # from the old set can never be restored in place of the new one.
-        version: llvm22-lld
+        packages: ${{ steps.llvm.outputs.packages }}
+        # Keep Noble packages separate from caches produced on other Ubuntu releases.
+        version: llvm22-lld-noble
+
+    # The cache action can report success after restoring zero packages.
+    - name: Verify LLVM 22 installation
+      shell: bash
+      env:
+        PACKAGES: ${{ steps.llvm.outputs.packages }}
+      run: |
+        prefix=/usr/lib/llvm-22
+        if [[ ! -x "$prefix/bin/clang" || ! -x "$prefix/bin/llvm-config" || ! -f "$prefix/lib/libPolly.a" ]]; then
+          echo "::warning::Incomplete LLVM cache, installing packages directly"
+          read -r -a apt_packages <<< "$PACKAGES"
+          sudo apt-get install -y "${apt_packages[@]}"
+        fi
+        "$prefix/bin/clang" --version
+        "$prefix/bin/llvm-config" --version
+        test -f "$prefix/lib/libPolly.a"
 
     # mold is a far faster linker than ld; the compiler links libLLVM on every
     # build, so linking is a real chunk of wall-clock. make-default routes rustc's
