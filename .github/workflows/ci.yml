@@ -415,12 +415,6 @@ jobs:
         with:
           prefix-key: "v1-libm"
 
-      # The certificate subsystem mints `prism-smt-certificate-v1` receipts by
-      # discharging obligations through an external solver, so without one
-      # installed its end-to-end path has no CI evidence behind it.
-      - name: Install z3
-        run: sudo apt-get update && sudo apt-get install -y z3
-
       # Per-shard gate-verdict cache: each partition owns a distinct key so the
       # parallel runs do not overwrite each other's snapshots.
       - name: Cache gate verdicts
@@ -433,6 +427,12 @@ jobs:
 
       - name: Install LLVM 22
         uses: ./.github/actions/setup-llvm
+
+      # The certificate subsystem mints `prism-smt-certificate-v1` receipts by
+      # discharging obligations through an external solver, so without one
+      # installed its end-to-end path has no CI evidence behind it.
+      - name: Install z3
+        run: sudo apt-get install -y z3
 
       - name: Install cargo-nextest
         uses: taiki-e/install-action@nextest
