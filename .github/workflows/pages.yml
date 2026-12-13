@@ -24,7 +24,7 @@ jobs:
   # github-pages". With the upload confined to this job that `deploy` depends on,
   # each run resolves to exactly one artifact.
   build:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04  # Match the Noble LLVM repository
     env:
       LLVM_SYS_221_PREFIX: /usr/lib/llvm-22
       PRISM_CC: /usr/lib/llvm-22/bin/clang
