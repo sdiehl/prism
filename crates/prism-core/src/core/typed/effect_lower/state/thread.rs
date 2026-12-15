@@ -251,11 +251,8 @@ pub(super) struct Threader<'a> {
     pub row: EffRow,
     /// The term counter, which fixes generated names and tick order.
     ///
-    /// Borrowed from the cascade, never owned: all state, local and free-monad
-    /// attempts share one supply, and an Option-shaped attempt may mint and then
-    /// decline, leaving the counter advanced for whatever runs next. An engine
-    /// with a private counter would rename the fallback's tree, including where
-    /// a name is minted before an arm that can still decline.
+    /// Each construction starts with a fresh supply so an abandoned
+    /// attempt cannot change names in the verified program.
     pub fresh: &'a mut prism_common::fresh::Fresh,
     /// The first reason the threading stopped, when it did: set by the
     /// innermost site that refused a shape, read by the driver that reports
@@ -365,8 +362,9 @@ impl Threader<'_> {
     /// together.
     fn yield_pair(&mut self, st: &TypedBinder, v: TypedValue) -> Option<TypedComp> {
         let Some(at) = self.carried() else {
-            let Some(pair) = pair_value(binder_var(st), v) else {
-                return self.bail("a threaded value with no source spelling");
+            let pair = match pair_value(binder_var(st), v) {
+                Ok(pair) => pair,
+                Err(why) => return self.bail(why),
             };
             return Some(TypedComp::new(
                 CompSig::new(pair.ty().clone(), EffRow::Empty),
@@ -377,8 +375,9 @@ impl Threader<'_> {
         // already done travels on with the payload it stopped with: there is no
         // value to put beside it.
         let acc = TypedBinder::new(self.mint("a"), CoreType::Source(at.more.clone()));
-        let Some(pair) = carried_value(binder_var(&acc), v) else {
-            return self.bail("a threaded value with no source spelling");
+        let pair = match carried_value(binder_var(&acc), v) {
+            Ok(pair) => pair,
+            Err(why) => return self.bail(why),
         };
         let out = StepAt::new(source_type(pair.ty()).ok()?, at.done.clone());
         let d = TypedBinder::new(self.mint("d"), CoreType::Source(at.done.clone()));
@@ -778,16 +777,12 @@ impl Threader<'_> {
         // signature declares. A scope threading an accumulator can reach a
         // producer that also carries a value-channel operation, and narrowing
         // to the operations this scope threads would drop that argument.
-        let callee_ops: BTreeSet<Sym> = self
-            .latent
-            .get(&callee)
-            .map(|s| {
-                s.iter()
-                    .map(|m| m.id)
-                    .filter(|id| self.plan.ops.contains(id))
-                    .collect()
-            })
-            .unwrap_or_default();
+        let callee_ops: BTreeSet<Sym> = self.latent.get(&callee).map_or_default(|s| {
+            s.iter()
+                .map(|m| m.id)
+                .filter(|id| self.plan.ops.contains(id))
+                .collect()
+        });
         let mut a: Vec<TypedValue> = args
             .iter()
             .map(|arg| self.rewrite_value(arg, loc, evs))
@@ -1233,7 +1228,8 @@ impl Threader<'_> {
                     .collect();
                 a.extend(self.evidence_args(evs, &carried, Some(&flowed), st.ty())?);
                 a.push(binder_var(st));
-                let mut inst = instantiation.clone();
+                let mut inst = self.residual_instantiation(instantiation);
+                self.widen_ambient(fun, &mut inst);
                 for q in fun.quantifiers().iter().skip(instantiation.len()) {
                     match q {
                         CoreQuantifier::Type(name) if names::is_effect_param(name.as_str()) => {
@@ -1354,6 +1350,11 @@ impl Threader<'_> {
                 "a forwarder of `{}` without evidence in scope",
                 clause.name().as_str()
             ));
+        }
+        // A value clause re-performs into the outer evidence and leaves
+        // the adjacent fold's accumulator untouched.
+        if self.plan.value_shaped(clause.name()) {
+            return self.thread_consumer(c, evs, loc, st);
         }
         if !passes_return(
             return_binder.as_ref().map(TypedBinder::name),

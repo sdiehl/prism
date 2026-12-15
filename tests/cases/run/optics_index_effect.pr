@@ -1,11 +1,6 @@
--- A record `~`-modify followed by an optic index update, both under IO. The
--- `party[0]` step reads a failable list index, whose out-of-range fallback
--- installs a handler that reifies its continuation, pushing the whole `main`
--- onto the free-monad tier. On that tier the earlier `x ~ f` modify lowers its
--- match arm to force the modify function at the ambient row, so the arm carries
--- `IO`; the enclosing match must carry the same row rather than the pre-lowering
--- empty row, or the typed-Core verifier rejects the program. Native must match
--- the interpreter byte-for-byte.
+-- The failable list index in `party[0]` introduces a reified continuation.
+-- The earlier `x ~ f` modify forces a callback at the ambient IO row. The
+-- enclosing match must cover that row for the independent verifier.
 type Vec2 = Vec2 { x: Int, y: Int }
 
 type Player = Player { pos: Vec2, hp: Int }

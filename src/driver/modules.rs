@@ -272,7 +272,7 @@ fn check_modules_located(
                 if let Some(module) = cache.load_body(&body_key, &name, &seed)? {
                     if let Some(session) = cfg.session() {
                         session.record_hit();
-                        session.insert_module(key.clone(), module.clone());
+                        session.insert_module(key, module.clone());
                     }
                     pending.remove(&name);
                     let (module_decision, fact) = decision.finish(&module.interface.digest, true);

@@ -299,6 +299,16 @@ pub fn is_fold(op: &HandleOp, resume: ResumeUse, paired: bool) -> Option<FoldAKi
     if resume.tail {
         return None;
     }
+    fold_shape(op, paired).map(|(kind, _)| kind)
+}
+
+/// A read can return the old state while installing a different one.
+/// Only an unchanged state can stand for the result at a producer exit.
+pub(crate) fn preserving_read(op: &HandleOp) -> bool {
+    fold_shape(op, false) == Some((FoldAKind::Acc, true))
+}
+
+fn fold_shape(op: &HandleOp, paired: bool) -> Option<(FoldAKind, bool)> {
     let Comp::Return(Value::Thunk(thunk)) = &op.body else {
         return None;
     };
@@ -365,7 +375,8 @@ fn fold_kind(
     aliases: Rc<BTreeSet<Sym>>,
     accumulator: Option<Sym>,
     paired: bool,
-) -> Option<FoldAKind> {
+) -> Option<(FoldAKind, bool)> {
+    let mut preserved = true;
     let mut frames = vec![FoldFrame::Comp {
         comp,
         aliases,
@@ -409,6 +420,11 @@ fn fold_kind(
                         };
                         if !fv::value(state).is_disjoint(&aliases) {
                             return None;
+                        }
+                        if kind == FoldAKind::Acc {
+                            preserved &=
+                                resolve_fold_argument(state, &substitutions, accumulator, false)
+                                    == Some(FoldAKind::Acc);
                         }
                         kinds.push(kind);
                         continue;
@@ -484,7 +500,7 @@ fn fold_kind(
     let [kind] = kinds.as_slice() else {
         return None;
     };
-    Some(*kind)
+    Some((*kind, preserved))
 }
 
 fn resume_argument_kind<'a>(

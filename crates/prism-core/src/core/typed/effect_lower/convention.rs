@@ -3,14 +3,14 @@
 //! A named higher-order function has one symbol, so the ordinary flow analysis
 //! joins every thunk passed to one parameter slot.  If one call passes a direct
 //! thunk and another passes an effectful thunk, that join gives both calls one
-//! runtime convention and can widen an otherwise pure hot path to the whole
-//! free-monad program.  This pass gives statically known demand instances
+//! runtime convention and can force a pure hot path to allocate cells.
+//! This pass gives statically known demand instances
 //! distinct symbols before the canonical effect plan is solved.
 //!
 //! Clones keep the source scheme and every witness byte-for-byte.  Only direct
 //! call heads change, so this pass never invents a representation coercion or
 //! specializes a type/effect quantifier.  Unknown values and dynamic calls stay
-//! on the original symbol and therefore retain the conservative fallback.
+//! on the original symbol and share its calling convention.
 
 use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet};

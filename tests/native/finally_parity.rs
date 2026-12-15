@@ -1,34 +1,29 @@
-// A handler's `finally` clause, native. Whole-program free-monad lowering
-// honours it everywhere; state fusion honours it unless a catching clause does
-// something, since an abandoned cleanup there runs as the abort propagates;
-// pure lowering takes a bracket in a program that performs nothing. The other
-// rungs decline it, so on every forced floor the native run must observe what
-// the interpreter does, cleanup lines included and in the same order. The
-// clause's degenerate sibling, a handler that catches nothing and has no
-// cleanup, rides along: it is plain sequencing on every rung.
+// A cleanup runs after the return clause on success and after the catching
+// clause on abandonment. Every optimization level must preserve the interpreter's
+// ordering, including when an outstanding cleanup itself suspends.
 
 use std::path::{Path, PathBuf};
 
-use prism::{EffectStrategy, EffectTier};
+use prism::{EffectStrategy, OptLevel};
 
 use crate::support::{check_native_parity, interpreted, parallel_check, require_cc, source};
 
 const FIXTURES: &str = "tests/fixtures/language/finally";
 
-// The programs and the rung each lands on when no floor is forced.
+// Preparation can erase all handlers in some cleanup programs.
 const PROGRAMS: &[(&str, EffectStrategy)] = &[
     ("well_typed", EffectStrategy::StateFusion),
     ("pure_bracket", EffectStrategy::Pure),
     ("abandoned", EffectStrategy::StateFusion),
     ("resumed_across", EffectStrategy::StateFusion),
     ("nested", EffectStrategy::StateFusion),
-    ("return_aborts", EffectStrategy::WholeProgramFreeMonad),
+    ("return_aborts", EffectStrategy::StateFusion),
     ("masked", EffectStrategy::StateFusion),
-    ("reentered", EffectStrategy::WholeProgramFreeMonad),
+    ("reentered", EffectStrategy::StateFusion),
     ("once_clauses", EffectStrategy::StateFusion),
-    ("replayed", EffectStrategy::WholeProgramFreeMonad),
+    ("replayed", EffectStrategy::StateFusion),
     ("catches_nothing", EffectStrategy::StateFusion),
-    ("loud_catcher", EffectStrategy::WholeProgramFreeMonad),
+    ("loud_catcher", EffectStrategy::StateFusion),
 ];
 
 fn fixture(name: &str) -> PathBuf {
@@ -40,11 +35,16 @@ fn fixture(name: &str) -> PathBuf {
 #[test]
 fn cleanup_programs_land_on_the_rungs_that_honour_the_clause() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
-    for (name, expected) in PROGRAMS {
+    let cfg = crate::configured(OptLevel::O1, true);
+    for (name, expected) in PROGRAMS.iter().copied().chain(
+        ABANDONMENT
+            .iter()
+            .map(|(name, _)| (*name, EffectStrategy::StateFusion)),
+    ) {
         let path = fixture(name);
-        let tier = prism::effect_strategy_full(&source(&path), root)
+        let tier = prism::driver::effect_strategy_on(&source(&path), root, &cfg)
             .unwrap_or_else(|e| panic!("{name}: {e}"));
-        assert_eq!(tier, *expected, "{name}");
+        assert_eq!(tier, expected, "{name}");
     }
 }
 
@@ -58,9 +58,9 @@ fn cleanup_programs_agree_with_the_interpreter_on_every_floor() {
         .collect();
     let roots = prism::default_roots(Path::new("."));
     let mut fails = Vec::new();
-    for &tier in &EffectTier::ALL {
-        let cfg = crate::forced(tier, true);
-        let tag = format!("finally-{}", tier.label());
+    for (label, opt) in crate::LEVELS {
+        let cfg = crate::configured(opt, true);
+        let tag = format!("finally-{label}");
         let (roots, cfg) = (&roots, &cfg);
         fails.extend(parallel_check(&paths, |case| {
             check_native_parity(case, &tag, |full, bin| {
@@ -144,7 +144,7 @@ fn abandonment_traces_hold_in_the_interpreter() {
 fn abandonment_traces_agree_across_tiers() {
     require_cc();
     let roots = prism::default_roots(Path::new("."));
-    let configs = EffectTier::ALL.map(|tier| (tier.label(), crate::forced(tier, true)));
+    let configs = crate::LEVELS.map(|(label, opt)| (label, crate::configured(opt, true)));
     let points = configs.each_ref().map(|(label, config)| (*label, config));
     for (name, _) in ABANDONMENT {
         let path = fixture(name);

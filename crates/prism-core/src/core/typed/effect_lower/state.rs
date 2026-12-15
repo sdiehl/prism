@@ -129,9 +129,13 @@ pub(super) fn carried_pair(accumulator: &CoreType, value: &CoreType) -> Option<C
 
 /// `(accumulator, value)` at the type the two components carry, boxed to sit in
 /// a constructor field.
-pub(super) fn carried_value(accumulator: TypedValue, value: TypedValue) -> Option<TypedValue> {
-    let ty = carried_pair(accumulator.ty(), value.ty())?;
-    Some(TypedValue::new(
+pub(super) fn carried_value(
+    accumulator: TypedValue,
+    value: TypedValue,
+) -> Result<TypedValue, String> {
+    let ty = carried_pair(accumulator.ty(), value.ty())
+        .ok_or_else(|| pair_mismatch(accumulator.ty(), value.ty()))?;
+    Ok(TypedValue::new(
         ty,
         TypedValueKind::Tuple(vec![accumulator, value]),
     ))
@@ -161,13 +165,17 @@ pub(super) fn state_result(
     if plan.answer != StateAnswerMode::Pair {
         return Ok(accumulator.clone());
     }
-    let unspelled = || "a threaded value with no source spelling".to_owned();
+
     step.filter(|at| at.more != at.done)
         .map_or_else(
             || pair_type(accumulator, value),
             |at| carried_result(at, value),
         )
-        .ok_or_else(unspelled)
+        .ok_or_else(|| pair_mismatch(accumulator, value))
+}
+
+fn pair_mismatch(accumulator: &CoreType, value: &CoreType) -> String {
+    format!("threaded pair expected two source types, got ({accumulator}, {value})")
 }
 
 /// The two components of a [`pair_type`] or a [`carried_pair`], or `None` for
@@ -195,9 +203,10 @@ fn carried_component(ty: &Type) -> CoreType {
 }
 
 /// `#(accumulator, value)` at the type the two components carry.
-pub(super) fn pair_value(accumulator: TypedValue, value: TypedValue) -> Option<TypedValue> {
-    let ty = pair_type(accumulator.ty(), value.ty())?;
-    Some(TypedValue::new(
+pub(super) fn pair_value(accumulator: TypedValue, value: TypedValue) -> Result<TypedValue, String> {
+    let ty = pair_type(accumulator.ty(), value.ty())
+        .ok_or_else(|| pair_mismatch(accumulator.ty(), value.ty()))?;
+    Ok(TypedValue::new(
         ty,
         TypedValueKind::UnboxedTuple(vec![accumulator, value]),
     ))
@@ -220,10 +229,7 @@ fn bound_producer_result(
         // Symmetric with the producer arm above: an accumulator-answer plan can
         // rebuild only `Unit`, whose single inhabitant the threaded accumulator
         // can recreate. A value-bearing non-`Unit` producer result has no such
-        // reconstruction, so it declines the state rung (returns `None`, which
-        // the caller `?`-propagates into the free-monad fallback) rather than
-        // crashing. Tier selection stays unobservable: both answer modes fall
-        // through on what they cannot rebuild.
+        // reconstruction, so the caller must keep the producer's result.
         None => (result == &CoreType::Source(Type::Unit)).then(super::unit_value),
     }
 }
@@ -280,9 +286,7 @@ pub struct FoldPlan {
     /// that admitted the program and the threading that lowers it read the one
     /// flag, so they cannot disagree about what is in the language.
     pub widen: bool,
-    /// Whether a clause needing its continuation as a value is reified here
-    /// rather than declined. Under construction, so it is off unless asked
-    /// for; the judgment reads it to decide whether such a clause has a class.
+    /// Whether the clause judgment permits reified continuations.
     pub reify: bool,
     /// The operations at least one handler reifies. Their performers answer
     /// with a cell rather than a value, so every site that touches one is on
@@ -466,15 +470,11 @@ pub struct StateAnalysis<'a> {
     latent: &'a Latent,
     flow: &'a ThunkFlow,
     env: &'a VerifyEnv,
-    /// Why this engine last declined, in the words the tier explainer shows.
-    /// A decline is a shape the engine does not fit, so it is recorded rather
-    /// than raised, and the cascade reads it back once the rung is passed over.
+    /// First construction failure for the current representation choice.
     declined: RefCell<Option<String>>,
     /// The operations `discharge_entry` handled at the entry point.
     entry: BTreeSet<Sym>,
-    /// Whether the widened clause and handler shapes are accepted. The engine
-    /// recognizes strictly more under it, so a program can move to this rung
-    /// that the narrow reading sends to a costlier one.
+    /// Whether the widened clause and handler shapes are accepted.
     widen: bool,
     /// Whether a clause needing its continuation as a value is reified rather
     /// than declined.
@@ -531,10 +531,18 @@ impl<'a> StateAnalysis<'a> {
         None
     }
 
-    /// The recorded reason, once the engine has declined.
+    /// The first recorded obstacle for the current construction attempt.
     #[must_use]
     pub fn declined(&self) -> Option<String> {
         self.declined.borrow().clone()
+    }
+
+    /// Keep the reason for using cells separate from any later failure.
+    #[must_use]
+    pub(super) fn take_decline(&self) -> String {
+        self.declined.take().unwrap_or_else(|| {
+            "could not construct the requested handler representation".to_owned()
+        })
     }
 
     /// The environment with every constructor field declared at its stored
@@ -732,10 +740,9 @@ fn plan_producer(
                 .ok_or_else(|| format!("no accumulator type for {}", op_list(ops)))?;
             let accumulator = threading.ty;
             let done = threading.step.as_ref().map(|at| &at.done);
-            if let Some(op) = ops
-                .iter()
-                .find(|op| evidence_depth(latent.get(&f.name()), **op) > 1)
-            {
+            if let Some(op) = ops.iter().find(|op| {
+                !plan.value_shaped(**op) && evidence_depth(latent.get(&f.name()), **op) > 1
+            }) {
                 return Err(format!(
                     "a mask of `{}` past a handler that threads an accumulator",
                     op.as_str()
@@ -761,9 +768,16 @@ fn plan_producer(
                         )
                     }
                     .ok_or_else(|| no_clause_type(op))?;
-                    Ok(TypedBinder::new(Sym::from(names::ev(*id)), ty))
+                    Ok(evidence_binders(
+                        *id,
+                        evidence_depth(latent.get(&f.name()), op),
+                        &ty,
+                    ))
                 })
-                .collect::<Result<_, String>>()?;
+                .collect::<Result<Vec<_>, String>>()?
+                .into_iter()
+                .flatten()
+                .collect();
             quantifiers.extend(threading.state.map(CoreQuantifier::Type));
             quantifiers.extend(threading.done.map(CoreQuantifier::Type));
             if !named {
@@ -806,9 +820,7 @@ fn plan_producer(
                     let ty = value_clause_type(op, done, &row, &inst_of(op), env)
                         .ok_or_else(|| no_clause_type(op))?;
                     let depth = evidence_depth(latent.get(&f.name()), op);
-                    Ok((0..depth)
-                        .map(|d| TypedBinder::new(Sym::from(names::ev_at(*id, d)), ty.clone()))
-                        .collect::<Vec<_>>())
+                    Ok(evidence_binders(*id, depth, &ty))
                 })
                 .collect::<Result<Vec<_>, String>>()?
                 .into_iter()
@@ -821,7 +833,7 @@ fn plan_producer(
                 quantifiers.push(CoreQuantifier::Row(ambient));
             }
             let result = value_result(f.sig().body().result(), abort.as_ref().map(|(_, d)| d))
-                .ok_or("a stepped result that is not a source type")?;
+                .ok_or_else(|| step_mismatch("producer", f.sig().body().result()))?;
             Ok(ProducerPlan {
                 row,
                 evidence,
@@ -855,6 +867,10 @@ fn value_result(declared: &CoreType, done: Option<&Type>) -> Option<CoreType> {
         Some(done) => StepAt::new(source_type(declared).ok()?, done.clone()).ty(),
         None => declared.clone(),
     })
+}
+
+fn step_mismatch(boundary: &str, actual: &CoreType) -> String {
+    format!("{boundary} step payload expected a source type, got {actual}")
 }
 
 /// How a state-channel scope threads its accumulator: the type a producer
@@ -954,14 +970,11 @@ fn lexical_instantiation(
     if depth == 0 {
         return None;
     }
-    if let Some(direct) = perform_instantiation(c, op) {
+    {
+        let direct = perform_instantiation(c, op)?;
         if !direct.is_empty() {
             return Some(direct);
         }
-    } else {
-        // Two direct performs disagreeing inside one lexical slot: no single
-        // clause can serve them.
-        return None;
     }
     // No direct perform: follow the first call to a producer latent in the
     // operation, substituting the call's type arguments into that producer's
@@ -1142,10 +1155,15 @@ pub(super) fn label_instantiation(
     env: &VerifyEnv,
 ) -> Vec<CoreInstantiation> {
     env.operation(op)
-        .map(|sig| label_args(row, sig.effect().name))
-        .unwrap_or_default()
+        .map_or_default(|sig| label_args(row, sig.effect().name))
         .into_iter()
         .map(CoreInstantiation::Type)
+        .collect()
+}
+
+fn evidence_binders(id: i64, depth: u32, ty: &CoreType) -> Vec<TypedBinder> {
+    (0..depth)
+        .map(|d| TypedBinder::new(Sym::from(names::ev_at(id, d)), ty.clone()))
         .collect()
 }
 
@@ -1209,7 +1227,13 @@ fn threaded_thunk_type(
             outer
         }
     };
-    let mut params = fun.params().to_vec();
+    // A mapper's recursive callback captures the evidence the mapper
+    // receives. Its parameter must use the same residual row as its binder.
+    let mut params: Vec<_> = fun
+        .params()
+        .iter()
+        .map(|ty| program::stripped_type(ty, plan, env, ambient))
+        .collect();
     let mut quantifiers = fun.quantifiers().to_vec();
     let (result, row) = match plan.channel(ops).ok_or_else(|| no_channel(ops))? {
         Channel::State => {
@@ -1241,28 +1265,28 @@ fn threaded_thunk_type(
             let done = threading.step.as_ref().map(|at| &at.done);
             for id in &numbered {
                 let op = ids.op(*id).ok_or("an operation without an id")?;
-                if evidence_depth(flowed, op) > 1 {
+                let depth = evidence_depth(flowed, op);
+                if !plan.value_shaped(op) && depth > 1 {
                     return Err(format!(
                         "a carrying position masking `{}` past a handler that threads an accumulator",
                         op.as_str()
                     ));
                 }
-                params.push(
-                    if plan.value_shaped(op) {
-                        value_clause_type(op, done, &row, &inst_of(op), env)
-                    } else {
-                        clause_type(
-                            op,
-                            &acc,
-                            done.filter(|_| plan.stops(op)),
-                            &row,
-                            &inst_of(op),
-                            env,
-                            plan.paired(op),
-                        )
-                    }
-                    .ok_or_else(|| format!("no clause type for `{}`", op.as_str()))?,
-                );
+                let ty = if plan.value_shaped(op) {
+                    value_clause_type(op, done, &row, &inst_of(op), env)
+                } else {
+                    clause_type(
+                        op,
+                        &acc,
+                        done.filter(|_| plan.stops(op)),
+                        &row,
+                        &inst_of(op),
+                        env,
+                        plan.paired(op),
+                    )
+                }
+                .ok_or_else(|| format!("no clause type for `{}`", op.as_str()))?;
+                params.extend((0..depth).map(|_| ty.clone()));
             }
             params.push(acc.clone());
             quantifiers.extend(threading.state.map(CoreQuantifier::Type));
@@ -1320,7 +1344,7 @@ fn threaded_thunk_type(
             quantifiers.extend(fresh.map(CoreQuantifier::Row));
             (
                 value_result(fun.body().result(), abort.as_ref().map(|(_, d)| d))
-                    .ok_or("a stepped thunk result that is not a source type")?,
+                    .ok_or_else(|| step_mismatch("thunk", fun.body().result()))?,
                 row,
             )
         }
@@ -1521,7 +1545,8 @@ pub(super) fn widen_argument(
         return Ok(inner);
     }
     let widened = widen_carrier(&lower_value_type(&inner), plan, ids, env)?;
-    source_type(&widened).map_err(|_| "a widened carrier with no source spelling".to_string())
+    source_type(&widened)
+        .map_err(|_| format!("widened carrier expected a source type, got {widened}"))
 }
 
 // Every structural child of a source type, widened. Written without a
@@ -2150,7 +2175,7 @@ fn instantiate_result(sig: &OperationSig, instantiation: &[CoreInstantiation]) -
 /// Thread a whole fold-uniform program: every producer gains its evidence and
 /// accumulator, and everything else is rewritten around them.
 ///
-/// `None` wherever the typed state rung cannot preserve its fusion contract.
+/// `None` when the threaded form cannot preserve the result.
 mod judgment;
 mod mono;
 mod program;

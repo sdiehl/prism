@@ -31,28 +31,21 @@ const RETIRED_EFFECT_RESULT_QUERIES: &str = "queries/effect-lowering-result";
 const LINKED_NATIVE_RAW_QUERIES: &str = "queries/linked-native.raw";
 const LINKED_NATIVE_SEMANTIC_QUERIES: &str = "queries/linked-native.semantic";
 
-const REIFICATION_SOURCE: &str = indoc! {"
-    effect Peek
-      peek(Int) : Int
-
-    fn ask() : Int ! {Peek} = peek(4) + peek(7)
-
-    fn peeked() =
-      handle ask() with
-        peek(n) resume k => k(n) + k(n * 2)
-        return r => r
-
-    fn main() = println(peeked())
+const ERASURE_SOURCE: &str = indoc! {"
+    fn main() =
+      var x := 60
+      x := x + 6
+      println(x)
 "};
-const REIFICATION_OUTPUT: &[u8] = b"66\n";
+const ERASURE_OUTPUT: &[u8] = b"66\n";
 
 #[test]
-fn reification_cache_separates_both_toggle_orders_and_preserves_warm_hits() {
+fn erasure_cache_separates_both_toggle_orders_and_preserves_warm_hits() {
     require_cc();
-    let src = with_prelude(REIFICATION_SOURCE);
+    let src = with_prelude(ERASURE_SOURCE);
     let roots = [prism::Root::Embedded(prism::stdlib::STDLIB)];
-    for first_reify in [false, true] {
-        let tmp = TempDir::new("compiler-cache", &format!("reify-{first_reify}"));
+    for first_erasures in [false, true] {
+        let tmp = TempDir::new("compiler-cache", &format!("erasures-{first_erasures}"));
         let mut cfg = Config::default();
         cfg.update_flags(|flags| {
             flags.compiler_cache = true;
@@ -60,33 +53,29 @@ fn reification_cache_separates_both_toggle_orders_and_preserves_warm_hits() {
             flags.query_threads = SEQUENTIAL_QUERY_THREADS;
             flags.quiet = true;
         });
-        for reify in [first_reify, !first_reify] {
-            cfg.update_flags(|flags| flags.reify = reify);
+        for erasures in [first_erasures, !first_erasures] {
+            cfg.update_flags(|flags| flags.erasures = erasures);
             let strategy = effect_strategy_on(&src, Path::new("."), &cfg).unwrap();
-            assert_eq!(
-                strategy == EffectStrategy::StateFusion,
-                reify,
-                "the cache witness must engage two lowering implementations"
-            );
-            let cold_bin = tmp.join(format!("cold-{reify}"));
+            assert_eq!(strategy == EffectStrategy::Pure, erasures);
+            let cold_bin = tmp.join(format!("cold-{erasures}"));
             let cold = build_on_report(&src, &roots, &cold_bin, &cfg).unwrap();
             assert_eq!(
                 cold.cache,
                 NativeCacheStatus::Write,
-                "reify={reify} reused the other convention's linked binary"
+                "erasures={erasures} reused the other convention's linked binary"
             );
-            let warm_bin = tmp.join(format!("warm-{reify}"));
+            let warm_bin = tmp.join(format!("warm-{erasures}"));
             let warm = build_on_report(&src, &roots, &warm_bin, &cfg).unwrap();
             assert_eq!(warm.cache, NativeCacheStatus::Hit);
             assert_same_binary(
-                "same reification setting, cold versus warm",
+                "same erasure setting, cold versus warm",
                 &fs::read(&cold_bin).unwrap(),
                 &fs::read(&warm_bin).unwrap(),
             );
             for bin in [&cold_bin, &warm_bin] {
                 let run = Command::new(bin).output().unwrap();
                 assert!(run.status.success(), "{bin:?}: {:?}", run.status);
-                assert_eq!(run.stdout, REIFICATION_OUTPUT);
+                assert_eq!(run.stdout, ERASURE_OUTPUT);
                 assert!(run.stderr.is_empty(), "{bin:?}: {:?}", run.stderr);
             }
         }
@@ -766,7 +755,6 @@ fn effectful_build_publishes_no_legacy_effect_queries_and_retires_stale_facts() 
     let mut cfg = Config::default();
     cfg.update_flags(|flags| flags.quiet = true);
     cfg.update_flags(|flags| flags.compiler_cache = true);
-    cfg.update_flags(|flags| flags.effect_tier = prism::EffectTier::FreeMonad);
     cfg.update_flags(|flags| flags.store_path = Some(fresh.store_root()));
     cfg.set_session(Some(CompilerSession::new()));
 

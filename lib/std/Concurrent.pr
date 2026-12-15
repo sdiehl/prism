@@ -14,9 +14,8 @@
 --
 -- Prism has no shared mutable cell, so the handler only REIFIES each step as a
 -- `Cmd`, and a pure `drive` loop threads the run queue, the finished results, the
--- parked awaiters, and the channel buffers. Those parked continuations escape
--- into the scheduler state, so a program using this is whole-program free-monad;
--- it runs in constant native stack under PRISM_TRAMPOLINE.
+-- parked awaiters, and the channel buffers. The trampoline drives parked
+-- continuations in constant native stack.
 --
 -- Cancellation is a cooperative unwind, not a drop. `cancel(f)` marks `f` and all
 -- its descendants; each is stopped at its next suspension point (`yield`,

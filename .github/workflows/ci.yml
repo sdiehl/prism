@@ -349,6 +349,9 @@ jobs:
           PRISM_CORE_LINT: 1
         run: ./target/release/prism run --examples
 
+      - name: Check default effect lowering inventory
+        run: python3 scripts/effect_inventory.py
+
       - name: Check package world
         run: ./target/release/prism pkg check-world packages --strict
 
@@ -374,7 +377,7 @@ jobs:
 
       # Ordinary tests/checks must not rewrite committed generated artifacts. The
       # accept/regeneration recipes (`just snap`, `just docs-gen`, `just hash`,
-      # `just tier-accept`, `just bless`) remain explicit review points.
+      # `just bless`) remain explicit review points.
       - name: No surprise generated drift
         run: git diff --exit-code
 
@@ -512,7 +515,7 @@ jobs:
 
       - name: Effect-tier relations (shard ${{ matrix.shard }} of 8)
         if: ${{ matrix.oracle == 'tier' }}
-        run: cargo nextest run --profile ci --test native -E 'test(/tier_parity::(forced_|disabled_erasures|slowest_lowering)/) | test(tier_cross::tiers_match_each_other_on_the_corpus)'
+        run: cargo nextest run --profile ci --test native -E 'test(/tier_parity::(disabled_erasures)/) | test(tier_cross::tiers_match_each_other_on_the_corpus)'
 
       - name: Optimizer relation (shard ${{ matrix.shard }} of 4)
         if: ${{ matrix.oracle == 'optimizer' }}

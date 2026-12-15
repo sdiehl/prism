@@ -89,9 +89,15 @@ pub fn latent(c: &TypedComp, fl: &Latent, out: &mut BTreeSet<MaskOp>) {
         TypedCompKind::Handle {
             body,
             return_body,
+            finally_body,
             ops,
             ..
-        } => handle_escapes(body, return_body.as_deref(), ops, fl, out),
+        } => {
+            handle_escapes(body, return_body.as_deref(), ops, fl, out);
+            if let Some(cleanup) = finally_body {
+                latent(cleanup, fl, out);
+            }
+        }
         TypedCompKind::Mask(ops, body) => {
             let mut inner = BTreeSet::new();
             latent(body, fl, &mut inner);
@@ -178,7 +184,7 @@ pub fn body_escapes(body: &TypedComp, ops: &TypedHandler, fl: &Latent, out: &mut
     }));
 }
 
-pub fn handle_escapes(
+fn handle_escapes(
     body: &TypedComp,
     return_body: Option<&TypedComp>,
     ops: &TypedHandler,

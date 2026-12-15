@@ -6,6 +6,7 @@ use super::super::super::verify::{row_included, union_rows};
 use super::super::abi;
 use super::super::latent;
 use super::super::peel;
+use super::super::walk;
 use super::reify;
 use super::thread::thunk_row;
 use super::thread::Threader;
@@ -58,7 +59,12 @@ fn threads_at_position(declared: &CoreType, plan: &FoldPlan) -> bool {
 /// A thunk position no fused operation reaches, at the row it keeps: every
 /// fused effect is carried as evidence wherever it is performed, so a label
 /// the declared row spells for one is answered by nothing and names nothing.
-pub(super) fn stripped_type(declared: &CoreType, plan: &FoldPlan, env: &VerifyEnv) -> CoreType {
+pub(super) fn stripped_type(
+    declared: &CoreType,
+    plan: &FoldPlan,
+    env: &VerifyEnv,
+    ambient: Option<&EffRow>,
+) -> CoreType {
     let CoreType::Thunk(inner) = declared else {
         return declared.clone();
     };
@@ -66,13 +72,28 @@ pub(super) fn stripped_type(declared: &CoreType, plan: &FoldPlan, env: &VerifyEn
         return declared.clone();
     };
     let row = residual_row(fun.body().effects(), &plan.ops, env);
-    if row == *fun.body().effects() {
+    // A mapper can receive the recursive call itself as a callback. Both
+    // run under the producer's ambient row when the callback captures its
+    // evidence. Other labels stay in the residual row.
+    let params: Vec<_> = fun
+        .params()
+        .iter()
+        .map(|ty| stripped_type(ty, plan, env, ambient))
+        .collect();
+    let row = if row == *fun.body().effects() {
+        row
+    } else {
+        ambient
+            .and_then(|a| union_rows(&row, a).ok())
+            .unwrap_or(row)
+    };
+    if row == *fun.body().effects() && params == fun.params() {
         return declared.clone();
     }
     CoreType::Thunk(Box::new(CompSig::new(
         CoreType::Function(Box::new(CoreFnSig::new(
             fun.quantifiers().to_vec(),
-            fun.params().to_vec(),
+            params,
             CompSig::new(fun.body().result().clone(), row),
         ))),
         inner.effects().clone(),
@@ -115,13 +136,17 @@ pub fn thread_program(
     // sits on both sides of their arrows. The shape is refused here by name
     // rather than at whichever site first reads the payload at the other row.
     for op in &plan.ops {
-        let carrier = env.operation(*op).is_some_and(|sig| {
-            sig.params().iter().any(|param| {
-                widen_stored(param, plan, ids, env).is_ok_and(|widened| widened != *param)
-            })
-        });
-        if carrier {
-            return analysis.decline(format!("`{}`: a carrier payload", op.as_str()));
+        let Some(sig) = env.operation(*op) else {
+            continue;
+        };
+        for param in sig.params() {
+            if let Ok(widened) = widen_stored(param, plan, ids, env) {
+                if widened != *param {
+                    return analysis.decline(format!(
+                        "`{op}` payload expected {param}, storage requires {widened}"
+                    ));
+                }
+            }
         }
     }
     // A value producer with an open declared row names its ambient before
@@ -256,18 +281,11 @@ pub fn thread_program(
             lowered.body().sig().effects(),
             lowered.sig().body().effects(),
         ) {
-            let spell = |row: &EffRow| -> String {
-                row.labels()
-                    .iter()
-                    .map(|label| label.name.to_string())
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            };
             return analysis.decline(format!(
-                "`{}`: a body that keeps an operation the fold answers (body {}; signature {})",
-                f.name().as_str(),
-                spell(lowered.body().sig().effects()),
-                spell(lowered.sig().body().effects())
+                "`{}` body expected a subrow of {}, got {}",
+                f.name(),
+                lowered.sig().body().effects().show(),
+                lowered.body().sig().effects().show()
             ));
         }
         out.push(lowered);
@@ -345,6 +363,7 @@ fn reified_program(
     // its body is rebuilt as cells too, so what that body performs beyond
     // the fused operations is the island's as well.
     let mut handed = HandedThunks {
+        effects: &effects,
         carries: |callee, position| {
             flow.param
                 .get(&callee)
@@ -400,7 +419,7 @@ fn reified_program(
                 row.labels()
                     .into_iter()
                     .any(|label| !declared.contains(&label.name))
-                    && reify::calls_any(f, &extending)
+                    && reify::calls_any(f, &extending, &effects)
             })
             .map(TypedCoreFn::name)
             .collect();
@@ -469,6 +488,8 @@ fn reified_program(
         names: BTreeMap::new(),
         reifying_quantifiers: &reifying,
         reifying: BTreeSet::new(),
+        masks: fns.iter().any(|f| walk::contains_mask(f.body())),
+        cleanups: fns.iter().any(|f| walk::contains_cleanup(f.body())),
         drivers: Vec::new(),
         answer: None,
         quantifiers: Vec::new(),
@@ -540,7 +561,8 @@ fn reified_program(
             ));
             continue;
         }
-        let Some((lowered, mut minted)) = reify::reify_handles(f, &plan.reified, &mut reifier)
+        let Some((lowered, mut minted)) =
+            reify::reify_handles(f, extending.contains(&f.name()), &mut reifier)
         else {
             return analysis.decline(format!(
                 "`{}`: {}",
@@ -550,9 +572,8 @@ fn reified_program(
                     .unwrap_or_else(|| "no reified rewrite".to_string())
             ));
         };
-        // A host that drives the island is called at the island's row
-        // wherever it is called.
-        if !minted.is_empty() {
+        // Call sites must see the widened row through intermediate callers too.
+        if lowered.sig() != f.sig() || !minted.is_empty() {
             widened.insert(lowered.name(), lowered.sig().clone());
         }
         generated.append(&mut minted);
@@ -630,6 +651,7 @@ fn driven_positions(
 /// beyond the fused operations.
 struct HandedThunks<'a, F: Fn(Sym, usize) -> bool> {
     carries: F,
+    effects: &'a BTreeSet<Sym>,
     ops: &'a BTreeSet<Sym>,
     env: &'a VerifyEnv,
     /// Names bound directly to a thunk literal, with the literal's row.
@@ -638,6 +660,19 @@ struct HandedThunks<'a, F: Fn(Sym, usize) -> bool> {
 }
 
 impl<F: Fn(Sym, usize) -> bool> Visit for HandedThunks<'_, F> {
+    // A returned or stored thunk can answer with cells without ever being
+    // passed as a call argument. Its own residual effects belong to the
+    // continuation even when constructing the thunk is pure.
+    fn value(&mut self, value: &TypedValue) -> bool {
+        if let Some(row) = literal_thunk_row(value) {
+            if row.labels().iter().any(|l| self.effects.contains(&l.name)) {
+                let residual = residual_row(row, self.ops, self.env);
+                self.labels.extend(residual.labels().into_iter().cloned());
+            }
+        }
+        true
+    }
+
     fn comp(&mut self, comp: &TypedComp) -> bool {
         match comp.kind() {
             TypedCompKind::Bind(first, binder, _) => {
@@ -782,7 +817,7 @@ fn threaded_signature(
         }
         let declared = widen_buried(declared, plan, ids, env)?;
         param_tys[index] = if carried.is_empty() || !threads_at_position(&declared, plan) {
-            stripped_type(&declared, plan, env)
+            stripped_type(&declared, plan, env, producer.as_ref().map(|p| &p.row))
         } else {
             threaded_thunk_type(
                 &declared,
@@ -804,7 +839,7 @@ fn threaded_signature(
             let declared = widen_buried(f.sig().body().result(), plan, ids, env)?;
             let mut quantifiers = f.sig().quantifiers().to_vec();
             let result = if ret_ops.is_empty() || !threads_at_position(&declared, plan) {
-                stripped_type(&declared, plan, env)
+                stripped_type(&declared, plan, env, None)
             } else if let Some(ambient) = returned_ambient(&declared, &ret_ops, plan, ids, env) {
                 quantifiers.push(CoreQuantifier::Row(ambient));
                 threaded_thunk_type(
@@ -922,7 +957,7 @@ fn thread_function(
         }
         let buried = widen_buried(declared.ty(), plan, ids, env).ok()?;
         let widened = if carried.is_empty() || !threads_at_position(&buried, plan) {
-            stripped_type(&buried, plan, env)
+            stripped_type(&buried, plan, env, producer.as_ref().map(|p| &p.row))
         } else {
             threaded_thunk_type(
                 &buried,

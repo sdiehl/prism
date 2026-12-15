@@ -1,6 +1,6 @@
 [package]
 name = "prism"
-version = "0.25.0"
+version = "0.26.0"
 authors = ["Stephen Diehl <stephen.m.diehl@gmail.com>"]
 categories = ["compilers"]
 default-run = "prism"
@@ -31,7 +31,6 @@ prism-syntax = { path = "crates/prism-syntax" }
 rustyline = { version = "18.0", optional = true }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["unbounded_depth"] }
-serde_stacker = "0.1"
 sha2 = "0.11"
 stacker = "0.1"
 thiserror = "2.0"
@@ -145,6 +144,9 @@ cargo = { level = "warn", priority = -1 }
 # serde's derive); that split is upstream, not something this workspace can pin
 # away, so the one cargo-group lint it trips is decided here for every member.
 multiple_crate_versions = "allow"
+# Clippy 1.100 proposes empty array casts with invalid paths for local
+# element types such as core::cbpv::Comp. Keep the is_empty assertions.
+assert_is_empty = "allow"
 
 # Faster incremental builds and links for the dev/test loop: line-number-only
 # debuginfo (backtraces keep file:line, only debugger variable inspection is
@@ -194,7 +196,7 @@ exclude = ["tools/prismup"]
 resolver = "2"
 
 [workspace.package]
-version = "0.25.0"
+version = "0.26.0"
 authors = ["Stephen Diehl <stephen.m.diehl@gmail.com>"]
 edition = "2021"
 license = "MIT"

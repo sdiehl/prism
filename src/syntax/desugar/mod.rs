@@ -1276,8 +1276,7 @@ pub fn desugar_with_scope(
             let fields = c
                 .fields
                 .as_ref()
-                .map(|fs| fs.iter().map(|(n, _)| n.clone()).collect())
-                .unwrap_or_default();
+                .map_or_default(|fs| fs.iter().map(|(n, _)| n.clone()).collect());
             (c.name.clone(), (c.args.len(), fields))
         })
         .collect();

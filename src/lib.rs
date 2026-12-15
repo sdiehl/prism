@@ -118,7 +118,7 @@ pub(crate) mod wired;
 // native string emitters, which share the range.
 pub use prism_common::{ASCII_PRINTABLE_HI, ASCII_PRINTABLE_LO};
 
-pub use core::{CorePass, EffectStrategy, OptLevel, PassSpec, PipelineError, EFFECT_TIERS};
+pub use core::{CorePass, EffectStrategy, OptLevel, PassSpec, PipelineError};
 pub use docs::{
     accept, preprocess_book, project_expect_files, project_pages, stdlib_expect_files,
     stdlib_modules, stdlib_pages, DocPage, ExpectFile, ExpectReport, Generated, ModuleSource,
@@ -128,24 +128,23 @@ pub use driver::{
     analyze, apply_semantic_patch, check, check_allow_holes_on_in, check_at, check_modules_on,
     check_on, check_on_in, check_validated_on_in, check_with_seed, commit_to_store, core_ir,
     core_ir_full, core_of, debug_on, diff_on, dump, dump_at, dump_on, durable_run_on,
-    effect_strategy_full, effect_strategy_on, effect_warnings_full, example_program,
-    fetch_semantic_patch, impact_semantic_patch, interpret, interpret_at, interpret_deferred_holes,
-    interpret_io_at, interpret_io_on, interpret_io_on_with_args,
-    interpret_io_on_with_args_deferred_holes, interpret_on, module_graph, module_interface,
-    namespace_identity, namespace_layers, namespace_root, observe_run_on,
-    observe_run_on_deferred_holes, off_platform_builtins, public_surface, query_on, rc_balanced,
-    record_on, record_on_with_args, record_run_on, replay_on, replay_run_on, report, report_at,
-    report_on, resume_observed_on, resume_on, shape_digests_of, source_diff_on, source_modules,
-    stdlib_hash, step_ruler_on, store_def_inputs, suspend_at_cut_on, suspend_line_cuts, suspend_on,
-    type_tokens, verify_semantic_patch_behavior, with_custom_prelude, with_prelude, Analysis,
-    BackendOpt, BehaviorCase, BehaviorCaseResult, BehaviorCorpus, BehaviorDivergence,
-    BehaviorReceipt, CheckedModule, CompilerSession, Config, CutReport, CutTarget, DeltaReport,
-    DumpPhase, DurableRun, EvidenceTier, FetchReport, ImpactReport, InterfaceDelta,
-    ModuleCheckReport, ModuleGraph, ModuleGraphNode, ModuleInterface, ModuleInterfaceEntry,
-    ModuleInvalidation, ModuleInvalidationCause, NamespaceIdentity, NamespaceLayers, PatchRefusal,
-    PatchRefusalBody, PatchRefusalSubject, PhaseTally, PublicDef, RecordedRun,
-    RehydratedModuleInterface, Scheduler, SessionStats, StagedPatch, StdlibHash, StepRuler,
-    StepRulerRow, SuspendAtCut, SuspendCut, SuspendResult, TimingSink, UnknownPhase,
+    effect_strategy_full, effect_strategy_on, example_program, fetch_semantic_patch,
+    impact_semantic_patch, interpret, interpret_at, interpret_deferred_holes, interpret_io_at,
+    interpret_io_on, interpret_io_on_with_args, interpret_io_on_with_args_deferred_holes,
+    interpret_on, module_graph, module_interface, namespace_identity, namespace_layers,
+    namespace_root, observe_run_on, observe_run_on_deferred_holes, off_platform_builtins,
+    public_surface, query_on, rc_balanced, record_on, record_on_with_args, record_run_on,
+    replay_on, replay_run_on, report, report_at, report_on, resume_observed_on, resume_on,
+    shape_digests_of, source_diff_on, source_modules, stdlib_hash, step_ruler_on, store_def_inputs,
+    suspend_at_cut_on, suspend_line_cuts, suspend_on, type_tokens, verify_semantic_patch_behavior,
+    with_custom_prelude, with_prelude, Analysis, BackendOpt, BehaviorCase, BehaviorCaseResult,
+    BehaviorCorpus, BehaviorDivergence, BehaviorReceipt, CheckedModule, CompilerSession, Config,
+    CutReport, CutTarget, DeltaReport, DumpPhase, DurableRun, EvidenceTier, FetchReport,
+    ImpactReport, InterfaceDelta, ModuleCheckReport, ModuleGraph, ModuleGraphNode, ModuleInterface,
+    ModuleInterfaceEntry, ModuleInvalidation, ModuleInvalidationCause, NamespaceIdentity,
+    NamespaceLayers, PatchRefusal, PatchRefusalBody, PatchRefusalSubject, PhaseTally, PublicDef,
+    RecordedRun, RehydratedModuleInterface, Scheduler, SessionStats, StagedPatch, StdlibHash,
+    StepRuler, StepRulerRow, SuspendAtCut, SuspendCut, SuspendResult, TimingSink, UnknownPhase,
     MODULE_GRAPH_FORMAT, MODULE_INTERFACE_FORMAT, PATCH_BEHAVIOR_CORPUS_FORMAT,
     PATCH_BEHAVIOR_FORMAT, PATCH_DELTA_FORMAT, PATCH_FETCH_FORMAT, PATCH_IMPACT_FORMAT,
     PATCH_REFUSAL_FORMAT, PATCH_STAGE_FORMAT, STEP_RULER_FORMAT,
@@ -161,7 +160,7 @@ pub use error::{
     typed_hole_fault, Error, ErrorCode, ErrorPhase, HoleBinding, HoleCandidate, HoleReport,
     LexError, ParseError, TypeError, TYPED_HOLE,
 };
-pub use flags::{DynFlags, EffectTier, WarnDupes};
+pub use flags::{DynFlags, WarnDupes};
 pub use lineage::provenance::{Observation, ObservationTrace, OBSERVATION_TRACE_FORMAT};
 pub use prism_syntax::fmt::{format, format_check};
 #[cfg(feature = "project")]

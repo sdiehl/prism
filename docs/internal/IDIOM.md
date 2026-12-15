@@ -22,7 +22,7 @@ The bootstrap libraries were written to be copied from. Each one settles a desig
 - Handlers live at pass edges only. A helper never installs a handler to satisfy itself; it declares its row and lets the caller discharge it. The traversal library is the model: no combinator in `Control.Rewrite` handles, masks, or requires an effect.
 - Every higher-order signature carries the open tail `! {| e}`. One function then serves pure and effectful callers alike; the pure case is the same code at the empty row. Never write a `_pure` and `_eff` pair of the same function.
 - Aborting failure is a `never` op discharged at the edge, not a `Result` threaded through every return type. `Result` belongs at boundaries (file IO, artifact decoding, the public API of a runner), not inside a pass.
-- Prefer tail-resumptive, cell-style handlers (`Control.State`, `Control.Fresh`, `Control.Reader`, `Control.Writer`). They are the cheap tier. Reach for multishot resumption only when the pass genuinely searches.
+- Prefer tail-resumptive, cell-style handlers (`Control.State`, `Control.Fresh`, `Control.Reader`, `Control.Writer`). The compiler can often pass their state directly. Reach for multishot resumption only when the pass genuinely searches.
 - Write the pass against the ops, never against a handler. Swapping the handler swapping the policy (solver strategy, scheduler, trace collection) is the property to preserve.
 - Environment-like context is `Reader`, not a parameter threaded through fifteen signatures. Accumulation is `Writer` or a `State` cell, not an accumulator argument snaking through the recursion.
 
@@ -93,5 +93,5 @@ Each of these is correct Rust idiom faithfully transliterated into the wrong lan
 
 - Every observable order is a pure function of the tree: `kids` order, error encounter order, emission order. Nothing iterates a hash map.
 - Recursion is structural through `kids` wherever the discipline can hold; fuel with a convergence report covers the loops a rewrite creates by feeding its own output back in.
-- The pure/effectful split is also the performance story: the smaller and tighter the stateful region, the better the confinement and the faster the native tier. Read what `tier-explain` says about the checker's own regions instead of guessing, and keep the solver loop's allocations inside the region it names.
+- Keep state local to the part of the pass that needs it. Use `prism dump tier-explain FILE` to find the operations a definition performs or captures. Check `prism dump effect-plan FILE` for a `cells-only` retry before investigating allocation costs.
 - Hot read-only paths follow the stdlib's own convention: `borrow` on parameters that are only inspected, and `@ noalloc` on the small accessors that can honor it (`name_id`, `intern_size` are the models). These are claims the compiler checks, so state them where they hold and nowhere else.

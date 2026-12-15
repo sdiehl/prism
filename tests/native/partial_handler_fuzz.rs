@@ -10,11 +10,10 @@ use std::path::Path;
 use std::{fs, iter};
 
 use indoc::indoc;
-use prism::{default_roots, Config, EffectTier};
+use prism::default_roots;
 
 use crate::support::{check_native_parity, require_cc, TempDir};
 
-const TIERS: &[EffectTier] = &EffectTier::ALL;
 const GENERATED_CASES: usize = 6;
 const SEED: u64 = 0x7061_7274_6961_6c21;
 
@@ -199,19 +198,12 @@ fn generate() -> Vec<Candidate> {
         .collect()
 }
 
-fn forced(tier: EffectTier) -> Config {
-    let mut config = Config::from_env();
-    config.update_flags(|flags| flags.effect_tier = tier);
-    config.update_flags(|flags| flags.compiler_cache = false);
-    config
-}
-
 fn check_candidate(candidate: &Candidate, path: &Path) -> Result<(), String> {
     fs::write(path, candidate.render()).unwrap();
     let roots = default_roots(Path::new("."));
-    for &tier in TIERS {
-        let config = forced(tier);
-        let tag = format!("partial-fuzz-{}", tier.label());
+    for (label, opt) in crate::LEVELS {
+        let config = crate::configured(opt, true);
+        let tag = format!("partial-fuzz-{label}");
         check_native_parity(path, &tag, |full, binary| {
             prism::build_on(full, &roots, binary, &config)
         })?;

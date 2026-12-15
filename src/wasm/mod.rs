@@ -502,13 +502,12 @@ pub fn hash_defs(src: &str) -> String {
     let names_of = |doc: &serde_json::Value| -> Vec<String> {
         doc.get("defs")
             .and_then(Value::as_array)
-            .map(|a| {
+            .map_or_default(|a| {
                 a.iter()
                     .filter_map(|d| d.pointer("/meta/name").and_then(Value::as_str))
                     .map(str::to_owned)
                     .collect()
             })
-            .unwrap_or_default()
     };
     // Names present with only the prelude compiled: everything here is library.
     // The namespace export is over elaborated core, where the prelude expands into
@@ -544,14 +543,13 @@ pub fn hash_defs(src: &str) -> String {
         let mut dep_names: Vec<&str> = d
             .pointer("/anon/deps")
             .and_then(Value::as_array)
-            .map(|a| {
+            .map_or_default(|a| {
                 a.iter()
                     .filter_map(Value::as_str)
                     .filter_map(|h| name_by_hash.get(h).copied())
                     .filter(|n| !prelude.contains(*n))
                     .collect()
-            })
-            .unwrap_or_default();
+            });
         dep_names.sort_unstable();
         dep_names.dedup();
         out.push(serde_json::json!({ "name": name, "hash": short, "deps": dep_names }));

@@ -1,0 +1,8 @@
+effect Ask
+  ask() : Int
+
+fn make() = \() -> let _ = println("inside") in ask()
+
+fn main() =
+  let unused = make()
+  0

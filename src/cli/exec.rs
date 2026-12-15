@@ -121,7 +121,6 @@ fn suspend_at_step(file: &Path, at: usize, out: &Path, cfg: &Config) -> CmdResul
                 bytes.len(),
                 cut_position(&cut)
             );
-            Ok(())
         }
         SuspendResult::Done(exit) => {
             // The budget was past the program's length: it simply ran.
@@ -129,9 +128,9 @@ fn suspend_at_step(file: &Path, at: usize, out: &Path, cfg: &Config) -> CmdResul
             if let Some(code) = exit {
                 process::exit(code);
             }
-            Ok(())
         }
     }
+    Ok(())
 }
 
 // The `--at-call` / `--at-op` arm: pause at a named program point. The report
@@ -157,7 +156,6 @@ fn suspend_at_named(file: &Path, target: &CutTarget, out: &Path, cfg: &Config) -
                 cut_position(&cut)
             );
             eprintln!("  reproduce with `--at {}`", report.equiv_at);
-            Ok(())
         }
         SuspendAtCut::Done(exit) => {
             eprintln!(
@@ -167,9 +165,9 @@ fn suspend_at_named(file: &Path, target: &CutTarget, out: &Path, cfg: &Config) -
             if let Some(code) = exit {
                 process::exit(code);
             }
-            Ok(())
         }
     }
+    Ok(())
 }
 
 // Parse a `NAME[:K]` cut spec into its name and 1-based count (default 1). The

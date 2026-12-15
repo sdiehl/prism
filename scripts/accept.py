@@ -2,7 +2,7 @@
 """Reseat every golden family from one cold run and print a categorized diff.
 
 The family-specific reseat commands (snapshot regeneration, the seam fixtures,
-the tier and cost manifests, the HIR fixtures, the optimizer baseline, the
+the cost manifest, the HIR fixtures, the optimizer baseline, the
 stdlib and package references, the book figures, the Lean fixture manifest)
 each rerun most of the same cold compile work. This task regenerates the
 references, stacks every accept knob onto one cold pass over the
@@ -41,7 +41,6 @@ ACCEPT_KNOBS = (
     "PRISM_ACCEPT_CURSOR_FIXTURES",
     "PRISM_ACCEPT_TEST_FIXTURES",
     "PRISM_ACCEPT_HIR_FIXTURES",
-    "PRISM_ACCEPT_TIER_MANIFEST",
     "PRISM_ACCEPT_COST_MANIFEST",
     "PRISM_ACCEPT_OPTIMIZER_BASELINE",
 )
@@ -181,10 +180,6 @@ FAMILIES: tuple[tuple[str, Callable[[str], bool]], ...] = (
     ("insta snapshots", lambda p: p.startswith("tests/snapshots/")),
     ("HIR fixtures", lambda p: p.startswith("tests/fixtures/hir/")),
     ("seam fixtures", lambda p: p.startswith("tests/fixtures/")),
-    (
-        "tier manifest and ratchet",
-        lambda p: p in ("tests/tier_manifest.txt", "tests/tier_ratchet.txt"),
-    ),
     ("cost manifest", lambda p: p == "tests/cost_manifest.txt"),
     ("optimizer baseline", lambda p: p == "tests/optimizer_baseline.txt"),
     ("stdlib reference", lambda p: p.startswith("docs/src/stdlib/")),

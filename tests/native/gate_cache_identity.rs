@@ -128,5 +128,5 @@ fn artifact_identity_context_carries_scheme_target_and_flags() {
     assert!(context.contains("hash-scheme="));
     assert!(context.contains("target="));
     assert!(context.contains("PRISM_BACKEND_OPT="));
-    assert!(context.contains("PRISM_EFFECT_TIER="));
+    assert!(context.contains("PRISM_THREAD_NONTAIL="));
 }

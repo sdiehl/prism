@@ -202,7 +202,7 @@ fn module_bindings(imports: &[ImportDecl]) -> BTreeMap<String, String> {
             }
             Some(_) => {}
             None => {
-                out.insert(short, path.clone());
+                out.insert(short, path);
             }
         }
     }

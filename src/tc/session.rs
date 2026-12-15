@@ -366,6 +366,7 @@ impl OperationUses {
 // discharge leaves a surplus of, so the tunnelled effect survives on the row
 // itself rather than in a side channel.
 pub(super) struct HandlerFrame {
+    pub(super) exhaustive: bool,
     pub(super) handled: BTreeSet<Sym>,
 }
 

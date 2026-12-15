@@ -358,7 +358,7 @@ impl<'a> Inserter<'a> {
                 .push(Task::RcComp(tail, tail_owned, tail_borrowed));
             return;
         };
-        state.remove_first_contribution(&step.first_refs);
+        state.live.remove_head(step.first_refs.keys());
         let first_owned: Set = state
             .owned
             .iter()
@@ -368,7 +368,7 @@ impl<'a> Inserter<'a> {
         let rest_owned: Set = state
             .owned
             .iter()
-            .filter(|name| state.live.contains_key(*name))
+            .filter(|name| state.live.contains(name))
             .copied()
             .collect();
         let shared = by_name(
@@ -381,9 +381,7 @@ impl<'a> Inserter<'a> {
             state
                 .owned
                 .iter()
-                .filter(|name| {
-                    !step.first_refs.contains_key(*name) && !state.live.contains_key(*name)
-                })
+                .filter(|name| !step.first_refs.contains_key(*name) && !state.live.contains(name))
                 .copied(),
         );
         let first_borrowed = state
@@ -395,7 +393,7 @@ impl<'a> Inserter<'a> {
         let rest_borrowed: Set = state
             .borrowed
             .iter()
-            .filter(|name| state.live.contains_key(*name))
+            .filter(|name| state.live.contains(name))
             .copied()
             .collect();
         let alias = step.binder.name.as_str() != "_"
@@ -453,9 +451,7 @@ impl<'a> Inserter<'a> {
         } else {
             state.owned.insert(name);
         }
-        if step.prev_count > 0 {
-            state.live.insert(name, step.prev_count);
-        }
+        state.live.enter(name, step.prev_count);
         state.levels.push(SpineLevel {
             sig: step.sig,
             binder: step.binder,

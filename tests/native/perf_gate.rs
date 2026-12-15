@@ -15,18 +15,12 @@
 // natively.
 
 use prism::DumpPhase;
-use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::path::Path;
 use std::process::Command;
 use std::{env, fs};
 
 use crate::support::{stat_build_counters, ALLOCATED_BYTES_SUFFIX, ALLOCATED_SUFFIX, ALLOC_STATS};
-
-// Corpus discovery and prelude-prepending source loader, shared with the parity
-// oracles. The tier manifest below records the same program set those gates diff, so
-// it reuses the one definition of "the runnable corpus" rather than rediscovering
-// it. `corpus`/`source` are the two shared support helpers this file leans on.
 
 const PERF_FLAT_VAR_WHILE: &str = include_str!("../cases/perf/flat_var_while.pr");
 const PERF_FLAT_VAR_FOR: &str = include_str!("../cases/perf/flat_var_for.pr");
@@ -40,7 +34,7 @@ const PERF_STACK_CONTINUE_WHILE: &str = include_str!("../cases/perf/stack_contin
 const PERF_STACK_BREAK_WHILE: &str = include_str!("../cases/perf/stack_break_while.pr");
 const PERF_STACK_EARLY_RETURN: &str = include_str!("../cases/perf/stack_early_return.pr");
 const PERF_PARAM_PASSING_STATE: &str = include_str!("../cases/perf/param_passing_state.pr");
-const PERF_DEEP_ABORT: &str = include_str!("../cases/perf/deep_abort.pr");
+const PERF_DEEP_RESUME: &str = include_str!("../cases/perf/deep_resume.pr");
 const PERF_SCHEDULER_YIELD: &str = include_str!("../cases/perf/scheduler_yield.pr");
 const PERF_COMP_MAP_FUSED: &str = include_str!("../cases/perf/comp_map_fused.pr");
 const PERF_COMP_MAP_GUARDED: &str = include_str!("../cases/perf/comp_map_guarded.pr");
@@ -55,7 +49,15 @@ const PERF_BYTES_BODY_DECODE: &str = include_str!("../cases/perf/bytes_body_deco
 const N_PLACEHOLDER: &str = "__N__";
 const PIPELINE_PLACEHOLDER: &str = "__PIPELINE__";
 const RUN_STRATEGY_PLACEHOLDER: &str = "run_strategy";
+// Pin these independently of the corpus drift band. Materializing the
+// immediately unpacked run_state result would cost one extra cell.
+const OPTIC_STATE_CELLS: &[(&str, i64)] = &[
+    ("tests/cases/run/optic_lens.pr", 82),
+    ("tests/cases/run/path_lit.pr", 44),
+];
 const DEEP_EFFECT_CASE: &str = "tests/cases/run/deep_effect_recursion.pr";
+// Frozen allocation count for the loop without a terminal result pair.
+const DEEP_EFFECT_CELLS: i64 = 3;
 const DEEP_EFFECT_ITERATIONS: &str = "100000";
 const SMALL_EFFECT_ITERATIONS: &str = "100";
 
@@ -81,6 +83,15 @@ fn boxed_machine_words_have_a_runtime_allocation_witness() {
 }
 
 #[test]
+fn optic_state_results_skip_the_temporary_pair() {
+    require_cc();
+    for &(case, expected) in OPTIC_STATE_CELLS {
+        let cells = stat(case, ALLOC_STATS, ALLOCATED_SUFFIX).unwrap();
+        assert_eq!(cells, expected, "{case} default lowering");
+    }
+}
+
+#[test]
 fn state_result_pairs_do_not_allocate_per_iteration() {
     require_cc();
     let path = Path::new(env!("CARGO_MANIFEST_DIR")).join(DEEP_EFFECT_CASE);
@@ -95,6 +106,10 @@ fn state_result_pairs_do_not_allocate_per_iteration() {
     )
     .unwrap();
     let large_cells = stat(DEEP_EFFECT_CASE, ALLOC_STATS, ALLOCATED_SUFFIX).unwrap();
+    assert_eq!(
+        large_cells, DEEP_EFFECT_CELLS,
+        "the terminal read returns the state itself"
+    );
     assert_eq!(
         large_cells, small_cells,
         "temporary state/result pairs must not allocate on each loop iteration"
@@ -165,40 +180,6 @@ fn stat_src_o2(full: &str, tag: &str, stat_env: &str, suffix: &str) -> Result<i6
     })
 }
 
-// Like `stat_src`, but pinned to one effect tier, for a gate on a driver only
-// that tier runs.
-fn stat_src_tier(
-    full: &str,
-    tag: &str,
-    stat_env: &str,
-    suffix: &str,
-    tier: prism::EffectTier,
-) -> Result<i64, String> {
-    stat_build(full, tag, stat_env, suffix, |src, bin| {
-        let mut cfg = prism::Config::from_env();
-        cfg.update_flags(|flags| flags.effect_tier = tier);
-        prism::build_on(src, &prism::default_roots(Path::new(".")), bin, &cfg)
-    })
-}
-
-// Like `stat` and `stat_src`, but with the consolidated state route off. The
-// controls below have to reach the free monad for their gate to mean anything,
-// and the route takes a control as readily as the case it controls for: a zero
-// on both sides would pass vacuously.
-fn stat_cascade(case: &str, stat_env: &str, suffix: &str) -> Result<i64, String> {
-    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join(case);
-    let src = fs::read_to_string(&path).map_err(|e| format!("{case}: {e}"))?;
-    stat_src_cascade(&prism::with_prelude(&src), case, stat_env, suffix)
-}
-
-fn stat_src_cascade(full: &str, tag: &str, stat_env: &str, suffix: &str) -> Result<i64, String> {
-    stat_build(full, tag, stat_env, suffix, |src, bin| {
-        let mut cfg = prism::Config::from_env();
-        cfg.update_flags(|flags| flags.consolidate = false);
-        prism::build_on(src, &prism::default_roots(Path::new(".")), bin, &cfg)
-    })
-}
-
 fn stat_build(
     full: &str,
     tag: &str,
@@ -263,12 +244,6 @@ fn effop_fast_path_allocates_nothing() {
 // (`scollect(smap(s, \x -> head))`), not to `scollect` over a first-class
 // effectful for-consumer thunk. The map fuses with the collecting fold, so the
 // pipeline reifies no free-monad eff-op cells: the whole comprehension runs as a
-// loop that allocates only the result list. This checks that the fast path fires,
-// because it is the only lowering that reaches zero eff-op cells; a revert to the
-// thunk form allocates one eff-op cell per element (measured below on the guarded
-// control, which keeps the thunk path). The control also keeps this gate honest:
-// it proves the corpus can reach the free monad here, so the zero above is the
-// fast path at work rather than a comprehension that never reified.
 #[test]
 fn guard_free_comprehension_fuses() {
     require_cc();
@@ -284,38 +259,27 @@ fn guard_free_comprehension_fuses() {
         fused, 0,
         r"a guard-free comprehension allocated {fused} eff-op cell(s); want 0. The fusing `scollect(smap(..))` lowering regressed to the free-monad for-consumer thunk."
     );
-    let guarded = stat_src_cascade(
+    let guarded = stat_src(
         &perf_src_n(PERF_COMP_MAP_GUARDED, n),
         "comp map guarded",
         "PRISM_EFFOP_STATS",
         "eff ops allocated",
     )
     .unwrap_or_else(|e| panic!("{e}"));
-    assert!(
-        guarded > 0,
-        r"the guarded control comprehension allocated no eff-op cells; the gate is vacuous unless the fallback path can reach the free monad (got {guarded})"
+    assert_eq!(
+        guarded, 0,
+        "guarded comprehension allocated operation cells"
     );
 }
 
-// Local monadification: one escaping effectful closure must not drag an
-// unrelated fused pipeline off the fused path. `local_mono_combined.pr` pairs the
-// escaping Log component of `local_mono_escape.pr` with a 99-element fused stream
-// pipeline over a disjoint effect. The pipeline must add zero eff-op cells, so the
-// combined program allocates exactly as many as the escape alone. Before local
-// monadification a single escaping closure flipped the whole program monadic and
-// the pipeline would have allocated one cell per element. This is the definition
-// of done for the locality work.
 #[test]
-fn local_monadification_keeps_pipeline_fused() {
+fn stored_callbacks_keep_pipeline_fused() {
     require_cc();
-    let count = |case| stat_cascade(case, "PRISM_EFFOP_STATS", "eff ops allocated");
+    let count = |case| stat(case, "PRISM_EFFOP_STATS", "eff ops allocated");
     let escape = count("tests/cases/run/local_mono_escape.pr").unwrap_or_else(|e| panic!("{e}"));
     let combined =
         count("tests/cases/run/local_mono_combined.pr").unwrap_or_else(|e| panic!("{e}"));
-    assert!(
-        escape > 0,
-        r"the escaping Log component must itself allocate eff-op cells (got {escape}); the gate would be vacuous otherwise"
-    );
+    assert_eq!(escape, 0, "stored Log callbacks should thread directly");
     assert_eq!(
         combined,
         escape,
@@ -1182,31 +1146,21 @@ fn param_passing_effect_loop_runs_in_constant_stack() {
 // with an O(1)-snoc queue, so `ebind` no longer re-walks the spine; this is the
 // permanent ratchet that checks that in, and would catch its reintroduction (the
 // re-association blowup that made `deep_abort` quadratic and had to be reverted).
-// The default cascade threads this program's abort by value and never runs the
-// driver, so the gate pins the free-monad tier, whose driver is what it measures.
 #[test]
 fn driver_work_is_linear_on_deep_nontail_recursion() {
     require_cc();
-    let prog = |n: i64| perf_src_n(PERF_DEEP_ABORT, n);
+    let prog = |n: i64| perf_src_n(PERF_DEEP_RESUME, n);
     let small = 2000_i64;
     let big = 4 * small;
-    let tier = prism::EffectTier::FreeMonad;
-    let steps_small = stat_src_tier(
+    let steps_small = stat_src(
         &prog(small),
         "drive_small",
         "PRISM_DRIVE_STATS",
         "drive steps",
-        tier,
     )
     .unwrap_or_else(|e| panic!("{e}"));
-    let steps_big = stat_src_tier(
-        &prog(big),
-        "drive_big",
-        "PRISM_DRIVE_STATS",
-        "drive steps",
-        tier,
-    )
-    .unwrap_or_else(|e| panic!("{e}"));
+    let steps_big = stat_src(&prog(big), "drive_big", "PRISM_DRIVE_STATS", "drive steps")
+        .unwrap_or_else(|e| panic!("{e}"));
     // Integer ratio test (no float): linear work quadruples (4x), quadratic ~16x.
     assert!(
         steps_small > 0 && steps_big < 8 * steps_small,
@@ -1303,329 +1257,5 @@ fn guarded_match_fallthrough_is_shared_not_duplicated() {
     assert!(
         s16 < 3 * s8,
         r"guarded-match Core size is super-linear: {s8} bytes at 8 arms, {s16} at 16 (a 2x arm count must stay well under the 3x bound); the fallthrough is being duplicated"
-    );
-}
-
-// ---------------------------------------------------------------------------
-// The tier-hit manifest (committed golden of per-program lowering tier).
-//
-// `tier_parity.rs` proves the cascade is observationally invisible and the
-// ratchets above spot-check bespoke sources, but nothing asserts a real corpus
-// program still HITS its intended tier: an elaborator refactor could defeat every
-// effect-lowering fast path corpus-wide, keep byte-identical output, and pass all
-// those gates as an invisible performance collapse. This manifest is the cheapest
-// enforcement of the north star (the cascade stays a pure cost decision only if
-// someone is watching the cost): it records the lowering tier of every corpus
-// program as a committed golden and fails when one regresses onto a slower tier.
-//
-// The tier is the whole-program strategy the typed cascade computes, surfaced
-// through `prism::effect_strategy_full` (and the `dump tier` phase). A regression
-// (a move to a costlier tier in `EFFECT_TIERS` order) fails loudly and names the
-// functions that lost fusion; an improvement or a corpus change also fails, with
-// instructions to regenerate. Regenerate with `just tier-accept` (or
-// `PRISM_ACCEPT_TIER_MANIFEST=1`), reviewing the diff exactly like a snapshot.
-
-const TIER_MANIFEST: &str = "tests/tier_manifest.txt";
-const TIER_MANIFEST_ACCEPT: &str = "PRISM_ACCEPT_TIER_MANIFEST";
-const TIER_MANIFEST_HEADER: &str = r"# Effect-lowering tier manifest. One `<program>\t<tier>` line per corpus
-# program, sorted. The golden pinned by tests/perf_gate.rs::tier_manifest_holds.
-# A tier moving to a costlier one (see prism::EFFECT_TIERS order) is a silent
-# performance regression and fails CI; regenerate after a reviewed improvement
-# with `just tier-accept`. Do not hand-edit.
-";
-
-// The manifest catches per-program regressions; this separate ratchet bounds the
-// total population on the costliest tier and is reseated downward only.
-const TIER_RATCHET: &str = "tests/tier_ratchet.txt";
-const TIER_RATCHET_HEADER: &str = r"# Aggregate decline ratchet: `<costliest-tier>\t<count>`. The number of corpus
-# programs the cascade floors at the slowest rung. tier_manifest.txt fails one
-# program sliding slower; this fails the sum growing. Pinned by
-# tests/perf_gate.rs::tier_manifest_holds. `just tier-accept` reseats it DOWNWARD
-# only: a fast-path win shrinks it, but a program joining the slowest rung is
-# refused there and must be a reviewed hand-edit. Do not raise it to pass a gate.
-";
-
-// The corpus as `(dir/name.pr label, tier)` rows, sorted by label. The label is
-// the path relative to the crate root, matching the parity oracles' program names.
-fn corpus_tiers() -> Vec<(String, String)> {
-    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let mut rows: Vec<(String, String)> = crate::support::corpus()
-        .into_iter()
-        .map(|path| {
-            let label = crate::support::label_of(&path);
-            let tier = prism::effect_strategy_full(&crate::support::source(&path), root)
-                .unwrap_or_else(|e| panic!("{label}: tier classification failed: {e}"));
-            (label, tier.to_string())
-        })
-        .collect();
-    rows.sort();
-    rows
-}
-
-fn render_manifest(rows: &[(String, String)]) -> String {
-    let mut s = String::from(TIER_MANIFEST_HEADER);
-    for (label, tier) in rows {
-        s.push_str(label);
-        s.push('\t');
-        s.push_str(tier);
-        s.push('\n');
-    }
-    s
-}
-
-fn parse_manifest(text: &str) -> BTreeMap<String, String> {
-    text.lines()
-        .filter(|l| !l.trim_start().starts_with('#') && !l.trim().is_empty())
-        .map(|l| {
-            let (label, tier) = l
-                .split_once('\t')
-                .expect("tier manifest line is `label<TAB>tier`");
-            (label.to_string(), tier.to_string())
-        })
-        .collect()
-}
-
-// The costliest tier's label, read from the one cost order so the ratchet cannot
-// drift from the ladder's own vocabulary (the same source the `rank` closure and
-// the manifest generator use).
-const fn costliest_tier() -> &'static str {
-    prism::EFFECT_TIERS
-        .last()
-        .expect("the effect-tier cost order is non-empty")
-        .label()
-}
-
-// The labels of the corpus rows floored at the costliest tier.
-fn costliest_programs(rows: &[(String, String)]) -> BTreeSet<&str> {
-    let costliest = costliest_tier();
-    rows.iter()
-        .filter(|(_, tier)| tier == costliest)
-        .map(|(label, _)| label.as_str())
-        .collect()
-}
-
-// The committed baseline count, or `None` when the file is absent or unseeded.
-// Keyed by the costliest-tier label so a ladder rename fails closed (the line
-// stops matching) rather than silently comparing against a stale tier's count.
-fn read_ratchet(path: &Path) -> Option<usize> {
-    let text = fs::read_to_string(path).ok()?;
-    let costliest = costliest_tier();
-    text.lines()
-        .filter(|l| !l.trim_start().starts_with('#') && !l.trim().is_empty())
-        .find_map(|l| {
-            let (label, count) = l.split_once('\t')?;
-            (label == costliest).then(|| count.trim().parse().ok())?
-        })
-}
-
-fn render_ratchet(count: usize) -> String {
-    format!("{TIER_RATCHET_HEADER}{}\t{count}\n", costliest_tier())
-}
-
-// Programs floored at the costliest tier now that were not in the prior manifest
-// (an absent prior means every one is new). Names the arrivals when the accept
-// path refuses to raise the ratchet, so the failure points at the exact programs
-// that joined the slowest rung.
-fn newly_costliest(
-    current: &[(String, String)],
-    prior: Option<&BTreeMap<String, String>>,
-) -> Vec<String> {
-    let costliest = costliest_tier();
-    let was_slow =
-        |label: &str| prior.is_some_and(|m| m.get(label).is_some_and(|tier| tier == costliest));
-    current
-        .iter()
-        .filter(|(label, tier)| tier == costliest && !was_slow(label))
-        .map(|(label, _)| label.clone())
-        .collect()
-}
-
-// Refuse to regenerate from a corpus that lost programs to a broken tree.
-//
-// `support::corpus` keeps only programs that interpret successfully, so a tree
-// that does not compile yields a short corpus (an empty one, at the limit) rather than
-// an error. Writing that out would truncate the golden and report success, and
-// the gate would then pass forever against the survivors. Regenerating is exactly
-// when the tree is most likely to be mid-change, so the accept path is the one
-// that has to be suspicious.
-//
-// Corpus membership has two conditions, so leaving it has two innocent
-// explanations and one guilty one. A file that is gone was deleted on purpose. A
-// file still on disk that now reaches a host builtin left because it went
-// off-platform, which is a deliberate change to what the program is. Anything
-// else still on disk stopped interpreting, and dropping it would disarm the gate
-// for it. The classification below fails closed: a source the analysis cannot
-// even read counts as broken.
-fn went_off_platform(root: &Path, path: &Path) -> bool {
-    prism::off_platform_builtins(
-        &crate::support::source(path),
-        &prism::resolve::default_roots(root),
-    )
-    .is_ok_and(|ops| !ops.is_empty())
-}
-
-fn guard_accept(
-    root: &Path,
-    current: &[(String, String)],
-    prior: Option<&BTreeMap<String, String>>,
-) {
-    assert!(
-        !current.is_empty(),
-        "refusing to regenerate {TIER_MANIFEST} from an empty corpus: every program failed to \
-         compile, which truncates the golden and disarms the gate. Fix the tree, then rerun."
-    );
-    let Some(prior) = prior else { return };
-    let live: BTreeSet<&str> = current.iter().map(|(l, _)| l.as_str()).collect();
-    let broken: Vec<&str> = prior
-        .keys()
-        .map(String::as_str)
-        .filter(|label| {
-            let path = root.join(label);
-            !live.contains(label) && path.exists() && !went_off_platform(root, &path)
-        })
-        .collect();
-    assert!(
-        broken.is_empty(),
-        "refusing to regenerate {TIER_MANIFEST}: {} program(s) left the corpus but are still on \
-         disk and still on this platform, so they stopped interpreting rather than being deleted \
-         or moved off-platform. Dropping them would disarm the gate for each. Fix or delete them, \
-         then rerun:\n  {}",
-        broken.len(),
-        broken.join("\n  ")
-    );
-}
-
-#[test]
-fn tier_manifest_holds() {
-    // In release the deep corpus runs on the ordinary libtest worker stack
-    // now that traversals are iterative. Debug frames are several times
-    // release size and overflow that budget at legal depths, so the debug
-    // gate gets the public compiler's 8 MiB main-thread budget instead.
-    let mut builder = std::thread::Builder::new().name("tier-manifest".into());
-    if cfg!(debug_assertions) {
-        builder = builder.stack_size(8 * 1024 * 1024);
-    }
-    let result = builder
-        .spawn(tier_manifest_holds_on_compiler_stack)
-        .expect("spawning tier-manifest compiler stack")
-        .join();
-    if let Err(payload) = result {
-        std::panic::resume_unwind(payload);
-    }
-}
-
-fn tier_manifest_holds_on_compiler_stack() {
-    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let path = root.join(TIER_MANIFEST);
-    let current = corpus_tiers();
-
-    // Accept path: rewrite the golden and pass, the loud INSTA_UPDATE-style
-    // regen a reviewed tier improvement (or corpus change) takes.
-    if env::var_os(TIER_MANIFEST_ACCEPT).is_some() {
-        let prior = fs::read_to_string(&path).map(|t| parse_manifest(&t)).ok();
-        guard_accept(root, &current, prior.as_ref());
-
-        // Reseat the aggregate ratchet, downward only. A grown slowest-rung
-        // population is refused here so the manifest regen cannot silently drag
-        // the sum up: raising it must be a reviewed hand-edit of the ratchet
-        // file. Refuse before writing either golden so a rejection leaves both
-        // committed artifacts untouched and internally consistent.
-        let ratchet_path = root.join(TIER_RATCHET);
-        let now = costliest_programs(&current);
-        if let Some(baseline) = read_ratchet(&ratchet_path) {
-            assert!(
-                now.len() <= baseline,
-                "refusing to reseat {TIER_RATCHET}: the {} population grew {baseline} -> {} \
-                 while regenerating {TIER_MANIFEST}. The ratchet reseats downward only. Restore a \
-                 faster tier for the program(s) that joined the slowest rung, or, if this is a \
-                 reviewed and unavoidable addition, raise {TIER_RATCHET} by hand with \
-                 justification first:\n  {}",
-                costliest_tier(),
-                now.len(),
-                newly_costliest(&current, prior.as_ref()).join("\n  ")
-            );
-        }
-
-        fs::write(&path, render_manifest(&current)).expect("write tier manifest");
-        fs::write(&ratchet_path, render_ratchet(now.len())).expect("write tier ratchet");
-        eprintln!(
-            "tier manifest regenerated: {} programs ({} on {}) -> {}, {}",
-            current.len(),
-            now.len(),
-            costliest_tier(),
-            TIER_MANIFEST,
-            TIER_RATCHET
-        );
-        return;
-    }
-
-    let golden = parse_manifest(&fs::read_to_string(&path).unwrap_or_else(|e| {
-        panic!(
-            "cannot read tier manifest {TIER_MANIFEST} ({e}); regenerate with `just tier-accept`"
-        )
-    }));
-
-    // Cost rank of a tier: its index in the cheapest-first `EFFECT_TIERS`. A move
-    // to a higher rank is the regression this gate exists to catch.
-    let rank = |t: &str| prism::EFFECT_TIERS.iter().position(|x| x.label() == t);
-    let mut regressions: Vec<String> = Vec::new();
-    let mut changes: Vec<String> = Vec::new();
-
-    for (label, tier) in &current {
-        match golden.get(label) {
-            Some(want) if want == tier => {}
-            Some(want) if matches!((rank(want), rank(tier)), (Some(a), Some(b)) if b > a) => {
-                // Name the functions that lost fusion so the failure identifies
-                // the handler to investigate.
-                let culprits =
-                    prism::effect_warnings_full(&crate::support::source(&root.join(label)), root)
-                        .unwrap_or_default();
-                let why = if culprits.is_empty() {
-                    String::new()
-                } else {
-                    format!("\n      lost fusion: {}", culprits.join("; "))
-                };
-                regressions.push(format!(
-                    "  {label}: REGRESSED {want} -> {tier} (costlier tier){why}"
-                ));
-            }
-            Some(want) => changes.push(format!("  {label}: improved {want} -> {tier}")),
-            None => changes.push(format!("  {label}: new program at tier {tier}")),
-        }
-    }
-    for label in golden.keys() {
-        if !current.iter().any(|(l, _)| l == label) {
-            changes.push(format!("  {label}: was in golden, no longer in corpus"));
-        }
-    }
-
-    assert!(
-        regressions.is_empty(),
-        r"effect-lowering tier regressed for {} program(s) (a silent performance collapse; investigate the fast-path matcher before regenerating):
-{}",
-        regressions.len(),
-        regressions.join("\n")
-    );
-    assert!(
-        changes.is_empty(),
-        r"tier manifest is stale for {} program(s); review these (each is an improvement or a corpus change, not a regression) and regenerate with `just tier-accept`:
-{}",
-        changes.len(),
-        changes.join("\n")
-    );
-
-    // The costliest-tier population may not exceed its committed baseline.
-    let baseline = read_ratchet(&root.join(TIER_RATCHET)).unwrap_or_else(|| {
-        panic!("cannot read the aggregate tier ratchet {TIER_RATCHET}; seat it with `just tier-accept`")
-    });
-    let now = costliest_programs(&current);
-    assert!(
-        now.len() <= baseline,
-        r"the {} population is {}, over the ratchet baseline {baseline}: the sum on the slowest rung grew even though no single program regressed. Find the fast path that stopped firing, or, for a reviewed change, regenerate with `just tier-accept` (which reseats the ratchet downward only). Programs on {}:
-  {}",
-        costliest_tier(),
-        now.len(),
-        costliest_tier(),
-        now.into_iter().collect::<Vec<_>>().join("\n  ")
     );
 }

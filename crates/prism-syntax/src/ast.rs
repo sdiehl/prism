@@ -1253,13 +1253,25 @@ pub trait Phase: Sized + 'static {
 }
 
 #[derive(Clone, Debug)]
+#[expect(
+    clippy::empty_enums,
+    reason = "the type must be distinct and uninhabited"
+)]
 pub enum Surface {}
 #[derive(Clone, Debug)]
+#[expect(
+    clippy::empty_enums,
+    reason = "the type must be distinct and uninhabited"
+)]
 pub enum Core {}
 
 // Uninhabited: a `Never` value cannot exist, so an `Expr<Core>::Sugar(Never)`
 // cannot be constructed and an empty `match` over it is exhaustive.
 #[derive(Clone, Debug)]
+#[expect(
+    clippy::empty_enums,
+    reason = "the type must be distinct and uninhabited"
+)]
 pub enum Never {}
 
 impl Phase for Surface {

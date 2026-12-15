@@ -1,0 +1,22 @@
+effect Log
+  log(Int) : Int
+
+fn weight(x) = x * 3
+
+fn apply_one(f) = f()
+
+fn run_pair(pair, acc) =
+  match pair of
+    (f, g) => acc + apply_one(f) + apply_one(g)
+
+fn logged() =
+  let pair = (\() -> log(weight(1)), \() -> log(weight(2)))
+  handle run_pair(pair, 0) with
+    log(n) resume k => k(n)
+    return r => r
+
+fn square(n) = n * n
+
+fn main() =
+  println(weight(srange(1, 100).smap(square).ssum()))
+  println(logged())

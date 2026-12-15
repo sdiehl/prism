@@ -390,16 +390,13 @@ fn synthesize_hole(
     };
     let map = SourceMap::new(source);
     let entry = parse_unit(map.user()).ok();
-    let preferred = entry
-        .as_ref()
-        .map(|entry| {
-            entry
-                .fns
-                .iter()
-                .map(|decl| decl.name.clone())
-                .collect::<BTreeSet<_>>()
-        })
-        .unwrap_or_default();
+    let preferred = entry.as_ref().map_or_default(|entry| {
+        entry
+            .fns
+            .iter()
+            .map(|decl| decl.name.clone())
+            .collect::<BTreeSet<_>>()
+    });
     let user_start = hole.start.saturating_sub(map.prelude_len());
     let enclosing = entry.as_ref().and_then(|entry| {
         entry

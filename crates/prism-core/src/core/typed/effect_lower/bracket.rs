@@ -2,7 +2,7 @@
 //!
 //! A handler with no operation clauses and no `finally` clause catches nothing
 //! and owes nothing on exit, so it is `x <- body; return(x)` wherever it sits;
-//! [`sequence_transparent`] rewrites every one so, before any rung sees it.
+//! [`sequence_transparent`] performs this rewrite during preparation.
 //!
 //! A handler with no operation clauses and a `finally` clause is a bracket: it
 //! catches nothing, so it is left either through its `return` clause or by an
@@ -63,8 +63,8 @@ impl Rewrite for Transparent {
 }
 
 /// The program with every pure bracket sequenced, when that leaves it with no
-/// raw effect; `None` keeps the program as written for the rungs that honour
-/// the clause with an operation in flight.
+/// raw effect. Otherwise the handler must stay installed while an operation
+/// is in flight.
 #[must_use]
 pub(super) fn sequence_pure(fns: &[TypedCoreFn]) -> Option<Vec<TypedCoreFn>> {
     let mut sequencer = Sequencer {

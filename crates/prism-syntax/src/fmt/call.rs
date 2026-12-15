@@ -8,7 +8,7 @@ pub(super) const fn is_with_call(args: &[S<Expr>]) -> bool {
 }
 
 // A `Marker::Try` call head restores `e?`: the receiver is its single argument.
-fn try_recv<'a>(f: &S<Expr>, args: &'a [S<Expr>]) -> Option<&'a S<Expr>> {
+const fn try_recv<'a>(f: &S<Expr>, args: &'a [S<Expr>]) -> Option<&'a S<Expr>> {
     match (&f.node, args) {
         (Expr::Marker(Marker::Try), [recv]) => Some(recv),
         _ => None,

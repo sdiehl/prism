@@ -477,8 +477,7 @@ pub(super) fn str_builtin(b: Builtin, vals: &[Rv], args: &[String]) -> Result<Rv
             u32::try_from(*cp)
                 .ok()
                 .and_then(char::from_u32)
-                .map(|c| c.to_string())
-                .unwrap_or_default(),
+                .map_or_default(|c| c.to_string()),
         )),
         (B::ParseInt, [Rv::Str(s)]) => Ok(big_of_str(s).map_or_else(
             || Rv::Data("None".into(), Vec::new().into()),
@@ -830,11 +829,8 @@ pub(super) fn str_builtin(b: Builtin, vals: &[Rv], args: &[String]) -> Result<Rv
         (B::DriveEnter | B::DriveLeave, _) => {
             Err("stack-budget hooks are native-only and have no interpreter form".into())
         }
-        // The type-aligned continuation queue the free-monad lowerings thread
-        // through `ebind`/`qApply`. The interpreter never emits these (it runs
-        // pre-lowering Core), but the lowered-Core observation harness replays
-        // every forced tier's output, so the queue must evaluate here with the
-        // exact semantics of the native cells.
+        // Only the lowered-Core observer sees the continuation queue used
+        // by ebind and qApply. It must agree with the native runtime.
         (B::TaqSnoc, [q, arrow]) => Ok(taq_snoc(q, arrow)),
         (B::TaqConcat, [q1, q2]) => Ok(taq_concat(q1, q2)),
         (B::TaqUncons, [q]) => taq_uncons(q),

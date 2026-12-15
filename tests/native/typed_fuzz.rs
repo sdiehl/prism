@@ -2,7 +2,7 @@
 //!
 //! Every generated program is well-typed by construction (see `support::fuzzgen`),
 //! so a build failure here is a generator bug and a trace divergence is a compiler
-//! bug. Each program is compiled and run under every effect-lowering tier and its
+//! bug. Each program is compiled and run at every optimization level and its
 //! observation trace diffed against the interpreter oracle; a divergence is greedily
 //! shrunk to a minimal reproducer ready to promote into the permanent corpus.
 //!
@@ -12,12 +12,11 @@
 use std::fs;
 use std::path::Path;
 
-use prism::{default_roots, Config, EffectTier};
+use prism::default_roots;
 
 use crate::support::fuzzgen::{generate, generate_arena, shrink, Program};
 use crate::support::{check_native_parity, require_cc, TempDir};
 
-const TIERS: &[EffectTier] = &EffectTier::ALL;
 const GENERATED_CASES: usize = 12;
 const SEED: u64 = 0x7479_7065_645f_667a;
 const ARENA_CASES: usize = 8;
@@ -28,20 +27,13 @@ const ARENA_SEED: u64 = 0x6172_656e_615f_667a;
 const FAMILY: &str = "typed-fuzz";
 const ARENA_FAMILY: &str = "typed-fuzz-arena";
 
-fn forced(tier: EffectTier) -> Config {
-    let mut config = Config::from_env();
-    config.update_flags(|flags| flags.effect_tier = tier);
-    config.update_flags(|flags| flags.compiler_cache = false);
-    config
-}
-
 // The failure reason if `program` diverges on any tier, `None` if all agree.
 fn divergence(family: &str, program: &Program, path: &Path) -> Option<String> {
     fs::write(path, program.render()).unwrap();
     let roots = default_roots(Path::new("."));
-    for &tier in TIERS {
-        let config = forced(tier);
-        let tag = format!("{family}-{}", tier.label());
+    for (label, opt) in crate::LEVELS {
+        let config = crate::configured(opt, true);
+        let tag = format!("{family}-{label}");
         if let Err(reason) = check_native_parity(path, &tag, |full, binary| {
             prism::build_on(full, &roots, binary, &config)
         }) {

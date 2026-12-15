@@ -1202,6 +1202,65 @@ fn polymorphic_function_subtyping_is_alpha_invariant() {
 }
 
 #[test]
+fn nested_evidence_parameters_compare_bound_names_without_capturing_outer_types() {
+    let outer = Sym::new("outer");
+    let inner = Sym::new("inner");
+    let renamed = Sym::new("renamed");
+    let evidence = |binder, result, effects| {
+        let clause = CoreType::Function(Box::new(CoreFnSig::new(
+            vec![CoreQuantifier::Type(binder)],
+            vec![source(Type::Var(binder))],
+            CompSig::new(source(Type::Var(result)), effects),
+        )));
+        CoreType::Function(Box::new(CoreFnSig::new(
+            vec![CoreQuantifier::Type(outer)],
+            vec![CoreType::Thunk(Box::new(pure(clause)))],
+            pure(source(Type::Var(outer))),
+        )))
+    };
+    let original = evidence(inner, inner, EffRow::Empty);
+    let equivalent = evidence(renamed, renamed, EffRow::Empty);
+    assert!(core_subtype(&original, &equivalent));
+    assert!(core_subtype(&equivalent, &original));
+    assert!(core_type_eq(&original, &equivalent));
+
+    // The second signature returns the enclosing type instead of the
+    // clause's own type. Both quantifiers occupy index zero in their scope.
+    let captured = evidence(renamed, outer, EffRow::Empty);
+    assert!(!core_type_eq(&original, &captured));
+    assert!(!core_subtype(&original, &captured));
+    assert!(!core_subtype(&captured, &original));
+
+    let io = EffRow::canonical([Label::bare("IO")], EffRow::Empty);
+    let effectful = evidence(renamed, renamed, io);
+    assert!(!core_subtype(&original, &effectful));
+    assert!(!core_subtype(&effectful, &original));
+}
+
+#[test]
+fn returned_functions_distinguish_inner_and_outer_rows() {
+    let outer = Sym::new("outer");
+    let nested = |inner, row| {
+        let result = CoreType::Function(Box::new(CoreFnSig::new(
+            vec![CoreQuantifier::Row(inner)],
+            Vec::new(),
+            CompSig::new(source(Type::Unit), EffRow::Var(row)),
+        )));
+        CoreType::Function(Box::new(CoreFnSig::new(
+            vec![CoreQuantifier::Row(outer)],
+            Vec::new(),
+            pure(result),
+        )))
+    };
+    let inner = Sym::new("inner");
+    let renamed = Sym::new("renamed");
+    let local = nested(inner, inner);
+    assert!(core_subtype(&local, &nested(renamed, renamed)));
+    assert!(!core_subtype(&local, &nested(renamed, outer)));
+    assert!(!core_type_eq(&local, &nested(renamed, outer)));
+}
+
+#[test]
 fn a_stored_scheme_equals_its_capture_avoiding_rename() {
     let e = Sym::new("e");
     let renamed = Sym::from(prism_syntax::names::typed_quantifier("e", 0));

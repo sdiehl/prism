@@ -1,12 +1,10 @@
 #!/usr/bin/env python3
 """Select the sentinel corpus: the small program set covering every recorded axis.
 
-The committed manifests already classify the whole runnable corpus: the tier
-manifest records each program's effect-lowering tier, the strategy snapshot
-records each effectful program's lowering strategy, and the cost manifest
-records interpreter-step and native-cell magnitudes. This task reads those
-three, adds the effect names each program's source spells (row annotations and
-effect declarations), and greedily picks the fewest programs that cover every
+The cost manifest defines corpus membership and resource magnitudes. The
+effect inventory records the lowering selected for each program. This task
+combines those facts with effect names from row annotations and
+effect declarations and greedily picks the fewest programs that cover every
 observed feature, padding with the costliest programs per tier up to the
 target size. The result, tests/sentinel_corpus.txt, is the local fast gate's
 corpus; the full matrix stays on CI.
@@ -22,11 +20,8 @@ import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-TIER_MANIFEST = ROOT / "tests" / "tier_manifest.txt"
+INVENTORY = ROOT / "tests" / "effect_inventory.tsv"
 COST_MANIFEST = ROOT / "tests" / "cost_manifest.txt"
-STRATEGY_SNAPSHOT = (
-    ROOT / "tests" / "snapshots" / "snapshots__effect_strategy_manifest.snap"
-)
 SENTINEL_LIST = ROOT / "tests" / "sentinel_corpus.txt"
 
 TARGET_SIZE = 60
@@ -54,14 +49,6 @@ def manifest_rows(path: Path) -> list[list[str]]:
     return rows
 
 
-def strategy_rows() -> dict[str, str]:
-    rows = {}
-    for line in STRATEGY_SNAPSHOT.read_text().splitlines():
-        label, separator, strategy = line.partition(": ")
-        if separator and label.endswith(".pr"):
-            rows[label] = strategy
-    return rows
-
 
 def effect_features(label: str) -> set[str]:
     source = (ROOT / label).read_text()
@@ -80,23 +67,17 @@ def magnitude(count: str) -> str:
 
 def program_features() -> tuple[dict[str, set[str]], dict[str, int]]:
     """Feature set and interpreter-step count per corpus program."""
-    tiers = {row[0]: row[1] for row in manifest_rows(TIER_MANIFEST)}
+    strategies = {row[0]: row[2] for row in manifest_rows(INVENTORY)}
     costs = {row[0]: (row[1], row[2]) for row in manifest_rows(COST_MANIFEST)}
-    strategies = strategy_rows()
     features: dict[str, set[str]] = {}
     steps: dict[str, int] = {}
-    for label, tier in sorted(tiers.items()):
-        found = {f"tier:{tier}"}
-        if label in strategies:
-            found.add(f"strategy:{strategies[label]}")
-        if label in costs:
-            step_count, cell_count = costs[label]
-            found.add(f"steps:{magnitude(step_count)}")
-            found.add(f"cells:{magnitude(cell_count)}")
-            steps[label] = int(step_count)
+    for label, (step_count, cell_count) in sorted(costs.items()):
+        found = {f"tier:{strategies[label]}"}
+        found.add(f"steps:{magnitude(step_count)}")
+        found.add(f"cells:{magnitude(cell_count)}")
+        steps[label] = int(step_count)
         found |= effect_features(label)
         features[label] = found
-        steps.setdefault(label, 0)
     return features, steps
 
 

@@ -27,7 +27,7 @@ pub use cbpv::{
 };
 pub use effect_analysis::latent_ops;
 pub use effect_check::residual_effects;
-pub use effects::{EffectStrategy, OpGrades, EFFECT_TIERS};
+pub use effects::{EffectStrategy, OpGrades};
 pub use fbip::{
     balanced, bounded_stack_annots, callable_requirements, check_alloc, check_bounded_stack,
     check_callable_flow, check_linear, fip_annots, insert_rc, linear_annots, replayable_annots,

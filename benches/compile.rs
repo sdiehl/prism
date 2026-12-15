@@ -6,6 +6,7 @@
 //! revisions, so add programs deliberately and keep each label's meaning stable.
 
 use criterion::{criterion_group, criterion_main, BatchSize, BenchmarkId, Criterion};
+use std::fmt::Write as _;
 use std::hint::black_box;
 
 // (label, source), chosen to span distinct front-end costs: tail recursion,
@@ -87,5 +88,34 @@ fn query_compile(c: &mut Criterion) {
     group.finish();
 }
 
-criterion_group!(benches, compile, query_compile);
+// Exercise the same ownership validation as a user-facing check. A plain
+// check_on_in stops after typechecking and never visits these bind chains.
+const BIND_COUNTS: &[usize] = &[10, 400, 800, 1_000];
+
+fn validated_bindings(c: &mut Criterion) {
+    let roots = [prism::Root::Embedded(prism::stdlib::STDLIB)];
+    let mut group = c.benchmark_group("validated_bindings");
+    for &count in BIND_COUNTS {
+        let mut program = String::from("fn main() =\n  let x0 = 0\n");
+        for i in 1..count {
+            writeln!(program, "  let x{i} = x{} + 1", i - 1).unwrap();
+        }
+        writeln!(program, "  x{}", count - 1).unwrap();
+        let source = prism::with_prelude(&program);
+        let check = |cfg: &prism::Config| {
+            prism::check_validated_on_in(black_box(&source), &roots, cfg).expect("validated check")
+        };
+        let warm = session_config();
+        check(&warm);
+        group.bench_function(BenchmarkId::new("cold", count), |b| {
+            b.iter_batched(session_config, |cfg| check(&cfg), BatchSize::SmallInput);
+        });
+        group.bench_function(BenchmarkId::new("warm", count), |b| {
+            b.iter(|| check(&warm));
+        });
+    }
+    group.finish();
+}
+
+criterion_group!(benches, compile, query_compile, validated_bindings);
 criterion_main!(benches);

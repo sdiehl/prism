@@ -1,26 +1,7 @@
-//! Whole-corpus effect-tier equivalence gate.
-//!
-//! Tier selection is a cost choice, so every position must produce the same
-//! canonical observation trace. Each forceable `EffectTier` floors the cascade
-//! at one rung; the cascade still falls back to costlier rungs, and the
-//! whole-program monad is legal for every program, so every position lowers
-//! every runnable corpus program with no skip logic. Two unforced positions sit
-//! above the forced ladder: the default compiler, which offers the consolidated
-//! state route the whole program before any rung is asked, and the cascade
-//! behind it with that route off, which asks the state rung the narrower
-//! question the rung fixtures were written against. Diffing every floor against
-//! both covers the ladder and the route that reaches past it. An additional
-//! position explicitly enables continuation reification inside the consolidated
-//! route, so its semantics are checked even while that option defaults off.
-//!
-//! This proves lowered-Core semantic equivalence at interpreter cost, which is
-//! what lets it sweep the whole corpus and a generated corpus. The native tier
-//! gates (tier parity, tier cross, tier handler parity) independently prove
-//! that the backend implements each tier's Core correctly and leak-free; they
-//! stay authoritative for native behavior and this gate does not replace them.
+//! Compare observation traces of lowered Core at every optimization level.
 //!
 //! The representative sample is the fast semantic path, the early-exit
-//! discovery keeps every adjacent pair of positions engaged, and the
+//! discovery keeps each optimization comparison engaged, and the
 //! whole-corpus relation partitions by source across the CI exact-cover
 //! matrix. The generated sweep points the deterministic program generator at
 //! the same relation and greedily shrinks any divergence to a minimal
@@ -33,8 +14,8 @@ use std::sync::Mutex;
 
 use prism::core::traverse::{Rewrite, Visit};
 use prism::core::{Comp, Core, Value};
-use prism::driver::ArtifactField;
-use prism::{default_roots, Config, EffectTier, Observation, ObservationTrace};
+
+use prism::{default_roots, Config, Observation, ObservationTrace, OptLevel};
 
 use crate::support::fuzzgen::{generate, generate_arena, shrink, Program, ProgramFamily};
 use crate::support::{
@@ -42,27 +23,18 @@ use crate::support::{
     runnable_corpus_source, sharded_corpus, source,
 };
 
-/// The tier axis only exists after effect lowering, so engagement scans dump
-/// this phase alone: pre-lowering Core is tier-independent by construction.
+/// Compare the actual lowered terms to ensure the configurations differ.
 const ENGAGEMENT_PHASE: DumpPhase = DumpPhase::Lowered;
 
-/// Adjacent positions on the forced ladder, plus default versus reification.
-/// Each pair must change lowered Core somewhere in the corpus, otherwise the
-/// sweep between those positions is vacuous.
-const COMPARISON_PAIRS: [(usize, usize); 6] = [(0, 1), (1, 2), (2, 3), (3, 4), (4, 5), (0, 6)];
+const COMPARISON_PAIRS: [(usize, usize); 2] = [(0, 1), (0, 2)];
+const ACTIVITY_LABELS: [&str; 2] = ["O1 versus O0", "O1 versus O2"];
 
-const ACTIVITY_LABELS: [&str; 6] = [
-    "default versus cascade",
-    "cascade versus state-fusion",
-    "state-fusion versus local-partial",
-    "local-partial versus selective-free-monad",
-    "selective-free-monad versus whole-program-free-monad",
-    "default versus reified continuations",
-];
-
-/// Committed programs whose effect plans are known to move under forcing; they
+/// Committed programs with handlers that exercise different lowering choices; they
 /// keep the sample and the whole-corpus extension non-vacuous.
 const FIXTURE_CASES: &[&str] = &[
+    "tests/fixtures/tier_cross/masked_ask.pr",
+    "tests/fixtures/tier_cross/masked_state.pr",
+    "tests/fixtures/tier_cross/masked_resume.pr",
     "tests/fixtures/tier_cross/thunk_param.pr",
     "tests/fixtures/tier_cross/convention_split_map.pr",
     "tests/fixtures/tier_cross/convention_split_map_unrolled.pr",
@@ -81,11 +53,8 @@ const SHARED_WORK_CASES: &[(&str, usize)] = &[
 /// The prefix every shared-work announcement starts with.
 const SHARED_MARK: &str = "shared";
 
-/// Corpus programs scanned first by the engagement discovery, one per rung the
-/// blind alphabetical order reaches late. The local-partial rung in particular
-/// is chosen by exactly one corpus program, so without seeding it the scan
-/// walks most of the corpus (one lowering per position, per case) before the
-/// local-partial/selective pair can engage.
+/// Start with programs where optimization changes lowered Core so the
+/// engagement check can find witnesses without scanning the whole corpus.
 const ENGAGEMENT_SEED_CASES: &[&str] = &[
     "examples/accum.pr",
     "examples/eff_state.pr",
@@ -101,48 +70,27 @@ struct Variant {
 }
 
 impl Variant {
-    fn tier(tier: EffectTier) -> Self {
-        Self::with(tier.label(), tier, true)
+    fn baseline() -> Self {
+        Self::with("O1", OptLevel::O1)
     }
 
-    /// The unforced cascade with the consolidated state route off. The route is
-    /// offered the whole program before any rung is asked, so without this
-    /// position the unforced compiler and forced state-fusion lower every
-    /// effectful program alike and the first pair measures nothing.
-    fn cascade() -> Self {
-        Self::with("cascade", EffectTier::Auto, false)
-    }
-
-    fn reified() -> Self {
-        let mut variant = Self::with(ArtifactField::Reify.label(), EffectTier::Auto, true);
-        variant.config.update_flags(|flags| flags.reify = true);
-        variant
-    }
-
-    fn with(label: &'static str, tier: EffectTier, consolidate: bool) -> Self {
+    fn with(label: &'static str, opt_level: OptLevel) -> Self {
         let mut config = Config::default();
-        config.update_flags(|flags| flags.effect_tier = tier);
-        config.update_flags(|flags| flags.consolidate = consolidate);
-        config.update_flags(|flags| flags.reify = false);
-        config.update_flags(|flags| flags.compiler_cache = false);
-        config.update_flags(|flags| flags.quiet = true);
+        config.update_flags(|flags| {
+            flags.opt_level = opt_level;
+            flags.compiler_cache = false;
+            flags.quiet = true;
+        });
         Self { label, config }
     }
 }
 
-/// The unforced default first, then the cascade behind it, then the forced
-/// rungs. Every position must agree observation for observation, and adjacent
-/// ones must differ in lowered Core somewhere.
 fn variants() -> Vec<Variant> {
-    let mut all = vec![Variant::tier(EffectTier::Auto), Variant::cascade()];
-    all.extend(
-        EffectTier::ALL
-            .into_iter()
-            .filter(|tier| *tier != EffectTier::Auto)
-            .map(Variant::tier),
-    );
-    all.push(Variant::reified());
-    all
+    vec![
+        Variant::baseline(),
+        Variant::with("O0", OptLevel::O0),
+        Variant::with("O2", OptLevel::O2),
+    ]
 }
 
 fn record_lowered_activity(lowered: &[&str], activity: &[AtomicUsize]) {
@@ -256,6 +204,9 @@ fn tier_equivalence_representative_sample() {
         "examples/effectful_traverse.pr",
         "examples/imperative.pr",
         "tests/cases/run/local_mono_multishot.pr",
+        "tests/fixtures/tier_cross/masked_ask.pr",
+        "tests/fixtures/tier_cross/masked_state.pr",
+        "tests/fixtures/tier_cross/masked_resume.pr",
         "tests/fixtures/tier_cross/thunk_param.pr",
         "tests/fixtures/tier_cross/convention_split_map.pr",
     ]
@@ -277,7 +228,7 @@ fn reified_drive_brackets_observe_like_the_interpreter() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
     let roots = default_roots(Path::new("."));
     let full = source(&root.join("examples/delim.pr"));
-    let reified = Variant::reified();
+    let reified = Variant::baseline();
 
     let (trace, lowered) = prism::driver::observe_lowered_run_on(&full, &roots, &reified.config)
         .expect("delim.pr lowers under reified continuations");
@@ -326,7 +277,7 @@ fn reified_drive_brackets_observe_like_the_interpreter() {
 
 // Keep engagement independent of the exact-cover CI split: isolated shard
 // processes cannot add their counters together. This scan stops as soon as
-// every adjacent pair of positions has changed lowered Core somewhere and
+// each optimization comparison has changed lowered Core somewhere and
 // performs no evaluation, so it retains the anti-vacuity contract without
 // recreating the heavyweight sweep.
 #[test]
@@ -386,11 +337,8 @@ fn tier_configurations_have_identical_observation_traces() {
     run_cases(&cases, !corpus_is_sharded());
 }
 
-// The generated sweep: the deterministic program generator aimed at the tier
-// relation. The generated fragment concentrates on handler shapes (full,
-// partial, nested resumption arms) and arena regions, which is where the
-// cascade's rungs actually disagree in structure, and any divergence shrinks
-// greedily to a minimal reproducer before the test fails.
+// Compare optimized handler and arena programs and shrink disagreements
+// before reporting the failure.
 
 const FUZZ_SEED: u64 = 0x7469_6572_5f66_757a;
 const DEFAULT_FUZZ_CASES: usize = 128;

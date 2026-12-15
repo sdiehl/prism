@@ -1,0 +1,22 @@
+effect Ask
+  ask(Int) : Int
+
+fn first(xs) =
+  match xs of
+    [] => 0
+    x :: _ => x
+
+fn walk(n : Int, acc) : Int ! {Ask} =
+  if n == 0 then
+    ask(length(acc))
+  else
+    let cell = Cons(n, acc)
+    let r = walk(n - 1, cell)
+    r + first(cell)
+
+fn deep_ask(n : Int) =
+  handle walk(n, Nil) with
+    ask(code) resume k => k(code) + k(0)
+    return r => r
+
+fn main() = println(deep_ask(__N__))

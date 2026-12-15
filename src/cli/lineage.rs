@@ -212,8 +212,8 @@ fn surface_definition_diff(
         let old_defs = surface_definitions(&old)?;
         let new_defs = surface_definitions(&new)?;
         for (bare, name) in &names {
-            let old_def = old_defs.get(bare).map(String::as_str).unwrap_or_default();
-            let new_def = new_defs.get(bare).map(String::as_str).unwrap_or_default();
+            let old_def = old_defs.get(bare).map_or_default(String::as_str);
+            let new_def = new_defs.get(bare).map_or_default(String::as_str);
             if old_def.is_empty() && new_def.is_empty() {
                 continue;
             }

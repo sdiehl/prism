@@ -64,8 +64,7 @@ use super::{
 
 /// Format tag shared by all three usage-summary projections (`usage-summary`,
 /// `usage-summary-md`, `usage-summary-json`). It heads each rendering and versions
-/// the columns, so a package can commit any projection the way the tier manifest is
-/// committed and a reader can tell which layout it is parsing.
+/// the columns so readers can identify the layout.
 const USAGE_SUMMARY_FORMAT: FormatTag = FormatTag::new("prism-usage-summary-v1");
 // The canonical cell tokens the usage summary reports for a definition, shared by
 // every projection so the three can never disagree. `noalloc`/`discipline` come
@@ -661,27 +660,11 @@ pub fn dump_on(phase: DumpPhase, src: &str, roots: &[Root], cfg: &Config) -> Res
             let (_, lowered, _, _) = lowered_core(src, roots, cfg)?;
             Ok(pp_core_pretty(&lowered))
         }
-        // The effect-lowering tier this program's handlers lower to (`pure`,
-        // `state-fusion`, `local-partial`, `selective-free-monad`,
-        // `whole-program-free-monad`). A pure cost classification, never
-        // observable in output; `tests/perf_gate.rs` pins it per corpus program
-        // so a silent fusion-to-free-monad collapse surfaces as a reviewable diff.
         DumpPhase::Tier => {
-            let (strategy, _) = typed_effect_facts(src, roots, cfg)?;
+            let strategy = typed_effect_facts(src, roots, cfg)?;
             Ok(format!("{strategy}\n"))
         }
-        // The facts behind that tier: for each function of the prepared
-        // program, the operations it can perform (over calls and over the
-        // thunks that flow into it), which functions still perform an
-        // operation, which let an effectful thunk escape untrackably, and
-        // which capture one in a first-class closure. One artifact per
-        // program, so a rung is read off the analysis the cascade consulted
-        // rather than inferred from which passes fired.
         DumpPhase::EffectPlan => typed_effect_plan(src, roots, cfg),
-        // The same facts as prose: one sentence per region naming the rung it
-        // lowered to and the recorded fact that put it there, so a tier nobody
-        // expected is read back to its cause without decoding the plan's rows.
-        // A rendering of the plan above, deciding nothing of its own.
         DumpPhase::TierExplain => typed_tier_explain(src, roots, cfg),
         // Closure-capture facts: for each of the program's own lambdas and
         // thunks, the bindings it closes over and the scoped operations it
@@ -754,8 +737,7 @@ pub fn dump_on(phase: DumpPhase, src: &str, roots: &[Root], cfg: &Config) -> Res
         // per-parameter borrow mask, and the effect row, headed by the format and
         // the whole-program lowering tier. Three projections share one row
         // computation so they can never disagree: the TSV machine format (pinned by
-        // tests), a human-readable markdown table, and a JSON document. A package
-        // can commit any of them the way the tier manifest is committed.
+        // tests), a human-readable Markdown table, and a JSON document.
         DumpPhase::UsageSummary => {
             let (rows, tier) = usage_summary_data(src, roots, cfg)?;
             Ok(usage_summary_tsv(&rows, &tier))
@@ -835,7 +817,7 @@ fn usage_summary_data(
     cfg: &Config,
 ) -> Result<(Vec<UsageRow>, String), Error> {
     let (program, checked, core) = elaborated(src, roots)?;
-    let (tier, _) = typed_effect_facts(src, roots, cfg)?;
+    let tier = typed_effect_facts(src, roots, cfg)?;
     let prelude = prelude_fn_names()?;
     let mut foreign_modules: BTreeMap<String, bool> = BTreeMap::new();
     let mut own: BTreeSet<Sym> = BTreeSet::new();

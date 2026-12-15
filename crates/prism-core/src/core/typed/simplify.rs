@@ -939,7 +939,7 @@ mod tests {
     use std::slice;
 
     use crate::core::{EffectStrategy, OpGrades};
-    use crate::flags::{DynFlags, EffectTier};
+    use crate::flags::DynFlags;
     use crate::types::ty::Label;
     use crate::types::Type;
 
@@ -1041,21 +1041,14 @@ mod tests {
             |violations| panic!("elaborated late-pass fixture is invalid: {violations:#?}"),
         );
         let flags = DynFlags {
-            effect_tier: EffectTier::FreeMonad,
             quiet: true,
             ..DynFlags::default()
         };
         let lowering = lower_effects(input, &env, &BTreeMap::new(), &flags, &OpGrades::new())
             .expect("fixture lowers through the production effect ABI");
-        assert_eq!(lowering.strategy(), EffectStrategy::SelectiveFreeMonad);
-        assert!(lowering.constructors().contains_key("EPure"));
-        assert!(lowering.constructors().contains_key("EOp"));
+        assert_eq!(lowering.strategy(), EffectStrategy::StateFusion);
         let env = lowering.env().clone();
         let lowered = lowering.core().clone();
-        assert!(
-            crate::core::pretty::pp_core(&lowered.clone().erase()).contains("EOp"),
-            "the production-origin fixture must contain a reified operation"
-        );
 
         let target_body = TypedComp::new(
             pure(source(Type::Int)),

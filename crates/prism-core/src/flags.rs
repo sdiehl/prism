@@ -27,7 +27,7 @@ use std::ffi::OsString;
 use std::path::PathBuf;
 use std::thread;
 
-use crate::core::{EffectStrategy, OptLevel, EFFECT_TIERS};
+use crate::core::OptLevel;
 
 /// Sequential fallback when the host's parallelism cannot be queried.
 const SEQUENTIAL_QUERY_THREADS: usize = 1;
@@ -48,144 +48,6 @@ fn default_query_threads() -> usize {
     })
 }
 
-/// The lowest rung of the effect-lowering cascade a compile is allowed to take.
-///
-/// Used by differential tests to force a costlier lowering without changing
-/// program behavior. Each non-`auto` value names the cheapest admitted rung.
-#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
-pub enum EffectTier {
-    /// The full cascade: every rung tried in cost order (the shipping default).
-    #[default]
-    Auto,
-    /// State fusion is the first rung tried, the cheapest one that reifies
-    /// nothing.
-    StateFusion,
-    /// Skip state fusion: local confinement is the first rung tried.
-    LocalPartial,
-    /// Skip every fusion rung: effects reify into the free monad, confined to
-    /// handler regions where the plan finds them closed.
-    FreeMonad,
-    /// Skip the confinement too: the whole program runs in the monad. The
-    /// costliest rung, and the only one legal for every program, which is why
-    /// it is forceable while its selective sibling is not.
-    WholeProgramFreeMonad,
-}
-
-impl EffectTier {
-    /// Every position, for the tier-parity sweep and for diagnostics that list
-    /// the accepted spellings.
-    pub const ALL: [Self; 5] = [
-        Self::Auto,
-        Self::StateFusion,
-        Self::LocalPartial,
-        Self::FreeMonad,
-        Self::WholeProgramFreeMonad,
-    ];
-
-    /// Parse a `PRISM_EFFECT_TIER` spelling.
-    #[must_use]
-    pub fn parse(s: &str) -> Option<Self> {
-        let s = s.trim().to_ascii_lowercase();
-        Self::ALL.into_iter().find(|tier| tier.label() == s)
-    }
-
-    /// Stable spelling used in artifact identity rows. Every position but
-    /// `auto` is named by the rung it floors at, so the knob cannot drift from
-    /// the ladder's own vocabulary.
-    #[must_use]
-    pub const fn label(self) -> &'static str {
-        match self.floor() {
-            None => "auto",
-            Some(rung) => rung.label(),
-        }
-    }
-
-    /// The cheapest rung this tier admits, or `None` for the full cascade.
-    const fn floor(self) -> Option<EffectStrategy> {
-        match self {
-            Self::Auto => None,
-            Self::StateFusion => Some(EffectStrategy::StateFusion),
-            Self::LocalPartial => Some(EffectStrategy::LocalPartial),
-            Self::FreeMonad => Some(EffectStrategy::SelectiveFreeMonad),
-            Self::WholeProgramFreeMonad => Some(EffectStrategy::WholeProgramFreeMonad),
-        }
-    }
-
-    /// Whether the cascade may take `rung`. Rungs cheaper than the floor are
-    /// skipped; cost comes from the ladder's own `Ord`, which is total, so a
-    /// rung can never be denied because a lookup failed to place it.
-    #[must_use]
-    pub fn admits(self, rung: EffectStrategy) -> bool {
-        self.floor().is_none_or(|floor| rung >= floor)
-    }
-}
-
-/// An experimental set of rungs the cascade skips even when the floor admits
-/// them, forcing each affected program down to the next rung.
-///
-/// Unlike [`EffectTier`], this can remove one middle rung for measurements. The
-/// default excludes nothing.
-#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
-pub struct RungExclude([bool; EffectStrategy::COUNT]);
-
-impl RungExclude {
-    /// A strategy's index is its position on the cost ladder, so the set never
-    /// re-spells the ladder's order.
-    fn index(rung: EffectStrategy) -> usize {
-        EFFECT_TIERS
-            .iter()
-            .position(|&tier| tier == rung)
-            .expect("every strategy sits on the cost ladder")
-    }
-
-    /// Whether `rung` is excluded.
-    #[must_use]
-    pub fn excludes(self, rung: EffectStrategy) -> bool {
-        self.0[Self::index(rung)]
-    }
-
-    /// Canonical ladder-ordered spelling for artifact identity.
-    ///
-    /// Parsing accepts either commas or whitespace and ignores duplicates;
-    /// rendering always emits one comma-separated label per effective exclusion.
-    #[must_use]
-    pub fn label(self) -> String {
-        EFFECT_TIERS
-            .iter()
-            .copied()
-            .filter(|rung| self.excludes(*rung))
-            .map(EffectStrategy::label)
-            .collect::<Vec<_>>()
-            .join(",")
-    }
-
-    /// Parse a `PRISM_EFFECT_EXCLUDE` list: strategy [`label`](EffectStrategy::label)
-    /// spellings separated by commas or whitespace (`state-fusion, local-partial`).
-    /// An empty or unset value excludes nothing. A token that names no rung, or
-    /// names one of the two terminals the knob cannot skip (see
-    /// [`is_excludable`](EffectStrategy::is_excludable)), is ignored: the set only
-    /// ever records an exclusion the cascade will actually honor, so the knob has
-    /// no silently dropped middle ground.
-    #[must_use]
-    pub fn parse(s: &str) -> Self {
-        let mut set = [false; EffectStrategy::COUNT];
-        for tok in s
-            .split([',', ' ', '\t'])
-            .map(str::trim)
-            .filter(|t| !t.is_empty())
-        {
-            if let Some(rung) = EFFECT_TIERS
-                .iter()
-                .copied()
-                .find(|tier| tier.label() == tok && tier.is_excludable())
-            {
-                set[Self::index(rung)] = true;
-            }
-        }
-        Self(set)
-    }
-}
-
 /// The complete behavior and diagnostic policy observable by typed effect
 /// lowering.
 ///
@@ -193,61 +55,27 @@ impl RungExclude {
 /// reachable from a lowering pass. The driver projects this value once after
 /// CLI/environment precedence has been resolved.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-// These are independent lowering switches, not states of one machine.
-#[allow(clippy::struct_excessive_bools)]
 pub struct EffectLowerOptions {
-    native_effects: bool,
-    trampoline: bool,
     quiet: bool,
-    tier: EffectTier,
-    excluded: RungExclude,
     erasures: bool,
     thread_nontail: bool,
-    consolidate: bool,
-    reify: bool,
-    legacy_trip: bool,
 }
 
 impl Default for EffectLowerOptions {
     fn default() -> Self {
         Self {
-            native_effects: true,
-            trampoline: true,
             quiet: false,
-            tier: EffectTier::default(),
-            excluded: RungExclude::default(),
             erasures: true,
             thread_nontail: true,
-            consolidate: true,
-            reify: true,
-            legacy_trip: false,
         }
     }
 }
 
 impl EffectLowerOptions {
-    /// Whether native closed-handler lowering is enabled.
-    #[must_use]
-    pub const fn native_effects(self) -> bool {
-        self.native_effects
-    }
-
-    /// Whether whole-program monadic hops use the trampoline.
-    #[must_use]
-    pub const fn trampoline(self) -> bool {
-        self.trampoline
-    }
-
     /// Whether diagnostic-only matcher-drift reports are suppressed.
     #[must_use]
     pub const fn quiet(self) -> bool {
         self.quiet
-    }
-
-    /// Whether the normalized tier floor and exclusion set admit `rung`.
-    #[must_use]
-    pub fn rung_enabled(self, rung: EffectStrategy) -> bool {
-        self.tier.admits(rung) && !self.excluded.excludes(rung)
     }
 
     /// Whether local-var and loop-control erasure precede classification.
@@ -256,32 +84,10 @@ impl EffectLowerOptions {
         self.erasures
     }
 
-    /// Whether the state rung reads off-tail resumptions threaded as an answer
-    /// transformer.
+    /// Whether to thread pending work after a resumption as an answer transformer.
     #[must_use]
     pub const fn thread_nontail(self) -> bool {
         self.thread_nontail
-    }
-
-    /// Whether the state rung runs as the consolidated route: the entry point's
-    /// undischarged operations handled there, and every widening that follows.
-    #[must_use]
-    pub const fn consolidate(self) -> bool {
-        self.consolidate
-    }
-
-    /// Whether the state rung reifies a clause that needs its continuation as
-    /// a value instead of declining it.
-    #[must_use]
-    pub const fn reify(self) -> bool {
-        self.reify
-    }
-
-    /// Whether entering a free-monad translator is a compile error rather
-    /// than a route.
-    #[must_use]
-    pub const fn legacy_trip(self) -> bool {
-        self.legacy_trip
     }
 
     /// Return the same lowering policy with presentation noise suppressed.
@@ -295,16 +101,9 @@ impl EffectLowerOptions {
 impl From<&DynFlags> for EffectLowerOptions {
     fn from(flags: &DynFlags) -> Self {
         Self {
-            native_effects: flags.native_effects,
-            trampoline: flags.trampoline,
             quiet: flags.quiet,
-            tier: flags.effect_tier,
-            excluded: flags.effect_exclude,
             erasures: flags.erasures,
             thread_nontail: flags.thread_nontail,
-            consolidate: flags.consolidate,
-            reify: flags.reify,
-            legacy_trip: flags.legacy_trip,
         }
     }
 }
@@ -415,17 +214,6 @@ impl WarnDupes {
 #[allow(clippy::struct_excessive_bools)]
 #[derive(Clone, Debug)]
 pub struct DynFlags {
-    /// `PRISM_NATIVE_EFFECTS` (default on): drive eligible closed handlers with a
-    /// self-recursive `{n}@region` loop so a parameter-passing scheduler runs in
-    /// constant native stack, instead of a continuation thunk re-entering a
-    /// mutually recursive driver.
-    pub native_effects: bool,
-    /// `PRISM_TRAMPOLINE` (default on): defer every stack-growing monadic hop of
-    /// the whole-program free-monad fallback into an `EBounce` driven by one
-    /// `prism_drive` loop, so a deferred-resume scheduler runs in constant stack.
-    /// A behaviorally transparent rewrite whose fast path leaves same-arity tail
-    /// loops native.
-    pub trampoline: bool,
     /// `PRISM_CORE_LINT` (default off): run Core Lint between optimization passes,
     /// panicking (naming the pass) if one produces ill-formed Core.
     ///
@@ -480,12 +268,8 @@ pub struct DynFlags {
     /// `PRISM_QUIET` (default off): silence the rare compiler-internal
     /// matcher-drift signal (an elaborated clause shape changed) on stderr.
     pub quiet: bool,
-    /// `PRISM_VERBOSE` / `--verbose` (default off): print the effect-lowering
-    /// fusion-fallback warning (a computation reaches `main` unhandled, or a
-    /// handler reifies its continuation, so operations reify instead of fusing)
-    /// to stderr. Off by default so an ordinary build or docs run stays quiet;
-    /// the same warning is always available as structured data through the
-    /// library API.
+    /// `PRISM_VERBOSE` / `--verbose` (default off) enables detailed watch
+    /// reports, including cache decisions and rebuild timing.
     pub verbose: bool,
     /// `PRISM_MDBOOK_STRICT` (default off): make the mdbook preprocessor fail the
     /// build when a doc code block that should type-check does not, instead of
@@ -525,8 +309,8 @@ pub struct DynFlags {
     /// (`core/opt/fuse`) to run first in the pre-lowering stage, collapsing
     /// recognized pull-`Sequence` pipelines into allocation-free loops. Off by
     /// default because `-O2` already runs the pass; the knob only adds it at the
-    /// lower levels, and `--no-fuse` removes it either way. A fused loop is a
-    /// lowering tier, so the output is byte-identical with fusion on or off:
+    /// lower levels, and `--no-fuse` removes it either way. The output must be
+    /// byte-identical with fusion on or off:
     /// `tests/native/fuse_parity.rs` diffs a fuse-on native build against the
     /// interpreter, and the optimizer-equivalence sweep runs `-O2` against
     /// `--no-fuse` over the whole corpus.
@@ -536,10 +320,10 @@ pub struct DynFlags {
     /// call instead of threading a retain and release pair. Augments the
     /// declared `borrow` annotations at the reference-count insertion boundary
     /// only; the inferred masks are a pure function of the checked source, so
-    /// they are a cost decision like a lowering tier, never part of a
+    /// they are a cost decision, never part of a
     /// definition's identity, and the output must not reveal the setting. The
-    /// inserted reference-count operations do move the linked bytes, so like
-    /// the effect tier the flag joins the artifact identity that keys
+    /// inserted reference-count operations do move the linked bytes, so
+    /// the flag joins the artifact identity that keys
     /// byte-level artifact caches. `PRISM_BORROW_INFER=0` disables inference,
     /// leaving only the declared annotations.
     pub borrow_infer: bool,
@@ -547,55 +331,12 @@ pub struct DynFlags {
     /// scheduler `run_cooperative` binds to when the CLI does not pass
     /// `--scheduler`.
     pub scheduler: Scheduler,
-    /// `PRISM_EFFECT_TIER` (default `auto`): the lowest effect-lowering rung the
-    /// cascade may take, one position per rung (see [`EffectTier`]). Capping the
-    /// cascade is contractually unobservable; the tier-parity oracle forces
-    /// every rung and diffs them against the interpreter. An invalid spelling is
-    /// reported once and falls back to `auto` (the tier-parity test
-    /// independently asserts the forcing engaged, so a typo cannot make the
-    /// oracle silently vacuous).
-    pub effect_tier: EffectTier,
-    /// `PRISM_EFFECT_EXCLUDE` (default none): experimental per-rung exclusion set
-    /// (see [`RungExclude`]). Skips the named fusion rungs even when the floor
-    /// admits them, so one engine's marginal value can be measured by forcing its
-    /// programs onto the next rung. Apparatus, not a supported surface; empty by
-    /// default and, like the floor, unobservable in output.
-    pub effect_exclude: RungExclude,
     /// `PRISM_ERASURES` (default on): run the var and loop-control erasures that
-    /// precede the cascade. Off leaves those constructs for the cascade to lower
-    /// as ordinary effects. Orthogonal to [`DynFlags::effect_tier`], so a forced
-    /// run can move the erasures and the floor one at a time; like the floor,
-    /// turning it off is a cost decision the output must not reveal.
+    /// precede effect lowering. Off leaves them as ordinary effects.
     pub erasures: bool,
-    /// `PRISM_THREAD_NONTAIL` (default on): show the state rung a clause that
-    /// resumes off the tail with its pending work threaded as an answer
-    /// transformer, so the handler folds instead of reifying a continuation.
-    /// Only that rung reads the rewrite, because the composed closure it buys
-    /// per resumption pays for itself in the fold and nowhere below it. Off
-    /// leaves such a handler to the general lowering, which is what measuring
-    /// the rewrite's marginal value asks for; like the floor, a cost decision
-    /// the output must not reveal.
+    /// `PRISM_THREAD_NONTAIL` (default on): thread pending work after a
+    /// resumption as an answer transformer when the clause can be folded.
     pub thread_nontail: bool,
-    /// `PRISM_CONSOLIDATE` (default on): run the state rung as the consolidated
-    /// lowering route, with the operations still latent at the entry point
-    /// handled there by the runtime's unhandled-effect fault and with every
-    /// widening that route gains. Off runs the same rung without those
-    /// widenings, which is what the fixtures written against the narrower gate
-    /// still ask for. Like the floor, a cost decision the output must not
-    /// reveal.
-    pub consolidate: bool,
-    /// `PRISM_REIFY` (default on): let the state rung accept a clause that
-    /// needs its continuation as a value, lowering the operation it handles
-    /// into effect cells and driving the queue at the handle site, instead of
-    /// declining to the free monad. Set to `0` to measure the free-monad
-    /// route under it; the knob goes away when reification is the only route.
-    pub reify: bool,
-    /// `PRISM_LEGACY_TRIP` (default off): make entering a free-monad
-    /// translator (the confined region, the selective region, or the whole
-    /// program) a compile error naming it, so a sweep counts the programs that
-    /// still need one by entry rather than by the strategy they end on. Off is
-    /// the shipping cascade.
-    pub legacy_trip: bool,
     /// `PRISM_COMPILER_CACHE` (default on): reuse byte-identical compiler
     /// artifacts from the content-addressed query store. Set to `0` for the
     /// from-scratch oracle or when investigating invalidation.
@@ -661,8 +402,6 @@ pub struct DynFlags {
 impl Default for DynFlags {
     fn default() -> Self {
         Self {
-            native_effects: true,
-            trampoline: true,
             core_lint: false,
             rt_checks: false,
             native_kont_frames: false,
@@ -685,13 +424,8 @@ impl Default for DynFlags {
             fuse: false,
             borrow_infer: true,
             scheduler: Scheduler::default(),
-            effect_tier: EffectTier::default(),
-            effect_exclude: RungExclude::default(),
             erasures: true,
             thread_nontail: true,
-            consolidate: true,
-            reify: true,
-            legacy_trip: false,
             compiler_cache: true,
             store: false,
             store_path: None,
@@ -709,16 +443,6 @@ impl Default for DynFlags {
 }
 
 impl DynFlags {
-    /// Whether the effect cascade may take `rung`: the floor
-    /// ([`effect_tier`](Self::effect_tier)) admits it and the experimental
-    /// exclusion set ([`effect_exclude`](Self::effect_exclude)) does not remove
-    /// it. The cascade gates every middle rung through here so the two knobs
-    /// compose in one place and default to plain [`EffectTier::admits`].
-    #[must_use]
-    pub fn rung_enabled(&self, rung: EffectStrategy) -> bool {
-        self.effect_tier.admits(rung) && !self.effect_exclude.excludes(rung)
-    }
-
     /// Parse the process environment into a [`DynFlags`], starting from
     /// [`Default`]. This is the single site that reads the environment for these
     /// knobs; call it once at process start and thread the result down.
@@ -737,8 +461,6 @@ impl DynFlags {
     #[must_use]
     pub fn from_env_over(base: &Self) -> Self {
         Self {
-            native_effects: env_bool("PRISM_NATIVE_EFFECTS", base.native_effects),
-            trampoline: env_bool("PRISM_TRAMPOLINE", base.trampoline),
             core_lint: base.core_lint || env_present("PRISM_CORE_LINT"),
             rt_checks: base.rt_checks || env_present("PRISM_RT_CHECKS"),
             native_kont_frames: base.native_kont_frames || env_present("PRISM_NATIVE_KONT_FRAMES"),
@@ -768,14 +490,8 @@ impl DynFlags {
                 .ok()
                 .and_then(|s| Scheduler::parse(&s))
                 .unwrap_or(base.scheduler),
-            effect_tier: effect_tier_from_env(base.effect_tier),
-            effect_exclude: env::var("PRISM_EFFECT_EXCLUDE")
-                .map_or(base.effect_exclude, |s| RungExclude::parse(&s)),
             erasures: env_bool("PRISM_ERASURES", base.erasures),
             thread_nontail: env_bool("PRISM_THREAD_NONTAIL", base.thread_nontail),
-            consolidate: env_bool("PRISM_CONSOLIDATE", base.consolidate),
-            reify: env_bool("PRISM_REIFY", base.reify),
-            legacy_trip: env_bool("PRISM_LEGACY_TRIP", base.legacy_trip),
             compiler_cache: env_bool("PRISM_COMPILER_CACHE", base.compiler_cache),
             store: base.store || env_present("PRISM_STORE"),
             store_path: env::var_os("PRISM_STORE_PATH")
@@ -830,8 +546,6 @@ impl DynFlags {
     #[cfg(feature = "native")]
     fn apply_toml_entry(&mut self, key: &str, val: &toml::Value) -> Result<(), FlagError> {
         match key {
-            "native-effects" => self.native_effects = toml_bool(key, val)?,
-            "trampoline" => self.trampoline = toml_bool(key, val)?,
             "core-lint" => self.core_lint = toml_bool(key, val)?,
             "rt-checks" => self.rt_checks = toml_bool(key, val)?,
             "native-kont-frames" => self.native_kont_frames = toml_bool(key, val)?,
@@ -854,10 +568,8 @@ impl DynFlags {
             "backend-opt" => self.backend_opt = toml_parsed(key, val, BackendOpt::parse)?,
             "direct-object" => self.direct_object = toml_bool(key, val)?,
             "scheduler" => self.scheduler = toml_parsed(key, val, Scheduler::parse)?,
-            "effect-tier" => self.effect_tier = toml_parsed(key, val, EffectTier::parse)?,
             "erasures" => self.erasures = toml_bool(key, val)?,
             "thread-nontail" => self.thread_nontail = toml_bool(key, val)?,
-            "consolidate" => self.consolidate = toml_bool(key, val)?,
             "sign-mode" => self.sign_mode = toml_parsed(key, val, SignMode::parse)?,
             "warn-dupes" => self.warn_dupes = toml_parsed(key, val, WarnDupes::parse)?,
             "warn-stdlib-dupes" => {
@@ -948,27 +660,6 @@ fn sign_mode_from_env(base: SignMode) -> SignMode {
         SignMode::parse(&s).unwrap_or_else(|| {
             eprintln!(
                 "ignoring invalid PRISM_SIGN_MODE={s:?} (expected ssh, minisign, unsigned); using {}",
-                base.label()
-            );
-            base
-        })
-    })
-}
-
-// The accepted spellings of a knob, for the diagnostic an invalid value prints.
-fn spellings(labels: impl IntoIterator<Item = &'static str>) -> String {
-    labels.into_iter().collect::<Vec<_>>().join(", ")
-}
-
-// The effect-tier cap from `PRISM_EFFECT_TIER`. An unrecognized value is
-// reported once and falls back to `base` rather than silently forcing (or
-// silently not forcing) a tier.
-fn effect_tier_from_env(base: EffectTier) -> EffectTier {
-    env::var("PRISM_EFFECT_TIER").map_or(base, |s| {
-        EffectTier::parse(&s).unwrap_or_else(|| {
-            eprintln!(
-                "ignoring invalid PRISM_EFFECT_TIER={s:?} (expected {}); using {}",
-                spellings(EffectTier::ALL.map(EffectTier::label)),
                 base.label()
             );
             base

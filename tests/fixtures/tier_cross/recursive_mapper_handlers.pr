@@ -1,0 +1,37 @@
+-- The same recursive callback runs under two different stopping rules.
+import Control.Recursion (ana)
+
+effect Next
+  step(Int) : Option(Int)
+
+fn advance(n : Int) : Option(Int) ! {Next} = step(n)
+
+fn map_next(
+  f : (Int) -> Int ! {| e},
+  layer : Option(Int)
+) : Option(Int) ! { | e} =
+  match layer of
+    None => None
+    Some(n) => Some(f(n))
+
+fn count(layer : Option(Int)) : Int =
+  match layer of
+    None => 0
+    Some(n) => n + 1
+
+fn walk(n : Int) : Int ! {Next} = ana(advance, map_next, count, n)
+
+fn singles(n) =
+  handle walk(n) with
+    step(i) resume k => k(if i > 0 then Some(i - 1) else None)
+    return r => r
+
+fn pairs(n) =
+  handle walk(n) with
+    step(i) resume k => k(if i > 1 then Some(i - 2) else None)
+    return r => r
+
+fn main() =
+  println(singles(7))
+  println(pairs(7))
+  println(singles(3))

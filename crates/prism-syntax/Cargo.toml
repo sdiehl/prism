@@ -11,7 +11,6 @@ repository.workspace = true
 description = "Prism compiler workspace member: syntax"
 
 [dependencies]
-anstyle = "1"
 ariadne = "0.6"
 lalrpop-util = { version = "0.23", features = ["lexer"] }
 logos = "0.16"

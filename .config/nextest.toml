@@ -30,8 +30,8 @@ filter = 'binary(differential) & test(/^gate::/)'
 test-group = 'corpus-compilers'
 slow-timeout = { period = "120s", terminate-after = 64 }
 
-# The tier-equivalence suite is the same shape at five effect-tier positions:
-# the sharded relation lowers and interprets a quarter of the corpus five
+# The tier-equivalence suite is the same shape at three optimization levels.
+# the sharded relation lowers and interprets a quarter of the corpus three
 # times, and the generated sweep adds a fuzz corpus on top. Same allowance as
 # the optimizer relation above.
 [[profile.default.overrides]]

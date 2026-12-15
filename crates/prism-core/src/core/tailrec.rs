@@ -571,7 +571,7 @@ fn push_normalized<'a>(nodes: &mut Vec<Normalized<'a>>, node: Normalized<'a>) ->
     id
 }
 
-fn source_comp<'a>(nodes: &'a [Normalized<'a>], id: NormalizedId) -> Option<&'a Comp> {
+const fn source_comp<'a>(nodes: &'a [Normalized<'a>], id: NormalizedId) -> Option<&'a Comp> {
     match nodes[id] {
         Normalized::Source(comp) => Some(comp),
         _ => None,

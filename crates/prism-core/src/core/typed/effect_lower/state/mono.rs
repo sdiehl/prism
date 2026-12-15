@@ -15,16 +15,18 @@
 //! with it, so a callee whose call sites name different rows becomes one
 //! monomorphic instance per row, each with the type its call site already had.
 //!
-//! A parameter that *is* an arrow stays alone. It is an ordinary callback,
-//! passed and called in place rather than stored, so nothing about it has to be
-//! settled before the call. Only an arrow reached through a constructor travels
-//! inside data, and only that one is treated as a carrier here.
+//! A callback called at both pure and effectful rows can also need different
+//! result conventions. Specialize the effectful calls if the callback row
+//! escapes into the callee's effects, leaving pure callers direct. A data
+//! parameter can hide the same row behind a constructor argument such as
+//! St(e), including when the state itself escapes in the result.
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use prism_common::sym::Sym;
 use prism_syntax::names;
 
+use super::thread::thunk_row;
 use crate::types::ty::{EffRow, Label};
 use crate::types::Type;
 
@@ -53,7 +55,12 @@ type Key = (Sym, Vec<(usize, Vec<String>)>);
 /// name. `None` when no call site names any, and when the budget runs out.
 #[must_use]
 pub fn instantiate_carriers(fns: &[TypedCoreFn]) -> Option<Vec<TypedCoreFn>> {
+    let mut pure = PureCalls::default();
+    for f in fns {
+        pure.walk_function(f);
+    }
     let mut pass = Instances {
+        pure,
         originals: fns.iter().map(|f| (f.name(), f.clone())).collect(),
         memo: BTreeMap::new(),
         built: Vec::new(),
@@ -110,7 +117,31 @@ fn reachable(fns: &[TypedCoreFn]) -> BTreeSet<Sym> {
     visited
 }
 
+// A callback used at both empty and effectful rows needs separate calling
+// conventions even when the callee immediately applies it.
+#[derive(Default)]
+struct PureCalls(BTreeSet<(Sym, usize)>);
+
+impl Visit for PureCalls {
+    fn comp(&mut self, comp: &TypedComp) -> bool {
+        if let TypedCompKind::Call {
+            callee,
+            instantiation,
+            ..
+        } = comp.kind()
+        {
+            for (position, arg) in instantiation.iter().enumerate() {
+                if matches!(arg, CoreInstantiation::Row(EffRow::Empty)) {
+                    self.0.insert((*callee, position));
+                }
+            }
+        }
+        true
+    }
+}
+
 struct Instances {
+    pure: PureCalls,
     originals: BTreeMap<Sym, TypedCoreFn>,
     memo: BTreeMap<Key, Sym>,
     built: Vec<TypedCoreFn>,
@@ -159,7 +190,7 @@ impl Instances {
         }
         let original = self.originals.get(&callee)?.clone();
         let mut pushed: Vec<Push> = Vec::new();
-        for (position, name) in carrier_rows(&original) {
+        for (position, name) in rows_to_fix(&original, &self.pure) {
             let Some(CoreInstantiation::Row(row)) = instantiation.get(position) else {
                 return None;
             };
@@ -271,9 +302,12 @@ impl Instances {
     }
 }
 
-/// The scheme positions whose row quantifier ends an arrow buried inside a
-/// parameter's own type, paired with the name that quantifier binds.
-fn carrier_rows(function: &TypedCoreFn) -> Vec<(usize, Sym)> {
+/// Row quantifiers used inside data, paired with their scheme positions.
+pub(super) fn carrier_rows(function: &TypedCoreFn) -> Vec<(usize, Sym)> {
+    rows_to_fix(function, &PureCalls::default())
+}
+
+fn rows_to_fix(function: &TypedCoreFn, pure: &PureCalls) -> Vec<(usize, Sym)> {
     let signature = function.sig();
     signature
         .quantifiers()
@@ -283,35 +317,44 @@ fn carrier_rows(function: &TypedCoreFn) -> Vec<(usize, Sym)> {
             let CoreQuantifier::Row(name) = quantifier else {
                 return None;
             };
+            let mixed = pure.0.contains(&(function.name(), position));
+            let returned = buries_row(signature.body().result(), *name, true);
             signature
                 .params()
                 .iter()
-                .any(|ty| buries_row(ty, *name))
+                .any(|ty| {
+                    buries_row(ty, *name, returned || mixed)
+                        || (mixed && signature.body().effects().tail() == &EffRow::Var(*name)
+                            && matches!(thunk_row(ty).map(EffRow::tail), Some(EffRow::Var(tail)) if tail == name))
+                })
                 .then_some((position, *name))
         })
         .collect()
 }
 
-/// Whether `name` ends the row of an arrow strictly inside this parameter's
-/// type, which is what makes the parameter a carrier rather than a callback.
-fn buries_row(ty: &CoreType, name: Sym) -> bool {
+/// A stored arrow can name its row directly or through a data type argument.
+fn buries_row(ty: &CoreType, name: Sym, include_data_rows: bool) -> bool {
     let CoreType::Source(source) = ty else {
         return false;
     };
     let mut found = false;
-    source.each_child(&mut |child| ends_an_arrow(child, name, &mut found));
+    source
+        .each_child(&mut |child| contains_carrier_row(child, name, include_data_rows, &mut found));
     found
 }
 
-fn ends_an_arrow(ty: &Type, name: Sym, found: &mut bool) {
+fn contains_carrier_row(ty: &Type, name: Sym, include_data_rows: bool, found: &mut bool) {
     if *found {
         return;
     }
-    if let Type::Fun(_, row, _) = ty {
-        if matches!(row.tail(), EffRow::Var(tail) if *tail == name) {
-            *found = true;
-            return;
-        }
+    let row = match ty {
+        Type::Fun(_, row, _) => Some(row),
+        Type::Row(row) if include_data_rows => Some(row),
+        _ => None,
+    };
+    if matches!(row.map(EffRow::tail), Some(EffRow::Var(tail)) if *tail == name) {
+        *found = true;
+        return;
     }
-    ty.each_child(&mut |child| ends_an_arrow(child, name, found));
+    ty.each_child(&mut |child| contains_carrier_row(child, name, include_data_rows, found));
 }

@@ -115,8 +115,7 @@ pub fn check_callable_flow(
         let certified: BTreeSet<Sym> = reqs
             .slots
             .get(&f.name())
-            .map(|slots| slots.iter().map(|(_, name)| *name).collect())
-            .unwrap_or_default();
+            .map_or_default(|slots| slots.iter().map(|(_, name)| *name).collect());
         let mut flow = Flow {
             reqs,
             fips,

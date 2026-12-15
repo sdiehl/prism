@@ -643,7 +643,7 @@ fn merge_packed(
         )));
     }
     let mut out = String::new();
-    for triple in fields.chunks_exact(3) {
+    for triple in fields.as_chunks::<3>().0 {
         let gap = triple[0]
             .parse::<usize>()
             .map_err(|_| RecordError::invalid(format!("malformed span gap `{}`", triple[0])))?;

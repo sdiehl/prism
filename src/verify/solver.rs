@@ -343,7 +343,7 @@ fn read_define_fun(toks: &[Tok], start: usize) -> Option<(ModelBinding, usize)> 
 
 /// Advance past a balanced `( ... )` beginning at `open` (a `(`), returning the
 /// index just after the matching `)`.
-fn skip_balanced(toks: &[Tok], open: usize) -> Option<usize> {
+const fn skip_balanced(toks: &[Tok], open: usize) -> Option<usize> {
     let mut depth = 0;
     let mut i = open;
     while i < toks.len() {

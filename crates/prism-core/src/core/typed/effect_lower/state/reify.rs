@@ -21,15 +21,14 @@ use prism_common::fresh::Fresh;
 use prism_common::sym::Sym;
 use prism_syntax::names;
 
-use crate::core::builtins::Builtin;
-use crate::core::cbpv::CoreOp;
 use crate::core::effect_abi::FreeMonadDriver;
 use crate::core::typed::traverse::{free_comp_var_witnesses, Rewrite};
 use crate::core::typed::{CoreInstantiation, LoweredType};
 use crate::types::ty::Label;
 
 use super::super::super::verify::row_included;
-use super::super::abi;
+use super::super::abi::{self, lam};
+use super::super::cleanup::{self, ExitDrivers};
 use super::super::flow::ThunkFlow;
 use super::super::latent::{self, Latent};
 use super::super::ops::OpIds;
@@ -115,6 +114,8 @@ pub(super) struct Reifier<'a> {
     /// read, since that is the only representation every instantiation
     /// shares.
     pub(super) reifying: BTreeSet<Sym>,
+    pub(super) masks: bool,
+    pub(super) cleanups: bool,
     /// The drivers minted for handles met inside cells, drained by the
     /// caller into the program.
     pub(super) drivers: Vec<TypedCoreFn>,
@@ -174,6 +175,15 @@ impl Carrier {
 }
 
 impl Reifier<'_> {
+    fn exits_at<'a>(&'a mut self, row: &'a EffRow) -> ExitDrivers<'a> {
+        ExitDrivers {
+            row,
+            quantifiers: &self.quantifiers,
+            fresh: self.fresh,
+            generated: &mut self.drivers,
+        }
+    }
+
     /// Start on a function: note which of its parameters carry a reified
     /// operation, which are typed over a reifying row quantifier and carry
     /// nothing, and which quantifiers its drivers must bind.
@@ -893,6 +903,21 @@ impl Reifier<'_> {
         let answering = matches!(self.home.tail(), EffRow::Var(v) if self.answering == Some(*v));
         let home = if reads_evidence || answering {
             self.home.clone()
+        } else if let CoreType::Thunk(sig) = value.ty() {
+            // A returned stream may close over callbacks at the enclosing
+            // function's row even when building the stream itself is pure.
+            let row = Self::thunk_body_row(sig);
+            match row.tail() {
+                EffRow::Var(v)
+                    if self.reifies(row) && self.quantifiers.contains(&CoreQuantifier::Row(*v)) =>
+                {
+                    EffRow::canonical(
+                        self.island.labels().into_iter().cloned(),
+                        row.tail().clone(),
+                    )
+                }
+                _ => self.island.clone(),
+            }
         } else {
             self.island.clone()
         };
@@ -1051,6 +1076,9 @@ impl Reifier<'_> {
             }
             TypedValueKind::Thunk(body) => {
                 let body = self.direct(body)?;
+                // A direct callback inside a cells producer still expects
+                // plain answers from the island members it calls.
+                let body = Runners { reifier: self }.comp(&body, &());
                 Some(TypedValue::new(ty, TypedValueKind::Thunk(Box::new(body))))
             }
             TypedValueKind::Ctor {
@@ -1353,8 +1381,7 @@ impl Reifier<'_> {
         let declared: Vec<CoreType> = self
             .env
             .operation(operation)
-            .map(|sig| sig.params().to_vec())
-            .unwrap_or_default();
+            .map_or_default(|sig| sig.params().to_vec());
         let payloads = args
             .iter()
             .enumerate()
@@ -1534,7 +1561,11 @@ impl Reifier<'_> {
                 operation, args, ..
             } if self.reified.contains(operation) => {
                 let id = self.ids.id(*operation)?;
-                let packed = self.packed(*operation, args)?;
+                let packed = abi::operation_argument(
+                    self.packed(*operation, args)?,
+                    self.cleanups,
+                    &self.row,
+                )?;
                 Some(abi::eop(
                     TypedValue::new(CoreType::Source(Type::Int), TypedValueKind::Int(id)),
                     TypedValue::new(CoreType::Source(Type::Int), TypedValueKind::Int(0)),
@@ -1542,6 +1573,27 @@ impl Reifier<'_> {
                     abi::empty_queue(self.row.clone()),
                     self.row.clone(),
                 ))
+            }
+            TypedCompKind::Mask(operations, body) => {
+                let row = self.row.clone();
+                let mut inner = self.comp_at(body, answer.as_ref())?;
+                let (masked, threaded): (Vec<_>, Vec<_>) = operations
+                    .iter()
+                    .copied()
+                    .partition(|op| self.reified.contains(op));
+                if !threaded.is_empty() {
+                    inner = TypedComp::new(
+                        inner.sig().clone(),
+                        TypedCompKind::Mask(threaded, Box::new(inner)),
+                    );
+                }
+                if masked.is_empty() {
+                    return Some(inner);
+                }
+                let ids = self.ids.ids_of(&masked)?;
+                let mut exits = self.exits_at(&row);
+                let driver = exits.mask_driver(&ids);
+                Some(exits.enter_exit_driver(driver, inner, Vec::new()))
             }
             // A call into the island answers with a cell already; only its
             // recorded type catches up.
@@ -1588,6 +1640,26 @@ impl Reifier<'_> {
                     TypedCompKind::Case(scrutinee, arms),
                 ))
             }
+            TypedCompKind::Handle {
+                finally_body: Some(_),
+                ..
+            } => {
+                let (interior, fin) = cleanup::split_bracket(comp)?;
+                let inner = self.comp_at(&interior, answer.as_ref())?;
+                // Capture the actual representation in scope after lowering,
+                // including words carried across earlier suspensions.
+                let cleanup = self.comp(fin)?;
+                let mut free = free_comp_var_witnesses(&cleanup);
+                free.retain(|name, _| !self.sigs.contains_key(name));
+                let captures = free
+                    .iter()
+                    .map(|(name, witness)| TypedBinder::new(*name, witness.ty().clone()))
+                    .collect::<Vec<_>>();
+                let row = self.row.clone();
+                let mut exits = self.exits_at(&row);
+                let driver = exits.bracket_driver(&captures, &cleanup)?;
+                Some(exits.enter_exit_driver(driver, inner, free.into_values().collect()))
+            }
             // A handle met inside cells whose clauses answer a reified
             // operation: its body answers with a cell, and a driver over
             // cells reads it, forwarding what it does not handle.
@@ -1609,7 +1681,7 @@ impl Reifier<'_> {
                     self.cells(),
                     TypedCompKind::Call {
                         callee: name,
-                        instantiation: identity_instantiation(&self.quantifiers),
+                        instantiation: abi::identity_instantiation(&self.quantifiers),
                         args,
                     },
                 );
@@ -1928,7 +2000,7 @@ fn driver(
         CompSig::new(result.clone(), ambient.clone()),
         TypedCompKind::Call {
             callee: name,
-            instantiation: identity_instantiation(&reifier.quantifiers),
+            instantiation: abi::identity_instantiation(&reifier.quantifiers),
             args: hands(&resumed),
         },
     );
@@ -1954,8 +2026,10 @@ fn driver(
     // declare their resumption at a reifying row therefore lowers those
     // clauses as cells code around a cell-answering resumption, and drives
     // the clause's cell to the answer it returns itself. A driver whose
-    // clauses declare a row that does not reify keeps them direct.
-    let reifying = !nested && clauses_resume_at_a_reifying_row(ops.arms(), reifier);
+    // clauses declare a row that does not reify keeps them direct unless
+    // it must drain pending cleanups after the clause answers.
+    let reifying =
+        !nested && (reifier.cleanups || clauses_resume_at_a_reifying_row(ops.arms(), reifier));
     // A top-level driver's clause cells are driven here and never queued, so
     // they run at the driver's own row: what a clause performs directly while
     // it builds them is part of that row. A nested driver's clause cells are
@@ -1965,6 +2039,17 @@ fn driver(
     } else {
         row.clone()
     };
+    // The catcher can perform more effects than the suspended computation.
+    // Drain its pending queue at the row of the clause whose answer it holds.
+    let pending = if reifier.cleanups {
+        Some(reifier.exits_at(&clause_row).pending()?)
+    } else {
+        None
+    };
+    let carried = pending
+        .as_ref()
+        .map_or_else(|| argument.clone(), |p| p.carried.clone());
+
     let cells_resume = if reifying {
         let Some(lambda) =
             cell_answering_resume(&result, &ambient, &clause_row, applied, resumed, &redrive)
@@ -1979,25 +2064,11 @@ fn driver(
     // What no clause answers: forwarded outward as an operation cell whose
     // queue resumes this driver, or, for a top-level driver, impossible.
     let mut dispatch = if nested {
-        let queue = TypedBinder::new(reifier.mint("q"), abi::queue(row.clone()));
-        let snoc = TypedComp::new(
-            CompSig::new(abi::queue(row.clone()), EffRow::Empty),
-            TypedCompKind::StrBuiltin {
-                op: Builtin::TaqSnoc,
-                instantiation: abi::row_instantiation(row.clone()),
-                args: vec![abi::empty_queue(row.clone()), resume.clone()],
-            },
-        );
-        let forwarded = abi::eop(
+        reifier.exits_at(row).forward_eop(
             var(id.name(), id.ty().clone()),
             var(skip.name(), skip.ty().clone()),
-            var(argument.name(), argument.ty().clone()),
-            var(queue.name(), queue.ty().clone()),
-            row.clone(),
-        );
-        TypedComp::new(
-            CompSig::new(result.clone(), ambient.clone()),
-            TypedCompKind::Bind(Box::new(snoc), queue, Box::new(forwarded)),
+            var(carried.name(), carried.ty().clone()),
+            resume.clone(),
         )
     } else {
         TypedComp::new(
@@ -2013,6 +2084,9 @@ fn driver(
             return reifier.refuse("a clause for an operation without an id");
         };
         let mut handled = clause_body(arm, nested || reifying, &clause_row, &answered, reifier)?;
+        if let Some(pending) = &pending {
+            handled = pending.wrap(&mut reifier.exits_at(&clause_row), handled)?;
+        }
         if cells_resume.is_some() {
             handled = driven_clause(handled, &result, &ambient, &clause_row, reifier);
         }
@@ -2054,8 +2128,9 @@ fn driver(
         let generic: BTreeSet<Sym> = reifier
             .env
             .operation(arm.name())
-            .map(|sig| generic_quantifiers(sig, arm.instantiation(), &reifier.quantifiers))
-            .unwrap_or_default()
+            .map_or_default(|sig| {
+                generic_quantifiers(sig, arm.instantiation(), &reifier.quantifiers)
+            })
             .into_iter()
             .filter_map(|quantifier| match quantifier {
                 CoreQuantifier::Type(v) => Some(v),
@@ -2073,30 +2148,25 @@ fn driver(
                     .refuse("a clause generic in a type the driver reads only as a word");
             }
         }
-        let test = TypedBinder::new(reifier.mint("t"), CoreType::Source(Type::Bool));
-        let compare = TypedComp::new(
-            CompSig::new(CoreType::Source(Type::Bool), EffRow::Empty),
-            TypedCompKind::Prim(
-                CoreOp::Eq,
-                var(id.name(), id.ty().clone()),
-                TypedValue::new(CoreType::Source(Type::Int), TypedValueKind::Int(arm_id)),
-            ),
-        );
-        let branch = TypedComp::new(
+        if nested && reifier.masks {
+            handled = reifier
+                .exits_at(row)
+                .handle_or_skip(&id, &skip, &carried, &resume, handled);
+        }
+        dispatch = reifier.exits_at(row).branch_at(
+            "t",
+            &id,
+            arm_id,
+            handled,
+            dispatch,
             CompSig::new(result.clone(), ambient.clone()),
-            TypedCompKind::If(
-                var(test.name(), test.ty().clone()),
-                Box::new(handled),
-                Box::new(dispatch),
-            ),
-        );
-        dispatch = TypedComp::new(
-            branch.sig().clone(),
-            TypedCompKind::Bind(Box::new(compare), test, Box::new(branch)),
         );
     }
+    if let Some(pending) = pending {
+        dispatch = pending.open(argument, dispatch);
+    }
     let op_arm = (
-        abi::eop_pattern(row.clone(), id, skip, argument, queue),
+        abi::eop_pattern(row.clone(), id, skip, carried, queue),
         dispatch,
     );
 
@@ -2136,19 +2206,6 @@ fn row_vars(ty: &CoreType, out: &mut BTreeSet<Sym>) {
         }
         _ => {}
     }
-}
-
-/// The instantiation that binds each quantifier to itself: a driver is
-/// quantified exactly as the function it is minted inside, and is called from
-/// there.
-fn identity_instantiation(quantifiers: &[CoreQuantifier]) -> Vec<CoreInstantiation> {
-    quantifiers
-        .iter()
-        .map(|q| match q {
-            CoreQuantifier::Type(name) => CoreInstantiation::Type(Type::Var(*name)),
-            CoreQuantifier::Row(name) => CoreInstantiation::Row(EffRow::Var(*name)),
-        })
-        .collect()
 }
 
 /// Whether any clause declares its resumption at a row that reifies.
@@ -2292,7 +2349,7 @@ fn spelled_resume(
         redrive.sig().clone(),
         TypedCompKind::Call {
             callee: driver,
-            instantiation: identity_instantiation(&reifier.quantifiers),
+            instantiation: abi::identity_instantiation(&reifier.quantifiers),
             args,
         },
     );
@@ -2305,18 +2362,6 @@ fn spelled_resume(
         CoreType::Thunk(Box::new(lambda.sig().clone())),
         TypedValueKind::Thunk(Box::new(lambda)),
     ))
-}
-
-fn lam(params: Vec<TypedBinder>, body: TypedComp) -> TypedComp {
-    let signature = CoreFnSig::new(
-        Vec::new(),
-        params.iter().map(|param| param.ty().clone()).collect(),
-        body.sig().clone(),
-    );
-    TypedComp::new(
-        CompSig::new(CoreType::Function(Box::new(signature)), EffRow::Empty),
-        TypedCompKind::Lam(params, Box::new(body)),
-    )
 }
 
 /// A variable standing for a binder.
@@ -2392,12 +2437,11 @@ fn source_tuple<'a>(types: impl Iterator<Item = &'a CoreType>) -> Option<CoreTyp
 /// the rewritten function and the drivers it minted.
 pub(super) fn reify_handles(
     f: &TypedCoreFn,
-    reified: &BTreeSet<Sym>,
+    extends: bool,
     cells: &mut Reifier<'_>,
 ) -> Option<(TypedCoreFn, Vec<TypedCoreFn>)> {
     cells.enter(f)?;
     let mut sites = Sites {
-        reified,
         reifier: cells,
         generated: Vec::new(),
     };
@@ -2411,9 +2455,10 @@ pub(super) fn reify_handles(
         reifier: sites.reifier,
     }
     .comp(&body, &());
-    // A host that drives the island performs what the island's direct code
-    // does, on top of its own row.
-    let signature = if generated.is_empty() {
+    // A caller of a driver performs the island's effects even when it
+    // mints no driver of its own. A closed row has no tail to extend, so
+    // its signature must take the same ambient row as the driver here.
+    let signature = if generated.is_empty() && !extends {
         f.sig().clone()
     } else {
         CoreFnSig::new(
@@ -2476,7 +2521,6 @@ impl Rewrite for Runners<'_, '_> {
 /// reifier rather than returned, because the rewrite has to rebuild a tree
 /// either way and the caller reads the reason from one place.
 struct Sites<'a, 'b> {
-    reified: &'a BTreeSet<Sym>,
     reifier: &'a mut Reifier<'b>,
     generated: Vec<TypedCoreFn>,
 }
@@ -2583,7 +2627,7 @@ impl Rewrite for Sites<'_, '_> {
         if !ops
             .arms()
             .iter()
-            .any(|arm| self.reified.contains(&arm.name()))
+            .any(|arm| self.reifier.reified.contains(&arm.name()))
         {
             return self.descend_comp(comp, cx);
         }
@@ -2626,7 +2670,7 @@ impl Rewrite for Sites<'_, '_> {
             return comp.clone();
         };
         let signature = function.sig().clone();
-        let instantiation = identity_instantiation(signature.quantifiers());
+        let instantiation = abi::identity_instantiation(signature.quantifiers());
         self.generated.push(function);
         let cell = TypedBinder::new(self.reifier.mint("r0"), abi::eff(row));
         args.push(var(cell.name(), cell.ty().clone()));
@@ -2658,10 +2702,20 @@ pub(super) fn hosts_driver(f: &TypedCoreFn, reified: &BTreeSet<Sym>) -> bool {
     installs_handler_for(f, reified)
 }
 
-/// Whether some call in `f` names one of `callees`.
-pub(super) fn calls_any(f: &TypedCoreFn, callees: &BTreeSet<Sym>) -> bool {
+/// Direct callbacks share the enclosing ambient. A lambda that answers
+/// with cells runs at the island row instead, so building it (for example
+/// as a dictionary method) must not charge its caller for the cell driver.
+pub(super) fn calls_any(f: &TypedCoreFn, callees: &BTreeSet<Sym>, effects: &BTreeSet<Sym>) -> bool {
     let mut pending = vec![f.body()];
     while let Some(comp) = pending.pop() {
+        if matches!(comp.kind(), TypedCompKind::Lam(..))
+            && Reifier::thunk_body_row(comp.sig())
+                .labels()
+                .into_iter()
+                .any(|label| effects.contains(&label.name))
+        {
+            continue;
+        }
         if let TypedCompKind::Call { callee, .. } = comp.kind() {
             if callees.contains(callee) {
                 return true;
@@ -2927,7 +2981,7 @@ fn forced_name(body: &TypedComp, aliases: &mut BTreeMap<Sym, Sym>) -> Option<Sym
 
 /// A thunk type with the row its body performs closed: the labels it spells
 /// and no tail, except a tail spelling `keep`, which stays.
-fn close_thunk_row(ty: &CoreType, keep: Option<Sym>) -> CoreType {
+pub(super) fn close_thunk_row(ty: &CoreType, keep: Option<Sym>) -> CoreType {
     let CoreType::Thunk(sig) = ty else {
         return ty.clone();
     };
@@ -3474,6 +3528,8 @@ mod tests {
             names: BTreeMap::new(),
             reifying_quantifiers: &quantified,
             reifying: BTreeSet::new(),
+            masks: false,
+            cleanups: false,
             drivers: Vec::new(),
             answer: None,
             quantifiers: Vec::new(),

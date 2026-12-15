@@ -53,7 +53,7 @@ impl Solver {
                 // Keep an impossible source/Core crossing visible to the
                 // independent checker; it will become a coded E9997 violation
                 // instead of being silently rewritten to Unit.
-                source_type(&self.final_core(&self.core[&id])).map_or(Type::Exist(id), |ty| ty)
+                source_type(&self.final_core(&self.core[&id])).unwrap_or(Type::Exist(id))
             }
             Type::Exist(id) if self.int_defaults.contains(&id) => Type::Int,
             Type::Exist(_) => Type::Unit,

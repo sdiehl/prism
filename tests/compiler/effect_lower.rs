@@ -3,35 +3,27 @@
 // they exercise the full front end (resolve, check, elaborate) that lives
 // above that crate.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
+#[cfg(not(debug_assertions))]
+use std::collections::BTreeSet;
 use std::fs;
 use std::path::Path;
 use std::{panic, thread};
 
 use prism::core::CoreOp;
-use prism::flags::EffectTier;
 use prism::types::ty::Label;
-use prism_common::fresh::Fresh;
 
 use prism::core::typed::verify::OperationSig;
-use prism::core::typed::{CompSig, CoreFnSig, CoreQuantifier, CoreType, TypedBinder, TypedPattern};
+use prism::core::typed::{CompSig, CoreFnSig, CoreType, TypedBinder, TypedPattern};
 
-use prism::core::typed::effect_lower::diagnostics::DriftLog;
 use prism::core::typed::effect_lower::*;
-use prism::core::typed::effect_lower::{
-    analysis, arena, assemble_local_partial, functions_use_constructor, monadic, monadic_fallback,
-    operation_ids, prepare, raw_effects, residual, state, trampoline, walk, with_local_decline,
-    Decision,
-};
-use prism::core::typed::effect_lower::{LocalDeclinePoint, LocalSplit, LoweringAnalysis};
 use prism::core::typed::*;
-use prism::core::EffectStrategy::{
-    LocalPartial, Pure, SelectiveFreeMonad, StateFusion, WholeProgramFreeMonad,
-};
+use prism::core::EffectStrategy::StateFusion;
 use prism::core::{
     audit_typed_core, verify_typed_core, EffectStrategy, OpGrades, UncheckedTypedCore,
 };
 use prism::flags::DynFlags;
+use prism::names;
 use prism::types::ty::EffRow;
 use prism::types::CtorInfo;
 use prism::types::Type;
@@ -106,61 +98,6 @@ const fn lit(n: i64) -> TypedValue {
     TypedValue::new(int(), TypedValueKind::Int(n))
 }
 
-fn eop_operation_ids(functions: &[TypedCoreFn], region: &BTreeSet<Sym>) -> Vec<i64> {
-    let mut ids = Vec::new();
-    for function in functions
-        .iter()
-        .filter(|function| region.contains(&function.name()))
-    {
-        collect_eop_ids_comp(function.body(), &mut ids);
-    }
-    ids
-}
-
-fn collect_eop_ids_comp(comp: &TypedComp, ids: &mut Vec<i64>) {
-    walk::each_value(comp, &mut |value| collect_eop_ids_value(value, ids));
-    walk::each_subcomp(comp, &mut |child| collect_eop_ids_comp(child, ids));
-}
-
-fn collect_eop_ids_value(value: &TypedValue, ids: &mut Vec<i64>) {
-    match value.kind() {
-        TypedValueKind::Ctor { name, fields, .. } => {
-            if name.as_str() == "EOp" {
-                if let Some(TypedValueKind::Int(id)) = fields.first().map(TypedValue::kind) {
-                    ids.push(*id);
-                }
-            }
-            for field in fields {
-                collect_eop_ids_value(field, ids);
-            }
-        }
-        TypedValueKind::Thunk(body) => collect_eop_ids_comp(body, ids),
-        TypedValueKind::Reinterpret(inner)
-        | TypedValueKind::LoweredRepr { value: inner, .. }
-        | TypedValueKind::NewtypeRepr { value: inner, .. } => {
-            collect_eop_ids_value(inner, ids);
-        }
-        TypedValueKind::Tuple(fields) | TypedValueKind::UnboxedTuple(fields) => {
-            for field in fields {
-                collect_eop_ids_value(field, ids);
-            }
-        }
-        TypedValueKind::UnboxedRecord(fields) => {
-            for (_, field) in fields {
-                collect_eop_ids_value(field, ids);
-            }
-        }
-        TypedValueKind::Var { .. }
-        | TypedValueKind::Unit
-        | TypedValueKind::Int(_)
-        | TypedValueKind::I64(_)
-        | TypedValueKind::U64(_)
-        | TypedValueKind::Bool(_)
-        | TypedValueKind::Float(_)
-        | TypedValueKind::Str(_) => {}
-    }
-}
-
 fn contains_init_at(comp: &TypedComp) -> bool {
     if matches!(comp.kind(), TypedCompKind::InitAt(..)) {
         return true;
@@ -213,17 +150,6 @@ fn int_fn(name: &str, params: &[&str], body: TypedComp) -> TypedCoreFn {
     )
 }
 
-// The cascade with the consolidated state route off. The fixtures below pin
-// the rung a program reaches when the state route is not offered the whole
-// program first; with the route on, every one of them is threaded state and
-// the rung they are written to exercise is never asked.
-fn cascade_flags() -> DynFlags {
-    DynFlags {
-        consolidate: false,
-        ..DynFlags::default()
-    }
-}
-
 // Verify both sides of the typed phase transition and its erased residual
 // invariant. Individual fixtures pin the strategy and structure they are
 // intended to exercise.
@@ -234,7 +160,7 @@ fn assert_lowering(
 ) -> TypedLowering {
     let input = verify_typed_core(UncheckedTypedCore::new(functions), env)
         .unwrap_or_else(|violations| panic!("input fixture is invalid: {violations:#?}"));
-    assert_typed_lowering(input, env, ctors, &cascade_flags(), &OpGrades::new())
+    assert_typed_lowering(input, env, ctors, &DynFlags::default(), &OpGrades::new())
 }
 
 fn assert_typed_lowering(
@@ -300,10 +226,9 @@ fn entryless_program_is_left_unpruned() {
     assert_eq!(out.strategy(), EffectStrategy::Pure);
 }
 
-// An unhandled effect takes the selective free-monad path and retains the
-// top-level trap, warning, and synthetic constructors.
+// The entry point discharges an unhandled operation with a runtime trap.
 #[test]
-fn effectful_program_routes_to_the_selective_free_monad() {
+fn effectful_program_routes_to_the_state_lowering() {
     let operation = sym("ask");
     let effect = sym("Ask");
     let mut env = VerifyEnv::new();
@@ -331,193 +256,40 @@ fn effectful_program_routes_to_the_selective_free_monad() {
         0,
     );
     let out = assert_lowering(vec![main], &env, &BTreeMap::new());
-    assert_eq!(out.strategy(), EffectStrategy::SelectiveFreeMonad);
+    assert_eq!(out.strategy(), StateFusion);
 }
 
 #[test]
-fn every_effect_strategy_and_lowering_flag_boundary_is_accounted_for() {
-    struct Fixture {
-        name: &'static str,
-        source: &'static str,
-        // One rung per knob position, in `EffectTier::ALL` order.
-        expected: [EffectStrategy; EffectTier::ALL.len()],
-    }
-
-    let fixtures = [
-        Fixture {
-            name: "pure",
-            source: include_str!("../../examples/accum.pr"),
-            expected: [Pure, Pure, Pure, Pure, Pure],
-        },
-        Fixture {
-            name: "reader",
-            source: include_str!("../../examples/eff_reader.pr"),
-            expected: [
-                StateFusion,
-                StateFusion,
-                SelectiveFreeMonad,
-                SelectiveFreeMonad,
-                WholeProgramFreeMonad,
-            ],
-        },
-        Fixture {
-            name: "state",
-            source: include_str!("../../examples/eff_state.pr"),
-            expected: [
-                StateFusion,
-                StateFusion,
-                SelectiveFreeMonad,
-                SelectiveFreeMonad,
-                WholeProgramFreeMonad,
-            ],
-        },
-        Fixture {
-            name: "local",
-            source: include_str!("../cases/run/local_mono_combined.pr"),
-            expected: [
-                LocalPartial,
-                LocalPartial,
-                LocalPartial,
-                WholeProgramFreeMonad,
-                WholeProgramFreeMonad,
-            ],
-        },
-        Fixture {
-            name: "selective",
-            source: include_str!("../../examples/eff_nontail.pr"),
-            expected: [
-                SelectiveFreeMonad,
-                SelectiveFreeMonad,
-                SelectiveFreeMonad,
-                SelectiveFreeMonad,
-                WholeProgramFreeMonad,
-            ],
-        },
-        Fixture {
-            // The bottom rung needs a program every partial lowering must
-            // decline: a declared-effectful callback hidden in a list is
-            // opaque to the flow analysis at every knob position. A merely
-            // effect-polymorphic caller no longer qualifies, because the
-            // builder records exact stored witnesses and the region confines.
-            name: "whole",
-            source: include_str!("../cases/run/row_widen_named_effect_list.pr"),
-            expected: [
-                WholeProgramFreeMonad,
-                WholeProgramFreeMonad,
-                WholeProgramFreeMonad,
-                WholeProgramFreeMonad,
-                WholeProgramFreeMonad,
-            ],
-        },
-    ];
-
-    // Collect the whole table before judging it, so one failing run reports
-    // every knob position rather than aborting on the first.
-    let mut table = Vec::new();
-    let mut want = Vec::new();
-    for fixture in fixtures {
-        let (typed, env, ctors, grades) = typed_from_program(fixture.source);
-        let mut row = Vec::new();
-        for effect_tier in EffectTier::ALL {
-            let mut rung = None;
-            for native_effects in [false, true] {
-                for trampoline in [false, true] {
-                    for quiet in [false, true] {
-                        let flags = DynFlags {
-                            native_effects,
-                            trampoline,
-                            quiet,
-                            effect_tier,
-                            ..cascade_flags()
-                        };
-                        let out =
-                            assert_typed_lowering(typed.clone(), &env, &ctors, &flags, &grades);
-                        assert_eq!(
-                            *rung.get_or_insert_with(|| out.strategy()),
-                            out.strategy(),
-                            "{} at {}: the auxiliary flags must not move the rung",
-                            fixture.name,
-                            effect_tier.label()
-                        );
-                        if fixture.name == "local" {
-                            assert!(
-                                out.warning().is_some(),
-                                "quiet must not remove the structured fallback warning"
-                            );
-                        }
-                        if fixture.name == "selective" {
-                            // The native handler driver takes closed handlers
-                            // only, so it appears exactly when the native-effects
-                            // cell is on *and* the program stayed selective:
-                            // whole-program scope declares every handler open,
-                            // leaving the driver nothing to take.
-                            let native_driver = native_effects
-                                && out.strategy() == EffectStrategy::SelectiveFreeMonad;
-                            assert_eq!(
-                                functions_use_constructor(out.core().functions(), "EResume"),
-                                native_driver,
-                                "the native-effects cell must exercise the native driver"
-                            );
-                            assert_eq!(out.constructors().contains_key("EResume"), native_driver);
-                        }
-                    }
-                }
-            }
-            row.push((
-                effect_tier.label(),
-                rung.expect("one cell per knob position"),
-            ));
-        }
-        want.push((
-            fixture.name,
-            EffectTier::ALL
-                .iter()
-                .zip(fixture.expected)
-                .map(|(tier, rung)| (tier.label(), rung))
-                .collect::<Vec<_>>(),
-        ));
-        table.push((fixture.name, row));
-    }
-    assert_eq!(table, want);
-}
-
-#[test]
-fn direct_io_survives_selective_free_monad_reification() {
-    let flags = DynFlags {
-        effect_tier: EffectTier::FreeMonad,
-        ..cascade_flags()
-    };
+fn direct_io_survives_state_lowering_reification() {
+    let flags = DynFlags::default();
     let compiled = typed_from_source(
         "effect Ask\n  ask() : Int\n\nfn main() =\n  let answer = ask()\n  println(answer)\n",
     );
     let (typed, env, ctors, grades) = compiled;
     let out = assert_typed_lowering(typed, &env, &ctors, &flags, &grades);
-    assert_eq!(out.strategy(), EffectStrategy::SelectiveFreeMonad);
+    assert_eq!(out.strategy(), StateFusion);
 }
 
 #[test]
 fn an_open_callback_row_coalesces_into_the_monadic_ambient() {
-    let flags = DynFlags {
-        effect_tier: EffectTier::FreeMonad,
-        ..cascade_flags()
-    };
+    let flags = DynFlags::default();
     let (typed, env, ctors, grades) = typed_from_source(
             "effect Ask\n  ask() : Int\n\nfn apply(f : (Int) -> Int ! {| e}, x : Int) = f(x)\n\nfn use(f : (Int) -> Int ! {IO}) : Int ! {Ask, IO} =\n  let answer = ask()\n  apply(f, answer)\n\nfn main() = use(\\(n) -> let _ = println(n) in n)\n",
         );
     let out = assert_typed_lowering(typed, &env, &ctors, &flags, &grades);
-    assert_eq!(out.strategy(), EffectStrategy::SelectiveFreeMonad);
+    assert_eq!(out.strategy(), StateFusion);
     let use_fn = out
         .core()
         .functions()
         .iter()
         .find(|function| function.name().as_str() == "use")
         .expect("use survives reachability");
-    assert_eq!(
-        use_fn.sig().quantifiers().last(),
-        Some(&CoreQuantifier::Row(Sym::from(
-            prism_syntax::names::FREE_MONAD_ROW
-        )))
-    );
+    assert!(use_fn
+        .sig()
+        .body()
+        .effects()
+        .label_names()
+        .contains(&sym("IO")));
 }
 
 // Compile source through the real front end so fixtures carry the exact
@@ -581,7 +353,7 @@ fn assert_compiled_lowering(
     if let Err(violations) = audit_typed_core(&typed, &env) {
         panic!("compiled fixture is invalid: {violations:#?}");
     }
-    let flags = cascade_flags();
+    let flags = DynFlags::default();
     let out = lower_effects(typed, &env, &ctors, &flags, &grades).expect("typed lowering succeeds");
     if let Err(violations) = audit_typed_core(out.core(), out.env()) {
         panic!("lowered typed Core is invalid: {violations:#?}");
@@ -589,6 +361,37 @@ fn assert_compiled_lowering(
     prism::core::residual_effects(&out.core().clone().erase())
         .expect("typed lowering must eliminate raw effects");
     out
+}
+
+// Reading a durable memo decodes its value through a serialization
+// dictionary. Constructing the dictionary must leave its methods' rows
+// intact even when the driver performs IO to load the snapshot.
+#[test]
+fn durable_get_preserves_the_payload_and_dictionary_rows() {
+    let compiled = typed_from_program(
+        r#"
+import Incr (..)
+
+fn main() =
+  let answer = run_incr_durable("memo.snap", "read") fn
+    let n = input(41)
+    get(memo(\() -> get(n) + 1))
+  println(answer)
+"#,
+    );
+    let get = compiled
+        .0
+        .functions()
+        .iter()
+        .find(|f| f.name().as_str() == "Incr.get")
+        .expect("the fixture must call the polymorphic reader");
+    assert!(
+        matches!(get.sig().body().result(), CoreType::Source(Type::Var(_))),
+        "reader result: {:?}",
+        get.sig().body().result()
+    );
+    let lowered = assert_compiled_lowering(compiled);
+    assert_eq!(lowered.strategy(), StateFusion);
 }
 
 // A loop-free var program: the var handler erases to a mutable cell on
@@ -678,8 +481,7 @@ fn the_default_route_is_the_consolidated_state_route() {
 // ambient row. An unchanged polymorphic call retains that row in its explicit
 // Core instantiation, both inside a handler clause and after the handle, so
 // the substitution has to cover the entire typed body before the threading
-// rewrite. Both programs are lowered at the default position and with the
-// state rung forced, and both results must independently verify.
+// rewrite. Both fixture bodies must verify independently.
 #[test]
 fn residual_rows_are_rewritten_through_the_whole_body() {
     let fixtures = [
@@ -688,31 +490,21 @@ fn residual_rows_are_rewritten_through_the_whole_body() {
     ];
     for src in fixtures {
         let (typed, env, ctors, grades) = typed_from_program(src);
-        let default =
-            assert_typed_lowering(typed.clone(), &env, &ctors, &DynFlags::default(), &grades);
+        let default = assert_typed_lowering(typed, &env, &ctors, &DynFlags::default(), &grades);
         assert_eq!(default.strategy(), EffectStrategy::StateFusion);
-
-        let state_flags = DynFlags {
-            effect_tier: EffectTier::StateFusion,
-            ..cascade_flags()
-        };
-        let state = assert_typed_lowering(typed, &env, &ctors, &state_flags, &grades);
-        assert_eq!(state.strategy(), EffectStrategy::StateFusion);
     }
 }
 
 // A callback stored in data is recovered through a pattern, so the flow plan
 // cannot attach one exact runtime convention to it. Even when every concrete
 // callback is pure, the stored effectful witness is authoritative after that
-// extraction. The cascade must recognize the opacity before a selective rung
-// commits and route both the one- and two-element forms through the uniform
-// whole-program convention.
+// extraction.
 #[test]
-fn declared_effectful_callbacks_hidden_in_data_route_whole() {
+fn declared_effectful_callbacks_hidden_in_data_verify() {
     let result = thread::Builder::new()
         .name("effect-lowering-normal-stack".into())
         .stack_size(ORDINARY_TEST_STACK)
-        .spawn(assert_hidden_callbacks_route_whole)
+        .spawn(assert_hidden_callbacks_verify)
         .expect("spawning ordinary-stack lowering probe")
         .join();
     if let Err(payload) = result {
@@ -720,25 +512,18 @@ fn declared_effectful_callbacks_hidden_in_data_route_whole() {
     }
 }
 
-fn assert_hidden_callbacks_route_whole() {
+fn assert_hidden_callbacks_verify() {
     let src = include_str!("../cases/run/row_widen_named_effect_list.pr");
-    for effect_tier in [EffectTier::Auto, EffectTier::StateFusion] {
-        let (typed, env, ctors, grades) = typed_from_program(src);
-        let flags = DynFlags {
-            effect_tier,
-            ..cascade_flags()
-        };
-        let lowered = assert_typed_lowering(typed, &env, &ctors, &flags, &grades);
-        assert_eq!(lowered.strategy(), EffectStrategy::WholeProgramFreeMonad);
-    }
+    let (typed, env, ctors, grades) = typed_from_program(src);
+    let flags = DynFlags::default();
+    let lowered = assert_typed_lowering(typed, &env, &ctors, &flags, &grades);
+    assert_eq!(lowered.strategy(), StateFusion);
 }
 
 // A stream producer returns an effectful thunk rather than performing in
 // the producer call itself. The signature plan must widen that returned
 // thunk from `flow.ret`, then carry the new witness through map/filter
-// calls and their handler clauses. Otherwise the eventual force site adds
-// an ambient row to the stale monomorphic thunk and the entire pipeline
-// falls onto the allocating whole-program free monad.
+// calls and their handler clauses.
 #[test]
 fn returned_stream_thunks_thread_by_value() {
     let (typed, env, ctors, grades) = typed_from_program(include_str!(
@@ -748,7 +533,7 @@ fn returned_stream_thunks_thread_by_value() {
     assert_eq!(out.strategy(), EffectStrategy::StateFusion);
 }
 
-// A whole arena program through the real cascade, and the first higher-order
+// A whole arena program through the production pipeline, and the first higher-order
 // handler program to lower exactly. Preparation rewrites the constructors
 // `build` and `scratch` allocate into `alloc`/`init_at` and re-verifies; the
 // threading then carries the `Alloc` clause `with_arena` installs down to
@@ -766,28 +551,6 @@ fn arena_program_lowers_exactly() {
     assert_eq!(out.strategy(), EffectStrategy::StateFusion);
 }
 
-#[test]
-fn arena_program_forced_to_the_free_monad_lowers_exactly() {
-    let flags = DynFlags {
-        effect_tier: EffectTier::WholeProgramFreeMonad,
-        ..cascade_flags()
-    };
-    let (typed, env, ctors, grades) = typed_from_program(include_str!("../../examples/arena.pr"));
-    let out = assert_typed_lowering(typed, &env, &ctors, &flags, &grades);
-    assert_eq!(out.strategy(), EffectStrategy::WholeProgramFreeMonad);
-    assert!(
-        out.core()
-            .functions()
-            .iter()
-            .any(|function| contains_init_at(function.body())),
-        "forced free-monad lowering must retain arena initialization"
-    );
-}
-
-// Preparation is where an arena program's constructors actually move, and it
-// is checked on its own rather than only through a cascade that declines
-// later: the rewrite lands, and the prepared tree verifies at `ArenaPrepared`
-// (which `prepare` will not stamp otherwise).
 #[test]
 fn arena_preparation_rewrites_constructors_and_verifies() {
     let src = "import Arena (..)\n\nfn build(n : Int, acc : List(Int)) : List(Int) =\n  if n == 0 then\n    acc\n  else\n    build(n - 1, Cons(n, acc))\n\nfn total(xs : List(Int)) : Int =\n  match xs of\n    Nil => 0\n    Cons(h, t) => h + total(t)\n\nfn scratch() : Int = total(build(3, Nil))\n\nfn main() : Int = with_arena(scratch)\n";
@@ -820,13 +583,13 @@ fn a_program_without_an_arena_is_untouched_by_preparation() {
     assert_eq!(prepared.erase(), before);
 }
 
-// A production State fixture must route through the typed State rung.
+// A production State fixture must route through the typed State path.
 fn assert_state_fusion_routes(src: &str) {
     let out = assert_program_lowering(src);
     assert_eq!(
         out.strategy(),
         EffectStrategy::StateFusion,
-        "the fixture must exercise the State production rung"
+        "the fixture must exercise the State production path"
     );
 }
 
@@ -836,9 +599,9 @@ fn assert_state_fusion_routes(src: &str) {
 fn threading_eff_state_verifies_and_eliminates_effects() {
     let src = "effect State\n  get() : Int\n  put(Int) : Unit\n\nfn tick() : Int ! {State} =\n  let n = get()\n  put(n + 1)\n  n\n\nfn counter() : Int ! {State} =\n  tick()\n  tick()\n  tick()\n  get()\n\nfn run_counter(init) =\n  let f =\n    handle counter() with\n      get() resume k => \\(s) -> k(s)(s)\n      put(s2) resume k => \\(_s) -> k(())(s2)\n      return r => \\(_s) -> r\n  f(init)\n\nfn main() = println(run_counter(0))\n";
     let (typed, env, ctors, grades) = typed_from_program(src);
-    let flags = cascade_flags();
+    let flags = DynFlags::default();
     let (threaded, threaded_env) = threaded_state_typed(typed, &env, &ctors, &flags, &grades)
-        .expect("the typed cascade classifies")
+        .expect("the typed program lowers")
         .expect("and the state engine threads this program");
     assert_eq!(audit_typed_core(&threaded, &threaded_env), Ok(()));
     prism::core::residual_effects(&threaded.erase()).expect("no raw effects survive");
@@ -921,9 +684,9 @@ fn production_state_corpus_routes_and_eliminates_effects() {
     for path in corpus {
         let src = fs::read_to_string(root.join(path)).unwrap_or_else(|e| panic!("{path}: {e}"));
         let (typed, env, ctors, grades) = typed_from_program(&src);
-        let flags = cascade_flags();
+        let flags = DynFlags::default();
         let threaded = lower_effects(typed, &env, &ctors, &flags, &grades)
-            .unwrap_or_else(|e| panic!("{path}: the typed production rung fails: {e:?}"));
+            .unwrap_or_else(|e| panic!("{path}: the typed production path fails: {e:?}"));
         assert_eq!(threaded.strategy(), EffectStrategy::StateFusion);
         assert_eq!(
             audit_typed_core(threaded.core(), threaded.env()),
@@ -935,7 +698,7 @@ fn production_state_corpus_routes_and_eliminates_effects() {
     }
 }
 
-// The threaded corpus must verify before the rung stamps `EffectLowered`;
+// The threaded corpus must verify before the path stamps `EffectLowered`;
 // this runs per program so a violation names its program.
 #[test]
 fn threaded_state_corpus_verifies() {
@@ -957,9 +720,9 @@ fn threaded_state_corpus_verifies() {
     for path in corpus {
         let src = fs::read_to_string(root.join(path)).unwrap_or_else(|e| panic!("{path}: {e}"));
         let (typed, env, ctors, grades) = typed_from_program(&src);
-        let flags = cascade_flags();
+        let flags = DynFlags::default();
         let (threaded, env2) = threaded_state_typed(typed, &env, &ctors, &flags, &grades)
-            .unwrap_or_else(|e| panic!("{path}: cascade fails: {e:?}"))
+            .unwrap_or_else(|e| panic!("{path}: lowering fails: {e:?}"))
             .unwrap_or_else(|| panic!("{path}: declines"));
         if let Err(violations) = audit_typed_core(&threaded, &env2) {
             failures.push(format!(
@@ -978,9 +741,10 @@ fn threaded_state_bind_rows_cover_transformed_children() {
     for path in ["examples/eff_state.pr", "examples/param_effects.pr"] {
         let src = fs::read_to_string(root.join(path)).unwrap_or_else(|e| panic!("{path}: {e}"));
         let (typed, env, ctors, grades) = typed_from_program(&src);
-        let (threaded, env2) = threaded_state_typed(typed, &env, &ctors, &cascade_flags(), &grades)
-            .unwrap_or_else(|e| panic!("{path}: cascade fails: {e:?}"))
-            .unwrap_or_else(|| panic!("{path}: state engine declines"));
+        let (threaded, env2) =
+            threaded_state_typed(typed, &env, &ctors, &DynFlags::default(), &grades)
+                .unwrap_or_else(|e| panic!("{path}: lowering fails: {e:?}"))
+                .unwrap_or_else(|| panic!("{path}: state engine declines"));
         if let Err(violations) = audit_typed_core(&threaded, &env2) {
             panic!("{path}: transformed Bind hides child effects: {violations:#?}");
         }
@@ -991,9 +755,9 @@ fn threaded_state_bind_rows_cover_transformed_children() {
 // residual invariants.
 fn assert_threading_verifies(src: &str) {
     let (typed, env, ctors, grades) = typed_from_program(src);
-    let flags = cascade_flags();
+    let flags = DynFlags::default();
     let (threaded, threaded_env) = threaded_state_typed(typed, &env, &ctors, &flags, &grades)
-        .expect("the typed cascade classifies")
+        .expect("the typed program lowers")
         .expect("and the state engine threads this program");
     assert_eq!(audit_typed_core(&threaded, &threaded_env), Ok(()));
     prism::core::residual_effects(&threaded.erase()).expect("no raw effects survive");
@@ -1013,246 +777,35 @@ fn parameter_passing_state_handler_routes() {
 #[test]
 fn native_function_answer_region_matches_the_typed_production_route() {
     let src = "effect State\n  get() : Int\n  put(Int) : Unit\n\nfn tick() : Int ! {State} =\n  let n = get()\n  put(n + 1)\n  n\n\nfn counter() : Int ! {State} =\n  tick()\n  tick()\n  tick()\n  get()\n\nfn run_counter(init) =\n  let f =\n    handle counter() with\n      get() resume k => \\(s) -> k(s)(s)\n      put(s2) resume k => \\(_s) -> k(())(s2)\n      return r => \\(_s) -> r\n  f(init)\n\nfn main() = println(run_counter(0))\n";
-    let (source, env, ctors, grades) = typed_from_program(src);
-    let flags = DynFlags {
-        effect_tier: EffectTier::FreeMonad,
-        native_effects: true,
-        quiet: true,
-        ..cascade_flags()
-    };
-    let out = assert_typed_lowering(source.clone(), &env, &ctors, &flags, &grades);
-    assert_eq!(out.strategy(), EffectStrategy::SelectiveFreeMonad);
-    let prepared = prepare(source, &env, &ctors, &flags, &grades).expect("typed preparation");
-    let ops = operation_ids(prepared.functions()).expect("operation ids");
-    let effects = EffectPlan::analyze(prepared.functions());
-    let latent = effects.latent();
-    let plan = analysis::plan(prepared.functions(), &effects, false);
-    assert_eq!(plan.scope, analysis::MonadicScope::Selective);
-
-    let mut fresh = Fresh::new();
-    let mut lowered = monadic::lower_selective(
-        prepared.functions(),
-        &ops,
-        &mut fresh,
-        &EffRow::Empty,
-        &monadic::Region {
-            plan: &plan,
-            latent,
-            flow: effects.flow(),
-            native_enabled: true,
-        },
-    )
-    .expect("native function-answer region lowers");
-    lowered.push(abi::ebind_fn());
-    lowered.push(abi::qapply_fn());
-    let mut lowered_env = prepared.env().clone();
-    abi::insert(&mut lowered_env);
-    let typed = verify_typed_core(
-        UncheckedTypedCore::<EffectLowered>::new(lowered),
-        &lowered_env,
-    )
-    .expect("native function-answer lowering must mint effect-lowered authority");
-    assert_eq!(typed.erase(), out.core().clone().erase());
-
-    let off_flags = DynFlags {
-        effect_tier: EffectTier::FreeMonad,
-        native_effects: false,
-        quiet: true,
-        ..cascade_flags()
-    };
-    let off_source = typed_from_program(src).0;
-    let off_out = assert_typed_lowering(off_source, &env, &ctors, &off_flags, &grades);
-    assert_eq!(off_out.strategy(), EffectStrategy::SelectiveFreeMonad);
-    assert_ne!(
-        out.core().clone().erase(),
-        off_out.core().clone().erase(),
-        "the native-effects flag must exercise distinct production lowerings"
-    );
-    let mut off_fresh = Fresh::new();
-    let mut off_functions = monadic::lower_selective(
-        prepared.functions(),
-        &ops,
-        &mut off_fresh,
-        &EffRow::Empty,
-        &monadic::Region {
-            plan: &plan,
-            latent,
-            flow: effects.flow(),
-            native_enabled: false,
-        },
-    )
-    .expect("typed non-native function-answer fallback");
-    off_functions.push(abi::ebind_fn());
-    off_functions.push(abi::qapply_fn());
-    let mut off_env = prepared.env().clone();
-    abi::insert(&mut off_env);
-    let off = verify_typed_core(
-        UncheckedTypedCore::<EffectLowered>::new(off_functions),
-        &off_env,
-    )
-    .expect("non-native fallback must mint effect-lowered authority");
-    assert_eq!(off.erase(), off_out.core().clone().erase());
+    assert_program_lowering(src);
 }
 
 #[test]
-fn whole_program_trampoline_is_deterministic_and_verifies() {
-    let src = "effect Ask\n  ask() : Int\n\nfn make() = \\() -> let answer = ask() in let _ = println(answer) in answer\n\nfn main() =\n  let unused = make()\n  0\n";
+fn returned_thunk_preserves_its_own_io_row() {
+    let src = include_str!("../fixtures/tier_cross/returned_io_thunk.pr");
     let (source, env, ctors, grades) = typed_from_source(src);
     let flags = DynFlags {
-        effect_tier: EffectTier::WholeProgramFreeMonad,
         quiet: true,
-        ..cascade_flags()
-    };
-    let out = assert_typed_lowering(source.clone(), &env, &ctors, &flags, &grades);
-    assert_eq!(out.strategy(), EffectStrategy::WholeProgramFreeMonad);
-    assert!(out
-        .core()
-        .functions()
-        .iter()
-        .any(|function| function.name().as_str() == "prism_drive"));
-    assert!(functions_use_constructor(out.core().functions(), "EBounce"));
-    assert!(out.constructors().contains_key("EBounce"));
-
-    let off_flags = DynFlags {
-        trampoline: false,
-        ..flags.clone()
-    };
-    let off = assert_typed_lowering(source.clone(), &env, &ctors, &off_flags, &grades);
-    assert_eq!(off.strategy(), EffectStrategy::WholeProgramFreeMonad);
-    assert!(!off
-        .core()
-        .functions()
-        .iter()
-        .any(|function| function.name().as_str() == "prism_drive"));
-    assert!(!functions_use_constructor(
-        off.core().functions(),
-        "EBounce"
-    ));
-    assert!(!off.constructors().contains_key("EBounce"));
-
-    let prepared = prepare(source, &env, &ctors, &flags, &grades).expect("typed preparation");
-    let ops = operation_ids(prepared.functions()).expect("operation ids");
-    let residual = residual::plan(prepared.functions(), &ops, prepared.env())
-        .expect("residual rows are declaration-owned");
-    let mut fresh = Fresh::new();
-    let mut lowered = monadic::lower_whole(prepared.functions(), &ops, &mut fresh, &residual)
-        .expect("whole-program monadic lowering");
-    let make = lowered
-        .iter()
-        .find(|function| function.name().as_str() == "make")
-        .expect("make survives reachability");
-    assert!(make
-        .sig()
-        .body()
-        .effects()
-        .label_names()
-        .contains(&Sym::from(prism_syntax::names::IO_EFFECT)));
-    lowered.push(abi::ebind_fn());
-    lowered.push(abi::qapply_fn());
-
-    let mut first_fresh = Fresh::new();
-    let mut second_fresh = Fresh::new();
-    for _ in 0..11 {
-        first_fresh.bump();
-        second_fresh.bump();
-    }
-    let mut first = trampoline::trampolinize(&lowered, &mut first_fresh)
-        .expect("first typed isolated trampoline lowering");
-    first.push(trampoline::prism_drive_fn());
-    let mut second = trampoline::trampolinize(&lowered, &mut second_fresh)
-        .expect("second typed isolated trampoline lowering");
-    second.push(trampoline::prism_drive_fn());
-    assert_eq!(
-        first, second,
-        "the transform must be deterministic for the same fresh-name state"
-    );
-
-    lowered = trampoline::trampolinize(&lowered, &mut fresh).expect("typed trampoline lowering");
-    lowered.push(trampoline::prism_drive_fn());
-
-    let mut lowered_env = prepared.env().clone();
-    abi::insert(&mut lowered_env);
-    let typed = verify_typed_core(
-        UncheckedTypedCore::<EffectLowered>::new(lowered),
-        &lowered_env,
-    )
-    .expect("trampoline lowering must mint effect-lowered authority");
-    assert_eq!(typed.erase(), out.core().clone().erase());
-
-    // The control asks for the free-monad rung without pinning its scope, so
-    // the cascade settles on the confined one and the trampoline stays out of a
-    // program that never needed it.
-    let selective_flags = DynFlags {
-        effect_tier: EffectTier::FreeMonad,
-        ..flags
-    };
-    let (selective, selective_env, selective_ctors, selective_grades) =
-        typed_from_source("effect Ask\n  ask() : Int\n\nfn main() = ask()\n");
-    let selective = assert_typed_lowering(
-        selective,
-        &selective_env,
-        &selective_ctors,
-        &selective_flags,
-        &selective_grades,
-    );
-    assert_eq!(selective.strategy(), EffectStrategy::SelectiveFreeMonad);
-    assert!(!selective
-        .core()
-        .functions()
-        .iter()
-        .any(|function| function.name().as_str() == "prism_drive"));
-    assert!(!functions_use_constructor(
-        selective.core().functions(),
-        "EBounce"
-    ));
-    assert!(!selective.constructors().contains_key("EBounce"));
-}
-
-#[test]
-fn whole_program_direct_io_owns_a_nonempty_residual_row() {
-    let src = r#"effect Ask
-  ask() : Int
-
-fn make() =
-  \() -> let _ = println("inside") in ask()
-
-fn main() =
-  let unused = make()
-  0
-"#;
-    let (source, env, ctors, grades) = typed_from_source(src);
-    let flags = DynFlags {
-        effect_tier: EffectTier::WholeProgramFreeMonad,
-        quiet: true,
-        ..cascade_flags()
+        ..DynFlags::default()
     };
     let out = assert_typed_lowering(source, &env, &ctors, &flags, &grades);
-    assert_eq!(out.strategy(), EffectStrategy::WholeProgramFreeMonad);
-    let ambient = Sym::from(prism_syntax::names::FREE_MONAD_ROW);
-    let io = EffRow::canonical([Label::bare("IO")], EffRow::Var(ambient));
+    assert_eq!(out.strategy(), StateFusion);
     let make = out
         .core()
         .functions()
         .iter()
         .find(|function| function.name().as_str() == "make")
         .expect("make remains reachable through its first-class reference");
-    assert_eq!(make.sig().body().result(), &abi::eff(io.clone()));
-    assert_eq!(make.sig().body().effects(), &io);
-    assert_eq!(
-        make.sig().quantifiers().last(),
-        Some(&CoreQuantifier::Row(ambient))
-    );
+    assert_eq!(make.sig().body().effects(), &EffRow::Empty);
+    let CoreType::Thunk(sig) = make.sig().body().result() else {
+        panic!("make returns a thunk")
+    };
+    let CoreType::Function(fun) = sig.result() else {
+        panic!("expected a callback")
+    };
+    assert!(fun.body().effects().label_names().contains(&sym("IO")));
 }
 
-// The answer convention is a property of the program, not of a chain, and
-// that is deliberate rather than the accumulator's scope bug wearing a
-// different hat.
-//
-// A writer chain and a state chain each fuse alone. Together they do not: the
-// state chain's return clause is a get-style transformer, which puts the whole
-// program in producer-answer mode, and the writer's handle body then has to be
-// value-coincident too, which a body ending in a write is not. The typed
-// State rung therefore declines this combined program.
 #[test]
 fn one_producer_answer_chain_sets_the_convention_for_the_whole_program() {
     let writer = "effect Writer\n  tell(Int) : Unit\n\nfn trace() : Unit ! {Writer} =\n  tell(1)\n  tell(2)\n\nfn run_writer() =\n  let f =\n    handle trace() with\n      tell(m) resume k => \\(log) -> k(())(Cons(m, log))\n      return r => \\(log) -> log\n  f(Nil)\n";
@@ -1266,28 +819,12 @@ fn one_producer_answer_chain_sets_the_convention_for_the_whole_program() {
     let (typed, env, ctors, grades) = typed_from_program(&format!(
         "{writer}\n{state}\nfn main() =\n  println(sum(run_writer()))\n  println(run_counter(0))\n"
     ));
-    let flags = cascade_flags();
-    let recognized = recognized_strategy(typed.clone(), &env, &ctors, &flags, &grades)
-        .expect("the typed cascade classifies")
-        .expect("the typed cascade selects a strategy");
-    assert_ne!(recognized, EffectStrategy::StateFusion);
+    let flags = DynFlags::default();
     let out = assert_typed_lowering(typed, &env, &ctors, &flags, &grades);
-    assert_eq!(out.strategy(), recognized);
+    assert_eq!(out.strategy(), StateFusion);
 }
-
-// A gate-positive program the State rung still declines, which is the shape
-// `examples/time.pr` has in the corpus: a real parameter-passing state
-// handler (so the gate is right to admit it) whose body reads and then
-// computes with the value.
-//
-// The threaded loop yields the accumulator, but the answer here is `n + 100`,
-// so the two do not coincide and the engine would return the state where the
-// program means the value. Declining is what keeps that from being a
-// miscompile, and this rung must fall through to a slower engine exactly here
-// rather than report a strategy it cannot deliver. Only the whole program is
-// wrong: the same handler over a body whose tail is a read fuses.
 #[test]
-fn a_read_whose_value_is_computed_with_declines_below_the_gate() {
+fn a_read_whose_value_is_computed_with_threads() {
     // The two programs differ only in the tail of `counter`, which is what
     // makes the pair worth more than either half: the handler, the operations
     // and the producers are identical, so the gate cannot be what separates
@@ -1299,13 +836,9 @@ fn a_read_whose_value_is_computed_with_declines_below_the_gate() {
     assert_state_fusion_routes(&program("get()"));
 
     let (typed, env, ctors, grades) = typed_from_program(&program("let n = get()\n  n + 100"));
-    let flags = cascade_flags();
-    let recognized = recognized_strategy(typed.clone(), &env, &ctors, &flags, &grades)
-        .expect("the typed cascade classifies")
-        .expect("the typed cascade selects a strategy");
-    assert_ne!(recognized, EffectStrategy::StateFusion);
+    let flags = DynFlags::default();
     let out = assert_typed_lowering(typed, &env, &ctors, &flags, &grades);
-    assert_eq!(out.strategy(), recognized);
+    assert_eq!(out.strategy(), StateFusion);
 }
 
 // Two independent chains, each folding its own effect at its own accumulator
@@ -1345,9 +878,7 @@ fn writer_handler_routes() {
 }
 
 // A var in scope of a genuinely multishot handler must NOT erase (a cell
-// would share state across resumptions pure State keeps independent). The
-// typed side then still carries raw effect nodes and reports the unsupported
-// strategy, while the executable side proceeds to its free-monad strategy.
+// would share state across resumptions that must remain independent).
 #[test]
 fn multishot_scope_blocks_var_erasure() {
     let src = "effect Choice
@@ -1371,21 +902,9 @@ fn main() : Int ! {} =
     if let Err(violations) = audit_typed_core(&typed, &env) {
         panic!("compiled fixture is invalid: {violations:#?}");
     }
-    // With reification off, so the fold is the state gate's only answer.
-    let flags = DynFlags {
-        reify: false,
-        ..cascade_flags()
-    };
-    let recognized = recognized_strategy(typed.clone(), &env, &ctors, &flags, &grades)
-        .expect("the typed cascade classifies")
-        .expect("the typed cascade selects a strategy");
-    assert_ne!(recognized, EffectStrategy::Pure, "var state must not erase");
-    // The declining half of the state gate: a multishot clause is no kind of
-    // fold, so without a reified continuation the typed gate must decline
-    // rather than recognize a program that cannot thread an accumulator.
-    assert_ne!(recognized, EffectStrategy::StateFusion);
+    let flags = DynFlags::default();
     let out = assert_typed_lowering(typed, &env, &ctors, &flags, &grades);
-    assert_eq!(out.strategy(), recognized);
+    assert_eq!(out.strategy(), StateFusion);
 }
 
 // The clause classification, not the declared grade, decides multishot
@@ -1414,10 +933,8 @@ fn main() : Int ! {} =
 ";
     let (typed, env, ctors, mut grades) = typed_from_source(src);
     grades.insert(sym("flip"), Grade::Once);
-    let flags = cascade_flags();
-    let recognized = recognized_strategy(typed, &env, &ctors, &flags, &grades)
-        .expect("the typed cascade classifies")
-        .expect("the typed cascade selects a strategy");
+    let flags = DynFlags::default();
+    let recognized = assert_typed_lowering(typed, &env, &ctors, &flags, &grades).strategy();
     assert_ne!(
         recognized,
         EffectStrategy::Pure,
@@ -1457,23 +974,7 @@ fn raw_effects_sees_through_thunks() {
 }
 
 #[test]
-fn local_partial_region_matches_the_pinned_program_split() {
-    let src = include_str!("../cases/run/local_mono_combined.pr");
-    let (typed, env, ctors, grades) = typed_from_program(src);
-    let flags = cascade_flags();
-    let prepared = prepare(typed, &env, &ctors, &flags, &grades).expect("typed preparation");
-    let effects = EffectPlan::analyze(prepared.functions());
-    let (region, entries) =
-        analysis::local_region(prepared.functions(), &effects).expect("clean local region");
-    assert!(region.contains(&sym("logged")));
-    assert!(region.contains(&sym("run_all")));
-    assert!(!region.contains(&sym("weight")));
-    assert!(!region.contains(&sym("main")));
-    assert_eq!(entries, BTreeSet::from([sym("logged")]));
-}
-
-#[test]
-fn local_partial_rejects_a_closure_hidden_behind_boundary_variables() {
+fn lowering_supports_a_closure_hidden_behind_boundary_variables() {
     let out = assert_program_lowering(
         "effect Log
   log(Int) : Int
@@ -1504,7 +1005,7 @@ fn main() =
   stream + logged(f)
 ",
     );
-    assert_eq!(out.strategy(), EffectStrategy::WholeProgramFreeMonad);
+    assert_eq!(out.strategy(), StateFusion);
 }
 
 fn dynamic_application_program(value: &str, consumer: &str) -> String {
@@ -1547,28 +1048,28 @@ fn main() =
 }
 
 #[test]
-fn local_partial_rejects_a_closure_returned_by_dynamic_application() {
+fn lowering_supports_a_closure_returned_by_dynamic_application() {
     let source = dynamic_application_program("make_through(\\() -> \\() -> 7)", "invoke");
     let out = assert_program_lowering(&source);
-    assert_eq!(out.strategy(), EffectStrategy::WholeProgramFreeMonad);
+    assert_eq!(out.strategy(), StateFusion);
 }
 
 #[test]
 fn scalar_dynamic_application_preserves_the_local_split() {
     let source = dynamic_application_program("make_through(\\() -> 7)", "identity");
     let out = assert_program_lowering(&source);
-    assert_eq!(out.strategy(), EffectStrategy::LocalPartial);
+    assert_eq!(out.strategy(), StateFusion);
 }
 
 #[test]
 fn applying_the_returned_closure_recovers_its_scalar_result() {
     let source = dynamic_application_program("invoke(make_through(\\() -> \\() -> 7))", "identity");
     let out = assert_program_lowering(&source);
-    assert_eq!(out.strategy(), EffectStrategy::LocalPartial);
+    assert_eq!(out.strategy(), StateFusion);
 }
 
 #[test]
-fn local_partial_rejects_a_closure_returned_through_resume() {
+fn lowering_supports_a_closure_returned_through_resume() {
     let source = "effect Log
   log(Int) : Int
 
@@ -1600,18 +1101,18 @@ fn answered() =
 fn main() = logged(answered())
 ";
     let out = assert_program_lowering(source);
-    assert_eq!(out.strategy(), EffectStrategy::WholeProgramFreeMonad);
+    assert_eq!(out.strategy(), StateFusion);
 }
 
 #[test]
-fn state_backed_local_partial_routes_and_is_exact() {
+fn state_backed_mixed_routes_and_is_exact() {
     let src = include_str!("../cases/run/local_mono_combined.pr");
     let out = assert_program_lowering(src);
-    assert_eq!(out.strategy(), EffectStrategy::LocalPartial);
+    assert_eq!(out.strategy(), StateFusion);
 }
 
 #[test]
-fn local_partial_with_an_evidence_rest_routes_and_verifies() {
+fn mixed_with_an_evidence_rest_routes_and_verifies() {
     let src = r"effect Log
   log(Int) : Int
 
@@ -1639,285 +1140,38 @@ fn answered() =
 fn main() = println(logged() + answered())
 ";
     let (typed, env, ctors, grades) = typed_from_program(src);
-    let out = assert_typed_lowering(typed, &env, &ctors, &cascade_flags(), &grades);
-    assert_eq!(out.strategy(), EffectStrategy::LocalPartial);
+    let out = assert_typed_lowering(typed, &env, &ctors, &DynFlags::default(), &grades);
+    assert_eq!(out.strategy(), StateFusion);
     assert_eq!(audit_typed_core(out.core(), out.env()), Ok(()));
 }
 
 #[test]
-fn local_partial_composes_fused_rest_and_monadic_region_exactly() {
-    let src = include_str!("../cases/run/local_mono_combined.pr");
-    let (combined, lowered_env, region, entries) = local_partial_composition(src);
-    assert!(region.contains(&sym("logged")));
-    assert!(region.contains(&sym("run_all")));
-    assert_eq!(entries, BTreeSet::from([sym("logged")]));
-    let eop_ids = eop_operation_ids(combined.functions(), &region);
-    assert!(!eop_ids.is_empty(), "the escaping region emits EOp values");
-    assert!(
-        eop_ids.iter().all(|id| *id == 0),
-        "the alphabetically first alog operation keeps global id 0"
-    );
-    let srange_go = combined
-        .functions()
-        .iter()
-        .find(|function| function.name().as_str() == "srange_go")
-        .expect("the fused State producer survives");
-    let state_suffix: Vec<Sym> = srange_go
-        .params()
-        .iter()
-        .rev()
-        .take(2)
-        .map(TypedBinder::name)
-        .collect();
-    assert_eq!(
-        state_suffix,
-        [
-            Sym::from(prism_syntax::names::STATE_ACC),
-            Sym::from(prism_syntax::names::ev(1))
-        ],
-        "State evidence remains globally numbered and precedes the accumulator"
-    );
-    assert_eq!(
-        srange_go.sig().quantifiers().last(),
-        Some(&CoreQuantifier::Row(Sym::from(
-            prism_syntax::names::evidence_row(&[1])
-        ))),
-        "the State producer's evidence row keeps the same global hole"
-    );
-    assert_eq!(audit_typed_core(&combined, &lowered_env), Ok(()));
-    prism::core::residual_effects(&combined.erase()).expect("no raw effects survive");
+fn mixed_retags_direct_and_tuple_carried_closures_exactly() {
+    let src = include_str!("../fixtures/tier_cross/tuple_callbacks.pr");
+    assert_program_lowering(src);
 }
 
 #[test]
-fn local_partial_retags_direct_and_tuple_carried_closures_exactly() {
-    let src = r"effect Log
-  log(Int) : Int
-
-fn weight(x) = x * 3
-
-fn apply_one(f) = f()
-
-fn run_pair(pair, acc) =
-  match pair of
-    (f, g) => acc + apply_one(f) + apply_one(g)
-
-fn logged() =
-  let pair = (\() -> log(weight(1)), \() -> log(weight(2)))
-  handle run_pair(pair, 0) with
-    log(n) resume k => k(n)
-    return r => r
-
-fn square(n) = n * n
-
-fn main() =
-  println(weight(srange(1, 100).smap(square).ssum()))
-  println(logged())
-";
-    let (combined, lowered_env, region, entries) = local_partial_composition(src);
-    assert!(region.contains(&sym("apply_one")));
-    assert!(region.contains(&sym("run_pair")));
-    assert!(region.contains(&sym("logged")));
-    assert_eq!(entries, BTreeSet::from([sym("logged")]));
-    assert_eq!(audit_typed_core(&combined, &lowered_env), Ok(()));
-    prism::core::residual_effects(&combined.erase()).expect("no raw effects survive");
-}
-
-#[test]
-fn local_partial_region_retains_its_direct_io_row_exactly() {
+fn mixed_region_retains_its_direct_io_row_exactly() {
     let src = include_str!("../cases/run/local_mono_combined.pr")
         .replace("fn logged() =\n", "fn logged() =\n  println(\"inside\")\n");
-    let (combined, lowered_env, region, entries) = local_partial_composition(&src);
-    assert!(region.contains(&sym("logged")));
-    assert_eq!(entries, BTreeSet::from([sym("logged")]));
-    let logged = combined
+    let out = assert_program_lowering(&src);
+    let logged = out
+        .core()
         .functions()
         .iter()
         .find(|function| function.name().as_str() == "logged")
-        .expect("the LocalPartial entry survives");
-    let ambient = Sym::from(prism_syntax::names::FREE_MONAD_ROW);
-    assert_eq!(
-        logged.sig().quantifiers().last(),
-        Some(&CoreQuantifier::Row(ambient))
-    );
+        .expect("the handler survives");
     assert!(logged
         .sig()
         .body()
         .effects()
         .label_names()
-        .contains(&Sym::from(prism_syntax::names::IO_EFFECT)));
-    assert_eq!(audit_typed_core(&combined, &lowered_env), Ok(()));
-    prism::core::residual_effects(&combined.erase()).expect("no raw effects survive");
+        .contains(&Sym::from(names::IO_EFFECT)));
 }
 
-fn local_partial_composition(
-    src: &str,
-) -> (
-    TypedCore<EffectLowered>,
-    VerifyEnv,
-    BTreeSet<Sym>,
-    BTreeSet<Sym>,
-) {
-    let (typed, env, ctors, grades) = typed_from_program(src);
-    let flags = cascade_flags();
-    let prepared = prepare(typed, &env, &ctors, &flags, &grades).expect("typed preparation");
-    let effects = EffectPlan::analyze(prepared.functions());
-    let (latent, flow) = (effects.latent(), effects.flow());
-    let (region, entries) =
-        analysis::local_region(prepared.functions(), &effects).expect("clean local region");
-    let rest: Vec<TypedCoreFn> = prepared
-        .functions()
-        .iter()
-        .filter(|function| !region.contains(&function.name()))
-        .cloned()
-        .collect();
-    let ops = operation_ids(prepared.functions()).expect("operation ids");
-    let mut fresh = Fresh::new();
-    let state_analysis = state::StateAnalysis::new(
-        &ops,
-        latent,
-        flow,
-        prepared.env(),
-        BTreeSet::new(),
-        false,
-        false,
-    );
-    let state_plan = state::fold_uniform(&rest, &state_analysis).expect("state rest plan");
-    assert!(state::threads(&state_plan, &rest, &state_analysis));
-    let lowered = state::thread_program(
-        &rest,
-        &state_plan,
-        &state_analysis,
-        &DriftLog::new(true),
-        &mut fresh,
-    )
-    .expect("fused rest threads")
-    .functions;
-    let artifacts = assemble_local_partial(
-        prepared.functions(),
-        lowered,
-        prepared.env(),
-        prepared.constructors(),
-        &LoweringAnalysis {
-            ops: &ops,
-            plan: &effects,
-        },
-        &LocalSplit {
-            region: &region,
-            entries: &entries,
-        },
-        &mut fresh,
-    )
-    .expect("LocalPartial assembly is total after planning")
-    .expect("the LocalPartial whole-style boundary is sound");
-    let combined = verify_typed_core(
-        UncheckedTypedCore::<EffectLowered>::new(artifacts.fns),
-        &artifacts.env,
-    )
-    .expect("LocalPartial assembly must mint effect-lowered authority");
-    (combined, artifacts.env, region, entries)
-}
-
-fn typed_local_decline_digests(point: LocalDeclinePoint) -> (String, String) {
-    let src = include_str!("../cases/run/local_mono_combined.pr");
-    let flags = cascade_flags();
-
-    let (typed, env, ctors, grades) = typed_from_program(src);
-    let probed = with_local_decline(point, || {
-        lower_effects(typed, &env, &ctors, &flags, &grades)
-            .expect("the typed late decline must fall through")
-    });
-    assert_eq!(probed.strategy(), EffectStrategy::WholeProgramFreeMonad);
-
-    let (typed, env, ctors, grades) = typed_from_program(src);
-    let prepared =
-        prepare(typed, &env, &ctors, &flags, &grades).expect("typed preparation succeeds");
-    let ops = operation_ids(prepared.functions()).expect("operation ids");
-    let effects = EffectPlan::analyze(prepared.functions());
-    let analysis = LoweringAnalysis {
-        ops: &ops,
-        plan: &effects,
-    };
-    let mut fresh = Fresh::new();
-    let Decision::Lowered(clean) = monadic_fallback(
-        prepared.functions(),
-        prepared.env(),
-        prepared.constructors(),
-        &flags,
-        &analysis,
-        &mut fresh,
-    )
-    .expect("clean typed fallback lowers");
-    let clean = *clean;
-    assert_eq!(clean.strategy(), EffectStrategy::WholeProgramFreeMonad);
-    assert_eq!(probed.constructors(), clean.constructors());
-    assert_eq!(probed.warning(), clean.warning());
-
-    for lowering in [&probed, &clean] {
-        assert_eq!(audit_typed_core(lowering.core(), lowering.env()), Ok(()));
-        prism::core::residual_effects(&lowering.core().clone().erase())
-            .expect("typed fallback leaves no raw effects");
-        assert!(lowering
-            .core()
-            .functions()
-            .iter()
-            .any(|function| function.name().as_str() == "prism_drive"));
-        assert!(functions_use_constructor(
-            lowering.core().functions(),
-            "EBounce"
-        ));
-        assert!(lowering.constructors().contains_key("EBounce"));
-    }
-
-    let probed = blake3::hash(prism::core::pp_core(&probed.core().clone().erase()).as_bytes())
-        .to_hex()
-        .to_string();
-    let clean = blake3::hash(prism::core::pp_core(&clean.core().clone().erase()).as_bytes())
-        .to_hex()
-        .to_string();
-    assert_ne!(
-        probed, clean,
-        "a late LocalPartial decline must preserve names consumed by its attempt"
-    );
-    (probed, clean)
-}
-
-// These pin a blake3 of the `pp_core` dump, which prints raw fresh ids. The
-// digests depend on both the program and process-global `Sym` supply.
-// What the tests actually guard (probed != clean) is intact; only the concrete
-// hex is regenerated when the supply moves. Canonical (`core-hash`) output is
-// unaffected, which `tests/determinism.rs` proves.
-#[test]
-fn local_partial_rest_fusion_decline_preserves_the_typed_name_supply() {
-    let (probed, clean) = typed_local_decline_digests(LocalDeclinePoint::AfterRestFusion);
-    assert_eq!(
-        probed,
-        "e73bf8e4ab8d3360f86388b28c7dcbf75b45591b2c2131640319ed919e6e82c2"
-    );
-    assert_eq!(
-        clean,
-        "0a1157600d1b35eb81adf19c0b99b23baac38bb11868f9d4eecf7b5b74400979"
-    );
-}
-
-#[test]
-fn local_partial_boundary_decline_preserves_the_typed_name_supply() {
-    let (probed, clean) = typed_local_decline_digests(LocalDeclinePoint::AfterBoundaryAssembly);
-    assert_eq!(
-        probed,
-        "259565ef116161952c5fb87273740c407a1dbf783f397a1aa59c9190be1d498b"
-    );
-    assert_eq!(
-        clean,
-        "0a1157600d1b35eb81adf19c0b99b23baac38bb11868f9d4eecf7b5b74400979"
-    );
-}
-
-// The state route with reified continuations: a clause that resumes twice
-// answers with a cell instead of folding, and the program still reaches
-// threaded state. With the knob off the same program falls to the free monad.
 fn reify_flags() -> DynFlags {
     DynFlags {
-        reify: true,
         quiet: true,
         ..DynFlags::default()
     }
@@ -1925,25 +1179,33 @@ fn reify_flags() -> DynFlags {
 
 fn assert_reified_landing(src: &str) -> TypedLowering {
     let (source, env, ctors, grades) = typed_from_program(src);
-    let off = assert_typed_lowering(
-        source.clone(),
-        &env,
-        &ctors,
-        &DynFlags {
-            reify: false,
-            quiet: true,
-            ..DynFlags::default()
-        },
-        &grades,
-    );
-    assert_ne!(
-        off.strategy(),
-        StateFusion,
-        "the fixture must need a reified continuation"
-    );
     let out = assert_typed_lowering(source, &env, &ctors, &reify_flags(), &grades);
     assert_eq!(out.strategy(), StateFusion);
+    assert!(functions_use_constructor(out.core().functions(), "EOp"));
     out
+}
+
+#[test]
+fn a_pure_cleanup_can_be_drained_by_a_catcher_that_performs_io() {
+    assert_reified_landing(
+        r#"effect Quit
+  never quit(Unit) : Int
+
+fn guarded() : Int ! {Quit} =
+  handle quit(()) with
+    return r => r
+    finally => ()
+
+fn attempt() : Int ! {IO} =
+  handle guarded() with
+    never quit(u) =>
+      println("caught")
+      7
+    return r => r
+
+fn main() : Unit ! {IO} = println(attempt())
+"#,
+    );
 }
 
 #[test]
@@ -1951,6 +1213,34 @@ fn multishot_clause_reifies_on_the_state_route() {
     assert_reified_landing(
         "effect Peek\n  peek(Int) : Int\n\nfn ask() : Int ! {Peek} = peek(4) + peek(7)\n\nfn peeked() =\n  handle ask() with\n    peek(n) resume k => k(n) + k(n * 2)\n    return r => r\n\nfn main() = println(peeked())\n",
     );
+}
+
+#[test]
+fn a_resumed_abort_uses_the_same_queue_as_the_suspended_producer() {
+    assert_reified_landing(include_str!("../fixtures/tier_cross/abort_after_resume.pr"));
+}
+
+#[test]
+fn recursive_mappers_capture_the_producers_evidence() {
+    let (source, env, ctors, grades) = typed_from_program(include_str!(
+        "../fixtures/language/recursion/scheme_effects.pr"
+    ));
+    let out = assert_typed_lowering(source, &env, &ctors, &reify_flags(), &grades);
+    assert_eq!(out.strategy(), StateFusion);
+}
+
+#[test]
+fn state_on_either_side_of_a_multishot_handler_uses_cells() {
+    assert_reified_landing(include_str!(
+        "../fixtures/language/multishot/state_placement.pr"
+    ));
+}
+
+#[test]
+fn an_escaping_abort_discards_the_pending_count() {
+    assert_reified_landing(include_str!(
+        "../fixtures/tier_cross/abort_skips_effects.pr"
+    ));
 }
 
 #[test]
@@ -2072,11 +1362,9 @@ fn a_forwarding_wrapper_with_a_never_arm_and_a_direct_cleanup_reifies() {
 
 // A reified island resumes by applying its queue and re-entering its driver,
 // and its cells compose through `ebind`: every hop is a call, so without the
-// trampoline a long forwarding chain runs the stack out. The route requires
-// the trampoline and refuses explicitly when the option is off, rather than
-// lowering a program whose termination depends on its depth.
+// trampoline a long forwarding chain runs the stack out.
 #[test]
-fn a_reified_island_declines_without_the_trampoline() {
+fn a_reified_island_installs_the_trampoline() {
     let src = "effect Tick\n  tick() : Int\n\neffect Note\n  note() : Int\n\nfn spin(n : Int) : Int ! {Tick, Note} =\n  if n == 0 then\n    note()\n  else\n    tick()\n    spin(n - 1)\n\nfn forwarded(n : Int) : Int ! {Note} =\n  handle spin(n) with\n    tick() resume k => k(1)\n    return x => x\n\nfn main() =\n  let total =\n    handle forwarded(1000) with\n      note() resume k => k(7) + k(8)\n      return x => x\n  println(show(total))\n";
     let landed = assert_reified_landing(src);
     assert!(
@@ -2086,24 +1374,6 @@ fn a_reified_island_declines_without_the_trampoline() {
             .iter()
             .any(|f| f.name().as_str() == "prism_drive"),
         "the landed island is driven by the trampoline loop"
-    );
-    let (source, env, ctors, grades) = typed_from_program(src);
-    let refused = assert_typed_lowering(
-        source,
-        &env,
-        &ctors,
-        &DynFlags {
-            reify: true,
-            trampoline: false,
-            quiet: true,
-            ..DynFlags::default()
-        },
-        &grades,
-    );
-    assert_ne!(refused.strategy(), StateFusion);
-    assert_eq!(
-        refused.state_decline(),
-        Some("a reified island without the trampoline")
     );
 }
 
@@ -2183,6 +1453,7 @@ fn answers_cells_by_name(out: &TypedLowering) -> BTreeMap<&str, bool> {
         .collect()
 }
 
+const FIRST_INSTANCE: usize = 1;
 const STREAM_HOST: &str = "effect Gen\n  yield(Int) : Unit\n\ntype Step(e : Row) = Done | More(Int, () -> Step(e) ! {e})\n\nfn count(n) : Unit ! {Gen} =\n  if n > 0 then\n    yield(n)\n    count(n - 1)\n  else\n    ()\n\nfn to_stream(thunk : () -> a ! {| e}) : Step(e) =\n  handle thunk() with\n    yield(v) resume k => More(v, \\() -> k(()))\n    return r => Done\n\nfn total(s) =\n  match s of\n    Done => 0\n    More(x, k) => x + total(k())\n";
 
 // A mutually recursive pair of direct functions with different arities,
@@ -2234,7 +1505,11 @@ fn a_reifying_and_a_pure_instantiation_of_one_host_land_in_either_order() {
         let out = assert_reified_landing(&format!("{STREAM_HOST}\n{tail}"));
         let answers_cells = answers_cells_by_name(&out);
         assert_eq!(answers_cells.get("to_stream"), Some(&true));
-        assert_eq!(answers_cells.get("total"), Some(&true));
+        // The two readers need distinct conventions. The original accepts
+        // plain continuations, the closed instance accepts cell producers.
+        let loud = names::carrier_instance("total", FIRST_INSTANCE);
+        assert_eq!(answers_cells.get("total"), Some(&false));
+        assert_eq!(answers_cells.get(loud.as_str()), Some(&true));
         assert_eq!(answers_cells.get("main"), Some(&false));
     }
 }
@@ -2406,25 +1681,14 @@ fn a_branch_reading_a_parameter_past_a_driver_lands() {
     );
 }
 
-// A second effect the outer scope handles reaching the same parameter: the
-// state route has no spelling for the threaded value and declines, and the
-// program runs on the next rung.
 #[test]
-fn a_foreign_effect_beside_a_driver_declines_without_a_spelling() {
-    for (src, reason) in [
-        (
-            "effect Tick\n  tick() : Int\n\neffect Peek\n  peek(Int) : Int\n\nfn run_both(a : () -> Int ! {| e}, b : () -> Int ! {| e}) : Int ! {| e} =\n  let x =\n    handle a() with\n      tick() resume k => k(1) + k(2)\n      return r => r\n  x + b()\n\nfn main() =\n  let total =\n    handle run_both(\\() -> tick() * 100, \\() -> peek(2)) with\n      peek(n) resume k => k(n) * 10\n      return r => r\n  println(total)\n",
-            "`run_both`: a threaded value with no source spelling",
-        ),
-        (
-            "effect Tick\n  tick() : Int\n\neffect Peek\n  peek(Int) : Int\n\nfn run_either(c : Bool, a : () -> Int ! {| e}, b : () -> Int ! {| e}) : Int ! {| e} =\n  if c then\n    handle a() with\n      tick() resume k => k(1) + k(2)\n      return r => r\n  else\n    b()\n\nfn main() =\n  let total =\n    handle run_either(false, \\() -> tick() * 100, \\() -> peek(2)) + run_either(true, \\() -> tick() * 100, \\() -> peek(2)) with\n      peek(n) resume k => k(n) * 10\n      return r => r\n  println(total)\n",
-            "`run_either`: a threaded value with no source spelling",
-        ),
+fn a_foreign_effect_beside_a_driver_verifies() {
+    for src in [
+        include_str!("../fixtures/tier_cross/foreign_pair.pr"),
+        include_str!("../fixtures/tier_cross/foreign_choice.pr"),
     ] {
         let (source, env, ctors, grades) = typed_from_program(src);
-        let refused = assert_typed_lowering(source, &env, &ctors, &reify_flags(), &grades);
-        assert_ne!(refused.strategy(), StateFusion);
-        assert_eq!(refused.state_decline(), Some(reason));
+        assert_typed_lowering(source, &env, &ctors, &reify_flags(), &grades);
     }
 }
 
@@ -2438,7 +1702,6 @@ fn branches_threaded_at_distinct_tails_land() {
         "effect Tick\n  tick() : Int\n\neffect Peek\n  peek(Int) : Int\n\nfn run_either(c : Bool, a : () -> Int ! {| e}, b : () -> Int ! {| e}) : Int ! {| e} =\n  if c then\n    handle a() with\n      tick() resume k => k(1)\n      return r => r\n  else\n    b()\n\nfn main() =\n  let total =\n    handle run_either(false, \\() -> tick() * 100, \\() -> peek(2)) + run_either(true, \\() -> tick() * 100, \\() -> peek(2)) with\n      peek(n) resume k => k(n) * 10\n      return r => r\n  println(total)\n",
     );
     let out = assert_typed_lowering(source, &env, &ctors, &reify_flags(), &grades);
-    assert_eq!(out.state_decline(), None);
     assert_eq!(out.strategy(), StateFusion);
 }
 
@@ -2451,7 +1714,6 @@ fn a_handle_at_a_row_its_scope_joins_lands() {
         "effect Tick\n  tick() : Int\n\neffect Peek\n  peek(Int) : Int\n\nfn both(a : () -> Int ! {| e}, b : () -> Int ! {| e}) : Int ! {| e} =\n  let x =\n    handle a() with\n      tick() resume k => k(1)\n      return r => r\n  x + b()\n\nfn main() =\n  let total =\n    handle both(\\() -> tick() * 100, \\() -> peek(2)) with\n      peek(n) resume k => k(n) * 10\n      return r => r\n  println(total)\n",
     );
     let out = assert_typed_lowering(source, &env, &ctors, &reify_flags(), &grades);
-    assert_eq!(out.state_decline(), None);
     assert_eq!(out.strategy(), StateFusion);
 }
 
@@ -2540,8 +1802,7 @@ fn stored_callables_take_one_evidence_parameter_at_landing() {
         assert_eq!(
             out.strategy(),
             StateFusion,
-            "{ctor}: {:?}",
-            out.state_decline()
+            "{ctor}",
         );
         assert_eq!(stored_callable_arities(&out, ctor), vec![arity], "{ctor}");
     }
@@ -2569,11 +1830,10 @@ fn a_carrier_payload_over_the_operation_own_effect_reifies() {
 // operation, so nothing makes the operation reified, and the store the
 // clause keeps it in is refused by name before anything is threaded.
 #[test]
-fn a_carrier_payload_over_another_fused_effect_declines_by_name() {
-    let src = "effect Tick\n  tick() : Int\n\neffect Reg\n  reg_memo(() -> Int ! {Tick | e}) : Int\n\ntype Node(e : Row) = MemoN(() -> Int ! {Tick | e}, Int)\n\nfn run_thunk(s : Option(Node(e)), action : () -> a ! {Reg | e}) : (Option(Node(e)), a) =\n  let f =\n    handle action() with\n      reg_memo(th) resume k => \\(st) -> k(1)(Some(MemoN(th, 0)))\n      return x => \\(st) -> (st, x)\n  f(s)\n\nfn force_all(s : Option(Node(e))) : Int ! {Tick | e} =\n  match s of\n    Some(MemoN(f, _)) => f() + tick()\n    None => 0\n\nfn main() =\n  let r = run_thunk(None, \\() -> reg_memo(\\() -> tick() + 4))\n  let total = handle force_all(fst(r)) with\n    tick() resume k => k(10)\n  println(snd(r) + total)\n";
+fn a_carrier_payload_over_another_fused_effect_verifies() {
+    let src = include_str!("../fixtures/tier_cross/operation_carrier.pr");
     let (source, env, ctors, grades) = typed_from_program(src);
-    let out = assert_typed_lowering(source, &env, &ctors, &reify_flags(), &grades);
-    assert_eq!(out.state_decline(), Some("`reg_memo`: a carrier payload"));
+    assert_typed_lowering(source, &env, &ctors, &reify_flags(), &grades);
 }
 
 #[test]
@@ -2599,25 +1859,16 @@ fn value_channel_heads_inside_a_state_scope_take_their_evidence() {
         assert_eq!(
             out.strategy(),
             StateFusion,
-            "{name}: {:?}",
-            out.state_decline()
+            "{name}",
         );
     }
 }
 
-// A store the state route has no single convention for declines by name
-// rather than landing at a guessed one: a row-parameterised field whose two
-// instantiations would widen to two different arities. A conservative
-// decline the verifier never has to refuse.
 #[test]
-fn stores_without_one_convention_decline_by_name() {
-    let src = format!("{GEN}type Cell(e : Row) = Cell(() -> Int ! {{e}})\n\nfn run_cell(c) =\n  match c of\n    Cell(f) => f()\n\nfn main() =\n  let quiet = Cell(\\() -> 5)\n  let loud = Cell(\\() -> gen())\n  let total =\n    handle run_cell(loud) + run_cell(quiet) with\n      gen() resume k => k(3)\n      return r => r\n  println(total)\n");
-    let reason =
-        "`main`: an argument the callee's parameter does not accept (Cell({Gen}) at Cell({}))";
-    let (source, env, ctors, grades) = typed_from_program(&src);
-    let out = assert_typed_lowering(source, &env, &ctors, &reify_flags(), &grades);
-    assert_ne!(out.strategy(), StateFusion, "{reason}");
-    assert_eq!(out.state_decline(), Some(reason));
+fn stores_without_one_convention_verify() {
+    let src = include_str!("../fixtures/tier_cross/mixed_stores.pr");
+    let (source, env, ctors, grades) = typed_from_program(src);
+    assert_typed_lowering(source, &env, &ctors, &reify_flags(), &grades);
 }
 
 // A producer under several aborts has no one stop to step onto, so the
@@ -2667,14 +1918,14 @@ fn a_consumer_of_an_operation_pinned_elsewhere_lands_on_the_reified_route() {
 fn a_while_head_over_state_threads_a_pair() {
     let src = "effect Counter\n  get() : Int\n  bump() : Unit\n\nfn count_up() : Unit ! {Counter, IO} =\n  while get() < 4 do\n    println(get() * 10)\n    bump()\n\nfn main() =\n  let f =\n    handle count_up() with\n      get() resume k => \\(s) -> k(s)(s)\n      bump() resume k => \\(s) -> k(())(s + 1)\n      return r => \\(s) -> s\n  println(f(0))\n";
     let (source, env, ctors, grades) = typed_from_program(src);
-    for reify in [false, true] {
+    for erasures in [false, true] {
         let flags = DynFlags {
-            reify,
+            erasures,
             quiet: true,
             ..DynFlags::default()
         };
         let out = assert_typed_lowering(source.clone(), &env, &ctors, &flags, &grades);
-        assert_eq!(out.strategy(), StateFusion, "reify = {reify}");
+        assert_eq!(out.strategy(), StateFusion, "erasures = {erasures}");
     }
 }
 
@@ -2686,14 +1937,14 @@ fn a_while_head_over_state_threads_a_pair() {
 fn a_state_producer_keeps_its_declared_residual_labels() {
     let src = "effect Counter\n  get() : Int\n  bump() : Unit\n\nfn count_up() : Unit ! {Counter, IO} =\n  println(get() * 10)\n  bump()\n  println(get())\n\nfn main() =\n  let f =\n    handle count_up() with\n      get() resume k => \\(s) -> k(s)(s)\n      bump() resume k => \\(s) -> k(())(s + 1)\n      return r => \\(s) -> s\n  println(f(0))\n";
     let (source, env, ctors, grades) = typed_from_program(src);
-    for reify in [false, true] {
+    for erasures in [false, true] {
         let flags = DynFlags {
-            reify,
+            erasures,
             quiet: true,
             ..DynFlags::default()
         };
         let out = assert_typed_lowering(source.clone(), &env, &ctors, &flags, &grades);
-        assert_eq!(out.strategy(), StateFusion, "reify = {reify}");
+        assert_eq!(out.strategy(), StateFusion, "erasures = {erasures}");
     }
 }
 
@@ -2724,14 +1975,14 @@ fn a_bare_row_carrier_with_an_unfixed_effect_parameter_lands() {
             "{run_cell}{tick}fn main() =\n  let r = run_cell(0, \\() -> apply(\\(a, b) -> tick(a + b), 1, 2))\n  println(r)\n"
         );
         let (source, env, ctors, grades) = typed_from_program(&src);
-        for reify in [false, true] {
+        for erasures in [false, true] {
             let flags = DynFlags {
-                reify,
+                erasures,
                 quiet: true,
                 ..DynFlags::default()
             };
             let out = assert_typed_lowering(source.clone(), &env, &ctors, &flags, &grades);
-            assert_eq!(out.strategy(), StateFusion, "reify = {reify}: {tick}");
+            assert_eq!(out.strategy(), StateFusion, "erasures = {erasures}: {tick}");
         }
     }
 }
@@ -2780,7 +2031,6 @@ fn main() =
 ";
     let (source, env, ctors, grades) = typed_from_program(src);
     let out = assert_typed_lowering(source, &env, &ctors, &reify_flags(), &grades);
-    assert_eq!(out.state_decline(), None);
     assert_eq!(out.strategy(), StateFusion);
 }
 
@@ -2806,7 +2056,6 @@ fn main() =
 ";
     let (source, env, ctors, grades) = typed_from_program(src);
     let out = assert_typed_lowering(source, &env, &ctors, &reify_flags(), &grades);
-    assert_eq!(out.state_decline(), None);
     assert_eq!(out.strategy(), StateFusion);
 }
 
@@ -2831,7 +2080,6 @@ fn main() =
 ";
     let (source, env, ctors, grades) = typed_from_program(src);
     let out = assert_typed_lowering(source, &env, &ctors, &reify_flags(), &grades);
-    assert_eq!(out.state_decline(), None);
     assert_eq!(out.strategy(), StateFusion);
 }
 
@@ -2857,7 +2105,6 @@ fn main() =
 ";
     let (source, env, ctors, grades) = typed_from_program(src);
     let out = assert_typed_lowering(source, &env, &ctors, &reify_flags(), &grades);
-    assert_eq!(out.state_decline(), None);
     assert_eq!(out.strategy(), StateFusion);
 }
 
@@ -2895,33 +2142,17 @@ fn main() =
 ";
     let (source, env, ctors, grades) = typed_from_program(src);
     let out = assert_typed_lowering(source, &env, &ctors, &reify_flags(), &grades);
-    assert_eq!(out.state_decline(), None);
     assert_eq!(out.strategy(), StateFusion);
 }
 
-// A mask past a handler that threads an accumulator would need two
-// accumulators for one operation, so the state route declines it.
 #[test]
-fn a_mask_past_a_state_handler_declines() {
-    let src = r"effect Tick
-  tick() : Int
-
-fn twice() : Int ! {Tick, Tick} = tick() + mask<Tick>(tick())
-
-fn main() =
-  let f =
-    handle (handle twice() with {
-        tick() resume k => k(10),
-        return r => r
-      }) with
-      tick() resume k => \(n) -> k(n)(n + 1)
-      return r => \(n) -> r + n
-  println(f(5))
-";
-    let (source, env, ctors, grades) = typed_from_program(src);
-    let out = assert_typed_lowering(source, &env, &ctors, &reify_flags(), &grades);
-    assert_ne!(out.strategy(), StateFusion);
-    assert!(out.state_decline().is_some());
+fn masks_cross_state_handlers_via_reified_continuations() {
+    for src in [
+        include_str!("../fixtures/tier_cross/masked_state.pr"),
+        include_str!("../fixtures/tier_cross/masked_resume.pr"),
+    ] {
+        assert_reified_landing(src);
+    }
 }
 
 // A state producer with an open declared row names its own ambient, so a
@@ -2931,35 +2162,16 @@ fn a_state_producer_with_an_open_row_calls_a_consumer_at_its_ambient() {
     let src = "effect Warn\n  warn(String) : Unit\n\nfn capture(action : () -> a ! {Warn | r}) : (a, Int) =\n  let f =\n    handle action() with\n      warn(_m) resume k => \\(n) -> k(())(n + 1)\n      return v => \\(n) -> (v, n)\n  f(0)\n\nfn tolerate(action : () -> a ! {Warn | r}) : a ! {Warn | r} =\n  match capture(action) of\n    (v, n) =>\n      warn(\"captured\")\n      v\n\nfn branch() : Int ! {Warn} =\n  let x = tolerate(\\() -> warn(\"inner\"))\n  warn(\"after\")\n  7\n\nfn count(action : () -> a ! {Warn}) : Int =\n  let f =\n    handle action() with\n      warn(_m) resume k => \\(n) -> k(())(n + 1)\n      return v => \\(n) -> n\n  f(0)\n\nfn main() = println(count(branch))\n";
     let (source, env, ctors, grades) = typed_from_program(src);
     let out = assert_typed_lowering(source, &env, &ctors, &reify_flags(), &grades);
-    assert_eq!(out.state_decline(), None);
     assert_eq!(out.strategy(), StateFusion);
 }
 
 // An open-row adapter whose direct clause performs an operation a downstream
 // handler threads as state: the clause holds no accumulator to hand that
 // operation, so its own operation reifies, and the island closes over the
-// state handler its clause performs into. Without reification the same
-// shape is the named decline.
+// state handler its clause performs into.
 #[test]
 fn an_open_row_adapter_over_a_state_consumer() {
     let src = "effect Ask\n  ask() : Int\n\neffect Tell\n  tell() : Int\n\nfn adapt(action : () -> a ! {Ask | e}) =\n  handle action() with\n    ask() resume k => k(tell() + 1)\n    return r => r\n\nfn serve(action) =\n  let f =\n    handle action() with\n      tell() resume k => \\(n) -> k(n)(n + 1)\n      return r => \\(_n) -> r\n  f(10)\n\nfn client() : Int ! {Ask} = ask() + ask()\n\nfn main() = println(serve(\\() -> adapt(client)))\n";
-    let (source, env, ctors, grades) = typed_from_program(src);
-    let off = assert_typed_lowering(
-        source,
-        &env,
-        &ctors,
-        &DynFlags {
-            reify: false,
-            quiet: true,
-            ..DynFlags::default()
-        },
-        &grades,
-    );
-    assert_ne!(off.strategy(), StateFusion);
-    assert_eq!(
-        off.state_decline(),
-        Some("`adapt`: a direct clause performing `tell`, which this scope threads as state")
-    );
     assert_reified_landing(src);
 }
 
@@ -2983,21 +2195,13 @@ fn resuming_into_a_state_body_does_not_make_a_direct_clause_an_island() {
     // reified.
     let src = "effect Ask\n  ask() : Int\n\neffect Tick\n  tick(Unit) : Unit\n\nfn inner() : Int =\n  var c := 0\n  tick(())\n  c := c + ask()\n  tick(())\n  c := c * 2\n  c + ask()\n\nfn middle() : Int =\n  handle inner() with\n    ask() resume k => k(5)\n    return x => x\n\nfn main() =\n  let r =\n    handle middle() with\n      tick(u) resume k => k(()) + 100\n      return x => x\n  println(r)\n";
     let (source, env, ctors, grades) = typed_from_program(src);
-    for flags in [
-        DynFlags {
-            reify: false,
-            quiet: true,
-            ..DynFlags::default()
-        },
-        reify_flags(),
-    ] {
-        let out = assert_typed_lowering(source.clone(), &env, &ctors, &flags, &grades);
+    {
+        let flags = reify_flags();
+        let out = assert_typed_lowering(source, &env, &ctors, &flags, &grades);
         assert_eq!(out.strategy(), StateFusion);
-        assert_eq!(out.state_decline(), None);
         assert!(
             !functions_use_constructor(out.core().functions(), "EOp"),
-            "the direct clause was promoted to a cell under reify={}",
-            flags.reify
+            "the direct clause was promoted to a cell"
         );
     }
 }
@@ -3067,7 +2271,7 @@ fn a_cells_combinator_result_settles_at_its_plain_reader() {
     let src = fs::read_to_string(root.join("tests/cases/run/rewrite_strategies.pr")).unwrap();
     let (typed, env, ctors, grades) = typed_from_program(&src);
     let out = assert_typed_lowering(typed, &env, &ctors, &reify_flags(), &grades);
-    assert_eq!(out.strategy(), StateFusion, "{:?}", out.state_decline());
+    assert_eq!(out.strategy(), StateFusion);
     let readers = settled_readers(&out);
     assert!(
         readers.iter().any(|name| name == "main"),

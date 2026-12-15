@@ -171,7 +171,7 @@ tests/cases/run/control_effects.pr	7960	128
 tests/cases/run/control_validate.pr	9770	188
 tests/cases/run/curry.pr	232	7
 tests/cases/run/curry_effect.pr	174	7
-tests/cases/run/deep_effect_recursion.pr	7000066	4
+tests/cases/run/deep_effect_recursion.pr	7000066	3
 tests/cases/run/default_args.pr	137	1
 tests/cases/run/default_or.pr	1274	39
 tests/cases/run/deriving.pr	2348	87

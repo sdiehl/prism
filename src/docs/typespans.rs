@@ -1850,17 +1850,14 @@ fn collect_typed_pattern(
                 .defs
                 .ctors
                 .get(name)
-                .map(|info| instantiated_ctor_args(info, expected))
-                .unwrap_or_default();
+                .map_or_default(|info| instantiated_ctor_args(info, expected));
             for (index, pattern) in patterns.iter().enumerate() {
                 collect_typed_pattern(pattern, types.get(index), body, checked, resolved);
             }
         }
         Pattern::Record(name, fields, _) => {
             let info = checked.defs.ctors.get(name);
-            let types = info
-                .map(|info| instantiated_ctor_args(info, expected))
-                .unwrap_or_default();
+            let types = info.map_or_default(|info| instantiated_ctor_args(info, expected));
             for (field, pattern) in fields {
                 let expected = info
                     .and_then(|info| info.fields.iter().position(|name| name.as_str() == field))
@@ -2176,15 +2173,13 @@ pub(crate) fn extract(
     // within its own method), exactly as the class hover kinds the parameter.
     for decl in &surface.class_decls {
         let info = classes.get(&Sym::from(&decl.name));
-        let param_kind = info
-            .map(|info| {
-                info.methods
-                    .iter()
-                    .map(|(_, ty)| var_kind(&info.param, ty))
-                    .max_by_key(kind_arity)
-                    .unwrap_or_default()
-            })
-            .unwrap_or_default();
+        let param_kind = info.map_or_default(|info| {
+            info.methods
+                .iter()
+                .map(|(_, ty)| var_kind(&info.param, ty))
+                .max_by_key(kind_arity)
+                .unwrap_or_default()
+        });
         if let (Some(range), Some(entry)) = (decl.name_range, class_of(&decl.name)) {
             resolved.entry(range).or_insert(entry);
         }
@@ -2206,8 +2201,7 @@ pub(crate) fn extract(
                 param_kind.clone()
             } else {
                 info.and_then(|info| info.methods.get(*method))
-                    .map(|(_, ty)| var_kind(&Sym::from(name.as_str()), ty))
-                    .unwrap_or_default()
+                    .map_or_default(|(_, ty)| var_kind(&Sym::from(name.as_str()), ty))
             };
             resolved
                 .entry(*range)

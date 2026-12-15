@@ -1,6 +1,6 @@
-//! Reachable operations and the conditions that require free-monad lowering.
+//! Reachable operations, captures and escaping computations.
 //!
-//! [`EffectPlan`] centralizes operation reachability for the cascade and erasure
+//! [`EffectPlan`] centralizes operation reachability for the lowering and erasure
 //! passes. Each pass computes it for the tree it receives.
 //!
 //! Reachability is the least fixpoint of:
@@ -34,13 +34,13 @@ use crate::core::EffectStrategy;
 use super::super::inline::calls_in;
 use super::super::traverse::Visit;
 use super::super::{on_core_stack, TypedComp, TypedCompKind, TypedCoreFn, TypedValue};
-use super::decline::Decline;
 use super::flow::{self, ThunkFlow};
 use super::latent::{self, Latent};
 use super::walk::{
     collect_ops, each_subcomp, each_subterm, each_value, is_thunk, thunks_in_comp,
     top_thunks_in_value,
 };
+use super::TypedLowering;
 
 /// The reachable-operation set of a function that is not in the plan (a driver
 /// generated after the plan was computed, or a callee outside the program).
@@ -76,8 +76,7 @@ const CAPTURES_OPAQUE: &str = "captures-opaque";
 struct Captures {
     tracked: BTreeSet<Sym>,
     opaque: BTreeSet<Sym>,
-    // The union, materialized rather than recomputed so the long-standing fact
-    // the cascade and the fallback warning read stays a borrow of one set.
+    // Materialize the union once for readers of both kinds of capture.
     all: BTreeSet<Sym>,
 }
 
@@ -106,7 +105,7 @@ impl EffectPlan {
     }
 
     /// The plan for a tree whose latent map and thunk flow are already in hand,
-    /// so the cascade pays for each fixpoint once.
+    /// so lowering pays for each fixpoint once.
     #[must_use]
     pub fn from_parts(functions: &[TypedCoreFn], latent: Latent, flow: ThunkFlow) -> Self {
         on_core_stack(|| Self::from_parts_on_core_stack(functions, latent, flow))
@@ -267,7 +266,7 @@ impl EffectPlan {
     }
 
     /// The functions that let an effectful thunk escape untrackably, or whose
-    /// handler resumes from inside one. These seed every free-monad region.
+    /// handler resumes from inside one.
     #[must_use]
     pub const fn escaping(&self) -> &BTreeSet<Sym> {
         &self.escaping
@@ -281,8 +280,7 @@ impl EffectPlan {
     }
 
     /// The functions that capture an effectful computation in a first-class
-    /// thunk. This is what widens a confined region to the whole program, and
-    /// the same fact the fallback warning reports as a cause.
+    /// thunk, including both tracked and opaque captures.
     #[must_use]
     pub const fn thunk_effects(&self) -> &BTreeSet<Sym> {
         &self.captures.all
@@ -314,31 +312,29 @@ impl EffectPlan {
 
     /// The plan as a stable text artifact, headed by the strategy it explains.
     ///
-    /// Every input to the tier decision is a row here, so a rung is read off one
-    /// artifact rather than reverse-engineered from which passes fired. Rows and
+    /// Rows and
     /// cells are ordered by name, not by interning order, so the artifact is a
     /// function of the program alone.
     #[must_use]
-    pub fn render(
-        &self,
-        strategy: EffectStrategy,
-        declined: Option<Decline>,
-        state_declined: Option<&str>,
-    ) -> String {
+    pub fn render(&self, strategy: EffectStrategy) -> String {
+        self.render_plan(strategy, None)
+    }
+
+    /// Include a construction diagnostic only after the replacement verifies.
+    #[must_use]
+    pub fn render_verified(&self, lowering: &TypedLowering) -> String {
+        self.render_plan(lowering.strategy(), lowering.cell_reason.as_deref())
+    }
+
+    fn render_plan(&self, strategy: EffectStrategy, reason: Option<&str>) -> String {
         let mut out = String::new();
         let mut row = |label: &str, value: &str| {
             writeln!(out, "{label:<LABEL_WIDTH$}{value}").unwrap();
         };
         row("strategy", &strategy.to_string());
-        // Why the confined region was refused, when one was attempted and
-        // refused. A strategy nobody expected is read back to the shape that
-        // caused it from this row rather than from a rebuilt lowering.
-        row(
-            "confined-decline",
-            &declined.map_or_else(|| NOTHING.to_string(), |declined| declined.cell()),
-        );
-        // Why the state engine declined, when it was tried and did.
-        row("state-decline", state_declined.unwrap_or(NOTHING));
+        if let Some(reason) = reason {
+            row("cells-only", reason);
+        }
         row("opaque-thunks", &self.opaque_thunks().to_string());
         row("escaping", &names(&self.escaping));
         row("thunk-effects", &names(self.thunk_effects()));
@@ -407,7 +403,9 @@ fn captures(
             && thunks
                 .iter()
                 .all(|body| matches!(body.kind(), TypedCompKind::Lam(..)))
-            && thunks.iter().all(|body| body_is_monadic(body, latent))
+            && thunks
+                .iter()
+                .all(|body| !flow::body_sig(body, latent).is_empty())
             && !captures_out_of_reach(function.body(), genuine);
         if tracked {
             out.tracked.insert(name);
@@ -423,38 +421,6 @@ fn captures(
 /// function that does, or a source effect node survives inside it.
 fn performs_when_forced(comp: &TypedComp, genuine: &BTreeSet<Sym>) -> bool {
     calls_any(comp, genuine) || raw_effects(comp)
-}
-
-/// Whether a value stands for a computation the free-monad convention owns.
-///
-/// Forcing it can still perform an operation, so its body must be built by the
-/// monadic builder and every force of it must sit in a monadic context.
-///
-/// This is the *one* convention predicate. The producer asks it of a thunk it
-/// is about to rewrite and the consumer asks it of the value it is about to
-/// force, both against the same in-scope signatures, because a thunk built at
-/// one convention and forced at the other is a silently wrong lowering that no
-/// later phase can see: a thunk's convention has no type-level carrier, so the
-/// representation retag every crossing goes through accepts it unconditionally.
-///
-/// Two questions are deliberately not the same one. This predicate asks what
-/// forcing a thunk *performs*; the private measure the capture survey in this
-/// module runs on asks whether the thunk holds an effectful computation at all,
-/// and is true where this one is false for a thunk whose body still holds a
-/// closed `handle` or an inert `mask`. That gap matters because the direct
-/// builder copies a thunk it is told is pure verbatim, source effect nodes and
-/// all, so a capture this predicate cannot see is recorded as an opaque one,
-/// and an opaque capture still widens the region.
-#[must_use]
-pub fn thunk_is_monadic(value: &TypedValue, scope: &flow::Loc, latent: &Latent) -> bool {
-    !flow::value_sig(value, scope, latent).is_empty()
-}
-
-/// [`thunk_is_monadic`] asked of a thunk's body rather than of the value the
-/// thunk stands in.
-#[must_use]
-pub fn body_is_monadic(body: &TypedComp, latent: &Latent) -> bool {
-    !flow::body_sig(body, latent).is_empty()
 }
 
 /// Whether any effectful thunk in `comp` stands where nothing carries its
@@ -602,7 +568,6 @@ mod tests {
     use crate::types::ty::EffRow;
     use crate::types::Type;
 
-    use super::super::analysis::{plan, MonadicScope};
     use super::*;
 
     const ASK: &str = "Ask.ask";
@@ -810,10 +775,6 @@ mod tests {
         effects
     }
 
-    fn scope(functions: &[TypedCoreFn], effects: &EffectPlan) -> MonadicScope {
-        plan(functions, effects, false).scope
-    }
-
     #[test]
     fn a_thunked_lambda_is_a_tracked_capture() {
         let functions = vec![function(&returning(lambda(performed())))];
@@ -824,7 +785,6 @@ mod tests {
         // The computation the thunk holds is built by the monadic builder and
         // reached through the thunk, so the function that built it is not
         // swallowed by the region for having built it.
-        assert_eq!(scope(&functions, &effects), MonadicScope::Selective);
     }
 
     #[test]
@@ -833,7 +793,6 @@ mod tests {
         let effects = analyzed(&functions);
         assert_eq!(effects.opaque_captures(), &BTreeSet::from([main_name()]));
         assert!(effects.tracked_captures().is_empty());
-        assert_eq!(scope(&functions, &effects), MonadicScope::WholeProgram);
     }
 
     #[test]
@@ -843,7 +802,6 @@ mod tests {
         assert_eq!(effects.escaping(), &BTreeSet::from([main_name()]));
         assert_eq!(effects.opaque_captures(), &BTreeSet::from([main_name()]));
         assert!(effects.tracked_captures().is_empty());
-        assert_eq!(scope(&functions, &effects), MonadicScope::WholeProgram);
     }
 
     // The residue the escape analysis alone cannot see: a captured thunk whose
@@ -859,6 +817,5 @@ mod tests {
         );
         assert_eq!(effects.opaque_captures(), &BTreeSet::from([main_name()]));
         assert!(effects.tracked_captures().is_empty());
-        assert_eq!(scope(&functions, &effects), MonadicScope::WholeProgram);
     }
 }

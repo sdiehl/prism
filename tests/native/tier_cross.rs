@@ -1,37 +1,25 @@
-// Tier-vs-tier differential oracle. The cascade's contract is that the tier it
-// picks is unobservable, and the parity oracles prove each tier against the
-// interpreter one at a time. This gate closes the remaining seam by comparing
-// the tiers directly to each other: for every program whose effect plan moves
-// under forcing, it builds one native binary per distinct plan across the
-// forced-tier grid and requires the full observation traces (stdout, stderr,
-// exit code) and leak verdicts to agree pairwise. Because no interpreter
-// reference run is needed, the committed adversarial fixtures below can carry
-// content the interpreter-anchored corpus filter would exclude, and a
-// divergence names the two configurations that disagree rather than pointing
-// at the reference.
+//! Compare native traces and leaks across distinct lowered programs.
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use prism::driver::{effect_strategy_on, ArtifactField};
+use prism::driver::effect_strategy_on;
 use prism::{
-    build_on, default_roots, BackendOpt, Config, EffectStrategy, EffectTier, ObservationTrace,
-    OptLevel, Root,
+    build_on, default_roots, BackendOpt, Config, EffectStrategy, ObservationTrace, OptLevel, Root,
 };
 
-use super::{effect_plan, forced};
 use crate::support::{
     canonical_process_exit, check_native_parity, cleanup_bin, corpus_is_sharded,
     heavy_corpus_delegated, leak_free, parallel_check, program_stderr, require_cc, sharded_corpus,
     source, temp_bin, with_gate_cache, CHECK_LEAKS,
 };
+use prism::{dump_on, DumpPhase};
 
 /// Gate-cache tag for a cross-tier verdict: one marker covers the whole grid
 /// for a program, since the verdict is a pure function of source and compiler.
 const CROSS_TAG: &str = "tier-cross-reification";
-const REIFIED_POSITION: &str = ArtifactField::Reify.label();
 const REIFIED_FORWARDING_CASE: &str = "tests/fixtures/tier_cross/reified_forwarded_resume.pr";
 const REIFIED_FORWARDING_OUTPUT: &[u8] = b"15\n";
 
@@ -52,10 +40,16 @@ const FIXTURE_CASES: &[&str] = &[
     "tests/fixtures/tier_cross/deep_mixed_arms.pr",
     "tests/fixtures/tier_cross/deep_forwarded_resume.pr",
     "tests/fixtures/tier_cross/stream_guard_consumer.pr",
+    "tests/fixtures/tier_cross/masked_ask.pr",
+    "tests/fixtures/tier_cross/masked_state.pr",
+    "tests/fixtures/tier_cross/masked_resume.pr",
+    "tests/fixtures/tier_cross/paired_fold_take.pr",
+    "tests/fixtures/tier_cross/recursive_mapper_handlers.pr",
     "tests/fixtures/tier_cross/branch_forwarded_resume.pr",
     "tests/fixtures/tier_cross/abort_split_handlers.pr",
     "tests/fixtures/tier_cross/abort_nested_payloads.pr",
     "tests/fixtures/tier_cross/abort_skips_effects.pr",
+    "tests/fixtures/tier_cross/abort_after_resume.pr",
     "tests/fixtures/tier_cross/abort_crowded_state.pr",
     "tests/fixtures/tier_cross/stored_generic_carrier.pr",
     "tests/fixtures/tier_cross/adapter_island.pr",
@@ -66,10 +60,7 @@ const FIXTURE_CASES: &[&str] = &[
     "tests/fixtures/tier_cross/stored_cells_thunk.pr",
 ];
 
-/// The convention-split three-way control. All three receive ordinary native
-/// parity and leak checking; the mixed and unrolled cases additionally sit in
-/// `FIXTURE_CASES`, because their plans must move under tier forcing. The pure
-/// control intentionally has only one plan, pinned by the compiler test.
+/// Pure and effectful uses of one higher-order function, plus an unrolled control.
 const CONVENTION_CONTROL_CASES: &[&str] = &[
     "tests/fixtures/tier_cross/convention_split_map_pure.pr",
     "tests/fixtures/tier_cross/convention_split_map.pr",
@@ -79,51 +70,17 @@ const CONVENTION_CONTROL_CASES: &[&str] = &[
 const MIN_DISTINCT_TIER_PLANS: usize = 2;
 const MIN_MOVED_CORPUS_CASES: usize = 60;
 
-/// The forced grid: the natural lowering, every cap the cascade accepts, and
-/// the erasure-free outer bound.
 fn grid() -> Vec<(String, Config)> {
-    let mut auto_cfg = Config::from_env();
-    auto_cfg.update_flags(|flags| flags.compiler_cache = false);
-    auto_cfg.update_flags(|flags| flags.quiet = true);
-    auto_cfg.update_flags(|flags| {
-        flags.effect_tier = EffectTier::Auto;
-        flags.consolidate = true;
-        flags.reify = false;
-        flags.trampoline = true;
-    });
-    let mut reified_cfg = auto_cfg.clone();
-    reified_cfg.update_flags(|flags| flags.reify = true);
-    let mut points = vec![("auto".to_string(), auto_cfg)];
-    for tier in EffectTier::ALL
+    crate::LEVELS
         .into_iter()
-        .filter(|tier| *tier != EffectTier::Auto)
-    {
-        let mut cfg = forced(tier, true);
-        cfg.update_flags(|flags| {
-            flags.reify = false;
-            flags.trampoline = true;
-        });
-        points.push((tier.label().to_string(), cfg));
-    }
-    let mut whole = forced(EffectTier::WholeProgramFreeMonad, false);
-    whole.update_flags(|flags| {
-        flags.reify = false;
-        flags.trampoline = true;
-    });
-    points.push((
-        format!("{}-no-erasures", EffectTier::WholeProgramFreeMonad.label()),
-        whole,
-    ));
-    points.push((REIFIED_POSITION.to_string(), reified_cfg));
-    points
+        .map(|(name, opt)| (name.to_owned(), crate::configured(opt, true)))
+        .chain([(
+            "no-erasures".to_owned(),
+            crate::configured(OptLevel::O1, false),
+        )])
+        .collect()
 }
 
-/// One configuration per distinct effect plan and reification setting. The
-/// state strategy label alone cannot distinguish direct threading from the
-/// queue-backed implementation, so the explicit reification position survives
-/// even when its plan text matches. A planning error is kept as its
-/// own "plan" so the survivor's build surfaces the real error: a program that
-/// plans under one configuration and not another has already diverged.
 fn survivors<'g>(
     full: &str,
     roots: &[Root],
@@ -132,22 +89,13 @@ fn survivors<'g>(
     let mut seen = BTreeSet::new();
     let mut out = Vec::new();
     for (label, cfg) in grid {
-        let plan =
-            effect_plan(full, roots, cfg).unwrap_or_else(|error| format!("plan error: {error}"));
-        if seen.insert((cfg.flags().reify, plan)) {
+        let plan = dump_on(DumpPhase::Lowered, full, roots, cfg)
+            .unwrap_or_else(|error| format!("plan error: {error}"));
+        if seen.insert(plan) {
             out.push((label.as_str(), cfg));
         }
     }
     out
-}
-
-/// The existing tier-engagement floor counts changes within the old grid,
-/// independently of the extra reification position retained above.
-fn distinct_tiers(points: &[(&str, &Config)]) -> usize {
-    points
-        .iter()
-        .filter(|(label, _)| *label != REIFIED_POSITION)
-        .count()
 }
 
 /// Everything a tier run observes: the trace the contract pins plus the leak
@@ -255,7 +203,7 @@ fn check_case(
         // parity oracle already pins the one binary that exists.
         return Ok(());
     }
-    if distinct_tiers(&points) >= MIN_DISTINCT_TIER_PLANS {
+    if points.len() >= MIN_DISTINCT_TIER_PLANS {
         exercised.fetch_add(1, Ordering::Relaxed);
     }
     with_gate_cache(&full, CROSS_TAG, || {
@@ -263,11 +211,6 @@ fn check_case(
     })
 }
 
-// The corpus sweep. The floor sits under the union of the per-tier moved
-// counts the tier-parity floors were derived from (their per-knob counts were
-// 28 to 108 on a 346-program corpus, and any program counted there is counted
-// here); when it trips, the panic reports the true count, which is how a stale
-// floor is refreshed.
 #[test]
 fn tiers_match_each_other_on_the_corpus() {
     if heavy_corpus_delegated() {
@@ -293,9 +236,7 @@ fn tiers_match_each_other_on_the_corpus() {
     );
 }
 
-// The committed adversarial fixtures, unconditionally: each must both move
-// under forcing (a fixture whose plan stops moving has stopped testing the
-// cascade and fails here by name) and agree across its grid.
+// Run every grid point even when two configurations lower identically.
 #[test]
 fn tiers_match_each_other_on_adversarial_fixtures() {
     require_cc();
@@ -305,13 +246,10 @@ fn tiers_match_each_other_on_adversarial_fixtures() {
     let cases: Vec<PathBuf> = FIXTURE_CASES.iter().map(|case| root.join(case)).collect();
     let fails = parallel_check(&cases, |case| {
         let full = source(case);
-        let points = survivors(&full, &roots, &grid);
-        if distinct_tiers(&points) < MIN_DISTINCT_TIER_PLANS {
-            return Err(format!(
-                "{}: fixture's effect plan no longer moves under forcing; it has stopped exercising the cascade",
-                case.display()
-            ));
-        }
+        let points: Vec<_> = grid
+            .iter()
+            .map(|(name, cfg)| (name.as_str(), cfg))
+            .collect();
         with_gate_cache(&full, CROSS_TAG, || {
             diff_survivors(case, &full, &roots, &points)
         })
@@ -362,23 +300,19 @@ fn reified_forwarded_resumptions_run_in_constant_stack() {
         (OptLevel::O0, BackendOpt::O0),
         (OptLevel::default(), BackendOpt::default()),
     ] {
-        for reify in [false, true] {
+        for erasures in [false, true] {
             let mut cfg = Config::default();
             cfg.update_flags(|flags| {
                 flags.opt_level = opt;
                 flags.backend_opt = backend;
                 flags.compiler_cache = false;
                 flags.quiet = true;
-                flags.reify = reify;
+                flags.erasures = erasures;
             });
             let strategy = effect_strategy_on(&full, Path::new("."), &cfg).unwrap();
-            let wanted = if reify {
-                EffectStrategy::StateFusion
-            } else {
-                EffectStrategy::WholeProgramFreeMonad
-            };
-            assert_eq!(strategy, wanted, "reify={reify}, {opt:?}/{backend:?}");
-            let label = format!("forwarding-{reify}-{opt:?}-{backend:?}");
+            let wanted = EffectStrategy::StateFusion;
+            assert_eq!(strategy, wanted, "erasures={erasures}, {opt:?}/{backend:?}");
+            let label = format!("forwarding-{erasures}-{opt:?}-{backend:?}");
             let run = tier_run(&case, &full, &roots, &label, &cfg).unwrap();
             assert_eq!(run.trace, expected, "{label}: wrong observation trace");
             assert!(run.leak_clean, "{label}: {}", run.leak_report);

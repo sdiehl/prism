@@ -25,11 +25,11 @@ compaction, above it is not.
 | component        | Rust raw | Rust code | Prism raw | Prism code | ratio |
 | ---------------- | -------: | --------: | --------: | ---------: | ----: |
 | lexer and layout |    1,572 |     1,244 |     1,686 |      1,236 |  0.99 |
-| parser           |    2,664 |     2,002 |     7,777 |      6,687 |  3.34 |
-| surface AST      |    2,125 |     1,502 |       363 |        205 |  0.14 |
+| parser           |    2,662 |     2,000 |     7,777 |      6,687 |  3.34 |
+| surface AST      |    2,137 |     1,514 |       363 |        205 |  0.14 |
 | syntax codecs    |     none |      none |     2,996 |      2,456 |   n/a |
 | lint             |     none |      none |     1,190 |        866 |   n/a |
-| checker          |   12,789 |    10,093 |     4,239 |      3,390 |  0.34 |
+| checker          |   12,815 |    10,115 |     4,239 |      3,390 |  0.34 |
 
 What each row counts:
 

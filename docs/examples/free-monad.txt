@@ -1,4 +1,4 @@
--- Reified computation tree (the free-monad fallback)
+-- Reified computation tree for operations that capture continuations
 EPure v                      -- a finished result
 EOp id skip arg k            -- a suspended operation:
                              --   id   : numeric identity of the operation

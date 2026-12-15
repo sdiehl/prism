@@ -238,8 +238,7 @@ impl Tc<'_> {
             let cur_constraints = self
                 .cur_self
                 .as_ref()
-                .map(|s| s.constraints.clone())
-                .unwrap_or_default();
+                .map_or_default(|s| s.constraints.clone());
             for (i, (cclass, cty)) in cur_constraints.iter().enumerate() {
                 if cclass == class && self.apply(cty) == *t {
                     return Ok(Dict::Param(i));
@@ -915,10 +914,7 @@ fn build_canonical(
         if names.len() < 2 || canonical.contains_key(&(*class, key.clone())) {
             continue;
         }
-        let head = instances
-            .get(&names[0])
-            .map(|i| i.head.show())
-            .unwrap_or_default();
+        let head = instances.get(&names[0]).map_or_default(|i| i.head.show());
         // Caret a root-local instance decl when one exists; an imported decl's
         // span belongs to another file, so fall back to a plain line.
         let span = prog

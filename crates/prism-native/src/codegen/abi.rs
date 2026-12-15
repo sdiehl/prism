@@ -117,7 +117,7 @@ mod tests {
             ("U64", Value::U64(9)),
             ("Float", Value::Float(1.5)),
         ] {
-            let ir = emit_value(value.clone());
+            let ir = emit_value(value);
             assert!(
                 ir.lines()
                     .any(|line| line.contains("call i64 @prism_box(i64")),

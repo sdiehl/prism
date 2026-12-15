@@ -408,7 +408,7 @@ mod tests {
     use std::{collections::BTreeMap, mem, thread};
 
     use crate::core::{CoreOp, EffectStrategy, OpGrades};
-    use crate::flags::{DynFlags, EffectTier};
+    use crate::flags::DynFlags;
     use crate::types::ty::Label;
     use crate::types::Type;
 
@@ -582,15 +582,12 @@ mod tests {
             panic!("elaborated late-pass fixture is invalid: {violations:#?}")
         });
         let flags = DynFlags {
-            effect_tier: EffectTier::FreeMonad,
             quiet: true,
             ..DynFlags::default()
         };
         let lowering = lower_effects(input, &env, &BTreeMap::new(), &flags, &OpGrades::new())
             .expect("fixture lowers through the production effect ABI");
-        assert_eq!(lowering.strategy(), EffectStrategy::SelectiveFreeMonad);
-        assert!(lowering.constructors().contains_key("EPure"));
-        assert!(lowering.constructors().contains_key("EOp"));
+        assert_eq!(lowering.strategy(), EffectStrategy::StateFusion);
         let env = lowering.env().clone();
         let lowered = lowering.core().clone();
         let lowered_main = lowered
@@ -598,37 +595,13 @@ mod tests {
             .iter()
             .find(|function| function.name() == sym("main"))
             .expect("main survives effect lowering");
-        let TypedCompKind::Bind(monadic_body, _, _) = lowered_main.body().kind() else {
-            panic!("the selective entry must unwrap its lowered effect value")
-        };
-        let TypedCompKind::Bind(_, _, ebind_call) = monadic_body.kind() else {
-            panic!("the source bind must lower through ebind")
-        };
-        let TypedCompKind::Call { callee, args, .. } = ebind_call.kind() else {
-            panic!("the lowered source bind must call ebind")
-        };
-        assert_eq!(callee, &sym("ebind"));
-        let [_, continuation] = args.as_slice() else {
-            panic!("ebind must receive its effect value and continuation")
-        };
-        let TypedValueKind::Thunk(lambda) = &continuation.kind else {
-            panic!("ebind's continuation must be a thunk")
-        };
-        let TypedCompKind::Lam(_, continuation_body) = lambda.kind() else {
-            panic!("ebind's continuation thunk must contain a lambda")
-        };
         assert_eq!(
-            continuation_body.sig().effects(),
-            &EffRow::Var(sym(prism_syntax::names::FREE_MONAD_ROW)),
-            "the Inline target must sit under the production open-row continuation"
-        );
-        assert_eq!(
-            calls_in(continuation_body)
+            calls_in(lowered_main.body())
                 .into_iter()
                 .filter(|callee| *callee == sym("increment"))
                 .count(),
             1,
-            "the one Inline target must be nested in the lowered continuation"
+            "the one Inline target must be nested in the lowered entry"
         );
         (lowered, env)
     }
