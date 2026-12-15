@@ -50,7 +50,6 @@ impl OpIds {
             .copied()
     }
 
-    #[must_use]
     pub fn iter(&self) -> impl DoubleEndedIterator<Item = (Sym, i64)> + '_ {
         self.ids.iter().map(|(name, id)| (*name, *id))
     }

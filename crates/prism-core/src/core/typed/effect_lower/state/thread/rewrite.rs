@@ -6,9 +6,9 @@ use super::super::super::checks::kind_name;
 use super::super::super::{binder_var, peel, union_effects, walk};
 use super::super::judgment::{judge_handle, HandleClass};
 use super::super::program::stripped_type;
-use super::super::reify::residual_type;
+use super::super::reify::{close_thunk_row, residual_type};
 use super::super::retype::{graft_arrow, innermost};
-use super::super::{op_list, Channel};
+use super::super::{carried_ops, op_list, threaded_thunk_type, Channel};
 use super::{
     accumulator_type, body_folds, carrier_ops, clause_type, core_subtype, evidence_depth, flow,
     instantiate_constructor, instantiate_fn, label_instantiation, mem, names, on_core_stack,
@@ -58,6 +58,7 @@ impl Threader<'_> {
     pub(in super::super) fn fused_instantiation(
         &self,
         callee: Sym,
+        args: &[TypedValue],
         sig: &CoreFnSig,
         instantiation: &[CoreInstantiation],
     ) -> Vec<CoreInstantiation> {
@@ -68,14 +69,18 @@ impl Threader<'_> {
         if carries(self.flow.ret.get(&callee)) {
             positions.push(sig.body().result());
         }
-        if let Some(params) = self.flow.param.get(&callee) {
-            positions.extend(
-                sig.params()
-                    .iter()
-                    .enumerate()
-                    .filter(|(i, _)| carries(params.get(*i)))
-                    .map(|(_, ty)| ty),
-            );
+        let params = self.flow.param.get(&callee);
+        for (i, (arg, param)) in args.iter().zip(sig.params()).enumerate() {
+            // A callback may capture evidence without receiving it as a
+            // parameter. Its mapper still runs at the captured row, even
+            // through a source representation wrapper.
+            let captures = || {
+                thunk_row(arg.ty()).is_some_and(|row| row != &self.row)
+                    && thunk_row(self.retyped.rebuild_through(arg).ty()) == Some(&self.row)
+            };
+            if carries(params.and_then(|params| params.get(i))) || captures() {
+                positions.push(param);
+            }
         }
         for ty in positions {
             let Some(row) = thunk_row(ty) else {
@@ -150,8 +155,7 @@ impl Threader<'_> {
         // site hands it what the position promised, used or not.
         let forced = expected
             .as_ref()
-            .map(|receiver| receiver.carried.clone())
-            .unwrap_or_default();
+            .map_or_default(|receiver| receiver.carried.clone());
         let returning = mem::replace(&mut self.returning, stored);
         let v2 = self.rewrite_value_forced(v, loc, evs, expected.as_ref().map(|r| &r.row), &forced);
         self.returning = returning;
@@ -160,6 +164,57 @@ impl Threader<'_> {
             CompSig::new(v2.ty().clone(), m.sig().effects().clone()),
             TypedCompKind::Return(v2),
         ))
+    }
+
+    /// Keep parameter witnesses and local reads in sync for the extent of
+    /// a lambda. The caller restores the previous bindings after its body.
+    fn bind_lambda_params(
+        &mut self,
+        params: &mut [TypedBinder],
+        types: &[CoreType],
+    ) -> Vec<(Sym, Option<CoreType>)> {
+        let mut saved = Vec::new();
+        for (p, ty) in params.iter_mut().zip(types) {
+            if ty != p.ty() {
+                saved.push((p.name(), self.retyped.insert(p.name(), ty.clone())));
+                *p = TypedBinder::new(p.name(), ty.clone());
+            }
+        }
+        saved
+    }
+
+    /// An indirect receiver that discharges its callback's operations must
+    /// supply their evidence at the force site. The callback is built before
+    /// those handlers exist and cannot capture their evidence.
+    fn local_callback(
+        &self,
+        param: &CoreType,
+        body: &EffRow,
+    ) -> Result<Option<(CoreType, Receiver)>, String> {
+        if !self.plan.widen || thunk_row(param).is_none() {
+            return Ok(None);
+        }
+        let carried = carrier_ops(param, self.plan, self.env);
+        if carried.is_empty()
+            || !matches!(self.plan.channel(&carried), Some(Channel::Value))
+            || !carried_ops(body, self.plan, self.env).is_empty()
+        {
+            return Ok(None);
+        }
+        let declared = widen_buried(param, self.plan, self.ids, self.env)?;
+        let ty = threaded_thunk_type(
+            &declared,
+            &carried,
+            self.plan,
+            self.ids,
+            self.env,
+            Some(body),
+            None,
+            None,
+        )?;
+        let row = thunk_row(&ty).ok_or("a threaded callback without a row")?;
+        let receiver = Receiver::call(row.clone(), carried);
+        Ok(Some((ty, receiver)))
     }
 
     /// The row every receiver of `binder` in `n` expects of it, when `n`
@@ -181,6 +236,40 @@ impl Threader<'_> {
     fn receivers(&self, binder: &TypedBinder, c: &TypedComp, out: &mut Vec<Option<Receiver>>) {
         let name = binder.name();
         let reads = |v: &TypedValue| free_value_vars(v).contains(&name);
+        let arguments = |args: &[TypedValue],
+                         applied: Option<CoreFnSig>,
+                         callee: Option<Sym>,
+                         source: Option<&CoreFnSig>,
+                         out: &mut Vec<Option<Receiver>>| {
+            for (i, a) in args.iter().enumerate() {
+                if !reads(a) {
+                    continue;
+                }
+                // A read under a lowered bridge is handed to the parameter
+                // as directly as a bare one: the bridge follows the
+                // lambda it carries.
+                let direct = matches!(&peel(innermost(a)).kind, TypedValueKind::Var { name: read, .. } if *read == name);
+                out.push(
+                    direct
+                        .then(|| {
+                            if let Some(fun) = source {
+                                if let Some((_, receiver)) = self
+                                    .local_callback(fun.params().get(i)?, fun.body().effects())
+                                    .ok()?
+                                {
+                                    return Some(receiver);
+                                }
+                            }
+                            let param = applied.as_ref()?.params().get(i)?;
+                            Some(Receiver::call(
+                                thunk_row(param)?.clone(),
+                                callee.map_or_else(BTreeSet::new, |f| self.param_carried(f, i)),
+                            ))
+                        })
+                        .flatten(),
+                );
+            }
+        };
         match c.kind() {
             TypedCompKind::Bind(m, x, n) => {
                 // A binder returned as is names the same value: its alias's
@@ -214,29 +303,45 @@ impl Threader<'_> {
                 args,
             } => {
                 let applied = self.signatures.get(callee).and_then(|sig| {
-                    let inst = self.fused_instantiation(*callee, sig, instantiation);
+                    let inst = self.fused_instantiation(*callee, args, sig, instantiation);
                     instantiate_fn(sig, &inst).ok()
                 });
-                for (i, a) in args.iter().enumerate() {
-                    if !reads(a) {
-                        continue;
-                    }
-                    // A read under a lowered bridge is handed to the parameter
-                    // as directly as a bare one: the bridge follows the
-                    // lambda it carries.
-                    let direct = matches!(&peel(innermost(a)).kind, TypedValueKind::Var { name: read, .. } if *read == name);
-                    out.push(
-                        direct
-                            .then(|| {
-                                let param = applied.as_ref()?.params().get(i)?;
-                                Some(Receiver::call(
-                                    thunk_row(param)?.clone(),
-                                    self.param_carried(*callee, i),
-                                ))
-                            })
-                            .flatten(),
-                    );
+                arguments(args, applied, Some(*callee), None, out);
+            }
+            TypedCompKind::App {
+                callee,
+                instantiation,
+                args,
+            } => {
+                if free_comp_vars(callee).contains(&name) {
+                    out.push(None);
                 }
+                // A forced mapper receives the callback before its body
+                // runs. The mapper may be bound later in this same spine,
+                // so its source signature still needs residualization.
+                if !args.iter().any(reads) {
+                    return;
+                }
+                let applied = (|| {
+                    let TypedCompKind::Force(v) = callee.kind() else {
+                        return None;
+                    };
+                    let v = self.retyped.rebuild_through(v);
+                    let CoreType::Thunk(sig) =
+                        stripped_type(v.ty(), self.plan, self.env, Some(&self.row))
+                    else {
+                        return None;
+                    };
+                    let CoreType::Function(fun) = sig.result() else {
+                        return None;
+                    };
+                    instantiate_fn(fun, &self.residual_instantiation(instantiation)).ok()
+                })();
+                let source = match callee.sig().result() {
+                    CoreType::Function(fun) => instantiate_fn(fun, instantiation).ok(),
+                    _ => None,
+                };
+                arguments(args, applied, None, source.as_ref(), out);
             }
             // A lambda the scope returns reads the binder where its body
             // does: a resumption handed on to a call inside the clause's
@@ -279,13 +384,12 @@ impl Threader<'_> {
             .param
             .get(&callee)
             .and_then(|params| params.get(i))
-            .map(|sig| {
+            .map_or_default(|sig| {
                 sig.iter()
                     .map(|masked| masked.id)
                     .filter(|op| self.plan.ops.contains(op))
                     .collect()
             })
-            .unwrap_or_default()
     }
 
     /// The type the position holding `name` in a stored value declares.
@@ -431,7 +535,17 @@ impl Threader<'_> {
                     .is_some_and(|positions| positions.contains(&i))
             });
             let a = match &want {
-                Some(want) if cells => rebridge(a, want),
+                // A direct callback read from a continuation word can still
+                // spell the enclosing row variable after the driver closed
+                // the call. Only its outer tail may change at that boundary.
+                Some(want)
+                    if cells
+                        || (matches!(a.kind(), TypedValueKind::LoweredRepr { .. })
+                            && a.ty() != want
+                            && close_thunk_row(a.ty(), None) == *want) =>
+                {
+                    rebridge(a, want)
+                }
                 _ => a,
             };
             if let Some(want) = &want {
@@ -538,6 +652,13 @@ impl Threader<'_> {
                         loc2.insert(p.name(), Sig::new());
                     }
                     let mut ps2 = ps.clone();
+                    // A producer can itself be a mapper. Its callback runs
+                    // with captured evidence at the receiver's residual row.
+                    let types = ps
+                        .iter()
+                        .map(|p| stripped_type(p.ty(), self.plan, self.env, expected))
+                        .collect::<Vec<_>>();
+                    let saved_params = self.bind_lambda_params(&mut ps2, &types);
                     // The thunk's own scheme remains in force after threading.
                     // State (or the done type) and the ambient residual are
                     // appended inside that scheme; replacing its quantifiers
@@ -570,9 +691,10 @@ impl Threader<'_> {
                             self.bail("a cells thunk carrying a state accumulator")
                         }
                         Channel::State
-                            if carried
-                                .iter()
-                                .any(|op| evidence_depth(Some(&performed), *op) > 1) =>
+                            if carried.iter().any(|op| {
+                                !self.plan.value_shaped(*op)
+                                    && evidence_depth(Some(&performed), *op) > 1
+                            }) =>
                         {
                             self.bail("a thunk masking past a handler that threads an accumulator")
                         }
@@ -617,11 +739,14 @@ impl Threader<'_> {
                                         self.plan.paired(op),
                                     )?
                                 };
-                                let binder = TypedBinder::new(Sym::from(names::ev(id)), ty);
-                                evs2.insert(op, binder.name());
-                                self.evidence_types
-                                    .insert(binder.name(), binder.ty().clone());
-                                ps2.push(binder);
+                                self.bind_thunk_evidence(
+                                    &mut ps2,
+                                    &mut evs2,
+                                    op,
+                                    id,
+                                    evidence_depth(Some(&performed), op),
+                                    &ty,
+                                );
                             }
                             ps2.push(st.clone());
                             quantifiers.extend(threading.state.map(CoreQuantifier::Type));
@@ -726,6 +851,9 @@ impl Threader<'_> {
                             Some((threaded?, Some(row)))
                         }
                     })();
+                    for (name, old) in saved_params {
+                        self.retyped.restore(name, old);
+                    }
                     self.evidence_types = saved_evidence;
                     self.shadows = saved_shadows;
                     let (body, lam_row) = threaded?;
@@ -753,31 +881,67 @@ impl Threader<'_> {
                         Ok(declared) => declared,
                         Err(why) => return self.bail(why),
                     };
-                    let CoreType::Thunk(stripped) = stripped_type(&declared, self.plan, self.env)
+                    // Only a higher-order lambda can receive a callback
+                    // that closes over the enclosing evidence. A first-order
+                    // thunk keeps its own residual, even inside an IO scope.
+                    let ambient = ps
+                        .iter()
+                        .any(|p| thunk_row(p.ty()).is_some())
+                        .then_some(&self.row);
+                    let CoreType::Thunk(stripped) =
+                        stripped_type(&declared, self.plan, self.env, ambient)
                     else {
                         return self.bail("a lambda whose stripped type is not a thunk");
                     };
                     let CoreType::Function(fun) = stripped.result() else {
                         return self.bail("a lambda whose stripped type is not a function");
                     };
+                    // Check discharge before stripping fused labels. A mapper
+                    // that forwards the callback's effect still captures the
+                    // enclosing evidence even when its residual row is empty.
+                    let CoreType::Function(source) = c.sig().result() else {
+                        return self.bail("a local lambda without a function signature");
+                    };
+                    let mut types = fun.params().to_vec();
+                    let mut inner = loc.clone();
+                    for (p, ty) in ps.iter().zip(&mut types) {
+                        inner.remove(&p.name());
+                        match self.local_callback(p.ty(), source.body().effects()) {
+                            Ok(Some((threaded, _))) => *ty = threaded,
+                            Ok(None) => {}
+                            Err(why) => return self.bail(why),
+                        }
+                    }
                     // The body runs at the row the lambda declares, which may
                     // be narrower than the scope's: a call inside it is
                     // widened to that row and no further.
                     let saved_row = mem::replace(&mut self.row, fun.body().effects().clone());
-                    let body = self.rewrite(b, loc, evs);
+                    // Bind callback parameters at the same residual types
+                    // the signature above declares, scoped to this lambda.
+                    let mut params = ps.clone();
+                    let saved = self.bind_lambda_params(&mut params, &types);
+                    let body = self.rewrite(b, &inner, evs);
+                    for (name, previous) in saved {
+                        self.retyped.restore(name, previous);
+                    }
                     self.row = saved_row;
                     let body = body?;
+                    // Driving a cell inside a direct callback can widen its
+                    // body even when constructing the callback is pure.
+                    let Ok(lam_row) = union_rows(fun.body().effects(), body.sig().effects()) else {
+                        return self.bail("a callback whose body and declared rows do not union");
+                    };
                     let sig = CoreFnSig::new(
                         fun.quantifiers().to_vec(),
-                        fun.params().to_vec(),
-                        CompSig::new(body.sig().result().clone(), fun.body().effects().clone()),
+                        types,
+                        CompSig::new(body.sig().result().clone(), lam_row),
                     );
                     let lam = TypedComp::new(
                         CompSig::new(
                             CoreType::Function(Box::new(sig)),
                             stripped.effects().clone(),
                         ),
-                        TypedCompKind::Lam(ps.clone(), Box::new(body)),
+                        TypedCompKind::Lam(params, Box::new(body)),
                     );
                     TypedValue::new(
                         CoreType::Thunk(Box::new(lam.sig().clone())),
@@ -891,6 +1055,15 @@ impl Threader<'_> {
         let widened = self.widened_instantiation(instantiation)?;
         let (value2, ty) = if wrapping {
             let value2 = self.rewrite_stored(value, loc, evs, Some(&field))?;
+            // A newtype requires the exact declared field type. A reified
+            // closure has already discharged its labels at the store site.
+            let value2 = if *value2.ty() != field
+                && residual_type(&field, &self.reified, self.env) == *value2.ty()
+            {
+                abi::try_word_bridge(value2, field)?
+            } else {
+                value2
+            };
             let ty = match widen_stored(v.ty(), self.plan, self.ids, self.env) {
                 Ok(ty) => ty,
                 Err(why) => return self.bail(why),
@@ -1030,6 +1203,14 @@ impl Threader<'_> {
     /// itself is declared at its stored convention, and one it declares as an
     /// argument moves exactly as far as that argument did.
     fn widen_pattern(&self, p: &mut TypedPattern) {
+        if let TypedPattern::Tuple(fields) = p {
+            for binder in fields.iter_mut().flatten() {
+                if let Ok(target) = widen_stored(binder.ty(), self.plan, self.ids, self.env) {
+                    *binder = TypedBinder::new(binder.name(), target);
+                }
+            }
+            return;
+        }
         let TypedPattern::Ctor {
             name,
             instantiation,
@@ -1384,7 +1565,7 @@ impl Threader<'_> {
                 // the moment the callee's returned thunk widened.
                 let instantiation = self.signatures.get(callee).map_or_else(
                     || self.residual_instantiation(instantiation),
-                    |new_sig| self.fused_instantiation(*callee, new_sig, instantiation),
+                    |new_sig| self.fused_instantiation(*callee, args, new_sig, instantiation),
                 );
                 // A callee planned as a producer gained quantifiers its callers
                 // never wrote: the payload it can abort with and the row it runs

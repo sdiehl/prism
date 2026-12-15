@@ -6,7 +6,7 @@ use crate::core::typed::verify::OperationSig;
 use crate::types::ty::Label;
 use crate::types::Type;
 
-use super::super::{as_var, binder_var, latent::latent_map};
+use super::super::{abi, as_var, binder_var, latent::latent_map};
 use super::*;
 
 const FIRST_EVIDENCE_ID: i64 = 0;
@@ -57,11 +57,19 @@ fn ops(names: &[&str]) -> BTreeSet<Sym> {
 }
 
 #[test]
+fn stepped_payload_diagnostics_name_the_boundary_and_actual_type() {
+    let word = abi::word();
+    assert_eq!(value_result(&word, None), Some(word.clone()));
+    assert!(value_result(&word, Some(&Type::Unit)).is_none());
+    assert_eq!(
+        step_mismatch("producer", &word),
+        "producer step payload expected a source type, got Word"
+    );
+}
+
+#[test]
 fn accumulator_answer_excludes_value_bearing_unclassified_producer_results() {
-    // A value-bearing (non-Unit) unclassified producer result declines the
-    // state rung rather than crashing: the accumulator cannot rebuild it,
-    // so it falls through to the free-monad fallback, symmetric with the
-    // producer arm. Tier selection stays unobservable.
+    // The accumulator alone cannot reconstruct an arbitrary producer result.
     let st = TypedBinder::new(Sym::from(STATE_ACC), CoreType::Source(Type::Int));
     let bound = bound_producer_result(
         StateAnswerMode::Accumulator,

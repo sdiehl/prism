@@ -1150,11 +1150,8 @@ impl Tc<'_> {
     ) -> Result<Type, TypeError> {
         // A handler binds each operation at most once, carries at most one
         // return clause, and each clause binds exactly the operation's declared
-        // arity. Rejected here, before any consumer (row discharge, elaboration,
-        // the interpreter, every lowering tier) can see an ambiguous handler:
-        // the interpreter's arm map and the free-monad cascade would otherwise
-        // resolve a duplicate differently (last-wins versus first-wins), making
-        // the lowering tier observable.
+        // arity. Reject duplicates before the interpreter and compiler can
+        // resolve the same operation to different arms.
         self.validate_handler_arms(arms, mode, span)?;
         if !self.handler_nodes.insert(id) {
             return Err(TypeError::InternalInvariant {
@@ -1227,7 +1224,7 @@ impl Tc<'_> {
                         let (mut op_params, mut op_ret) =
                             match scope.iter().find(|(n, _)| *n == eff_sym) {
                                 Some((_, args)) => info.instantiate(args),
-                                None => (info.params.clone(), info.ret.clone()),
+                                None => (info.params.clone(), info.ret),
                             };
                         // The operation's own signature variables are the
                         // *operation's*, not this clause's. Copied raw, the op's `a`
@@ -2001,7 +1998,9 @@ impl Tc<'_> {
     // its operations or a function whose type carries it (`smap`'s `emit` clause
     // re-emits). Such a handler leaves the label in its own row whatever the
     // body does, so the handled label in the body is not a leak, and owning the
-    // tail would give the action a second copy of it.
+    // tail would give the action a second copy of it. An enclosing exhaustive
+    // handler for that same effect consumes the forwarded copy, so the
+    // action can use both handlers and needs an independent slot for each.
     fn forwards(&self, env: &Env, arms: &[HandlerArm<Core>], handled: &BTreeSet<Sym>) -> bool {
         arms.iter()
             .filter_map(|arm| match arm {
@@ -2026,6 +2025,29 @@ impl Tc<'_> {
                         |effect| handled.contains(&effect),
                     )
             })
+    }
+
+    // A forwarding clause can expose an extra handler to an input action.
+    // Do not open a local accumulator (for example a comprehension's Emit)
+    // this way. Its tail can be tied back to the clause itself. Look through
+    // the deferred discharges of inner handlers before testing the input.
+    fn input_action(&self, body_row: u32) -> bool {
+        let Some(me) = &self.cur_self else {
+            return false;
+        };
+        let mut rows = BTreeSet::from([body_row]);
+        for pending in self.pending_residuals.iter().rev() {
+            if rows.contains(&pending.tail) {
+                if let EffRow::Exist(tail) = self.apply_row(&pending.row).tail() {
+                    rows.insert(*tail);
+                }
+            }
+        }
+        let ty = self.apply(&me.self_ty);
+        rows.into_iter().any(|row| {
+            let row = self.apply_row(&EffRow::Exist(row));
+            matches!(row.tail(), EffRow::Exist(tail) if produces(&ty, *tail, false))
+        })
     }
 
     fn only_an_input(&self, tail: u32) -> bool {
@@ -2085,7 +2107,10 @@ impl Tc<'_> {
                 _ => None,
             })
             .collect();
-        self.handler_stack.push(HandlerFrame { handled });
+        self.handler_stack.push(HandlerFrame {
+            handled,
+            exhaustive: mode == HandlerMode::Exhaustive,
+        });
         let body_ty = self.in_row_scope(scope, |tc| tc.synth(env, body));
         let frame = self.handler_stack.pop().expect("handler frame");
         self.cur_row = saved_row;
@@ -2093,7 +2118,12 @@ impl Tc<'_> {
         self.operation_uses = handler_uses;
         let body_ty = self.apply(&body_ty?);
         let owned = mode == HandlerMode::Exhaustive
-            && !self.forwards(env, arms, &frame.handled)
+            && (!self.forwards(env, arms, &frame.handled)
+                || frame.handled.iter().all(|effect| {
+                    self.handler_stack
+                        .iter()
+                        .any(|outer| outer.exhaustive && outer.handled.contains(effect))
+                }) && self.input_action(body_row))
             && self
                 .open_owned_tail(body_row, &frame.handled, scope)
                 .map_err(|e| e.at(span))?;

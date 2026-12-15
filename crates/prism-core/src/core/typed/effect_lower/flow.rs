@@ -1,10 +1,9 @@
 //! Typed interprocedural thunk-effect flow.
 //!
 //! A stream combinator returns a thunk whose body performs effects only once
-//! forced, so the free-monad escape analysis would push the whole program into
-//! monadic mode. Instead the active evidence is threaded to each thunk at its
-//! force site, which needs, for every function, the op signature of the thunk
-//! it returns (`ret`) and of each thunk-valued parameter (`param`). `ret` reads
+//! forced. To thread evidence at each force site, we track the operation
+//! signatures of the thunk each function returns (`ret`) and of each
+//! thunk-valued parameter (`param`). `ret` reads
 //! only the latent map, but a parameter's signature flows from its call sites,
 //! whose arguments may themselves be parameters, so the two are solved
 //! together as one fixpoint.
@@ -377,9 +376,15 @@ fn esc(c: &TypedComp, loc: &Loc, lat: &Latent, flow: &ThunkFlow) -> Option<&'sta
         TypedCompKind::Handle {
             body,
             return_body,
+            finally_body,
             ops,
             ..
         } => esc(body, loc, lat, flow)
+            .or_else(|| {
+                finally_body
+                    .as_ref()
+                    .and_then(|fin| esc(fin, loc, lat, flow))
+            })
             .or_else(|| return_body.as_ref().and_then(|rb| esc(rb, loc, lat, flow)))
             .or_else(|| {
                 ops.arms()
@@ -570,6 +575,7 @@ pub fn performed(c: &TypedComp, loc: &Loc, lat: &Latent, flow: &ThunkFlow, out: 
         TypedCompKind::Handle {
             body,
             return_body,
+            finally_body,
             ops,
             ..
         } => {
@@ -590,6 +596,9 @@ pub fn performed(c: &TypedComp, loc: &Loc, lat: &Latent, flow: &ThunkFlow, out: 
             );
             if let Some(r) = return_body {
                 performed(r, loc, lat, flow, out);
+            }
+            if let Some(fin) = finally_body {
+                performed(fin, loc, lat, flow, out);
             }
         }
         TypedCompKind::Mask(ops, body) => {
@@ -675,10 +684,14 @@ fn props(
         TypedCompKind::Handle {
             body,
             return_body,
+            finally_body,
             ops,
             ..
         } => {
             props(body, loc, lat, flow, deep, upd);
+            if let Some(fin) = finally_body {
+                props(fin, loc, lat, flow, deep, upd);
+            }
             if let Some(rb) = return_body {
                 props(rb, loc, lat, flow, deep, upd);
             }

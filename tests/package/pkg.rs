@@ -1567,7 +1567,7 @@ fn missing_usage_summary_is_never_fatal() {
 fn check_world_json_names_usage_format_and_tier() {
     let gates = &tzdb_entry(&check_world_json(tzdb_package()))["gates"];
     assert_eq!(gates["usage_format"], "usage-summary-md");
-    assert_eq!(gates["usage_tier"], "whole-program-free-monad");
+    assert_eq!(gates["usage_tier"], "state-fusion");
 }
 
 // Run `pkg check-world --json` against `path` and parse the report.

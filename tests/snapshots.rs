@@ -471,36 +471,11 @@ fn exit_code_and_stdout() {
     assert_eq!(out.status.code(), Some(7));
 }
 
-// The cascade with the consolidated state route off. A fixture that has to
-// reach the free monad, or a rung the route reaches past, is asked of the
-// cascade: the route is offered every effectful program first and takes these
-// whole, which is the behaviour the default-flag gates below check.
-fn cascade_config() -> prism::Config {
-    let mut cfg = prism::Config::from_env();
-    cfg.update_flags(|flags| flags.consolidate = false);
-    cfg
-}
-
-fn cascade_dump(phase: DumpPhase, full: &str) -> String {
-    prism::dump_on(
-        phase,
-        full,
-        &prism::default_roots(Path::new(".")),
-        &cascade_config(),
-    )
-    .unwrap_or_else(|e| panic!("{phase} dumps under the cascade: {e}"))
-}
-
-// Local monadification partitions the lowered program: the escaping Log
-// component reifies into the free monad (EOp cells threaded by `ebind`), while
-// the unrelated stream pipeline stays fused (its producers thread evidence/state
-// and build no EOp cell). Checks the split so a regression that re-globalizes
-// monadification, dragging the pipeline monadic, surfaces here.
 #[test]
-fn local_monadification_partition() {
+fn stored_callbacks_keep_streams_direct() {
     let root = env!("CARGO_MANIFEST_DIR");
     let src = fs::read_to_string(format!("{root}/tests/cases/run/local_mono_combined.pr")).unwrap();
-    let lowered = cascade_dump(DumpPhase::Lowered, &prism::with_prelude(&src));
+    let lowered = prism::dump(DumpPhase::Lowered, &prism::with_prelude(&src)).unwrap();
     // Extract a top-level function body (from `fn name(` to the next `\nfn `).
     let fn_body = |name: &str| -> String {
         let start = lowered
@@ -510,15 +485,7 @@ fn local_monadification_partition() {
         let end = rest[1..].find("\nfn ").map_or(rest.len(), |e| e + 1);
         rest[..end].to_string()
     };
-    // The region is monadic: the free monad and its binder appear.
-    assert!(
-        lowered.contains("EOp") && lowered.contains("ebind"),
-        "the escaping Log component must reify into the free monad"
-    );
-    assert!(
-        fn_body("run_all").contains("ebind"),
-        "the dynamically-applied region function must be monadified"
-    );
+    assert!(!lowered.contains("ebind") && !lowered.contains("EOp"));
     // The stream pipeline stays fused: its producers thread evidence/state and
     // build no EOp cell.
     for f in ["srange_go", "smap_go"] {
@@ -546,64 +513,6 @@ fn local_monadification_partition() {
             && !weight.contains("st@"),
         "the shared inert helper `weight` must stay a plain bare function (no monadic \
          EPure/EOp, no appended fusion parameters):\n{weight}"
-    );
-}
-
-// The free-monad fallback warning is off by default, opt-in via `--verbose`, then
-// proportionate and free of false positives. A fully fused program is silent; a
-// program with one escaping effectful closure warns exactly once, naming the
-// entangled functions and the cause, never the unrelated fused pipeline beside it.
-// Spawned via the CLI so the compile-time stderr is observable.
-#[test]
-fn free_monad_warning_is_opt_in_and_proportionate() {
-    let root = env!("CARGO_MANIFEST_DIR");
-    // The warning is the cascade's, raised where a component reifies; the
-    // consolidated route takes this program whole and has nothing to warn
-    // about, so both spawns ask the cascade.
-    let stderr = |case: &str| {
-        let out = Command::new(env!("CARGO_BIN_EXE_prism"))
-            .env("PRISM_CONSOLIDATE", "0")
-            .arg("run")
-            .arg("--verbose")
-            .arg(format!("{root}/{case}"))
-            .output()
-            .unwrap();
-        String::from_utf8_lossy(&out.stderr).into_owned()
-    };
-    // Off by default: the escaping program stays silent without `--verbose`.
-    let quiet = Command::new(env!("CARGO_BIN_EXE_prism"))
-        .env("PRISM_CONSOLIDATE", "0")
-        .arg("run")
-        .arg(format!("{root}/tests/cases/run/local_mono_combined.pr"))
-        .output()
-        .unwrap();
-    assert!(
-        !String::from_utf8_lossy(&quiet.stderr).contains("fell off the fused path"),
-        "the fusion warning must be silent without --verbose"
-    );
-    // Zero false positives: a fully fused stream program says nothing.
-    let fused = stderr("examples/fixtures/compiler/stream_fold.pr");
-    assert!(
-        !fused.contains("fell off the fused path"),
-        "a fully fused program must emit no free-monad warning, got: {fused}"
-    );
-    // Exactly one warning, naming the escaping component and its cause.
-    let escaping = stderr("tests/cases/run/local_mono_combined.pr");
-    assert_eq!(
-        escaping.matches("fell off the fused path").count(),
-        1,
-        "an escaping program must warn exactly once: {escaping}"
-    );
-    assert!(
-        escaping.contains("`logged`")
-            && escaping.contains("run_all")
-            && escaping.contains("captures an effectful computation"),
-        "the warning must name the entangled functions and the cause: {escaping}"
-    );
-    // Proportionate: the unrelated fused pipeline is never blamed.
-    assert!(
-        !escaping.contains("smap_go") && !escaping.contains("srange_go"),
-        "the warning must not name the fused pipeline: {escaping}"
     );
 }
 
@@ -987,50 +896,8 @@ fn corpus_files() -> impl Iterator<Item = PathBuf> {
         .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("pr"))
 }
 
-// Strategy classification snapshot: record which effect-lowering strategy every
-// effectful corpus program takes, so a regression that drops a program from a
-// fused path onto the free monad (or an improvement that lifts it off) is a
-// reviewable diff. The classification is the SAME decision the compiler makes
-// (`prism::effect_strategy_full` shares `lower`'s single code path), so it can
-// never drift from reality. This is the principled answer to the blind spot that
-// let `var` loops ship silently on the whole-program free monad: their slow path
-// is now spelled out here for review. Pure (effect-free) programs are omitted to
-// keep the manifest about the programs whose fusion actually matters.
 #[test]
-fn effect_strategy_manifest() {
-    on_compiler_stack(
-        "effect-strategy-manifest",
-        effect_strategy_manifest_on_compiler_stack,
-    );
-}
-
-fn effect_strategy_manifest_on_compiler_stack() {
-    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let mut lines: Vec<String> = Vec::new();
-    for path in corpus_files() {
-        let src = fs::read_to_string(&path).unwrap();
-        let full = prism::with_prelude(&src);
-        let Ok(strat) = prism::effect_strategy_full(&full, Path::new(".")) else {
-            continue;
-        };
-        if strat == prism::EffectStrategy::Pure {
-            continue;
-        }
-        let key = path.strip_prefix(root).unwrap_or(&path).display();
-        lines.push(format!("{key}: {strat}"));
-    }
-    lines.sort();
-    insta::assert_snapshot!("effect_strategy_manifest", lines.join("\n"));
-}
-
-// A program that drops onto the free monad must say so, not fall back silently.
-// Here `apply` passes the effectful `risky` as a first-class value and the
-// handler does not resume in tail position, so the continuation reifies into EOp
-// cells. `effect_warnings_full` shares `lower`'s single code path, so the warning
-// it returns is exactly the one a build/run surfaces through the standard
-// renderer. This locks both that the fallback warns and the text naming the cause.
-#[test]
-fn free_monad_fallback_warns() {
+fn first_class_callback_lowers() {
     let src = prism::with_prelude(indoc! {"
             effect Boom
               boom(Int) : Int
@@ -1042,18 +909,12 @@ fn free_monad_fallback_warns() {
                 boom(v) resume k => 0 - v
                 return r => r
         "});
-    let warnings = prism::effect_warnings_full(&src, Path::new(".")).unwrap();
-    insta::assert_snapshot!(warnings.join("\n"));
+    assert_eq!(
+        prism::effect_strategy_full(&src, Path::new(".")).unwrap(),
+        prism::EffectStrategy::StateFusion
+    );
 }
 
-// Optimization coverage requirement. Two guarantees the per-program snapshot
-// cannot give on its own: (1) breadth -- every named fast path keeps at least one
-// live witness in the corpus, so losing a whole optimization fails here instead
-// of shifting a snapshot line. It also checks the basic-loop invariant: a canonical
-// `var` while-loop must NOT classify as a free-monad strategy, because imperative
-// loops have to compile to constant-stack, allocation-free loops. (2) is the
-// requirement whose absence let the var-loop regression ship; it fails until the
-// var/loop optimization fires and stays a permanent ratchet after.
 #[test]
 fn optimization_coverage() {
     on_compiler_stack(
@@ -1063,23 +924,20 @@ fn optimization_coverage() {
 }
 
 fn optimization_coverage_on_compiler_stack() {
-    // Breadth is a property of the cascade. The consolidated route is offered
-    // every effectful program first and takes most of them, so under the
-    // default flags one rung would witness the whole corpus and every other
-    // fast path would read as lost while its code is still live.
-    let cascade = cascade_config();
     let mut seen = std::collections::BTreeSet::new();
     for path in corpus_files() {
         let src = fs::read_to_string(&path).unwrap();
-        if let Ok(s) =
-            prism::effect_strategy_on(&prism::with_prelude(&src), Path::new("."), &cascade)
-        {
+        if let Ok(s) = prism::effect_strategy_on(
+            &prism::with_prelude(&src),
+            Path::new("."),
+            &prism::Config::default(),
+        ) {
             seen.insert(s);
         }
     }
     for strategy in [
         prism::EffectStrategy::StateFusion,
-        prism::EffectStrategy::LocalPartial,
+        prism::EffectStrategy::Pure,
     ] {
         assert!(
             seen.contains(&strategy),
@@ -1098,15 +956,7 @@ fn optimization_coverage_on_compiler_stack() {
             fn main() = println(run(10))
         "});
     let strat = prism::effect_strategy_full(&loop_prog, Path::new(".")).unwrap();
-    assert!(
-        !matches!(
-            strat,
-            prism::EffectStrategy::SelectiveFreeMonad
-                | prism::EffectStrategy::WholeProgramFreeMonad
-        ),
-        "a basic `var` while-loop classifies as `{strat}`: imperative loops must not reify \
-         into the free monad (O(n) heap allocation and stack overflow)"
-    );
+    assert_eq!(strat, prism::EffectStrategy::Pure);
 }
 
 #[test]

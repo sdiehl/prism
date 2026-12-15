@@ -137,7 +137,7 @@ fn native_matches_interpreter() {
     check_cost_manifest(&run);
 }
 
-// A closure can reach a LocalPartial entry through both a static helper return
+// A closure can reach a handler through both a static helper return
 // and an ANF variable. The two-point closure-shape flow must reject that split:
 // monadifying `invoke` while its argument remains a fused bare closure used to
 // compile successfully and then segfault natively.

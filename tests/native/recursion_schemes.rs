@@ -8,8 +8,6 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use prism::EffectTier;
-
 use crate::support::{
     check_native_parity, interpreted, require_cc, source, stat_build_counters, ALLOCATED_SUFFIX,
     ALLOC_STATS,
@@ -35,9 +33,9 @@ fn every_floor_agrees_with_the_interpreter() {
     let path = fixture();
     let roots = prism::default_roots(Path::new("."));
     let mut fails = Vec::new();
-    for &tier in &EffectTier::ALL {
-        let cfg = crate::forced(tier, true);
-        let tag = format!("recursion-{}", tier.label());
+    for (label, opt) in crate::LEVELS {
+        let cfg = crate::configured(opt, true);
+        let tag = format!("recursion-{label}");
         if let Err(e) = check_native_parity(&path, &tag, |full, bin| {
             prism::build_on(full, &roots, bin, &cfg)
         }) {

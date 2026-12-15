@@ -14,7 +14,7 @@ use crate::core::{TypedHandleOp, TypedHandler};
 use super::super::super::super::specialize_support::free_comp_vars;
 use super::super::super::{union_effects, union_rows};
 use super::super::resume::strip_resume;
-use super::super::{value_abort, value_clause_type, value_scheme, Abort};
+use super::super::{evidence_binders, value_abort, value_clause_type, value_scheme, Abort};
 use super::{
     binder_var, evidence_depth, flow, generic_quantifiers, instantiate_fn, label_args, mem, names,
     on_core_stack, passes_return, produces, residual_row, source_type, unit_source, unit_value,
@@ -218,16 +218,12 @@ impl Threader<'_> {
                 instantiation,
                 args,
             } if produces(c, loc, &ops, self.latent, self.flow) => {
-                let callee_ops: BTreeSet<Sym> = self
-                    .latent
-                    .get(callee)
-                    .map(|s| {
-                        s.iter()
-                            .map(|m| m.id)
-                            .filter(|id| ops.contains(id))
-                            .collect()
-                    })
-                    .unwrap_or_default();
+                let callee_ops: BTreeSet<Sym> = self.latent.get(callee).map_or_default(|s| {
+                    s.iter()
+                        .map(|m| m.id)
+                        .filter(|id| ops.contains(id))
+                        .collect()
+                });
                 let Some(aborts) = self.head_aborts(&callee_ops) else {
                     return self.bail(format!(
                         "a call to `{}`, which aborts with an operation this scope cannot answer",
@@ -484,20 +480,18 @@ impl Threader<'_> {
         self.abort = saved_abort;
         let threaded = threaded?;
 
-        // The answer runs in the enclosing scope, where it performs nothing
-        // fused yet.
+        // Both clauses run with the enclosing evidence restored.
         let outer_ops: BTreeSet<Sym> = outer.keys().copied().collect();
         let rv = return_binder.as_ref().map_or_else(
             || TypedBinder::new(self.mint("r"), body.sig().result().clone()),
             Clone::clone,
         );
         let rb = match return_body {
-            // The return clause runs outside the handle, so an operation it
-            // performs is the enclosing scope's to thread, and the accumulator
-            // that scope threads has already been consumed by the body.
             Some(b) if produces(b, loc, &outer_ops, self.latent, self.flow) => {
-                return self
-                    .bail("a return clause that performs an operation the enclosing scope threads")
+                if !passes && self.can_abort(b, loc) {
+                    return self.bail("a return clause escaping a local abort");
+                }
+                self.thread_val(b, &outer, loc, passes)?
             }
             Some(b) => self.rewrite(b, loc, &outer)?,
             None => Self::returning(binder_var(&rv), rv.ty().clone()),
@@ -507,9 +501,10 @@ impl Threader<'_> {
         // and on the abandoned one before the payload is answered or handed on.
         let cleanup = match finally_body {
             Some(f) if produces(f, loc, &outer_ops, self.latent, self.flow) => {
-                return self.bail(
-                    "a cleanup clause that performs an operation the enclosing scope threads",
-                )
+                if self.can_abort(f, loc) {
+                    return self.bail("a cleanup that can abandon a pending answer");
+                }
+                Some(self.thread_val(f, &outer, loc, false)?)
             }
             Some(f) => Some(self.rewrite(f, loc, &outer)?),
             None => None,
@@ -837,13 +832,22 @@ impl Threader<'_> {
     /// so the abort escapes the handle and its answer is a step.
     pub(super) fn passes_abort(&self, c: &TypedComp, loc: &Loc) -> bool {
         let TypedCompKind::Handle {
-            body, ops: clauses, ..
+            body,
+            return_body,
+            ops: clauses,
+            ..
         } = c.kind()
         else {
             return false;
         };
         self.plan.widen
             && self.abort.as_ref().is_some_and(|(abort, _)| {
+                if return_body.as_ref().is_some_and(|ret| {
+                    let ops = self.escaping_row(ret, self.plan.raising(*abort));
+                    produces(ret, loc, &ops, self.latent, self.flow)
+                }) {
+                    return true;
+                }
                 let escaping: BTreeSet<Sym> = self
                     .plan
                     .raising(*abort)
@@ -1022,6 +1026,7 @@ impl Threader<'_> {
         instantiation: &[CoreInstantiation],
     ) -> Option<Vec<CoreInstantiation>> {
         let mut inst = self.residual_instantiation(instantiation);
+        self.widen_ambient(sig, &mut inst);
         for q in sig.quantifiers().iter().skip(instantiation.len()) {
             inst.push(match q {
                 CoreQuantifier::Type(name) if names::is_effect_param(name.as_str()) => {
@@ -1033,17 +1038,22 @@ impl Threader<'_> {
                 }
             });
         }
+        Some(inst)
+    }
+
+    /// A carrier may already bind the ambient row in its source scheme.
+    /// Its original row argument must admit the evidence passed at this force.
+    pub(super) fn widen_ambient(&self, sig: &CoreFnSig, inst: &mut [CoreInstantiation]) {
         if let EffRow::Var(tail) = sig.body().effects().tail() {
             let slot = sig
                 .quantifiers()
                 .iter()
                 .position(|q| matches!(q, CoreQuantifier::Row(name) if name == tail));
-            if let Some(slot) = slot.filter(|slot| *slot < instantiation.len()) {
+            if let Some(slot) = slot.filter(|slot| *slot < inst.len()) {
                 inst[slot] =
                     CoreInstantiation::Row(self.widened(sig.body().effects(), &inst[slot]));
             }
         }
-        Some(inst)
     }
 
     /// The row a handle's body runs at: the handle expression's residual
@@ -1218,20 +1228,32 @@ impl Threader<'_> {
                 .filter(|(a, _)| self.plan.raises(*a, op))
                 .map(|(_, d)| d);
             let ty = value_clause_type(op, done, row, &inst, self.env)?;
-            for depth in 0..evidence_depth(sig, op) {
-                let binder =
-                    TypedBinder::new(Sym::from(prism_syntax::names::ev_at(id, depth)), ty.clone());
-                if depth == 0 {
-                    evs2.insert(op, binder.name());
-                } else if let Some(inner) = prism_syntax::names::ev_inner(binder.name().as_str()) {
-                    self.shadows.insert(Sym::from(inner), binder.name());
-                }
-                self.evidence_types
-                    .insert(binder.name(), binder.ty().clone());
-                params.push(binder);
-            }
+            self.bind_thunk_evidence(&mut params, &mut evs2, op, id, evidence_depth(sig, op), &ty);
         }
         Some((params, evs2, abort))
+    }
+
+    pub(super) fn bind_thunk_evidence(
+        &mut self,
+        params: &mut Vec<TypedBinder>,
+        evs: &mut BTreeMap<Sym, Sym>,
+        op: Sym,
+        id: i64,
+        depth: u32,
+        ty: &CoreType,
+    ) {
+        let mut previous = None;
+        for binder in evidence_binders(id, depth, ty) {
+            if let Some(inner) = previous {
+                self.shadows.insert(inner, binder.name());
+            } else {
+                evs.insert(op, binder.name());
+            }
+            previous = Some(binder.name());
+            self.evidence_types
+                .insert(binder.name(), binder.ty().clone());
+            params.push(binder);
+        }
     }
 
     pub(super) const fn returning(v: TypedValue, ty: CoreType) -> TypedComp {

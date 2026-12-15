@@ -266,8 +266,7 @@ impl Elab<'_> {
             .defs
             .data
             .get(name)
-            .map(|d| d.ctors.clone())
-            .unwrap_or_default();
+            .map_or_default(|d| d.ctors.clone());
         let mut arms = Vec::new();
         for cn in ctor_names {
             let info = self.ctors.get(&cn).cloned().ok_or_else(|| {

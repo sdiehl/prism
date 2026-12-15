@@ -72,7 +72,7 @@ fn strip_state_go(
                 // so the binds that build it are kept and only the resumption
                 // itself gives way to the pair.
                 let stripped = match kind {
-                    FoldAKind::Value => yield_beside(m, aliases, &pair_value(ns.clone(), a)?)?,
+                    FoldAKind::Value => yield_beside(m, aliases, &pair_value(ns.clone(), a).ok()?)?,
                     FoldAKind::Unit | FoldAKind::Acc => TypedComp::new(
                         CompSig::new(ns.ty().clone(), EffRow::Empty),
                         TypedCompKind::Return(ns.clone()),

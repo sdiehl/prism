@@ -395,13 +395,12 @@ impl OptimizationPlan {
         match self {
             Self::Level { disabled, .. } => {
                 disabled.insert(pass);
-                Ok(())
             }
             Self::Explicit(pipeline) => {
                 *pipeline = pipeline.without(pass)?;
-                Ok(())
             }
         }
+        Ok(())
     }
 
     #[must_use]

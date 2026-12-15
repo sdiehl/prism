@@ -325,7 +325,7 @@ fn case_over(
         };
         let pat = spat(
             Pattern::Ctor(
-                ctor.clone(),
+                ctor,
                 binders
                     .iter()
                     .map(|b| spat(Pattern::Var(b.clone()), synth_span(cx)))

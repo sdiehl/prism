@@ -923,8 +923,7 @@ pub fn publish<T: Transport + ?Sized>(
 ) -> Result<PublishReceipt, TrustError> {
     let current = dst
         .index_artifact()?
-        .map(|a| parse_index(&a.body))
-        .unwrap_or_default();
+        .map_or_default(|a| parse_index(&a.body));
     let rows = upsert(&current, row.clone());
     let body = serialize_index(&rows);
     let sig = sign(&body, flags)?;
@@ -1063,10 +1062,7 @@ pub fn audit(
         || Verdict::Unavailable("no signed index has been published".into()),
         |a| verify_signature(a, flags),
     );
-    let index_rows = artifact
-        .as_ref()
-        .map(|a| parse_index(&a.body))
-        .unwrap_or_default();
+    let index_rows = artifact.as_ref().map_or_default(|a| parse_index(&a.body));
     let sig_problem = signature_problem(&verdict, allow_unsigned);
     let repoints = log.repoints()?;
     let log_entries = log.entries()?;
@@ -1359,8 +1355,7 @@ pub fn audit_cmd(cfg: &Config, allow_unsigned: bool) -> Result<AuditReport, Erro
     // `audit` entry point accepts a lock-derived pin set when one is available.
     let locked = dst
         .index_artifact()?
-        .map(|a| parse_index(&a.body))
-        .unwrap_or_default();
+        .map_or_default(|a| parse_index(&a.body));
     let baseline = stdlib_baseline()?;
     let log = store_log(&store_root);
     let report = audit(

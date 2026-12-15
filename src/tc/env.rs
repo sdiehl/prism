@@ -972,7 +972,7 @@ pub(super) fn demand_var_kinds(
                 .try_for_each(|a| demand_var_kinds(a, data, vars, span))
         }
         ast::Ty::Con(n, args) => {
-            let kinds = data.get(n).map(DataInfo::param_kinds).unwrap_or_default();
+            let kinds = data.get(n).map_or_default(DataInfo::param_kinds);
             for (i, arg) in args.iter().enumerate() {
                 match (kinds.get(i), arg) {
                     (Some(Kind::Row), ast::Ty::Var(v)) => demand(vars, v, Kind::Row)?,
@@ -1427,8 +1427,7 @@ pub(super) fn build_data(
             let fields: Vec<Sym> = c
                 .fields
                 .as_ref()
-                .map(|fs| fs.iter().map(|(n, _)| Sym::from(n)).collect())
-                .unwrap_or_default();
+                .map_or_default(|fs| fs.iter().map(|(n, _)| Sym::from(n)).collect());
             ctors.insert(
                 c.name.clone(),
                 CtorInfo {

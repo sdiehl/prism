@@ -1,7 +1,7 @@
--- A handler binds each operation exactly once. Two clauses for the same op
--- must be a compile error: the interpreter's arm map would resolve the
--- duplicate last-wins while the free-monad cascade resolves it first-wins,
--- making the lowering tier observable in program output.
+-- A handler binds each operation at most once. The two clauses below
+-- resume with different values, so choosing either the first or the last
+-- would make clause order observable. Reject the second clause and
+-- point back to the first, before interpretation or native lowering.
 effect Pick
   pick() : Int
 

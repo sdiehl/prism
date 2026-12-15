@@ -42,12 +42,8 @@
 //! accumulator cannot carry declines the whole handler, which the general
 //! lowering then takes.
 //!
-//! Unlike the sibling erasures this one is not a fact about the program every
-//! phase below shares. It buys one composed closure per off-tail resumption to
-//! sell a fold, so it is worth its price exactly where the fold happens; a
-//! program that goes on to reify a continuation anyway would pay for both. So
-//! the caller runs it on the tree it hands the state rung, and leaves the tree
-//! the rungs below read as written.
+//! Each off-tail resumption costs a composed closure. The compiler applies
+//! this optional transformation before choosing handler representations.
 
 use std::collections::BTreeSet;
 
@@ -63,7 +59,7 @@ use super::super::{
     CompSig, CoreFnSig, CoreType, TypedBinder, TypedComp, TypedCompKind, TypedCoreFn,
     TypedHandleOp, TypedHandler, TypedValue, TypedValueKind,
 };
-use super::{as_var, binder_var, union_effects};
+use super::{as_var, bind, binder_var, union_effects};
 
 /// Rewrite handlers with an off-tail resumption to thread a composed answer
 /// transformer, leaving every other handler untouched.
@@ -623,16 +619,5 @@ fn app(callee: TypedComp, arg: TypedValue, sig: CompSig) -> TypedComp {
             instantiation: Vec::new(),
             args: vec![arg],
         },
-    )
-}
-
-fn bind(head: TypedComp, binder: TypedBinder, tail: TypedComp) -> TypedComp {
-    let sig = CompSig::new(
-        tail.sig().result().clone(),
-        union_effects(head.sig().effects(), tail.sig().effects()),
-    );
-    TypedComp::new(
-        sig,
-        TypedCompKind::Bind(Box::new(head), binder, Box::new(tail)),
     )
 }

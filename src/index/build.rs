@@ -337,13 +337,11 @@ fn attach_tokens(defs: &mut [Def]) -> Vec<String> {
         def.ty_tokens = def
             .ty
             .as_ref()
-            .map(|t| pack_tokens(t, &mut classes))
-            .unwrap_or_default();
+            .map_or_default(|t| pack_tokens(t, &mut classes));
         def.eff_tokens = def
             .effects
             .as_ref()
-            .map(|t| pack_tokens(t, &mut classes))
-            .unwrap_or_default();
+            .map_or_default(|t| pack_tokens(t, &mut classes));
     }
     classes
 }
@@ -488,13 +486,11 @@ fn attach_type_refs(
         def.ty_refs = def
             .ty
             .as_ref()
-            .map(|t| named_in(t, &resolve, &[]))
-            .unwrap_or_default();
+            .map_or_default(|t| named_in(t, &resolve, &[]));
         def.eff_refs = def
             .effects
             .as_ref()
-            .map(|t| named_in(t, &resolve, &[]))
-            .unwrap_or_default();
+            .map_or_default(|t| named_in(t, &resolve, &[]));
     }
 }
 
@@ -740,15 +736,13 @@ impl<'a> Addresses<'a> {
         );
         Self {
             production,
-            test_defs: test
-                .map(|s| {
-                    s.layers
-                        .defs
-                        .iter()
-                        .map(|(sym, h)| (sym.as_str().to_string(), h.clone()))
-                        .collect()
-                })
-                .unwrap_or_default(),
+            test_defs: test.map_or_default(|s| {
+                s.layers
+                    .defs
+                    .iter()
+                    .map(|(sym, h)| (sym.as_str().to_string(), h.clone()))
+                    .collect()
+            }),
             terms,
         }
     }

@@ -309,8 +309,7 @@ pub fn var(name: &str, ty: CoreType) -> TypedValue {
     )
 }
 
-#[cfg(test)]
-const fn int(value: i64) -> TypedValue {
+pub(super) const fn int(value: i64) -> TypedValue {
     TypedValue::new(source(Type::Int), TypedValueKind::Int(value))
 }
 
@@ -749,6 +748,43 @@ pub fn qapply_fn() -> TypedCoreFn {
     )
 }
 
+/// The instantiation that binds each quantifier to itself: a driver is
+/// quantified exactly as the function it is minted inside, and is called from
+/// there.
+pub(super) fn identity_instantiation(quantifiers: &[CoreQuantifier]) -> Vec<CoreInstantiation> {
+    quantifiers
+        .iter()
+        .map(|q| match q {
+            CoreQuantifier::Type(name) => CoreInstantiation::Type(Type::Var(*name)),
+            CoreQuantifier::Row(name) => CoreInstantiation::Row(EffRow::Var(*name)),
+        })
+        .collect()
+}
+
+pub(super) fn lam(params: Vec<TypedBinder>, body: TypedComp) -> TypedComp {
+    let signature = CoreFnSig::new(
+        Vec::new(),
+        params.iter().map(|param| param.ty().clone()).collect(),
+        body.sig().clone(),
+    );
+    TypedComp::new(
+        CompSig::new(CoreType::Function(Box::new(signature)), EffRow::Empty),
+        TypedCompKind::Lam(params, Box::new(body)),
+    )
+}
+
+pub(super) fn operation_argument(
+    argument: TypedValue,
+    cleanups: bool,
+    row: &EffRow,
+) -> Option<TypedValue> {
+    if cleanups {
+        Some(pend(argument, pack_queue_word(empty_queue(row.clone()))?))
+    } else {
+        Some(argument)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::super::super::{verify, EffectLowered, Elaborated, UncheckedTypedCore};
@@ -1032,6 +1068,36 @@ mod tests {
         insert(&mut env);
         let core = UncheckedTypedCore::<EffectLowered>::new(remaining_constructor_fixtures());
         assert!(verify(core, &env).is_ok());
+    }
+
+    #[test]
+    fn a_resume_cannot_swap_its_queue_and_answer() {
+        let mut env = VerifyEnv::new();
+        insert(&mut env);
+        let payload = lowered_repr(int(0), word());
+        let queue = empty_queue(EffRow::Empty);
+        let swapped = eresume(payload, queue, EffRow::Empty);
+        assert!(verify(singleton::<EffectLowered>(swapped), &env).is_err());
+    }
+
+    #[test]
+    fn a_queued_continuation_must_accept_the_answer_word() {
+        let mut env = VerifyEnv::new();
+        insert(&mut env);
+        let enqueue = |parameter| {
+            let body = epure(lowered_repr(int(0), word()), EffRow::Empty);
+            let continuation = thunk(body, binder("answer@", parameter));
+            singleton::<EffectLowered>(TypedComp::new(
+                pure(queue(EffRow::Empty)),
+                TypedCompKind::StrBuiltin {
+                    op: Builtin::TaqSnoc,
+                    instantiation: row_instantiation(EffRow::Empty),
+                    args: vec![empty_queue(EffRow::Empty), continuation],
+                },
+            ))
+        };
+        assert!(verify(enqueue(word()), &env).is_ok());
+        assert!(verify(enqueue(queue(EffRow::Empty)), &env).is_err());
     }
 
     #[test]

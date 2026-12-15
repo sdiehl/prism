@@ -1,0 +1,26 @@
+-- The second resumption can abort after the first has returned normally.
+-- The outer handler must discard the pending sum and observe the abort once.
+
+effect Peek
+  peek(Int) : Int
+
+fn checked(n : Int) : Int ! {Peek, Fail} =
+  let x = peek(n)
+  if x < 0 then
+    fail()
+  else
+    x
+
+fn twice(n) =
+  handle checked(n) with
+    peek(i) resume k => k(i) + k(i - 1)
+    return r => r
+
+fn report(n) =
+  handle println(twice(n)) with
+    never fail() => println("failed")
+    return r => r
+
+fn main() =
+  report(3)
+  report(0)

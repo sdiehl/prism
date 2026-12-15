@@ -1,40 +1,11 @@
-// Cross-tier handler-equivalence oracle: the generative generalization of the
-// duplicate-handler-clause bug. The effect-lowering cascade is a pure cost
-// decision, so a handler-using program must produce byte-identical output no
-// matter which rung fires. Every knob position in `EffectTier::ALL` is swept, so
-// the set grows with the ladder. The original divergence (a duplicate clause
-// only the free-monad lowering observed) would surface here as one tier
-// disagreeing with the interpreter.
-//
-// This is a curated set of well-typed, deterministic handler programs, each
-// commented with the handler shape it exercises, run under every forced tier and
-// diffed against the interpreter oracle. It complements native/tier_parity.rs
-// (which forces tiers over the whole runnable corpus but only exercises programs
-// whose classification moves under the cap): here every program is checked on
-// every tier unconditionally, so a divergence that does not change the natural
-// classification is still caught. Forcing a tier is a native-codegen concern (the
-// interpreter does not lower effects, so it is the tier-invariant reference), so
-// this reuses the exact native build/run/diff/leak path via `support`.
+//! Compare every handler fixture against the interpreter at each optimization level.
 
 use std::path::{Path, PathBuf};
 use std::{env, fs};
 
-use prism::{default_roots, Config, EffectTier};
+use prism::default_roots;
 
 use crate::support::{check_native_parity, parallel_check, require_cc};
-
-// Every forceable floor, slowest last. Each program's native output on each of
-// these must equal the interpreter's single reference output.
-const TIERS: &[EffectTier] = &EffectTier::ALL;
-
-// `Config::from_env` with the effect-lowering tier capped, exactly as
-// native/tier_parity.rs forces a tier (equivalent to setting `PRISM_EFFECT_TIER`).
-fn forced(tier: EffectTier) -> Config {
-    let mut cfg = Config::from_env();
-    cfg.update_flags(|flags| flags.effect_tier = tier);
-    cfg.update_flags(|flags| flags.compiler_cache = false);
-    cfg
-}
 
 // The curated corpus: `(name, prelude-free source)`. The harness prepends the
 // prelude via `support::source`, mirroring tests/cases/run/*.pr. Each program is
@@ -295,10 +266,8 @@ impl Drop for Scratch {
     }
 }
 
-// Materialize each program as a `<name>.pr` file, then, for every tier, build it
-// native under that forced tier and diff stdout, exit code, and the leak report
-// against the tier-invariant interpreter reference. Any single (program, tier)
-// divergence is a real tier-observability bug and fails here.
+// Compare stdout, exit status and leaks with the interpreter at every
+// optimization level.
 #[test]
 fn handlers_agree_across_tiers() {
     require_cc();
@@ -314,9 +283,9 @@ fn handlers_agree_across_tiers() {
     let roots = default_roots(Path::new("."));
 
     let mut fails = Vec::new();
-    for &tier in TIERS {
-        let cfg = forced(tier);
-        let tag = format!("tier-handler-{}", tier.label());
+    for (label, opt) in crate::LEVELS {
+        let cfg = crate::configured(opt, true);
+        let tag = format!("tier-handler-{label}");
         let roots = &roots;
         let cfg = &cfg;
         fails.extend(parallel_check(&paths, |case| {
@@ -330,7 +299,7 @@ fn handlers_agree_across_tiers() {
         "{} of {} (program x tier) handler checks diverged from the interpreter; \
          a tier that disagrees means the effect lowering became observable:\n{}",
         fails.len(),
-        PROGRAMS.len() * TIERS.len(),
+        PROGRAMS.len() * crate::LEVELS.len(),
         fails.join("\n")
     );
 }

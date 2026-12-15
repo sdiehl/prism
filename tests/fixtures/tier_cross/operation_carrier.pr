@@ -1,0 +1,29 @@
+effect Tick
+  tick() : Int
+
+effect Reg
+  reg_memo(() -> Int ! {Tick | e}) : Int
+
+type Node(e : Row) = MemoN(() -> Int ! {Tick | e}, Int)
+
+fn run_thunk(
+  s : Option(Node(e)),
+  action : () -> a ! {Reg | e}
+) : (Option(Node(e)), a) =
+  let f =
+    handle action() with
+      reg_memo(th) resume k => \(st) -> k(1)(Some(MemoN(th, 0)))
+      return x => \(st) -> (st, x)
+  f(s)
+
+fn force_all(s : Option(Node(e))) : Int ! {Tick | e} =
+  match s of
+    Some(MemoN(f, _)) => f() + tick()
+    None => 0
+
+fn main() =
+  let r = run_thunk(None, \() -> reg_memo(\() -> tick() + 4))
+  let total =
+    handle force_all(fst(r)) with
+      tick() resume k => k(10)
+  println(snd(r) + total)

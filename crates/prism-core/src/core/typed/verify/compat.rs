@@ -74,14 +74,20 @@ pub fn union_rows(left: &EffRow, right: &EffRow) -> Result<EffRow, RowUnionError
 
 #[must_use]
 pub fn core_subtype(actual: &CoreType, expected: &CoreType) -> bool {
+    core_subtype_at(actual, expected, 0)
+}
+
+fn core_subtype_at(actual: &CoreType, expected: &CoreType, bound: usize) -> bool {
     if actual == expected {
         return true;
     }
     match (actual, expected) {
         (CoreType::Source(actual), CoreType::Source(expected)) => source_repr_eq(actual, expected),
-        (CoreType::Thunk(actual), CoreType::Thunk(expected)) => sig_subtype(actual, expected),
+        (CoreType::Thunk(actual), CoreType::Thunk(expected)) => {
+            sig_subtype(actual, expected, bound)
+        }
         (CoreType::Function(actual), CoreType::Function(expected)) => {
-            fn_sig_subtype(actual, expected)
+            fn_sig_subtype(actual, expected, bound)
         }
         // Mutable cells and reuse tokens are invariant in their payload.
         (CoreType::Ref(actual), CoreType::Ref(expected))
@@ -165,7 +171,7 @@ fn representation_preserving_by(
     else {
         return false;
     };
-    let Some((actual_fn, expected_fn)) = alpha_align_fn_sigs(actual_fn, expected_fn) else {
+    let Some((actual_fn, expected_fn)) = alpha_align_fn_sigs(actual_fn, expected_fn, 0) else {
         return false;
     };
     actual.effects() == expected.effects()
@@ -199,13 +205,14 @@ fn row_reinterpretable(actual: &EffRow, expected: &EffRow) -> bool {
     row_included(&closed, expected)
 }
 
-fn fn_sig_subtype(actual: &CoreFnSig, expected: &CoreFnSig) -> bool {
-    let Some((actual, expected)) =
-        alpha_align_fn_sigs(actual, expected).or_else(|| specialize_ambient_row(actual, expected))
+fn fn_sig_subtype(actual: &CoreFnSig, expected: &CoreFnSig, bound: usize) -> bool {
+    let Some((actual, expected)) = alpha_align_fn_sigs(actual, expected, bound)
+        .or_else(|| specialize_ambient_row(actual, expected, bound))
     else {
         return false;
     };
-    actual.params() == expected.params() && sig_subtype(actual.body(), expected.body())
+    let nested = bound + expected.quantifiers().len();
+    params_eq(&actual, &expected, nested) && sig_subtype(actual.body(), expected.body(), nested)
 }
 
 /// A function polymorphic in the row its body runs at is a subtype of that
@@ -218,6 +225,7 @@ fn fn_sig_subtype(actual: &CoreFnSig, expected: &CoreFnSig) -> bool {
 fn specialize_ambient_row(
     actual: &CoreFnSig,
     expected: &CoreFnSig,
+    bound: usize,
 ) -> Option<(CoreFnSig, CoreFnSig)> {
     let shared = expected.quantifiers().len();
     let [CoreQuantifier::Row(ambient)] = actual.quantifiers().get(shared..)? else {
@@ -229,7 +237,7 @@ fn specialize_ambient_row(
         actual.params().to_vec(),
         actual.body().clone(),
     );
-    let (prefix, expected) = alpha_align_fn_sigs(&prefix, expected)?;
+    let (prefix, expected) = alpha_align_fn_sigs(&prefix, expected, bound)?;
     let own = prefix.body().effects();
     if own.tail() != &EffRow::Var(ambient) {
         return None;
@@ -269,32 +277,48 @@ fn specialize_ambient_row(
 /// in spelling and still name one type.
 #[must_use]
 pub fn core_type_eq(actual: &CoreType, expected: &CoreType) -> bool {
+    core_type_eq_at(actual, expected, 0)
+}
+
+fn core_type_eq_at(actual: &CoreType, expected: &CoreType, bound: usize) -> bool {
+    if actual == expected {
+        return true;
+    }
     match (actual, expected) {
-        (CoreType::Thunk(actual), CoreType::Thunk(expected)) => sig_eq(actual, expected),
-        (CoreType::Function(actual), CoreType::Function(expected)) => fn_sig_eq(actual, expected),
+        (CoreType::Thunk(actual), CoreType::Thunk(expected)) => sig_eq(actual, expected, bound),
+        (CoreType::Function(actual), CoreType::Function(expected)) => {
+            fn_sig_eq(actual, expected, bound)
+        }
         (CoreType::Ref(actual), CoreType::Ref(expected))
         | (CoreType::ReuseToken(actual), CoreType::ReuseToken(expected)) => {
-            core_type_eq(actual, expected)
+            core_type_eq_at(actual, expected, bound)
         }
-        _ => actual == expected,
+        _ => false,
     }
 }
 
-fn sig_eq(actual: &CompSig, expected: &CompSig) -> bool {
-    core_type_eq(actual.result(), expected.result()) && actual.effects() == expected.effects()
+fn sig_eq(actual: &CompSig, expected: &CompSig, bound: usize) -> bool {
+    core_type_eq_at(actual.result(), expected.result(), bound)
+        && actual.effects() == expected.effects()
 }
 
-fn fn_sig_eq(actual: &CoreFnSig, expected: &CoreFnSig) -> bool {
-    let Some((actual, expected)) = alpha_align_fn_sigs(actual, expected) else {
+fn fn_sig_eq(actual: &CoreFnSig, expected: &CoreFnSig, bound: usize) -> bool {
+    let Some((actual, expected)) = alpha_align_fn_sigs(actual, expected, bound) else {
         return false;
     };
+    let nested = bound + expected.quantifiers().len();
+    params_eq(&actual, &expected, nested) && sig_eq(actual.body(), expected.body(), nested)
+}
+
+// Parameters remain invariant. Only bound names may differ, including
+// inside a polymorphic thunk passed as evidence.
+fn params_eq(actual: &CoreFnSig, expected: &CoreFnSig, bound: usize) -> bool {
     actual.params().len() == expected.params().len()
         && actual
             .params()
             .iter()
             .zip(expected.params())
-            .all(|(actual, expected)| core_type_eq(actual, expected))
-        && sig_eq(actual.body(), expected.body())
+            .all(|(actual, expected)| core_type_eq_at(actual, expected, bound))
 }
 
 /// Rename corresponding function quantifiers to shared names before a structural
@@ -307,7 +331,13 @@ fn fn_sig_eq(actual: &CoreFnSig, expected: &CoreFnSig) -> bool {
 /// perform would shift every downstream generated name and let a debug and a
 /// release build disagree on binder identity. The `%cmp` namespace is disjoint
 /// from every source and witness quantifier, so the rename stays capture-free.
-fn alpha_align_fn_sigs(actual: &CoreFnSig, expected: &CoreFnSig) -> Option<(CoreFnSig, CoreFnSig)> {
+/// Start after the enclosing binders so an inner quantifier cannot alias
+/// an outer variable referenced from the same signature.
+fn alpha_align_fn_sigs(
+    actual: &CoreFnSig,
+    expected: &CoreFnSig,
+    bound: usize,
+) -> Option<(CoreFnSig, CoreFnSig)> {
     if actual.quantifiers().len() != expected.quantifiers().len() {
         return None;
     }
@@ -329,7 +359,7 @@ fn alpha_align_fn_sigs(actual: &CoreFnSig, expected: &CoreFnSig) -> Option<(Core
     let mut actual = actual.clone();
     let mut expected = expected.clone();
     for index in 0..actual.quantifiers().len() {
-        let shared = Sym::new(&names::compare_binder(index));
+        let shared = Sym::new(&names::compare_binder(bound + index));
         actual = rename_fn_quantifier(&actual, index, shared);
         expected = rename_fn_quantifier(&expected, index, shared);
     }
@@ -391,8 +421,8 @@ fn row_repr_eq(actual: &EffRow, expected: &EffRow) -> bool {
         })
 }
 
-fn sig_subtype(actual: &CompSig, expected: &CompSig) -> bool {
-    core_subtype(actual.result(), expected.result())
+fn sig_subtype(actual: &CompSig, expected: &CompSig, bound: usize) -> bool {
+    core_subtype_at(actual.result(), expected.result(), bound)
         && row_included(actual.effects(), expected.effects())
 }
 

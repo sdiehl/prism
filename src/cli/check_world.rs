@@ -51,13 +51,12 @@ const GATE_DEPENDENCY: &str = "dependency";
 const PACKAGE_EXAMPLES_DIR: &str = "examples";
 const PACKAGE_REPLAY_DIR: &str = "replay";
 const PACKAGE_DOCS_DIR: &str = "docs";
-// The usage gate golden: a package may commit `usage-summary.md` at its root, the
-// human-readable markdown projection of the usage summary, regenerated the way the
-// tier manifest golden is (`dump usage-summary-md`). Shared with `pkg accept-usage`.
+// Package usage is checked against the same Markdown projection written
+// by `pkg accept-usage`.
 pub(crate) const PACKAGE_USAGE_SUMMARY: &str = "usage-summary.md";
 pub(crate) const USAGE_SUMMARY_PHASE: DumpPhase = DumpPhase::UsageSummaryMd;
 // The whole-program lowering-tier phase. The usage summary is headed by this same
-// tier (both read the typed cascade's canonical strategy decision), so the usage
+// tier (both read the verified lowering strategy), so the usage
 // gate surfaces it as a scalar in the report without parsing the markdown back.
 const TIER_PHASE: DumpPhase = DumpPhase::Tier;
 const GIT_DIR: &str = ".git";

@@ -2005,7 +2005,10 @@ fn nullary_thunk(m: &TypedComp) -> Option<&TypedComp> {
 
 #[cfg(test)]
 mod tests {
-    use crate::core::typed::{verify, CoreFnSig, Elaborated, TypedCoreFn, UncheckedTypedCore};
+    use crate::core::typed::violation::Violation;
+    use crate::core::typed::{
+        verify, CoreFnSig, CoreViolation, Elaborated, TypedCoreFn, UncheckedTypedCore,
+    };
     use crate::types::ty::Label;
 
     use super::*;
@@ -2021,14 +2024,73 @@ mod tests {
         }
     }
 
+    fn verify_step(body: TypedComp, params: Vec<TypedBinder>) -> Result<(), Vec<CoreViolation>> {
+        let mut env = VerifyEnv::new();
+        insert_step_constructors(&mut env);
+        let sig = CoreFnSig::new(
+            Vec::new(),
+            params.iter().map(|p| p.ty().clone()).collect(),
+            body.sig().clone(),
+        );
+        let f = TypedCoreFn::new(Sym::new(names::ENTRY_POINT), params, body, sig, 0);
+        verify(UncheckedTypedCore::<Elaborated>::new(vec![f]), &env).map(|_| ())
+    }
+
+    fn assert_payload_mismatch(errors: &[CoreViolation], actual: &Type, expected: &Type) {
+        let [error] = errors else {
+            panic!("expected one payload mismatch: {errors:#?}")
+        };
+        assert!(
+            matches!(error.kind(), Violation::TypeMismatch {
+            actual: CoreType::Source(found), expected: CoreType::Source(want), ..
+        } if found == actual && want == expected),
+            "{error:?}"
+        );
+    }
+
+    #[test]
+    fn step_constructors_reject_swapped_payloads() {
+        let at = StepAt::new(Type::Int, Type::Str);
+        let number = ctl_value(normal());
+        let text = TypedValue::new(
+            CoreType::Source(Type::Str),
+            TypedValueKind::Str("done".into()),
+        );
+        let check = |value| verify_step(value_return(value), Vec::new());
+        check(at.smore(number.clone())).unwrap();
+        check(at.sdone(text.clone())).unwrap();
+        assert_payload_mismatch(&check(at.smore(text)).unwrap_err(), &Type::Str, &Type::Int);
+        assert_payload_mismatch(
+            &check(at.sdone(number)).unwrap_err(),
+            &Type::Int,
+            &Type::Str,
+        );
+    }
+
+    #[test]
+    fn return_continuation_may_change_only_the_normal_payload() {
+        let plan = EffectPlan::analyze(&[]);
+        let input = StepAt::new(Type::Int, Type::Str);
+        let check = |done| {
+            let result = StepAt::new(Type::Unit, done);
+            let s = TypedBinder::new(Sym::new("s"), input.ty());
+            let x = TypedBinder::new(Sym::new("x"), CoreType::Source(Type::Int));
+            let cont = value_return(result.smore(unit_value_typed()));
+            let body = test_eraser(&plan)
+                .guard_fn_return(&input, &s, x, cont)
+                .unwrap();
+            verify_step(body, vec![s])
+        };
+        check(Type::Str).unwrap();
+        assert_payload_mismatch(&check(Type::Bool).unwrap_err(), &Type::Str, &Type::Bool);
+    }
+
     // The `Step` family the control and state paths share must verify as a
     // two-parameter scheme: combined threading mixes `SMore(Int)` with
     // `SDone(R)` in one match, so a single-parameter `Step` could not witness
     // both arms of the same scrutinee.
     #[test]
     fn step_constructors_verify_at_mixed_payloads() {
-        let mut env = VerifyEnv::new();
-        insert_step_constructors(&mut env);
         let at = StepAt::new(Type::Int, Type::Str);
         let more = at.smore(ctl_value(normal()));
         let done = at.sdone(TypedValue::new(
@@ -2068,20 +2130,7 @@ mod tests {
                 ],
             ),
         );
-        let f = TypedCoreFn::new(
-            Sym::new("main"),
-            vec![scrutinee],
-            body,
-            CoreFnSig::new(
-                Vec::new(),
-                vec![at.ty()],
-                CompSig::new(CoreType::Source(Type::Int), EffRow::Empty),
-            ),
-            0,
-        );
-        if let Err(violations) = verify(UncheckedTypedCore::<Elaborated>::new(vec![f]), &env) {
-            panic!("mixed-payload Step must verify: {violations:#?}");
-        }
+        verify_step(body, vec![scrutinee]).expect("mixed-payload Step must verify");
     }
 
     // A drift in the runtime encoding would silently change which branch a

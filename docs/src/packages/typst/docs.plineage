@@ -80,14 +80,41 @@
       }
     },
     {
-      "id": "sha256:494fbcd7422901fd7918cded1c4ee49d310f8acf46296a1254b5d157e05e5e8c",
+      "id": "sha256:4a35c3aa8b83884286d7e8ef9b89acd4c1641ca5b29f4be5ca21ab1f64dff8d2",
+      "kind": "doctest",
+      "payload": {
+        "location": "Typst.Value::show_length",
+        "output_scheme": "sha256",
+        "output_digest": "9b4fd9cee4816e8eb2c6eded7ccae04fa170d0084f32c8680d6082df482f1d4f"
+      }
+    },
+    {
+      "id": "sha256:7da22059c1ee7cf6e8340879204d4759800b6b6846ffccba0469112eee33daec",
+      "kind": "doctest",
+      "payload": {
+        "location": "Typst.Value::show_color",
+        "output_scheme": "sha256",
+        "output_digest": "0118f5185a560af6d9d8b7480282177457e5902c34780a839b07c76fa1c81a0e"
+      }
+    },
+    {
+      "id": "sha256:828c4ec20ae71e6cc9569ad89492c00da250bd37858852f34b32e1339c410d8f",
+      "kind": "request",
+      "payload": {
+        "kind": "docs",
+        "path": "packages/typst",
+        "entry": "packages/typst"
+      }
+    },
+    {
+      "id": "sha256:a2b65f7ff4d5b20f4d5431476dc5d3cce7da56658661f060069c8f4ee9db3b66",
       "kind": "compiler-identity",
       "payload": {
-        "fingerprint": "compiler=0.25.0;hash-scheme=prism-core-hash-v2;target=aarch64-apple-darwin;backend=docs;source-root=prism-core-hash-v2:26df7b6f3f4a1a0e448d8b63f2ccb1760b5e32346c832435226885a3b987c5bc;stdlib-root=prism-core-hash-v2:72a01927a559833c587ce287356c2c56aab1765d809840876ef61ffed2751146;opt=O1;passes=level-default;disabled=none;backend-opt=2;scheduler=cooperative;effect-tier=auto;reify=true;erasures=true;native-effects=true;trampoline=true;fuse=false;borrow-infer=true;rt-checks=false;native-kont-frames=false;",
+        "fingerprint": "compiler=0.26.0;hash-scheme=prism-core-hash-v2;target=aarch64-apple-darwin;backend=docs;source-root=prism-core-hash-v2:26df7b6f3f4a1a0e448d8b63f2ccb1760b5e32346c832435226885a3b987c5bc;stdlib-root=prism-core-hash-v2:72a01927a559833c587ce287356c2c56aab1765d809840876ef61ffed2751146;opt=O1;passes=level-default;disabled=none;backend-opt=2;scheduler=cooperative;erasures=true;fuse=false;borrow-infer=true;rt-checks=false;native-kont-frames=false;",
         "rows": [
           {
             "key": "compiler",
-            "value": "0.25.0"
+            "value": "0.26.0"
           },
           {
             "key": "hash-scheme",
@@ -130,23 +157,7 @@
             "value": "cooperative"
           },
           {
-            "key": "effect-tier",
-            "value": "auto"
-          },
-          {
-            "key": "reify",
-            "value": "true"
-          },
-          {
             "key": "erasures",
-            "value": "true"
-          },
-          {
-            "key": "native-effects",
-            "value": "true"
-          },
-          {
-            "key": "trampoline",
             "value": "true"
           },
           {
@@ -166,33 +177,6 @@
             "value": "false"
           }
         ]
-      }
-    },
-    {
-      "id": "sha256:4a35c3aa8b83884286d7e8ef9b89acd4c1641ca5b29f4be5ca21ab1f64dff8d2",
-      "kind": "doctest",
-      "payload": {
-        "location": "Typst.Value::show_length",
-        "output_scheme": "sha256",
-        "output_digest": "9b4fd9cee4816e8eb2c6eded7ccae04fa170d0084f32c8680d6082df482f1d4f"
-      }
-    },
-    {
-      "id": "sha256:7da22059c1ee7cf6e8340879204d4759800b6b6846ffccba0469112eee33daec",
-      "kind": "doctest",
-      "payload": {
-        "location": "Typst.Value::show_color",
-        "output_scheme": "sha256",
-        "output_digest": "0118f5185a560af6d9d8b7480282177457e5902c34780a839b07c76fa1c81a0e"
-      }
-    },
-    {
-      "id": "sha256:828c4ec20ae71e6cc9569ad89492c00da250bd37858852f34b32e1339c410d8f",
-      "kind": "request",
-      "payload": {
-        "kind": "docs",
-        "path": "packages/typst",
-        "entry": "packages/typst"
       }
     },
     {
@@ -259,11 +243,6 @@
     },
     {
       "from": "sha256:828c4ec20ae71e6cc9569ad89492c00da250bd37858852f34b32e1339c410d8f",
-      "to": "sha256:494fbcd7422901fd7918cded1c4ee49d310f8acf46296a1254b5d157e05e5e8c",
-      "kind": "identified-by"
-    },
-    {
-      "from": "sha256:828c4ec20ae71e6cc9569ad89492c00da250bd37858852f34b32e1339c410d8f",
       "to": "sha256:4a35c3aa8b83884286d7e8ef9b89acd4c1641ca5b29f4be5ca21ab1f64dff8d2",
       "kind": "produced"
     },
@@ -271,6 +250,11 @@
       "from": "sha256:828c4ec20ae71e6cc9569ad89492c00da250bd37858852f34b32e1339c410d8f",
       "to": "sha256:7da22059c1ee7cf6e8340879204d4759800b6b6846ffccba0469112eee33daec",
       "kind": "produced"
+    },
+    {
+      "from": "sha256:828c4ec20ae71e6cc9569ad89492c00da250bd37858852f34b32e1339c410d8f",
+      "to": "sha256:a2b65f7ff4d5b20f4d5431476dc5d3cce7da56658661f060069c8f4ee9db3b66",
+      "kind": "identified-by"
     },
     {
       "from": "sha256:828c4ec20ae71e6cc9569ad89492c00da250bd37858852f34b32e1339c410d8f",

@@ -135,7 +135,7 @@ impl Checker {
                 let _ = checker.check_contract(d);
             }
         }
-        checker.record.map(RefCell::into_inner).unwrap_or_default()
+        checker.record.map_or_default(RefCell::into_inner)
     }
 
     /// A well-formed contract, re-verified independently by `wf`.

@@ -8,7 +8,7 @@ use crate::core::opt::PassStage;
 use crate::core::typed::effect_lower::{FinishedLowering, TypedLoweringTransitionError};
 use crate::core::typed::{
     explain_effect_tiers, insert_rc as insert_typed_rc, lower_effects as lower_typed_effects,
-    prepare_effects, reuse as reuse_typed, Decline, EffectPlan, Prepared, TypedLowering,
+    prepare_effects, reuse as reuse_typed, EffectPlan, Prepared, TypedLowering,
 };
 use crate::core::{
     balanced, fip_annots, hash_program, hash_root, insert_rc, pp_core_pretty, reachable_fns, reuse,
@@ -24,7 +24,7 @@ use crate::store::coherence::{self, CoherenceError};
 use crate::store::commit_program;
 use crate::store::disk::{self as store, CommitStats, DefMeta};
 use crate::sym::Sym;
-use crate::syntax::ast::{Core as CorePhase, Fip, Program, Span};
+use crate::syntax::ast::{Core as CorePhase, Fip, Program};
 use crate::syntax::desugar::desugar;
 use crate::syntax::reflect::parse_unit;
 use crate::tc::{check_seeded, Warning};
@@ -625,7 +625,6 @@ fn prepared_core_with_opts(
         &checked.op_grades(),
         cfg,
     )?;
-    emit_lower_warning(src, lowered.warning(), cfg.flags().verbose);
     finish_lowered(lowered, &sigs, cfg)?;
     Ok(core)
 }
@@ -772,7 +771,6 @@ fn lowered_front(
         &checked.op_grades(),
         cfg,
     )?;
-    emit_lower_warning(src, lowered.warning(), cfg.flags().verbose);
     Ok((checked, sigs, lowered))
 }
 
@@ -827,35 +825,11 @@ fn lowered_spine_with_identity(
         &checked.op_grades(),
         cfg,
     )?;
-    emit_lower_warning(src, lowered.warning(), cfg.flags().verbose);
     Ok((checked, lowered, sigs, hashes))
-}
-
-// Surface the effect-lowering fallback warning through the standard renderer,
-// the same one `emit_warnings` uses for checker diagnostics. The diagnostic
-// comes from the Core phase, which carries no source spans, so it renders as a
-// plain `warning: ...` line (an empty span makes `render_warning` skip the caret).
-// `verbose` (from DynFlags, off by default) gates it: the fusion fallback is a
-// performance hint, not a correctness signal, so an ordinary build or docs run
-// stays quiet and `--verbose` (or `PRISM_VERBOSE`) opts in.
-fn emit_lower_warning(src: &str, warning: Option<&str>, verbose: bool) {
-    if !verbose {
-        return;
-    }
-    if let Some(msg) = warning {
-        eprint!(
-            "{}",
-            render_warning(src, "<source>", &Span::empty(0), msg, true)
-        );
-    }
 }
 
 /// The effect-lowering strategy this snippet's program takes.
 ///
-/// A performance classification of how its effects compile (`pure`, `evidence`,
-/// `state-fusion`, `local-partial`, `whole-program-free-monad`,
-/// `selective-free-monad`). A perf snapshot records this per corpus program so a
-/// silent regression onto the slow free-monad path surfaces as a reviewable diff.
 /// `full` carries the prelude.
 ///
 /// # Errors
@@ -866,35 +840,13 @@ pub fn effect_strategy_full(full: &str, base: &Path) -> Result<EffectStrategy, E
 
 /// Like [`effect_strategy_full`] under an explicit [`Config`].
 ///
-/// The tier-parity oracle uses this to classify the same program under a
-/// forced `flags.effect_tier` and under `auto`, deciding which programs a
-/// forced build actually exercises.
-///
 /// # Errors
 /// Fails on front-end or typed effect-lowering verification errors.
 pub fn effect_strategy_on(full: &str, base: &Path, cfg: &Config) -> Result<EffectStrategy, Error> {
-    typed_effect_facts(full, &default_roots(base), cfg).map(|(strategy, _)| strategy)
+    typed_effect_facts(full, &default_roots(base), cfg)
 }
 
-/// The effect-lowering fallback warnings this snippet's program raises.
-///
-/// Empty when it stays on a fused path. Each names the functions that lost
-/// fusion and why, so a test can lock the diagnostic a slow-path program
-/// produces. `full` carries the prelude.
-///
-/// # Errors
-/// Fails on front-end or typed effect-lowering verification errors.
-pub fn effect_warnings_full(full: &str, base: &Path) -> Result<Vec<String>, Error> {
-    let cfg = Config::from_env();
-    let (_, warning) = typed_effect_facts(full, &default_roots(base), &cfg)?;
-    Ok(warning.into_iter().collect())
-}
-
-fn typed_effect_facts(
-    src: &str,
-    roots: &[Root],
-    cfg: &Config,
-) -> Result<(EffectStrategy, Option<String>), Error> {
+fn typed_effect_facts(src: &str, roots: &[Root], cfg: &Config) -> Result<EffectStrategy, Error> {
     let mut cfg = cfg.clone();
     cfg.update_flags(|flags| flags.quiet = true);
     let (_, checked, _, typed, verify_env) =
@@ -906,20 +858,15 @@ fn typed_effect_facts(
         cfg.flags(),
         &checked.op_grades(),
     )?;
-    Ok((lowering.strategy(), lowering.warning().map(str::to_owned)))
+    Ok(lowering.strategy())
 }
 
-/// The prepared tree, the plan solved for it, and what the cascade decided from
+/// The prepared tree, the plan solved for it, and the lowering selected for
 /// them: everything the tier artifacts render, computed once from one front end.
 struct TierFacts {
     prepared: Prepared,
     plan: EffectPlan,
-    strategy: EffectStrategy,
-    // The refusal is an outcome of the cascade, not a fact about the tree, so it
-    // is read off the lowering that made the decision rather than re-derived
-    // beside it.
-    declined: Option<Decline>,
-    state_declined: Option<String>,
+    lowering: TypedLowering,
 }
 
 /// Solve the tier facts for one program.
@@ -945,28 +892,20 @@ fn tier_facts(src: &str, roots: &[Root], cfg: &Config) -> Result<TierFacts, Erro
     Ok(TierFacts {
         prepared,
         plan,
-        strategy: lowering.strategy(),
-        declined: lowering.confined_decline().copied(),
-        state_declined: lowering.state_decline().map(str::to_string),
+        lowering,
     })
 }
 
-/// The effect plan the cascade reads for this program, rendered beside the tier
-/// it decided.
+/// The effect plan and its verified lowering strategy.
 ///
 /// # Errors
 /// Fails on front-end or typed effect-lowering verification errors.
 pub(crate) fn typed_effect_plan(src: &str, roots: &[Root], cfg: &Config) -> Result<String, Error> {
     let facts = tier_facts(src, roots, cfg)?;
-    Ok(facts.plan.render(
-        facts.strategy,
-        facts.declined,
-        facts.state_declined.as_deref(),
-    ))
+    Ok(facts.plan.render_verified(&facts.lowering))
 }
 
-/// The same facts as prose: one sentence per region naming the rung it lowered
-/// to and the fact that put it there.
+/// The same facts in prose for each reachable definition.
 ///
 /// # Errors
 /// Fails on front-end or typed effect-lowering verification errors.
@@ -975,9 +914,7 @@ pub(crate) fn typed_tier_explain(src: &str, roots: &[Root], cfg: &Config) -> Res
     Ok(explain_effect_tiers(
         facts.prepared.functions(),
         &facts.plan,
-        facts.strategy,
-        facts.declined,
-        facts.state_declined.as_deref(),
+        facts.lowering.strategy(),
     ))
 }
 

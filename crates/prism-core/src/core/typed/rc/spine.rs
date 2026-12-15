@@ -8,13 +8,14 @@ use super::super::specialize_support::{free_comp_var_witnesses, free_comp_vars};
 use super::super::{CompSig, TypedBinder, TypedComp, TypedCompKind, TypedValue};
 use super::scope::ScopeUndo;
 use super::{referenced_binding, Set};
+use crate::core::fv::BindLiveness;
 
 pub(super) struct SpineStep {
     pub(super) sig: CompSig,
     pub(super) first: Option<TypedComp>,
     pub(super) binder: TypedBinder,
     pub(super) first_refs: BTreeMap<Sym, TypedValue>,
-    pub(super) prev_count: u32,
+    pub(super) prev_count: usize,
 }
 
 pub(super) struct SpineLevel {
@@ -28,7 +29,7 @@ pub(super) struct SpineLevel {
 pub(super) struct SpineState {
     pub(super) steps: VecDeque<SpineStep>,
     pub(super) tail: Option<TypedComp>,
-    pub(super) live: BTreeMap<Sym, u32>,
+    pub(super) live: BindLiveness,
     pub(super) owned: Set,
     pub(super) borrowed: Set,
     pub(super) undo: ScopeUndo,
@@ -58,15 +59,9 @@ impl SpineState {
             }
         }
 
-        let mut live: BTreeMap<Sym, u32> = free_comp_vars(&comp)
-            .into_iter()
-            .map(|name| (name, 1))
-            .collect();
+        let mut live = BindLiveness::from_tail(free_comp_vars(&comp));
         for step in steps.iter_mut().rev() {
-            step.prev_count = live.remove(&step.binder.name).unwrap_or(0);
-            for name in step.first_refs.keys() {
-                *live.entry(*name).or_insert(0) += 1;
-            }
+            step.prev_count = live.prepend(step.binder.name, step.first_refs.keys());
         }
         Self {
             steps,
@@ -76,18 +71,6 @@ impl SpineState {
             borrowed,
             undo: Vec::new(),
             levels: Vec::new(),
-        }
-    }
-
-    pub(super) fn remove_first_contribution(&mut self, first_refs: &BTreeMap<Sym, TypedValue>) {
-        for name in first_refs.keys() {
-            match self.live.get_mut(name) {
-                Some(count) if *count > 1 => *count -= 1,
-                Some(_) => {
-                    self.live.remove(name);
-                }
-                None => {}
-            }
         }
     }
 }

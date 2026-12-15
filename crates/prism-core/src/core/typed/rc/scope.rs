@@ -61,8 +61,7 @@ pub(super) fn unbind_scope(scope: &mut Scope, undo: ScopeUndo) {
 // witness from an occurrence in the subtree that justified it, so nothing
 // reaches here that a lexical binder cannot answer.
 //
-// Unlike the effect-lowering cascade, RC has no downgrade: it runs once on the
-// committed lowered tree and emits the dup/drop operations codegen relies on
+// RC runs once on the committed lowered tree and emits the operations needed
 // for memory safety. A missing scope entry means the RC pass cannot know the
 // operand's runtime representation, and a guessed representation would emit a
 // mistyped dup/drop (a leak or a use-after-free), strictly worse than a loud

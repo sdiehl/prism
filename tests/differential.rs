@@ -1,4 +1,4 @@
-//! The differential oracles: optimizer-configuration equivalence, effect-tier
+//! The differential oracles: optimizer-configuration equivalence, lowered Core
 //! equivalence, typed-spine erasure identity, the Lean model cross-check,
 //! replay determinism, and the runtime scrubber and suspension suites.
 

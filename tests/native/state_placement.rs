@@ -8,7 +8,7 @@
 
 use std::path::Path;
 
-use prism::{EffectTier, OptLevel};
+use prism::OptLevel;
 
 use crate::support::{check_native_parity, interpreted, require_cc, source};
 
@@ -26,17 +26,14 @@ fn every_floor_keeps_the_placement() {
     let path = Path::new(env!("CARGO_MANIFEST_DIR")).join(FIXTURE);
     let roots = prism::default_roots(Path::new("."));
     let mut fails = Vec::new();
-    for &tier in &EffectTier::ALL {
-        for erasures in [true, false] {
-            for opt in [OptLevel::O0, OptLevel::O2] {
-                let mut cfg = crate::forced(tier, erasures);
-                cfg.update_flags(|flags| flags.opt_level = opt);
-                let tag = format!("placement-{}-{erasures}-{opt:?}", tier.label());
-                if let Err(e) = check_native_parity(&path, &tag, |full, bin| {
-                    prism::build_on(full, &roots, bin, &cfg)
-                }) {
-                    fails.push(e);
-                }
+    for erasures in [true, false] {
+        for opt in [OptLevel::O0, OptLevel::O2] {
+            let cfg = crate::configured(opt, erasures);
+            let tag = format!("placement-{erasures}-{opt:?}");
+            if let Err(e) = check_native_parity(&path, &tag, |full, bin| {
+                prism::build_on(full, &roots, bin, &cfg)
+            }) {
+                fails.push(e);
             }
         }
     }

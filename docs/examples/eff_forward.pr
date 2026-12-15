@@ -4,14 +4,9 @@ effect Log
 effect Exn
   raise(Int) : Int
 
--- Cross-effect forwarding: an inner handler re-emits what it does not catch.
---
--- work() performs both Log and Exn. The inner handler interprets Log (prints
--- and resumes) but knows nothing about raise. When raise fires inside the Log
--- handler, that handler forwards it outward to the enclosing Exn handler, which
--- discharges it. Resumption threads back through the inner handler, so the two
--- effects interleave across nested handlers. The native free-monad lowering
--- drives this the same way the interpreter does.
+-- The inner handler prints 1 and 2, resuming after each log call.
+-- It forwards raise(-7) to the outer handler, which returns -7 without
+-- resuming. The last log call never runs. main prints the returned code.
 
 fn work() : Int ! {Log, Exn} =
   log(1)

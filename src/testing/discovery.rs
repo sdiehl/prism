@@ -182,8 +182,7 @@ fn discover_unit(
         let definition_id = private(module, bare_name(&name));
         let test_core_digest = digests
             .get(name.as_str())
-            .map(|d| d.as_str().to_string())
-            .unwrap_or_default();
+            .map_or_default(|d| d.as_str().to_string());
         out.push(TestTarget {
             descriptor: TestDescriptor {
                 logical_id,

@@ -335,17 +335,15 @@ pub fn with_stmt(
     l: usize,
     r: usize,
 ) -> S<Expr> {
-    let params = binder
-        .map(|x| {
-            vec![Param {
-                name: x,
-                ty: None,
-                borrow: false,
-                pat: None,
-                default: None,
-            }]
-        })
-        .unwrap_or_default();
+    let params = binder.map_or_default(|x| {
+        vec![Param {
+            name: x,
+            ty: None,
+            borrow: false,
+            pat: None,
+            default: None,
+        }]
+    });
     let lam = Spanned {
         id: NodeId::DUMMY,
         synth: true,

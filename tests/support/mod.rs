@@ -303,8 +303,6 @@ const DEFAULT_BACKEND_OPT: &str = "2";
 /// diagnostics a gate treats as build-affecting. These are identity inputs for
 /// cached native oracle artifacts, not hidden ambient state.
 const BEHAVIOR_ENV: &[&str] = &[
-    "PRISM_NATIVE_EFFECTS",
-    "PRISM_TRAMPOLINE",
     "PRISM_CORE_LINT",
     "PRISM_RT_CHECKS",
     "PRISM_NATIVE_KONT_FRAMES",
@@ -314,10 +312,8 @@ const BEHAVIOR_ENV: &[&str] = &[
     "PRISM_NO_SPECIALIZE",
     "PRISM_FUSE",
     "PRISM_SCHEDULER",
-    "PRISM_EFFECT_TIER",
     "PRISM_ERASURES",
     "PRISM_THREAD_NONTAIL",
-    "PRISM_CONSOLIDATE",
     "PRISM_CC_FLAGS",
 ];
 
@@ -526,8 +522,6 @@ pub enum OracleStep {
     Interpret,
     /// The natural effect plan.
     PlanAuto,
-    /// The effect plan with the consolidated route off.
-    PlanCascade,
     /// The effect plan under the forced configuration.
     PlanForced,
     /// A native build.
@@ -536,11 +530,10 @@ pub enum OracleStep {
     Run,
 }
 
-const ORACLE_STEPS: [OracleStep; 7] = [
+const ORACLE_STEPS: [OracleStep; 6] = [
     OracleStep::Platform,
     OracleStep::Interpret,
     OracleStep::PlanAuto,
-    OracleStep::PlanCascade,
     OracleStep::PlanForced,
     OracleStep::Build,
     OracleStep::Run,
@@ -552,7 +545,6 @@ impl OracleStep {
             Self::Platform => "platform",
             Self::Interpret => "interpret",
             Self::PlanAuto => "plan-auto",
-            Self::PlanCascade => "plan-cascade",
             Self::PlanForced => "plan-forced",
             Self::Build => "build",
             Self::Run => "run",
@@ -1410,7 +1402,7 @@ pub fn with_gate_cache_value<T>(
 /// Build `case` with `build`, run it under leak checking on empty stdin, and
 /// diff stdout (byte-for-byte) and the leak report against the interpreter. The
 /// one native build/run/diff/leak path behind both parity oracles; `tag` names
-/// the backend (`llvm`/`mlir`) or the forced tier for messages and temp paths.
+/// the backend (`llvm`/`mlir`) or the configuration for messages and temp paths.
 pub fn check_native_parity(
     case: &Path,
     tag: &str,

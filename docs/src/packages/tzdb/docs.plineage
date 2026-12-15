@@ -67,14 +67,50 @@
       }
     },
     {
-      "id": "sha256:35aee529f899213b523891dc90e8cb5513fc87e0abaec6870f9eb71289970e2e",
+      "id": "sha256:371c5001d5490328d2215537b7bc3b921b180eca5f53e7f8a2b976caae60c85f",
+      "kind": "doctest",
+      "payload": {
+        "location": "Tzdb::next_transition",
+        "output_scheme": "sha256",
+        "output_digest": "83b3d385562ad8c5c837748b63e79017336d3da957bc8730f547e771a5068926"
+      }
+    },
+    {
+      "id": "sha256:4079a236bf44aba68de6abfe304a989cf2ceeceb1919eb13a9f1f88fa55ed68c",
+      "kind": "doctest",
+      "payload": {
+        "location": "Tzdb::civil_from_days",
+        "output_scheme": "sha256",
+        "output_digest": "1c9de94c427ac6cf9f27a1f6cf9a3c629468044c3c0be8949d5cfdeaebba3259"
+      }
+    },
+    {
+      "id": "sha256:47865aa98d4af0a8dc405d9c168ddb734235bcf8d1c4e7c12e2535a2bf046c8f",
+      "kind": "doctest",
+      "payload": {
+        "location": "Tzdb::is_dst",
+        "output_scheme": "sha256",
+        "output_digest": "b5bea41b6c623f7c09f1bf24dcae58ebab3c0cdd90ad966bc43a45b44867e12b"
+      }
+    },
+    {
+      "id": "sha256:5df22d78e4780cdfc4a9bb72bccf746ee52befd78048e2b8b7d71098c3e3b5b4",
+      "kind": "doctest",
+      "payload": {
+        "location": "Tzdb::abbrev_at",
+        "output_scheme": "sha256",
+        "output_digest": "f9f30a03dbf6d13fadebc24c5de77d2bec1e709761de0f5ad5b40386f9b6b444"
+      }
+    },
+    {
+      "id": "sha256:5e88d2d83b7f63e8cb1558c3a4df0796429962e91b97bde753f30ff4c620d1bf",
       "kind": "compiler-identity",
       "payload": {
-        "fingerprint": "compiler=0.25.0;hash-scheme=prism-core-hash-v2;target=aarch64-apple-darwin;backend=docs;source-root=prism-core-hash-v2:8c12f125538685745766efae4b2f41f6ad3a18181c64e7595f2ed3ab19c90a45;stdlib-root=prism-core-hash-v2:72a01927a559833c587ce287356c2c56aab1765d809840876ef61ffed2751146;opt=O1;passes=level-default;disabled=none;backend-opt=2;scheduler=cooperative;effect-tier=auto;reify=true;erasures=true;native-effects=true;trampoline=true;fuse=false;borrow-infer=true;rt-checks=false;native-kont-frames=false;",
+        "fingerprint": "compiler=0.26.0;hash-scheme=prism-core-hash-v2;target=aarch64-apple-darwin;backend=docs;source-root=prism-core-hash-v2:8c12f125538685745766efae4b2f41f6ad3a18181c64e7595f2ed3ab19c90a45;stdlib-root=prism-core-hash-v2:72a01927a559833c587ce287356c2c56aab1765d809840876ef61ffed2751146;opt=O1;passes=level-default;disabled=none;backend-opt=2;scheduler=cooperative;erasures=true;fuse=false;borrow-infer=true;rt-checks=false;native-kont-frames=false;",
         "rows": [
           {
             "key": "compiler",
-            "value": "0.25.0"
+            "value": "0.26.0"
           },
           {
             "key": "hash-scheme",
@@ -117,23 +153,7 @@
             "value": "cooperative"
           },
           {
-            "key": "effect-tier",
-            "value": "auto"
-          },
-          {
-            "key": "reify",
-            "value": "true"
-          },
-          {
             "key": "erasures",
-            "value": "true"
-          },
-          {
-            "key": "native-effects",
-            "value": "true"
-          },
-          {
-            "key": "trampoline",
             "value": "true"
           },
           {
@@ -153,42 +173,6 @@
             "value": "false"
           }
         ]
-      }
-    },
-    {
-      "id": "sha256:371c5001d5490328d2215537b7bc3b921b180eca5f53e7f8a2b976caae60c85f",
-      "kind": "doctest",
-      "payload": {
-        "location": "Tzdb::next_transition",
-        "output_scheme": "sha256",
-        "output_digest": "83b3d385562ad8c5c837748b63e79017336d3da957bc8730f547e771a5068926"
-      }
-    },
-    {
-      "id": "sha256:4079a236bf44aba68de6abfe304a989cf2ceeceb1919eb13a9f1f88fa55ed68c",
-      "kind": "doctest",
-      "payload": {
-        "location": "Tzdb::civil_from_days",
-        "output_scheme": "sha256",
-        "output_digest": "1c9de94c427ac6cf9f27a1f6cf9a3c629468044c3c0be8949d5cfdeaebba3259"
-      }
-    },
-    {
-      "id": "sha256:47865aa98d4af0a8dc405d9c168ddb734235bcf8d1c4e7c12e2535a2bf046c8f",
-      "kind": "doctest",
-      "payload": {
-        "location": "Tzdb::is_dst",
-        "output_scheme": "sha256",
-        "output_digest": "b5bea41b6c623f7c09f1bf24dcae58ebab3c0cdd90ad966bc43a45b44867e12b"
-      }
-    },
-    {
-      "id": "sha256:5df22d78e4780cdfc4a9bb72bccf746ee52befd78048e2b8b7d71098c3e3b5b4",
-      "kind": "doctest",
-      "payload": {
-        "location": "Tzdb::abbrev_at",
-        "output_scheme": "sha256",
-        "output_digest": "f9f30a03dbf6d13fadebc24c5de77d2bec1e709761de0f5ad5b40386f9b6b444"
       }
     },
     {
@@ -286,11 +270,6 @@
     },
     {
       "from": "sha256:a2ac8ab18e5ee4384983c3c087761be6c770a03d128318b41b49aa4db5978bef",
-      "to": "sha256:35aee529f899213b523891dc90e8cb5513fc87e0abaec6870f9eb71289970e2e",
-      "kind": "identified-by"
-    },
-    {
-      "from": "sha256:a2ac8ab18e5ee4384983c3c087761be6c770a03d128318b41b49aa4db5978bef",
       "to": "sha256:371c5001d5490328d2215537b7bc3b921b180eca5f53e7f8a2b976caae60c85f",
       "kind": "produced"
     },
@@ -308,6 +287,11 @@
       "from": "sha256:a2ac8ab18e5ee4384983c3c087761be6c770a03d128318b41b49aa4db5978bef",
       "to": "sha256:5df22d78e4780cdfc4a9bb72bccf746ee52befd78048e2b8b7d71098c3e3b5b4",
       "kind": "produced"
+    },
+    {
+      "from": "sha256:a2ac8ab18e5ee4384983c3c087761be6c770a03d128318b41b49aa4db5978bef",
+      "to": "sha256:5e88d2d83b7f63e8cb1558c3a4df0796429962e91b97bde753f30ff4c620d1bf",
+      "kind": "identified-by"
     },
     {
       "from": "sha256:a2ac8ab18e5ee4384983c3c087761be6c770a03d128318b41b49aa4db5978bef",

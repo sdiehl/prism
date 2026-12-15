@@ -459,14 +459,13 @@ pub fn elaborate_typed(
             .dispatch
             .constrained
             .get(&name)
-            .map(|constrained| {
+            .map_or_default(|constrained| {
                 constrained
                     .constraints
                     .iter()
                     .map(|c| dict_type(c.class, c.head.clone()))
                     .collect()
-            })
-            .unwrap_or_default();
+            });
         let signature = core_fn_sig(scheme, prefix)
             .map_err(|error| typed_builder_error("function signature", error))?;
         signatures.insert(name, signature);
@@ -530,8 +529,7 @@ pub fn elaborate_typed(
                 .chain(&info.supers)
                 .map(|(class, argument)| source_dict_type(*class, argument.clone()))
                 .collect();
-            let method_scheme =
-                generalize_free(prepend_source_params(expected.clone(), &dict_params)?);
+            let method_scheme = generalize_free(prepend_source_params(expected, &dict_params)?);
             signatures.insert(
                 method_name,
                 core_fn_sig(&method_scheme, Vec::new())

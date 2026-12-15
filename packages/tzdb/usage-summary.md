@@ -1,4 +1,4 @@
-# prism-usage-summary-v1 (tier=whole-program-free-monad)
+# prism-usage-summary-v1 (tier=state-fusion)
 
 | name                | noalloc | discipline | borrow | row |
 | ------------------- | ------- | ---------- | ------ | --- |

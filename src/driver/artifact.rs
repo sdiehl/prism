@@ -86,14 +86,8 @@ pub struct ArtifactIdentity {
     pub backend_opt: String,
     pub direct_object: bool,
     pub scheduler: &'static str,
-    pub effect_tier: &'static str,
-    pub effect_exclude: String,
-    pub consolidate: bool,
-    pub reify: bool,
     pub erasures: bool,
     pub thread_nontail: bool,
-    pub native_effects: bool,
-    pub trampoline: bool,
     pub fuse: bool,
     pub borrow_infer: bool,
     pub rt_checks: bool,
@@ -123,14 +117,8 @@ pub enum ArtifactField {
     BackendOpt,
     DirectObject,
     Scheduler,
-    EffectTier,
-    EffectExclude,
-    Consolidate,
-    Reify,
     Erasures,
     ThreadNontail,
-    NativeEffects,
-    Trampoline,
     Fuse,
     BorrowInfer,
     RuntimeChecks,
@@ -157,14 +145,8 @@ impl ArtifactField {
             Self::BackendOpt => "backend-opt",
             Self::DirectObject => "direct-object",
             Self::Scheduler => "scheduler",
-            Self::EffectTier => "effect-tier",
-            Self::EffectExclude => "effect-exclude",
-            Self::Consolidate => "consolidate",
-            Self::Reify => "reify",
             Self::Erasures => "erasures",
             Self::ThreadNontail => "thread-nontail",
-            Self::NativeEffects => "native-effects",
-            Self::Trampoline => "trampoline",
             Self::Fuse => "fuse",
             Self::BorrowInfer => "borrow-infer",
             Self::RuntimeChecks => "rt-checks",
@@ -224,14 +206,8 @@ impl ArtifactIdentity {
             backend_opt: cfg.backend_opt().as_str().to_string(),
             direct_object: cfg.direct_object(),
             scheduler: cfg.scheduler().label(),
-            effect_tier: cfg.flags().effect_tier.label(),
-            effect_exclude: cfg.flags().effect_exclude.label(),
-            consolidate: cfg.flags().consolidate,
-            reify: cfg.flags().reify,
             erasures: cfg.flags().erasures,
             thread_nontail: cfg.flags().thread_nontail,
-            native_effects: cfg.flags().native_effects,
-            trampoline: cfg.flags().trampoline,
             fuse: cfg.flags().fuse,
             borrow_infer: cfg.flags().borrow_infer,
             rt_checks: cfg.flags().rt_checks,
@@ -315,36 +291,12 @@ impl ArtifactIdentity {
         if self.direct_object {
             rows.push(ArtifactRow::new(ArtifactField::DirectObject, "true"));
         }
-        rows.extend([
-            ArtifactRow::new(ArtifactField::Scheduler, self.scheduler),
-            ArtifactRow::new(ArtifactField::EffectTier, self.effect_tier),
-        ]);
-        // Preserve default artifact identity. Exclusions are an opt-in
-        // experimental lowering policy, and the consolidated route is the
-        // default one, so in both cases only the departure from the default
-        // contributes a row.
-        if !self.effect_exclude.is_empty() {
-            rows.push(ArtifactRow::new(
-                ArtifactField::EffectExclude,
-                self.effect_exclude.clone(),
-            ));
-        }
-        if !self.consolidate {
-            rows.push(ArtifactRow::new(ArtifactField::Consolidate, "false"));
-        }
-        if self.reify {
-            rows.push(ArtifactRow::new(ArtifactField::Reify, "true"));
-        }
+        rows.extend([ArtifactRow::new(ArtifactField::Scheduler, self.scheduler)]);
         if !self.thread_nontail {
             rows.push(ArtifactRow::new(ArtifactField::ThreadNontail, "false"));
         }
         rows.extend([
             ArtifactRow::new(ArtifactField::Erasures, self.erasures.to_string()),
-            ArtifactRow::new(
-                ArtifactField::NativeEffects,
-                self.native_effects.to_string(),
-            ),
-            ArtifactRow::new(ArtifactField::Trampoline, self.trampoline.to_string()),
             ArtifactRow::new(ArtifactField::Fuse, self.fuse.to_string()),
             ArtifactRow::new(ArtifactField::BorrowInfer, self.borrow_infer.to_string()),
             ArtifactRow::new(ArtifactField::RuntimeChecks, self.rt_checks.to_string()),
@@ -512,54 +464,5 @@ mod tests {
             .rows()
             .iter()
             .any(|row| { row.field == ArtifactField::DirectObject && row.value == "true" }));
-    }
-
-    #[test]
-    fn effect_exclusions_are_canonical_behavior_identity() {
-        let normal = ArtifactIdentity::from_config(&Config::default(), ArtifactBackend::Llvm);
-        assert!(!row_fields(&normal).contains(&ArtifactField::EffectExclude));
-
-        let mut cfg = Config::default();
-        cfg.update_flags(|flags| {
-            flags.effect_exclude =
-                crate::flags::RungExclude::parse("local-partial state-fusion local-partial");
-        });
-        let excluded = ArtifactIdentity::from_config(&cfg, ArtifactBackend::Llvm);
-        let row = excluded
-            .rows()
-            .into_iter()
-            .find(|row| row.field == ArtifactField::EffectExclude)
-            .expect("a nonempty exclusion policy participates in identity");
-
-        assert_eq!(row.value, "state-fusion,local-partial");
-        assert_ne!(normal.fingerprint(), excluded.fingerprint());
-    }
-
-    #[test]
-    fn reification_changes_artifact_identity_without_changing_default_rows() {
-        let mut cfg = Config::default();
-        cfg.update_flags(|flags| flags.reify = false);
-        let normal = ArtifactIdentity::from_config(&cfg, ArtifactBackend::Llvm);
-        assert!(!row_fields(&normal).contains(&ArtifactField::Reify));
-
-        cfg.update_flags(|flags| flags.reify = true);
-        let reified = ArtifactIdentity::from_config(&cfg, ArtifactBackend::Llvm);
-        assert_ne!(normal.fingerprint(), reified.fingerprint());
-        assert!(reified
-            .portable_rows()
-            .iter()
-            .any(|row| { row.field == ArtifactField::Reify && row.value == "true" }));
-        let without_reify: Vec<_> = reified
-            .rows()
-            .into_iter()
-            .filter(|row| row.field != ArtifactField::Reify)
-            .collect();
-        assert_eq!(normal.rows(), without_reify);
-
-        cfg.update_flags(|flags| flags.reify = false);
-        assert_eq!(
-            normal,
-            ArtifactIdentity::from_config(&cfg, ArtifactBackend::Llvm)
-        );
     }
 }

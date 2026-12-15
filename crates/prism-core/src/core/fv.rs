@@ -2,7 +2,7 @@
 // params, pattern vars, handler return/op params, resume) are subtracted.
 // Thunk bodies are walked since a closure captures its free vars.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use prism_common::sym::Sym;
 
@@ -10,6 +10,51 @@ use super::cbpv::{Comp, CorePat, Value};
 use super::traverse::Visit;
 
 pub type Set = BTreeSet<Sym>;
+
+/// Free names across a chain of binds, shared by both ownership passes.
+/// Count once per right-hand side mentioning a name. A backward pass
+/// hides each binder's count, then a forward pass removes the head's
+/// contribution and restores the count on entering the binder's scope.
+/// Thus we never need to walk or copy the remaining suffix at each bind.
+pub(super) struct BindLiveness(BTreeMap<Sym, usize>);
+
+impl BindLiveness {
+    pub(super) fn from_tail(free: Set) -> Self {
+        Self(free.into_iter().map(|name| (name, 1)).collect())
+    }
+
+    pub(super) fn prepend<'a>(
+        &mut self,
+        binder: Sym,
+        head: impl Iterator<Item = &'a Sym>,
+    ) -> usize {
+        let hidden = self.0.remove(&binder).unwrap_or_default();
+        for name in head {
+            *self.0.entry(*name).or_default() += 1;
+        }
+        hidden
+    }
+
+    pub(super) fn remove_head<'a>(&mut self, head: impl Iterator<Item = &'a Sym>) {
+        for name in head {
+            let count = self.0.get_mut(name).expect("each head was counted");
+            *count -= 1;
+            if *count == 0 {
+                self.0.remove(name);
+            }
+        }
+    }
+
+    pub(super) fn contains(&self, name: &Sym) -> bool {
+        self.0.contains_key(name)
+    }
+
+    pub(super) fn enter(&mut self, binder: Sym, hidden: usize) {
+        if hidden > 0 {
+            self.0.insert(binder, hidden);
+        }
+    }
+}
 
 #[must_use]
 pub fn comp(c: &Comp) -> Set {

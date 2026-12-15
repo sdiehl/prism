@@ -1,0 +1,17 @@
+effect Gen
+  gen() : Int
+
+type Cell(e : Row) = Cell(() -> Int ! {e})
+
+fn run_cell(c) =
+  match c of
+    Cell(f) => f()
+
+fn main() =
+  let quiet = Cell(\() -> 5)
+  let loud = Cell(\() -> gen())
+  let total =
+    handle run_cell(loud) + run_cell(quiet) with
+      gen() resume k => k(3)
+      return r => r
+  println(total)

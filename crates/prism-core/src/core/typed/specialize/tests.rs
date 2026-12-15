@@ -335,9 +335,7 @@ fn install_dictionary_constructor(env: &mut VerifyEnv, class: &str) {
 }
 
 fn builder(name: &str, class: &str, quantifier: Option<&str>, argument: Type) -> TypedCoreFn {
-    let quantifiers = quantifier
-        .map(|name| vec![CoreQuantifier::Type(sym(name))])
-        .unwrap_or_default();
+    let quantifiers = quantifier.map_or_default(|name| vec![CoreQuantifier::Type(sym(name))]);
     let dictionary = dict_ty(class, argument.clone());
     let method = identity_method(argument.clone(), &format!("{name}_method_arg"));
     TypedCoreFn::new(

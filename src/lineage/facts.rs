@@ -254,7 +254,7 @@ impl FactGraph {
             }
             if let Some(output) = &fact.output {
                 edges.push(FactEdge {
-                    from: from.clone(),
+                    from,
                     to: output_node_id(output),
                     kind: FactEdgeKind::Output,
                 });

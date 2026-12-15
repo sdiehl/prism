@@ -157,8 +157,7 @@ pub const LENS_FN: &str = "lens";
 // The prelude tail-recursive loop drivers a `while`/`loop` desugars to.
 // `erase_control` recognizes calls to them by name to lower a recognized loop to
 // direct control flow, so a prelude rename without a matching edit here would
-// silently drop loop erasure onto the free-monad tier (a perf cliff, not a
-// miscompile). Guarded by the drift-guard test below.
+// silently disable loop erasure. The drift test below guards that link.
 pub const REPEAT_WHILE: &str = "repeat_while";
 pub const FOREVER: &str = "forever";
 

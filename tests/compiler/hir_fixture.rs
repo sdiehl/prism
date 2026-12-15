@@ -34,9 +34,7 @@ const FIXTURE_DIR: &str = "tests/fixtures/hir";
 // A fixture source is `<stem>.pr`; its golden is `<stem>.hir.json`.
 const SOURCE_EXT: &str = "pr";
 const GOLDEN_SUFFIX: &str = ".hir.json";
-// Set to regenerate every golden (write-through-temp-then-rename); the
-// explicit acceptance switch, named after the tier manifest's
-// PRISM_ACCEPT_TIER_MANIFEST.
+// Set to regenerate every golden through a temporary file.
 const HIR_FIXTURE_ACCEPT: &str = "PRISM_ACCEPT_HIR_FIXTURES";
 // The schema tag every fixture document must carry. Deliberately re-typed
 // here rather than imported from the compiler: the test parses the JSON

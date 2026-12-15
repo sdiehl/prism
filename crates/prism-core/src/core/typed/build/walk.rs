@@ -523,10 +523,7 @@ impl<'a> Builder<'a> {
                     CompSig::new(body.sig().result().clone(), row)
                 };
                 let signature = CoreFnSig::new(
-                    expected_fn
-                        .map(CoreFnSig::quantifiers)
-                        .unwrap_or_default()
-                        .to_vec(),
+                    expected_fn.map_or_default(CoreFnSig::quantifiers).to_vec(),
                     binders.iter().map(|binder| binder.ty().clone()).collect(),
                     latent,
                 );

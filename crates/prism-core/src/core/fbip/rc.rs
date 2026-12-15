@@ -1,11 +1,14 @@
-use std::{collections::BTreeMap, rc::Rc};
+use std::{
+    collections::{BTreeMap, VecDeque},
+    rc::Rc,
+};
 
 use prism_common::fresh::Fresh;
 use prism_common::sym::Sym;
 use prism_syntax::names;
 
 use crate::core::cbpv::{CheckedHandler, Comp, Core, CoreFn, CorePat, HandleOp, Value};
-use crate::core::fv::{comp as freev, pat_vars};
+use crate::core::fv::{comp as freev, pat_vars, BindLiveness};
 use crate::core::traverse::{Rewrite, RewriteControl};
 
 use super::{borrow_mask, borrowed_at, count_val, scalar_without_cell, Set, Sigs};
@@ -82,6 +85,50 @@ type Renames = BTreeMap<Sym, Sym>;
 type SharedSet = Rc<Set>;
 type SharedRenames = Rc<Renames>;
 
+struct BindStep<'a> {
+    first: &'a Comp,
+    binder: Sym,
+    first_free: Set,
+    hidden: usize,
+    renames: SharedRenames,
+}
+
+struct BindSpine<'a> {
+    steps: VecDeque<BindStep<'a>>,
+    tail: &'a Comp,
+    tail_renames: SharedRenames,
+    live: BindLiveness,
+}
+
+impl<'a> BindSpine<'a> {
+    fn new(mut source: &'a Comp, mut renames: SharedRenames) -> Self {
+        let mut steps = VecDeque::new();
+        // Resolve case aliases in their lexical scopes before counting.
+        // Fresh replacements cannot collide with a later source binder.
+        while let Comp::Bind(first, binder, rest) = source {
+            steps.push_back(BindStep {
+                first,
+                binder: *binder,
+                first_free: renamed_freev(first, &renames),
+                hidden: 0,
+                renames: Rc::clone(&renames),
+            });
+            renames = scoped_renames(&renames, &[*binder]);
+            source = rest;
+        }
+        let mut live = BindLiveness::from_tail(renamed_freev(source, &renames));
+        for step in steps.iter_mut().rev() {
+            step.hidden = live.prepend(step.binder, step.first_free.iter());
+        }
+        Self {
+            steps,
+            tail: source,
+            tail_renames: renames,
+            live,
+        }
+    }
+}
+
 // Case alpha-renames remain a scope context until reconstruction, avoiding a
 // second deep owned tree that would immediately be discarded after RC insertion.
 struct ArmInput<'a> {
@@ -116,6 +163,7 @@ enum RcFrame<'a> {
         renames: SharedRenames,
     },
     Arm(ArmInput<'a>),
+    Spine(Box<BindSpine<'a>>, SharedSet, SharedSet),
     FinishBind {
         binder: Sym,
         shared: Vec<Sym>,
@@ -201,6 +249,7 @@ impl<'a> RcInserter<'a> {
             RcFrame::Value { source, renames } => self.value(source, renames),
             RcFrame::ThunkComp { source, renames } => self.thunk_comp(source, renames),
             RcFrame::Arm(arm) => self.arm(&arm),
+            RcFrame::Spine(spine, owned, borrowed) => self.bind_next(spine, owned, borrowed),
             RcFrame::FinishBind {
                 binder,
                 shared,
@@ -310,6 +359,73 @@ impl<'a> RcInserter<'a> {
         }
     }
 
+    fn bind_next(&mut self, mut spine: Box<BindSpine<'a>>, owned: SharedSet, borrowed: SharedSet) {
+        let Some(BindStep {
+            first,
+            binder,
+            first_free,
+            hidden,
+            renames,
+        }) = spine.steps.pop_front()
+        else {
+            self.frames.push(RcFrame::Comp {
+                source: spine.tail,
+                owned,
+                borrowed,
+                renames: spine.tail_renames,
+            });
+            return;
+        };
+        spine.live.remove_head(first_free.iter());
+        let alias = binder.as_str() != names::WILD
+            && matches!(first, Comp::Return(Value::Var(var))
+                if borrowed.contains(&renamed(*var, &renames)));
+        let owned_first: Set = owned.intersection(&first_free).copied().collect();
+        let in_rest = |names: &Set| -> Set {
+            names
+                .iter()
+                .filter(|name| spine.live.contains(name))
+                .copied()
+                .collect()
+        };
+        let mut owned_rest = in_rest(&owned);
+        let mut borrowed_rest = in_rest(&borrowed);
+        let shared = by_name(owned_first.intersection(&owned_rest).copied());
+        let dead = by_name(
+            owned
+                .iter()
+                .filter(|var| !first_free.contains(*var) && !spine.live.contains(var))
+                .copied(),
+        );
+        spine.live.enter(binder, hidden);
+        if alias {
+            borrowed_rest.insert(binder);
+        } else {
+            owned_rest.insert(binder);
+        }
+        self.frames.push(RcFrame::FinishBind {
+            binder,
+            shared,
+            dead,
+        });
+        self.frames.push(RcFrame::Spine(
+            spine,
+            Rc::new(owned_rest),
+            Rc::new(borrowed_rest),
+        ));
+        if alias {
+            self.built.push(Built::Comp(clone_comp(first, &renames)));
+        } else {
+            let borrowed_first = borrowed.intersection(&first_free).copied().collect();
+            self.frames.push(RcFrame::Comp {
+                source: first,
+                owned: Rc::new(owned_first),
+                borrowed: Rc::new(borrowed_first),
+                renames,
+            });
+        }
+    }
+
     fn comp(
         &mut self,
         source: &'a Comp,
@@ -318,52 +434,8 @@ impl<'a> RcInserter<'a> {
         renames: SharedRenames,
     ) {
         match source {
-            Comp::Bind(first, binder, rest) => {
-                let rest_renames = scoped_renames(&renames, &[*binder]);
-                let first_free = renamed_freev(first, &renames);
-                let mut rest_free = renamed_freev(rest, &rest_renames);
-                rest_free.remove(binder);
-                let alias = binder.as_str() != names::WILD
-                    && matches!(&**first, Comp::Return(Value::Var(var))
-                        if borrowed.contains(&renamed(*var, &renames)));
-                let owned_first: Set = owned.intersection(&first_free).copied().collect();
-                let owned_rest: Set = owned.intersection(&rest_free).copied().collect();
-                let shared = by_name(owned_first.intersection(&owned_rest).copied());
-                let dead = by_name(
-                    owned
-                        .iter()
-                        .filter(|var| !first_free.contains(*var) && !rest_free.contains(*var))
-                        .copied(),
-                );
-                let borrowed_first = borrowed.intersection(&first_free).copied().collect();
-                let mut borrowed_rest: Set = borrowed.intersection(&rest_free).copied().collect();
-                let mut owned_rest = owned_rest;
-                if alias {
-                    borrowed_rest.insert(*binder);
-                } else {
-                    owned_rest.insert(*binder);
-                }
-                self.frames.push(RcFrame::FinishBind {
-                    binder: *binder,
-                    shared,
-                    dead,
-                });
-                self.frames.push(RcFrame::Comp {
-                    source: rest,
-                    owned: Rc::new(owned_rest),
-                    borrowed: Rc::new(borrowed_rest),
-                    renames: rest_renames,
-                });
-                if alias {
-                    self.built.push(Built::Comp(clone_comp(first, &renames)));
-                } else {
-                    self.frames.push(RcFrame::Comp {
-                        source: first,
-                        owned: Rc::new(owned_first),
-                        borrowed: Rc::new(borrowed_first),
-                        renames,
-                    });
-                }
+            Comp::Bind(..) => {
+                self.bind_next(Box::new(BindSpine::new(source, renames)), owned, borrowed);
             }
             Comp::If(condition, consequent, alternative) => {
                 let condition = clone_value(condition, &renames);
@@ -1003,6 +1075,73 @@ mod tests {
 
     fn rename_free(comp: &Comp, from: Sym, to: Sym) -> Comp {
         RenameFree.rewrite_comp(comp, &BTreeMap::from([(from, to)]))
+    }
+
+    #[test]
+    fn bind_liveness_matches_scoped_suffix_walks() {
+        let x = sym("x");
+        let y = sym("y");
+        let z = sym("z");
+        let fresh = sym("fresh");
+        let bind = |read, name, rest| {
+            Comp::Bind(
+                Box::new(Comp::Return(Value::Var(read))),
+                name,
+                Box::new(rest),
+            )
+        };
+        // The first read sees the renamed case binder. Both later x
+        // bindings shadow earlier ones, including in a captured thunk.
+        let tail = Comp::Return(Value::Thunk(Box::new(Comp::Return(Value::Tuple(vec![
+            Value::Var(x),
+            Value::Var(z),
+        ])))));
+        let body = bind(x, y, bind(y, x, bind(y, z, bind(x, x, tail))));
+        let mut renames = Rc::new(Renames::from([(x, fresh)]));
+        let mut spine = BindSpine::new(&body, Rc::clone(&renames));
+        let mut current = &body;
+        for step in spine.steps {
+            let Comp::Bind(first, binder, rest) = current else {
+                panic!("unexpected end of bind chain");
+            };
+            assert_eq!(step.first_free, renamed_freev(first, &renames));
+            renames = scoped_renames(&renames, &[*binder]);
+            let mut expected = renamed_freev(rest, &renames);
+            expected.remove(binder);
+            spine.live.remove_head(step.first_free.iter());
+            for name in [x, y, z, fresh] {
+                assert_eq!(
+                    spine.live.contains(&name),
+                    expected.contains(&name),
+                    "{name}"
+                );
+            }
+            spine.live.enter(*binder, step.hidden);
+            current = rest;
+        }
+        assert!(matches!(current, Comp::Return(_)));
+    }
+
+    #[test]
+    fn borrowed_aliases_remain_borrowed_across_binds() {
+        let alias = |read, binder, rest| {
+            Comp::Bind(
+                Box::new(Comp::Return(Value::Var(sym(read)))),
+                sym(binder),
+                Box::new(rest),
+            )
+        };
+        let body = alias(
+            "input",
+            "a",
+            alias("a", "b", Comp::Return(Value::Var(sym("b")))),
+        );
+        let input = Core {
+            fns: vec![function("aliases", &["input"], body)],
+        };
+        let sigs = Sigs::from([(sym("aliases"), vec![true])]);
+        let output = insert_rc(&input, &sigs);
+        assert_eq!(balanced(&output, &sigs), Ok(()));
     }
 
     #[test]

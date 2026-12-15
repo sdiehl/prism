@@ -3,9 +3,7 @@
 -- fiber, and `await` blocks on a fiber's result. The scheduler lives in the
 -- library and is polymorphic in the effects the fibers perform (here `IO`); those
 -- effects flow out through `run_async`, so nothing escapes untyped. A program
--- just writes fibers. Runs in constant native stack under PRISM_TRAMPOLINE (the
--- parked fibers escape into the scheduler, so it is whole-program free-monad; the
--- trampoline drives it without growing the stack).
+-- just writes fibers. The trampoline resumes parked fibers in constant stack.
 --
 -- Expected output:
 --   A: start

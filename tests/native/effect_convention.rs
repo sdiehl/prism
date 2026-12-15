@@ -1,17 +1,19 @@
 //! Runtime witnesses for callable conventions across handler and data boundaries.
 
+use std::fs;
+use std::io::Cursor;
 use std::path::Path;
 use std::process::Command;
 
 use prism::driver::effect_strategy_on;
 use prism::{
-    build_on, default_roots, BackendOpt, Config, EffectStrategy, EffectTier, ObservationTrace,
-    OptLevel,
+    build_on, default_roots, interpret_io_on, BackendOpt, Config, EffectStrategy, ObservationTrace,
+    OptLevel, Root,
 };
 
 use crate::support::{
-    check_native_parity, interpreted, leak_free, program_stderr, require_cc, source, TempDir,
-    CHECK_LEAKS,
+    check_native_parity, counter_report, interpreted, leak_free, program_stderr, require_cc,
+    source, TempDir, ALLOCATED_SUFFIX, ALLOC_STATS, CHECK_LEAKS,
 };
 
 const MIXED_CYCLE_CASE: &str = "tests/fixtures/tier_cross/mixed_arity_effect_cycle.pr";
@@ -39,8 +41,6 @@ fn pure_closures_can_capture_reified_resumptions() {
             flags.compiler_cache = false;
             flags.quiet = true;
             flags.erasures = false;
-            flags.consolidate = true;
-            flags.reify = true;
             flags.opt_level = opt;
             flags.backend_opt = backend;
         });
@@ -57,7 +57,16 @@ fn pure_closures_can_capture_reified_resumptions() {
 /// The literal observations also guard against both compiler paths agreeing
 /// on the same wrong answer. Each source is checked by the interpreter first.
 const CASES: &[(&str, &str)] = &[
+    ("returned_io_thunk", ""),
+    ("tuple_callbacks", "985050\n9\n"),
+    ("foreign_pair", "3020\n"),
+    ("foreign_choice", "3020\n"),
+    ("operation_carrier", "25\n"),
+    ("mixed_stores", "8\n"),
     ("reified_stream_consumer", "true\nfalse\n"),
+    ("masked_ask", "1001\n1100\n1101\n3\n"),
+    ("paired_fold_take", "24\n4\n35\n"),
+    ("recursive_mapper_handlers", "7\n3\n3\n"),
     ("stored_resume_consumer", "13\n"),
     ("newtype_callable_instantiations", "7\n8\n"),
     ("reified_alias_foreign_row", "605\n"),
@@ -82,37 +91,150 @@ fn callable_conventions_preserve_observations_across_handlers_and_data() {
             (OptLevel::O0, BackendOpt::O0),
             (OptLevel::default(), BackendOpt::default()),
         ] {
-            // Explicit controls survive changes to the production defaults.
-            for (label, consolidate, reify) in [
-                ("cascade", false, false),
-                ("direct", true, false),
-                ("reified", true, true),
-            ] {
+            for erasures in [true, false] {
                 let mut cfg = Config::default();
                 cfg.update_flags(|flags| {
                     flags.compiler_cache = false;
                     flags.quiet = true;
-                    flags.effect_tier = EffectTier::Auto;
-                    flags.consolidate = consolidate;
-                    flags.reify = reify;
-                    flags.trampoline = true;
+                    flags.erasures = erasures;
                     flags.opt_level = opt;
                     flags.backend_opt = backend;
                 });
-                let tag = format!("callable-{label}-{opt:?}-{backend:?}");
-                if reify {
-                    assert_eq!(
-                        effect_strategy_on(&full, root, &cfg).unwrap(),
-                        EffectStrategy::StateFusion,
-                        "{case}, {tag}: the reified implementation must be exercised"
-                    );
-                }
+                let tag = format!("callable-{erasures}-{opt:?}-{backend:?}");
+                assert_eq!(
+                    effect_strategy_on(&full, root, &cfg).unwrap(),
+                    EffectStrategy::StateFusion,
+                    "{case}, {tag}"
+                );
                 check_native_parity(&path, &tag, |source, output| {
                     build_on(source, &roots, output, &cfg)
                 })
                 .unwrap_or_else(|error| panic!("{case}, {tag}: {error}"));
             }
         }
+    }
+}
+
+// Pin the answers independently of the shared mask driver. The fork
+// resumes twice, so the second branch must observe the first one's updates.
+#[test]
+fn masked_reads_preserve_state_across_resumptions() {
+    require_cc();
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    for (case, expected) in [("masked_state", "21\n"), ("masked_resume", "586\n")] {
+        let path = root
+            .join("tests/fixtures/tier_cross")
+            .join(format!("{case}.pr"));
+        check_state_result(&path, expected);
+    }
+}
+
+#[test]
+fn a_local_handler_supplies_evidence_when_forcing_its_callback() {
+    require_cc();
+    let path =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/language/handled_tail.pr");
+    check_state_result(&path, "43\n[1, 2]\n1\n49\n6\n");
+}
+
+// The final read returns its input but installs a different state. Returning
+// the accumulator alone would produce 11 instead of 10.
+#[test]
+fn a_read_that_advances_state_keeps_its_result() {
+    require_cc();
+    let temp = TempDir::new("effect-convention", "advancing-read");
+    let path = temp.join("advancing_read.pr");
+    fs::write(
+        &path,
+        r"effect Tick
+  tick() : Int
+
+fn read() : Int ! {Tick} = tick()
+
+fn main() =
+  let f =
+    handle read() with
+      tick() resume k => \(s) -> k(s)(s + 1)
+      return r => \(_s) -> r
+  println(f(10))
+",
+    )
+    .unwrap();
+    check_state_result(&path, "10\n");
+}
+
+fn check_state_result(path: &Path, expected: &str) {
+    assert_eq!(interpreted(&source(path)), expected, "{}", path.display());
+    for (opt, backend) in [
+        (OptLevel::O0, BackendOpt::O0),
+        (OptLevel::O2, BackendOpt::O2),
+    ] {
+        check_state_tiers(path, opt, backend);
+    }
+}
+
+#[test]
+fn callback_conventions_survive_unspecialized_calls() {
+    require_cc();
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    for case in [
+        "examples/effectful_traverse.pr",
+        "examples/proptest.pr",
+        "tests/cases/run/stable_ladder.pr",
+        "tests/cases/run/wire_laws.pr",
+    ] {
+        check_state_tiers(&root.join(case), OptLevel::O0, BackendOpt::O0);
+    }
+}
+
+#[test]
+fn direct_rewrite_callbacks_keep_the_enclosing_row() {
+    require_cc();
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/cases/run/rewrite_strategies.pr");
+    check_state_tiers(&path, OptLevel::default(), BackendOpt::default());
+}
+
+#[test]
+fn recursive_mappers_preserve_writer_order() {
+    require_cc();
+    let path =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/stdlib_fixtures/recursion_laws.pr");
+    for opt in [OptLevel::O0, OptLevel::O1, OptLevel::O2] {
+        check_state_tiers(&path, opt, BackendOpt::O0);
+    }
+}
+
+// Running the checker without its four artifact arguments would exercise
+// only its input error path. Pin the verified lowering of the whole checker.
+#[test]
+fn nested_bootstrap_callbacks_lower_without_fallback() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let base = root.join("packages/tc/src");
+    let full = source(&base.join("Bootstrap.pr"));
+    for opt in [OptLevel::O0, OptLevel::O1, OptLevel::O2] {
+        let cfg = crate::configured(opt, true);
+        assert_eq!(
+            effect_strategy_on(&full, &base, &cfg).unwrap(),
+            EffectStrategy::StateFusion,
+            "{opt:?}"
+        );
+    }
+}
+
+fn check_state_tiers(path: &Path, opt: OptLevel, backend: BackendOpt) {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let roots = default_roots(root);
+    for erasures in [true, false] {
+        let mut cfg = crate::configured(opt, erasures);
+        cfg.update_flags(|flags| {
+            flags.opt_level = opt;
+            flags.backend_opt = backend;
+        });
+        let tag = format!("state-{erasures}-{opt:?}");
+        check_native_parity(path, &tag, |source, output| {
+            build_on(source, &roots, output, &cfg)
+        })
+        .unwrap();
     }
 }
 
@@ -132,28 +254,17 @@ fn mixed_arity_effect_cycles_run_in_constant_stack() {
         (OptLevel::O0, BackendOpt::O0),
         (OptLevel::default(), BackendOpt::default()),
     ] {
-        for reify in [false, true] {
+        for erasures in [true, false] {
             let mut cfg = Config::default();
             cfg.update_flags(|flags| {
                 flags.compiler_cache = false;
                 flags.quiet = true;
-                flags.effect_tier = if reify {
-                    EffectTier::Auto
-                } else {
-                    EffectTier::WholeProgramFreeMonad
-                };
-                flags.consolidate = true;
-                flags.reify = reify;
-                flags.trampoline = true;
+                flags.erasures = erasures;
                 flags.opt_level = opt;
                 flags.backend_opt = backend;
             });
-            let tag = format!("mixed-cycle-{reify}-{opt:?}-{backend:?}");
-            let strategy = if reify {
-                EffectStrategy::StateFusion
-            } else {
-                EffectStrategy::WholeProgramFreeMonad
-            };
+            let tag = format!("mixed-cycle-{erasures}-{opt:?}-{backend:?}");
+            let strategy = EffectStrategy::StateFusion;
             assert_eq!(
                 effect_strategy_on(&full, root, &cfg).unwrap(),
                 strategy,
@@ -181,6 +292,106 @@ fn mixed_arity_effect_cycles_run_in_constant_stack() {
                 "{tag}: wrong observation trace"
             );
             assert!(leak_free(&stderr), "{tag}: {stderr}");
+        }
+    }
+}
+
+const TRACED_MEMO: &str = "incr_trace";
+const TRACE_OUTPUT: &str =
+    "  fire: banner\n  fire: total\n  fire: count\ntotal 15 over three players (3 memos)\n";
+const SUMMARY_OUTPUT: &str = "total=15  count=3  avg=5\n";
+// Snapshot decoding can cost more than recomputing these tiny examples.
+// Bound the additional cells by the largest observed delta across levels.
+const TRACE_WARM_OVERHEAD: i64 = 769;
+const SUMMARY_WARM_OVERHEAD: i64 = 614;
+
+fn check_memo_run(bin: &Path, dir: &Path, expected: &str, tag: &str) -> i64 {
+    let run = Command::new(bin)
+        .current_dir(dir)
+        .env(CHECK_LEAKS, "1")
+        .env(ALLOC_STATS, "1")
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&run.stderr);
+    assert!(
+        run.status.success() && leak_free(&stderr),
+        "{tag}: {stderr}"
+    );
+    assert!(program_stderr(&stderr).is_empty(), "{tag}: {stderr}");
+    assert_eq!(run.stdout, expected.as_bytes(), "{tag}");
+    counter_report(&stderr, ALLOCATED_SUFFIX).unwrap_or_else(|| panic!("{tag}: {stderr}"))
+}
+
+fn record_memo_snapshot(full: &str, roots: &[Root], expected: &str) {
+    let mut output = Vec::new();
+    interpret_io_on(
+        full,
+        roots,
+        &mut output,
+        &mut Cursor::new(Vec::new()),
+        &Config::default(),
+    )
+    .unwrap();
+    assert_eq!(output, expected.as_bytes());
+}
+
+/// Durable examples need a real filesystem, so the ordinary parity corpus
+/// skips them. Give each implementation its own snapshot history.
+#[test]
+fn durable_memos_agree_across_snapshot_states_and_erasure_settings() {
+    require_cc();
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let roots = default_roots(root);
+    for (name, expected, overhead) in [
+        (TRACED_MEMO, TRACE_OUTPUT, TRACE_WARM_OVERHEAD),
+        ("incr_warm", SUMMARY_OUTPUT, SUMMARY_WARM_OVERHEAD),
+    ] {
+        let full = source(&root.join(format!("examples/{name}.pr")));
+        let snapshot = format!("target/{name}.snap");
+        let temp = TempDir::new("durable", name);
+        let oracle = temp.join("oracle.snap");
+        record_memo_snapshot(
+            &full.replace(&snapshot, oracle.to_str().unwrap()),
+            &roots,
+            expected,
+        );
+        assert!(oracle.is_file());
+
+        // Change only the recorded output, keeping memo keys, inputs and tag
+        // fixed. The unmodified native thunks can never print these markers.
+        let seeded = temp.join("seeded.snap");
+        let replay = expected.replace("fire:", "seed:");
+        if name == TRACED_MEMO {
+            let probe = full
+                .replace(&snapshot, seeded.to_str().unwrap())
+                .replace("fire:", "seed:");
+            record_memo_snapshot(&probe, &roots, &replay);
+        }
+
+        for opt in [OptLevel::O0, OptLevel::O1, OptLevel::O2] {
+            for erasures in [true, false] {
+                let cfg = crate::configured(opt, erasures);
+                let dir = temp.join(format!("{erasures}-{opt:?}"));
+                fs::create_dir_all(dir.join("target")).unwrap();
+                let bin = dir.join("program");
+                build_on(&full, &roots, &bin, &cfg).unwrap();
+                let snap = dir.join(&snapshot);
+                let tag = format!("{name} {erasures} {opt:?}");
+                let run = |state: &str, output: &str| {
+                    check_memo_run(&bin, &dir, output, &format!("{tag} {state}"))
+                };
+                let cold = run("cold", expected);
+                let saved = fs::read(&snap).unwrap();
+                let warm = run("warm", expected);
+                assert!(warm - cold <= overhead, "{tag}: {cold} cold, {warm} warm");
+                fs::write(&snap, b"corrupt").unwrap();
+                assert_eq!(run("corrupt", expected), cold, "{tag}");
+                assert_eq!(fs::read(&snap).unwrap(), saved, "{tag}: snapshot repair");
+                if name == TRACED_MEMO {
+                    fs::copy(&seeded, &snap).unwrap();
+                    assert_eq!(run("replay", &replay), warm, "{tag}: replay cost");
+                }
+            }
         }
     }
 }

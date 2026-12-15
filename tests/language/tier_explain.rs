@@ -1,13 +1,7 @@
-// `dump tier-explain`: the tier decision as prose. One sentence per definition
-// naming the rung the cascade took and the recorded fact that put it there. It
-// renders the same data `dump tier` and `dump effect-plan` already carry and
-// decides nothing of its own, so these check that each sentence tracks the fact
-// it claims, across rungs and across causes, plus determinism.
+// The prose description must agree with the strategy and reachability
+// facts exposed by `dump tier` and `dump effect-plan`.
 
-use prism::DumpPhase;
-use std::path::Path;
-
-use prism::{default_roots, dump, dump_on, with_prelude, Config, EffectStrategy};
+use prism::{dump, with_prelude, DumpPhase, EffectStrategy};
 
 fn explain(src: &str) -> String {
     dump(DumpPhase::TierExplain, &with_prelude(src)).expect("tier-explain")
@@ -21,8 +15,6 @@ fn line(out: &str, name: &str) -> String {
         .to_string()
 }
 
-// A program with no operation anywhere: the cheapest rung, reached with nothing
-// in the way, which is the case that must still get a sentence.
 const PURE_SRC: &str = "
 fn double(x : Int) : Int = x * 2
 
@@ -33,20 +25,35 @@ fn main() = println(double(21))
 // `run_counter` discharges them at its handler.
 const STATE_SRC: &str = include_str!("../../examples/eff_state.pr");
 
-// An escaping multishot component sharing a program with a fused stream
-// pipeline: the region is carved around the escape, so this program has both
-// definitions on the rung and definitions off it. Its clause resumes twice,
-// which is what keeps the escape from folding into an accumulator.
+// The multishot handler and an independent stream share a program.
 const LOCAL_SRC: &str = include_str!("../../tests/cases/run/local_mono_multishot.pr");
 
-// The cheapest rung is explained too, and says that nothing was recorded against
-// it rather than staying silent.
+#[test]
+fn effect_plan_explains_a_verified_cells_only_retry() {
+    let source = include_str!("../fixtures/tier_cross/operation_carrier.pr");
+    let plan = dump(DumpPhase::EffectPlan, &with_prelude(source)).unwrap();
+    let reason = plan
+        .lines()
+        .find_map(|row| row.strip_prefix("cells-only "))
+        .expect("a stored callback crosses the operation boundary");
+    assert!(
+        reason.contains("`reg_memo` payload expected Thunk("),
+        "{plan}"
+    );
+    assert!(reason.contains("storage requires Thunk("), "{plan}");
+    for direct in [PURE_SRC, STATE_SRC, LOCAL_SRC] {
+        let ordinary = dump(DumpPhase::EffectPlan, &with_prelude(direct)).unwrap();
+        assert!(!ordinary.contains("cells-only "), "{ordinary}");
+    }
+}
+
 #[test]
 fn pure_program_reports_the_cheapest_rung() {
     let out = explain(PURE_SRC);
     let rung = EffectStrategy::Pure.to_string();
     assert!(
-        line(&out, "program").contains(&format!("lowered to {rung} because no recorded fact")),
+        line(&out, "program")
+            .contains(&format!("lowered to {rung} because no unhandled operation")),
         "a program with no operation must name the cheapest rung and no cause:\n{out}"
     );
     assert!(
@@ -64,7 +71,7 @@ fn performing_and_handling_are_different_causes() {
     let rung = EffectStrategy::StateFusion.to_string();
     assert!(
         line(&out, "program").contains(&format!("lowered to {rung} because")),
-        "the program sentence must name the rung the cascade took:\n{out}"
+        "the program sentence must name the verified strategy:\n{out}"
     );
     let tick = line(&out, "tick");
     assert!(
@@ -77,37 +84,9 @@ fn performing_and_handling_are_different_causes() {
     );
 }
 
-// A confined region: the escape is the cause, and a definition the cascade left
-// outside the region is reported as outside it rather than given a rung it never
-// got.
 #[test]
-fn confined_region_names_the_escape_and_the_definitions_outside_it() {
-    let mut config = Config::default();
-    config.update_flags(|flags| {
-        flags.consolidate = false;
-        flags.reify = false;
-    });
-    let out = dump_on(
-        DumpPhase::TierExplain,
-        &with_prelude(LOCAL_SRC),
-        &default_roots(Path::new(".")),
-        &config,
-    )
-    .expect("legacy tier explanation");
-    let rung = EffectStrategy::LocalPartial.to_string();
-    assert!(
-        line(&out, "program").contains(&format!("lowered to {rung} because `peeked`"))
-            && line(&out, "program").contains("escape"),
-        "the program sentence must name the escaping definition:\n{out}"
-    );
-    assert!(
-        line(&out, "peeked").contains(&format!("lowered to {rung}")),
-        "the escaping definition is in the region:\n{out}"
-    );
-    assert!(
-        line(&out, "double").contains(&format!("stays off the {rung} path")),
-        "a definition outside the region must not claim the rung:\n{out}"
-    );
+fn captures_are_reported() {
+    let out = explain(LOCAL_SRC);
     assert!(
         line(&out, "smap").contains("captures an effectful computation"),
         "a capturing definition must report its capture:\n{out}"
@@ -124,24 +103,6 @@ fn escaping_computations_use_the_consolidated_route_by_default() {
             "{out}"
         );
     }
-}
-
-// A program below state fusion names why that route refused, beside the
-// cheaper fallback's own refusal: the cleanup prints while an abort is in
-// flight, which the consolidated route cannot yet order.
-#[test]
-fn a_costlier_rung_names_the_state_decline() {
-    let src = include_str!("../fixtures/language/finally/loud_catcher.pr");
-    let out = explain(src);
-    let rung = EffectStrategy::StateFusion.to_string();
-    assert!(
-        line(&out, &rung).contains("declined because a cleanup beside an abort clause"),
-        "{out}"
-    );
-    assert!(
-        !explain(STATE_SRC).contains(&format!("{rung}: declined")),
-        "a program on state fusion has no state decline to report"
-    );
 }
 
 // Every line is a cause sentence, or the witness chain under the sentence of a

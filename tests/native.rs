@@ -1,21 +1,27 @@
-//! The native oracles: interpreter parity, the effect-tier relations, fusion,
+//! The native oracles: interpreter parity, effect conventions, fusion,
 //! the performance gates, sort selection, the compiler cache, and float and
 //! symbol conformance. One target so the corpus links the compiler once.
 
 use prism::error::Error;
 use prism::DumpPhase;
-use prism::{dump_on, Config, EffectTier, Root};
+use prism::{dump_on, Config, OptLevel, Root};
 
-/// The dump phase rendering the effect plan selected by the lowering cascade.
+/// The dump phase rendering the effect plan used by typed lowering.
 const EFFECT_PLAN: DumpPhase = DumpPhase::EffectPlan;
 
 fn effect_plan(full: &str, roots: &[Root], cfg: &Config) -> Result<String, Error> {
     dump_on(EFFECT_PLAN, full, roots, cfg)
 }
 
-fn forced(tier: EffectTier, erasures: bool) -> Config {
+const LEVELS: [(&str, OptLevel); 3] = [
+    ("O0", OptLevel::O0),
+    ("O1", OptLevel::O1),
+    ("O2", OptLevel::O2),
+];
+
+fn configured(opt: OptLevel, erasures: bool) -> Config {
     let mut cfg = Config::from_env();
-    cfg.update_flags(|flags| flags.effect_tier = tier);
+    cfg.update_flags(|flags| flags.opt_level = opt);
     cfg.update_flags(|flags| flags.erasures = erasures);
     cfg.update_flags(|flags| flags.compiler_cache = false);
     cfg.update_flags(|flags| flags.quiet = true);

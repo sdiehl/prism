@@ -347,17 +347,13 @@ fn report_watch_build(
 }
 
 fn report_watch_units(observation: &BuildObservation, history: &WatchHistory) {
-    let decisions = observation
-        .modules
-        .as_ref()
-        .map(|report| {
-            report
-                .decisions
-                .iter()
-                .map(|decision| (decision.module.as_str(), decision))
-                .collect::<std::collections::BTreeMap<_, _>>()
-        })
-        .unwrap_or_default();
+    let decisions = observation.modules.as_ref().map_or_default(|report| {
+        report
+            .decisions
+            .iter()
+            .map(|decision| (decision.module.as_str(), decision))
+            .collect::<std::collections::BTreeMap<_, _>>()
+    });
     let Some(current) = observation.graph.as_ref() else {
         eprintln!("watch units: graph unavailable");
         return;

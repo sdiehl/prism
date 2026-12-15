@@ -146,11 +146,6 @@ accept:
 sentinel *ARGS:
     python3 scripts/sentinel_select.py {{ ARGS }}
 
-# Accept a reviewed effect-lowering tier manifest.
-[group('generated artifacts')]
-tier-accept:
-    PRISM_ACCEPT_TIER_MANIFEST=1 cargo test --test native tier_manifest_holds -- --nocapture
-
 # Reseat the seam goldens a version bump or a stdlib change makes stale by design.
 [group('generated artifacts')]
 seam-accept:

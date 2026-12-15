@@ -21,7 +21,7 @@ parser-mutation:
 opt-equiv *FLAGS:
     PRISM_COMPILER_CACHE=0 PRISM_CORE_LINT=1 PRISM_QUIET=1 cargo test {{ FLAGS }} --test differential gate::optimizer_configurations_have_identical_observation_traces -- --exact
 
-# Compare the corpus across all forced effect-tier positions.
+# Compare the corpus across lowered Core at each optimization level.
 [group('tests')]
 tier-equiv *FLAGS:
     PRISM_COMPILER_CACHE=0 PRISM_CORE_LINT=1 PRISM_QUIET=1 cargo test {{ FLAGS }} --test differential tier_gate::tier_configurations_have_identical_observation_traces -- --exact

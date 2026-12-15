@@ -94,13 +94,13 @@ mod tests {
             .expect("test Core is structurally lowered")
     }
 
-    fn emit_value(value: Value) -> String {
-        crate::emit_llvm(&lowered_value(value), &BTreeMap::new()).expect("LLVM emission succeeds")
+    fn emit_value(core: &LoweredCore) -> String {
+        crate::emit_llvm(core, &BTreeMap::new()).expect("LLVM emission succeeds")
     }
 
     #[cfg(feature = "mlir")]
-    fn emit_value_mlir(value: Value) -> String {
-        crate::emit_mlir(&lowered_value(value), &BTreeMap::new()).expect("MLIR emission succeeds")
+    fn emit_value_mlir(core: &LoweredCore) -> String {
+        crate::emit_mlir(core, &BTreeMap::new()).expect("MLIR emission succeeds")
     }
 
     #[test]
@@ -117,7 +117,8 @@ mod tests {
             ("U64", Value::U64(9)),
             ("Float", Value::Float(1.5)),
         ] {
-            let ir = emit_value(value.clone());
+            let core = lowered_value(value);
+            let ir = emit_value(&core);
             assert!(
                 ir.lines()
                     .any(|line| line.contains("call i64 @prism_box(i64")),
@@ -125,7 +126,7 @@ mod tests {
             );
             #[cfg(feature = "mlir")]
             assert!(
-                emit_value_mlir(value)
+                emit_value_mlir(&core)
                     .lines()
                     .any(|line| line.contains("llvm.call @prism_box(")),
                 "MLIR {name} emission must allocate the same box"
@@ -140,7 +141,8 @@ mod tests {
         assert_eq!(layout.abi(), &AbiLayout::BoxedProduct);
         assert_eq!(layout.abi().repr(), Some(Repr::NonNullValue));
 
-        let ir = emit_value(Value::UnboxedTuple(vec![Value::Int(1), Value::Bool(true)]));
+        let core = lowered_value(Value::UnboxedTuple(vec![Value::Int(1), Value::Bool(true)]));
+        let ir = emit_value(&core);
         assert!(
             ir.lines()
                 .any(|line| line.contains("call ptr @prism_alloc(i64 2)")),
@@ -148,7 +150,7 @@ mod tests {
         );
         #[cfg(feature = "mlir")]
         assert!(
-            emit_value_mlir(Value::UnboxedTuple(vec![Value::Int(1), Value::Bool(true)]))
+            emit_value_mlir(&core)
                 .lines()
                 .any(|line| line.contains("llvm.call @prism_alloc(")),
             "MLIR products must follow the same boxed boundary plan"

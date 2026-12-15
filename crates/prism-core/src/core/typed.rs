@@ -37,7 +37,6 @@ pub use simplify::simplify;
 // Exposed for typed-lowering compatibility tests. The production route accepts
 // only strategies whose erased result is exact at the compatibility boundary.
 pub use effect_lower::abi::LoweredReprProof;
-pub use effect_lower::decline::Decline;
 pub use effect_lower::explain::explain as explain_effect_tiers;
 pub use effect_lower::{
     lower_effects, lower_effects_with_options, prepare as prepare_effects,
@@ -1433,6 +1432,10 @@ impl TypedCoreFn {
 
 /// Marker for checked elaboration output before effect lowering.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[expect(
+    clippy::empty_enums,
+    reason = "the type must be distinct and uninhabited"
+)]
 pub enum Elaborated {}
 
 /// Marker for typed Core after scope-directed arena lowering.
@@ -1443,18 +1446,34 @@ pub enum Elaborated {}
 /// exists so arena lowering is a truthful transition rather than a licence to
 /// admit a post-lowering node in ordinary elaborated Core.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[expect(
+    clippy::empty_enums,
+    reason = "the type must be distinct and uninhabited"
+)]
 pub enum ArenaPrepared {}
 
 /// Marker for typed Core after general effect lowering.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[expect(
+    clippy::empty_enums,
+    reason = "the type must be distinct and uninhabited"
+)]
 pub enum EffectLowered {}
 
 /// Marker for typed Core after reference-count insertion.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[expect(
+    clippy::empty_enums,
+    reason = "the type must be distinct and uninhabited"
+)]
 pub enum Owned {}
 
 /// Marker for typed Core after in-place reuse lowering.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[expect(
+    clippy::empty_enums,
+    reason = "the type must be distinct and uninhabited"
+)]
 pub enum ReuseLowered {}
 
 #[cfg(test)]

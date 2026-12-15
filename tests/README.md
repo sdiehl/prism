@@ -5,7 +5,7 @@ Prism's test suite (or what I lovingly call "The Gauntlet") is intentionally qui
 The suite compiles as six binaries ([`compiler`](compiler.rs), [`differential`](differential.rs), [`frontend`](frontend.rs), [`native`](native.rs), [`snapshots`](snapshots.rs), [`tooling`](tooling.rs)), each pulling in modules from the directories below; the entries here link to the module that owns the gate, not to the binary that runs it. What each of those binaries costs to run, and on which arm, is declared in [the cost ledger](lane_ledger.txt).
 
 - **[Native parity](native/parity.rs): Matches interpreter and native behavior byte for byte across the corpus.**
-- **[Native tiers](native/tier_parity.rs): Makes every effect-lowering tier agree exactly.**
+- **[Native parity across configurations](native/tier_parity.rs) checks erasures against the interpreter. [Cross-checks](native/tier_cross.rs) compare distinct lowered programs directly.**
 - **[Typed Core spine](differential/typed_spine.rs): Demands exact Core identity across typed erasure boundaries.**
 - **[Compiler](compiler/): Checks compiler internals and byte-identical cold, warm, and incremental builds.**
 - **[Language](language/): Probes the type, effect, module, and soundness rules.**

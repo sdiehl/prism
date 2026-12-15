@@ -155,32 +155,14 @@
       }
     },
     {
-      "id": "sha256:628173fe916bf9533788f70a379e621d0b756a51e76e50a2725241b68481d85a",
-      "kind": "doctest",
-      "payload": {
-        "location": "Code (module)",
-        "output_scheme": "sha256",
-        "output_digest": "facbc9beeab8f6547d4ea3feff0e1c1cdcc4af79a2ae7ae9c09728a95dd983b9"
-      }
-    },
-    {
-      "id": "sha256:74a1cd777e5655c768c539280cb1b06cdcad6c1b175d1102099623f66ceff337",
-      "kind": "request",
-      "payload": {
-        "kind": "docs",
-        "path": "packages/spectra",
-        "entry": "packages/spectra"
-      }
-    },
-    {
-      "id": "sha256:8e96dedd38386ec804ef9bf01d0cce6e402d0b7011511d30d5c0d932dad0da52",
+      "id": "sha256:46b3b18fff8c3e622d13e393658ce2f7bf057816513f25076b5937e63957172e",
       "kind": "compiler-identity",
       "payload": {
-        "fingerprint": "compiler=0.25.0;hash-scheme=prism-core-hash-v2;target=aarch64-apple-darwin;backend=docs;source-root=prism-core-hash-v2:a5e952a8008ac905e208c0bd3fc2407c93871c3ee5ec2b4f6ab46dd95e766665;stdlib-root=prism-core-hash-v2:72a01927a559833c587ce287356c2c56aab1765d809840876ef61ffed2751146;opt=O1;passes=level-default;disabled=none;backend-opt=2;scheduler=cooperative;effect-tier=auto;reify=true;erasures=true;native-effects=true;trampoline=true;fuse=false;borrow-infer=true;rt-checks=false;native-kont-frames=false;",
+        "fingerprint": "compiler=0.26.0;hash-scheme=prism-core-hash-v2;target=aarch64-apple-darwin;backend=docs;source-root=prism-core-hash-v2:a5e952a8008ac905e208c0bd3fc2407c93871c3ee5ec2b4f6ab46dd95e766665;stdlib-root=prism-core-hash-v2:72a01927a559833c587ce287356c2c56aab1765d809840876ef61ffed2751146;opt=O1;passes=level-default;disabled=none;backend-opt=2;scheduler=cooperative;erasures=true;fuse=false;borrow-infer=true;rt-checks=false;native-kont-frames=false;",
         "rows": [
           {
             "key": "compiler",
-            "value": "0.25.0"
+            "value": "0.26.0"
           },
           {
             "key": "hash-scheme",
@@ -223,23 +205,7 @@
             "value": "cooperative"
           },
           {
-            "key": "effect-tier",
-            "value": "auto"
-          },
-          {
-            "key": "reify",
-            "value": "true"
-          },
-          {
             "key": "erasures",
-            "value": "true"
-          },
-          {
-            "key": "native-effects",
-            "value": "true"
-          },
-          {
-            "key": "trampoline",
             "value": "true"
           },
           {
@@ -259,6 +225,24 @@
             "value": "false"
           }
         ]
+      }
+    },
+    {
+      "id": "sha256:628173fe916bf9533788f70a379e621d0b756a51e76e50a2725241b68481d85a",
+      "kind": "doctest",
+      "payload": {
+        "location": "Code (module)",
+        "output_scheme": "sha256",
+        "output_digest": "facbc9beeab8f6547d4ea3feff0e1c1cdcc4af79a2ae7ae9c09728a95dd983b9"
+      }
+    },
+    {
+      "id": "sha256:74a1cd777e5655c768c539280cb1b06cdcad6c1b175d1102099623f66ceff337",
+      "kind": "request",
+      "payload": {
+        "kind": "docs",
+        "path": "packages/spectra",
+        "entry": "packages/spectra"
       }
     },
     {
@@ -378,13 +362,13 @@
     },
     {
       "from": "sha256:74a1cd777e5655c768c539280cb1b06cdcad6c1b175d1102099623f66ceff337",
-      "to": "sha256:628173fe916bf9533788f70a379e621d0b756a51e76e50a2725241b68481d85a",
-      "kind": "produced"
+      "to": "sha256:46b3b18fff8c3e622d13e393658ce2f7bf057816513f25076b5937e63957172e",
+      "kind": "identified-by"
     },
     {
       "from": "sha256:74a1cd777e5655c768c539280cb1b06cdcad6c1b175d1102099623f66ceff337",
-      "to": "sha256:8e96dedd38386ec804ef9bf01d0cce6e402d0b7011511d30d5c0d932dad0da52",
-      "kind": "identified-by"
+      "to": "sha256:628173fe916bf9533788f70a379e621d0b756a51e76e50a2725241b68481d85a",
+      "kind": "produced"
     },
     {
       "from": "sha256:74a1cd777e5655c768c539280cb1b06cdcad6c1b175d1102099623f66ceff337",

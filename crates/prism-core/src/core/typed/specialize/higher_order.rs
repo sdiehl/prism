@@ -462,10 +462,8 @@ impl Rewrite for HoSpecializer {
                 }
                 let rest = self.comp(rest, &next);
                 // Once every use of a materialized callable devirtualized away, the
-                // binding is a dead pure `Return`. Dropping it here, rather than
-                // deferring to the late simplifier, keeps the clone allocation-free on
-                // the free-monad tier too, where a surviving per-recursion
-                // materialization would re-allocate the callable on each entry. A pure
+                // binding is a dead pure `Return`. Dropping it now avoids allocating
+                // the same callable on every recursive entry. A pure
                 // `Return` rhs contributes an empty row, so the binder's result and the
                 // rest's row already carry the whole `Bind`'s signature.
                 if bound_callable.is_some() && !free_comp_vars(&rest).contains(&binder.name) {

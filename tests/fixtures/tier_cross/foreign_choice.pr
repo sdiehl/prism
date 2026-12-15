@@ -1,0 +1,25 @@
+effect Tick
+  tick() : Int
+
+effect Peek
+  peek(Int) : Int
+
+fn run_either(
+  c : Bool,
+  a : () -> Int ! {| e},
+  b : () -> Int ! {| e}
+) : Int ! { | e} =
+  if c then
+    handle a() with
+      tick() resume k => k(1) + k(2)
+      return r => r
+  else
+    b()
+
+fn main() =
+  let total =
+    handle (run_either(false, \() -> tick() * 100, \() -> peek(2))
+        + run_either(true, \() -> tick() * 100, \() -> peek(2))) with
+      peek(n) resume k => k(n) * 10
+      return r => r
+  println(total)

@@ -5,7 +5,6 @@ mod typed_post_route_tests {
     use crate::core::residual_effects;
 
     use crate::driver::*;
-    use crate::flags::EffectTier;
 
     fn assert_route(source: &str, cfg: &Config) {
         let (_, core, _, sigs) = reuse_lowered_core(source, &[], cfg).expect("typed route");
@@ -29,7 +28,6 @@ mod typed_post_route_tests {
     #[test]
     fn production_route_finishes_a_whole_program_lowering() {
         let mut cfg = Config::default();
-        cfg.update_flags(|flags| flags.effect_tier = EffectTier::FreeMonad);
         cfg.update_flags(|flags| flags.quiet = true);
         assert_route(
             "effect Ask\n  ask() : Int\n\nfn make() = \\() -> let answer = ask() in answer\n\nfn main() =\n  let _unused = make()\n  0\n",
@@ -253,7 +251,7 @@ mod envelope_tests {
                 && out.contains("backend  llvm\n")
                 && out.contains("flag  scheduler  cooperative\n")
                 && out.contains("flag  backend-opt  2\n")
-                && out.contains("flag  effect-tier  auto\n"),
+                && out.contains("flag  erasures  true\n"),
             "native table includes portable artifact identity:\n{out}"
         );
         assert!(

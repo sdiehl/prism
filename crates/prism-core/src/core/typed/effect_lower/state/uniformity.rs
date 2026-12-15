@@ -1,9 +1,12 @@
 //! Producer coincidence, fold uniformity, and escape analysis.
 
-use prism_syntax::names::ENTRY_POINT;
+use prism_syntax::names::{is_var_op, ENTRY_POINT};
+
+use crate::core::effect_shape::preserving_read;
 
 use super::super::{latent, peel, walk};
 use super::judgment::{judge_arms, judge_handle, ClauseClass, HandleClass};
+use super::mono::carrier_rows;
 use super::{
     collect_ops, each_subcomp, flow, free_comp_vars, name_ambient, pins, plan_producer, BTreeMap,
     BTreeSet, CoreType, EarlyExitMode, EffRow, FoldAKind, FoldPlan, Latent, Loc, Sig,
@@ -48,9 +51,7 @@ pub(super) fn fusion_handles<'a>(
     for f in fns {
         find_handles(f.body(), &mut handles);
     }
-    if handles.is_empty() {
-        return Err("no handler".into());
-    }
+
     Ok(handles)
 }
 
@@ -110,13 +111,18 @@ fn crowded_aborts(
     let latent_in = |f: &TypedCoreFn| -> BTreeSet<Sym> {
         latent
             .get(&f.name())
-            .map(|s| s.iter().map(|m| m.id).collect())
-            .unwrap_or_default()
+            .map_or_default(|s| s.iter().map(|m| m.id).collect())
     };
     let mut crowded = BTreeSet::new();
     for ((owner, arms), reach) in owners.iter().zip(arms).zip(reach) {
         let reached = reach & &direct_aborts;
-        if reached.len() > 1 {
+        // A value-producing fold pairs its accumulator with the resumed
+        // value. An escaping abort must discard the pending fold entirely.
+        // Reifying the abort promotes its enclosing fold to the same queue.
+        let paired = arms
+            .iter()
+            .any(|(op, class)| *class == ClauseClass::Fold(FoldAKind::Value) && reach.contains(op));
+        if reached.len() > 1 || paired {
             crowded.extend(reached);
         }
         let escaping = latent_in(owner);
@@ -218,6 +224,7 @@ fn arrow_payloads(ops: &BTreeSet<Sym>, env: &VerifyEnv) -> BTreeSet<Sym> {
 /// of its performer as a value after all, and its operation seeds the set.
 fn promoted_handles(
     fns: &[TypedCoreFn],
+    producers: &[BTreeSet<Sym>],
     handles: &[&TypedComp],
     owners: &[&TypedCoreFn],
     arms: &[Vec<(Sym, ClauseClass)>],
@@ -265,18 +272,19 @@ fn promoted_handles(
                 .collect()
         })
         .collect();
-    let reach: Vec<BTreeSet<Sym>> = handles
+    let (reach, cleanups): (Vec<BTreeSet<Sym>>, Vec<BTreeSet<Sym>>) = handles
         .iter()
         .zip(owners)
         .map(|(h, owner)| {
             let TypedCompKind::Handle {
                 body,
                 return_body,
-                ops,
+                finally_body,
+                ops: clauses,
                 ..
             } = h.kind()
             else {
-                return BTreeSet::new();
+                return (BTreeSet::new(), BTreeSet::new());
             };
             let loc: Loc = flow::param_loc(owner, flow);
             let mut performed = BTreeSet::new();
@@ -285,13 +293,27 @@ fn promoted_handles(
                 flow::performed(c, &loc, latent, flow, &mut performed);
             };
             visit(body);
-            ops.arms().iter().for_each(|arm| visit(arm.body()));
+            clauses.arms().iter().for_each(|arm| visit(arm.body()));
             if let Some(rb) = return_body {
                 visit(rb);
             }
-            performed.into_iter().map(|m| m.id).collect()
+            let mut reached: BTreeSet<_> = performed.into_iter().map(|m| m.id).collect();
+            let mut cleanup = BTreeSet::new();
+            if let Some(fin) = finally_body {
+                latent::latent(fin, latent, &mut cleanup);
+                flow::performed(fin, &loc, latent, flow, &mut cleanup);
+                reached.extend(cleanup.iter().map(|m| m.id));
+            }
+            (
+                reached,
+                cleanup
+                    .into_iter()
+                    .map(|m| m.id)
+                    .filter(|op| ops.contains(op))
+                    .collect(),
+            )
         })
-        .collect();
+        .unzip();
     let mut reified: BTreeSet<Sym> = arms
         .iter()
         .flatten()
@@ -309,23 +331,105 @@ fn promoted_handles(
         }
     }
     if reify {
+        // A surviving private variable has a lexical state type. Passing it
+        // as a polymorphic accumulator would let that type escape through
+        // shared loop combinators. Keep it inside the handler closure.
+        // Operations crossing this boundary must resume in the same
+        // driver, including a polymorphic abort in an indexed update.
+        for (clauses, reached) in arms.iter().zip(&reach) {
+            if clauses.iter().any(|(op, _)| is_var_op(op.as_str())) {
+                reified.extend(clauses.iter().map(|(op, _)| *op));
+                reified.extend(reached.intersection(ops).copied());
+            }
+        }
+        // An effectful catcher must run before any cleanup owed by its
+        // discarded continuation. Only cells can carry that debt to the catcher.
+        if fns.iter().any(|f| walk::contains_cleanup(f.body())) {
+            for (h, classes) in handles.iter().zip(arms) {
+                let TypedCompKind::Handle { ops, .. } = h.kind() else {
+                    continue;
+                };
+                for (arm, (_, class)) in ops.arms().iter().zip(classes) {
+                    if *class == ClauseClass::Abort
+                        && !matches!(arm.body().sig().effects(), EffRow::Empty)
+                    {
+                        reified.insert(arm.name());
+                    }
+                }
+            }
+        }
         reified.extend(crowded_aborts(owners, arms, &reach, &stateful, latent));
         reified.extend(pinned_consumers(arms, &stateful, env));
         reified.extend(arrow_payloads(ops, env));
         reified.extend(mixed_slots(fns, ops, latent, flow));
+        // A take needs the step that a paired fold would have to carry
+        // alongside its resumed value. Let the take drop its continuation
+        // and keep the independent fold threaded where its arity is known.
+        let threaded = |class| {
+            arms.iter()
+                .flatten()
+                .any(|(op, kind)| *kind == class && !reified.contains(op))
+        };
+        if threaded(ClauseClass::Take) && threaded(ClauseClass::Fold(FoldAKind::Value)) {
+            if fns.iter().any(|f| !carrier_rows(f).is_empty()) {
+                // An unspecialized arrow inside data can carry any of the
+                // operations. Keep one calling convention at every instance.
+                reified.extend(ops);
+            } else {
+                reified.extend(
+                    arms.iter()
+                        .flatten()
+                        .filter_map(|(op, class)| (*class == ClauseClass::Take).then_some(*op)),
+                );
+            }
+        }
     }
     let mut promoted = vec![false; handles.len()];
     if reified.is_empty() {
         return (promoted, reified);
     }
+    // A producer may abort inside the continuation of an operation. Once
+    // the producer returns a cell, a Step around that cell could only signal
+    // an abort before suspension. Queue the abort with the operation so it
+    // reaches the handler active when the continuation actually runs.
+    let aborts: BTreeSet<_> = arms
+        .iter()
+        .flatten()
+        .filter(|(_, class)| *class == ClauseClass::Abort)
+        .map(|(op, _)| *op)
+        .collect();
     loop {
         let mut grew = false;
+        for performed in producers {
+            if !performed.is_disjoint(&reified) {
+                for op in performed.intersection(&aborts) {
+                    grew |= reified.insert(*op);
+                }
+            }
+        }
         for (i, reach) in reach.iter().enumerate() {
-            if promoted[i] || reach.is_disjoint(&reified) {
+            // A handler for a reified operation uses its driver even when
+            // no known caller supplies a thunk that performs the operation.
+            if promoted[i]
+                || (reach.is_disjoint(&reified)
+                    && !arms[i].iter().any(|(op, _)| reified.contains(op)))
+            {
                 continue;
             }
             promoted[i] = true;
+            // A captured continuation cannot thread an outer accumulator.
+            // Put its state operations on the queue so the handler's
+            // position determines which resumptions share the state.
+            if arms[i]
+                .iter()
+                .any(|(_, class)| *class == ClauseClass::Reified)
+            {
+                reified.extend(reach.intersection(&stateful).copied());
+            }
             reified.extend(arms[i].iter().map(|(op, _)| *op));
+            // A cleanup can suspend while a catcher drains its queue.
+            // Its operations must resume into the same cells as that queue.
+            reified.extend(&cleanups[i]);
             reified.extend(performs[i].values().flatten().copied());
             grew = true;
         }
@@ -636,8 +740,7 @@ fn binds_produced_value(
         plan.answer == StateAnswerMode::Accumulator && *x.ty() == CoreType::Source(Type::Unit);
     let read = !rebuilt
         && free_comp_vars(n).contains(&x.name())
-        && produces(m, loc, ops, latent, flow)
-        && tail_kind(m, loc, ops, &plan.kinds, latent, flow).is_none();
+        && needs_producer_result(m, loc, ops, plan, latent, flow);
     read || binds_produced_value(m, loc, ops, plan, latent, flow) || {
         let mut loc2 = loc.clone();
         loc2.insert(x.name(), flow::result_sig_in(m, loc, latent, flow));
@@ -645,39 +748,57 @@ fn binds_produced_value(
     }
 }
 
+// In a producer-answer fold, threading reassociates (a ; b) ; c before
+// rebuilding the value that c reads. Only b supplies it. The scan above
+// checks a against its own binder and tracks any effects it performs.
+fn needs_producer_result(
+    head: &TypedComp,
+    loc: &Loc,
+    ops: &BTreeSet<Sym>,
+    plan: &FoldPlan,
+    latent: &Latent,
+    flow: &ThunkFlow,
+) -> bool {
+    if plan.answer == StateAnswerMode::Producer {
+        if let TypedCompKind::Bind(m, x, n) = head.kind() {
+            let mut inner = loc.clone();
+            inner.insert(x.name(), flow::result_sig_in(m, loc, latent, flow));
+            return needs_producer_result(n, &inner, ops, plan, latent, flow);
+        }
+    }
+    produces(head, loc, ops, latent, flow)
+        && tail_kind(head, loc, ops, &plan.kinds, latent, flow).is_none()
+}
+
 /// Whether a computation's result value coincides with the threaded accumulator,
 /// so the state-mode loop (which yields the accumulator) yields the right answer.
 ///
-/// True when the tail is a read (a read resumes with the accumulator, so it
-/// returns the state) or a tail-call to a producer (compiled to return the
-/// accumulator, checked transitively). A `return` of any value, a first-class
+/// True for a read that preserves the accumulator or a tail call to a producer
+/// checked transitively. A `return` of any value, a first-class
 /// application, or a write tail is not coincident: the producer value differs
 /// from the state.
 ///
-/// This is the check the whole engine's correctness in
-/// [`StateAnswerMode::Producer`] rests on, and it is why the state rung declines
-/// below its own gate: it belongs with the threading rather than the gate,
-/// because it reads what each clause resumes with.
+/// The check needs each clause's resumption argument as well as its shape.
 fn value_coincident(
     c: &TypedComp,
-    plan: &FoldPlan,
+    reads: &BTreeSet<Sym>,
     fns: &[TypedCoreFn],
     latent: &Latent,
     flow: &ThunkFlow,
     visited: &mut BTreeSet<Sym>,
 ) -> bool {
     match c.kind() {
-        TypedCompKind::Do { operation, .. } => plan.kinds.get(operation) == Some(&FoldAKind::Acc),
-        TypedCompKind::Bind(_, _, n) => value_coincident(n, plan, fns, latent, flow, visited),
+        TypedCompKind::Do { operation, .. } => reads.contains(operation),
+        TypedCompKind::Bind(_, _, n) => value_coincident(n, reads, fns, latent, flow, visited),
         TypedCompKind::If(_, t, e) => {
-            value_coincident(t, plan, fns, latent, flow, visited)
-                && value_coincident(e, plan, fns, latent, flow, visited)
+            value_coincident(t, reads, fns, latent, flow, visited)
+                && value_coincident(e, reads, fns, latent, flow, visited)
         }
         TypedCompKind::Case(_, arms) => arms
             .iter()
-            .all(|(_, body)| value_coincident(body, plan, fns, latent, flow, visited)),
-        TypedCompKind::Mask(_, body) => value_coincident(body, plan, fns, latent, flow, visited),
-        TypedCompKind::Call { callee, .. } if produces(c, &Loc::new(), &plan.ops, latent, flow) => {
+            .all(|(_, body)| value_coincident(body, reads, fns, latent, flow, visited)),
+        TypedCompKind::Mask(_, body) => value_coincident(body, reads, fns, latent, flow, visited),
+        TypedCompKind::Call { callee, .. } if produces(c, &Loc::new(), reads, latent, flow) => {
             // A recursive cycle is coinductively fine: its non-recursive tails are
             // checked on first visit.
             if !visited.insert(*callee) {
@@ -685,7 +806,7 @@ fn value_coincident(
             }
             fns.iter()
                 .find(|f| f.name() == *callee)
-                .is_some_and(|f| value_coincident(f.body(), plan, fns, latent, flow, visited))
+                .is_some_and(|f| value_coincident(f.body(), reads, fns, latent, flow, visited))
         }
         _ => false,
     }
@@ -696,13 +817,8 @@ fn value_coincident(
 ///
 /// In [`StateAnswerMode::Producer`] the loop yields the accumulator while the
 /// answer is the producer's value, so the two must coincide: every fold handle's
-/// body must be value-coincident. Otherwise this engine would return the state
-/// where the program means the value, and the program falls back to a slower rung
-/// that is correct.
-///
-/// This sits below the gate deliberately: it is the first thing
-/// `try_lower_state` asks after fold-uniformity, and it asks nothing the gate
-/// answered.
+/// body must be value-coincident. Otherwise the builder must preserve the
+/// producer's result separately from its accumulator.
 #[must_use]
 pub fn threads(plan: &FoldPlan, fns: &[TypedCoreFn], analysis: &StateAnalysis<'_>) -> bool {
     let StateAnalysis { ids, .. } = analysis;
@@ -738,6 +854,21 @@ fn coincides(
 ) -> Result<bool, String> {
     let StateAnalysis { latent, flow, .. } = analysis;
     let handles = fusion_handles(fns, latent, flow, analysis.widen())?;
+    // A producer can be called under several handlers. Every clause for
+    // its final read must pass the same state to both applications of k.
+    let mut reads: BTreeSet<_> = plan.pins.keys().copied().collect();
+    for handle in &handles {
+        if let TypedCompKind::Handle { ops, .. } = handle.kind() {
+            if !ops.arms().iter().any(|arm| reads.contains(&arm.name())) {
+                continue;
+            }
+            for (arm, _) in ops.clone().erase().iter_with_use() {
+                if reads.contains(&arm.name) && !preserving_read(arm) {
+                    reads.remove(&arm.name);
+                }
+            }
+        }
+    }
     Ok(handles.iter().all(|h| {
         let TypedCompKind::Handle { body, .. } = h.kind() else {
             return true;
@@ -747,35 +878,30 @@ fn coincides(
         // the arms that continue, so its body is held to the same answer.
         let folding = judge_handle(h, latent, analysis.widen(), analysis.reify())
             .is_ok_and(|judged| matches!(judged.class, HandleClass::Fold { .. }));
-        !folding || value_coincident(body, plan, fns, latent, flow, &mut BTreeSet::new())
+        !folding || value_coincident(body, &reads, fns, latent, flow, &mut BTreeSet::new())
     }))
 }
 
 /// The fused operations a function is latent in, which are the ones whose
 /// accumulator it threads. Empty for a function that is not a producer.
 pub(super) fn producer_ops(f: &TypedCoreFn, ops: &BTreeSet<Sym>, latent: &Latent) -> BTreeSet<Sym> {
-    latent
-        .get(&f.name())
-        .map(|s| {
-            s.iter()
-                .map(|m| m.id)
-                .filter(|id| ops.contains(id))
-                .collect()
-        })
-        .unwrap_or_default()
+    latent.get(&f.name()).map_or_default(|s| {
+        s.iter()
+            .map(|m| m.id)
+            .filter(|id| ops.contains(id))
+            .collect()
+    })
 }
 
-/// Decide whether the whole program streams a single operation set through
-/// handlers this engine can fuse, or `None` to fall back.
-///
-/// `None` for a mask, an escaping effectful thunk the flow cannot track, an open
-/// latent escape, no handles, an unhandled operation, or any handler that is not
-/// a fold consumer with a state-transformer return clause, a re-emitting
-/// forwarder, a control consumer, or a take. One handler may carry several fold
-/// clauses over distinct operations, each threading the one shared accumulator.
+/// Choose which operations share a fold and which use continuation cells.
+/// A cells-only attempt uses the same handler analysis and operation IDs.
 #[must_use]
 #[allow(clippy::too_many_lines)] // One arm per clause class; the exhaustive match is the point.
-pub fn fold_uniform(fns: &[TypedCoreFn], analysis: &StateAnalysis<'_>) -> Option<FoldPlan> {
+pub fn fold_uniform(
+    fns: &[TypedCoreFn],
+    analysis: &StateAnalysis<'_>,
+    cells_only: bool,
+) -> Option<FoldPlan> {
     let StateAnalysis {
         ids,
         latent,
@@ -821,9 +947,28 @@ pub fn fold_uniform(fns: &[TypedCoreFn], analysis: &StateAnalysis<'_>) -> Option
     };
     // The operations some handler reifies, and the handles promoted into the
     // reified rewrite because they run under one.
-    let (promoted, mut reified) =
-        promoted_handles(fns, &handles, &handle_owners(fns), &arms, &ops, analysis);
-
+    let producers: Vec<_> = fns
+        .iter()
+        .map(|f| producer_ops(f, &ops, latent))
+        .filter(|ops| !ops.is_empty())
+        .collect();
+    // A stored value or payload may cross scopes with incompatible evidence
+    // types. Giving every operation a cell in that case keeps one convention
+    // at all producers and consumers, including dormant unforced thunks.
+    let (promoted, mut reified) = if cells_only {
+        consumed.extend(&ops);
+        (vec![true; handles.len()], ops.clone())
+    } else {
+        promoted_handles(
+            fns,
+            &producers,
+            &handles,
+            &handle_owners(fns),
+            &arms,
+            &ops,
+            analysis,
+        )
+    };
     for ((h, arms), promoted) in handles.iter().zip(&arms).zip(&promoted) {
         if *promoted {
             // A promoted handle is a driver over cells: its operations are
@@ -963,12 +1108,7 @@ pub fn fold_uniform(fns: &[TypedCoreFn], analysis: &StateAnalysis<'_>) -> Option
     // fold or a take threads an accumulator; one of direct and abort clauses
     // only threads by value; an abort beside an accumulator takes the
     // accumulator's channel and keeps the value channel's clause.
-    for f in fns {
-        let carried = producer_ops(f, &ops, latent);
-        if !carried.is_empty() {
-            groups.push(carried);
-        }
-    }
+    groups.extend(producers);
     let aborts: BTreeSet<Sym> = classes
         .iter()
         .filter(|(_, class)| **class == ClauseClass::Abort)
@@ -1261,9 +1401,9 @@ pub(super) fn folds_op(c: &TypedComp, op: Sym, latent: &Latent) -> bool {
 
 /// The operations a parameter carries at some call and not at another. A
 /// threaded callee has one signature, with one evidence binder per operation
-/// its parameter carries, so a call handing that parameter a thunk carrying
-/// none has no evidence to pass; as cells the parameter takes none and the
-/// two calls agree.
+/// its parameter carries. Even two effectful arguments may disagree on
+/// one operation. Reify only the missing operations before closing over
+/// handlers that share their calling convention.
 fn mixed_slots(
     fns: &[TypedCoreFn],
     ops: &BTreeSet<Sym>,
@@ -1278,8 +1418,7 @@ fn mixed_slots(
     mixed
 }
 
-/// Collects the operations of every parameter that carries evidence somewhere
-/// and is handed a thunk carrying none here.
+/// Collect the operations required by a parameter but absent at this call.
 fn mixed_call(
     c: &TypedComp,
     loc: &Loc,
@@ -1307,10 +1446,9 @@ fn mixed_call(
             if let Some(slots) = flow.param.get(callee) {
                 for (slot, a) in slots.iter().zip(args) {
                     let slot = carried(slot);
-                    if !slot.is_empty()
-                        && carried(&flow::value_sig_in(a, loc, latent, flow)).is_empty()
-                    {
-                        mixed.extend(slot);
+                    if !slot.is_empty() {
+                        let actual = carried(&flow::value_sig_in(a, loc, latent, flow));
+                        mixed.extend(slot.difference(&actual).copied());
                     }
                 }
             }

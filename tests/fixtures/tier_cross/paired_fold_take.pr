@@ -1,0 +1,28 @@
+-- The draw handler returns a value distinct from the state it passes on.
+-- Taking one element must stop the stream before the final print without
+-- changing either call to the draw handler.
+
+effect Draw
+  draw() : Int
+
+fn sample() : Int ! {Draw} =
+  let x = draw()
+  let y = draw()
+  x * 10 + y
+
+fn seeded(n) =
+  let f =
+    handle sample() with
+      draw() resume k => \(s) -> k(s + 1)(s + 2)
+      return r => \(_s) -> r
+  f(n)
+
+fn stream(_u) =
+  emit(4)
+  emit(5)
+  println("past limit")
+
+fn main() =
+  println(seeded(1))
+  println(ssum(stake(stream, 1)))
+  println(seeded(2))

@@ -94,8 +94,7 @@ fn core_names<'a>(def: &'a Def, lowered: &'a Lowered) -> Vec<&'a str> {
     if def.kind == Kind::Instance {
         return lowered
             .get(&def.id)
-            .map(|names| names.iter().map(String::as_str).collect())
-            .unwrap_or_default();
+            .map_or_default(|names| names.iter().map(String::as_str).collect());
     }
     if def.kind.is_term() {
         return vec![def.id.as_str()];

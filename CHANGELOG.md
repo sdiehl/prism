@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+## 0.26.0 - Cobalt
+
+- Effect lowering: one typed pass replaces the selective and whole-program free-monad paths.
+- Effect lowering: an independent verifier checks the lowered program before native codegen.
+- Native builds: state fusion covers `finally` cleanups, nested handlers, and masked operations.
+- Native builds: callbacks stored together can use different effects without losing their rows.
+- Performance: ownership checks reuse variable counts across long chains of `let` bindings.
+- Diagnostics: `dump effect-plan` explains when lowering retries with continuation cells.
+- Diagnostics: `dump tier-explain` reports effect and capture facts per reachable definition.
+- CLI: removed `--no-native-effects`, `--no-trampoline`, and the `PRISM_EFFECT_*` tier controls.
+- Testing: a 490-program effect inventory replaces the tier manifest and decline ratchet.
+- Toolchain: the pinned Rust compiler moves from 1.96.0 to 1.100.0.
+
 ## 0.25.0 - Amethyst
 
 - Language: a list literal can construct a fixed-size `Vec` when the expected length matches.

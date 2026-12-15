@@ -79,12 +79,6 @@ struct Cli {
     /// Disable the stream-fusion pass
     #[arg(long, global = true)]
     no_fuse: bool,
-    /// Disable the native effect driver
-    #[arg(long, global = true)]
-    no_native_effects: bool,
-    /// Disable the free-monad trampoline
-    #[arg(long, global = true)]
-    no_trampoline: bool,
     /// Run Core Lint between optimization passes
     #[arg(long, global = true)]
     core_lint: bool,
@@ -829,12 +823,6 @@ fn main() -> ExitCode {
     }
     // Behavior toggles: the env baseline (via `from_env`) stands unless a flag
     // overrides it, the same "explicit flag wins" rule as `-O`/`--scheduler`.
-    if cli.no_native_effects {
-        cfg.update_flags(|flags| flags.native_effects = false);
-    }
-    if cli.no_trampoline {
-        cfg.update_flags(|flags| flags.trampoline = false);
-    }
     if cli.fuse {
         cfg.update_flags(|flags| flags.fuse = true);
     }
