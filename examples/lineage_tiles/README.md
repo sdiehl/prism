@@ -5,9 +5,21 @@ A tiny deterministic byte pipeline that pressure-tests run lineage end to end. I
 ## Files
 
 - `pipeline.pr` - the program.
+- `settings.pr` - builds the pipeline input from a grayscale threshold and a survey tile list using `Config`.
 - `config.json` - the run config: a `threshold` integer and the ordered `tiles` list (tile names without extension).
 - `tiles/<name>.gray` - the raw grayscale tiles (see the format below).
 - `summary.json`, `run.replay`, `run.plineage` - generated outputs, git-ignored.
+
+## Generate the settings
+
+Run these commands in this directory to check the layer laws and compare the generated settings with the committed input.
+
+```sh
+prism test settings.pr
+prism run settings.pr
+```
+
+The grayscale layer supplies a default threshold and checks the byte range. The survey layer supplies an ordered list. Two different lists conflict because their order determines the output order. The lineage test generates `config.json` in a temporary directory, checks it against the committed input, then records and replays the pipeline.
 
 ## Tile format
 

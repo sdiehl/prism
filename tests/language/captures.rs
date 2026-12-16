@@ -181,3 +181,92 @@ fn constrained_borrow_mask_includes_owned_dictionary_prefix() {
         "the owned dictionary must precede the borrowed source parameter"
     );
 }
+
+#[test]
+fn constructor_fields_explain_portability() {
+    let source = indoc! {r"
+        type Box = Box(() -> Int)
+        fn unpack(b) =
+          match b of
+            Box(f) => f()
+        fn make(b : Box) = \() -> unpack(b)
+        fn main() = println(make(Box(\() -> 42))())
+    "};
+    let reason = "Box → field 0 → function environment unknown";
+    let facts = cap(source);
+    assert!(facts.contains(&format!("unknown  {reason}")), "{facts}");
+    let properties = dump(DumpPhase::TypeProperties, &with_prelude(source)).unwrap();
+    assert!(properties.contains(&format!("portable  Unknown  {reason}")));
+    let scalar = source
+        .replace("() -> Int", "Int")
+        .replace("f()", "f")
+        .replace("\\() -> 42", "42");
+    assert!(cap(&scalar).contains("value  portable"));
+}
+
+#[test]
+fn summaries_follow_stored_parameters_and_recursive_groups() {
+    let left = "type First(a) = First(Second(a))";
+    let right = "type Second(a) = Again(First(a)) | Contains(() -> Int)";
+    let data = "type Tagged(tag, a) = Tagged(a)\ntype Tree(a) = Leaf(a) | Branch(Tree(a), Tree(a))";
+    let report = |x, y| {
+        dump(
+            DumpPhase::TypeProperties,
+            &with_prelude(&format!("{x}\n{y}\n{data}\nfn main() = ()")),
+        )
+        .unwrap()
+    };
+    let a = report(left, right);
+    assert_eq!(a, report(right, left));
+    let block = |name| {
+        a.split_once(&format!("type {name}\n"))
+            .unwrap()
+            .1
+            .split("\ntype ")
+            .next()
+            .unwrap()
+    };
+    for name in ["First", "Second"] {
+        assert!(
+            block(name).contains("contains closure  Yes"),
+            "{}",
+            block(name)
+        );
+        assert!(block(name).contains("function environment unknown"));
+    }
+    for name in ["Tagged", "Tree"] {
+        assert!(
+            block(name).contains("portable  Unknown  all(a)"),
+            "{}",
+            block(name)
+        );
+        assert!(!block(name).contains("tag"));
+    }
+}
+
+#[test]
+fn phantom_arguments_add_no_storage_and_hidden_fields_supply_no_proof() {
+    let src = indoc! {r"
+        import Data.Frozen (Frozen)
+        type Mark(tag, a) = Mark { item: a }
+        type Plain = Plain(Mark(() -> Int, Int))
+        type Wrapped(a) = Wrapped(Frozen(a))
+        fn main() = ()
+    "};
+    let report = dump(DumpPhase::TypeProperties, &with_prelude(src)).unwrap();
+    let plain = report
+        .split_once("type Plain\n")
+        .unwrap()
+        .1
+        .split("\ntype ")
+        .next()
+        .unwrap();
+    assert!(
+        plain.contains("portable  Yes") && plain.contains("contains closure  No"),
+        "{plain}"
+    );
+    assert!(
+        report.contains("Wrapped → field 0 → Data.Frozen.Frozen → representation hidden"),
+        "{report}"
+    );
+}

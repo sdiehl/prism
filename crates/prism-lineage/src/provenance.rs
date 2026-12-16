@@ -90,6 +90,7 @@ pub enum CapOp {
     NetSend,
     NetClose,
     NetLocalAddr,
+    NetPoll,
     NetPeerAddr,
     // One child process, spawned, drained, and reaped in a single step. It is a
     // tape frame, unlike a socket operation, because the frame holds the whole
@@ -136,6 +137,7 @@ impl CapOp {
             Self::NetSend => "Net.send",
             Self::NetClose => "Net.close",
             Self::NetLocalAddr => "Net.local_addr",
+            Self::NetPoll => "Net.poll",
             Self::NetPeerAddr => "Net.peer_addr",
             Self::ProcCollect => "Proc.collect",
             Self::ProcCollectPipeline => "Proc.collect_pipeline",
@@ -170,6 +172,7 @@ pub const OP_NET_RECV: CapOp = CapOp::NetRecv;
 pub const OP_NET_SEND: CapOp = CapOp::NetSend;
 pub const OP_NET_CLOSE: CapOp = CapOp::NetClose;
 pub const OP_NET_LOCAL_ADDR: CapOp = CapOp::NetLocalAddr;
+pub const OP_NET_POLL: CapOp = CapOp::NetPoll;
 pub const OP_NET_PEER_ADDR: CapOp = CapOp::NetPeerAddr;
 pub const OP_PROC_COLLECT: CapOp = CapOp::ProcCollect;
 pub const OP_PROC_COLLECT_PIPELINE: CapOp = CapOp::ProcCollectPipeline;
@@ -204,6 +207,7 @@ pub const ALL_CAP_OPS: &[CapOp] = &[
     OP_NET_SEND,
     OP_NET_CLOSE,
     OP_NET_LOCAL_ADDR,
+    OP_NET_POLL,
     OP_NET_PEER_ADDR,
     OP_PROC_COLLECT,
     OP_PROC_COLLECT_PIPELINE,

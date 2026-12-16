@@ -1,6 +1,6 @@
 [package]
 name = "prism"
-version = "0.26.0"
+version = "0.27.0"
 authors = ["Stephen Diehl <stephen.m.diehl@gmail.com>"]
 categories = ["compilers"]
 default-run = "prism"
@@ -40,7 +40,7 @@ wasm-bindgen = { version = "0.2", optional = true }
 # Unix advisory file locking (`flock`) for the on-disk store index. Only pulled
 # for unix targets; the wasm build has no filesystem and uses a no-op fallback.
 [target.'cfg(unix)'.dependencies]
-rustix = { version = "1", features = ["fs"] }
+rustix = { version = "1", features = ["fs", "event"] }
 
 # The wasm interpreter cannot FFI into the vendored C libm (no C toolchain in that
 # build), so it falls back to the pure-Rust `libm` crate for transcendentals. This
@@ -196,7 +196,7 @@ exclude = ["tools/prismup"]
 resolver = "2"
 
 [workspace.package]
-version = "0.26.0"
+version = "0.27.0"
 authors = ["Stephen Diehl <stephen.m.diehl@gmail.com>"]
 edition = "2021"
 license = "MIT"

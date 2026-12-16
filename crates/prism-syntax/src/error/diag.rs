@@ -811,10 +811,16 @@ pub enum ErrKind {
     OnceUsedMoreThanOnce { fn_name: String, param: String },
     #[error("a `@ portable` closure cannot capture `{subject}`: only top-level functions, constructors, portable-typed parameters, and `let`s whose value has a portable type may be captured, so the closure can move to a fresh runtime")]
     PortableCapturesNonportable { subject: String },
-    #[error("`{token}` is marked `@ noescape` and escapes the closure passed to `{callee}`: a scoped value may be used inside the closure but not returned, embedded in returned data, aliased, or captured by another closure")]
-    NoescapeTokenEscapes { token: String, callee: String },
-    #[error("the `@ noescape` parameter of `{callee}` needs a closure literal or a top-level function, so the no-escape promise can be checked")]
-    NoescapeUncheckable { callee: String },
+    #[error(
+        "cannot keep `{token}` inside the `@ noescape` callback to `{callee}` because {reason}"
+    )]
+    NoescapeTokenEscapes {
+        token: String,
+        callee: String,
+        reason: String,
+    },
+    #[error("cannot verify the `@ noescape` callback of `{callee}` because {reason}")]
+    NoescapeUncheckable { callee: String, reason: String },
     // Usage-claim rejections. One variant (and one stable code) per failing
     // rule of the claim drives (allocation budget, linearity, bounded stack),
     // shared by the `fip`/`fbip` keywords and the standalone row claims:
@@ -1633,8 +1639,12 @@ mod tests {
             CoeffectUsageRowMisplaced { row },
             OnceUsedMoreThanOnce { fn_name, param },
             PortableCapturesNonportable { subject },
-            NoescapeTokenEscapes { token, callee },
-            NoescapeUncheckable { callee },
+            NoescapeTokenEscapes {
+                token,
+                callee,
+                reason
+            },
+            NoescapeUncheckable { callee, reason },
             ClaimAllocBudgetExceeded {
                 claim,
                 name,

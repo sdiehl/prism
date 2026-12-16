@@ -20,6 +20,8 @@ mod simplify;
 pub mod specialize;
 mod specialize_support;
 pub mod summary;
+mod suspension;
+pub use suspension::explain_suspension;
 pub(crate) mod traverse;
 pub mod verify;
 pub mod violation;
@@ -736,6 +738,32 @@ pub struct TypedHandleOp {
 }
 
 impl TypedHandleOp {
+    // A direct resume continues the handled body, already visited by the
+    // operation probe. Follow only pure administrative bindings, respecting
+    // shadowing. Any other computation must be inspected for its own effects.
+    fn only_resumes(&self) -> bool {
+        let mut aliases = BTreeSet::from([self.resume().name()]);
+        let mut tail = self.body();
+        while let TypedCompKind::Bind(head, binder, rest) = tail.kind() {
+            let TypedCompKind::Return(value) = head.kind() else {
+                return false;
+            };
+            if matches!(value.kind(), TypedValueKind::Var { name, .. } if aliases.contains(name)) {
+                aliases.insert(binder.name());
+            } else {
+                aliases.remove(&binder.name());
+            }
+            tail = rest;
+        }
+        let TypedCompKind::App { callee, .. } = tail.kind() else {
+            return false;
+        };
+        let TypedCompKind::Force(value) = callee.kind() else {
+            return false;
+        };
+        matches!(value.kind(), TypedValueKind::Var { name, .. } if aliases.contains(name))
+    }
+
     /// The handled operation name.
     #[must_use]
     pub const fn name(&self) -> Sym {
@@ -896,6 +924,64 @@ impl TypedComp {
     #[must_use]
     pub const fn new(sig: CompSig, kind: TypedCompKind) -> Self {
         Self { sig, kind }
+    }
+
+    // A missing arm is harmless only when the operation cannot reach this
+    // handler. Inspect executed computations, never latent closure bodies.
+    // At opaque boundaries the row is the entire contract.
+    fn excludes_operation(&self, effect: Sym, operation: Sym) -> bool {
+        // A structural visit cannot give the handled body a different
+        // interception depth from its clauses. Keep that depth per edge.
+        let mut pending = vec![(self, 0usize)];
+        while let Some((term, depth)) = pending.pop() {
+            match term.kind() {
+                TypedCompKind::Bind(a, _, b) | TypedCompKind::If(_, a, b) => {
+                    pending.extend([(a.as_ref(), depth), (b.as_ref(), depth)]);
+                }
+                TypedCompKind::Case(_, branches) => {
+                    pending.extend(branches.iter().map(|(_, b)| (b, depth)));
+                }
+                TypedCompKind::Do {
+                    operation: performed,
+                    ..
+                } => {
+                    if *performed == operation && depth == 0 {
+                        return false;
+                    }
+                }
+                TypedCompKind::Handle {
+                    body,
+                    ops,
+                    return_body,
+                    finally_body,
+                    ..
+                } => {
+                    let intercepted = ops.arms().iter().any(|arm| arm.name() == operation);
+                    pending.push((body, depth + usize::from(intercepted)));
+                    for arm in ops.arms() {
+                        if !arm.only_resumes() {
+                            pending.push((arm.body(), depth));
+                        }
+                    }
+                    for clause in [return_body, finally_body].into_iter().flatten() {
+                        pending.push((clause, depth));
+                    }
+                }
+                TypedCompKind::Mask(operations, body) => {
+                    let skips = usize::from(operations.contains(&operation));
+                    pending.push((body, depth.saturating_sub(skips)));
+                }
+                TypedCompKind::Return(_) | TypedCompKind::Lam(..) => {}
+                _ => {
+                    let row = term.sig().effects();
+                    if row.tail() != &EffRow::Empty || row.labels().iter().any(|l| l.name == effect)
+                    {
+                        return false;
+                    }
+                }
+            }
+        }
+        true
     }
 
     fn erase(self) -> Comp {

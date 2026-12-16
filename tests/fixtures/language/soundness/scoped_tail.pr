@@ -1,0 +1,21 @@
+type Builder = MkBuilder(Int)
+
+fn with_builder(n, body : (Builder @ noescape) -> Int ! {IO}) =
+  handle body(MkBuilder(n)) with
+    return x => x
+    finally => println("close")
+
+fn finish(offset, b : Builder) =
+  match b of
+    MkBuilder(n) =>
+      println("use")
+      n + offset
+
+fn consume(offset, b) =
+  let saved = id(b)
+  finish(offset, saved)
+
+fn main() =
+  let scoped = with_builder(40)
+  let callback = consume(2)
+  println(scoped(callback))

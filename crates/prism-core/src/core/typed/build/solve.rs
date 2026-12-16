@@ -2,7 +2,10 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use crate::types::coeffect::CoeffectFact;
+use crate::types::variance::{Variance, Variances};
 use prism_common::sym::Sym;
+use std::sync::Arc;
 
 use crate::types::ty::{EffRow, Label};
 use crate::types::Type;
@@ -16,6 +19,7 @@ use super::env::lower_value_type;
 
 #[derive(Clone, Default)]
 pub(super) struct Solver {
+    variances: Option<Arc<Variances>>,
     next: u32,
     pub(super) core: BTreeMap<u32, CoreType>,
     pub(super) types: BTreeMap<u32, Type>,
@@ -28,6 +32,13 @@ pub(super) struct Solver {
 }
 
 impl Solver {
+    pub(super) fn with_variances(variances: Option<Arc<Variances>>) -> Self {
+        Self {
+            variances,
+            ..Self::default()
+        }
+    }
+
     pub(super) const fn fresh_core(&mut self) -> CoreType {
         let id = self.bump();
         CoreType::Source(Type::Exist(id))
@@ -347,7 +358,9 @@ impl Solver {
             (CoreType::Source(Type::Exist(_)), _) | (_, CoreType::Source(Type::Exist(_))) => {
                 self.unify_core(&actual, &expected)
             }
-            (CoreType::Source(a), CoreType::Source(b)) => self.unify_type(a, b),
+            (CoreType::Source(a), CoreType::Source(b)) => {
+                self.relate_type(a, b, Variance::Covariant)
+            }
             (CoreType::Thunk(a), CoreType::Thunk(b)) => self.subsume_sig(a, b),
             (CoreType::Function(a), CoreType::Function(b)) => self.subsume_fn_sig(a, b),
             (CoreType::Ref(a), CoreType::Ref(b))
@@ -482,6 +495,15 @@ impl Solver {
     }
 
     pub(super) fn unify_type(&mut self, left: &Type, right: &Type) -> Result<(), SolveError> {
+        self.relate_type(left, right, Variance::Invariant)
+    }
+
+    fn relate_type(
+        &mut self,
+        left: &Type,
+        right: &Type,
+        direction: Variance,
+    ) -> Result<(), SolveError> {
         let left = self.resolve_type(left);
         let right = self.resolve_type(right);
         if left == right {
@@ -522,14 +544,23 @@ impl Solver {
             }
             (Type::Fun(ap, ae, ar), Type::Fun(bp, be, br)) if ap.len() == bp.len() => {
                 for (a, b) in ap.iter().zip(bp) {
-                    self.unify_type(a, b)?;
+                    self.relate_type(b, a, direction)?;
                 }
                 self.unify_row(ae, be)?;
-                self.unify_type(ar, br)
+                self.relate_type(ar, br, direction)
             }
             (Type::Con(an, aa), Type::Con(bn, ba)) if an == bn && aa.len() == ba.len() => {
-                for (a, b) in aa.iter().zip(ba) {
-                    self.unify_type(a, b)?;
+                for (i, (a, b)) in aa.iter().zip(ba).enumerate() {
+                    let signs = self
+                        .variances
+                        .as_ref()
+                        .and_then(|m| m.get(an))
+                        .map(Vec::as_slice);
+                    match direction.compose(Variance::at(*an, signs, i)) {
+                        Variance::Covariant => self.relate_type(a, b, direction)?,
+                        Variance::Contravariant => self.relate_type(b, a, direction)?,
+                        _ => self.unify_type(a, b)?,
+                    }
                 }
                 Ok(())
             }
@@ -541,7 +572,7 @@ impl Solver {
                 if a.len() == b.len() =>
             {
                 for (a, b) in a.iter().zip(b) {
-                    self.unify_type(a, b)?;
+                    self.relate_type(a, b, direction)?;
                 }
                 Ok(())
             }
@@ -553,13 +584,27 @@ impl Solver {
                             right: *bn,
                         });
                     }
-                    self.unify_type(a, b)?;
+                    self.relate_type(a, b, direction)?;
                 }
                 Ok(())
             }
-            (Type::OrNull(a), Type::OrNull(b)) => self.unify_type(a, b),
+            (Type::OrNull(a), Type::OrNull(b)) => self.relate_type(a, b, direction),
             (Type::Row(a), Type::Row(b)) => self.unify_row(a, b),
-            (Type::Coeffect(a, ar), Type::Coeffect(b, br)) if ar == br => self.unify_type(a, b),
+            (Type::Coeffect(a, ar), Type::Coeffect(b, br)) if ar == br => {
+                self.relate_type(a, b, direction)
+            }
+            (_, Type::Coeffect(b, row))
+                if direction == Variance::Covariant && row.is_multiplicity_only() =>
+            {
+                self.relate_type(&left, b, direction)
+            }
+            (Type::Coeffect(a, row), _)
+                if direction == Variance::Covariant
+                    && row.is_multiplicity_only()
+                    && row.multiplicity() != Some(CoeffectFact::Once) =>
+            {
+                self.relate_type(a, &right, direction)
+            }
             _ => Err(SolveError::Source {
                 operands: Box::new((left.clone(), right.clone())),
             }),

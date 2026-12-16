@@ -1,5 +1,10 @@
+use crate::types::properties::{
+    declaration_groups, requests_portability, Evidence, Properties, PORTABLE_DERIVE,
+};
 pub(super) use crate::types::sig::{convert_data, convert_data_rp, parse_sig, wrap_forall};
+use crate::types::variance::{occurrences, Variance, Variances};
 pub(super) use crate::types::{collect_row_vars, for_each_row_tail};
+use prism_common::fixpoint::stabilize;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Deref;
 
@@ -1298,6 +1303,7 @@ pub(super) fn build_data(
     data.insert(
         ARRAY.to_string(),
         DataInfo {
+            evidence: Evidence::conservative(1),
             params: vec![TypeParameter {
                 name: "a".to_string(),
                 kind: Kind::Type,
@@ -1313,6 +1319,7 @@ pub(super) fn build_data(
     data.insert(
         BUF.to_string(),
         DataInfo {
+            evidence: Evidence::conservative(0),
             params: vec![],
             ctors: vec![],
             repr: NominalRepr::BoxedCell,
@@ -1325,6 +1332,7 @@ pub(super) fn build_data(
     data.insert(
         FLOAT_BUF.to_string(),
         DataInfo {
+            evidence: Evidence::conservative(0),
             params: vec![],
             ctors: vec![],
             repr: NominalRepr::BoxedCell,
@@ -1335,6 +1343,7 @@ pub(super) fn build_data(
     data.insert(
         INT_BUF.to_string(),
         DataInfo {
+            evidence: Evidence::conservative(0),
             params: vec![],
             ctors: vec![],
             repr: NominalRepr::BoxedCell,
@@ -1352,6 +1361,7 @@ pub(super) fn build_data(
         data.insert(
             name.to_string(),
             DataInfo {
+                evidence: Evidence::conservative(0),
                 params: vec![],
                 ctors: vec![],
                 repr: NominalRepr::Vec128,
@@ -1373,6 +1383,7 @@ pub(super) fn build_data(
         data.insert(
             dd.name.clone(),
             DataInfo {
+                evidence: Evidence::conservative(dd.params.len()),
                 params: dd
                     .params
                     .iter()
@@ -1424,6 +1435,20 @@ pub(super) fn build_data(
                 .iter()
                 .map(|t| saturate_field(convert_data_rp(t, &row_params), &data))
                 .collect();
+            let mut field_rows = BTreeSet::new();
+            for arg in &args {
+                arg.free_row_vars(&mut field_rows);
+            }
+            if let Some(row) = field_rows.difference(&row_params).next() {
+                return Err(ErrKind::UnknownEffect {
+                    name: row.to_string(),
+                }
+                .at(dd.span)
+                .with_help(format!(
+                    "declare `{row} : Row` as a parameter of `{}`",
+                    dd.name
+                )));
+            }
             let fields: Vec<Sym> = c
                 .fields
                 .as_ref()
@@ -1446,6 +1471,61 @@ pub(super) fn build_data(
                 Type::fun(args, result)
             };
             env.insert(Sym::from(&c.name), wrap_scheme(&dd.params, &kinds, body));
+        }
+    }
+    let (decls, groups) = declaration_groups(prog);
+    let props = Properties::solve(
+        &prog.opaques,
+        &decls,
+        &groups,
+        ambient
+            .iter()
+            .map(|(n, d)| (n.as_str(), d.param_names(), &d.evidence)),
+    );
+    let mut signs: Variances = ambient
+        .iter()
+        .map(|(n, d)| (Sym::from(n), d.evidence.variance.clone()))
+        .collect();
+    for d in &decls {
+        if requests_portability(d) && !props.certifies(&d.name) {
+            return Err(ErrKind::NotDerivable {
+                class: PORTABLE_DERIVE.to_string(),
+                ty: d.name.clone(),
+            }
+            .at(d.span)
+            .with_help(
+                "all stored fields must support portable capture and suspension encoding"
+                    .to_owned(),
+            ));
+        }
+        signs.insert(Sym::from(&d.name), vec![Variance::Unused; d.params.len()]);
+    }
+    for group in groups {
+        stabilize((), |()| {
+            let mut changed = false;
+            for &i in &group {
+                let d = decls[i];
+                let name = Sym::from(&d.name);
+                for (j, p) in data[&d.name].params.iter().enumerate() {
+                    let fields = d.ctors.iter().flat_map(|c| &ctors[&c.name].args);
+                    let v = occurrences(fields, Sym::from(&p.name), &p.kind, &signs);
+                    let slot = &mut signs.get_mut(&name).expect("declared type")[j];
+                    let next = slot.join(v);
+                    changed |= *slot != next;
+                    *slot = next;
+                }
+            }
+            changed
+        });
+        for i in group {
+            let name = &decls[i].name;
+            let vs = signs.get_mut(&Sym::from(name)).expect("declared type");
+            for v in &mut *vs {
+                if *v == Variance::Unused {
+                    *v = Variance::Invariant;
+                }
+            }
+            data.get_mut(name).expect("declared type").evidence = props.evidence(name, vs.clone());
         }
     }
     let mut eff_ops: BTreeMap<String, EffOpInfo> = BTreeMap::new();
@@ -1667,6 +1747,7 @@ mod tests {
                 | "prim_net_send"
                 | "prim_net_close"
                 | "prim_net_local_addr"
+                | "prim_net_poll"
                 | "prim_net_peer_addr"
                 | "prim_kont_encode"
                 | "prim_kont_resume"

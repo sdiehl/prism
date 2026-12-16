@@ -77,20 +77,7 @@ impl Threader<'_> {
             // Re-associate a let-bound compound computation so its inner
             // operations surface as flat producing binds.
             TypedCompKind::Bind(m, x, n) if matches!(m.kind(), TypedCompKind::Bind(..)) => {
-                let TypedCompKind::Bind(a, y, b) = m.kind() else {
-                    unreachable!("guarded above")
-                };
-                let flat = TypedComp::new(
-                    c.sig().clone(),
-                    TypedCompKind::Bind(
-                        a.clone(),
-                        y.clone(),
-                        Box::new(TypedComp::new(
-                            c.sig().clone(),
-                            TypedCompKind::Bind(b.clone(), x.clone(), n.clone()),
-                        )),
-                    ),
-                );
+                let flat = Self::associate_bind(c, m, x, n)?;
                 self.thread_val(&flat, evs, loc, early)?
             }
             // A bind whose head performs an operation. A head that can abort
@@ -376,7 +363,7 @@ impl Threader<'_> {
         // this site hands the payload on rather than unwrapping it. Another
         // handler's clause leaving through that abort steps the operation
         // everywhere, but a clause here that stays answers the step itself.
-        let resumed: Vec<Sym> = if self.plan.widen && abort_arm.is_none() {
+        let resumed: Vec<Sym> = if abort_arm.is_none() {
             clauses
                 .arms()
                 .iter()
@@ -406,10 +393,7 @@ impl Threader<'_> {
         // An abort this handle does not answer stays live in its body: the
         // handle discharges the operations it names and hands the payload on,
         // so the body still steps and the answer re-raises what it carries.
-        let inherited = self
-            .abort
-            .clone()
-            .filter(|(op, _)| self.plan.widen && !own.contains(op));
+        let inherited = self.abort.clone().filter(|(op, _)| !own.contains(op));
         // A resumed operation's step carries the payload live here, where an
         // abort is inherited; otherwise the one its own abort names, which is
         // this handle's answer.
@@ -604,7 +588,7 @@ impl Threader<'_> {
         if !passes_return(
             return_binder.as_ref().map(TypedBinder::name),
             erased_return.as_ref(),
-            self.plan.widen && unit_source(return_binder.as_ref()),
+            unit_source(return_binder.as_ref()),
         ) {
             return self.bail(format!(
                 "a forwarder of `{}` whose return clause does not pass its value on",
@@ -669,12 +653,6 @@ impl Threader<'_> {
         // scope's step, so it threads early and every perform site of the
         // operation guards, exactly as a perform site of the abort does.
         let aborts = self.can_abort(&stripped, loc);
-        if aborts && !self.plan.widen {
-            return self.bail(format!(
-                "a clause of `{}` whose body aborts",
-                clause.name().as_str()
-            ));
-        }
         let body = if produces(&stripped, loc, &outer_ops, self.latent, self.flow) || aborts {
             self.thread_val(&stripped, outer, loc, aborts)?
         } else {
@@ -840,29 +818,28 @@ impl Threader<'_> {
         else {
             return false;
         };
-        self.plan.widen
-            && self.abort.as_ref().is_some_and(|(abort, _)| {
-                if return_body.as_ref().is_some_and(|ret| {
-                    let ops = self.escaping_row(ret, self.plan.raising(*abort));
-                    produces(ret, loc, &ops, self.latent, self.flow)
-                }) {
-                    return true;
-                }
-                let escaping: BTreeSet<Sym> = self
-                    .plan
-                    .raising(*abort)
-                    .into_iter()
-                    .filter(|op| {
-                        clauses
-                            .arms()
-                            .iter()
-                            .find(|arm| arm.name() == *op)
-                            .is_none_or(|arm| self.clause_leaves(arm, loc))
-                    })
-                    .collect();
-                let escaping = self.escaping_row(body, escaping);
-                !escaping.is_empty() && produces(body, loc, &escaping, self.latent, self.flow)
-            })
+        self.abort.as_ref().is_some_and(|(abort, _)| {
+            if return_body.as_ref().is_some_and(|ret| {
+                let ops = self.escaping_row(ret, self.plan.raising(*abort));
+                produces(ret, loc, &ops, self.latent, self.flow)
+            }) {
+                return true;
+            }
+            let escaping: BTreeSet<Sym> = self
+                .plan
+                .raising(*abort)
+                .into_iter()
+                .filter(|op| {
+                    clauses
+                        .arms()
+                        .iter()
+                        .find(|arm| arm.name() == *op)
+                        .is_none_or(|arm| self.clause_leaves(arm, loc))
+                })
+                .collect();
+            let escaping = self.escaping_row(body, escaping);
+            !escaping.is_empty() && produces(body, loc, &escaping, self.latent, self.flow)
+        })
     }
 
     /// Whether a clause's body leaves through the abort live here. Its resume
@@ -1093,11 +1070,7 @@ impl Threader<'_> {
             let canonical = if let Some(canonical) = evs.get(&clause.name()).copied() {
                 canonical
             } else {
-                let id = self
-                    .plan
-                    .widen
-                    .then(|| self.ids.id(clause.name()))
-                    .flatten();
+                let id = self.ids.id(clause.name());
                 let Some(name) = id.map(|id| Sym::from(prism_syntax::names::ev(id))) else {
                     return self.bail(format!(
                         "a handle of `{}`, for which this scope holds no evidence",

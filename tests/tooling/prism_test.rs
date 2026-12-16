@@ -8,7 +8,9 @@
 //! manifests, and both project and single-file invocation.
 
 use prism::DumpPhase;
+use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
+use std::process::Command;
 
 use prism::cli::test::TestOptions;
 use prism::testing::{
@@ -945,4 +947,70 @@ fn junit_report_projects_the_results() {
     ] {
         assert!(xml.contains(needle), "junit missing {needle}: {xml}");
     }
+}
+
+fn property_cli(flags: &[&str]) -> String {
+    let output = Command::new(env!("CARGO_BIN_EXE_prism"))
+        .arg("test")
+        .arg(case("shrinking.pr"))
+        .args(flags)
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    String::from_utf8(output.stdout).unwrap()
+}
+
+#[test]
+fn property_replay_matches_the_entire_failure_event() {
+    let original = property_cli(&["--format", "json"]);
+    let event = original
+        .lines()
+        .map(|s| serde_json::from_str::<Value>(s).unwrap())
+        .find(|e| e["event"] == "test_failed")
+        .unwrap();
+    assert_eq!(
+        event["property"],
+        json!({
+            "original":"[2, -5, -2, 0]", "shrunk":"[-1, 0]",
+            "iteration":3, "size":4, "seed":2_463_534_242_u64,
+            "case_seed":579_164_552_674_403_098_u64, "path":"1.4",
+            "shrinks":2, "attempts":11, "exhausted": false
+        })
+    );
+    let replay = property_cli(&[
+        "shrinking::reverse_identity",
+        "--exact",
+        "--format",
+        "json",
+        "--seed",
+        "2463534242",
+        "--case",
+        "3",
+        "--shrink-path",
+        "1.4",
+    ]);
+    assert_eq!(original, replay);
+    let human = property_cli(&[]);
+    assert!(human.contains("Shrunk: [-1, 0]"));
+    assert!(human.contains("--exact --seed 2463534242 --case 3 --shrink-path 1.4"));
+    let stale = property_cli(&["--seed", "2463534242", "--case", "3", "--shrink-path", "1"]);
+    assert!(stale.contains("shrink path changed"), "{stale}");
+    let high = property_cli(&["--seed", "18446744073709551615"]);
+    assert!(high.contains("Seed: 18446744073709551615"), "{high}");
+}
+
+#[test]
+fn property_search_and_execution_are_bounded() {
+    let results = run_results(Some(&case("shrink_laws.pr")), &opts(), &Config::default()).unwrap();
+    assert!(!results.is_empty());
+    for r in results {
+        assert_eq!(r.status, TestStatus::Passed, "{r:?}");
+    }
+    let flags = ["--max-steps", "100"];
+    let fault = property_cli(&flags);
+    assert!(
+        fault.contains("FAULT") && fault.contains("100 interpreter steps"),
+        "{fault}"
+    );
+    assert_eq!(fault, property_cli(&flags));
 }

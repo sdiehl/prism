@@ -13,6 +13,7 @@ use crate::error::{ErrKind, TypeError};
 use crate::names::{self, dict_ctor, module_of};
 use crate::sym::Sym;
 use crate::syntax::ast::{self, Core, NodeId, Program};
+use crate::types::properties::Evidence;
 use crate::types::ty::{EffRow, Kind, Type};
 use crate::types::{EQ_CLASS, ORD_CLASS, SHOW_CLASS};
 
@@ -592,6 +593,7 @@ pub(super) fn build_classes(
         data.insert(
             dname.clone(),
             DataInfo {
+                evidence: Evidence::conservative(1),
                 params: vec![TypeParameter {
                     name: c.param.clone(),
                     kind: Kind::Type,

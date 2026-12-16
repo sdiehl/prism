@@ -11,18 +11,18 @@ use crate::lineage::provenance::{
     CapOp, EventValue, OP_CLOCK_MONO_NOW, OP_CLOCK_WALL_NOW, OP_ENTROPY_READ, OP_ENV_ARG,
     OP_ENV_ARGS_COUNT, OP_ENV_GETENV, OP_FS_APPEND_FILE, OP_FS_FILE_EXISTS, OP_FS_READ_FILE,
     OP_FS_READ_FILE_BYTES, OP_FS_REMOVE_FILE, OP_FS_WRITE_BYTES, OP_FS_WRITE_FILE, OP_NET_ACCEPT,
-    OP_NET_CLOSE, OP_NET_CONNECT, OP_NET_LISTEN, OP_NET_LOCAL_ADDR, OP_NET_PEER_ADDR, OP_NET_RECV,
-    OP_NET_SEND, OP_PROCESS_SYSTEM,
+    OP_NET_CLOSE, OP_NET_CONNECT, OP_NET_LISTEN, OP_NET_LOCAL_ADDR, OP_NET_PEER_ADDR, OP_NET_POLL,
+    OP_NET_RECV, OP_NET_SEND, OP_PROCESS_SYSTEM,
 };
 
 use super::Rv;
 
 /// One recorded observation on a program's execution: the result of a
-/// capability read (an integer, a string, or a boolean) or an output boundary.
+/// capability read, a network exchange or an output boundary.
 ///
 /// This is the in-memory form of a `.replay` frame; the string codec that makes
 /// it durable lives in `crate::debug::trace`, mirroring `Replay.pr`'s tags
-/// (I/S/B/O). A whole run's trace is the ordered list of these observations, and
+/// (I/S/B/O/N). A whole run's trace is the ordered list of these observations, and
 /// determinism makes the list a complete, replayable record of the run.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Obs {
@@ -30,6 +30,7 @@ pub enum Obs {
     Str(String),
     Bool(bool),
     Out,
+    Net(String),
 }
 
 /// How the interpreter's capability I/O is governed for one run.
@@ -161,6 +162,7 @@ pub(super) const fn obs_label(frame: &Obs) -> &'static str {
         Obs::Str(_) => "a string read",
         Obs::Bool(_) => "a boolean read",
         Obs::Out => "an output",
+        Obs::Net(_) => "a network observation",
     }
 }
 
@@ -218,13 +220,7 @@ pub(super) const fn write_obs(b: Builtin) -> Option<CapOp> {
     }
 }
 
-// The provenance operation label a stream-socket builtin emits, or `None` for a
-// builtin that touches no socket. Like a write, a socket operation is an output
-// observation and never a `.replay` tape frame: a read cannot be answered from a
-// trace without the peer that produced it, so `Net` stays out of the replayable
-// capability set and a durable function performing it is rejected by the row
-// check rather than reaching a live socket on resume. Recording it anyway is what
-// lets a later transport handler consume the frames without a protocol break.
+// Network frames use the same operation identities as provenance.
 pub(super) const fn net_obs(b: Builtin) -> Option<CapOp> {
     match b {
         Builtin::NetListen => Some(OP_NET_LISTEN),
@@ -234,6 +230,7 @@ pub(super) const fn net_obs(b: Builtin) -> Option<CapOp> {
         Builtin::NetSend => Some(OP_NET_SEND),
         Builtin::NetClose => Some(OP_NET_CLOSE),
         Builtin::NetLocalAddr => Some(OP_NET_LOCAL_ADDR),
+        Builtin::NetPoll => Some(OP_NET_POLL),
         Builtin::NetPeerAddr => Some(OP_NET_PEER_ADDR),
         _ => None,
     }

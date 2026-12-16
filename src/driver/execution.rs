@@ -17,7 +17,7 @@ use crate::debug::{run_repl, trace};
 use crate::error::Error;
 use crate::eval::kont::{decode_kont, encode_kont};
 use crate::eval::{
-    globals, resume_kont, resume_kont_observed, run, run_io_with_args,
+    globals, resume_kont, resume_kont_observed, run, run_io_limited,
     run_observed_lowered_with_args, run_observed_with_args, run_ruler, run_suspending_at_cut,
     run_suspending_in, run_suspending_ruled, run_traced, run_traced_with_args, Checkpoint,
     CutPredicate, Run, StepMark, Tape,
@@ -178,7 +178,15 @@ pub fn interpret_io_on_with_args(
     cfg: &Config,
     args: Vec<String>,
 ) -> Result<Run, Error> {
-    interpret_io_on_with_args_policy(src, roots, out_sink, input, cfg, args, false)
+    interpret_io_on_with_args_policy(
+        src,
+        roots,
+        out_sink,
+        input,
+        cfg,
+        args,
+        IoPolicy::Checked(None),
+    )
 }
 
 /// Streaming interpreter entry point with typed-hole deferral enabled.
@@ -193,22 +201,27 @@ pub fn interpret_io_on_with_args_deferred_holes(
     cfg: &Config,
     args: Vec<String>,
 ) -> Result<Run, Error> {
-    interpret_io_on_with_args_policy(src, roots, out_sink, input, cfg, args, true)
+    interpret_io_on_with_args_policy(src, roots, out_sink, input, cfg, args, IoPolicy::DeferHoles)
 }
 
-fn interpret_io_on_with_args_policy(
+#[derive(Clone, Copy)]
+pub(crate) enum IoPolicy {
+    Checked(Option<usize>),
+    DeferHoles,
+}
+
+pub(crate) fn interpret_io_on_with_args_policy(
     src: &str,
     roots: &[Root],
     out_sink: &mut dyn Write,
     input: &mut dyn BufRead,
     cfg: &Config,
     args: Vec<String>,
-    defer_holes: bool,
+    policy: IoPolicy,
 ) -> Result<Run, Error> {
-    let core = if defer_holes {
-        prepared_core_deferred_holes(src, roots, cfg)?
-    } else {
-        prepared_core(src, roots, cfg)?
+    let (core, budget) = match policy {
+        IoPolicy::Checked(budget) => (prepared_core(src, roots, cfg)?, budget),
+        IoPolicy::DeferHoles => (prepared_core_deferred_holes(src, roots, cfg)?, None),
     };
     let identity = identity_of(src, roots, cfg);
     timing::timed_res(
@@ -216,7 +229,7 @@ fn interpret_io_on_with_args_policy(
         timing::Phase::Eval,
         "",
         || {
-            run_io_with_args(&core, out_sink, input, args, Some(&identity))
+            run_io_limited(&core, out_sink, input, args, Some(&identity), budget)
                 .map_err(Error::RuntimeEvaluation)
         },
         |_| timing::RowExtras::default(),

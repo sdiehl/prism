@@ -54,14 +54,14 @@ docker run ghcr.io/sdiehl/prism --version
 
 # Debian / Ubuntu (LLVM repository, then package)
 curl -fsSL https://apt.llvm.org/llvm.sh | sudo bash -s 22
-curl -fLO https://github.com/sdiehl/prism/releases/download/v0.26.0/prism_0.26.0_amd64.deb && sudo apt install ./prism_0.26.0_amd64.deb
+curl -fLO https://github.com/sdiehl/prism/releases/download/v0.27.0/prism_0.27.0_amd64.deb && sudo apt install ./prism_0.27.0_amd64.deb
 
 # Fedora / RHEL
-sudo dnf install https://github.com/sdiehl/prism/releases/download/v0.26.0/prism-0.26.0-1.x86_64.rpm
+sudo dnf install https://github.com/sdiehl/prism/releases/download/v0.27.0/prism-0.27.0-1.x86_64.rpm
 
 # Arch (prebuilt package or local PKGBUILD)
-sudo pacman -U https://github.com/sdiehl/prism/releases/download/v0.26.0/prism-0.26.0-1-x86_64.pkg.tar.zst
-curl -fLO https://github.com/sdiehl/prism/releases/download/v0.26.0/PKGBUILD && makepkg -si
+sudo pacman -U https://github.com/sdiehl/prism/releases/download/v0.27.0/prism-0.27.0-1-x86_64.pkg.tar.zst
+curl -fLO https://github.com/sdiehl/prism/releases/download/v0.27.0/PKGBUILD && makepkg -si
 ```
 
 ### From Source
@@ -95,6 +95,9 @@ prism build --watch --verbose        # rebuild on edits, show unit/Merkle impact
 prism clean                          # remove the project's target/ directory
 prism check                          # type check the enclosing project
 prism check program.pr               # type check one source file
+prism config check service.pr        # validate config() without evaluating it
+prism config eval service.pr         # write the stable Wire frame to stdout
+prism config eval service.pr:staging --format json  # emit staging() as JSON
 prism pkg init                       # create a new package interactively
 prism fmt program.pr                 # format source
 prism dump core program.pr           # inspect one phase (`prism dump --help` lists every phase)

@@ -302,7 +302,7 @@ fn layers_of_augmented(
 // The layers of an elaborated program. The one computation behind the
 // whole-program root, the standard-library fingerprint, and the code index, so
 // the three cannot drift on what a namespace contains.
-fn layers_of(
+pub(super) fn layers_of(
     program: &Program<CorePhase>,
     checked: &Checked,
     core: &ElaboratedCore,
@@ -751,7 +751,7 @@ pub struct PublicDef {
 /// renumbered casually (a change reseats every interface digest). `v4` is simply
 /// the current format; there is no legacy reader, a non-`v4` document is rejected
 /// outright in `validate`.
-pub const MODULE_INTERFACE_FORMAT: FormatTag = FormatTag::new("prism-module-interface-v4");
+pub const MODULE_INTERFACE_FORMAT: FormatTag = FormatTag::new("prism-module-interface-v5");
 
 /// One deterministic semantic row exported to an importing checker.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1004,7 +1004,7 @@ pub(crate) fn module_interface_from_checked(
         entries.push(interface_entry(kind, &name, digest.as_str()));
     }
     entries.extend(
-        super::interface::metadata_entries(entry, module_path, checked)
+        super::interface::metadata_entries(entry, module_path, checked, &program.opaques)
             .map_err(|error| Error::CodegenDump(error.to_string()))?,
     );
     let root_instances = entry

@@ -35,7 +35,7 @@ replay(trace, \(u) -> rng_rand()) == first
 
 ### `serialize`
 
-```prism,sig,h-45002049153d56c642e7268f2edba2ddd884e95214c9a3530016d6495331cb74
+```prism,sig,h-dc608e777ff882eb51ab794adff0dce83c8cd062c53abf08b92e22f569a38488
 serialize : (List(Replay@TraceEntry)) -> String
 ```
 
@@ -48,7 +48,7 @@ write_file("run.trace", serialize(trace))
 
 ### `deserialize`
 
-```prism,sig,h-b067cfff8ebdc1a0bfb71f0abf9381e41a49f4319a4d13bcb147fdcce58ac649
+```prism,sig,h-9b500839ba8a7de9538389eaf27ea8910615d771fb37fe788125e934ea7b8377
 deserialize : (String) -> List(Replay@TraceEntry)
 ```
 
@@ -66,7 +66,7 @@ I2:42S3:abc
 
 ### `durable`
 
-```prism,sig,h-914dd717405813273b7c4c9daa0815c55b0bf00ddcd733ec1a2d0e9539ab1bf8
+```prism,sig,h-bca56e05a3e8f39164a7d6a381637341b80d283dba62881cdc3c599c0ff0e690
 durable : forall e0 a. (String, (Unit) -> a ! {Console, Env, Fail, FileSystem, IO, Output, Random, e0}) -> a ! {Fail, IO, e0}
 ```
 

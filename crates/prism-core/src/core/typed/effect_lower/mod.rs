@@ -568,15 +568,7 @@ pub fn threaded_state_typed(
     // LoweredRepr in its output is legal by the output phase alone; no monadic
     // constructor universe is installed, because a pure state output emits none.
     erase_control::insert_step_constructors(&mut env);
-    let analysis = state::StateAnalysis::new(
-        &ops,
-        &latent,
-        &thunk_flow,
-        &env,
-        BTreeSet::new(),
-        true,
-        true,
-    );
+    let analysis = state::StateAnalysis::new(&ops, &latent, &thunk_flow, &env, BTreeSet::new());
     let Some(plan) = state::fold_uniform(&fns, &analysis, false) else {
         return Ok(None);
     };
@@ -639,8 +631,7 @@ fn lower_prepared_program(
     let (state_latent, state_flow) = discharged.as_ref().map_or((state_latent, state_flow), |d| {
         flow::deep_latent(&d.fns, &carriers)
     });
-    let state_analysis =
-        state::StateAnalysis::new(&ops, &state_latent, &state_flow, env, entry, true, true);
+    let state_analysis = state::StateAnalysis::new(&ops, &state_latent, &state_flow, env, entry);
 
     // Keep the same typed builder and operation identities when an evidence
     // parameter cannot cross a value boundary. Only construction can decline.
@@ -684,9 +675,12 @@ fn lower_prepared_program(
         result.cell_reason = reason;
         return Ok(result);
     }
-    Err(TypedCoreEffectLoweringFailure::Internal {
-        msg: state_analysis.take_decline(),
-    })
+    Err(state_analysis.declined().map_or_else(
+        || TypedCoreEffectLoweringFailure::Internal {
+            msg: "cells construction declined without identifying a shape".into(),
+        },
+        |shape| TypedCoreEffectLoweringFailure::Unsupported { shape },
+    ))
 }
 
 fn install_cell_runtime(

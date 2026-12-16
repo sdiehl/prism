@@ -925,20 +925,47 @@ impl<'a> Machine<'a> {
         Ok(())
     }
 
-    // Append one stream-socket event to the provenance stream, when armed. The
-    // frame is the operation's arguments in order, then the side its `Result`
-    // took, with that side's payload in the result slot (see `net_outcome`). It
-    // takes no tape frame and does not advance the observation count: the socket
-    // is the world, and a `Net` program is not replayable for the same reason a
-    // recorded conversation is not a conversation.
-    fn record_net_event(&mut self, op: CapOp, vals: &[Rv], out: &Rv) {
-        let Some(events) = &mut self.events else {
-            return;
+    // A replay consumes the complete operation before control can reach the
+    // socket table. Only the live and recording paths can invoke the host.
+    fn observe_net(&mut self, name: Builtin, op: CapOp, vals: &[Rv]) -> Result<Rv, String> {
+        if matches!(self.tape, Tape::Durable { .. }) {
+            return Err(format!(
+                "{}: durable execution cannot reopen a peer",
+                op.label()
+            ));
+        }
+        if self.budget_hit() {
+            self.halted = true;
+            return Ok(Rv::Unit);
+        }
+        let value = if matches!(self.tape, Tape::Replay { .. }) {
+            let (index, frame) = self.next_frame()?;
+            net::replay(op, vals, frame).map_err(|why| {
+                format!(
+                    "replay: trace does not match program at event {index} ({}): {why}",
+                    op.label()
+                )
+            })?
+        } else {
+            str_builtin(name, vals, &self.args)?
         };
-        let (ok, result) = net_outcome(out);
-        let mut args = event_args(vals);
-        args.push(EventValue::Bool(ok));
-        events.push(CapEvent { op, args, result });
+        if self.events.is_some() || matches!(self.tape, Tape::Record(_)) {
+            let (ok, result) = net_outcome(&value);
+            let mut args = event_args(vals);
+            args.push(EventValue::Bool(ok));
+            let event = CapEvent { op, args, result };
+            if let Tape::Record(frames) = &mut self.tape {
+                frames.push(net::frame(&event)?);
+            }
+            if let Some(events) = &mut self.events {
+                events.push(event);
+            }
+        }
+        if !matches!(self.tape, Tape::Live) {
+            self.observed += 1;
+        }
+        self.mark(op.label(), || value.show());
+        Ok(value)
     }
 
     fn record_output(&mut self, op: CapOp, text: String) {
@@ -1196,6 +1223,22 @@ impl<'a> Machine<'a> {
         Ok(())
     }
 
+    // Host entry adapter for a checked function with an existing value environment.
+    // Share the suspension clock without encoding or publishing a checkpoint.
+    pub(crate) fn bounded_call(
+        &mut self,
+        function: &CoreFn,
+        env: EnvMap,
+        budget: usize,
+    ) -> Result<Result<Rv, Vec<Sym>>, String> {
+        self.fn_name = function.name;
+        self.step_budget = Some(budget);
+        match self.run_loop(Vec::new(), State::Eval(lower(&function.body), Rc::new(env)))? {
+            Outcome::Done(value) => Ok(Ok(value)),
+            Outcome::Suspended { stack, .. } => Ok(Err(self.def_stack(&stack))),
+        }
+    }
+
     /// # Errors
     /// Fails with a runtime error message.
     pub fn eval(&mut self, c: &Comp) -> Result<Rv, String> {
@@ -1446,13 +1489,7 @@ impl<'a> Machine<'a> {
                     self.record_write_event(op, &vals, &v)?;
                     State::Ret(v)
                 } else if let Some(op) = net_obs(*name) {
-                    // The stream-socket boundary: perform the operation, then log
-                    // its frame. Like a write it takes no tape frame, but for a
-                    // stronger reason: the socket's other end is not in the trace,
-                    // so there is nothing a replay could serve the read from.
-                    let v = str_builtin(*name, &vals, &self.args)?;
-                    self.record_net_event(op, &vals, &v);
-                    State::Ret(v)
+                    State::Ret(self.observe_net(*name, op, &vals)?)
                 } else if let (Builtin::ProcCollect, [Rv::Buf(req)]) = (*name, vals.as_slice()) {
                     State::Ret(self.observe_proc(req, false)?)
                 } else if let (Builtin::ProcPipeline, [Rv::Buf(req)]) = (*name, vals.as_slice()) {
@@ -1950,13 +1987,29 @@ pub fn run_io_with_args<'a>(
     args: Vec<String>,
     identity: Option<Identity<'a>>,
 ) -> Result<Run, String> {
+    run_io_limited(core, out_sink, input, args, identity, None)
+}
+
+pub(crate) fn run_io_limited<'a>(
+    core: &Core,
+    out_sink: &'a mut dyn io::Write,
+    input: &'a mut dyn io::BufRead,
+    args: Vec<String>,
+    identity: Option<Identity<'a>>,
+    budget: Option<usize>,
+) -> Result<Run, String> {
     let g = globals(core);
     let main = g.get(&Sym::new(ENTRY_POINT)).ok_or(NO_MAIN_FUNCTION)?;
     let mut m = Machine::new_with_args(&g, out_sink, input, args);
     if let Some(identity) = identity {
         m.arm_mobility(identity);
     }
-    let value = m.comp(&Env::default(), &main.body)?;
+    let value = if let Some(steps) = budget {
+        m.bounded_call(main, EnvMap::default(), steps)?
+            .map_err(|_| format!("test exhausted its budget of {steps} interpreter steps"))?
+    } else {
+        m.comp(&Env::default(), &main.body)?
+    };
     Ok(Run {
         value,
         out: m.out,

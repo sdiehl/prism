@@ -496,6 +496,7 @@ builtins! {
     NetSend "prim_net_send" "NetSend" 143 IMM02 surface 3 Str "(Int, Buf, Int) -> Result(Int, Int) ! {IO}" flags [OffPlatform];
     NetClose "prim_net_close" "NetClose" 144 IMM0 surface 1 Str "(Int) -> Result(Unit, Int) ! {IO}" flags [OffPlatform];
     NetLocalAddr "prim_net_local_addr" "NetLocalAddr" 145 IMM0 surface 1 Str "(Int) -> Result(String, Int) ! {IO}" flags [OffPlatform];
+    NetPoll "prim_net_poll" "NetPoll" 153 IDX1 surface 2 Str "(Buf, Int) -> Result(Buf, Int) ! {IO}" flags [OffPlatform];
     NetPeerAddr "prim_net_peer_addr" "NetPeerAddr" 146 IMM0 surface 1 Str "(Int) -> Result(String, Int) ! {IO}" flags [OffPlatform];
     // The mobility envelope behind `Std.Teleport`. `prim_kont_encode` freezes a
     // portable nullary closure into a `kont`-kind frame carrying its code, its
@@ -847,6 +848,7 @@ mod tag_tests {
                 (Builtin::NetSend, "NetSend"),
                 (Builtin::NetClose, "NetClose"),
                 (Builtin::NetLocalAddr, "NetLocalAddr"),
+                (Builtin::NetPoll, "NetPoll"),
                 (Builtin::NetPeerAddr, "NetPeerAddr"),
                 (Builtin::KontEncode, "KontEncode"),
                 (Builtin::KontResume, "KontResume"),

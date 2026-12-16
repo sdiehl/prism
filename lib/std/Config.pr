@@ -1,0 +1,283 @@
+-- | Pure configuration layers. Build one Field per record member, merge
+-- corresponding fields, then validate the whole record with config_zip.
+-- Merge retains competing values. Only finalization can report a conflict.
+-- Use one canonical Wire codec per field and one pure predicate per rule ID.
+-- Origins are stable labels, never priorities.
+
+import Wire (Bytes, Serialize)
+import Data.Bytes (bytes_hash, bytes_compare)
+import Data.List (map, concat_map)
+
+-- | A candidate's Wire body digest and the sorted labels that supplied it.
+pub type Contribution = Contribution(
+  String,
+  List(String)
+) deriving (Eq, Show, Serialize)
+
+-- | A failed rule reports its ID, message and authors alongside the values
+-- checked. Conflict entries retain the association between values and origins.
+pub type Problem
+  = MissingRequired
+  | ExplicitConflict(List(Contribution))
+  | DefaultConflict(List(Contribution))
+  | Rejected(String, String, List(String), List(Contribution))
+  deriving (Eq, Show, Serialize)
+
+-- | Use a qualified field path such as "serve.http.port".
+pub type Issue = Issue(String, Problem) deriving (Eq, Show, Serialize)
+
+type Candidate(a) = Candidate(Bytes, a, List(String))
+
+type Rule(a) = Rule(String, String, (a) -> Bool, List(String))
+
+-- | Pending explicit values, fallback values, checks and explanatory notes.
+-- The evidence is private so only canonical collections enter a merge.
+opaque type Field(a) = Field(
+  List(Candidate(a)),
+  List(Candidate(a)),
+  List(Rule(a)),
+  List(String)
+)
+
+-- | The identity for field merge.
+pub fn empty_field() = Field([], [], [], [])
+
+-- A field has one fixed type and shape, so its frame header is constant.
+-- Compare the entire body, even when two digests coincide.
+fn candidate(origin : String, value : a) : Candidate(a) given Serialize(a) =
+  Candidate(encode(value), value, [origin])
+
+-- | Supply one explicit setting. Lists are atomic unless resolved explicitly.
+pub fn setting(origin : String, value : a) : Field(a) given Serialize(a) =
+  Field([candidate(origin, value)], [], [], [])
+
+-- | Supply a fallback. An explicit setting suppresses all fallback conflicts.
+pub fn fallback(origin : String, value : a) : Field(a) given Serialize(a) =
+  Field([], [candidate(origin, value)], [], [])
+
+-- | Require a pure predicate. Reuse an ID only for the same message and
+-- predicate within a field. A rule never provides a missing value.
+pub fn require_field(origin, id, message, check) =
+  Field([], [], [Rule(id, message, check, [origin])], [])
+
+-- | Attach an explanatory label without affecting the chosen value.
+pub fn field_note(text) = Field([], [], [], [text])
+
+-- Linear union of canonical lists. On equal keys, combine only their evidence.
+fn union_by(compare, combine, xs, ys) =
+  match xs of
+    [] => ys
+    x :: xt =>
+      match ys of
+        [] => xs
+        y :: yt =>
+          let order = compare(x, y)
+          if order < 0 then
+            x :: union_by(compare, combine, xt, ys)
+          elif order > 0 then
+            y :: union_by(compare, combine, xs, yt)
+          else
+            combine(x, y) :: union_by(compare, combine, xt, yt)
+
+fn labels(xs, ys) = union_by(str_cmp, \(x, _) -> x, xs, ys)
+
+fn candidate_key(c) =
+  match c of
+    Candidate(key, _, _) => key
+
+fn compare_values(x, y) = bytes_compare(candidate_key(x), candidate_key(y))
+
+fn combine_candidates(x, y) =
+  match (x, y) of
+    (Candidate(key, value, xs), Candidate(_, _, ys)) =>
+      Candidate(key, value, labels(xs, ys))
+
+fn rule_key(rule) =
+  match rule of
+    Rule(id, _, _, _) => id
+
+fn combine_rules(x, y) =
+  match (x, y) of
+    (Rule(id, message, check, xs), Rule(_, _, _, ys)) =>
+      Rule(id, message, check, labels(xs, ys))
+
+-- | Merge without selecting a winner or running predicates. Time is linear
+-- in the two evidence sets plus the cost of comparing Wire bodies and labels.
+pub fn merge_field(left, right) =
+  match (left, right) of
+    (Field(x, d, r, n), Field(y, e, s, m)) =>
+      Field(
+          union_by(compare_values, combine_candidates, x, y),
+          union_by(compare_values, combine_candidates, d, e),
+          union_by(
+              \(a, b) -> str_cmp(rule_key(a), rule_key(b)),
+              combine_rules,
+              r,
+              s,
+            ),
+          labels(n, m),
+        )
+
+fn contribution(c : Candidate(a)) : Contribution =
+  match c of
+    Candidate(body, _, origins) => Contribution(bytes_hash(body), origins)
+
+fn describe_rule(rule) =
+  match rule of
+    Rule(id, message, _, origins) => (id, message, origins)
+
+-- | Canonical snapshot of the explicit settings, defaults, rules and notes.
+pub type Evidence = Evidence(
+  List(Contribution),
+  List(Contribution),
+  List((String, String, List(String))),
+  List(String)
+) deriving (Eq, Show)
+
+-- | Inspect both explicit and fallback evidence, rule identities and notes,
+-- including contributions suppressed by an explicit value.
+pub fn field_evidence(field : Field(a)) =
+  match field of
+    Field(xs, ds, rules, notes) =>
+      Evidence(
+          map(contribution, xs),
+          map(contribution, ds),
+          map(describe_rule, rules),
+          notes,
+        )
+
+fn value_of(c) =
+  match c of
+    Candidate(_, value, _) => value
+
+fn violations(path, value, contributions, rule) =
+  match rule of
+    Rule(id, message, check, sources) =>
+      if check(value) then
+        []
+      else
+        [Issue(path, Rejected(id, message, sources, contributions))]
+
+fn validate(path, value, candidates, rules) =
+  match rules of
+    [] => Ok(Some(value))
+    _ =>
+      let inspect = violations(path, value, map(contribution, candidates))
+      match concat_map(inspect, rules) of
+        [] => Ok(Some(value))
+        errors => Err(errors)
+
+fn select_field(
+  path : String,
+  field : Field(a),
+  resolver : Option((List(a)) -> a)
+) : Result(Option(a), List(Issue)) =
+  match field of
+    Field(xs, ds, rules, _) =>
+      let active =
+        match xs of
+          [] => ds
+          _ => xs
+      match active of
+        [] => Ok(None)
+        first :: rest =>
+          match resolver of
+            Some(resolve) =>
+              validate(path, resolve(map(value_of, active)), active, rules)
+            None =>
+              match rest of
+                [] => validate(path, value_of(first), active, rules)
+                _ =>
+                  match xs of
+                    [] =>
+                      Err([
+                          Issue(
+                              path,
+                              DefaultConflict(map(contribution, active)),
+                            ),
+                        ])
+                    _ =>
+                      Err([
+                          Issue(
+                              path,
+                              ExplicitConflict(map(contribution, active)),
+                            ),
+                        ])
+
+-- | Return None for an absent field. Present values still have to agree
+-- and satisfy every distinct predicate.
+pub fn optional_field(
+  path : String,
+  field : Field(a)
+) : Result(Option(a), List(Issue)) =
+  select_field(path, field, None)
+
+fn present(path, result) =
+  match result of
+    Err(errors) => Err(errors)
+    Ok(None) => Err([Issue(path, MissingRequired)])
+    Ok(Some(value)) => Ok(value)
+
+-- | Select a required field, preferring explicit contributions over defaults.
+--
+-- ```prism
+-- required_field("port", merge_field(fallback("base", 80), setting("site", 8080)))
+-- ```
+-- ```output
+-- Ok(8080)
+-- ```
+pub fn required_field(path : String, field : Field(a)) : Result(a, List(Issue)) =
+  present(path, optional_field(path, field))
+
+-- | Resolve the complete nonempty list of distinct explicit values (or
+-- defaults if absent) in Wire order. Check the resolved value against all rules.
+pub fn resolve_field(
+  path : String,
+  field : Field(a),
+  resolve : (List(a)) -> a
+) : Result(a, List(Issue)) =
+  present(path, select_field(path, field, Some(resolve)))
+
+fn compare_issues(x, y) =
+  match (x, y) of
+    (Issue(p, a), Issue(q, b)) =>
+      let path = str_cmp(p, q)
+      if not(path == 0) then
+        path
+      else
+        let rule =
+          match (a, b) of
+            (Rejected(i, _, _, _), Rejected(j, _, _, _)) => str_cmp(i, j)
+            _ => 0
+        if not(rule == 0) then
+          rule
+        else
+          bytes_compare(encode(a), encode(b))
+
+-- | Combine independently finalized fields or subrecords with distinct paths.
+-- Both sides contribute errors in path order. Rules within a path are in ID order.
+pub fn config_zip(left, right) =
+  match (left, right) of
+    (Ok(x), Ok(y)) => Ok((x, y))
+    (Err(xs), Err(ys)) => Err(union_by(compare_issues, \(x, _) -> x, xs, ys))
+    (Err(xs), _) => Err(xs)
+    (_, Err(ys)) => Err(ys)
+
+-- | Check both identities, commutativity, associativity and idempotence for
+-- one generated triple. Observe all evidence, including suppressed defaults.
+-- The three algebra parameters precede three independent generated inputs.
+-- lint: allow(L0103)
+pub fn merge_laws(
+  merge : (a, a) -> a,
+  observe : (a) -> b,
+  empty : a,
+  x : a,
+  y : a,
+  z : a
+) : Bool given Eq(b) =
+  let original = observe(x)
+  observe(merge(x, empty)) == original
+    && observe(merge(empty, x)) == original
+    && observe(merge(x, y)) == observe(merge(y, x))
+    && observe(merge(merge(x, y), z)) == observe(merge(x, merge(y, z)))
+    && observe(merge(x, x)) == original

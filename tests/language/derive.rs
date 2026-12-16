@@ -191,6 +191,23 @@ fn main() =
 ";
 
 #[test]
+fn arbitrary_nested_fields_stop_at_zero_size() {
+    let source = r"
+import Test (..)
+import Quickcheck (..)
+type Entry = Entry(String) deriving (Show, Arbitrary)
+type Section = Section(Entry) deriving (Show, Arbitrary)
+fn sample(n) : Section = gen_at(arb_gen(), 42u64, n)
+fn main() =
+  println(show(sample(1)))
+  println(show(sample(0)))
+";
+    let expected = "Section(Entry(\"\"))\n".repeat(2);
+    assert_eq!(run(source), expected);
+    assert_eq!(native_out("nested", source), expected);
+}
+
+#[test]
 fn arbitrary_is_deterministic_under_a_seed() {
     let out = run(ARB_SRC);
     let lines: Vec<&str> = out.lines().collect();

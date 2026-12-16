@@ -52,7 +52,7 @@ impl<'a> Builder<'a> {
         Self {
             globals,
             verify_env,
-            solver: Solver::default(),
+            solver: Solver::with_variances(verify_env.variances.clone()),
             scopes: BTreeMap::new(),
             pending_handler_rows: Vec::new(),
         }
@@ -102,6 +102,7 @@ impl<'a> Builder<'a> {
             }
             let effects = self.derive_handler_effects(
                 &resolved_body,
+                None,
                 &constraint.handled,
                 &constraint.clauses,
                 &constraint.target,
@@ -1174,6 +1175,7 @@ impl<'a> Builder<'a> {
         } else {
             let effects = self.derive_handler_effects(
                 &body_effects,
+                Some(&body),
                 &handled,
                 &clause_effects,
                 &outer_effects,
@@ -1207,11 +1209,12 @@ impl<'a> Builder<'a> {
     fn derive_handler_effects(
         &mut self,
         body_effects: &EffRow,
+        term: Option<&TypedComp>,
         handled: &BTreeMap<Sym, Label>,
         clause_effects: &EffRow,
         outer_effects: &EffRow,
     ) -> Result<EffRow, BuildError> {
-        let discharged = self.exhaustively_handled_labels(body_effects, handled);
+        let discharged = self.exhaustively_handled_labels(body_effects, term, handled);
         // Matching a parametric arm can solve type arguments that were still
         // existential in the body's label. Re-zonk before exact set
         // subtraction so the discharged witness and body label agree.
@@ -1268,6 +1271,7 @@ impl<'a> Builder<'a> {
     fn exhaustively_handled_labels(
         &mut self,
         body: &EffRow,
+        term: Option<&TypedComp>,
         arms: &BTreeMap<Sym, Label>,
     ) -> BTreeSet<Label> {
         let mut discharged = BTreeSet::new();
@@ -1279,13 +1283,16 @@ impl<'a> Builder<'a> {
                 .filter(|(_, operation)| operation.effect().name == label.name)
                 .map(|(name, _)| *name)
                 .collect();
-            if declared.is_empty() {
+            if !declared.iter().any(|name| arms.contains_key(name)) {
                 continue;
             }
             let mut exhaustive = true;
             let mut trial = self.solver.clone();
             for name in declared {
                 let Some(handled) = arms.get(&name) else {
+                    if term.is_some_and(|body| body.excludes_operation(label.name, name)) {
+                        continue;
+                    }
                     exhaustive = false;
                     break;
                 };

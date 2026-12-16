@@ -115,6 +115,65 @@ fn callable_conventions_preserve_observations_across_handlers_and_data() {
     }
 }
 
+#[test]
+fn stored_and_returned_callbacks_keep_their_calling_convention() {
+    require_cc();
+    let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/language/soundness");
+    check_state_result(&fixtures.join("stored_callbacks.pr"), "4\n");
+    check_state_result(&fixtures.join("returned_mask.pr"), "2\n");
+}
+
+#[test]
+fn scoped_tail_call_finishes_before_cleanup() {
+    require_cc();
+    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/language/soundness/scoped_tail.pr");
+    check_state_result(&path, "use\nclose\n42\n");
+}
+
+#[test]
+fn scoped_waits_release_once_after_resume_or_cancellation() {
+    require_cc();
+    let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/language/soundness");
+    check_state_result(
+        &fixtures.join("scoped_wait.pr"),
+        "use\nclose\n42\npark\nresume\nuse\nclose\n42\npark\ncancel\nclose\n0\n",
+    );
+    check_state_result(
+        &fixtures.join("scoped_park.pr"),
+        "park\n1\nuse\nclose\n42\npark\nclose\n0\n",
+    );
+}
+
+#[test]
+fn listener_outlives_parked_fiber_and_cancellation_cleanup() {
+    require_cc();
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/fixtures/net/scoped_wait.pr");
+    check_state_result(
+        &path,
+        concat!(
+            "live\npark\nqueued\nclose\nresume\naccepted\nclose\nlive\nclose\n42\n",
+            "live\npark\nlive\ncancel\nclose\n0\n",
+        ),
+    );
+}
+
+#[test]
+fn handler_boundaries_preserve_observations() {
+    require_cc();
+    let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/language/soundness");
+    for (case, expected) in [
+        ("abort_exit", "3\n7\n11\n"),
+        ("buried_row", "10\n7\n"),
+        ("masked_island", "203\n"),
+        ("mixed_memo", "12\n"),
+        ("nested_direct", "23\n"),
+        ("optional_reader", "3\n7\n"),
+    ] {
+        check_state_result(&fixtures.join(format!("{case}.pr")), expected);
+    }
+}
+
 // Pin the answers independently of the shared mask driver. The fork
 // resumes twice, so the second branch must observe the first one's updates.
 #[test]
@@ -394,4 +453,31 @@ fn durable_memos_agree_across_snapshot_states_and_erasure_settings() {
             }
         }
     }
+}
+
+#[test]
+fn reactor_replays_ready_sets_and_unwinds_before_close() {
+    require_cc();
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/fixtures/net/reactor.pr");
+    check_state_result(
+        &path,
+        concat!(
+            // Two clients connect first. Only worker 1 can release listener 0.
+            "close\nclose\nhost\n[2, 3]\nclose\n2\nhost\n[2]\nclose\n1\nclose\nhost\n[1]\nclose\n0\n3\n",
+            // Same schedule from frames, with no host polls or active clients.
+            "[2, 3]\n2\n[2]\n1\n[1]\n0\n3\n",
+            // Prefer the lowest ready index instead.
+            "close\nclose\nhost\n[2, 3]\nclose\n1\nclose\nhost\n[1, 3]\nclose\n0\nhost\n[3]\nclose\n2\n3\n",
+            // Double cancellation, root return, timeout, then partial acquisition.
+            "cleanup\n0\ncleanup\n7\nhost\nclose\nclose\nclose\n0\nclose\npartial\n",
+        ),
+    );
+}
+
+#[test]
+fn reactor_wakes_stream_readers_for_data_then_eof() {
+    require_cc();
+    let path =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/fixtures/net/reactor_stream.pr");
+    check_state_result(&path, "1\n0\n");
 }

@@ -83,7 +83,7 @@ pub(super) fn semantic_loaded_inputs_digest(
     Ok(semantic.finalize().to_hex().to_string())
 }
 
-fn hash_root_identities(hasher: &mut blake3::Hasher, roots: &[Root]) {
+pub(super) fn hash_root_identities(hasher: &mut blake3::Hasher, roots: &[Root]) {
     for root in roots {
         if let Some(identity) = root.source_bundle_identity() {
             field(hasher, identity.descriptor().as_bytes());

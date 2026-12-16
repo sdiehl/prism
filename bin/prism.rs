@@ -272,7 +272,7 @@ enum Cmd {
     /// resolved-syntax, tc-rejection, tc-facts, elab-input, verify, smt, totality, core,
     /// core-json, core-identity, core-hash, native-kont-table, native-kont-state-map,
     /// shape, dupes, namespace, stdlib-hash, fbip, lowered, tier, effect-plan,
-    /// tier-explain, captures, optimizer-facts, usage-summary, usage-summary-md,
+    /// tier-explain, captures, type-properties, optimizer-facts, usage-summary, usage-summary-md,
     /// usage-summary-json, llvm, mlir.
     Dump { phase: String, file: PathBuf },
     /// Behavior or lineage diff by content hash
@@ -384,6 +384,9 @@ enum Cmd {
         #[arg(long)]
         check: bool,
     },
+    /// Check and evaluate deterministic configuration
+    #[command(subcommand)]
+    Config(cli::config::Command),
     /// Execution control over recorded runs and snapshots
     #[command(subcommand)]
     Exec(ExecCmd),
@@ -425,6 +428,18 @@ enum Cmd {
         /// Show captured output for successful tests too
         #[arg(long)]
         show_output: bool,
+        /// Set the base seed for generated properties
+        #[arg(long)]
+        seed: Option<u64>,
+        /// Generate only this zero-based case in the seeded stream
+        #[arg(long, requires = "seed")]
+        case: Option<u32>,
+        /// Verify a dot-separated path of child indices, or root
+        #[arg(long, requires = "case", conflicts_with_all = ["list", "no_run"])]
+        shrink_path: Option<String>,
+        /// Bound interpreter transitions per test, including generation and shrinking
+        #[arg(long)]
+        max_steps: Option<usize>,
         /// Make an empty selection a command failure
         #[arg(long)]
         fail_if_no_tests: bool,
@@ -936,6 +951,10 @@ fn test_dispatch(cmd: Cmd, cfg: &prism::Config) -> CmdResult {
         no_run,
         format,
         show_output,
+        seed,
+        case,
+        shrink_path,
+        max_steps,
         fail_if_no_tests,
         tags,
         junit,
@@ -951,6 +970,10 @@ fn test_dispatch(cmd: Cmd, cfg: &prism::Config) -> CmdResult {
         no_run,
         json: format == "json",
         show_output,
+        seed,
+        case,
+        shrink_path,
+        max_steps,
         fail_if_no_tests,
         tags,
         junit,
@@ -1076,6 +1099,12 @@ fn dispatch(cmd: Cmd, cfg: &prism::Config) -> CmdResult {
                     Ok(())
                 }
             }
+        }
+        Cmd::Config(command) => {
+            if !cli::config::execute(command, cfg) {
+                process::exit(1);
+            }
+            Ok(())
         }
         Cmd::Exec(exec) => dispatch_exec(exec, cfg),
         Cmd::Lineage(lineage) => dispatch_lineage(lineage, cfg),

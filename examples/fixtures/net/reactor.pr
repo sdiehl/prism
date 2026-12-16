@@ -1,0 +1,153 @@
+import Net (accept_at, Listen, Sources, source_address, with_sources, Net, net_accept, net_close, net_connect, net_listen, net_local_addr, net_peer_addr, net_poll, net_recv, net_send, run_net, run_reactor, with_tcp_connection)
+import Concurrent (Async, await, await_ready, cancel, fork, on_cancel, try_await, yield, Was_Cancelled, Completed)
+
+effect Slow
+  release_slow() : Unit
+  consume(Int) : Unit
+
+fn worker(i : Int) : Int ! {Async(Int), Slow, IO} =
+  if await_ready(i) then
+    consume(i)
+    println(i)
+    if i == 1 then
+      release_slow()
+    i
+  else
+    println("timeout")
+    0
+
+fn tasks() =
+  let a = fork(\() -> worker(0))
+  let b = fork(\() -> worker(1))
+  let c = fork(\() -> worker(2))
+  await(a) + await(b) + await(c)
+
+fn queue(group, i) =
+  match source_address(group, i) of
+    Err(_) => fail()
+    Ok(addr) =>
+      match with_tcp_connection(addr, \(_) -> ()) of
+        Err(_) => fail()
+        Ok(_) => ()
+
+fn run_workers(group, live, prefer) =
+  handle run_reactor(group, 1000, prefer, tasks) with
+    consume(i) resume k =>
+      if live then
+        match accept_at(group, i, \(_) -> ()) of
+          Err(_) => fail()
+          Ok(_) => k(())
+      else
+        k(())
+    release_slow() resume k =>
+      if live then
+        queue(group, 0)
+      k(())
+    return n => n
+
+fn waiting() =
+  on_cancel(\() -> println("cleanup")) fn
+    if await_ready(0) then
+      1
+    else
+      0
+
+fn cancel_wait() =
+  let child = fork(waiting)
+  yield()
+  cancel(child)
+  cancel(child)
+  match try_await(child) of
+    Was_Cancelled => 0
+    Completed(_) => 1
+
+fn abandon() =
+  let _child = fork(waiting)
+  yield()
+  7
+
+-- Each pending set in this run is unique. On replay all three accept
+-- queues are empty and the handler must answer from the recorded frames.
+fn find_frame(
+  keys : List(Int),
+  ms : Int,
+  frames : List((List(Int), Int, List(Int)))
+) =
+  match frames of
+    [] => fail()
+    (expected, deadline, xs) :: rest =>
+      if eq(keys, expected) && ms == deadline then
+        xs
+      else
+        find_frame(keys, ms, rest)
+
+fn observe_workers(group, live, frames, prefer) =
+  handle run_workers(group, live, prefer) with
+    net_poll(keys, ms) resume k =>
+      let xs =
+        if live then
+          match net_poll(keys, ms) of
+            Ok(ready) => ready
+            Err(_) => fail()
+        else
+          find_frame(keys, ms, frames)
+      println(xs)
+      let (n, tail) = k(Ok(xs))
+      (n, Cons((keys, ms, xs), tail))
+    net_listen(host, port, backlog) resume k =>
+      k(net_listen(host, port, backlog))
+    net_accept(h) resume k => k(net_accept(h))
+    net_connect(host, port) resume k => k(net_connect(host, port))
+    net_recv(h, max) resume k => k(net_recv(h, max))
+    net_send(h, bs, off) resume k => k(net_send(h, bs, off))
+    net_close(h) resume k => k(net_close(h))
+    net_local_addr(h) resume k => k(net_local_addr(h))
+    net_peer_addr(h) resume k => k(net_peer_addr(h))
+    return n => (n, Nil)
+
+fn serve(group : Sources) =
+  queue(group, 1)
+  queue(group, 2)
+  let (n, frames) = observe_workers(group, true, Nil, \(x, y) -> x > y)
+  println(n)
+  let (again, _) = observe_workers(group, false, frames, \(x, y) -> x > y)
+  println(again)
+  queue(group, 1)
+  queue(group, 2)
+  let (lowest, _) = observe_workers(group, true, Nil, \(x, y) -> x < y)
+  println(lowest)
+  println(run_reactor(group, 0, \(x, y) -> x < y, cancel_wait))
+  println(run_reactor(group, 0, \(x, y) -> x < y, abandon))
+  run_reactor(group, 0, \(x, y) -> x < y, waiting)
+
+fn cases() =
+  let socket = Listen("127.0.0.1:0", 1)
+  match with_sources([socket, socket, socket], serve) of
+    Ok(n) => println(n)
+    _ => println("error")
+  match with_sources([socket, Listen("invalid", 1)], \(_) -> ()) of
+    Err(_) => println("partial")
+    Ok(_) => println("bad acquisition")
+
+fn observed() =
+  handle cases() with
+    net_listen(host, port, backlog) resume k =>
+      k(net_listen(host, port, backlog))
+    net_accept(h) resume k => k(net_accept(h))
+    net_connect(host, port) resume k => k(net_connect(host, port))
+    net_poll(keys, ms) resume k =>
+      println("host")
+      k(net_poll(keys, ms))
+    net_recv(h, max) resume k => k(net_recv(h, max))
+    net_send(h, bs, off) resume k => k(net_send(h, bs, off))
+    net_close(h) resume k =>
+      let result = net_close(h)
+      match result of
+        Ok(_) => println("close")
+        Err(_) => println("failed close")
+      k(result)
+    net_local_addr(h) resume k => k(net_local_addr(h))
+    net_peer_addr(h) resume k => k(net_peer_addr(h))
+    return x => x
+
+fn main() = run_net(observed)

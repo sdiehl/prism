@@ -348,3 +348,44 @@ fn malformed_durable_checked_body_query_is_rejected() {
     assert!(check_modules_on(ROOT, &roots(BEFORE_VALUE), &cfg).is_err());
     fs::remove_dir_all(store).unwrap();
 }
+
+#[test]
+fn declaration_evidence_is_stable_across_workers_and_invalidates_dependants() {
+    let root = indoc! {r"
+        import Identity (..)
+        fn ship(f : (() -> Int) @ portable) = f()
+        fn send(x : Ticket) = ship(\() -> read(x))
+        fn widen(c : Vessel((Int) -> Int)) : Vessel(((Int) -> Int) @ once) = c
+        fn main() = ()
+    "};
+    let modules = |field: &str, argument: &str, derive: &str| {
+        vec![Root::source_bundle("modules".to_owned(),BTreeMap::from([
+        ("Identity".to_owned(),format!("opaque type Ticket = Secret({field}) {derive}\nopaque type Vessel(a) = Private({argument})\npub fn read(x : Ticket) : Int = 42\n"))
+    ]))]
+    };
+    let dir = std::env::temp_dir().join(format!("prism-evidence-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    let mut cfg = config(PARALLEL_THREADS);
+    cfg.update_flags(|flags| {
+        flags.compiler_cache = true;
+        flags.store_path = Some(dir.join("store"));
+    });
+    let seq = config(SEQUENTIAL_THREADS);
+    let original = modules("Int", "a", "deriving (Portable)");
+    let clean = check_modules_on(root, &original, &seq).unwrap();
+    let cold = check_modules_on(root, &original, &cfg).unwrap();
+    let warm = check_modules_on(root, &original, &cfg).unwrap();
+    assert!(warm.root_reused);
+    assert_eq!(clean.interfaces, cold.interfaces);
+    assert_eq!(cold.interfaces, warm.interfaces);
+    for changed in [
+        modules("() -> Int", "a", "deriving (Portable)"),
+        modules("() -> Int", "a", ""),
+        modules("Int", "(a) -> Int", "deriving (Portable)"),
+    ] {
+        let err = check_modules_on(root, &changed, &seq).expect_err("clean rejection");
+        let cached = check_modules_on(root, &changed, &cfg).expect_err("cached rejection");
+        assert_eq!(err.to_string(), cached.to_string());
+    }
+    fs::remove_dir_all(dir).unwrap();
+}

@@ -664,26 +664,17 @@ pub(super) const ENTRIES: &[Explanation] = &[
     },
     Explanation {
         code: "E6061",
-        title: "noescape token escapes the callback",
-        prose: "A `@ noescape` parameter is a scoped token: it is valid inside the \
-                callback and no longer. Returning it, embedding it in returned \
-                data, aliasing it out, or capturing it in another closure would all \
-                let it be used after the call that lent it has finished.",
+        title: "scoped callback can lose its token",
+        prose: "A local alias can be consumed inside a callback. Returning the alias, storing it in a result, passing it to a child fiber or saving a resumption can extend its lifetime beyond cleanup. A call to an unknown helper also fails when the compiler cannot prove it consumes the token.",
         example: "fn with_tok(f : (Int @ noescape) -> Int) : Int = f(1)\n\nfn main() = println(with_tok(\\(t) -> t))",
-        fix: "Use the token only inside the callback and return a value derived \
-              from it, not the token itself.",
+        fix: "Return ordinary data. Resume inside the callback, give a child its own resource or use a helper whose body shows how it consumes the token.",
     },
     Explanation {
         code: "E6062",
-        title: "noescape callback is not checkable",
-        prose: "The no-escape promise is verified by reading the callback's body, \
-                so the argument has to be a form whose body the compiler can see: a \
-                closure literal, a top-level function, or a parameter relaying the \
-                same contract. A computed function value hides its body and cannot \
-                be checked.",
+        title: "scoped callback contract cannot be checked",
+        prose: "Local aliases and known partial applications preserve the remaining callback requirements. Returning an unchecked partial application or passing a bracket to an unrestricted higher-order function loses those requirements. A computed callback may also hide the body needed for checking.",
         example: "fn with_tok(f : (Int @ noescape) -> Int) : Int = f(1)\n\nfn pick(b : Bool) : (Int) -> Int =\n  if b then \\(t) -> t + 1 else \\(t) -> t + 2\n\nfn main() = println(with_tok(pick(true)))",
-        fix: "Pass a lambda or a named top-level function directly at the call \
-              site.",
+        fix: "Supply the callback before returning the result. Pass a lambda or a known function, or forward a parameter with the same @ noescape domain.",
     },
     Explanation {
         code: "E6063",

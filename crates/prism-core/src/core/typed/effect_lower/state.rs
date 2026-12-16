@@ -282,12 +282,6 @@ pub struct FoldPlan {
     /// unhandled-effect fault. Its arms are at the operation's scheme, so their
     /// clauses stay generic where an elaborated arm's is instantiated.
     entry: BTreeSet<Sym>,
-    /// Whether the widened clause and handler shapes are accepted. The gate
-    /// that admitted the program and the threading that lowers it read the one
-    /// flag, so they cannot disagree about what is in the language.
-    pub widen: bool,
-    /// Whether the clause judgment permits reified continuations.
-    pub reify: bool,
     /// The operations at least one handler reifies. Their performers answer
     /// with a cell rather than a value, so every site that touches one is on
     /// the reified channel.
@@ -474,11 +468,6 @@ pub struct StateAnalysis<'a> {
     declined: RefCell<Option<String>>,
     /// The operations `discharge_entry` handled at the entry point.
     entry: BTreeSet<Sym>,
-    /// Whether the widened clause and handler shapes are accepted.
-    widen: bool,
-    /// Whether a clause needing its continuation as a value is reified rather
-    /// than declined.
-    reify: bool,
 }
 
 impl<'a> StateAnalysis<'a> {
@@ -489,8 +478,6 @@ impl<'a> StateAnalysis<'a> {
         flow: &'a ThunkFlow,
         env: &'a VerifyEnv,
         entry: BTreeSet<Sym>,
-        widen: bool,
-        reify: bool,
     ) -> Self {
         Self {
             ids,
@@ -499,21 +486,7 @@ impl<'a> StateAnalysis<'a> {
             env,
             declined: RefCell::new(None),
             entry,
-            widen,
-            reify,
         }
-    }
-
-    /// Whether the widened shapes are accepted.
-    #[must_use]
-    pub const fn widen(&self) -> bool {
-        self.widen
-    }
-
-    /// Whether a clause needing its continuation as a value is reified.
-    #[must_use]
-    pub const fn reify(&self) -> bool {
-        self.reify
     }
 
     /// Record why the engine declines. The first note wins: an outer gate
@@ -555,9 +528,6 @@ impl<'a> StateAnalysis<'a> {
     #[must_use]
     fn widened_env(&self, plan: &FoldPlan) -> VerifyEnv {
         let mut env = self.env.clone();
-        if !plan.widen {
-            return env;
-        }
         let widened: Vec<(Sym, ConstructorSig)> = self
             .env
             .constructors()
@@ -717,7 +687,7 @@ fn plan_producer(
     let inst_of = |op: Sym| {
         let lexical =
             lexical_instantiation(f.body(), op, fns, latent, LEXICAL_DEPTH).unwrap_or_default();
-        if !lexical.is_empty() || !plan.widen {
+        if !lexical.is_empty() {
             return lexical;
         }
         let labelled = label_instantiation(f.sig().body().effects(), op, env);
@@ -1235,30 +1205,27 @@ fn threaded_thunk_type(
         .map(|ty| program::stripped_type(ty, plan, env, ambient))
         .collect();
     let mut quantifiers = fun.quantifiers().to_vec();
-    let (result, row) = match plan.channel(ops).ok_or_else(|| no_channel(ops))? {
+    // Both channels run parameter thunks at the receiver's row. Without
+    // a receiver, only a closed residual needs a fresh ambient quantifier.
+    let own = residual_row(fun.body().effects(), &plan.ops, env);
+    let (row, fresh) = match ambient {
+        Some(receiver) => (
+            union_rows(&own, receiver).unwrap_or_else(|_| own.clone()),
+            None,
+        ),
+        None if matches!(own.tail(), EffRow::Empty) => {
+            let ambient = Sym::from(names::evidence_row(&numbered));
+            (
+                union_rows(&own, &EffRow::Var(ambient))
+                    .ok()
+                    .ok_or("a residual row and a fresh ambient that do not union")?,
+                Some(ambient),
+            )
+        }
+        None => (own, None),
+    };
+    let result = match plan.channel(ops).ok_or_else(|| no_channel(ops))? {
         Channel::State => {
-            // The state channel runs a thunk at its own residual joined with
-            // its receiver's row, as the value channel does. With no receiver
-            // in view, an open residual runs at its own tail, the enclosing
-            // scheme's quantifier, and a closed one binds a fresh ambient
-            // inside the thunk's type for the force site to instantiate.
-            let own = residual_row(fun.body().effects(), &plan.ops, env);
-            let (row, fresh) = match ambient {
-                Some(receiver) => (
-                    union_rows(&own, receiver).unwrap_or_else(|_| own.clone()),
-                    None,
-                ),
-                None if matches!(own.tail(), EffRow::Empty) => {
-                    let ambient = Sym::from(names::evidence_row(&numbered));
-                    (
-                        union_rows(&own, &EffRow::Var(ambient))
-                            .ok()
-                            .ok_or("a residual row and a fresh ambient that do not union")?,
-                        Some(ambient),
-                    )
-                }
-                None => (own, None),
-            };
             let threading = accumulator_type(plan, ops, &numbered)
                 .ok_or_else(|| format!("no accumulator type for {}", op_list(ops)))?;
             let acc = threading.ty;
@@ -1291,11 +1258,7 @@ fn threaded_thunk_type(
             params.push(acc.clone());
             quantifiers.extend(threading.state.map(CoreQuantifier::Type));
             quantifiers.extend(threading.done.map(CoreQuantifier::Type));
-            quantifiers.extend(fresh.map(CoreQuantifier::Row));
-            (
-                state_result(plan, &acc, threading.step.as_ref(), fun.body().result())?,
-                row,
-            )
+            state_result(plan, &acc, threading.step.as_ref(), fun.body().result())?
         }
         Channel::Reified => {
             return Err(format!(
@@ -1304,28 +1267,6 @@ fn threaded_thunk_type(
             ))
         }
         Channel::Value => {
-            // The value channel runs a parameter thunk at its own residual
-            // joined with its receiver's row, where the evidence handed to it
-            // runs, and a returned thunk at its own residual. A closed residual
-            // there binds a fresh ambient inside the thunk's type, which the
-            // force site instantiates.
-            let own = residual_row(fun.body().effects(), &plan.ops, env);
-            let (row, fresh) = match ambient {
-                Some(receiver) => (
-                    union_rows(&own, receiver).unwrap_or_else(|_| own.clone()),
-                    None,
-                ),
-                None if matches!(own.tail(), EffRow::Empty) => {
-                    let ambient = Sym::from(names::evidence_row(&numbered));
-                    (
-                        union_rows(&own, &EffRow::Var(ambient))
-                            .ok()
-                            .ok_or("a residual row and a fresh ambient that do not union")?,
-                        Some(ambient),
-                    )
-                }
-                None => (own, None),
-            };
             let abort = value_abort(plan, ops, &numbered)
                 .ok_or_else(|| format!("several of {} abort", op_list(ops)))?;
             for id in &numbered {
@@ -1341,14 +1282,11 @@ fn threaded_thunk_type(
             if let Some((_, Type::Var(done))) = &abort {
                 quantifiers.push(CoreQuantifier::Type(*done));
             }
-            quantifiers.extend(fresh.map(CoreQuantifier::Row));
-            (
-                value_result(fun.body().result(), abort.as_ref().map(|(_, d)| d))
-                    .ok_or_else(|| step_mismatch("thunk", fun.body().result()))?,
-                row,
-            )
+            value_result(fun.body().result(), abort.as_ref().map(|(_, d)| d))
+                .ok_or_else(|| step_mismatch("thunk", fun.body().result()))?
         }
     };
+    quantifiers.extend(fresh.map(CoreQuantifier::Row));
     Ok(CoreType::Thunk(Box::new(CompSig::new(
         CoreType::Function(Box::new(CoreFnSig::new(
             quantifiers,
@@ -1423,9 +1361,6 @@ pub(super) fn widen_carrier(
     ids: &OpIds,
     env: &VerifyEnv,
 ) -> Result<CoreType, String> {
-    if !plan.widen {
-        return Ok(ty.clone());
-    }
     let CoreType::Thunk(inner) = ty else {
         return Ok(ty.clone());
     };
@@ -1453,9 +1388,6 @@ pub(super) fn widen_buried(
     ids: &OpIds,
     env: &VerifyEnv,
 ) -> Result<CoreType, String> {
-    if !plan.widen {
-        return Ok(declared.clone());
-    }
     Ok(match declared {
         CoreType::Source(ty) => CoreType::Source(widen_children(ty, plan, ids, env)?),
         CoreType::Thunk(inner) => CoreType::Thunk(Box::new(CompSig::new(
@@ -1531,9 +1463,6 @@ pub(super) fn widen_argument(
     ids: &OpIds,
     env: &VerifyEnv,
 ) -> Result<Type, String> {
-    if !plan.widen {
-        return Ok(ty.clone());
-    }
     let inner = widen_children(ty, plan, ids, env)?;
     let Type::Fun(_, row, _) = &inner else {
         return Ok(inner);

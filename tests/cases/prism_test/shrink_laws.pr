@@ -1,0 +1,99 @@
+import Quickcheck (..)
+import Test (..)
+
+fn palindrome(xs : List(Int)) = reverse(xs) == xs
+
+test fn ordered_reduction() =
+  let original = [82, -14, 3, 91, 7, -2, 41]
+  let g = gen_const(original)
+  let shrink = shrink_list(shrink_int)
+  let result =
+    check_shrinking(default_config, default_shrink_limit, g, shrink, palindrome)
+  match result of
+    Falsified(c) =>
+      expect_equal(original, c.original)
+      expect_equal([0, 1], c.shrunk)
+      expect_equal("1.1.3.4.4.4.4.4.4", shrink_path(c.path))
+      expect_equal(42, c.attempts)
+      expect(not(c.exhausted), "local minimum")
+      expect_equal(
+          result,
+          replay_case(
+              default_config,
+              default_shrink_limit,
+              g,
+              shrink,
+              palindrome,
+              c.iteration,
+              Some(shrink_path(c.path)),
+            ),
+        )
+    _ => fail()
+
+test fn primitives() =
+  expect_equal([0, 4, 6, 7], shrink_int(8))
+  expect_equal([0, -4, -6, -7], shrink_int(-8))
+  expect_equal([], shrink_int(0))
+  expect_equal([None, Some(false)], shrink_option(shrink_bool, Some(true)))
+  expect_equal([(false, 1), (true, 0)], shrink_pair(shrink_bool, shrink_int, (
+      true,
+      1,
+    )))
+  expect_equal([[], [2], [1]], shrink_list(no_shrink, [1, 2]))
+
+fn cycle(n : Int) = [n]
+
+fn fails(_n : Int) = false
+
+test fn bounded_cycle() =
+  let result = check_shrinking(default_config, 3, gen_const(5), cycle, fails)
+  match result of
+    Falsified(c) =>
+      expect(c.exhausted, "cyclic shrinker must stop")
+      expect_equal(3, c.attempts)
+      expect_equal("0.0.0", shrink_path(c.path))
+      expect_equal(
+          result,
+          replay_case(
+              default_config,
+              3,
+              gen_const(5),
+              cycle,
+              fails,
+              0,
+              Some("0.0.0"),
+            ),
+        )
+    _ => fail()
+
+-- A search from the start would fault on the first case.
+fn only_later(n : Int) = 1 / (n - 1) > 0
+
+test fn direct_case() =
+  let g = gen_sized(\(size) -> gen_const(size))
+  expect_equal(
+      Verified(1),
+      replay_case(default_config, 0, g, no_shrink, only_later, 1, None),
+    )
+  expect_equal(
+      ReplayError("replayed case now passes"),
+      replay_case(default_config, 0, g, no_shrink, only_later, 1, Some("root")),
+    )
+  expect_equal(
+      ReplayError("case outside property run"),
+      replay_case(
+          default_config,
+          0,
+          g,
+          no_shrink,
+          only_later,
+          default_config.count,
+          None,
+        ),
+    )
+  match (replay_case(default_config, 0, g, no_shrink, fails, 1, Some("root"))) of
+    Falsified(c) =>
+      expect_equal(2, c.size)
+      expect_equal(2, c.original)
+      expect_equal(0, c.attempts)
+    _ => fail()

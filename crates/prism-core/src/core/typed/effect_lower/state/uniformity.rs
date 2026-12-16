@@ -26,20 +26,7 @@ use super::{
 pub(super) fn fusion_handles<'a>(
     fns: &'a [TypedCoreFn],
     latent: &Latent,
-    flow: &ThunkFlow,
-    widen: bool,
 ) -> Result<Vec<&'a TypedComp>, String> {
-    // The flow tracks where a thunk is forced so the fused state can be handed
-    // to it there. A thunk stored in data outruns that tracking, and the widened
-    // convention answers by type instead: a thunk whose row carries a fused
-    // operation takes that operation's state wherever it sits, so a force site
-    // reads what to pass off the value's own type.
-    if let Some((f, why)) = flow::escape_reason(fns, latent, flow, widen) {
-        return Err(format!(
-            "an effectful thunk escapes the flow: `{}` {why}",
-            f.as_str()
-        ));
-    }
     if let Some(escaped) = latent.get(&Sym::new(ENTRY_POINT)).filter(|s| !s.is_empty()) {
         let names: Vec<String> = escaped.iter().map(|m| format!("`{}`", m.id)).collect();
         return Err(format!(
@@ -234,7 +221,6 @@ fn promoted_handles(
     let StateAnalysis {
         latent, flow, env, ..
     } = analysis;
-    let reify = analysis.reify();
     let stateful: BTreeSet<Sym> = arms
         .iter()
         .flatten()
@@ -325,12 +311,12 @@ fn promoted_handles(
             let performs_state = performs
                 .get(op)
                 .is_some_and(|performed| !performed.is_disjoint(&stateful));
-            if reify && matches!(class, ClauseClass::Direct(_)) && performs_state {
+            if matches!(class, ClauseClass::Direct(_)) && performs_state {
                 reified.insert(*op);
             }
         }
     }
-    if reify {
+    {
         // A surviving private variable has a lexical state type. Passing it
         // as a polymorphic accumulator would let that type escape through
         // shared loop combinators. Keep it inside the handler closure.
@@ -853,7 +839,7 @@ fn coincides(
     analysis: &StateAnalysis<'_>,
 ) -> Result<bool, String> {
     let StateAnalysis { latent, flow, .. } = analysis;
-    let handles = fusion_handles(fns, latent, flow, analysis.widen())?;
+    let handles = fusion_handles(fns, latent)?;
     // A producer can be called under several handlers. Every clause for
     // its final read must pass the same state to both applications of k.
     let mut reads: BTreeSet<_> = plan.pins.keys().copied().collect();
@@ -876,7 +862,7 @@ fn coincides(
         // The shared judgment decides what a fold is, a stopping arm included:
         // a handle that answers its own abort still yields the accumulator on
         // the arms that continue, so its body is held to the same answer.
-        let folding = judge_handle(h, latent, analysis.widen(), analysis.reify())
+        let folding = judge_handle(h, latent)
             .is_ok_and(|judged| matches!(judged.class, HandleClass::Fold { .. }));
         !folding || value_coincident(body, &reads, fns, latent, flow, &mut BTreeSet::new())
     }))
@@ -916,7 +902,7 @@ pub fn fold_uniform(
     if ops.is_empty() {
         return analysis.decline("no operation");
     }
-    let handles = match fusion_handles(fns, latent, flow, analysis.widen()) {
+    let handles = match fusion_handles(fns, latent) {
         Ok(handles) => handles,
         Err(why) => return analysis.decline(why),
     };
@@ -937,14 +923,11 @@ pub fn fold_uniform(
     // clause performs: the clause runs with that operation's evidence in hand,
     // so the operations it handles join that channel.
     let mut groups: Vec<BTreeSet<Sym>> = Vec::new();
-    let arms: Vec<Vec<(Sym, ClauseClass)>> = match handles
-        .iter()
-        .map(|h| judge_arms(h, latent, analysis.widen(), analysis.reify()))
-        .collect()
-    {
-        Ok(arms) => arms,
-        Err(why) => return analysis.decline(why),
-    };
+    let arms: Vec<Vec<(Sym, ClauseClass)>> =
+        match handles.iter().map(|h| judge_arms(h, latent)).collect() {
+            Ok(arms) => arms,
+            Err(why) => return analysis.decline(why),
+        };
     // The operations some handler reifies, and the handles promoted into the
     // reified rewrite because they run under one.
     let producers: Vec<_> = fns
@@ -977,7 +960,7 @@ pub fn fold_uniform(
             consumed.extend(arms.iter().map(|(op, _)| *op));
         } else {
             // A handle the fold threads answers to the shared judgment.
-            let judged = match judge_handle(h, latent, analysis.widen(), analysis.reify()) {
+            let judged = match judge_handle(h, latent) {
                 Ok(judged) => judged,
                 Err(why) => return analysis.decline(why),
             };
@@ -1037,15 +1020,6 @@ pub fn fold_uniform(
                     // the producer that performs it has one evidence type. So the
                     // abort wins the classification and the handler that resumes
                     // answers a stepped clause.
-                    Some(prev)
-                        if (*prev == ClauseClass::Abort) != (*class == ClauseClass::Abort)
-                            && !analysis.widen() =>
-                    {
-                        return analysis.decline(format!(
-                            "`{}` aborts in one handler and resumes in another",
-                            op.as_str()
-                        ));
-                    }
                     Some(prev) if *prev != ClauseClass::Abort && *class == ClauseClass::Abort => {
                         classes.insert(*op, *class);
                     }
@@ -1133,7 +1107,7 @@ pub fn fold_uniform(
     // wherever it is performed, because the handler answers it by not
     // returning. The relation is transitive, so it is closed to a fixpoint.
     let mut taint: BTreeMap<Sym, BTreeSet<Sym>> = BTreeMap::new();
-    if analysis.widen() {
+    {
         let mut raises: BTreeMap<Sym, BTreeSet<Sym>> = BTreeMap::new();
         for h in &handles {
             let TypedCompKind::Handle { ops: arms, .. } = h.kind() else {
@@ -1236,7 +1210,7 @@ pub fn fold_uniform(
     // to the state channel by a clause of its own decides anything about the
     // convention there.
     let mut folded_directs: BTreeSet<Sym> = BTreeSet::new();
-    if analysis.widen() {
+    {
         for (op, kind) in directs {
             if matches!(classes.get(&op), Some(ClauseClass::Direct(_))) {
                 if by_value.insert(op) {
@@ -1270,8 +1244,6 @@ pub fn fold_uniform(
         stepped,
         folded_directs,
         entry: analysis.entry.clone(),
-        widen: analysis.widen(),
-        reify: analysis.reify(),
         reified,
     };
 
@@ -1279,8 +1251,7 @@ pub fn fold_uniform(
     // accumulator carries the value beside it instead of rebuilding it. The
     // accumulator-only conventions stay where they hold, because the pair costs
     // a product at every scope boundary that crosses a function.
-    if plan.widen
-        && plan.answer == StateAnswerMode::Producer
+    if plan.answer == StateAnswerMode::Producer
         && !plan.early.short_circuits()
         && coincides(&plan, fns, analysis) == Ok(false)
     {
@@ -1304,8 +1275,7 @@ pub fn fold_uniform(
     // A read is rebuilt as the prior accumulator and a write as unit, but
     // nothing recreates such a value from the accumulator, so the scope
     // carries the two together.
-    if plan.widen
-        && plan.answer != StateAnswerMode::Pair
+    if plan.answer != StateAnswerMode::Pair
         && !plan.early.short_circuits()
         && reads_produced_value(fns, &plan, latent, flow)
     {

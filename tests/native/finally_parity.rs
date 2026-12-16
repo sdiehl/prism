@@ -76,6 +76,47 @@ fn cleanup_programs_agree_with_the_interpreter_on_every_floor() {
 // cleanup itself pauses or a second catcher abandons the first.
 const ABANDONMENT: &[(&str, &[&str])] = &[
     (
+        "delayed",
+        &[
+            "save", "inner", "outer", "outside", "resume", "return", "inner", "outer", "42",
+            "resume", "return", "inner", "outer", "42",
+        ],
+    ),
+    (
+        "parked",
+        &[
+            // Already buffered.
+            "segment",
+            "return",
+            "segment",
+            "7",
+            // Normal wake.
+            "park",
+            "segment",
+            "parent",
+            "return",
+            "segment",
+            "owner",
+            "42",
+            // Repeated cancellation.
+            "park",
+            "segment",
+            "parent",
+            "cancelled",
+            "segment",
+            "owner",
+            "0",
+            // A failing parent cancels the child before the owner exits.
+            "park",
+            "segment",
+            "parent",
+            "cancelled",
+            "segment",
+            "owner",
+            "-1",
+        ],
+    ),
+    (
         "catcher_aborts",
         &[
             "caught quit 1",

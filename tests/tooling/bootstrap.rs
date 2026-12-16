@@ -25,7 +25,7 @@ const ROW_TOTAL: u64 = 163;
 const ROW_UNCOVERED: &[(&str, &str)] = &[
     ("nested_open", "effect-row-open"),
     ("annotated_open", "effect-row-open"),
-    ("make_runner", "effect-row-open"),
+    ("make_runner", "row-kinded-data-argument"),
     ("strays", "external-operation"),
     ("run_pure", "external-operation"),
     ("make_task", "row-kinded-data-argument"),
@@ -329,4 +329,32 @@ fn scheme(report: &Value, name: &str) -> String {
         .and_then(|fact| fact["rust"].as_str())
         .unwrap_or_else(|| panic!("no fact for {name}"))
         .to_owned()
+}
+
+#[test]
+fn checked_fixtures_build_verified_core() {
+    const ADJACENT: &str = "tests/fixtures/language/soundness/adjacent_partials.pr";
+    fn visit(path: &Path) {
+        for entry in fs::read_dir(path).unwrap() {
+            let file = entry.unwrap().path();
+            if file.is_dir() {
+                visit(&file);
+            } else if file.extension().is_some_and(|ext| ext == "pr") {
+                let src = prism::with_prelude(&fs::read_to_string(&file).unwrap());
+                let checked = prism::check(&src);
+                if checked.is_ok()
+                    || matches!(
+                        file.to_str(),
+                        Some(PURE_FIXTURE | ROW_FIXTURE | HANDLER_FIXTURE | ADJACENT)
+                    )
+                {
+                    checked.unwrap_or_else(|err| panic!("{}: {err}", file.display()));
+                    prism::dump(prism::DumpPhase::Core, &src)
+                        .unwrap_or_else(|err| panic!("{}: {err}", file.display()));
+                }
+            }
+        }
+    }
+    visit(Path::new("tests/fixtures/bootstrap"));
+    visit(Path::new("tests/fixtures/language"));
 }

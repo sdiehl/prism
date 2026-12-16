@@ -17,15 +17,13 @@ use super::{
 /// rewrite has dropped exactly the witnesses the typed tree carries. The kind
 /// computed here is therefore cross-checked against [`is_fold`] by the caller.
 ///
-/// `None` when the clause is not state-tail-resumptive, when the resume value is
-/// outside the admitted set, or when branches disagree on the kind.
+/// `None` when the clause is not state-tail-resumptive, or when branches disagree on the kind.
 pub(super) fn strip_state(
     c: &TypedComp,
     aliases: &BTreeSet<Sym>,
     acc: Sym,
-    paired: bool,
 ) -> Option<(TypedComp, FoldAKind)> {
-    strip_state_go(c, aliases, acc, &BTreeMap::new(), paired)
+    strip_state_go(c, aliases, acc, &BTreeMap::new())
 }
 
 /// `subst` accumulates the pure `return v to x` aliases seen so far, so a resume
@@ -36,7 +34,6 @@ fn strip_state_go(
     aliases: &BTreeSet<Sym>,
     acc: Sym,
     subst: &BTreeMap<Sym, TypedValue>,
-    paired: bool,
 ) -> Option<(TypedComp, FoldAKind)> {
     match c.kind() {
         TypedCompKind::Bind(m, x, n) => {
@@ -45,13 +42,13 @@ fn strip_state_go(
                 if as_var(v).is_some_and(|v| aliases.contains(&v)) {
                     let mut a2 = aliases.clone();
                     a2.insert(x.name());
-                    return strip_state_go(n, &a2, acc, subst, paired);
+                    return strip_state_go(n, &a2, acc, subst);
                 }
             }
             // The double application: `m` computes the resumption `k(A)` and binds
             // it to `x`, and the tail `n` applies that to the new accumulator `B`.
             if let Some(a) = resume_arg(m, aliases, subst) {
-                let kind = a_kind(&a, acc, paired)?;
+                let kind = a_kind(&a, acc);
                 let TypedCompKind::App { callee, args, .. } = n.kind() else {
                     return None;
                 };
@@ -89,7 +86,7 @@ fn strip_state_go(
             if let TypedCompKind::Return(v) = m.kind() {
                 subst2.insert(x.name(), v.clone());
             }
-            let (tail, kind) = strip_state_go(n, aliases, acc, &subst2, paired)?;
+            let (tail, kind) = strip_state_go(n, aliases, acc, &subst2)?;
             Some((
                 TypedComp::new(
                     tail.sig().clone(),
@@ -102,8 +99,8 @@ fn strip_state_go(
             if !free_value_vars(v).is_disjoint(aliases) {
                 return None;
             }
-            let (tt, kt) = strip_state_go(t, aliases, acc, subst, paired)?;
-            let (te, ke) = strip_state_go(e, aliases, acc, subst, paired)?;
+            let (tt, kt) = strip_state_go(t, aliases, acc, subst)?;
+            let (te, ke) = strip_state_go(e, aliases, acc, subst)?;
             if kt != ke {
                 return None;
             }
@@ -122,7 +119,7 @@ fn strip_state_go(
             let mut kind: Option<FoldAKind> = None;
             let mut out = Vec::with_capacity(arms.len());
             for (p, b) in arms {
-                let (tb, kb) = strip_state_go(b, aliases, acc, subst, paired)?;
+                let (tb, kb) = strip_state_go(b, aliases, acc, subst)?;
                 match kind {
                     Some(k) if k != kb => return None,
                     _ => kind = Some(kb),

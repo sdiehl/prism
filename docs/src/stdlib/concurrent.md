@@ -8,7 +8,9 @@ Cooperative async/await concurrency as a single handler, polymorphic in the effe
 
 Prism has no shared mutable cell, so the handler only REIFIES each step as a `Cmd`, and a pure `drive` loop threads the run queue, the finished results, the parked awaiters, and the channel buffers. The trampoline drives parked continuations in constant native stack.
 
-Cancellation is a cooperative unwind, not a drop. `cancel(f)` marks `f` and all its descendants; each is stopped at its next suspension point (`yield`, `await`, `send`, `recv`), never mid-step, and unwinds through its `never` finalizers so every resource is released exactly once. Wrap a resource with `on_cancel(cleanup, body)` to run `cleanup` on that unwind. A cancelled fiber's awaiters observe it through `try_await` (which yields `Was_Cancelled` rather than hanging). An unhandled failure in any fiber aborts the cooperative run: every other live fiber and descendant is cancelled, runnable cleanups drain, and the failure re-emerges from `run_async`/`run_lifo`.
+A scheduler step returns a command containing the continuation. A `finally` around `recv` inside a fiber therefore runs when the command leaves the fiber and again when the resumed handler exits. This holds even if a message is ready. For a resource needed across steps, put the owning bracket around `run_async` and handle requests inside the bracket.
+
+Cancellation is a cooperative unwind. `cancel(f)` marks `f` and all its descendants. Each stops at its next suspension point (`yield`, `await`, `send`, `recv`). Each active `on_cancel(cleanup, body)` runs its cleanup once on that unwind. Normal return and failure of the body do not trigger this hook. Awaiters observe cancellation through `try_await` (which yields `Was_Cancelled`). An unhandled failure in any fiber aborts the cooperative run: every other live fiber and descendant is cancelled, runnable cleanups drain, and the failure re-emerges from `run_async`/`run_lifo`.
 
 `scope` is a structured join: it forks a list of fibers and awaits them all on successful runs. It is not a failure-isolation boundary; the scheduler-global abort rule also cancels live fibers created outside the `scope`.
 
@@ -40,11 +42,19 @@ type Outcome(a) = Completed(a) | Was_Cancelled deriving (Eq, Show)
 
 The outcome of `try_await`: a fiber that completed with a value, or one that was cancelled before it could.
 
+### `Idle`
+
+```prism,def,h-c29bacb77b738d6fe8931c2b8ab92394c68ecf458a77984200e7e32a064f308f
+type Idle = Selected(Int) | Expired | PollError deriving (Eq, Show)
+```
+
+An idle handler selects one pending index, expires the waiting group or aborts the run after unwinding every parked fiber.
+
 ## Effects
 
 ### `Async`
 
-```prism,def,h-da43afcd8d24f14182cb5dff58dd5a947e437b03a0a5f6d54d806881926a9d26
+```prism,def,h-239f6d2ebdaa3b739961af81ce98564bbed9ddc68d54188bd5901f72e0fac1b9
 effect Async(a)
   fork(() -> a ! {Async(a) | e}) : Fiber
   poll_yield() : Signal
@@ -54,6 +64,7 @@ effect Async(a)
   bounded(Int) : Chan
   poll_send(Chan, a) : Signal
   poll_recv(Chan) : Wake(a)
+  poll_ready(Int) : Wake(Unit)
   never kill() : b
   never vanished() : b
 ```
@@ -135,9 +146,17 @@ fn main() = println(run_async(scene))
 7
 ```
 
+### `await_ready`
+
+```prism,sig,h-4a488f878ae95ce8118a1d087b15db9224fa7aaae0acb8fe082858597e1d7ab2
+await_ready : forall a. (Int) -> Bool ! {Concurrent.Async(a)}
+```
+
+Wait for a registered socket index under a reactor. False means the idle timeout expired. Cancellation takes the usual unwind path.
+
 ### `on_cancel`
 
-```prism,sig,h-d59a79a9ef723854f8adfc105b8c80d55136e4fe4013aa0b2d20305b5c45e935
+```prism,sig,h-48d2fd98465c21d820686ce96fb32f99c196785b8149e60cc06648bb6675bed3
 on_cancel : forall e0 a b. (() -> Unit ! {Concurrent.Async(a), e0}, () -> b ! {Concurrent.Async(a), Concurrent.Async(a), e0}) -> b ! {Concurrent.Async(a), e0}
 ```
 
@@ -145,7 +164,7 @@ Run `body`, and if it is cancelled (unwinds through `kill`), run `cleanup` once 
 
 ### `try_await`
 
-```prism,sig,h-f9a0560459ff0d71a0490e16d480dd6f1e9483239d0ca0ce89d686436cb45170
+```prism,sig,h-4e7d5e9a334b5c02acf78e434a79058e8f65a74d7262c1dc91f4eaea8cf28dff
 try_await : forall a. (Concurrent.Fiber) -> Concurrent.Outcome(a) ! {Concurrent.Async(a)}
 ```
 
@@ -153,7 +172,7 @@ Await fiber `f`, observing cancellation as a value instead of a signal: `Complet
 
 ### `run_async`
 
-```prism,sig,h-a91ad3450649d8f609f2c1617f84fc1b0f3359b7c7bc9ef26d0b45e6f8ea41b3
+```prism,sig,h-65dad68b26df5763a1b3577a0d088c898fc4790995bad8982b06d6c96e15e4b8
 run_async : forall e0 a. (() -> a ! {Concurrent.Async(a), Fail, e0}) -> a ! {Fail, e0}
 ```
 
@@ -169,9 +188,17 @@ fn main() = println(run_async(task))
 42
 ```
 
+### `run_waiting`
+
+```prism,sig,h-837586cd97f48d6ea9159e77c349ac2a38940c8f7934a60457024267ef60bca3
+run_waiting : forall e0 a. (() -> a ! {Concurrent.Async(a), Fail, e0}, (List(Int)) -> Concurrent.Idle ! {Fail, e0}) -> a ! {Fail, e0}
+```
+
+FIFO with an idle handler. On root return, unwind outstanding children before returning to the resource owner.
+
 ### `run_cooperative`
 
-```prism,sig,h-7ed2eb46a7e3f7812e20abe14fcd467bd017c1a7ab71cec59c7ac4803577da5e
+```prism,sig,h-1f0ec7ee9946944f8eafb001314f985ad5902f94959b05133ce9173a17d0cb66
 run_cooperative : forall e0 a. (() -> a ! {Concurrent.Async(a), Fail, e0}) -> a ! {Fail, e0}
 ```
 
@@ -179,7 +206,7 @@ The policy-neutral entry point: run `main` under the deployment's default cooper
 
 ### `run_lifo`
 
-```prism,sig,h-767b30314d538d2ac0f12572aaef0af4f9d1d04115e793d8f7eb90dae32b4bd1
+```prism,sig,h-e203aed27e32ceae549d59e796adb7ec6b97e52542b898537823b9018506643f
 run_lifo : forall e0 a. (() -> a ! {Concurrent.Async(a), Fail, e0}) -> a ! {Fail, e0}
 ```
 

@@ -918,3 +918,27 @@ path = "fixtures/runtime/teleport.pr"
 title = "Continuation teleport resident"
 category = "Runtime"
 role = "fixture"
+
+[[example]]
+path = "fixtures/net/reactor.pr"
+title = "Socket readiness reactor"
+category = "Net"
+role = "fixture"
+platforms = ["interpreter", "native"]
+expected_output = "host-dependent"
+
+[[example]]
+path = "fixtures/net/reactor_stream.pr"
+title = "Reactor stream end of input"
+category = "Net"
+role = "fixture"
+platforms = ["interpreter", "native"]
+expected_output = "host-dependent"
+
+[[example]]
+path = "fixtures/net/scoped_wait.pr"
+title = "Scoped wait under cancellation"
+category = "Net"
+role = "fixture"
+platforms = ["interpreter", "native"]
+expected_output = "host-dependent"

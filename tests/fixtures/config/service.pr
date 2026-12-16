@@ -1,0 +1,29 @@
+import Wire (..)
+import Json (..)
+
+type Service = Service {
+  port: Int,
+  replicas: Int
+} deriving (Serialize, Stable, ToJson)
+
+fn config() = Service { port = 8080, replicas = 3 }
+
+fn local_default() = default(\() -> fail(), config())
+
+fn scale(n, count) =
+  if n == 0 then
+    count
+  else
+    scale(n - 1, count + 1)
+
+fn fleet() = Service { port = 8080, replicas = scale(1000, 0) }
+
+fn forever() : Service = forever()
+
+fn broken() = Service { port = 1 / 0, replicas = 3 }
+
+fn noisy() =
+  println("must not run")
+  config()
+
+fn main() = println("not the configuration entry")

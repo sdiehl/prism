@@ -256,6 +256,13 @@ impl TypecheckSeed {
             reserve_metadata_value(&mut metadata_values, *name)?;
         }
         for (name, info) in &self.data {
+            if !info.evidence.valid(info.params.len()) {
+                return Err(seed_invalid(
+                    "datatype",
+                    name,
+                    "invalid declaration evidence".to_owned(),
+                ));
+            }
             for (tag, ctor_name) in info.ctors.iter().enumerate() {
                 let ctor = self.ctors.get(ctor_name).ok_or_else(|| {
                     seed_invalid(
@@ -667,7 +674,10 @@ where
 }
 
 fn same_data_info(left: &DataInfo, right: &DataInfo) -> bool {
-    left.params == right.params && left.ctors == right.ctors && left.repr == right.repr
+    left.evidence == right.evidence
+        && left.params == right.params
+        && left.ctors == right.ctors
+        && left.repr == right.repr
 }
 
 fn same_effect_op(left: &EffOpInfo, right: &EffOpInfo) -> bool {
@@ -732,6 +742,7 @@ mod seed_tests {
     use super::{DataInfo, Env, TypecheckSeed, TypecheckSeedBuilder, TypecheckSeedError};
     use crate::sym::Sym;
     use crate::syntax::ast::Grade;
+    use crate::types::properties::Evidence;
     use crate::types::{CtorInfo, EffOpInfo, Type};
 
     fn environment_seed(ty: Type) -> TypecheckSeed {
@@ -769,6 +780,7 @@ mod seed_tests {
             .insert_data(
                 "Container".to_string(),
                 DataInfo {
+                    evidence: Evidence::conservative(0),
                     params: Vec::new(),
                     ctors: Vec::new(),
                     repr: NominalRepr::BoxedCell,
@@ -814,6 +826,7 @@ mod seed_tests {
             .insert_data(
                 "_DShow".to_string(),
                 DataInfo {
+                    evidence: Evidence::conservative(0),
                     params: Vec::new(),
                     ctors: vec!["_DShow".to_string()],
                     repr: NominalRepr::BoxedCell,
@@ -893,6 +906,7 @@ mod seed_tests {
             .insert_data(
                 "Container".to_string(),
                 DataInfo {
+                    evidence: Evidence::conservative(0),
                     params: Vec::new(),
                     ctors: vec!["shared".to_string()],
                     repr: NominalRepr::BoxedCell,

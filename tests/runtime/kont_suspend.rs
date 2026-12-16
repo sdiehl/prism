@@ -47,11 +47,30 @@ fn uninterrupted(full: &str) -> String {
 
 #[test]
 fn suspend_and_resume_reproduces_output_at_every_cut() {
+    check_all_cuts(COUNTER);
+}
+
+#[test]
+fn suspension_preserves_structural_payloads() {
+    check_all_cuts(
+        r"
+type Bundle(a) = Bundle(Array(a), (a, Bool))
+fn print_bundle(b) =
+  match b of
+    Bundle(xs, (n, flag)) =>
+      println(flag)
+      println(array_get(xs, 0) + n)
+fn main() = print_bundle(Bundle(array_of_list([40]), (2, true)))
+",
+    );
+}
+
+fn check_all_cuts(program: &str) {
     // Compile once and drive the interpreter directly (recompiling per budget is
     // needless here), but still round-trip every snapshot through the `kont`
     // codec's bytes so this exercises encoding and decoding at every cut.
-    let core = core_of(COUNTER).expect("compile");
-    let want = uninterrupted(&with_prelude(COUNTER));
+    let core = core_of(program).expect("compile");
+    let want = uninterrupted(&with_prelude(program));
     let mut observed_out = Vec::new();
     let mut observed_input = Cursor::new(Vec::new());
     let uninterrupted_trace = run_observed_with_args(
@@ -457,5 +476,21 @@ fn named_cut_rejects_an_unknown_op() {
     assert!(
         err.to_string().contains("unknown capability op"),
         "names the bad op: {err}"
+    );
+}
+
+#[test]
+fn certified_identifier_survives_every_suspension_cut() {
+    check_all_cuts(
+        r"
+opaque newtype Ticket = Secret(Int) deriving (Portable)
+fn read(x : Ticket) : Int = match x of
+  Secret(i) => i
+fn ship(f : (() -> Int) @ portable) =
+  println(1)
+  f()
+fn send(x : Ticket) = ship(\() -> read(x))
+fn main() = println(send(Secret(42)))
+",
     );
 }

@@ -17,13 +17,18 @@
 -- parked awaiters, and the channel buffers. The trampoline drives parked
 -- continuations in constant native stack.
 --
--- Cancellation is a cooperative unwind, not a drop. `cancel(f)` marks `f` and all
--- its descendants; each is stopped at its next suspension point (`yield`,
--- `await`, `send`, `recv`), never mid-step, and unwinds through its `never`
--- finalizers so every resource is released exactly once. Wrap a resource with
--- `on_cancel(cleanup, body)` to run `cleanup` on that unwind. A cancelled fiber's
--- awaiters observe it through `try_await` (which yields `Was_Cancelled` rather
--- than hanging). An unhandled failure in any fiber aborts the cooperative run:
+-- A scheduler step returns a command containing the continuation. A
+-- `finally` around `recv` inside a fiber therefore runs when the command
+-- leaves the fiber and again when the resumed handler exits. This holds
+-- even if a message is ready. For a resource needed across steps, put the
+-- owning bracket around `run_async` and handle requests inside the bracket.
+--
+-- Cancellation is a cooperative unwind. `cancel(f)` marks `f` and all its
+-- descendants. Each stops at its next suspension point (`yield`, `await`,
+-- `send`, `recv`). Each active `on_cancel(cleanup, body)` runs its cleanup
+-- once on that unwind. Normal return and failure of the body do not trigger
+-- this hook. Awaiters observe cancellation through `try_await` (which yields
+-- `Was_Cancelled`). An unhandled failure in any fiber aborts the cooperative run:
 -- every other live fiber and descendant is cancelled, runnable cleanups drain,
 -- and the failure re-emerges from `run_async`/`run_lifo`.
 --
@@ -55,6 +60,7 @@ pub effect Async(a)
   bounded(Int) : Chan
   poll_send(Chan, a) : Signal
   poll_recv(Chan) : Wake(a)
+  poll_ready(Int) : Wake(Unit)
   never kill() : b
   never vanished() : b
 
@@ -131,6 +137,14 @@ pub fn recv(c : Chan) : a ! {Async(a)} =
     Gone => kill()
     Halt => kill()
 
+-- | Wait for a registered socket index under a reactor. False means the
+-- idle timeout expired. Cancellation takes the usual unwind path.
+pub fn await_ready(key : Int) : Bool ! {Async(a)} =
+  match poll_ready(key) of
+    Arrived(_) => true
+    Gone => false
+    Halt => kill()
+
 -- | Run `body`, and if it is cancelled (unwinds through `kill`), run `cleanup`
 -- once before the cancellation propagates outward. This is a forwarding handler:
 -- every `Async` operation `body` performs is relayed unchanged to the enclosing
@@ -157,6 +171,7 @@ pub fn on_cancel(
     bounded(n) resume k => k(bounded(n))
     poll_send(c, v) resume k => k(poll_send(c, v))
     poll_recv(c) resume k => k(poll_recv(c))
+    poll_ready(key) resume k => k(poll_ready(key))
     never vanished() => vanished()
     never kill() =>
       cleanup()
@@ -180,6 +195,7 @@ pub fn try_await(f : Fiber) : Outcome(a) =
     bounded(n) resume k => k(bounded(n))
     poll_send(c, v) resume k => k(poll_send(c, v))
     poll_recv(c) resume k => k(poll_recv(c))
+    poll_ready(key) resume k => k(poll_ready(key))
     never kill() => kill()
     never vanished() => Was_Cancelled
     return r => r
@@ -195,6 +211,7 @@ type Cmd(a, e : Row)
   | OpenedCap(Int, (Chan) -> Cmd(a, e) ! {e})
   | Sent(Int, a, (Signal) -> Cmd(a, e) ! {e})
   | Recving(Int, (Wake(a)) -> Cmd(a, e) ! {e})
+  | Parked(Int, (Wake(Unit)) -> Cmd(a, e) ! {e})
   | Died
   | Failed
   | Finished(a)
@@ -221,6 +238,7 @@ fn step(body : () -> a ! {Async(a) | e}) : Cmd(a, e) =
     poll_recv(c) resume k =>
       match c of
         Chan(cid) => Recving(cid, k)
+    poll_ready(key) resume k => Parked(key, k)
     never kill() => Died
     never vanished() => Died
     never fail() => Failed
@@ -263,6 +281,9 @@ type Sched(a, e : Row) = Sched {
   caps: List((Int, Int)),
   recv_waiters: List((Int, Int, (Wake(a)) -> Cmd(a, e) ! {e})),
   senders: List((Int, Int, a, (Signal) -> Cmd(a, e) ! {e})),
+  parked: List((Int, Int, (Wake(Unit)) -> Cmd(a, e) ! {e})),
+  idle: Option((List(Int)) -> Idle ! {e}),
+  closing: Option(a),
   next: Int,
   enq: (List(Ready(a, e)), Ready(a, e)) -> List(Ready(a, e))
 }
@@ -388,8 +409,8 @@ fn chan_put(
 -- Remove the first receiver blocked on channel `cid`, returning it plus the rest.
 fn take_recv(
   cid : Int,
-  rws : List((Int, Int, (Wake(a)) -> Cmd(a, e) ! {| e}))
-) : Option((Int, (Wake(a)) -> Cmd(a, e) ! {| e}, List((Int, Int, (Wake(a)) -> Cmd(a, e) ! {| e})))) =
+  rws : List((Int, Int, (Wake(b)) -> Cmd(a, e) ! {| e}))
+) : Option((Int, (Wake(b)) -> Cmd(a, e) ! {| e}, List((Int, Int, (Wake(b)) -> Cmd(a, e) ! {| e})))) =
   match rws of
     [] => None
     (c, who, k) :: rest =>
@@ -447,10 +468,10 @@ fn take_sender(
 -- with the grown queue. Used when a cancel lands on a fiber parked on `await`.
 fn evict_waiters(
   victims : List(Int),
-  ws : List((Int, Int, (Wake(a)) -> Cmd(a, e) ! {| e})),
+  ws : List((Int, Int, (Wake(b)) -> Cmd(a, e) ! {| e})),
   q : List(Ready(a, e)),
   enq : (List(Ready(a, e)), Ready(a, e)) -> List(Ready(a, e))
-) : (List((Int, Int, (Wake(a)) -> Cmd(a, e) ! {| e})), List(Ready(a, e))) =
+) : (List((Int, Int, (Wake(b)) -> Cmd(a, e) ! {| e})), List(Ready(a, e))) =
   match ws of
     [] => (Nil, q)
     (f, who, k) :: rest =>
@@ -500,14 +521,17 @@ fn cancel_tree(roots : List(Int), s : Sched(a, e)) : Sched(a, e) =
         (recv2, q2) =>
           match evict_senders(victims, s.senders, q2, s.enq) of
             (senders2, q3) =>
-              Sched {
-                ..s,
-                cancelled = cancelled2,
-                waiters = waiters2,
-                recv_waiters = recv2,
-                senders = senders2,
-                queue = q3
-              }
+              match evict_waiters(victims, s.parked, q3, s.enq) of
+                (pending, q4) =>
+                  Sched {
+                    ..s,
+                    cancelled = cancelled2,
+                    waiters = waiters2,
+                    recv_waiters = recv2,
+                    senders = senders2,
+                    parked = pending,
+                    queue = q4
+                  }
 
 -- Every live fiber except `me`: the ids in the run queue, waiters, recv-waiters,
 -- and senders. Used by the scheduler-global abort path when one fiber fails.
@@ -516,7 +540,7 @@ fn others(me : Int, s : Sched(a, e)) : List(Int) =
   let a2 = waiter_ids(s.waiters, a1)
   let a3 = waiter_ids(s.recv_waiters, a2)
   let a4 = sender_ids(s.senders, a3)
-  remove(me, a4)
+  remove(me, waiter_ids(s.parked, a4))
 
 fn queue_ids(q : List(Ready(a, e)), acc : List(Int)) : List(Int) =
   match q of
@@ -524,7 +548,7 @@ fn queue_ids(q : List(Ready(a, e)), acc : List(Int)) : List(Int) =
     Ready(id, _, _) :: rest => queue_ids(rest, Cons(id, acc))
 
 fn waiter_ids(
-  ws : List((Int, Int, (Wake(a)) -> Cmd(a, e) ! {| e})),
+  ws : List((Int, Int, (Wake(b)) -> Cmd(a, e) ! {| e})),
   acc : List(Int)
 ) : List(Int) =
   match ws of
@@ -654,6 +678,8 @@ fn drive(me : Int, cmd : Cmd(a, e), s : Sched(a, e)) : a =
                   )
             None =>
               drive(me, k(Go), Sched { ..s, chans = chan_put(cid, v, s.chans) })
+    Parked(key, k) =>
+      run_next(Sched { ..s, parked = append(s.parked, [(key, me, k)]) })
     Recving(cid, k) =>
       match chan_take(cid, s.chans) of
         Some((v, chans2)) =>
@@ -723,7 +749,11 @@ fn drive(me : Int, cmd : Cmd(a, e), s : Sched(a, e)) : a =
         if s.failed then
           fail()
         else
-          r
+          match s.idle of
+            None => r
+            Some(_) =>
+              let done = cancel_tree(others(me, s), s)
+              run_next(Sched { ..done, closing = Some(r) })
       else
         match wake(me, Arrived(r), s.waiters, s.queue, s.enq) of
           (ws, q) =>
@@ -736,6 +766,48 @@ fn drive(me : Int, cmd : Cmd(a, e), s : Sched(a, e)) : a =
                 },
               )
 
+fn pending_keys(ws : List((Int, Int, b))) : List(Int) =
+  match ws of
+    [] => Nil
+    (key, _, _) :: rest => Cons(key, pending_keys(rest))
+
+fn expire(ws : List((Int, Int, (Wake(Unit)) -> Cmd(a, e) ! {| e}))) : List(Ready(a, e)) =
+  match ws of
+    [] => Nil
+    (_, who, k) :: rest =>
+      Cons(Ready(who, \() -> k(Gone), \() -> k(Halt)), expire(rest))
+
+-- No current fiber owns a failed poll. Cancel every waiter, including root.
+fn abort_idle(s : Sched(a, e)) : Sched(a, e) =
+  let stopped = cancel_tree([0], s)
+  Sched { ..stopped, failed = true }
+
+-- Resume only one reader per observation. A read can consume the entire
+-- readiness of a socket, including for other waiters on the same key.
+fn idle_step(s : Sched(a, e)) : a =
+  match s.parked of
+    [] =>
+      match s.closing of
+        Some(r) =>
+          if s.failed then
+            fail()
+          else
+            r
+        None => fail()
+    _ :: _ =>
+      match s.idle of
+        None => fail()
+        Some(wait) =>
+          match wait(pending_keys(s.parked)) of
+            PollError => run_next(abort_idle(s))
+            Expired =>
+              run_next(Sched { ..s, queue = expire(s.parked), parked = Nil })
+            Selected(key) =>
+              match take_recv(key, s.parked) of
+                None => run_next(abort_idle(s))
+                Some((who, k, rest)) =>
+                  drive(who, k(Arrived(())), Sched { ..s, parked = rest })
+
 -- Dequeue the next runnable fiber. A cancelled fiber runs its `stop` thunk (into
 -- its `kill` unwind); otherwise its `go` thunk. While failure is pending, fiber
 -- 0 waits behind every other ready fiber; once it is alone, it may enter or resume
@@ -744,7 +816,7 @@ fn drive(me : Int, cmd : Cmd(a, e), s : Sched(a, e)) : a =
 -- even a requested main stop rotates until all other ready cleanup has run.
 fn run_next(s : Sched(a, e)) : a =
   match s.queue of
-    [] => fail()
+    [] => idle_step(s)
     Ready(id, go, stop) :: rest =>
       if s.failed && id == 0 then
         match rest of
@@ -795,6 +867,9 @@ fn fresh(enq : (List(Ready(a, e)), Ready(a, e)) -> List(Ready(a, e))) : Sched(a,
     caps = Nil,
     recv_waiters = Nil,
     senders = Nil,
+    parked = Nil,
+    closing = None,
+    idle = None,
     next = 1,
     enq = enq
   }
@@ -814,6 +889,19 @@ fn fresh(enq : (List(Ready(a, e)), Ready(a, e)) -> List(Ready(a, e))) : Sched(a,
 -- ```
 pub fn run_async(main : () -> a ! {Async(a) | e}) : a =
   drive(0, step(main), fresh(\(q, r) -> append(q, [r])))
+
+-- | An idle handler selects one pending index, expires the waiting group
+-- or aborts the run after unwinding every parked fiber.
+pub type Idle = Selected(Int) | Expired | PollError deriving (Eq, Show)
+
+-- | FIFO with an idle handler. On root return, unwind outstanding children
+-- before returning to the resource owner.
+pub fn run_waiting(
+  main : () -> a ! {Async(a) | e},
+  wait : (List(Int)) -> Idle ! {| e}
+) : a =
+  let initial = fresh(\(q, r) -> append(q, [r]))
+  drive(0, step(main), Sched { ..initial, idle = Some(wait) })
 
 -- | The policy-neutral entry point: run `main` under the deployment's default
 -- cooperative scheduler. It is `run_async` (FIFO) by default, and the `--scheduler`

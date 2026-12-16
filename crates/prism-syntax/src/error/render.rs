@@ -4,7 +4,9 @@ use ariadne::{Color, Config, IndexType, Label, Report, ReportKind, Source};
 use marginalia::Span;
 
 use super::source::SourceMap;
-use super::{Diag, Error, ErrorCode, Origin, ParseError, TypeError};
+use super::{
+    Diag, Error, ErrorCode, Origin, ParseError, TypeError, TypedCoreEffectLoweringFailure,
+};
 
 // The one report configuration, so every diagnostic in the compiler is drawn the
 // same way. Spans here are byte offsets, and the renderer indexes by character
@@ -31,6 +33,9 @@ impl Error {
             | Self::CodegenDocs(_)
             | Self::CodegenFormat(_)
             | Self::CodegenDump(_)
+            | Self::TypedCoreEffectLowering(TypedCoreEffectLoweringFailure::Unsupported {
+                ..
+            })
             | Self::CodegenVerification(_) => "Codegen Error",
             Self::ResolveModule(_)
             | Self::ResolveProject(_)

@@ -1,5 +1,6 @@
 use indoc::indoc;
 use prism::core::Digest;
+use prism::types::variance::Variance;
 use prism::types::NominalRepr;
 use prism::{
     check_with_seed, module_interface, with_prelude, Error, ModuleInterface, Root, Sym,
@@ -289,7 +290,7 @@ fn reexports_survive_module_interfaces() {
     use std::collections::BTreeMap;
     use std::sync::Arc;
 
-    let sub = "pub type Shade = Bright | Dim deriving (Eq, Show)\n";
+    let sub = "pub type Shade = Bright | Dim deriving (Eq, Show)\nopaque type Wrapper(a) = Concealed(a) deriving (Portable)\n";
     let module = "import Sub (..)\n\npub import Sub (..)\n\npub fn shade_word(s : Shade) : String = show(s)\n";
     let modules: BTreeMap<String, String> = [("Sub".to_string(), sub.to_string())].into();
     let roots = vec![
@@ -302,6 +303,10 @@ fn reexports_survive_module_interfaces() {
     ];
     let interface = module_interface(module, &with_prelude(module), &roots).unwrap();
     let seed = interface.rehydrate().unwrap().typecheck_seed();
+    assert!(!seed.constructors().contains_key("Sub.Concealed"));
+    let wrapper = &seed.data_types()["Sub.Wrapper"];
+    assert!(wrapper.ctors.is_empty());
+    assert_eq!(wrapper.evidence.variance, [Variance::Covariant]);
     assert!(
         seed.data_types().contains_key("Sub.Shade"),
         "the re-exported type must rehydrate from the interface"
@@ -311,4 +316,37 @@ fn reexports_survive_module_interfaces() {
             && seed.constructors().contains_key("Sub.Dim"),
         "the re-exported constructors must rehydrate from the interface"
     );
+}
+
+#[test]
+fn opaque_capture_requires_checked_evidence() {
+    let client = indoc! {r"
+        fn ship(f : (() -> Int) @ portable) = f()
+        fn send(x : Ticket) = ship(\() -> read(x))
+    "};
+    let module = |derive: &str| {
+        interface(&format!("opaque newtype Ticket = Secret(Int) {derive}\npub fn read(x : Ticket) : Int = match x of\n  Secret(i) => i\n"))
+    };
+    let hidden = module("");
+    let certified = module("deriving (Portable)");
+    assert_ne!(hidden.digest, certified.digest);
+    assert!(!certified.to_json().unwrap().contains("Secret"));
+    let err = check_with_seed(client, &hidden.rehydrate().unwrap().typecheck_seed()).unwrap_err();
+    assert!(
+        format!("{err:?}").contains("representation hidden"),
+        "{err}"
+    );
+    check_with_seed(client, &certified.rehydrate().unwrap().typecheck_seed()).unwrap();
+    let invalid="type Nested = Nested(() -> Int)\nopaque newtype Ticket = Secret(Nested) deriving (Portable)\n";
+    assert!(module_interface(invalid, &with_prelude(invalid), &[]).is_err());
+}
+
+#[test]
+fn opaque_variance_survives_rehydration() {
+    let client = "fn widen(x : Vessel((Int) -> Int)) : Vessel(((Int) -> Int) @ once) = x\n";
+    let positive = interface("opaque type Vessel(a) = Private(a)\n");
+    let negative = interface("opaque type Vessel(a) = Private((a) -> Int)\n");
+    assert_ne!(positive.digest, negative.digest);
+    check_with_seed(client, &positive.rehydrate().unwrap().typecheck_seed()).unwrap();
+    assert!(check_with_seed(client, &negative.rehydrate().unwrap().typecheck_seed()).is_err());
 }

@@ -13,11 +13,11 @@
 -- class (see `Wire`/deriving) supplies `arbitrary : Gen(a)` for user types by
 -- composing these combinators, so a derived instance plugs in with no rework.
 --
--- Shrinking is intentionally omitted. The seam is the seed and size carried on a
--- failing `Outcome`: a counterexample reproduces exactly via `gen_at`, and a
--- future `shrink : (a) -> List(a)` hook would thread through `check_go` without
--- changing this surface.
+-- Use `check_shrinking` to retain the original failure and reduce it with
+-- an ordered shrinker. The first failing child wins. Replay regenerates
+-- one case directly and checks the complete reduction against its path.
 
+import Data.String (str_join)
 import Data.List (..)
 import Data.Foldable (..)
 
@@ -413,6 +413,11 @@ pub type Outcome(a) = Passed(Int) | Failed(a, Int, U64, Int) deriving (Eq, Show)
 fn seed_for(base : U64, i : Int) : U64 =
   sm_out(base + to_u64(i) * splitmix_gamma)
 
+fn draw_case(cfg : Config, gen : Gen(a), i : Int) =
+  let size = 1 + mod(i, cfg.max_size)
+  let seed = seed_for(cfg.seed, i)
+  (gen_at(gen, seed, size), seed, size)
+
 fn check_go(
   cfg : Config,
   gen : Gen(a),
@@ -422,9 +427,7 @@ fn check_go(
   if i >= cfg.count then
     Passed(i)
   else
-    let sz = 1 + mod(i, cfg.max_size)
-    let sd = seed_for(cfg.seed, i)
-    let x = gen_at(gen, sd, sz)
+    let (x, sd, sz) = draw_case(cfg, gen, i)
     if prop(x) then
       check_go(cfg, gen, prop, i + 1)
     else
@@ -492,3 +495,186 @@ pub fn show_outcome(name : String, o : Outcome(a)) : String given Show(a) =
           " size ",
           show(sz),
         ])
+
+-- | Stop after this many candidate checks, even for a cyclic shrinker.
+pub let default_shrink_limit : Int = 1000
+
+-- | A bounded reduction. The path contains zero-based child indices.
+-- Attempts count both passing and failing candidates. Exhaustion means
+-- the last failure may still have a smaller failing child.
+pub type Counterexample(a) = Counterexample {
+  original: a,
+  shrunk: a,
+  seed: U64,
+  case_seed: U64,
+  iteration: Int,
+  size: Int,
+  path: List(Int),
+  attempts: Int,
+  exhausted: Bool
+} deriving (Eq, Show)
+
+-- | A run can pass, falsify its property, or reject invalid settings
+-- or a replay that no longer matches the failure.
+pub type PropertyResult(a)
+  = Verified(Int)
+  | Falsified(Counterexample(a))
+  | ReplayError(String)
+  deriving (Eq, Show)
+
+-- | Use this shrinker when a type has no smaller example.
+pub fn no_shrink(_value : a) : List(a) = []
+
+let shrink_divisor : Int = 2
+
+-- Subtract decreasing deltas. Never negate the input, even at Int minimum.
+fn smaller(n : Int, delta : Int) : List(Int) =
+  if delta == 0 then
+    []
+  else
+    n - delta :: smaller(n, delta / shrink_divisor)
+
+-- | Try zero first, then increasing magnitudes towards the original.
+pub fn shrink_int(n : Int) : List(Int) =
+  if n == 0 then
+    []
+  else
+    0 :: smaller(n, n / shrink_divisor)
+
+-- | Try false before true.
+pub fn shrink_bool(b : Bool) : List(Bool) =
+  if b then
+    [false]
+  else
+    []
+
+-- | Remove an optional value before shrinking its contents.
+pub fn shrink_option(shrink, value) =
+  match value of
+    None => []
+    Some(x) => None :: map(\(v) -> Some(v), shrink(x))
+
+-- | Reduce the left component first, then the right.
+pub fn shrink_pair(left, right, pair) =
+  let (x, y) = pair
+  append(map(\(v) -> (v, y), left(x)), map(\(v) -> (x, v), right(y)))
+
+fn removals(xs, width, prefix) =
+  match xs of
+    [] => []
+    _ :: _ =>
+      let (removed, tail) = split_at(width, xs)
+      let candidate = append(prefix, tail)
+      match tail of
+        [] => [candidate]
+        _ => candidate :: removals(tail, width, append(prefix, removed))
+
+fn chunks(xs, width) =
+  if width <= 0 then
+    []
+  else
+    append(removals(xs, width, []), chunks(xs, width / shrink_divisor))
+
+fn edits(shrink, xs) =
+  match xs of
+    [] => []
+    x :: rest =>
+      let here = map(\(v) -> v :: rest, shrink(x))
+      append(here, map(\(vs) -> x :: vs, edits(shrink, rest)))
+
+-- | Delete chunks from left to right, halving the width down to one,
+-- then shrink individual elements from left to right.
+pub fn shrink_list(shrink, xs) = append(chunks(xs, length(xs)), edits(shrink, xs))
+
+-- | Render a replay path. The root means no child was accepted.
+pub fn shrink_path(path : List(Int)) : String =
+  match path of
+    [] => "root"
+    _ => str_join(".", map(\(i) -> show_int(i), path))
+
+fn descend(shrink, prop, best, cursor, fuel) =
+  let (pending, index, path) = cursor
+  match pending of
+    [] => (best, path, fuel, false)
+    child :: rest =>
+      if fuel == 0 then
+        (best, path, fuel, true)
+      elif prop(child) then
+        descend(shrink, prop, best, (rest, index + 1, path), fuel - 1)
+      else
+        descend(
+            shrink,
+            prop,
+            child,
+            (shrink(child), 0, index :: path),
+            fuel - 1,
+          )
+
+fn reduce_case(cfg : Config, limit, shrink, prop, failure) =
+  let (original, i, seed, size) = failure
+  let (best, path, left, stopped) =
+    descend(shrink, prop, original, (shrink(original), 0, []), limit)
+  Falsified(
+      Counterexample {
+        original = original,
+        shrunk = best,
+        seed = cfg.seed,
+        case_seed = seed,
+        iteration = i,
+        size = size,
+        path = reverse(path),
+        attempts = limit - left,
+        exhausted = stopped
+      },
+    )
+
+fn valid_run(cfg : Config, limit) =
+  cfg.count >= 0 && cfg.max_size > 0 && limit >= 0
+
+-- | Search the same seeded stream as check_with. Reduce the first failure
+-- to a local minimum in the supplied order, bounded by candidate checks.
+pub fn check_shrinking(
+  cfg : Config,
+  limit : Int,
+  gen : Gen(a),
+  shrink : (a) -> List(a),
+  prop : (a) -> Bool
+) : PropertyResult(a) =
+  if valid_run(cfg, limit) then
+    match check_with(cfg, gen, prop) of
+      Passed(n) => Verified(n)
+      Failed(x, i, seed, size) =>
+        reduce_case(cfg, limit, shrink, prop, (x, i, seed, size))
+  else
+    ReplayError("invalid property settings")
+
+-- | Draw only case i, then repeat the ordered search. If a path is supplied,
+-- reject a passing case, a different first failing child or a stale suffix.
+-- Replay extends the five check_shrinking arguments with a case and optional path.
+-- lint: allow(L0103)
+pub fn replay_case(
+  cfg : Config,
+  limit : Int,
+  gen : Gen(a),
+  shrink : (a) -> List(a),
+  prop : (a) -> Bool,
+  i : Int,
+  expected : Option(String)
+) : PropertyResult(a) =
+  if not(valid_run(cfg, limit)) || i < 0 || i >= cfg.count then
+    ReplayError("case outside property run")
+  else
+    let (x, seed, size) = draw_case(cfg, gen, i)
+    if prop(x) then
+      match expected of
+        None => Verified(1)
+        Some(_) => ReplayError("replayed case now passes")
+    else
+      let result = reduce_case(cfg, limit, shrink, prop, (x, i, seed, size))
+      match (result, expected) of
+        (Falsified(c), Some(path)) =>
+          if shrink_path(c.path) == path then
+            result
+          else
+            ReplayError("shrink path changed")
+        _ => result

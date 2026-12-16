@@ -8,7 +8,7 @@ A `Gen(a)` is a seeded, sized function producing an `a`. It draws its randomness
 
 The generator TYPE and its combinators live here; a derived `Arbitrary(a)` class (see `Wire`/deriving) supplies `arbitrary : Gen(a)` for user types by composing these combinators, so a derived instance plugs in with no rework.
 
-Shrinking is intentionally omitted. The seam is the seed and size carried on a failing `Outcome`: a counterexample reproduces exactly via `gen_at`, and a future `shrink : (a) -> List(a)` hook would thread through `check_go` without changing this surface.
+Use `check_shrinking` to retain the original failure and reduce it with an ordered shrinker. The first failing child wins. Replay regenerates one case directly and checks the complete reduction against its path.
 
 ## Types
 
@@ -35,6 +35,36 @@ type Outcome(a) = Passed(Int) | Failed(a, Int, U64, Int) deriving (Eq, Show)
 ```
 
 The result of a property run: `Passed(n)` after `n` cases held, or `Failed(value, index, seed, size)` with the first counterexample and the seed and size that reproduce it via `gen_at`.
+
+### `Counterexample`
+
+```prism,def,h-4266265022bc3c69b24c75a840d080abb0515bb026a1a0dbe92126ef8c942197
+type Counterexample(a) = Counterexample {
+  original: a,
+  shrunk: a,
+  seed: U64,
+  case_seed: U64,
+  iteration: Int,
+  size: Int,
+  path: List(Int),
+  attempts: Int,
+  exhausted: Bool
+} deriving (Eq, Show)
+```
+
+A bounded reduction. The path contains zero-based child indices. Attempts count both passing and failing candidates. Exhaustion means the last failure may still have a smaller failing child.
+
+### `PropertyResult`
+
+```prism,def,h-d95afd49716faee9cd752f6c7631aae3cdc970083a8f0e912bd1f66d6f8903fa
+type PropertyResult(a)
+  = Verified(Int)
+  | Falsified(Counterexample(a))
+  | ReplayError(String)
+  deriving (Eq, Show)
+```
+
+A run can pass, falsify its property, or reject invalid settings or a replay that no longer matches the failure.
 
 ## Functions and Values
 
@@ -368,7 +398,7 @@ default_config.count
 
 ### `check_with`
 
-```prism,sig,h-1e94103fa95a821b850994cbc8acab6eb4e71b278d7eaf71c4afe44b38ff7c54
+```prism,sig,h-96983b44e4362166b7b25ad009cbce08f408e1b8c4d78f5eb6a29ccacbee74d7
 check_with : forall a. (Quickcheck.Config, Quickcheck.Gen(a), (a) -> Bool) -> Quickcheck.Outcome(a)
 ```
 
@@ -384,7 +414,7 @@ Quickcheck.Passed(100)
 
 ### `quickcheck`
 
-```prism,sig,h-545db99bf117aeed579cf58def5cfd414e249197dce82029d68cd6116cc0e135
+```prism,sig,h-daed8f6089ddf932a004b8b17a3ea821ecfa895257157062aee2b2aa798c6533
 quickcheck : forall a. (Quickcheck.Gen(a), (a) -> Bool) -> Quickcheck.Outcome(a)
 ```
 
@@ -431,3 +461,83 @@ positivity: FAILED after 12 tests.
   counterexample: 0
   reproduce: seed 42 size 5
 ```
+
+### `default_shrink_limit`
+
+```prism,sig,h-e5da13f8c4abe984fbd057d23572256eef7b9f29bf6ea8b9618280a94592589b
+default_shrink_limit : Int
+```
+
+Stop after this many candidate checks, even for a cyclic shrinker.
+
+### `no_shrink`
+
+```prism,sig,h-64baa03ee2e8149911aca72d68732b2d8249143ab1d92585ed1d36e0892fe87d
+no_shrink : forall a. (a) -> List(a)
+```
+
+Use this shrinker when a type has no smaller example.
+
+### `shrink_int`
+
+```prism,sig,h-1c45e2ac04526dbbfd5ae9419db9dc5869cbfaf49abfad9811c4d05e47ae144d
+shrink_int : (Int) -> List(Int)
+```
+
+Try zero first, then increasing magnitudes towards the original.
+
+### `shrink_bool`
+
+```prism,sig,h-5c95b9ed1804926472b3c0fe7a9636a7d5d41efc8d8fc3a0abda5ca79b903360
+shrink_bool : (Bool) -> List(Bool)
+```
+
+Try false before true.
+
+### `shrink_option`
+
+```prism,sig,h-d0e57b7287cb6e0c48894e3005b4c8034e351e00867a647a80a9f6ec0fdc4c4d
+shrink_option : forall e0 a b. ((a) -> List(b) ! {e0}, Option(a)) -> List(Option(b)) ! {e0}
+```
+
+Remove an optional value before shrinking its contents.
+
+### `shrink_pair`
+
+```prism,sig,h-a30b6582bba43f916528cb8b246b6d7f70018f3e05ce9d0ac159f6f11d0e1383
+shrink_pair : forall e0 a b. ((a) -> List(a) ! {e0}, (b) -> List(b) ! {e0}, (a, b)) -> List((a, b)) ! {e0}
+```
+
+Reduce the left component first, then the right.
+
+### `shrink_list`
+
+```prism,sig,h-30e0b7487d589b313187f14e5899496b93eb3570fee30c19ca1ed8d082e7b6cb
+shrink_list : forall e0 a. ((a) -> List(a) ! {e0}, List(a)) -> List(List(a)) ! {e0}
+```
+
+Delete chunks from left to right, halving the width down to one, then shrink individual elements from left to right.
+
+### `shrink_path`
+
+```prism,sig,h-e5429f585c2015d2e1395cacf54d6f0ff91b01d74fedd631a6c5ad5fafaaa395
+shrink_path : (List(Int)) -> String
+```
+
+Render a replay path. The root means no child was accepted.
+
+### `check_shrinking`
+
+```prism,sig,h-d3d2ee0ab1339734ad019d65c120d204965fee6fd68d97cd77107cc637c8ce9e
+check_shrinking : forall a. (Quickcheck.Config, Int, Quickcheck.Gen(a), (a) -> List(a), (a) -> Bool) -> Quickcheck.PropertyResult(a)
+```
+
+Search the same seeded stream as check_with. Reduce the first failure to a local minimum in the supplied order, bounded by candidate checks.
+
+### `replay_case`
+
+```prism,sig,h-db6fb7a1755467ecb237efeb57908a96e2410d7167337046f4f72c2c5560cdbc
+replay_case : forall a. (Quickcheck.Config, Int, Quickcheck.Gen(a), (a) -> List(a), (a) -> Bool, Int, Option(String)) -> Quickcheck.PropertyResult(a)
+```
+
+Draw only case i, then repeat the ordered search. If a path is supplied, reject a passing case, a different first failing child or a stale suffix. Replay extends the five check_shrinking arguments with a case and optional path.

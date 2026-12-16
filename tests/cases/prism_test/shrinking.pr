@@ -1,0 +1,20 @@
+-- Both the CLI test harness and native binaries run the same property.
+import Test (..)
+import Quickcheck (..)
+
+fn palindrome(xs : List(Int)) = reverse(xs) == xs
+
+fn check_reverse() =
+  property(
+      "reverse_identity",
+      gen_list(gen_int),
+      shrink_list(shrink_int),
+      palindrome,
+    )
+
+test fn reverse_identity() = check_reverse()
+
+fn main() =
+  handle check_reverse() with
+    never fail() => ()
+    return _ => ()

@@ -1,0 +1,48 @@
+import Concurrent (Async, Completed, Was_Cancelled, cancel, channel, fork, on_cancel, recv, run_async, send, try_await, yield)
+
+-- A segment exits when the scheduler takes the receive continuation.
+-- Its cleanup only traces exits. The resource owner surrounds the whole run.
+type Action = WakeChild | StopChild | FailParent
+
+fn segment(c) : Int ! {Async(Int), IO} =
+  handle recv(c) with
+    return n =>
+      println("return")
+      n
+    finally => println("segment")
+
+fn child(c) : Int ! {Async(Int), IO} =
+  println("park")
+  on_cancel(\() -> println("cancelled"), \() -> segment(c))
+
+fn scene(action) : Int ! {Async(Int), IO, Fail} =
+  let c = channel()
+  let f = fork(\() -> child(c))
+  yield()
+  println("parent")
+  match action of
+    WakeChild => send(c, 42)
+    StopChild =>
+      cancel(f)
+      cancel(f)
+    FailParent => fail()
+  match try_await(f) of
+    Completed(n) => n
+    Was_Cancelled => 0
+
+fn owner(action) =
+  handle run_async(\() -> scene(action)) with
+    return n => n
+    finally => println("owner")
+
+-- Even a buffered message crosses the scheduler's command boundary.
+fn ready() : Int ! {Async(Int), IO} =
+  let c = channel()
+  send(c, 7)
+  segment(c)
+
+fn main() =
+  println(run_async(ready))
+  println(owner(WakeChild))
+  println(owner(StopChild))
+  println(default(\() -> owner(FailParent), -1))

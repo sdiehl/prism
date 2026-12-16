@@ -7,8 +7,9 @@ use crate::core::fbip::{borrow_sigs, check_borrow_sigs, infer_borrow_sigs, Fips,
 use crate::core::opt::PassStage;
 use crate::core::typed::effect_lower::{FinishedLowering, TypedLoweringTransitionError};
 use crate::core::typed::{
-    explain_effect_tiers, insert_rc as insert_typed_rc, lower_effects as lower_typed_effects,
-    prepare_effects, reuse as reuse_typed, EffectPlan, Prepared, TypedLowering,
+    explain_effect_tiers, explain_suspension, insert_rc as insert_typed_rc,
+    lower_effects as lower_typed_effects, prepare_effects, reuse as reuse_typed, EffectPlan,
+    Prepared, TypedLowering,
 };
 use crate::core::{
     balanced, fip_annots, hash_program, hash_root, insert_rc, pp_core_pretty, reachable_fns, reuse,
@@ -25,7 +26,7 @@ use crate::store::commit_program;
 use crate::store::disk::{self as store, CommitStats, DefMeta};
 use crate::sym::Sym;
 use crate::syntax::ast::{Core as CorePhase, Fip, Program};
-use crate::syntax::desugar::desugar;
+use crate::syntax::desugar::desugar_seeded;
 use crate::syntax::reflect::parse_unit;
 use crate::tc::{check_seeded, Warning};
 use crate::types::{show_effects, show_type_with_effects, Checked, CtorInfo, TypecheckSeed};
@@ -36,6 +37,8 @@ mod backend;
 mod build;
 mod cache;
 mod config;
+#[cfg(feature = "native")]
+pub(crate) mod configuration;
 mod decision;
 mod diff;
 mod downstream;
@@ -94,6 +97,8 @@ pub use execution::{
     suspend_line_cuts, suspend_on, CutReport, CutTarget, DurableRun, RecordedRun, StepRuler,
     StepRulerRow, SuspendAtCut, SuspendCut, SuspendResult, STEP_RULER_FORMAT,
 };
+#[cfg(feature = "native")]
+pub(crate) use execution::{interpret_io_on_with_args_policy, IoPolicy};
 use front::{run_front, run_front_verdict, Front, FrontRequest};
 pub(crate) use identity::NAMESPACE_FORMAT;
 pub(crate) use identity::{
@@ -266,7 +271,8 @@ pub fn check_on(src: &str, roots: &[Root]) -> Result<Checked, Error> {
 pub fn check_with_seed(src: &str, seed: &TypecheckSeed) -> Result<Checked, Error> {
     let program = parse_unit(src)?;
     let program = resolve(program)?;
-    let program = desugar(program)?;
+    let (classes, values) = modules::desugar_scope(seed);
+    let program = desugar_seeded(program, &classes, &values, seed)?;
     Ok(check_seeded(&program, seed)?)
 }
 
@@ -902,7 +908,9 @@ fn tier_facts(src: &str, roots: &[Root], cfg: &Config) -> Result<TierFacts, Erro
 /// Fails on front-end or typed effect-lowering verification errors.
 pub(crate) fn typed_effect_plan(src: &str, roots: &[Root], cfg: &Config) -> Result<String, Error> {
     let facts = tier_facts(src, roots, cfg)?;
-    Ok(facts.plan.render_verified(&facts.lowering))
+    let mut text = facts.plan.render_verified(&facts.lowering);
+    explain_suspension(facts.prepared.functions(), &facts.plan, &mut text);
+    Ok(text)
 }
 
 /// The same facts in prose for each reachable definition.

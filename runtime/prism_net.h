@@ -16,6 +16,7 @@ long prism_prim_net_recv(long handle, long max);
 long prism_prim_net_send(long handle, long buf, long off);
 long prism_prim_net_close(long handle);
 long prism_prim_net_local_addr(long handle);
+long prism_prim_net_poll(long keys, long ms);
 long prism_prim_net_peer_addr(long handle);
 
 #endif /* PRISM_NET_H */

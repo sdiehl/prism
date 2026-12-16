@@ -150,6 +150,11 @@ fn nontight_effect_annotation_warns() {
         loose.iter().any(|m| m.contains("never performed")),
         "expected a non-tight effect-annotation warning, got {loose:?}"
     );
+    let forwarded = warns("effect Amb\n  choose(Int) : Int\nfn worker(k) : Int ! {Amb} =\n  var s := 0\n  k()\n  s := s + 1\n  s\n");
+    assert!(
+        forwarded.iter().all(|m| !m.contains("never performed")),
+        "{forwarded:?}"
+    );
     let tight = warns("effect Eff\n  op(Unit) : Int\nfn f() : Int ! {Eff} = op(())\n");
     assert!(
         tight.iter().all(|m| !m.contains("never performed")),

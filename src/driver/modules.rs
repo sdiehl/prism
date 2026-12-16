@@ -14,7 +14,7 @@ use crate::stdlib::STDLIB;
 use crate::store::disk::{Store, Written};
 use crate::sym::Sym;
 use crate::syntax::ast::{Core as CorePhase, Program};
-use crate::syntax::desugar::desugar_with_scope;
+use crate::syntax::desugar::{desugar_seeded, desugar_with_scope};
 use crate::syntax::reflect::parse_unit;
 use crate::tc::parse_checked_signature;
 use crate::types::{check_seeded, Checked, DeclInfo, TypecheckSeed};
@@ -31,15 +31,15 @@ use super::input::field;
 use super::scheduler::QueryScheduler;
 use super::{Config, PRELUDE, ROOT_MODULE_NAME};
 
-const MODULE_CHECK_QUERY_SCHEMA: &[u8] = b"prism-module-check-query-v3";
-const CHECKED_INTERFACE_QUERY_SCHEMA: &[u8] = b"prism-checked-interface-query-v3";
+const MODULE_CHECK_QUERY_SCHEMA: &[u8] = b"prism-module-check-query-v4";
+const CHECKED_INTERFACE_QUERY_SCHEMA: &[u8] = b"prism-checked-interface-query-v4";
 const CHECKED_INTERFACE_QUERY: &str = "checked-interface";
 // v6 keys the v4 body format by semantic tokens and explicit nominal
 // representation evidence. It still never publishes a
 // body whose inferred declarations or node facts contain unification
 // metavariables: such a body cannot be parsed back as a checked signature, and
 // a cache must never turn a valid cold build into a warm-build failure.
-const CHECKED_BODY_QUERY_SCHEMA: &[u8] = b"prism-checked-body-query-v6";
+const CHECKED_BODY_QUERY_SCHEMA: &[u8] = b"prism-checked-body-query-v7";
 const CHECKED_BODY_QUERY: &str = "checked-body";
 // v2 carries the checked handler-residual facts (known operations, opaque
 // effect labels, and an open-row marker). A v1 body cannot be promoted by
@@ -511,7 +511,9 @@ fn strip_prelude_declarations(program: &mut Program) {
         .retain(|name, _| program.exports.contains(name));
 }
 
-fn desugar_scope(seed: &TypecheckSeed) -> (BTreeMap<String, String>, BTreeMap<String, String>) {
+pub(super) fn desugar_scope(
+    seed: &TypecheckSeed,
+) -> (BTreeMap<String, String>, BTreeMap<String, String>) {
     let classes = seed
         .classes()
         .keys()
@@ -527,7 +529,7 @@ fn desugar_scope(seed: &TypecheckSeed) -> (BTreeMap<String, String>, BTreeMap<St
 
 fn check_module_job(job: &ModuleJob) -> Result<(CheckedModule, Option<CheckedBody>), Error> {
     let (classes, values) = desugar_scope(&job.seed);
-    let program = desugar_with_scope(job.resolved.clone(), &classes, &values)?;
+    let program = desugar_seeded(job.resolved.clone(), &classes, &values, &job.seed)?;
     let checked = check_seeded(&program, &job.seed)?;
     let interface = module_interface_from_checked(&job.entry, Some(&job.name), &program, &checked)?;
     let body = CheckedBody::new(&job.entry, Some(&job.name), &program, &checked, &interface)?;
@@ -548,7 +550,7 @@ fn check_root_job(
     seed: &TypecheckSeed,
 ) -> Result<(CheckedModule, Option<CheckedBody>), Error> {
     let (classes, values) = desugar_scope(seed);
-    let program = desugar_with_scope(resolved, &classes, &values)?;
+    let program = desugar_seeded(resolved, &classes, &values, seed)?;
     let checked = check_seeded(&program, seed)?;
     let interface = module_interface_from_checked(entry, None, &program, &checked)?;
     let body = CheckedBody::new(entry, None, &program, &checked, &interface)?;

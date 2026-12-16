@@ -768,7 +768,7 @@ impl<P: TypedCorePhase> Checker<'_, P> {
             rest.sig().effects(),
             "bind effect union",
         ) {
-            self.expect_subtype_type(comp.sig().result(), rest.sig().result(), "bind");
+            self.expect_derived_result(comp.sig().result(), rest.sig().result(), "bind");
             if !row_included(&effects, comp.sig().effects()) {
                 self.fail(Violation::RowMismatch {
                     site: Site::At("bind"),
@@ -1368,7 +1368,7 @@ impl<P: TypedCorePhase> Checker<'_, P> {
             });
         }
 
-        let discharged = self.exhaustively_handled_labels(body.sig().effects(), &instantiated_arms);
+        let discharged = self.exhaustively_handled_labels(body, &instantiated_arms);
         let residual = subtract_labels(body.sig().effects(), &discharged);
         if let Some(effects) = self.union_rows(&residual, &clause_effects, "handler effect union") {
             if !row_included(&effects, comp.sig().effects()) {
@@ -1437,10 +1437,12 @@ impl<P: TypedCorePhase> Checker<'_, P> {
 
     fn exhaustively_handled_labels(
         &self,
-        body: &EffRow,
+        body: &TypedComp,
         arms: &BTreeMap<Sym, Label>,
     ) -> BTreeSet<Label> {
-        body.labels()
+        body.sig()
+            .effects()
+            .labels()
             .into_iter()
             .filter(|label| {
                 let declared: Vec<_> = self
@@ -1450,10 +1452,13 @@ impl<P: TypedCorePhase> Checker<'_, P> {
                     .filter(|(_, operation)| operation.effect.name == label.name)
                     .map(|(name, _)| *name)
                     .collect();
-                !declared.is_empty()
-                    && declared
-                        .iter()
-                        .all(|name| arms.get(name).is_some_and(|handled| handled == *label))
+                declared.iter().any(|name| arms.contains_key(name))
+                    && declared.iter().all(|name| {
+                        arms.get(name).map_or_else(
+                            || body.excludes_operation(label.name, *name),
+                            |handled| handled == *label,
+                        )
+                    })
             })
             .cloned()
             .collect()

@@ -236,6 +236,13 @@ pub(super) const ENTRIES: &[Explanation] = &[
               actually holds.",
     },
     Explanation {
+        code: "E7405",
+        title: "unsupported effect handler or callback shape",
+        prose: "The program passed type checking, but the compiler could not represent a handler or callback even with continuation cells. The diagnostic names the construction that failed.",
+        example: "-- A callback stored in data may need a different calling convention at its reader.",
+        fix: "Give the callback an explicit effect row or move the handler closer to the operation. Report the program and the named shape if the error persists.",
+    },
+    Explanation {
         code: "E7500",
         title: "runtime fault",
         prose: "The program type-checked but faulted while running: division by zero, an explicit \

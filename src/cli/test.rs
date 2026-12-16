@@ -14,6 +14,14 @@ use super::CmdResult;
 #[allow(clippy::struct_excessive_bools)]
 #[derive(Clone, Debug, Default)]
 pub struct TestOptions {
+    /// Base seed for generated properties.
+    pub seed: Option<u64>,
+    /// Zero-based index in the seeded property stream.
+    pub case: Option<u32>,
+    /// Expected path through the ordered shrink tree.
+    pub shrink_path: Option<String>,
+    /// Interpreter transition budget per test.
+    pub max_steps: Option<usize>,
     /// Substring filter over logical test IDs.
     pub filter: Option<String>,
     /// Match the filter as a complete logical ID.

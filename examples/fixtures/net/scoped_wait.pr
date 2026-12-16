@@ -1,0 +1,89 @@
+import Net (Listener, Net, listener_address, net_accept, net_close, net_connect, net_listen, net_local_addr, net_peer_addr, net_poll, net_recv, net_send, run_net, with_tcp_accept, with_tcp_connection, with_tcp_listener)
+import Concurrent (Async, Completed, Was_Cancelled, cancel, channel, fork, on_cancel, recv, run_async, send, try_await, yield)
+
+-- The listener stays with the owner of the entire scheduler run. A parked
+-- child asks that owner to probe the socket, even during cancellation.
+-- A completed loopback connect puts a peer in the accept queue before the
+-- channel signals readiness. Cancellation never starts a blocking accept.
+effect Probe
+  inspect_listener() : Unit
+  queue_client() : Bool
+  accept_ready() : Unit
+
+fn worker(c) : Int ! {Async(Int), Probe, IO} =
+  inspect_listener()
+  println("park")
+  let n = on_cancel(\() -> inspect_listener(), \() -> recv(c))
+  println("resume")
+  accept_ready()
+  inspect_listener()
+  n
+
+fn drive_wait(stop) : Int ! {Async(Int), Probe, IO} =
+  let c = channel()
+  let child = fork(\() -> worker(c))
+  yield()
+  if stop then
+    cancel(child)
+    cancel(child)
+  elif queue_client() then
+    send(c, 42)
+  else
+    cancel(child)
+  match try_await(child) of
+    Completed(n) => n
+    Was_Cancelled =>
+      println("cancel")
+      0
+
+fn serve(stop, l : Listener) : Int ! {Net, IO, Fail} =
+  handle run_async(\() -> drive_wait(stop)) with
+    inspect_listener() resume k =>
+      match listener_address(l) of
+        Ok(_) => println("live")
+        Err(_) => println("stale")
+      k(())
+    queue_client() resume k =>
+      match listener_address(l) of
+        Err(_) => k(false)
+        Ok(addr) =>
+          match with_tcp_connection(addr, \(_) -> println("queued")) of
+            Ok(_) => k(true)
+            Err(_) => k(false)
+    accept_ready() resume k =>
+      match with_tcp_accept(l, \(_) -> println("accepted")) of
+        Ok(_) => ()
+        Err(_) => println("accept failed")
+      k(())
+    return n => n
+
+fn exercise(stop) : Unit ! {Net, IO, Fail} =
+  match with_tcp_listener("127.0.0.1:0", 1, serve(stop)) of
+    Ok(n) => println(n)
+    Err(e) => println(show(e))
+
+fn cases() =
+  exercise(false)
+  exercise(true)
+
+-- Forward every close so an early, duplicate or failed release is visible.
+fn observed() =
+  handle cases() with
+    net_listen(host, port, backlog) resume k =>
+      k(net_listen(host, port, backlog))
+    net_accept(h) resume k => k(net_accept(h))
+    net_connect(host, port) resume k => k(net_connect(host, port))
+    net_poll(keys, ms) resume k => k(net_poll(keys, ms))
+    net_recv(h, max) resume k => k(net_recv(h, max))
+    net_send(h, bs, off) resume k => k(net_send(h, bs, off))
+    net_close(h) resume k =>
+      let result = net_close(h)
+      match result of
+        Ok(_) => println("close")
+        Err(_) => println("failed close")
+      k(result)
+    net_local_addr(h) resume k => k(net_local_addr(h))
+    net_peer_addr(h) resume k => k(net_peer_addr(h))
+    return x => x
+
+fn main() = run_net(observed)

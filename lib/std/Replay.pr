@@ -20,6 +20,7 @@ type TraceEntry
   | TStr(String)
   | TBool(Bool)
   | TOut
+  | TNet(String)
 
 alias Trace = List(TraceEntry)
 
@@ -131,6 +132,7 @@ fn enc_entry(e) =
     TInt(n) => enc_field("I", show_int(n))
     TStr(s) => enc_field("S", s)
     TBool(b) => enc_field("B", if b then "1" else "0")
+    TNet(payload) => enc_field("N", payload)
     TOut => enc_field("O", "")
 
 -- | Encode a trace to a self-delimiting string for durable storage, read back
@@ -152,6 +154,8 @@ fn de_entry(tag, payload) =
     TInt(un_int(parse_int(payload)))
   elif str_eq(tag, "B") then
     TBool(str_eq(payload, "1"))
+  elif str_eq(tag, "N") then
+    TNet(payload)
   elif str_eq(tag, "O") then
     TOut
   else

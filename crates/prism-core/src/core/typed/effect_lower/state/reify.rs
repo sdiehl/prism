@@ -28,6 +28,7 @@ use crate::types::ty::Label;
 
 use super::super::super::verify::row_included;
 use super::super::abi::{self, lam};
+use super::super::checks::kind_name;
 use super::super::cleanup::{self, ExitDrivers};
 use super::super::flow::ThunkFlow;
 use super::super::latent::{self, Latent};
@@ -278,14 +279,18 @@ impl Reifier<'_> {
     /// Whether a callee declares a parameter as a thunk whose row reifies
     /// nothing for it: such a parameter is forced plain in its body.
     fn reads_plain(&self, callee: Sym, position: usize) -> bool {
-        let Some(CoreType::Thunk(sig)) = self
+        match self
             .sigs
             .get(&callee)
             .and_then(|sig| sig.params().get(position))
-        else {
-            return false;
-        };
-        !self.row_reifies_for(callee, Self::thunk_body_row(sig))
+        {
+            Some(CoreType::Thunk(sig)) => !self.row_reifies_for(callee, Self::thunk_body_row(sig)),
+            // A polymorphic slot cannot force its argument. Preserve each
+            // caller's representation through the store: a different caller
+            // passing a cells thunk cannot change a pure reader's result.
+            Some(CoreType::Source(Type::Var(_))) => true,
+            _ => false,
+        }
     }
 
     /// Whether a callee answers a thunk it built as cells, at a site whose
@@ -764,9 +769,32 @@ impl Reifier<'_> {
         })
     }
 
-    /// A call's arguments, with every literal thunk handed to a carrying
-    /// position rebuilt to answer with cells whether or not its own row says
-    /// so: the callee forces that position as cells for every caller.
+    /// A carrying parameter always reads cells. Both the enclosing direct
+    /// traversal and the island traversal resolve existing cells in their
+    /// own scope, but build new ones by the same rule.
+    fn cells_argument(
+        &mut self,
+        callee: Sym,
+        arg: &TypedValue,
+        existing: Option<TypedValue>,
+        want: Option<&CoreType>,
+    ) -> Option<TypedValue> {
+        let value = if let Some(value) = existing {
+            value
+        } else if let TypedValueKind::Thunk(body) = arg.kind() {
+            self.reified_thunk(arg, body)?
+        } else if let Some(value) = self.eta_cells(arg) {
+            value
+        } else {
+            return self.refuse(&format!(
+                "cannot pass `{}` to a cells parameter of `{}`",
+                describe(arg),
+                callee.as_str()
+            ));
+        };
+        self.carried(value, want)
+    }
+
     fn call_args(
         &mut self,
         callee: Sym,
@@ -774,63 +802,42 @@ impl Reifier<'_> {
         args: &[TypedValue],
     ) -> Option<Vec<TypedValue>> {
         let wanted = self.wanted(callee, instantiation);
-        let want = |i: usize| wanted.as_ref().and_then(|w| w.get(i).cloned());
         args.iter()
             .enumerate()
-            .map(|(i, arg)| match &arg.kind {
-                TypedValueKind::Thunk(body) if self.carries(callee, i) => {
-                    let rebuilt = self.reified_thunk(arg, body)?;
-                    self.carried(rebuilt, want(i).as_ref())
-                }
-                _ if self.carries(callee, i) => {
-                    let value = if self.cells_value(arg) {
-                        self.value(arg)?
-                    } else if let Some(rebuilt) = self.eta_cells(arg) {
-                        rebuilt
+            .map(|(i, arg)| {
+                let want = wanted.as_ref().and_then(|params| params.get(i));
+                if self.carries(callee, i) {
+                    let existing = if self.cells_value(arg) {
+                        Some(self.value(arg)?)
                     } else {
-                        let why = format!(
-                            "`{}` handed to a cells position of `{}` and not cells",
-                            describe(arg),
-                            callee.as_str()
-                        );
-                        return self.refuse(&why);
+                        None
                     };
-                    self.carried(value, want(i).as_ref())
-                }
-                _ => {
-                    let value = self.value(arg)?;
-                    match want(i) {
-                        Some(want) if phantom_rows_apart(value.ty(), &want) => {
-                            self.bridge(value, want)
-                        }
-                        _ => Some(value),
-                    }
+                    self.cells_argument(callee, arg, existing, want)
+                } else {
+                    self.plain_argument(arg, want)
                 }
             })
             .collect()
     }
 
-    /// An application's arguments as the function applied declares them. A
-    /// value a member answered spells the closed row of the cells that
-    /// answered it, while the function applied still spells the row variable
-    /// of the function it was written in; the two are one representation,
-    /// and the argument crosses through the word bridge.
+    /// A value returned by a member spells a closed row where its reader
+    /// may still name a row variable. The two share one representation.
+    fn plain_argument(&mut self, arg: &TypedValue, want: Option<&CoreType>) -> Option<TypedValue> {
+        let value = self.value(arg)?;
+        match want {
+            Some(ty) if phantom_rows_apart(value.ty(), ty) => self.bridge(value, ty.clone()),
+            _ => Some(value),
+        }
+    }
+
     fn app_args(&mut self, callee: &TypedComp, args: &[TypedValue]) -> Option<Vec<TypedValue>> {
-        let params: Vec<CoreType> = match callee.sig().result() {
-            CoreType::Function(fun) => fun.params().to_vec(),
-            _ => Vec::new(),
+        let params = match callee.sig().result() {
+            CoreType::Function(fun) => fun.params(),
+            _ => &[],
         };
         args.iter()
             .enumerate()
-            .map(|(i, arg)| {
-                let value = self.value(arg)?;
-                match params.get(i) {
-                    Some(want) if phantom_rows_apart(value.ty(), want) => {
-                        self.bridge(value, want.clone())
-                    }
-                    _ => Some(value),
-                }
-            })
+            .map(|(i, arg)| self.plain_argument(arg, params.get(i)))
             .collect()
     }
 
@@ -1029,9 +1036,54 @@ impl Reifier<'_> {
         result
     }
 
-    /// A value, with every word-width name recovered at the type its use
-    /// expects. Nothing else about a value changes: the cells carry values as
-    /// they were, and only the width they cross at is new.
+    // A constructor can widen a pure callback to an effectful field by
+    // subsumption. Adapt just the stored occurrence to the row its pattern
+    // reader sees. Other uses of the same binder may still be direct.
+    fn adapt_stored_callbacks(
+        &mut self,
+        original: &TypedValue,
+        rebuilt: &mut TypedValue,
+    ) -> Option<()> {
+        let TypedValueKind::Ctor {
+            name,
+            instantiation,
+            fields,
+            ..
+        } = original.kind()
+        else {
+            return Some(());
+        };
+        if !fields
+            .iter()
+            .any(|field| matches!(field.ty(), CoreType::Thunk(_)))
+        {
+            return Some(());
+        }
+        let TypedValueKind::Ctor { fields: stores, .. } = &mut rebuilt.kind else {
+            return self.refuse("a constructor changed shape while rewriting its fields");
+        };
+        let Some(declared) = self
+            .env
+            .constructor(*name)
+            .and_then(|ctor| instantiate_constructor(ctor, instantiation).ok())
+        else {
+            return self.refuse(&format!("cannot instantiate the fields of `{name}`"));
+        };
+        for ((field, store), expected) in fields.iter().zip(stores).zip(&declared.fields) {
+            if self.reified_thunk_type(expected).is_some()
+                && self.reified_thunk_type(field.ty()).is_none()
+                && !self.cells_value(field)
+            {
+                let Some(callback) = self.eta_cells(field) else {
+                    return self.refuse(&format!("cannot lift a callback stored in `{name}`"));
+                };
+                *store = callback;
+            }
+        }
+        Some(())
+    }
+
+    /// Recover word-width names at their use types and adapt stored callbacks.
     fn value(&mut self, value: &TypedValue) -> Option<TypedValue> {
         let ty = value.ty().clone();
         match &value.kind {
@@ -1091,7 +1143,7 @@ impl Reifier<'_> {
                     .iter()
                     .map(|field| self.value(field))
                     .collect::<Option<Vec<_>>>()?;
-                Some(TypedValue::new(
+                let mut rebuilt = TypedValue::new(
                     ty,
                     TypedValueKind::Ctor {
                         name: *name,
@@ -1099,7 +1151,9 @@ impl Reifier<'_> {
                         instantiation: instantiation.clone(),
                         fields,
                     },
-                ))
+                );
+                self.adapt_stored_callbacks(value, &mut rebuilt)?;
+                Some(rebuilt)
             }
             TypedValueKind::Tuple(fields) => {
                 let fields = fields
@@ -1285,7 +1339,7 @@ impl Reifier<'_> {
             _ => {
                 return self.refuse(&format!(
                     "a direct {} the reified rewrite does not cover",
-                    comp_kind_name(comp)
+                    kind_name(comp.kind())
                 ))
             }
         };
@@ -1741,29 +1795,11 @@ impl Reifier<'_> {
                 "a call to `{}` the reified rewrite does not cover",
                 callee.as_str()
             )),
-            other => self.refuse(&format!("a {} the reified rewrite does not cover", {
-                let _ = other;
-                comp_kind_name(comp)
-            })),
+            other => self.refuse(&format!(
+                "a {} the reified rewrite does not cover",
+                kind_name(other)
+            )),
         }
-    }
-}
-
-/// The name of a computation's shape, for a decline that has to say what it
-/// met without printing the term.
-const fn comp_kind_name(comp: &TypedComp) -> &'static str {
-    match comp.kind() {
-        TypedCompKind::Return(_) => "return",
-        TypedCompKind::Bind(..) => "bind",
-        TypedCompKind::Do { .. } => "operation",
-        TypedCompKind::If(..) => "conditional",
-        TypedCompKind::Case(..) => "case",
-        TypedCompKind::App { .. } => "application",
-        TypedCompKind::Call { .. } => "call",
-        TypedCompKind::Force(_) => "force",
-        TypedCompKind::Lam(..) => "lambda",
-        TypedCompKind::Handle { .. } => "handle",
-        _ => "computation",
     }
 }
 
@@ -2536,7 +2572,10 @@ impl Rewrite for Sites<'_, '_> {
         {
             return self.reifier.value(value).unwrap_or_else(|| value.clone());
         }
-        self.descend_value(value, cx)
+        let mut rebuilt = self.descend_value(value, cx);
+        // Failure is retained by the reifier and checked after the walk.
+        let _ = self.reifier.adapt_stored_callbacks(value, &mut rebuilt);
+        rebuilt
     }
 
     fn comp(&mut self, comp: &TypedComp, cx: &Self::Ctx) -> TypedComp {
@@ -2550,35 +2589,18 @@ impl Rewrite for Sites<'_, '_> {
         {
             let instantiation = self.reifier.site_instantiation(*callee, instantiation);
             let wanted = self.reifier.wanted(*callee, &instantiation);
-            let want = |i: usize| wanted.as_ref().and_then(|w| w.get(i).cloned());
             let args = args
                 .iter()
                 .enumerate()
-                .map(|(i, arg)| match &arg.kind {
-                    TypedValueKind::Thunk(body) if self.reifier.carries(*callee, i) => self
-                        .reifier
-                        .reified_thunk(arg, body)
-                        .and_then(|rebuilt| self.reifier.carried(rebuilt, want(i).as_ref()))
-                        .unwrap_or_else(|| arg.clone()),
-                    _ if self.reifier.carries(*callee, i) => {
-                        let value = if self.reifier.cells_value(arg) {
-                            self.value(arg, cx)
-                        } else if let Some(rebuilt) = self.reifier.eta_cells(arg) {
-                            rebuilt
-                        } else {
-                            let why = format!(
-                                "`{}` handed to a cells position of `{}` and not cells (direct)",
-                                describe(arg),
-                                callee.as_str()
-                            );
-                            let _: Option<()> = self.reifier.refuse(&why);
-                            return arg.clone();
-                        };
-                        self.reifier
-                            .carried(value, want(i).as_ref())
-                            .unwrap_or_else(|| arg.clone())
+                .map(|(i, arg)| {
+                    if !self.reifier.carries(*callee, i) {
+                        return self.value(arg, cx);
                     }
-                    _ => self.value(arg, cx),
+                    let existing = self.reifier.cells_value(arg).then(|| self.value(arg, cx));
+                    let want = wanted.as_ref().and_then(|params| params.get(i));
+                    self.reifier
+                        .cells_argument(*callee, arg, existing, want)
+                        .unwrap_or_else(|| arg.clone())
                 })
                 .collect();
             let call = TypedComp::new(

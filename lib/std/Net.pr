@@ -31,12 +31,12 @@
 -- host, so a program that branches on an error is branching on what happened
 -- rather than on which libc it was built against.
 --
--- Ownership is lexical, not collected. The close is each bracket's `finally`
--- clause, so it runs on return and on abandonment: a body that answers `Ok` or
--- `Err`, and one that leaves by performing `fail()` or by being cancelled, whose
--- continuation a handler outside drops, both release the socket before the run
--- goes on. The bracket intercepts none of those effects to do it, so they stay
--- out of the row of a program that touches the network.
+-- The bracket closes its socket in `finally` on return or abandonment.
+-- If an outer handler saves a continuation and returns without resuming,
+-- the socket is already closed when the continuation runs later. This can
+-- happen when a fiber yields or waits on a channel. For a socket needed
+-- across steps, run the scheduler inside the bracket and have the owner
+-- handle socket requests from fibers. Join the fibers before returning.
 --
 -- A handle outliving its bracket is not a hazard even where the escape check
 -- cannot see it, only a mistake with a deterministic answer: closing retires the
@@ -45,6 +45,8 @@
 -- offered a live handle of the wrong kind (accepting on a stream, reading from a
 -- listener) reports `Closed` for the same reason, in both tiers.
 
+import Concurrent (Async, Expired, PollError, Selected, run_waiting)
+import Data.List (reverse)
 import Data.Char (is_digit)
 import Data.String (index_of, starts_with, str_slice)
 import Wire (bytes_buf, bytes_of_buf, wire_len)
@@ -117,6 +119,7 @@ pub effect Net
   net_listen(String, Int, Int) : Result(Int, NetError)
   net_accept(Int) : Result(Int, NetError)
   net_connect(String, Int) : Result(Int, NetError)
+  net_poll(List(Int), Int) : Result(List(Int), NetError)
   net_recv(Int, Int) : Result(Bytes, NetError)
   net_send(Int, Bytes, Int) : Result(Int, NetError)
   net_close(Int) : Result(Unit, NetError)
@@ -189,6 +192,10 @@ pub fn run_net(action : () -> a ! {Net | e}) : a =
     net_accept(h) resume k => k(net_classify(prim_net_accept(h)))
     net_connect(host, port) resume k =>
       k(net_classify(prim_net_connect(host, port)))
+    net_poll(keys, ms) resume k =>
+      match (net_classify(prim_net_poll(pack_keys(keys, buf_empty()), ms))) of
+        Err(e) => k(Err(e))
+        Ok(bits) => k(Ok(members(keys, bits, 0)))
     net_recv(h, max) resume k => k(net_received(prim_net_recv(h, max)))
     net_send(h, bs, off) resume k =>
       k(net_classify(prim_net_send(h, bytes_buf(bs), off)))
@@ -297,15 +304,12 @@ pub fn with_tcp_listener(
   backlog : Int,
   body : (Listener @ noescape) -> a ! {Net | e}
 ) : Result(a, NetError) ! {Net | e} =
-  match split_address(address) of
+  match acquire(Listen(address, backlog)) of
     Err(x) => Err(x)
-    Ok((host, port)) =>
-      match net_listen(host, port, backlog) of
-        Err(x) => Err(x)
-        Ok(h) =>
-          handle body(Listener(h)) with
-            return r => Ok(r)
-            finally => release(h)
+    Ok(h) =>
+      handle body(Listener(h)) with
+        return r => Ok(r)
+        finally => release(h)
 
 -- | Wait for the next connection on `l` and run `body` with it, closing it when
 -- `body` is left, on return and on abandonment. One connection: call it again
@@ -329,15 +333,12 @@ pub fn with_tcp_connection(
   address : String,
   body : (Stream @ noescape) -> a ! {Net | e}
 ) : Result(a, NetError) ! {Net | e} =
-  match split_address(address) of
+  match acquire(Connect(address)) of
     Err(x) => Err(x)
-    Ok((host, port)) =>
-      match net_connect(host, port) of
-        Err(x) => Err(x)
-        Ok(h) =>
-          handle body(Stream(h)) with
-            return r => Ok(r)
-            finally => release(h)
+    Ok(h) =>
+      handle body(Stream(h)) with
+        return r => Ok(r)
+        finally => release(h)
 
 -- | Read at most `max` bytes, blocking until at least one arrives. A stream
 -- delivers what it has rather than what was asked for, so a reader loops on
@@ -407,3 +408,187 @@ pub fn peer_address(s : Stream) : Result(String, NetError) ! {Net | e} =
 pub fn listener_address(l : Listener) : Result(String, NetError) ! {Net | e} =
   match l of
     Listener(h) => net_local_addr(h)
+
+-- The host ABI uses little-endian logical handles and one membership byte
+-- per handle. The Net handler sees only sorted sets of logical handles.
+let handle_width : Int = 8
+
+let byte_base : Int = 256
+
+fn pack_handle(h : Int, left : Int, acc : Buf) : Buf =
+  if left == 0 then
+    acc
+  else
+    pack_handle(h / byte_base, left - 1, buf_push(acc, mod(h, byte_base)))
+
+fn pack_keys(keys : List(Int), acc : Buf) : Buf =
+  match keys of
+    [] => acc
+    h :: rest => pack_keys(rest, pack_handle(h, handle_width, acc))
+
+fn members(keys : List(Int), bits : Buf, i : Int) : List(Int) =
+  match keys of
+    [] => Nil
+    h :: rest =>
+      let tail = members(rest, bits, i + 1)
+      if buf_get(bits, i) == 0 then
+        tail
+      else
+        Cons(h, tail)
+
+-- | Bind a listener or connect a stream before starting a reactor.
+pub type Source = Listen(String, Int) | Connect(String) deriving (Eq, Show)
+
+-- | A group of sockets with a single lexical owner.
+opaque newtype Sources = Sources(List(Int))
+
+fn acquire(source : Source) =
+  match source of
+    Listen(address, backlog) =>
+      match split_address(address) of
+        Err(x) => Err(x)
+        Ok((host, port)) => net_listen(host, port, backlog)
+    Connect(address) =>
+      match split_address(address) of
+        Err(x) => Err(x)
+        Ok((host, port)) => net_connect(host, port)
+
+-- Each call owns one finally clause. Only the callback needs acquisition order.
+-- lint: allow(L0105)
+fn open_group(specs, handles, body) =
+  match specs of
+    [] => Ok(body(Sources(reverse(handles))))
+    src :: rest =>
+      match acquire(src) of
+        Err(x) => Err(x)
+        Ok(h) =>
+          handle open_group(rest, Cons(h, handles), body) with
+            return r => r
+            finally => release(h)
+
+-- | Acquire in list order and close in reverse order, including on partial
+-- acquisition failure. Keep the whole reactor run inside this callback.
+pub fn with_sources(
+  specs : List(Source),
+  body : (Sources @ noescape) -> a ! {Net | e}
+) : Result(a, NetError) ! {Net | e} =
+  open_group(specs, Nil, body)
+
+fn socket_at(sources : List(Int), i : Int) : Option(Int) =
+  match sources of
+    [] => None
+    h :: rest =>
+      if i == 0 then
+        Some(h)
+      else
+        socket_at(rest, i - 1)
+
+-- | Local address of the socket at a zero-based registration index.
+pub fn source_address(group : Sources, i : Int) =
+  match group of
+    Sources(handles) =>
+      match socket_at(handles, i) of
+        None => Err(Invalid)
+        Some(h) => net_local_addr(h)
+
+-- | Read a stream after its index becomes ready.
+pub fn receive_at(group : Sources, i : Int, max : Int) =
+  match group of
+    Sources(handles) =>
+      match socket_at(handles, i) of
+        None => Err(Invalid)
+        Some(h) => receive(Stream(h), max)
+
+-- | Accept one client after a listener becomes ready.
+pub fn accept_at(
+  group : Sources,
+  i : Int,
+  body : (Stream @ noescape) -> a ! {Net | e}
+) =
+  match group of
+    Sources(handles) =>
+      match socket_at(handles, i) of
+        None => Err(Invalid)
+        Some(h) => with_tcp_accept(Listener(h), body)
+
+fn add_key(h : Int, keys : List(Int)) : List(Int) =
+  match keys of
+    [] => [h]
+    x :: rest =>
+      if h == x then
+        keys
+      elif h < x then
+        Cons(h, keys)
+      else
+        Cons(x, add_key(h, rest))
+
+fn watch_keys(
+  sources : List(Int),
+  pending : List(Int),
+  acc : List(Int)
+) : Option(List(Int)) =
+  match pending of
+    [] => Some(acc)
+    i :: rest =>
+      match socket_at(sources, i) of
+        None => None
+        Some(h) => watch_keys(sources, rest, add_key(h, acc))
+
+fn contains_key(h : Int, keys : List(Int)) : Bool =
+  match keys of
+    [] => false
+    x :: rest => x == h || contains_key(h, rest)
+
+fn choose(
+  sources : List(Int),
+  pending : List(Int),
+  ready : List(Int),
+  prefer : (Int, Int) -> Bool,
+  best : Option(Int)
+) : Option(Int) =
+  match pending of
+    [] => best
+    i :: rest =>
+      match socket_at(sources, i) of
+        None => None
+        Some(h) =>
+          let next =
+            if contains_key(h, ready) then
+              match best of
+                None => Some(i)
+                Some(j) =>
+                  if prefer(i, j) then
+                    Some(i)
+                  else
+                    best
+            else
+              best
+          choose(sources, rest, ready, prefer, next)
+
+fn wait_for(sources, ms, prefer, pending) =
+  match watch_keys(sources, pending, Nil) of
+    None => PollError
+    Some(keys) =>
+      match net_poll(keys, ms) of
+        Err(_) => PollError
+        Ok([]) => Expired
+        Ok(ready) =>
+          match choose(sources, pending, ready, prefer, None) of
+            None => PollError
+            Some(i) => Selected(i)
+
+-- | Run FIFO fibers with read readiness inside with_sources. Workers use
+-- Concurrent.await_ready with a zero-based index. The owner can serve reads
+-- and accepts through an enclosing handler, keeping the group out of forked
+-- closures. Only an idle scheduler polls, for at most ms milliseconds per
+-- idle turn. An empty observation expires all current waits. The pure
+-- comparator selects one ready index, with ties going to the first waiter.
+pub fn run_reactor(
+  group : Sources,
+  ms : Int,
+  prefer : (Int, Int) -> Bool,
+  main : () -> a ! {Async(a), Net | e}
+) : a ! {Net, Fail | e} =
+  match group of
+    Sources(sources) =>
+      run_waiting(main, \(pending) -> wait_for(sources, ms, prefer, pending))

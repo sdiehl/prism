@@ -6,6 +6,7 @@
 use std::collections::BTreeMap;
 use std::fmt::Write;
 
+use super::property::Property;
 use super::runner::{Outcome, OutcomeKind};
 
 /// Render the results as a `JUnit` XML document.
@@ -114,6 +115,9 @@ fn detail(outcome: &Outcome) -> String {
     let Some(failure) = &outcome.failure else {
         return String::new();
     };
+    if let Some(property) = Property::decode(&failure.context) {
+        return property.to_string();
+    }
     let mut s = String::new();
     for (label, value) in [
         ("expected", &failure.expected),

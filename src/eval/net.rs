@@ -20,7 +20,16 @@ use std::collections::BTreeMap;
 use std::io::{ErrorKind, Read as _, Write as _};
 use std::net::{TcpListener, TcpStream};
 
-use super::Rv;
+#[cfg(unix)]
+use rustix::{
+    event::{poll, PollFd, PollFlags, Timespec},
+    io::Errno,
+};
+#[cfg(unix)]
+use std::time::{Duration, Instant};
+
+use super::{event_args, Obs, Rv};
+use crate::lineage::provenance::{CapEvent, CapOp, EventValue};
 
 // The classification codes, in step with the `#define`s at the top of
 // `runtime/prism_net.c` and with the `NetError` constructors in `lib/std/Net.pr`.
@@ -283,4 +292,129 @@ pub(super) fn local_addr(handle: i64) -> Rv {
 
 pub(super) fn peer_addr(handle: i64) -> Rv {
     addr(handle, false)
+}
+
+/// One membership byte per ascending logical handle. EOF and errors also
+/// complete a read, so they wake the owner just like incoming data.
+#[cfg(unix)]
+pub(super) fn poll_ready(keys: &[u8], ms: i64) -> Rv {
+    const WIDTH: usize = size_of::<i64>();
+    if !(0..=i64::from(i32::MAX)).contains(&ms)
+        || keys.is_empty()
+        || !keys.len().is_multiple_of(WIDTH)
+        || keys.len() > SLOTS * WIDTH
+    {
+        return err(INVALID);
+    }
+    TABLE.with_borrow(|table| {
+        let mut fds = Vec::new();
+        let mut prev = 0;
+        for bytes in keys.as_chunks::<WIDTH>().0 {
+            let h = i64::from_le_bytes(*bytes);
+            if h <= prev {
+                return err(INVALID);
+            }
+            prev = h;
+            fds.push(match table.open.get(&h) {
+                Some(Socket::Listener(l)) => PollFd::new(l, PollFlags::IN),
+                Some(Socket::Stream(s)) => PollFd::new(s, PollFlags::IN),
+                None => return err(CLOSED),
+            });
+        }
+        let deadline = Instant::now() + Duration::from_millis(ms.cast_unsigned());
+        loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            let timeout = Timespec::try_from(left).expect("bounded poll timeout");
+            match poll(&mut fds, Some(&timeout)) {
+                Ok(_) => break,
+                Err(Errno::INTR) if Instant::now() < deadline => {}
+                Err(Errno::INTR) => return ok(Rv::Buf(vec![0; fds.len()].into())),
+                Err(_) => return err(OTHER),
+            }
+        }
+        let bits: Vec<_> = fds
+            .iter()
+            .map(|fd| u8::from(!fd.revents().is_empty()))
+            .collect();
+        ok(Rv::Buf(bits.into()))
+    })
+}
+
+#[cfg(not(unix))]
+pub(super) fn poll_ready(_: &[u8], _: i64) -> Rv {
+    err(OTHER)
+}
+
+// The same event supplies lineage and replay. Keep the raw arguments (including
+// sent bytes) and validate the outcome as well as the request before resuming.
+pub(super) fn frame(event: &CapEvent) -> Result<Obs, String> {
+    serde_json::to_string(&(event.event_hash(), event))
+        .map(Obs::Net)
+        .map_err(|e| format!("network recording: {e}"))
+}
+
+pub(super) fn replay(op: CapOp, vals: &[Rv], frame: Obs) -> Result<Rv, String> {
+    let Obs::Net(payload) = frame else {
+        return Err("expected a network observation".into());
+    };
+    let (hash, event): (String, CapEvent) =
+        serde_json::from_str(&payload).map_err(|e| e.to_string())?;
+    if event.op != op || hash != event.event_hash() {
+        return Err("network operation or observation digest differs".into());
+    }
+    let Some((EventValue::Bool(success), args)) = event.args.split_last() else {
+        return Err("missing network result tag".into());
+    };
+    if event_args(vals) != args {
+        return Err("network arguments differ".into());
+    }
+    match (*success, op, event.result) {
+        (false, _, EventValue::Int(code)) if (OTHER..=LIMIT).contains(&code) => Ok(err(code)),
+        (true, CapOp::NetClose, EventValue::Unit) => Ok(ok(Rv::Unit)),
+        (true, CapOp::NetListen | CapOp::NetAccept | CapOp::NetConnect, EventValue::Int(h))
+            if h > 0 =>
+        {
+            Ok(ok(Rv::Int(h)))
+        }
+        (true, CapOp::NetSend, EventValue::Int(n)) if n >= 0 => Ok(ok(Rv::Int(n))),
+        (true, CapOp::NetLocalAddr | CapOp::NetPeerAddr, EventValue::Str(s)) => Ok(ok(Rv::Str(s))),
+        (true, CapOp::NetRecv, EventValue::Bytes(bytes)) => Ok(ok(Rv::Buf(bytes.into()))),
+        (true, CapOp::NetPoll, EventValue::Bytes(bits))
+            if matches!(vals, [Rv::Buf(keys), _] if keys.len() == bits.len()*size_of::<i64>())
+                && bits.iter().all(|&v| v <= 1) =>
+        {
+            Ok(ok(Rv::Buf(bits.into())))
+        }
+        _ => Err("invalid network outcome".into()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{frame, replay, REFUSED, RESET, TIMED_OUT};
+    use crate::eval::{net_outcome, Rv};
+    use crate::lineage::provenance::{CapEvent, CapOp, EventValue};
+
+    #[test]
+    fn replay_preserves_errors_and_rejects_different_writes() {
+        let bytes = b"\0\xff";
+        let args = [Rv::Int(1), Rv::Buf(bytes.to_vec().into()), Rv::Int(0)];
+        for code in [REFUSED, RESET, TIMED_OUT] {
+            let event = CapEvent {
+                op: CapOp::NetSend,
+                args: vec![
+                    EventValue::Int(1),
+                    EventValue::Bytes(bytes.to_vec()),
+                    EventValue::Int(0),
+                    EventValue::Bool(false),
+                ],
+                result: EventValue::Int(code),
+            };
+            let recorded = frame(&event).unwrap();
+            let answer = replay(event.op, &args, recorded.clone()).unwrap();
+            assert_eq!(net_outcome(&answer), (false, EventValue::Int(code)));
+            let changed = [Rv::Int(1), Rv::Buf(vec![0].into()), Rv::Int(0)];
+            assert!(replay(event.op, &changed, recorded).is_err());
+        }
+    }
 }

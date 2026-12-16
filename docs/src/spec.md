@@ -83,7 +83,7 @@ A second set of words is **contextual**: each names a construct only in one gram
 | `path`                  | the optic-literal head after `#`                                                           |
 | `Type`, `Row`, `Nat`    | kind names in a data-type parameter annotation                                             |
 
-The built-in type names `Int`, `I64`, `U64`, `Bool`, `Unit`, `Float`, `Char`, and `String` are also reserved. Prelude effect names such as `Console`, `FileSystem`, `Random`, `Entropy`, `Env`, and `Output` are ordinary library names, not lexical keywords ([capability effects](#capability-effects-and-io)). `Preempt` and `Net` are a narrower semantic reservation: the words still lex as identifiers, but user effect declarations with those names are rejected so the unshipped runtime seams cannot be given an incompatible meaning.
+The built-in type names `Int`, `I64`, `U64`, `Bool`, `Unit`, `Float`, `Char`, and `String` are also reserved. Prelude effect names such as `Console`, `FileSystem`, `Random`, `Entropy`, `Env`, and `Output` are ordinary library names, not lexical keywords ([capability effects](#capability-effects-and-io)). `Preempt` and `Net` are a narrower semantic reservation: the words still lex as identifiers, but user effect declarations with those names are rejected to keep their runtime meanings unambiguous.
 
 ### 3.3 Operators and Punctuation {#operators-and-punctuation}
 
@@ -471,7 +471,20 @@ A bare type variable written in a top-level function's signature is an implicit 
 
 Checking a value against an expected type uses **subsumption**, not equality. A more polymorphic type is accepted where a less polymorphic one is expected: a `forall` on the expected side introduces a rigid variable the value must satisfy for all instances, and a `forall` on the value side is instantiated to meet the expectation. Function subtyping is **contravariant** in the arguments and **covariant** in the result, so a function accepting more and returning less may stand in for one accepting less and returning more.
 
-Nominal datatype arguments are **invariant** by default: `T(a)` fits `T(b)` only when `a` and `b` are mutually compatible. This contains function and usage subtyping inside a datatype rather than silently reversing it at a later phase; in particular, a closure marked `@ once` cannot be widened to `@ many` through a record or sum parameter. `Array(a)` is the one nominal covariant exception, justified by its copy-on-write value semantics: a write through a widened array cannot mutate a shared narrower alias. An application through a still-flexible higher-kinded head is invariant because the eventual constructor's variance is not yet known.
+Prism infers **variance** for each datatype parameter from the fields stored by all constructors. If `A` fits `B`, a covariant `Producer(A)` fits `Producer(B)`. A contravariant `Consumer(B)` fits `Consumer(A)`. Invariant parameters require mutually compatible arguments.
+
+| Declaration                                 | Inferred rule |
+| ------------------------------------------- | ------------- |
+| `type Producer(a) = Produce(a)`             | Covariant     |
+| `newtype Consumer(a) = Consume((a) -> Int)` | Contravariant |
+| `type Codec(a) = Both(a, (a) -> Int)`       | Invariant     |
+| `type Marker(a) = Tag(Int)`                 | Invariant     |
+
+A reusable callback fits a single-use slot. A producer of reusable callbacks can therefore supply a producer of single-use callbacks. For a consumer the direction reverses, since accepting a single-use callback rules out calling it twice.
+
+Stored fields start positive. Function arguments reverse the direction and results preserve it. Nesting composes directions, so two reversals cancel. A mixed, unused or unknown parameter stays invariant. Effect-label arguments, flexible higher-kinded applications and row and natural parameters also stay invariant. `Array(a)` is covariant under copy-on-write value semantics. Copy-on-write does not change the direction of a stored function argument.
+
+The rule applies to recursive groups and to opaque types. An imported type supplies its checked variance through the module interface without exposing its constructors. A conversion has no runtime cost.
 
 Effect rows are checked by unification over scoped labels, not by covariant widening. Two rows are compared up to reordering but not multiplicity: `! {A, B}` and `! {B, A}` are the same row, while `! {A, A}` and `! {A}` are not. Unification hoists one demanded occurrence to the head of the other row before matching the tails. An open row `! {A | r}` unifies with any row that provides `A` by binding `r` to the remainder; for instance `! {A | r}` unifies with `! {A, B}` by binding `r` to `{B}`. This is how a caller's row absorbs a callee's. A unification that would make a row contain itself is rejected, so recursive effect rows do not arise.
 
@@ -1372,7 +1385,7 @@ Reading the outside world is itself effectful, and the row records which part of
 | `Entropy`    | `entropy`                                | fresh OS entropy, deliberately unlogged |
 | `Env`        | `getenv`, `args_count`, `arg`            | recorded                                |
 
-A function that reads input names exactly that capability in its row: a function calling `read_int` carries `! {Console}`, not a blanket `! {IO}`, so the row says which part of the world is read rather than merely that some IO happens.[^confession] The four recordable families above deliberately exclude `Entropy`: `Random` is the reproducible stream for simulation, while `Entropy` is the fresh source for key material. These shipped effect names are ordinary prelude definitions rather than [keywords](#keywords). The `Concurrent` library adds the `Clock` capability described below. `Preempt` and `Net` are reserved but unshipped seams: user effect declarations with either name are rejected, and neither enters the replayable capability set.
+A function that reads input names exactly that capability in its row: a function calling `read_int` carries `! {Console}`, not a blanket `! {IO}`, so the row says which part of the world is read rather than merely that some IO happens.[^confession] The four recordable families above deliberately exclude `Entropy`: `Random` is the reproducible stream for simulation, while `Entropy` is the fresh source for key material. These shipped effect names are ordinary prelude definitions rather than [keywords](#keywords). The `Concurrent` library adds the `Clock` capability described below. The [Net library](./stdlib/net.md) provides TCP sockets. The names `Preempt` and `Net` remain reserved for effect declarations and neither belongs to the replayable capability set.
 
 [^confession]: The row is itemized on purpose: a function may not claim a vague `IO` and leave which part of the world unsaid, because the capability it names is exactly the one record and replay will hold it to.
 
@@ -1632,7 +1645,11 @@ The clause is typed in `G`, the scope outside the handler, at the handler's resi
 
 Three gates keep the exactly-once promise. Every operation clause of a handler that carries the clause resumes at most once (E6088): with a `many` clause the machine would resume a segment whose cleanup has already run and re-enter a scope whose resource is gone, and no re-entry hook can reopen a socket. The cleanup performs no `never` operation, directly or through a call whose row names its effect (E6089), so a cleanup runs to completion and the cleanups pending behind it still run. A handler carries at most one such clause (E6090).
 
-The clause runs exactly once each time its handler is left, and a handler is left in one of two ways. On the **normal path** the `return` clause runs, then the cleanup, and the answer is unchanged. On the **abandoned path** an operation performed under the handler is answered by a clause outside it that drops the continuation; the cleanup is pending from the perform, and it runs when that clause body finishes without having resumed, before the clause's answer flows on. Several handlers abandoned together run their cleanups innermost first. A continuation that is resumed reinstates the handler instead, so nothing is pending and the handler is later left once, by whichever path it takes then. A `return` clause that itself aborts leaves its own handler's cleanup pending like any other. A mask changes which handler answers an operation, not which handlers it crosses, so a handler a masked operation skips is left through its cleanup if the continuation is dropped. A handler inside a segment that an outer `many` clause resumes twice is entered twice and left twice.
+The clause runs **once per handler exit**. On normal return the `return` clause runs, then cleanup, and the answer passes through unchanged. When an operation crosses a handler, its cleanup becomes pending. If the catching clause resumes before it finishes, the continuation reinstates the crossed handler and discharges that pending obligation. If the clause finishes without resuming, the pending cleanups run innermost first before its answer flows on. This includes a `return` clause that aborts and handlers skipped by a mask.
+
+**Saving a continuation counts as leaving the handler.** Returning a closure or a command that contains the continuation still finishes the catching clause. Each later invocation re-enters the crossed handler and owes a fresh cleanup on exit. For example, saving a continuation and invoking it twice produces three exits. Resuming twice inside the original clause produces two. Re-entry does not repeat any resource acquisition that preceded the captured operation.
+
+`Concurrent` returns a scheduler command for each receive, even when a message is already buffered. A `finally` around the receive inside a fiber runs at that boundary and again when the resumed handler exits. To keep a resource live across steps, put the owning bracket around the scheduler and finish or join the children before leaving it. Use `on_cancel` for work specific to cancellation. See [scoped callbacks](#coeffect-noescape) for a listener example.
 
 ```prism
 effect Abort
@@ -1658,6 +1675,29 @@ Both calls print `released` before their answers: `6` on the normal path and `-1
 **A machine fault is not an exit.** An operation that no handler answers stops the run without running any pending cleanup in either the interpreter or compiled code. That path is a compiler or runtime defect rather than a program path, and the native runtime faults by aborting with no unwinder, so a rule it could not honour is one the interpreter does not promise either. A program that wants its cleanups to run before it reports a failure performs `fail()`, which is an abandonment.
 
 The cleanup's own effects are ordinary events. A recorded run logs the capability reads its cleanups perform, and the replay of that run runs each cleanup exactly once, as the recorded run did. A cleanup still owed is an obligation of the process that installed the handler, so a continuation that owes one does not travel: [sealing](#suspend-and-resume) it is refused as `Bracketed`. A handler that carries the clause and owes nothing moves like any other. Every lowering either honours the clause or declines the program in favour of one that does, so the interpreter and a native build print the same cleanups in the same order.
+
+### 8.21 TCP readiness and replay {#tcp-readiness-and-replay}
+
+For TCP readiness, call `Net.run_reactor` inside `Net.with_sources`. The group owns its sockets until the scheduler returns. Give each worker a zero-based index into the group. A worker calls `Concurrent.await_ready(i)` and asks the owner to accept or read on its behalf. Opening a connection and writing to it can still block.
+
+Only an empty run queue can trigger a poll. The timeout in milliseconds applies to one idle wait. An empty ready set resumes all current waiters with `false`. Otherwise a pure comparison chooses one ready index and the oldest waiter on it resumes with `true`. Polling again before waking a second reader avoids treating one byte as two independent reads. Invalid registrations and poll failures cancel the run through `Fail`. Returning from the root cancels outstanding children before the group closes.
+
+**Replay a TCP session offline**
+
+Run the loopback example once to record its network observations, then replay it without a listener or a peer.
+
+```sh
+work=$(mktemp -d)
+prism run examples/fixtures/net/reactor.pr --record "$work/reactor.replay" > "$work/reactor.live"
+prism exec replay examples/fixtures/net/reactor.pr "$work/reactor.replay" > "$work/reactor.offline"
+cmp "$work/reactor.live" "$work/reactor.offline"
+```
+
+Each `N` frame stores a network operation, its arguments, the success flag, the result and a digest of the event. Replay checks the operation and request before returning the recorded bytes or classified error. This includes checking outgoing bytes without sending them. Readiness frames record the set of ready handles. The scheduler chooses the next worker again. A modified ready set with the old digest fails at that observation.
+
+Trace files contain the traffic in full. Protect them like the data sent over the connection. The digest detects changes and does not authenticate the source. Offline playback needs a complete recording. A `replayable fn` still cannot open a live socket during durable recovery.
+
+For a custom observation handler, keep the socket group around the entire scheduler. Return frames alongside the resumed result. An outer handler that suspends the owner can close the sockets before a later poll.
 
 ## 9. Coeffects {#usage-and-resource-annotations}
 
@@ -1714,7 +1754,13 @@ The checked facts are `noalloc`, `linear`, `bounded_stack`, `once`, `many`, `por
 
 **Boundary facts, not ambient modes.** This design space ranges from ambient classifications carried by every value to explicit claims checked only where needed. Prism chooses the latter: `@ once` constrains one consumer, `@ portable` one crossing, and `@ noalloc`, `@ linear`, and `@ bounded_stack` one call tree; unannotated values carry no mode vector. Operation grades are the established instance of this design: `never < once < many` constrains one handler boundary, survives desugaring as typed data, and is consumed directly by lowering.
 
-The facts split into two families by where they are written. The declaration claims (`@ noalloc`, `@ linear`, `@ bounded_stack`) sit at the root of a function's return annotation and certify a property of the declaration's whole call tree; the `fip` and `fbip` keywords bundle them. The closure contracts (`@ once`, `@ many`, `@ portable`, `@ noescape`) sit on a function-typed parameter (or, for `@ noescape`, a callback's domain) and constrain one boundary between a caller and a callee. Writing `@ once`, `@ many`, or `@ portable` on a non-function type is rejected as inert (E6085), and writing a declaration claim anywhere but a return annotation's root is an error naming its positions. Every fact is erased before the core, so an accepted program is byte-identical on every backend: the contract governs what the compiler accepts, never what a passing program does.
+The position of a fact tells you who must satisfy it.
+
+- On a function's return annotation, `@ noalloc`, `@ linear`, and `@ bounded_stack` certify properties of the whole call tree. The `fip` and `fbip` keywords bundle these claims.
+- On a function-typed parameter, `@ noalloc` requires the caller to supply a certified function. The contracts `@ once`, `@ many`, and `@ portable` govern use or movement of a function value. Writing any of those three on a non-function type raises E6085.
+- Inside a callback's parameter list, `(Token @ noescape) -> a` requires the callback to keep the token within the call. The callback may return a result of type `a` only if the token cannot escape through it.
+
+These contracts affect which programs the compiler accepts. They add no runtime checks and leave the behavior of accepted programs unchanged across backends.
 
 ### 9.2 noalloc {#coeffect-noalloc}
 
@@ -1835,7 +1881,20 @@ fn main() = println(twice(\(n) -> n + 1, 40))
 
 ### 9.8 portable {#coeffect-portable}
 
-The mobility contract: a `@ portable` closure may be moved to a fresh runtime, so everything it captures has to travel with it. A capture is admitted when it is a content-addressed top-level function or constructor, another portable parameter, or portable scalar data (a portable-typed parameter, or a `let` whose value is a literal, is ascribed a portable type, or is inferred to have one); a captured local closure, `var` cell, or handler operation is bound to the runtime it was created in and is rejected by name (E6060).
+The mobility contract: a `@ portable` closure may be moved to a fresh runtime, so everything it captures has to travel with it. A capture is admitted when it is a content-addressed top-level function or constructor, another portable parameter, or structurally portable data (a portable-typed parameter, or a `let` whose value is a literal, is ascribed a portable type, or is inferred to have one); a captured local closure, `var` cell, or handler operation is bound to the runtime it was created in and is rejected by name (E6060).
+
+An opaque type keeps its representation private. Its author can opt into portable capture with `deriving (Portable)`. The compiler checks every stored field for portability and support in the suspension codec. A stored type parameter carries those requirements to each use. A hidden integer alone grants no permission to move a socket or other live handle. This declaration is for data whose meaning survives a move to a fresh runtime. It grants no permission to escape a scope.
+
+```prism
+opaque newtype Ticket = Secret(Int) deriving (Portable)
+
+fn read_ticket(x : Ticket) : Int = match x of
+  Secret(i) => i
+
+fn ship(f : (() -> Int) @ portable) = f()
+fn send_ticket(x : Ticket) = ship(\() -> read_ticket(x))
+fn main() = println(send_ticket(Secret(42)))
+```
 
 ```prism
 fn answer() : Int = 42
@@ -1861,7 +1920,41 @@ fn main() =
 
 ### 9.9 noescape {#coeffect-noescape}
 
-The scoped-token contract, written on a callback's domain: the callback's argument is valid inside the call and no longer, so the caller can hand out a scoped resource knowing it stays inside. Returning the token, embedding it in returned data, aliasing it out, or capturing it in another closure would each let it outlive the call that lent it, and all are rejected (E6061). The promise is verified by reading the callback's body, so the argument must be a form whose body the compiler can see: a closure literal, a top-level function, or a parameter relaying the same contract; a computed function value hides its body and is refused rather than admitted on trust (E6062).
+A callback parameter marked `@ noescape` is valid only while the callback runs. The callback may pass it to a helper that consumes it. The callback must not return the token directly or inside another value, or hand a child fiber a closure that captures it (E6061). Discarding the fiber handle does not shorten the child's lifetime. A child that needs its own socket can open a connection inside the child.
+
+The checker follows aliases and partial applications of the function that lends the token. It accepts a callback literal, a named function whose body it can inspect, a partial application with a known remaining parameter, or a parameter carrying the same contract. A computed callback or an unrestricted higher-order use that would lose the contract is rejected (E6062).
+
+For example, both the bracket and the callback can be partially applied. In `read_prefix`, the address fixes the first argument of the bracket and the byte limit fixes the first argument of `read_limit`. The checker can still see that the stream goes to `receive`. The wrapper `relay` instead spells out the contract on the callback it forwards.
+
+```prism
+import Net (..)
+
+fn read_limit(n, s) = receive(s, n)
+
+fn read_prefix(addr) =
+  let connect = with_tcp_connection
+  let open_here = connect(addr)
+  open_here(read_limit(8))
+
+fn relay(addr, f : (Stream @ noescape) -> a ! {Net | e}) =
+  with_tcp_connection(addr, f)
+```
+
+Returning the partially applied bracket itself would leave the callback unchecked (E6062).
+
+```prism,compile_fail
+import Net (..)
+
+fn lend(addr) = with_tcp_connection(addr)
+```
+
+A helper may return the token to the callback for use inside the bracket. The [coeffects tutorial](./tutorial/coeffects.md) shows how moving a single call outside the bracket turns a valid use into an escape. The [escape analysis](./compiler.md#scoped-callback-checks) tracks each argument separately through helper calls, including recursive calls. Discarding a helper’s result is safe only when the helper cannot also retain the token. If the checker cannot establish how an unknown function uses the token, it rejects the call.
+
+A handler can resume directly inside the callback. Saving the resumption for later use outside the callback is an escape (E6061) if the handled computation refers to the token. The checker conservatively considers the whole computation, including uses before the operation.
+
+`noescape` checks whether a value escapes. The lifetime of a cleanup handler depends on [when the handler exits](#cleanup-clauses).
+
+For a shared listener, put `run_async` inside `with_tcp_listener`. Keep the listener in a handler around the scheduler and let children request operations through that handler. Wait for each child to finish or observe its cancellation with `try_await` before leaving the bracket. This keeps the listener available during cancellation cleanup without passing it to a child.
 
 ```prism
 type Token = Token(Int)
@@ -2531,6 +2624,18 @@ test fn double_of_three_is_six() =
 The `Test` module's assertions fail a test with a structured report rather than a bare `fail()`: `fail_with(message)`, `expect(cond, message)`, `expect_equal(expected, actual)` for any type with `Eq` and `Show`, and `expect_text(expected, actual)` for strings. A failing equality reports both values and, when either spans lines, a line diff; the JSON events carry the same fields. A comment `-- test: skip(reason)` directly above a `test fn` reports the test as skipped with its reason instead of running it, and `-- test: tags(a, b)` labels it for `--tag a`, which selects the tests carrying any requested tag. An unrecognized `-- test:` line is an error. `--junit PATH` additionally writes the results as JUnit XML, one suite per module, with no timings, so the file is deterministic.
 
 Test declarations are retained only in test mode. Ordinary `check`, `build`, `run`, interfaces, Core hashes, native objects, and binaries strip them before semantic identity is taken, so adding or editing a test cannot change a production artifact.
+
+### Property testing and replay
+
+[`Test.property`](./stdlib/test.md) takes a name, a seeded generator, an ordered shrinker and a pure predicate. Use one property per test for independent replay. The default run checks at most 100 inputs, cycling through sizes 1 to 20. `property_with` takes a Quickcheck configuration and a candidate budget before the other arguments. Existing `quickcheck` and `check_with` calls retain their original first-failure results.
+
+On failure, the first child that still fails becomes the next input. Search restarts at its first child. The result is locally minimal under that shrinker when every child passes. The default limit is 1,000 candidate checks, including passing children. If the search runs out of checks, the report marks the last failing input as budget-limited. `--max-steps N` separately bounds interpreter transitions per test, including generation, predicate evaluation and shrinking. Exhausting that budget is a runtime fault.
+
+- `--seed N` overrides the base seed for property assertions. The case seed is derived independently from the base seed and zero-based iteration.
+- `--case I` requires a seed and one runnable test. The generator draws case I directly. A case beyond the configured count is an error.
+- `--shrink-path P` additionally checks that the case still fails and that the complete path of accepted child indices agrees. Indices start at zero and use dots as separators. The path `root` records no accepted child. A passing case or a changed path fails replay.
+
+The `test_failed` JSON event carries a `property` object with `original`, `shrunk`, `seed`, `case_seed`, `iteration`, `size`, `shrinks`, `attempts`, `path` and `exhausted`. Values use their `Show` rendering. Preserve both seeds as unsigned 64-bit integers. The [Quickcheck library](./stdlib/quickcheck.md) also exposes `check_shrinking` and `replay_case` for pure use, including in native programs. See the [worked example](./tutorial/projects-identity.md).
 
 ## 13. Modules {#modules}
 

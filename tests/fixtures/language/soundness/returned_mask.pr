@@ -1,0 +1,15 @@
+effect Ask
+  ask() : Int
+
+fn mk() = \() -> mask<Ask>(ask())
+
+fn main() =
+  let f = mk()
+  let r =
+    handle (handle f() with {
+        ask() resume k => k(1),
+        return x => x
+      }) with
+      ask() resume k => k(2)
+      return x => x
+  println(show(r))

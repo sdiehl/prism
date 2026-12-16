@@ -9,7 +9,7 @@ use super::super::super::violation::{
 };
 use super::super::super::{CompSig, CoreFnSig, CoreInstantiation, CoreType};
 use super::super::compat::{
-    core_subtype, core_type_eq, row_included, union_rows as canonical_union_rows,
+    core_subtype_at, core_type_eq, row_included, union_rows as canonical_union_rows,
 };
 use super::super::env::{ConstructorSig, OperationSig};
 use super::super::instantiate::{
@@ -138,7 +138,7 @@ impl<P: TypedCorePhase> Checker<'_, P> {
         context: impl Into<Site>,
     ) {
         let context = context.into();
-        if !core_subtype(actual, expected) {
+        if !core_subtype_at(actual, expected, 0, self.env.variances.as_deref()) {
             self.fail(Violation::TypeMismatch {
                 site: context,
                 relation: TypeRelation::Subtype,
@@ -194,6 +194,25 @@ impl<P: TypedCorePhase> Checker<'_, P> {
         }
     }
 
+    // Inlining can expose a narrower producer under a widened nominal
+    // signature. Check the producer against the stored promise. The latent
+    // row refinement convention for thunk/function signatures is separate.
+    pub(super) fn expect_derived_result(
+        &mut self,
+        stored: &CoreType,
+        derived: &CoreType,
+        context: impl Into<Site>,
+    ) {
+        if matches!(
+            (stored, derived),
+            (CoreType::Source(_), CoreType::Source(_))
+        ) {
+            self.expect_subtype_type(derived, stored, context);
+        } else {
+            self.expect_subtype_type(stored, derived, context);
+        }
+    }
+
     /// The Bind discipline for a node whose signature is derived from a
     /// subcomputation it observes: the stored result may refine the derived
     /// result, but the stored row must include every derived effect. A node
@@ -206,7 +225,7 @@ impl<P: TypedCorePhase> Checker<'_, P> {
         context: impl Into<Site>,
     ) {
         let context = context.into();
-        self.expect_subtype_type(actual.result(), derived.result(), context);
+        self.expect_derived_result(actual.result(), derived.result(), context);
         if !row_included(derived.effects(), actual.effects()) {
             self.fail(Violation::RowMismatch {
                 site: context,

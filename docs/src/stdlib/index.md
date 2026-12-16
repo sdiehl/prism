@@ -5,8 +5,8 @@ Prism's standard library is ordinary Prism source, not compiler built-ins. A sma
 ## Merkle root
 
 - **Scheme**: `prism-core-hash-v2`
-- **Hash**: `72a01927a559833c587ce287356c2c56aab1765d809840876ef61ffed2751146`
-- **Compiler version**: Prism v0.26.0
+- **Hash**: `9511fe9cbfe85ab149985c0e44c1e44820d321c7e4a48f1fa5a0406a574c05d7`
+- **Compiler version**: Prism v0.27.0
 
 ## Modules
 
@@ -90,6 +90,7 @@ Prism's standard library is ordinary Prism source, not compiler built-ins. A sma
 - [Blit](./blit.md) - Range copy over the sequence types a real primitive can back.
 - [Cli](./cli.md) - CLI: an applicative command-line parser as a first-class value.
 - [Concurrent](./concurrent.md) - Cooperative async/await concurrency as a single handler, polymorphic in the effects the fibers perform.
+- [Config](./config.md) - Pure configuration layers. Build one Field per record member, merge corresponding fields, then validate the whole record with config_zip. Merge retains competing values. Only finalization can report a conflict. Use one canonical Wire codec per field and one pure predicate per rule ID. Origins are stable labels, never priorities.
 - [Incr](./incr.md) - Incremental computation as a handler over a content-addressed dependency graph.
 - [Json](./json.md) - JSON: a dynamic value tree, a total parser, a canonical encoder, and a typed layer.
 - [Math](./math.md) - Named mathematical constants, matching Rust's `f64::consts` surface.

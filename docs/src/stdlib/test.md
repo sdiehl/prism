@@ -87,7 +87,7 @@ instance arbitraryList : Arbitrary(List(a))
 
 ### `fail_with`
 
-```prism,sig,h-65f430fe5da336720e306f83e45215d26faf8374330ebfa2e3b1d643e0cf5689
+```prism,sig,h-3e312e892d8964f0d53640be58d85d85be389c4c80482144a7fb6ff70cadd53e
 fail_with : forall a. (String) -> a ! {Fail, Output}
 ```
 
@@ -102,7 +102,7 @@ test fn parses() =
 
 ### `expect`
 
-```prism,sig,h-8ae804a532f135de3d5e6b4039bdd7697ade2870274666de6b06ccec2e5886ca
+```prism,sig,h-622f72bf8ca5529cd6ee7e67aa0dbd55a4e5dacfecf3ed829f3dbfcac8d46f21
 expect : (Bool, String) -> Unit ! {Fail, Output}
 ```
 
@@ -110,7 +110,7 @@ Fail the running test with `message` unless `cond` holds.
 
 ### `expect_equal`
 
-```prism,sig,h-f1539315d0d2bb86ca2ac363efbd958a34f67172583147305320a962043c84ac
+```prism,sig,h-7b7ef17d2d05e4cb29a96f4a6229e09f6eab6ca83ddedffbfbbc6fc46249f917
 expect_equal : forall a. (a, a) -> Unit ! {Fail, Output} given Eq(a), Show(a)
 ```
 
@@ -122,7 +122,7 @@ test fn adds() = expect_equal(4, 2 + 2)
 
 ### `expect_text`
 
-```prism,sig,h-11d8bfe47942b43791e2e702c9545527ed0ff770117f643f0ef9079eeae394be
+```prism,sig,h-d0f5c67151d7723f41bad44dcb256fbe6ac7be9122ed54e4aa8377946d516c17
 expect_text : (String, String) -> Unit ! {Fail, Output}
 ```
 
@@ -142,3 +142,19 @@ fn prop(xs : List(Int)) : Bool = reverse(reverse(xs)) == xs
 
 fn main() = println(passed(quickcheck(arb_gen(), prop)))
 ```
+
+### `property_with`
+
+```prism,sig,h-5ac9967669321b63e854f579c7bea50e89db804c6e996c4ac73e1f1c6d279096
+property_with : forall a. (Quickcheck.Config, Int, String, Quickcheck.Gen(a), (a) -> List(a), (a) -> Bool) -> Unit ! {Fail, IO, Output} given Show(a)
+```
+
+Check a generated property using explicit seed, case count, maximum size and candidate budget. Supply a pure shrinker with a stable child order. Keep the named test wrapper aligned with the five check_shrinking arguments.
+
+### `property`
+
+```prism,sig,h-cec0df684e9da86a3b9c152bde1a78adb22bf8705f93a2fc11fd864fbdaeca7f
+property : forall a. (String, Quickcheck.Gen(a), (a) -> List(a), (a) -> Bool) -> Unit ! {Fail, IO, Output} given Show(a)
+```
+
+Check 100 cases and reduce the first counterexample. The test runner reports the base seed, case, size and child path needed for replay.

@@ -22,17 +22,26 @@ impl Solver {
                 return CoreType::Source(Type::Int);
             }
         }
-        match self.resolve_core(ty) {
-            CoreType::Source(ty) => lower_value_type(&self.final_type(&ty)),
-            CoreType::Thunk(sig) => CoreType::Thunk(Box::new(self.final_sig(&sig))),
-            CoreType::Function(sig) => CoreType::Function(Box::new(self.final_fn_sig(&sig))),
-            CoreType::Ref(inner) => CoreType::Ref(Box::new(self.final_core(&inner))),
-            CoreType::ReuseToken(inner) => CoreType::ReuseToken(Box::new(self.final_core(&inner))),
+        // Only a source head can change shape during resolution. Rebuilding
+        // a whole function here would resolve every nested witness again
+        // when final_sig descends into its parameters and result.
+        match ty {
+            CoreType::Source(Type::Exist(id)) if self.core.contains_key(id) => {
+                self.final_core(&self.core[id])
+            }
+            CoreType::Source(Type::Exist(id)) if self.types.contains_key(id) => {
+                self.final_core(&CoreType::Source(self.resolve_type(&self.types[id])))
+            }
+            CoreType::Source(ty) => lower_value_type(&self.final_type(ty)),
+            CoreType::Thunk(sig) => CoreType::Thunk(Box::new(self.final_sig(sig))),
+            CoreType::Function(sig) => CoreType::Function(Box::new(self.final_fn_sig(sig))),
+            CoreType::Ref(inner) => CoreType::Ref(Box::new(self.final_core(inner))),
+            CoreType::ReuseToken(inner) => CoreType::ReuseToken(Box::new(self.final_core(inner))),
             CoreType::Lowered(kind) => CoreType::Lowered(match kind {
                 LoweredType::Word => LoweredType::Word,
-                LoweredType::Eff(row) => LoweredType::Eff(self.final_row(&row)),
-                LoweredType::Queue(row) => LoweredType::Queue(self.final_row(&row)),
-                LoweredType::QueueView(row) => LoweredType::QueueView(self.final_row(&row)),
+                LoweredType::Eff(row) => LoweredType::Eff(self.final_row(row)),
+                LoweredType::Queue(row) => LoweredType::Queue(self.final_row(row)),
+                LoweredType::QueueView(row) => LoweredType::QueueView(self.final_row(row)),
             }),
         }
     }
@@ -48,26 +57,27 @@ impl Solver {
     }
 
     pub(super) fn final_type(&self, ty: &Type) -> Type {
-        match self.resolve_type(ty) {
-            Type::Exist(id) if self.core.contains_key(&id) => {
+        match ty {
+            Type::Exist(id) if self.types.contains_key(id) => self.final_type(&self.types[id]),
+            Type::Exist(id) if self.core.contains_key(id) => {
                 // Keep an impossible source/Core crossing visible to the
                 // independent checker; it will become a coded E9997 violation
                 // instead of being silently rewritten to Unit.
-                source_type(&self.final_core(&self.core[&id])).unwrap_or(Type::Exist(id))
+                source_type(&self.final_core(&self.core[id])).unwrap_or(Type::Exist(*id))
             }
-            Type::Exist(id) if self.int_defaults.contains(&id) => Type::Int,
+            Type::Exist(id) if self.int_defaults.contains(id) => Type::Int,
             Type::Exist(_) => Type::Unit,
-            Type::Forall(name, body) => Type::Forall(name, Box::new(self.final_type(&body))),
-            Type::RowForall(name, body) => Type::RowForall(name, Box::new(self.final_type(&body))),
+            Type::Forall(name, body) => Type::Forall(*name, Box::new(self.final_type(body))),
+            Type::RowForall(name, body) => Type::RowForall(*name, Box::new(self.final_type(body))),
             Type::Fun(params, effects, result) => Type::Fun(
                 params.iter().map(|ty| self.final_type(ty)).collect(),
-                self.final_row(&effects),
-                Box::new(self.final_type(&result)),
+                self.final_row(effects),
+                Box::new(self.final_type(result)),
             ),
             Type::Con(name, args) => {
-                Type::Con(name, args.iter().map(|ty| self.final_type(ty)).collect())
+                Type::Con(*name, args.iter().map(|ty| self.final_type(ty)).collect())
             }
-            Type::App(head, arg) => Type::app(self.final_type(&head), self.final_type(&arg)),
+            Type::App(head, arg) => Type::app(self.final_type(head), self.final_type(arg)),
             Type::Tuple(fields) => {
                 Type::Tuple(fields.iter().map(|ty| self.final_type(ty)).collect())
             }
@@ -80,14 +90,19 @@ impl Solver {
                     .map(|(name, ty)| (*name, self.final_type(ty)))
                     .collect(),
             ),
-            Type::OrNull(inner) => Type::OrNull(Box::new(self.final_type(&inner))),
-            Type::Row(row) => Type::Row(self.final_row(&row)),
-            Type::Coeffect(inner, row) => Type::Coeffect(Box::new(self.final_type(&inner)), row),
-            other => other,
+            Type::OrNull(inner) => Type::OrNull(Box::new(self.final_type(inner))),
+            Type::Row(row) => Type::Row(self.final_row(row)),
+            Type::Coeffect(inner, row) => {
+                Type::Coeffect(Box::new(self.final_type(inner)), row.clone())
+            }
+            other => other.clone(),
         }
     }
 
     pub(super) fn final_row(&self, row: &EffRow) -> EffRow {
+        if matches!(row, EffRow::Empty) {
+            return EffRow::Empty;
+        }
         let row = self.resolve_row(row);
         let tail = match row.tail() {
             EffRow::Exist(_) => EffRow::Empty,

@@ -412,7 +412,7 @@ section("an effect relates to what interprets it");
 check(
   "only the test failure reports perform it",
   rel.get("performs", "in", "Output").join() ===
-    "Test.expect,Test.expect_equal,Test.expect_text,Test.fail_with,Test@differ,Test@raise_failure",
+    "Test.expect,Test.expect_equal,Test.expect_text,Test.fail_with,Test.property,Test.property_with,Test@differ,Test@raise_context,Test@raise_failure",
   rel.get("performs", "in", "Output").join(),
 );
 check(
@@ -517,7 +517,7 @@ check(
 check("and so are names in the body", hovers.filter(([n]) => n === "f").length >= 2);
 check(
   "the types are interned, not repeated",
-  index.typeTable.length > 0 && index.typeTable.length < 3000,
+  index.typeTable.length > 0 && index.typeTable.length < 3500,
   `${index.typeTable.length} distinct`,
 );
 const painted2 = viewer.body(typed);
