@@ -10,26 +10,13 @@ use crate::error::TypeError;
 use crate::names::{self, ScopedEscape};
 use crate::sym::Sym;
 use crate::types::coeffect::{CoeffectFact, CoeffectRow};
-use crate::types::ty::{EffRow, Label, Type, ARRAY};
+use crate::types::ty::{EffRow, Label, Type};
+use crate::types::variance::Variance;
 
 // Multiplicity as a level: `@ once` is 1 (restrictive), the default `@ many` is
 // 0. A value fits a context iff its level does not exceed the context's.
 fn mult_level(row: &CoeffectRow) -> u8 {
     u8::from(matches!(row.multiplicity(), Some(CoeffectFact::Once)))
-}
-
-// Whether a nominal constructor's arguments are compared covariantly. Every
-// user-defined and built-in constructor is invariant except this explicit
-// covariant set, which today holds only `Array`. `Array(a)`'s element is
-// covariant, sound solely under its runtime value semantics: `array_set`
-// mutates in place at rc 1 and copies otherwise, so a widened alias can never
-// observe a write through a narrower one (pinned by
-// `tests/cases/run/array_value_semantics.pr`). This is the whole nominal
-// variance policy in one place; a later inferred-variance pass will replace the
-// table with per-parameter signs transported through module interfaces, and
-// this predicate is the seam it plugs into.
-fn con_args_covariant(name: &Sym) -> bool {
-    names::bare_name(name.as_str()) == ARRAY
 }
 
 // A value of multiplicity `value` used in a context requiring `context`: the
@@ -47,8 +34,56 @@ fn check_mult(value: u8, context: u8) -> Result<(), TcErr> {
     }
 }
 
+// Only an actual call boundary can check a new capture or allocation
+// obligation. Stored callbacks can vary in multiplicity alone.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Position {
+    Boundary,
+    Stored,
+    Exact,
+}
+
 impl Tc<'_> {
     pub(super) fn subtype(&mut self, a: &Type, b: &Type) -> Result<(), TcErr> {
+        self.subtype_in(Position::Boundary, a, b)
+    }
+
+    fn subtype_in(&mut self, position: Position, a: &Type, b: &Type) -> Result<(), TcErr> {
+        if position != Position::Boundary {
+            let permitted = match (a, b) {
+                // Preserve the complete inferred contract on pattern fields.
+                (Type::Exist(_), Type::Coeffect(..)) | (Type::Coeffect(..), Type::Exist(_)) => {
+                    return match (a, b) {
+                        (Type::Exist(id), t) if t.is_mono() && !occurs_ex(*id, t) => {
+                            self.inst_l(*id, t)
+                        }
+                        (t, Type::Exist(id)) if t.is_mono() && !occurs_ex(*id, t) => {
+                            self.inst_r(t, *id)
+                        }
+                        _ => Err(TcErr::Fail(
+                            "cannot solve recursive callback contract".into(),
+                        )),
+                    }
+                }
+                (Type::Coeffect(_, x), Type::Coeffect(_, y)) => {
+                    x == y
+                        || (position == Position::Stored
+                            && x.is_multiplicity_only()
+                            && y.is_multiplicity_only())
+                }
+                (Type::Coeffect(_, row), _) | (_, Type::Coeffect(_, row)) => {
+                    position == Position::Stored && row.is_multiplicity_only()
+                }
+                _ => true,
+            };
+            if !permitted {
+                return Err(TcErr::Keep(format!(
+                    "a stored callback cannot change its contract from `{}` to `{}`",
+                    a.show(),
+                    b.show()
+                )));
+            }
+        }
         match (a, b) {
             (Type::Var(x), Type::Var(y)) if x == y => Ok(()),
             (Type::Unit, Type::Unit)
@@ -70,7 +105,7 @@ impl Tc<'_> {
                 for (x, y) in xs.iter().zip(ys) {
                     let x = self.apply(x);
                     let y = self.apply(y);
-                    self.subtype(&x, &y)?;
+                    self.subtype_in(position, &x, &y)?;
                 }
                 Ok(())
             }
@@ -82,30 +117,46 @@ impl Tc<'_> {
                 for ((_, x), (_, y)) in xs.iter().zip(ys) {
                     let x = self.apply(x);
                     let y = self.apply(y);
-                    self.subtype(&x, &y)?;
+                    self.subtype_in(position, &x, &y)?;
                 }
                 Ok(())
             }
-            // A constructor's arguments are invariant by default: `Con(n, xs)` fits
-            // `Con(n, ys)` only when each pair is mutually compatible, so a source
-            // program cannot smuggle a subtyping step (a multiplicity widening or a
-            // nested function conversion) through a datatype parameter and have it
-            // silently reversed at a later phase. The one covariant exception is
-            // `Array`, whose element covariance is sound under copy-on-write value
-            // semantics (see `con_args_covariant`). Invariant compatibility routes
-            // existentials through the real unification path and rolls back cleanly
-            // on rejection (see `invariant_compat`), never leaving a half-applied
-            // solution behind.
+            // Only the defining declaration can authorize a directional comparison.
             (Type::Con(n, xs), Type::Con(m, ys)) if n == m && xs.len() == ys.len() => {
-                let covariant = con_args_covariant(n);
-                for (x, y) in xs.iter().zip(ys) {
+                let signs = self
+                    .data
+                    .get(n.as_str())
+                    .map(|info| info.evidence.variance.as_slice());
+                for (i, (x, y)) in xs.iter().zip(ys).enumerate() {
                     let x = self.apply(x);
                     let y = self.apply(y);
-                    if covariant {
-                        self.subtype(&x, &y)?;
+                    let sign = if position == Position::Exact {
+                        Variance::Invariant
                     } else {
-                        self.invariant_compat(&x, &y)?;
-                    }
+                        Variance::at(*n, signs, i)
+                    };
+                    let result = match sign {
+                        Variance::Covariant => self.subtype_in(Position::Stored, &x, &y),
+                        Variance::Contravariant => self.subtype_in(Position::Stored, &y, &x),
+                        _ => self.invariant_compat(&x, &y),
+                    };
+                    result.map_err(|e| match e {
+                        TcErr::Keep(reason)
+                            if matches!(
+                                (&x, &y),
+                                (Type::Coeffect(..), _) | (_, Type::Coeffect(..))
+                            ) =>
+                        {
+                            TcErr::Keep(format!(
+                                "argument {} of `{n}` is {} (got `{}`, expected `{}`): {reason}",
+                                i + 1,
+                                sign.label(),
+                                x.show(),
+                                y.show()
+                            ))
+                        }
+                        other => other,
+                    })?;
                 }
                 Ok(())
             }
@@ -113,7 +164,7 @@ impl Tc<'_> {
             (Type::OrNull(x), Type::OrNull(y)) => {
                 let x = self.apply(x);
                 let y = self.apply(y);
-                self.subtype(&x, &y)
+                self.subtype_in(position, &x, &y)
             }
             // Usage-annotated types check by their inner type plus a contravariant
             // multiplicity: a value's usage must be no more permissive than its
@@ -123,17 +174,17 @@ impl Tc<'_> {
             (Type::Coeffect(a0, ra), Type::Coeffect(b0, rb)) => {
                 let a = self.apply(a0);
                 let b = self.apply(b0);
-                self.subtype(&a, &b)?;
+                self.subtype_in(position, &a, &b)?;
                 check_mult(mult_level(ra), mult_level(rb))
             }
             (Type::Coeffect(a0, ra), _) => {
                 let a = self.apply(a0);
-                self.subtype(&a, b)?;
+                self.subtype_in(position, &a, b)?;
                 check_mult(mult_level(ra), 0)
             }
             (_, Type::Coeffect(b0, _)) => {
                 let b = self.apply(b0);
-                self.subtype(a, &b)
+                self.subtype_in(position, a, &b)
             }
             // Two application spines unify head-to-head; the argument is invariant.
             // The head is a flexible constructor (an existential or type variable),
@@ -143,7 +194,7 @@ impl Tc<'_> {
             (Type::App(h1, a1), Type::App(h2, a2)) => {
                 let h1 = self.apply(h1);
                 let h2 = self.apply(h2);
-                self.subtype(&h1, &h2)?;
+                self.subtype_in(position, &h1, &h2)?;
                 let a1 = self.apply(a1);
                 let a2 = self.apply(a2);
                 self.invariant_compat(&a1, &a2)
@@ -157,7 +208,7 @@ impl Tc<'_> {
             (Type::App(h, a), Type::Con(m, ys)) if !ys.is_empty() => {
                 let (init, last) = ys.split_at(ys.len() - 1);
                 let h = self.apply(h);
-                self.subtype(&h, &Type::Con(*m, init.to_vec()))?;
+                self.subtype_in(position, &h, &Type::Con(*m, init.to_vec()))?;
                 let a = self.apply(a);
                 let last = self.apply(&last[0]);
                 self.invariant_compat(&a, &last)
@@ -165,7 +216,7 @@ impl Tc<'_> {
             (Type::Con(m, ys), Type::App(h, a)) if !ys.is_empty() => {
                 let (init, last) = ys.split_at(ys.len() - 1);
                 let h = self.apply(h);
-                self.subtype(&Type::Con(*m, init.to_vec()), &h)?;
+                self.subtype_in(position, &Type::Con(*m, init.to_vec()), &h)?;
                 let a = self.apply(a);
                 let last = self.apply(&last[0]);
                 self.invariant_compat(&last, &a)
@@ -174,7 +225,7 @@ impl Tc<'_> {
                 for (x, y) in a1.iter().zip(a2) {
                     let x = self.apply(x);
                     let y = self.apply(y);
-                    self.subtype(&y, &x)?;
+                    self.subtype_in(position, &y, &x)?;
                 }
                 let e1 = self.apply_row(eff1);
                 let e2 = self.apply_row(eff2);
@@ -188,14 +239,14 @@ impl Tc<'_> {
                 self.unify_row(&e1, &e2)?;
                 let r1 = self.apply(r1);
                 let r2 = self.apply(r2);
-                self.subtype(&r1, &r2)
+                self.subtype_in(position, &r1, &r2)
             }
             (Type::Forall(n, a0), _) => {
                 let m = self.fresh_id();
                 self.ctx.push(Entry::Marker(m));
                 let ex = self.push_ex();
                 let a1 = a0.subst_var(*n, &Type::Exist(ex));
-                self.subtype(&a1, b)?;
+                self.subtype_in(position, &a1, b)?;
                 self.drop_marker(m)?;
                 Ok(())
             }
@@ -205,20 +256,20 @@ impl Tc<'_> {
                 let sk = Sym::fresh_named(*n);
                 let b1 = b0.subst_var(*n, &Type::Var(sk));
                 self.ctx.push(Entry::Uni(sk));
-                self.subtype(a, &b1)?;
+                self.subtype_in(position, a, &b1)?;
                 self.drop_uni(sk)?;
                 Ok(())
             }
             (Type::RowForall(n, a0), _) => {
                 let r = self.push_ex_row();
                 let a1 = a0.subst_row_var(*n, &EffRow::Exist(r));
-                self.subtype(&a1, b)
+                self.subtype_in(position, &a1, b)
             }
             (_, Type::RowForall(n, b0)) => {
                 let sk = Sym::fresh_named(*n);
                 let b1 = b0.subst_row_var(*n, &EffRow::Var(sk));
                 self.ctx.push(Entry::RowUni(sk));
-                self.subtype(a, &b1)?;
+                self.subtype_in(position, a, &b1)?;
                 self.drop_row_uni(sk)?;
                 Ok(())
             }
@@ -767,10 +818,10 @@ impl Tc<'_> {
         // state that a failed direction could corrupt.
         let ctx = self.ctx.clone();
         let row_ctx = self.row_ctx.clone();
-        let result = self.subtype(&a, &b).and_then(|()| {
+        let result = self.subtype_in(Position::Exact, &a, &b).and_then(|()| {
             let a = self.apply(&a);
             let b = self.apply(&b);
-            self.subtype(&b, &a)
+            self.subtype_in(Position::Exact, &b, &a)
         });
         if result.is_err() {
             self.ctx = ctx;

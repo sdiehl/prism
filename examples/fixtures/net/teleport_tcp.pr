@@ -65,20 +65,24 @@ fn tick(i : Int, last : Int) : Unit ! {IO} =
 -- | The uninterrupted run, for the comparison the two-process run has to meet.
 fn whole() : Unit ! {IO} = tick(1, last_step)
 
--- | The suffix, as the landing side runs it. `from` is an ordinary portable
--- parameter, which is what makes it sealable: a local binding could not travel.
-fn rest(from : Int) : Unit ! {IO} = tick(from, last_step)
+-- The author certifies that this identifier travels as data. The receiver
+-- learns the next step solely through the sealed callback.
+opaque newtype StepId = StepId(Int) deriving (Portable)
+
+fn rest(from : StepId) : Unit ! {IO} =
+  match from of
+    StepId(i) => tick(i, last_step)
 
 -- The cut. `teleport` does not call `rest`; it seals `rest` applied to `from`
 -- and hands the bytes to the installed transport, so what happens next is that
 -- handler's business and not this function's.
-fn cut(from : Int) : Result(Unit, MoveError) ! {Placement, IO | e} =
+fn cut(from : StepId) : Result(Unit, MoveError) ! {Placement, IO | e} =
   teleport(\() -> rest(from))
 
 -- | Count to the cut, then leave. Nothing here names a transport or an address.
 fn scene() : Result(Unit, MoveError) ! {Placement, IO | e} =
   tick(1, cut_after)
-  cut(cut_after + 1)
+  cut(StepId(cut_after + 1))
 
 fn put_frame_len(n : Int) : Bytes =
   bytes_of_list([n / 16777216 % 256, n / 65536 % 256, n / 256 % 256, n % 256])

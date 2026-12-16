@@ -48,6 +48,7 @@ pub const STDLIB: &[(&str, &str)] = &[
     ("Concurrent", include_str!("../lib/std/Concurrent.pr")),
     ("Quickcheck", include_str!("../lib/std/Quickcheck.pr")),
     ("Wire", include_str!("../lib/std/Wire.pr")),
+    ("Config", include_str!("../lib/std/Config.pr")),
     ("Data.Bytes", include_str!("../lib/std/Data/Bytes.pr")),
     ("Net", include_str!("../lib/std/Net.pr")),
     ("Path", include_str!("../lib/std/Path.pr")),

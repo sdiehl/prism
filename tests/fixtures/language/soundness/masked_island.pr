@@ -1,0 +1,20 @@
+effect Ask
+  ask() : Int
+
+effect Pick
+  pick() : Int
+
+fn choose_twice(f) =
+  handle f() with
+    pick() resume k => k(1) + k(2)
+    return x => x
+
+fn main() =
+  let r =
+    handle (handle mask<Ask>(choose_twice(\() -> pick() + ask())) with {
+        ask() resume k => k(10),
+        return x => x
+      }) with
+      ask() resume k => k(100)
+      return x => x
+  println(r)

@@ -46,8 +46,6 @@ fn plan_over(entries: &[(&str, FoldAKind)], env: &VerifyEnv) -> FoldPlan {
         stepped: BTreeMap::new(),
         folded_directs: BTreeSet::new(),
         entry: BTreeSet::new(),
-        widen: true,
-        reify: false,
         reified: BTreeSet::new(),
     }
 }
@@ -875,8 +873,7 @@ fn stripping_a_write_clause_leaves_the_new_accumulator() {
     let mut aliases: BTreeSet<Sym> = BTreeSet::new();
     aliases.insert(resume);
 
-    let (stripped, kind) =
-        strip_state(&clause, &aliases, acc, false).expect("a write clause strips");
+    let (stripped, kind) = strip_state(&clause, &aliases, acc).expect("a write clause strips");
 
     assert_eq!(kind, FoldAKind::Unit, "resuming with unit is a write");
     let TypedCompKind::Return(v) = stripped.kind() else {
@@ -902,26 +899,21 @@ fn a_clause_resuming_with_the_accumulator_is_a_read() {
         a_kind(
             &binder_var(&TypedBinder::new(acc, CoreType::Source(Type::Int))),
             acc,
-            false
         ),
-        Some(FoldAKind::Acc)
+        FoldAKind::Acc
     );
     assert_eq!(
         a_kind(
             &TypedValue::new(CoreType::Source(Type::Unit), TypedValueKind::Unit),
             acc,
-            false
         ),
-        Some(FoldAKind::Unit)
+        FoldAKind::Unit
     );
-    // Resuming with anything else is a fold only where the pair carries the
-    // value, and no fold at all where the accumulator has to stand for it.
     let other = binder_var(&TypedBinder::new(
         Sym::new("other"),
         CoreType::Source(Type::Int),
     ));
-    assert_eq!(a_kind(&other, acc, false), None);
-    assert_eq!(a_kind(&other, acc, true), Some(FoldAKind::Value));
+    assert_eq!(a_kind(&other, acc), FoldAKind::Value);
 }
 
 // A read whose result the tail reads: `let n = get() in return n` threads to

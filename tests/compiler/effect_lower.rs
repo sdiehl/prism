@@ -2278,3 +2278,10 @@ fn a_cells_combinator_result_settles_at_its_plain_reader() {
         "`main` must settle the combinator's cells result before handing it to a plain reader: {readers:?}"
     );
 }
+
+#[test]
+fn returned_masking_lambda_keeps_both_evidence_arguments() {
+    assert_program_lowering(include_str!(
+        "../fixtures/language/soundness/returned_mask.pr"
+    ));
+}

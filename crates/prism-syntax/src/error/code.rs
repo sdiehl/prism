@@ -90,6 +90,7 @@ pub(crate) const CODEGEN_DOCS: &str = "E7401";
 pub(crate) const CODEGEN_FORMAT: &str = "E7402";
 pub(crate) const CODEGEN_DUMP: &str = "E7403";
 pub(crate) const CODEGEN_VERIFICATION: &str = "E7404";
+pub(crate) const UNSUPPORTED_EFFECT_SHAPE: ErrorCode = ErrorCode::new(ErrorPhase::Codegen, "E7405");
 pub(crate) const RUNTIME_EVALUATION: &str = "E7500";
 pub(crate) const RUNTIME_REPLAY: &str = "E7501";
 pub(crate) const RUNTIME_DEBUGGER: &str = "E7502";
@@ -159,6 +160,7 @@ mod tests {
             CODEGEN_FORMAT,
             CODEGEN_DUMP,
             CODEGEN_VERIFICATION,
+            UNSUPPORTED_EFFECT_SHAPE.as_str(),
             RUNTIME_EVALUATION,
             RUNTIME_REPLAY,
             RUNTIME_DEBUGGER,

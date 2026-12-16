@@ -1,0 +1,21 @@
+-- The second pure callback must also return a cell when the handler resumes twice.
+effect Log
+  emit(Int) : Unit
+
+fn pure_a(x : Int) : Int ! {Log} = x + 1
+
+fn pure_b(x : Int) : Int ! {Log} = x * 2
+
+fn apply_all(fs : List((Int) -> Int ! {Log}), x : Int) : Int ! {Log} =
+  match fs of
+    [] => x
+    f :: rest => apply_all(rest, f(x))
+
+fn table() : List((Int) -> Int ! {Log}) = [pure_a, pure_b]
+
+fn main() =
+  let r =
+    handle apply_all(table(), 1) with
+      emit(_n) resume k => k(()) + k(())
+      return r => r
+  println(show(r))

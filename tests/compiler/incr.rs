@@ -461,3 +461,28 @@ fn trace_replay_dropped_or_corrupt_cold_starts() {
 fn snap_exists(path: &str) -> bool {
     Path::new(path).exists()
 }
+
+#[test]
+fn memo_forwards_fail_to_the_enclosing_row() {
+    let src = with_prelude(
+        r"import Incr (..)
+fn compute() : Int ! {} =
+  run_incr() fn
+    let _ = memo(\() -> if true then fail() else 42)
+    42
+",
+    );
+    let Err(prism::Error::Type(error)) = prism::check(&src) else {
+        panic!("a closed caller cannot accept a failing memo");
+    };
+    assert_eq!(error.code(), Some("E5004"), "{error}");
+    assert!(error.to_string().contains("Fail"), "{error}");
+    let inferred = prism::check(&src.replace("compute() : Int ! {}", "compute() : Int")).unwrap();
+    let compute = inferred
+        .defs
+        .decls
+        .iter()
+        .find(|d| d.name == "compute")
+        .unwrap();
+    assert_eq!(compute.ty.show(), "() -> Int ! {Fail}");
+}

@@ -1,0 +1,35 @@
+type Ticket = Ticket(Int)
+
+effect Park
+  park() : Unit
+
+fn lend(body : (Ticket @ noescape) -> a ! {| e}) =
+  handle body(Ticket(42)) with
+    return x => x
+    finally => println("close")
+
+fn use_ticket(t) =
+  match t of
+    Ticket(n) =>
+      println("use")
+      n
+
+fn work(t) =
+  park()
+  use_ticket(t)
+
+type Step = Done(Int) | Waiting(() -> Step ! {IO})
+
+fn save(t) : Step ! {IO} =
+  handle work(t) with
+    park() resume k => Waiting(\() -> k(()))
+    return x => Done(x)
+
+fn drain(step) =
+  match step of
+    Done(n) => n
+    Waiting(next) => drain(next())
+
+fn main() =
+  let later = lend(save)
+  println(drain(later))

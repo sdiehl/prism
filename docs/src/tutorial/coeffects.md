@@ -81,6 +81,46 @@ Python can write “called at most once” in a docstring or wrap the callback i
 
 The unrestricted default has a spelled form, `@ many`: it admits repeated use, is exclusive with `once`, and a `once` value never fits a `many` slot (the reverse always does).
 
+## Borrow a value for one callback
+
+A **bracket** lends a resource to a callback and takes it back when the callback finishes. Write `@ noescape` on the argument the callback receives. Here `with_ticket` lends a ticket and lets the caller choose the result type `a`.
+
+```prism
+type Ticket = Ticket(Int)
+
+fn with_ticket(f : (Ticket @ noescape) -> a) = f(Ticket(42))
+
+fn number(t) =
+  match t of
+    Ticket(n) => n
+
+fn main() = println(with_ticket(\(t) -> number(id(t))))
+```
+
+```output
+42
+```
+
+Follow the two returns. First, the identity function `id` returns the ticket to the callback, where it is still valid. Then the callback returns an integer to `with_ticket`. What happens if we move `number` outside the bracket?
+
+```prism,compile_fail
+type Ticket = Ticket(Int)
+
+fn with_ticket(f : (Ticket @ noescape) -> a) = f(Ticket(42))
+
+fn number(t) =
+  match t of
+    Ticket(n) => n
+
+fn main() = println(number(with_ticket(\(t) -> id(t))))
+```
+
+Now the callback has to return the ticket itself. Prism rejects that escape with E6061, even though the caller would use the ticket immediately.
+
+The diagnostic follows the ticket through `t → id(t) → callback result`. You can still use an alias inside the callback. For example, returning `number(id(t))` consumes the ticket and returns an integer. If Prism loses the callback contract itself, E6062 points to the expression where that happens. Keep partial applications where the checker can see the function and its arguments, or forward the callback through a parameter with the same contract.
+
+The [Net library](../stdlib/net.md) uses the same contract for sockets. Read from a stream inside `with_tcp_connection` and return the bytes. If a child fiber needs its own stream, open the connection inside the child. Passing the child a closure that captures the parent's stream can leave it using a closed socket, even if the parent discards the fiber handle.
+
 ## The checked vocabulary
 
 Prism currently checks seven coeffects:
@@ -118,4 +158,4 @@ You are ready to continue when “pure” and “does not allocate” no longer 
 
 Next, [Lenses and Streams](./lenses-streams.md) uses these functional foundations to update nested immutable data and process large sequences.
 
-**Further reading:** [coeffects and usage rows](../spec.md#usage-and-resource-annotations), [allocation certificates](../spec.md#allocation-certificates), and [the three posets](../spec.md#three-posets).
+**Further reading:** [scoped callbacks](../spec.md#coeffect-noescape), [coeffects and usage rows](../spec.md#usage-and-resource-annotations), [allocation certificates](../spec.md#allocation-certificates), and [the three posets](../spec.md#three-posets).

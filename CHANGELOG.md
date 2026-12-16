@@ -1,8 +1,18 @@
 # Changelog
 
-## Unreleased
+## 0.27.0 - Violet
 
-## 0.26.0 - Cobalt
+- TCP fibers can wait for socket readiness while other fibers keep running.
+- Recorded TCP sessions replay offline, including writes, errors and timeouts.
+- `prism test` shrinks failing cases and replays them by seed, case and shrink path.
+- `prism config` checks and evaluates settings, and `Config` tracks values across layers.
+- Prism infers datatype variance and checks callback conversions across modules.
+- Opaque types can derive `Portable` without exposing their constructors.
+- `prism dump type-properties` explains which stored fields prevent a value from moving.
+- The checker catches scoped resources that escape through helpers or child fibers.
+- Fixed native crashes when multishot handlers call callbacks stored in generic types.
+
+## 0.26.0 - Iris
 
 - Effect lowering: one typed pass replaces the selective and whole-program free-monad paths.
 - Effect lowering: an independent verifier checks the lowered program before native codegen.
@@ -303,6 +313,7 @@
 - Typed Core: moved the back end onto witness-carrying Core with independent verification after every transformation.
 - Semantic patches: added digest-pinned patch judging through the CLI and a JSON-lines service protocol.
 - Differential fuzzing: added generation and shrinking of well-typed programs across effect-lowering tiers.
+- Effect lowering drops obsolete switches for callback widening and continuation handling.
 - Partial handlers: added typed forwarding for operations omitted from explicitly partial handlers.
 - Typed holes: added structured type reports, ranked candidates, and opt-in deferred interpreter faults.
 - REPL: made imports and declarations persistent, transactional, replaceable, and available to contextual completion.

@@ -8,6 +8,16 @@ mod data_annotation_tests {
     use crate::tc::check;
 
     #[test]
+    fn constructor_row_tail_requires_a_row_parameter() {
+        let surface = parse("type Runner = Runner(() -> Unit ! {| e})")
+            .unwrap()
+            .program;
+        let program = desugar(resolve(surface).unwrap()).unwrap();
+        let error = check(&program).expect_err("a field cannot introduce a free row");
+        assert_eq!(error.code(), Some("E5001"), "{error}");
+    }
+
+    #[test]
     fn unknown_constructor_field_type_is_rejected_during_checking() {
         let surface = parse("type Target = Plain | Wrapped(MissingType)")
             .expect("parse datatype fixture")

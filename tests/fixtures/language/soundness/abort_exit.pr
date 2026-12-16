@@ -1,0 +1,23 @@
+error Stop(Int)
+
+error Skip(String)
+
+fn visit(n) =
+  loop
+    if n == 0 then
+      break
+    if n == 1 then
+      throw Stop(7)
+    throw Skip("other")
+  3
+
+fn run(n) =
+  try
+    try visit(n) catch { Stop(x) => x }
+  catch
+    Skip(_) => 11
+
+fn main() =
+  println(run(0))
+  println(run(1))
+  println(run(2))

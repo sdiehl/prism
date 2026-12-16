@@ -11,7 +11,7 @@
 //! The classification is conservative: a false "nonportable" or "unknown" only
 //! costs a diagnostic, but a false "portable" would license an unsound move, so
 //! nothing is called portable unless it provably is. Value data defers to the
-//! suspend codec's own encodability judgment ([`portable_value_type`]); a
+//! shared structural portability judgment; a
 //! top-level function is portable because it travels as a content-addressed code
 //! reference; a `var` cell and a named handler instance are nonportable because
 //! their backing scope ends before a moved computation could resume.
@@ -22,7 +22,7 @@ use std::fmt::Write as _;
 use crate::core::cbpv::{Comp, CoreFn, Value};
 use crate::core::fv;
 use crate::core::traverse::Visit;
-use crate::eval::kont::portable_value_type;
+use crate::types::properties::{declaration_params, Properties};
 use crate::types::ty::Type;
 use prism_common::sym::Sym;
 use prism_syntax::names;
@@ -46,8 +46,6 @@ const STATUS_NONPORTABLE: &str = "nonportable";
 const STATUS_UNKNOWN: &str = "unknown";
 const WHY_CODE_REF: &str = "content-addressed top-level definition";
 const WHY_NO_TYPE: &str = "no type recovered for this capture at the core boundary";
-const WHY_FN_VALUE: &str = "captured function value; its own captures are not analyzed here";
-const WHY_ABSTRACT: &str = "type carries no portable-value certificate";
 const WHY_AMBIENT_OP: &str = "effect operation whose discharging handler scope is undecidable here";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -106,11 +104,11 @@ impl NonPortable {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Portability {
     Portable,
     NonPortable(NonPortable),
-    Unknown(&'static str),
+    Unknown(String),
 }
 
 /// One captured binding or performed scoped operation of one closure.
@@ -140,6 +138,7 @@ pub struct CaptureFact {
 /// via the enclosing function's arrow, its parameters.
 #[must_use]
 pub fn facts(
+    properties: &Properties,
     user_fns: &[&CoreFn],
     code_names: &BTreeSet<Sym>,
     decl_ty: &BTreeMap<Sym, Type>,
@@ -148,6 +147,7 @@ pub fn facts(
     for f in user_fns {
         let params = param_types(decl_ty.get(&f.name), &f.params[f.dict_arity..]);
         let mut walk = Walk {
+            properties,
             def: f.name,
             params: &params,
             code_names,
@@ -238,13 +238,13 @@ const fn status(p: &Portability) -> &'static str {
 }
 
 fn why(f: &CaptureFact) -> String {
-    match f.port {
+    match &f.port {
         Portability::Portable => match f.kind {
             CaptureKind::Code => WHY_CODE_REF.to_string(),
             _ => String::new(),
         },
         Portability::NonPortable(r) => r.reason(f.name.as_str()),
-        Portability::Unknown(r) => r.to_string(),
+        Portability::Unknown(r) => r.clone(),
     }
 }
 
@@ -252,17 +252,11 @@ fn why(f: &CaptureFact) -> String {
 // the (dictionary-stripped) core parameter names. A missing type, or an arity
 // the arrow does not cover, simply leaves those parameters untyped.
 fn param_types(ty: Option<&Type>, params: &[Sym]) -> BTreeMap<Sym, Type> {
-    let mut env = BTreeMap::new();
-    let Some(mut ty) = ty else { return env };
-    while let Type::Forall(_, b) | Type::RowForall(_, b) = ty {
-        ty = b;
-    }
-    if let Type::Fun(args, _, _) = ty {
-        for (p, a) in params.iter().zip(args) {
-            env.insert(*p, a.clone());
-        }
-    }
-    env
+    params
+        .iter()
+        .copied()
+        .zip(ty.map_or(&[][..], declaration_params).iter().cloned())
+        .collect()
 }
 
 // Visitor that records each closure's facts in pre-order, then descends to find
@@ -270,6 +264,7 @@ fn param_types(ty: Option<&Type>, params: &[Sym]) -> BTreeMap<Sym, Type> {
 // reported fact consume an ordinal, so the numbering does not expose the count of
 // compiler-synthesized handler thunks.
 struct Walk<'a> {
+    properties: &'a Properties,
     def: Sym,
     params: &'a BTreeMap<Sym, Type>,
     code_names: &'a BTreeSet<Sym>,
@@ -332,12 +327,14 @@ impl Walk<'_> {
             return (name, ty, CaptureKind::Code, Portability::Portable);
         }
         let ty = self.params.get(&name).cloned();
-        let port = match &ty {
-            Some(t) if portable_value_type(t) => Portability::Portable,
-            Some(Type::Fun(..)) => Portability::Unknown(WHY_FN_VALUE),
-            Some(_) => Portability::Unknown(WHY_ABSTRACT),
-            None => Portability::Unknown(WHY_NO_TYPE),
-        };
+        let port = ty.as_ref().map_or_else(
+            || Portability::Unknown(WHY_NO_TYPE.to_owned()),
+            |t| {
+                self.properties
+                    .check_capture(t)
+                    .map_or_else(Portability::Unknown, |()| Portability::Portable)
+            },
+        );
         (name, ty, CaptureKind::Value, port)
     }
 }
@@ -390,7 +387,7 @@ fn classify_op(op: Sym) -> (Sym, Option<Type>, CaptureKind, Portability) {
         op,
         None,
         CaptureKind::Capability,
-        Portability::Unknown(WHY_AMBIENT_OP),
+        Portability::Unknown(WHY_AMBIENT_OP.to_owned()),
     )
 }
 

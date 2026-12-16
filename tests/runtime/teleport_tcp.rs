@@ -59,11 +59,39 @@ struct Done {
 
 impl Kid {
     fn spawn(program: &Path, args: &[&str]) -> Self {
-        let mut child = Command::new(env!("CARGO_BIN_EXE_prism"))
-            .arg("run")
-            .arg(program)
-            .arg("--")
-            .args(args)
+        Self::launch(
+            Command::new(env!("CARGO_BIN_EXE_prism"))
+                .arg("run")
+                .arg(program)
+                .arg("--")
+                .args(args),
+        )
+    }
+
+    fn recording(program: &Path, args: &[&str], trace: &Path) -> Self {
+        Self::launch(
+            Command::new(env!("CARGO_BIN_EXE_prism"))
+                .arg("run")
+                .arg(program)
+                .arg("--record")
+                .arg(trace)
+                .arg("--")
+                .args(args),
+        )
+    }
+
+    fn offline(program: &Path, trace: &Path) -> Done {
+        Self::launch(
+            Command::new(env!("CARGO_BIN_EXE_prism"))
+                .args(["exec", "replay"])
+                .arg(program)
+                .arg(trace),
+        )
+        .finish()
+    }
+
+    fn launch(command: &mut Command) -> Self {
+        let mut child = command
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -254,6 +282,32 @@ fn refused(frame: &[u8], expected: &str) {
         done.stderr
     );
     assert_eq!(done.printed(), "", "a refused envelope still printed");
+}
+
+#[test]
+fn replay_both_halves_without_a_peer() {
+    let program = fixture();
+    let dir = TempDir::new("teleport-tcp", "replay");
+    let rx = dir.join("receiver.replay");
+    let tx = dir.join("sender.replay");
+    let mut listener = Kid::recording(&program, &["receive"], &rx);
+    let address = address_of(&mut listener);
+    let sender = Kid::recording(&program, &["send", &address], &tx).finish();
+    let receiver = listener.finish();
+    assert!(
+        sender.ok && receiver.ok,
+        "{} {}",
+        sender.stderr,
+        receiver.stderr
+    );
+    // Neither peer is running. Replaying the sender first would get a
+    // connection refusal and replaying the receiver live would hang.
+    let sent = Kid::offline(&program, &tx);
+    let landed = Kid::offline(&program, &rx);
+    assert!(sent.ok && landed.ok, "{} {}", sent.stderr, landed.stderr);
+    assert_eq!(sent.stdout, sender.stdout);
+    assert_eq!(landed.stdout, receiver.stdout);
+    assert_eq!(format!("{}{}", sent.stdout, landed.stdout), whole_run());
 }
 
 #[test]

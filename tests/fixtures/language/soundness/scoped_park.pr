@@ -1,0 +1,37 @@
+import Concurrent (..)
+
+type Ticket = Ticket(Int)
+
+fn lend(body : (Ticket @ noescape) -> Int ! {Async(Int), IO}) =
+  let answer = on_cancel(\() -> println("close"), \() -> body(Ticket(42)))
+  println("close")
+  answer
+
+fn use_ticket(t) =
+  match t of
+    Ticket(n) =>
+      println("use")
+      n
+
+fn work(c, t) : Int ! {Async(Int), IO} =
+  println("park")
+  let signal = recv(c)
+  println(signal)
+  use_ticket(t)
+
+fn scene(stop) : Int ! {Async(Int), IO} =
+  let c = channel()
+  let child = fork(\() -> lend(work(c)))
+  yield()
+  if stop then
+    cancel(child)
+    cancel(child)
+    yield()
+    0
+  else
+    send(c, 1)
+    await(child)
+
+fn main() =
+  println(run_async(\() -> scene(false)))
+  println(run_async(\() -> scene(true)))

@@ -13,6 +13,8 @@ use crate::error::HoleReport;
 use crate::hir::NodeFacts;
 use crate::sym::Sym;
 use crate::syntax::ast::{Grade, NodeId};
+use crate::syntax::ast::{Phase, Program};
+use crate::types::properties::{Evidence, Properties};
 use crate::types::ty::{Effects, Kind, Type};
 
 use super::Env;
@@ -48,6 +50,7 @@ pub struct TypeParameter {
 
 #[derive(Clone, Debug)]
 pub struct DataInfo {
+    pub evidence: Evidence,
     pub params: Vec<TypeParameter>,
     pub ctors: Vec<String>,
     /// Checked declaration evidence used by representation-sensitive queries.
@@ -318,8 +321,17 @@ impl Deref for Checked {
 }
 
 impl Checked {
-    // Construction is sealed to the checker: `tc` and its children assemble a
-    // view, everyone else reads one.
+    pub(crate) fn properties<P: Phase>(&self, program: &Program<P>) -> Properties {
+        Properties::with_imports(
+            program,
+            self.defs
+                .data
+                .iter()
+                .map(|(n, d)| (n.as_str(), d.param_names(), &d.evidence)),
+        )
+    }
+
+    // Only the checker assembles a view.
     pub(super) const fn new(view: CheckedView) -> Self {
         Self { view }
     }

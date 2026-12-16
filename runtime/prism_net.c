@@ -26,6 +26,9 @@
 #include "prism_string.h"
 
 #include <errno.h>
+#include <limits.h>
+#include <poll.h>
+#include <time.h>
 #include <netdb.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
@@ -369,4 +372,50 @@ long prism_prim_net_peer_addr(long handle) {
     socklen_t len = (socklen_t)sizeof ss;
     if (getpeername(fd, (struct sockaddr *)&ss, &len) != 0) return prism_net_errno();
     return prism_net_addr_text((const struct sockaddr *)&ss, len);
+}
+
+#define PRISM_NET_MS_PER_SEC 1000
+#define PRISM_NET_NS_PER_MS 1000000
+
+static long prism_net_now_ms(void) {
+    struct timespec now;
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    return now.tv_sec * PRISM_NET_MS_PER_SEC + now.tv_nsec / PRISM_NET_NS_PER_MS;
+}
+
+/* Match eval/net.rs. The bitmap has no kernel-dependent traversal order. */
+long prism_prim_net_poll(long keys, long ms) {
+    const long width = sizeof(int64_t);
+    long len = prism_buf_len(keys);
+    if (ms < 0 || ms > INT_MAX || !len || len % width || len > PRISM_NET_SLOTS * width)
+        return prism_net_err(PRISM_NET_INVALID);
+    long count = len / width;
+    const unsigned char *p = prism_buf_ptr(keys);
+    struct pollfd fds[PRISM_NET_SLOTS];
+    char flags[PRISM_NET_SLOTS] = {0};
+    long prev = 0;
+    for (long i = 0; i < count; ++i) {
+        uint64_t h = 0;
+        for (long j = width; j > 0; --j)
+            h = (h << CHAR_BIT) | p[i * width + j - 1];
+        if (h > LONG_MAX || (long)h <= prev) return prism_net_err(PRISM_NET_INVALID);
+        prev = (long)h;
+        int fd = prism_net_fd(prev);
+        if (fd < 0) return prism_net_err(PRISM_NET_CLOSED);
+        fds[i] = (struct pollfd){.fd = fd, .events = POLLIN};
+    }
+    long deadline = prism_net_now_ms() + ms;
+    for (;;) {
+        if (poll(fds, (nfds_t)count, (int)ms) >= 0) {
+            for (long i = 0; i < count; ++i) flags[i] = (char)(fds[i].revents != 0);
+            break;
+        }
+        if (errno != EINTR) return prism_net_err(PRISM_NET_OTHER);
+        ms = deadline - prism_net_now_ms();
+        if (ms <= 0) break;
+    }
+    long s = prism_str_lit(flags, count);
+    long b = prism_buf_of_string(s);
+    prism_rc_dec(s);
+    return prism_net_ok(b);
 }

@@ -107,14 +107,12 @@ fn resume_call(c: &TypedComp, aliases: &BTreeSet<Sym>) -> bool {
 
 /// Classify a resume value against the fold lambda's accumulator parameter.
 ///
-/// The typed mirror of [`fold_argument`](crate::core::effect_shape), and
-/// `paired` admits the same widened shape there: a resume value of the clause's
-/// own, which travels beside the accumulator instead of being rebuilt from it.
-pub(super) fn a_kind(a: &TypedValue, acc: Sym, paired: bool) -> Option<FoldAKind> {
+/// A clause's own value travels beside the accumulator.
+pub(super) fn a_kind(a: &TypedValue, acc: Sym) -> FoldAKind {
     match &peel(a).kind {
-        TypedValueKind::Unit => Some(FoldAKind::Unit),
-        TypedValueKind::Var { name, .. } if *name == acc => Some(FoldAKind::Acc),
-        _ => paired.then_some(FoldAKind::Value),
+        TypedValueKind::Unit => FoldAKind::Unit,
+        TypedValueKind::Var { name, .. } if *name == acc => FoldAKind::Acc,
+        _ => FoldAKind::Value,
     }
 }
 
@@ -272,6 +270,26 @@ struct TakeSite<'a> {
 }
 
 impl Threader<'_> {
+    /// Surface the first operation of a compound head before threading it.
+    fn associate_bind(
+        c: &TypedComp,
+        m: &TypedComp,
+        x: &TypedBinder,
+        n: &TypedComp,
+    ) -> Option<TypedComp> {
+        let TypedCompKind::Bind(a, y, b) = m.kind() else {
+            return None;
+        };
+        let tail = TypedComp::new(
+            c.sig().clone(),
+            TypedCompKind::Bind(b.clone(), x.clone(), Box::new(n.clone())),
+        );
+        Some(TypedComp::new(
+            c.sig().clone(),
+            TypedCompKind::Bind(a.clone(), y.clone(), Box::new(tail)),
+        ))
+    }
+
     /// Refuse the shape being threaded, keeping the first reason given: an
     /// outer site that fails because an inner one did adds nothing to it.
     pub(super) fn bail<T>(&mut self, why: impl Into<String>) -> Option<T> {
@@ -284,7 +302,7 @@ impl Threader<'_> {
     pub(super) fn dropped(&mut self, c: &TypedComp, out: Option<TypedComp>) -> Option<TypedComp> {
         if out.is_none() && self.why.is_none() {
             self.why = Some(format!(
-                "a {} dropped without a reason ({})",
+                "cannot thread {} ({})",
                 kind_name(c.kind()),
                 c.sig()
             ));
@@ -541,7 +559,7 @@ impl Threader<'_> {
             .collect::<Option<_>>()?;
         a.push(binder_var(st));
         let payload = CoreType::Source(step.done);
-        let stopped = Self::apply_clause_at(&ev, instantiation, a, payload.clone())?;
+        let stopped = Self::apply_clause(&ev, instantiation, a, Some(payload.clone()))?;
         let threaded = self.threaded_result(st, c.sig().result())?;
         let Some(out) = StepAt::of(&threaded) else {
             return self.bail(format!(
@@ -578,7 +596,8 @@ impl Threader<'_> {
             .collect::<Option<_>>()?;
         a.push(binder_var(st));
         let paired = self.plan.paired(*operation);
-        let stepped = Self::apply_clause(&ev, instantiation, a, st, paired)?;
+        let stepped =
+            Self::apply_clause(&ev, instantiation, a, (!paired).then(|| st.ty().clone()))?;
         // A paired clause has already put the two together: its answer is this
         // scope's answer, and rebuilding the pair here would only take apart
         // what the evidence just built. Where the scope also steps, the two it
@@ -997,20 +1016,7 @@ impl Threader<'_> {
             // associative, and without this a `do op` buried in a bound
             // computation is opaque to the per-operation threading.
             TypedCompKind::Bind(m, x, n) if matches!(m.kind(), TypedCompKind::Bind(..)) => {
-                let TypedCompKind::Bind(a, y, b) = m.kind() else {
-                    unreachable!("guarded above")
-                };
-                let flat = TypedComp::new(
-                    c.sig().clone(),
-                    TypedCompKind::Bind(
-                        a.clone(),
-                        y.clone(),
-                        Box::new(TypedComp::new(
-                            c.sig().clone(),
-                            TypedCompKind::Bind(b.clone(), x.clone(), n.clone()),
-                        )),
-                    ),
-                );
+                let flat = Self::associate_bind(c, m, x, n)?;
                 self.thread_st(&flat, evs, loc, st)?
             }
             // A bind whose head performs an operation, where the head already
@@ -1115,7 +1121,12 @@ impl Threader<'_> {
                     .map(|arg| self.rewrite_value(arg, loc, evs))
                     .collect::<Option<_>>()?;
                 a.push(binder_var(st));
-                Self::apply_clause(&ev, instantiation, a, st, self.plan.paired(*operation))?
+                Self::apply_clause(
+                    &ev,
+                    instantiation,
+                    a,
+                    (!self.plan.paired(*operation)).then(|| st.ty().clone()),
+                )?
             }
             TypedCompKind::Return(v) if self.pairs() => {
                 let v2 = self.rewrite_value(v, loc, evs)?;
@@ -1359,7 +1370,7 @@ impl Threader<'_> {
         if !passes_return(
             return_binder.as_ref().map(TypedBinder::name),
             erased_return.as_ref(),
-            self.plan.widen && unit_source(return_binder.as_ref()),
+            unit_source(return_binder.as_ref()),
         ) {
             return self.bail(format!(
                 "a forwarder of `{}` whose return clause does not pass its value on",
@@ -1482,14 +1493,13 @@ impl Threader<'_> {
     /// Whether a handle discharges its operations in tail position without
     /// re-emitting them: a consumer, which threads nothing of its own.
     fn consumes(&self, c: &TypedComp) -> bool {
-        self.plan.widen
-            && matches!(
-                judge_handle(c, self.latent, self.plan.widen, self.plan.reify),
-                Ok(HandleJudgment {
-                    class: HandleClass::Direct { abort: None },
-                    ..
-                })
-            )
+        matches!(
+            judge_handle(c, self.latent),
+            Ok(HandleJudgment {
+                class: HandleClass::Direct { abort: None },
+                ..
+            })
+        )
     }
 
     /// Thread a direct consumer inside a live scope. Such a clause is a fold
@@ -1521,7 +1531,7 @@ impl Threader<'_> {
         if !passes_return(
             return_binder.as_ref().map(TypedBinder::name),
             erased_return.as_ref(),
-            self.plan.widen && unit_source(return_binder.as_ref()),
+            unit_source(return_binder.as_ref()),
         ) {
             return self.bail("a consumer whose return clause does not pass its value on");
         }
@@ -1937,7 +1947,7 @@ impl Threader<'_> {
         let erased = clauses.clone().erase();
         let shared: Vec<Option<FoldAKind>> = erased
             .iter_with_use()
-            .map(|(clause, ru)| is_fold(clause, ru, self.plan.widen))
+            .map(|(clause, ru)| is_fold(clause, ru, true))
             .collect();
 
         // The accumulator's type at this handle is written on the clause lambdas
@@ -1996,7 +2006,7 @@ impl Threader<'_> {
             } else {
                 let mut aliases = BTreeSet::new();
                 aliases.insert(clause.resume().name());
-                let (stripped, kind) = strip_state(inner, &aliases, acc.name(), self.plan.widen)?;
+                let (stripped, kind) = strip_state(inner, &aliases, acc.name())?;
                 // The ported rewrite and the shared judgment must agree about
                 // what this clause resumes with. They are different code over
                 // different trees, so this is a real check, and it runs on every
@@ -2490,20 +2500,7 @@ impl Threader<'_> {
             // Right-associate a bind-of-bind so a re-emit at the tail of a
             // sub-block surfaces as a head this pass can rewrite.
             TypedCompKind::Bind(m, x, n) if matches!(m.kind(), TypedCompKind::Bind(..)) => {
-                let TypedCompKind::Bind(a, y, b) = m.kind() else {
-                    unreachable!("guarded above")
-                };
-                let reassoc = TypedComp::new(
-                    c.sig().clone(),
-                    TypedCompKind::Bind(
-                        a.clone(),
-                        y.clone(),
-                        Box::new(TypedComp::new(
-                            c.sig().clone(),
-                            TypedCompKind::Bind(b.clone(), x.clone(), n.clone()),
-                        )),
-                    ),
-                );
+                let reassoc = Self::associate_bind(c, m, x, n)?;
                 return self.take_thread(&reassoc, t, loc, dstep);
             }
             TypedCompKind::Bind(m, x, n) if is_alias_return(m, t.aliases) => {

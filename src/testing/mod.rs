@@ -19,6 +19,7 @@ mod events;
 mod failure;
 mod junit;
 mod manifest;
+mod property;
 mod report;
 mod runner;
 

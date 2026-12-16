@@ -13,9 +13,12 @@
 use std::path::{Path, PathBuf};
 
 use prism::error::Error;
+use prism::lineage::provenance::{EventValue, OP_NET_POLL};
 use prism::{build_on, default_roots, Config};
 
 use crate::support::{check_native_parity, interpreted, require_cc, source};
+
+const WAIT_MS: i64 = 1000;
 
 const LOOPBACK: &str = "\
 local same
@@ -121,11 +124,8 @@ fn a_run_does_not_inherit_the_last_ones_sockets() {
     assert_eq!(interpreted(&full), HANDLES);
 }
 
-/// `Net` is recorded but not replayable: a socket read has no answer in a trace
-/// without the peer that produced it. The existing replayable-effect rule is
-/// what enforces that, because `Net` was never added to the set it allows, so a
-/// durable function that touches the network is rejected before it can perform
-/// live traffic on resume.
+/// Offline replay cannot give a durable continuation permission to
+/// perform new operations on a socket owned by a different process.
 #[test]
 fn a_replayable_function_may_not_touch_the_network() {
     let src = "\
@@ -142,4 +142,59 @@ fn main() : Unit ! {IO} = println(\"unreached\")
     let text = e.to_string();
     assert!(text.contains("replayable"), "wrong diagnostic: {text}");
     assert!(text.contains("Net.Net"), "wrong effect named: {text}");
+}
+
+#[test]
+
+fn reactor_records_one_canonical_frame_per_host_poll() {
+    let run = prism::record_run_on(
+        &source(&fixture("reactor.pr")),
+        &default_roots(Path::new(".")),
+        &mut Vec::new(),
+        &mut &[][..],
+        &quiet(),
+        vec![],
+    )
+    .unwrap();
+    let full = source(&fixture("reactor.pr"));
+    let roots = default_roots(Path::new("."));
+    let offline =
+        prism::replay_run_on(&full, &roots, &mut Vec::new(), &run.trace, &quiet()).unwrap();
+    assert_eq!(offline.events, run.events);
+    assert_eq!(offline.term, run.term);
+    let mut changed = run.trace.clone();
+    let marker = r#""op":"NetPoll""#;
+    let offset = changed.find(marker).unwrap();
+    let bits = "[0,1,1]";
+    let start = offset + changed[offset..].find(bits).unwrap();
+    changed.replace_range(start..start + bits.len(), "[1,1,1]");
+    let divergence = prism::replay_run_on(&full, &roots, &mut Vec::new(), &changed, &quiet())
+        .expect_err("altered poll");
+    assert!(divergence.to_string().contains("Net.poll"), "{divergence}");
+    let mut polls = run.events.iter().filter(|event| event.op == OP_NET_POLL);
+    // Both policies start with the same membership, despite waking different
+    // fibers. Replaying the first three frames never emits another host event.
+    let expected: &[(&[i64], i64, &[u8])] = &[
+        (&[1, 2, 3], WAIT_MS, &[0, 1, 1]),
+        (&[1, 2], WAIT_MS, &[0, 1]),
+        (&[1], WAIT_MS, &[1]),
+        (&[1, 2, 3], WAIT_MS, &[0, 1, 1]),
+        (&[1, 3], WAIT_MS, &[1, 1]),
+        (&[3], WAIT_MS, &[1]),
+        (&[1], 0, &[0]),
+    ];
+    for &(handles, timeout, members) in expected {
+        let event = polls.next().expect("missing readiness frame");
+        let keys = handles.iter().flat_map(|h| h.to_le_bytes()).collect();
+        assert_eq!(
+            event.args,
+            [
+                EventValue::Bytes(keys),
+                EventValue::Int(timeout),
+                EventValue::Bool(true)
+            ]
+        );
+        assert_eq!(event.result, EventValue::Bytes(members.to_vec()));
+    }
+    assert!(polls.next().is_none());
 }

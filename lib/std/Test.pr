@@ -22,6 +22,7 @@ import Wire (bytes_of_list, wire_cat, wire_tag)
 import Data.Bytes (Bytes, hex_encode, string_to_bytes)
 import Data.String (..)
 import Data.List (foldr, map)
+import Data.Foldable (length)
 
 -- | Fail the running test with `message`.
 --
@@ -93,18 +94,21 @@ fn raise_failure(
   actual : Option(String),
   diff : Option(String)
 ) : a ! {Fail, IO, Output} =
-  let body = failure_bytes(message, expected, actual, diff)
+  raise_context(message, expected, actual, diff, [])
+
+fn raise_context(message, expected, actual, diff, context) =
+  let body = failure_bytes(message, expected, actual, diff, context)
   println("{failure_frame}{hex_encode(body)}")
   fail()
 
 -- The `prism-test-failure-v1` bytes: schema tag, ABI version, message, the
--- optional expected, actual, diff, and site, then the context stack. No site and
--- no context are attached here.
+-- optional expected, actual, diff, and site, then the context stack. The site is reserved.
 fn failure_bytes(
   message : String,
   expected : Option(String),
   actual : Option(String),
-  diff : Option(String)
+  diff : Option(String),
+  context : List(String)
 ) : Bytes =
   foldr(wire_cat, bytes_of_list([]), [
       str_bytes("prism-test-failure-v1"),
@@ -114,7 +118,8 @@ fn failure_bytes(
       opt_bytes(actual),
       opt_bytes(diff),
       opt_bytes(None),
-      wire_tag(0),
+      wire_tag(length(context)),
+      foldr(wire_cat, bytes_of_list([]), map(str_bytes, context)),
     ])
 
 fn str_bytes(s : String) : Bytes =
@@ -192,3 +197,80 @@ instance arbitraryOption : Arbitrary(Option(a)) given Arbitrary(a)
 
 instance arbitraryList : Arbitrary(List(a)) given Arbitrary(a)
   fn arbitrary(size) = gen_run(gen_list(Gen(\(s) -> arbitrary(s))), size)
+
+-- A versioned context inside the normal failure envelope. The test runner
+-- supplies a signed bit pattern for the unsigned seed, case and optional
+-- path in the isolated argument vector. No process environment is read.
+let property_schema : String = "prism-property-v1"
+
+let property_arg_count : Int = 4
+
+let property_case_index : Int = 2
+
+let property_path_index : Int = 3
+
+fn run_property(cfg : Config, limit, gen, shrink, prop) =
+  if (prim_args_count() == property_arg_count && prim_arg(0) == property_schema) then
+    match parse_int(prim_arg(1)) of
+      None => ReplayError("invalid property seed")
+      Some(bits) =>
+        let seeded = Cfg {
+          seed = to_u64(bits),
+          count = cfg.count,
+          max_size = cfg.max_size
+        }
+        if prim_arg(property_case_index) == "" then
+          check_shrinking(seeded, limit, gen, shrink, prop)
+        else
+          match parse_int(prim_arg(property_case_index)) of
+            None => ReplayError("invalid property case")
+            Some(i) =>
+              let path = prim_arg(property_path_index)
+              let expected =
+                if not(path == "") then
+                  Some(path)
+                else
+                  None
+              replay_case(seeded, limit, gen, shrink, prop, i, expected)
+  else
+    check_shrinking(cfg, limit, gen, shrink, prop)
+
+-- | Check a generated property using explicit seed, case count, maximum
+-- size and candidate budget. Supply a pure shrinker with a stable child order.
+-- Keep the named test wrapper aligned with the five check_shrinking arguments.
+-- lint: allow(L0103)
+pub fn property_with(
+  cfg : Config,
+  limit : Int,
+  name : String,
+  gen : Gen(a),
+  shrink : (a) -> List(a),
+  prop : (a) -> Bool
+) : Unit ! {Fail, IO, Output} given Show(a) =
+  match run_property(cfg, limit, gen, shrink, prop) of
+    Verified(_) => ()
+    ReplayError(reason) => fail_with("property {name}: {reason}")
+    Falsified(c) =>
+      let fields = [
+          property_schema,
+          show(c.original),
+          show(c.shrunk),
+          show(c.seed),
+          show(c.case_seed),
+          show(c.iteration),
+          show(c.size),
+          shrink_path(c.path),
+          show(c.attempts),
+          show(c.exhausted),
+        ]
+      raise_context("Property failed: {name}", None, None, None, fields)
+
+-- | Check 100 cases and reduce the first counterexample. The test runner
+-- reports the base seed, case, size and child path needed for replay.
+pub fn property(
+  name : String,
+  gen : Gen(a),
+  shrink : (a) -> List(a),
+  prop : (a) -> Bool
+) : Unit ! {Fail, IO, Output} given Show(a) =
+  property_with(default_config, default_shrink_limit, name, gen, shrink, prop)

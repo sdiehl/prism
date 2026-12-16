@@ -116,6 +116,7 @@ pub enum DumpPhase {
     EffectPlan,
     TierExplain,
     Captures,
+    TypeProperties,
     OptimizerFacts,
     UsageSummary,
     UsageSummaryMd,
@@ -164,6 +165,7 @@ impl DumpPhase {
         Self::EffectPlan,
         Self::TierExplain,
         Self::Captures,
+        Self::TypeProperties,
         Self::OptimizerFacts,
         Self::UsageSummary,
         Self::UsageSummaryMd,
@@ -212,6 +214,7 @@ impl DumpPhase {
             Self::Tier => "tier",
             Self::EffectPlan => "effect-plan",
             Self::TierExplain => "tier-explain",
+            Self::TypeProperties => "type-properties",
             Self::Captures => "captures",
             Self::OptimizerFacts => "optimizer-facts",
             Self::UsageSummary => "usage-summary",
@@ -297,6 +300,16 @@ pub fn dump_on(phase: DumpPhase, src: &str, roots: &[Root], cfg: &Config) -> Res
         // front end is diffed against. Never fails: refusal IS the payload.
         DumpPhase::SyntaxDiagnostics => Ok(super::dump_syntax::dump_syntax_diagnostics(src)),
         DumpPhase::Types => Ok(types_section(&check_on(src, roots)?)),
+        DumpPhase::TypeProperties => {
+            let (program, checked) = tooltip_checked_on(src, roots, cfg)?;
+            Ok(checked.properties(&program).render(|name| {
+                checked
+                    .defs
+                    .data
+                    .get(name)
+                    .map(|d| d.evidence.variance.as_slice())
+            }))
+        }
         DumpPhase::Typespans => {
             let (program, checked) = tooltip_checked_on(src, roots, cfg)?;
             extract_typespans(src, &program, &checked)?
@@ -671,7 +684,7 @@ pub fn dump_on(phase: DumpPhase, src: &str, roots: &[Root], cfg: &Config) -> Res
         // performs, each classified portable / nonportable / unknown for a move
         // across a suspend boundary. Diagnostic only; changes no output.
         DumpPhase::Captures => {
-            let (_, checked, core) = elaborated(src, roots)?;
+            let (program, checked, core) = elaborated(src, roots)?;
             let prelude = prelude_fn_names()?;
             let user_fns: Vec<&CoreFn> = core
                 .fns
@@ -690,6 +703,7 @@ pub fn dump_on(phase: DumpPhase, src: &str, roots: &[Root], cfg: &Config) -> Res
                 .map(|d| (Sym::new(&d.name), d.ty.clone()))
                 .collect();
             Ok(captures::render(&captures::facts(
+                &checked.properties(&program),
                 &user_fns,
                 &code_names,
                 &decl_ty,

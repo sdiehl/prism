@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize};
 use crate::sym::Sym;
 use crate::syntax::ast::{Grade, Program};
 use crate::tc::{SeedClassMethod, TypecheckSeedBuilder};
+use crate::types::properties::Evidence;
 use crate::types::ty::Kind;
 use crate::types::{
     Checked, CtorInfo, DataInfo, EffOpInfo, InstInfo, NominalRepr, Type, TypeParameter,
@@ -51,6 +52,7 @@ struct ValuePayload {
 
 #[derive(Serialize, Deserialize)]
 struct DataPayload {
+    evidence: Evidence,
     params: Vec<String>,
     param_kinds: Vec<KindWire>,
     ctors: Vec<String>,
@@ -182,14 +184,17 @@ pub(super) fn metadata_entries(
     entry: &Program,
     module_path: Option<&str>,
     checked: &Checked,
+    resolved_opaques: &BTreeSet<String>,
 ) -> Result<Vec<ModuleInterfaceEntry>, serde_json::Error> {
     let mut exports = exported_names(entry, module_path);
-    exports.extend(reexported_names(entry, checked));
-    let opaques = entry
+    let forwarded = reexported_names(entry, checked);
+    let mut opaques = entry
         .opaques
         .iter()
         .map(|name| module_path.map_or_else(|| name.clone(), |path| format!("{path}.{name}")))
         .collect::<BTreeSet<_>>();
+    opaques.extend(forwarded.intersection(resolved_opaques).cloned());
+    exports.extend(forwarded);
     let mut entries = Vec::new();
     for name in &exports {
         if let Some(constrained) = checked.dispatch.constrained.get(&Sym::from(name.as_str())) {
@@ -212,6 +217,7 @@ pub(super) fn metadata_entries(
                 DATA_METADATA_KIND,
                 name,
                 &DataPayload {
+                    evidence: info.evidence.clone(),
                     params: info.param_names(),
                     param_kinds: info.param_kinds().iter().map(kind_to_wire).collect(),
                     ctors: if opaques.contains(name) {
@@ -345,6 +351,12 @@ pub(super) fn rehydrate(
             }
             DATA_METADATA_KIND => {
                 let payload: DataPayload = parse_payload(entry)?;
+                if !payload.evidence.valid(payload.params.len()) {
+                    return Err(RecordError::invalid(format!(
+                        "invalid declaration evidence for {}",
+                        entry.name
+                    )));
+                }
                 if payload.params.len() != payload.param_kinds.len() {
                     return Err(RecordError::invalid(format!(
                         "data `{}` has {} parameters but {} kinds",
@@ -357,6 +369,7 @@ pub(super) fn rehydrate(
                     .insert_data(
                         entry.name.clone(),
                         DataInfo {
+                            evidence: payload.evidence,
                             params: payload
                                 .params
                                 .into_iter()

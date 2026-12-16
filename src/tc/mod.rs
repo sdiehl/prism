@@ -8,6 +8,7 @@ use crate::hir::NodeFacts;
 use crate::names;
 use crate::sym::Sym;
 use crate::syntax::ast::{Core, Decl, Expr, Program, S};
+use crate::syntax::desugar::check_portable_captures_checked;
 use crate::types::deps;
 use crate::types::ty::{EffRow, Effects, Label, Type};
 
@@ -149,28 +150,24 @@ fn finalize_fn(
                 .at(d.body.span));
             }
         }
-        // The reverse direction is sound (a pure body satisfies an effectful
-        // annotation by subsumption) but the annotation then disagrees with the
-        // inferred row, so warn rather than reject: a declared effect, or an
-        // extra declared occurrence, the body never performs is dead weight.
-        for (eff, declared_count) in &declared_counts {
-            let performed = inferred_counts.get(eff).copied().unwrap_or_default();
-            if performed == 0 {
-                warnings.push(Warning {
-                    span: d.span,
-                    msg: format!(
+        // An open tail can supply missing occurrences through a callback.
+        // Only a closed body proves the annotation excessive.
+        if witness.closed {
+            for (eff, declared_count) in &declared_counts {
+                let performed = inferred_counts.get(eff).copied().unwrap_or_default();
+                let msg = if performed == 0 {
+                    format!(
                         "in `{}`: effect `{eff}` declared in the annotation but never performed",
                         d.name
-                    ),
-                    origin: WarningOrigin::Decl(Sym::from(&d.name)),
-                });
-            } else if performed < *declared_count {
+                    )
+                } else if performed < *declared_count {
+                    format!("in `{}`: effect `{eff}` declared {declared_count} times but the body demands only {performed}", d.name)
+                } else {
+                    continue;
+                };
                 warnings.push(Warning {
                     span: d.span,
-                    msg: format!(
-                        "in `{}`: effect `{eff}` declared {declared_count} times but the body demands only {performed}",
-                        d.name
-                    ),
+                    msg,
                     origin: WarningOrigin::Decl(Sym::from(&d.name)),
                 });
             }
@@ -198,7 +195,7 @@ pub fn check(prog: &Program<Core>) -> Result<Checked, TypeError> {
 /// # Errors
 /// Fails for ordinary type errors; typed holes are returned in [`Reports::holes`].
 pub fn check_allow_holes(prog: &Program<Core>) -> Result<Checked, TypeError> {
-    check_seeded_mode(prog, &TypecheckSeed::default(), false)
+    check_seeded_allow_holes(prog, &TypecheckSeed::default())
 }
 
 /// Typecheck while collecting each expression node's canonical inferred type
@@ -209,7 +206,10 @@ pub(crate) fn check_tooltips(prog: &Program<Core>) -> Result<Checked, TypeError>
     // Tooltips are an observation surface, not a judgment: a typed hole is
     // retained (its report carries the inferred type the hover shows) rather
     // than promoted to the error `check` raises.
-    check_seeded_mode(prog, &TypecheckSeed::default(), true)
+    let seed = TypecheckSeed::default();
+    let checked = check_seeded_mode(prog, &seed, true)?;
+    check_portable_captures_checked(prog, &checked, &seed)?;
+    Ok(checked)
 }
 
 /// Typecheck one program against already checked dependency facts.
@@ -234,7 +234,9 @@ pub fn check_seeded_allow_holes(
     prog: &Program<Core>,
     seed: &TypecheckSeed,
 ) -> Result<Checked, TypeError> {
-    check_seeded_mode(prog, seed, false)
+    let checked = check_seeded_mode(prog, seed, false)?;
+    check_portable_captures_checked(prog, &checked, seed)?;
+    Ok(checked)
 }
 
 /// The signatures a program's own constructor and operation declarations put in

@@ -19,6 +19,8 @@ use crate::error::{ErrKind, TypeError};
 use crate::kw;
 use crate::names;
 use crate::types::coeffect::CoeffectFact;
+use crate::types::properties::{declaration_params, Properties, FUNCTION_ENV};
+use crate::types::{Checked, Type, TypecheckSeed};
 use prism_common::fresh::Fresh;
 
 mod aliases;
@@ -677,116 +679,6 @@ fn is_portable_param<P: Phase>(p: &Param<P>) -> bool {
     matches!(&p.ty, Some(Ty::Coeffect(inner, row)) if matches!(**inner, Ty::Fun(..)) && row.is_portable())
 }
 
-// A written type whose values are portable (encodable) by construction. The AST
-// dual of `kont::portable_value_type`; a captured value of such a type may cross
-// a `@ portable` boundary.
-//
-// A datatype is judged by what it holds, not by what its name looks like. Naming
-// a type says nothing about whether its values travel: `type Box = Box(() -> Int)`
-// takes no type arguments and still carries a closure, so a rule that inspected
-// only the arguments would let any nullary wrapper smuggle an unportable value
-// across the boundary. The judgment therefore substitutes the arguments into the
-// declaration and asks the same question of every constructor field.
-struct Portable<'a> {
-    decls: BTreeMap<&'a str, &'a super::ast::DataDecl>,
-    opaque: &'a BTreeSet<String>,
-}
-
-impl<'a> Portable<'a> {
-    fn new<P: Phase>(prog: &'a Program<P>) -> Self {
-        Self {
-            decls: prog.types.iter().map(|d| (d.name.as_str(), d)).collect(),
-            opaque: &prog.opaques,
-        }
-    }
-
-    fn judge(&self, t: &Ty) -> bool {
-        self.walk(t, &mut BTreeSet::new())
-    }
-
-    // `open` holds the datatypes already being judged further up this walk. A
-    // recursive type mentions itself (`Cons(a, List(a))`), and a self-reference
-    // is portable exactly when the question the outer call is still answering is,
-    // so assuming it here terminates the walk without weakening it: the type
-    // arguments of every occurrence are judged before this guard is consulted,
-    // which is what stops `type T(a) = C(a) | D(T(() -> Int))` from being
-    // admitted on the strength of its own name.
-    fn walk(&self, t: &Ty, open: &mut BTreeSet<&'a str>) -> bool {
-        match t {
-            Ty::Int | Ty::I64 | Ty::U64 | Ty::Bool | Ty::Unit | Ty::Float | Ty::Char | Ty::Str => {
-                true
-            }
-            Ty::Tuple(ts) | Ty::UnboxedTuple(ts) => ts.iter().all(|x| self.walk(x, open)),
-            Ty::UnboxedRecord(fs) => fs.iter().all(|(_, x)| self.walk(x, open)),
-            Ty::Con(name, args) => {
-                if !args.iter().all(|a| self.walk(a, open)) {
-                    return false;
-                }
-                // An opaque type's constructors are hidden from here, so its
-                // fields cannot be inspected and it is refused. A type this
-                // program has no declaration for is refused for the same reason:
-                // an unreadable definition is not a portable one.
-                if self.opaque.contains(name) {
-                    return false;
-                }
-                let Some((&key, decl)) = self.decls.get_key_value(name.as_str()) else {
-                    return false;
-                };
-                // No visible constructors is no evidence, not a vacuous yes. A
-                // module that hid its representation arrives here with an empty
-                // constructor list, and so does an uninhabited type; judging
-                // either portable would turn "nothing to check" into a pass and
-                // hand every hidden resource handle a way across the boundary.
-                if decl.ctors.is_empty() {
-                    return false;
-                }
-                if !open.insert(key) {
-                    return true;
-                }
-                let subst: BTreeMap<&str, &Ty> = decl
-                    .params
-                    .iter()
-                    .map(String::as_str)
-                    .zip(args.iter())
-                    .collect();
-                let ok = decl.ctors.iter().all(|c| {
-                    let fields = c.fields.as_ref().map_or_else(
-                        || c.args.iter().collect::<Vec<_>>(),
-                        |fs| fs.iter().map(|(_, t)| t).collect(),
-                    );
-                    fields
-                        .into_iter()
-                        .all(|f| self.walk(&subst_ty(f, &subst), open))
-                });
-                open.remove(key);
-                ok
-            }
-            _ => false,
-        }
-    }
-}
-
-// `t` with each type parameter replaced by the argument it was applied to. Only
-// the shapes [`Portable::walk`] can see through are rebuilt; anything else is
-// returned unchanged, because the walk refuses those shapes whatever is inside
-// them.
-fn subst_ty(t: &Ty, subst: &BTreeMap<&str, &Ty>) -> Ty {
-    match t {
-        Ty::Var(n) => subst
-            .get(n.as_str())
-            .map_or_else(|| t.clone(), |a| (*a).clone()),
-        Ty::Con(n, args) => Ty::Con(n.clone(), args.iter().map(|a| subst_ty(a, subst)).collect()),
-        Ty::Tuple(ts) => Ty::Tuple(ts.iter().map(|a| subst_ty(a, subst)).collect()),
-        Ty::UnboxedTuple(ts) => Ty::UnboxedTuple(ts.iter().map(|a| subst_ty(a, subst)).collect()),
-        Ty::UnboxedRecord(fs) => Ty::UnboxedRecord(
-            fs.iter()
-                .map(|(n, a)| (n.clone(), subst_ty(a, subst)))
-                .collect(),
-        ),
-        _ => t.clone(),
-    }
-}
-
 // Collect every free variable of `e` (occurrences not bound by an enclosing
 // lambda, `let`, or match arm). Conservative around surface sugar: a form this
 // does not special-case recurses through `each_child` with the current binder
@@ -866,30 +758,37 @@ fn pat_binds(p: &S<Pattern>, out: &mut Vec<String>) {
 // a `var` cell, a nonportable parameter), so those keep their own diagnostic
 // rather than surfacing as a contract mismatch; every other `let` is taken on
 // trust here and decided by [`check_portable_captures_checked`].
-fn check_portable_captures(prog: &Program) -> Result<(), TypeError> {
-    check_portable_captures_with(prog, |_, v| !matches!(v.node, Expr::Lam(..)))
+fn check_portable_captures(prog: &Program, seed: &TypecheckSeed) -> Result<(), TypeError> {
+    check_portable_captures_with(prog, None, seed, |_, v| {
+        matches!(v.node, Expr::Lam(..)).then(|| FUNCTION_ENV.to_owned())
+    })
 }
 
 /// The authoritative `@ portable` capture check, over the checked program: a
 /// `let` that is not portable on its face is judged by its inferred type.
 pub(crate) fn check_portable_captures_checked(
     prog: &Program<Core>,
-    checked: &crate::types::Checked,
+    checked: &Checked,
+    seed: &TypecheckSeed,
 ) -> Result<(), TypeError> {
-    check_portable_captures_with(prog, |portable, v| {
-        immediate_portable(v, portable)
-            || checked
-                .facts
-                .node_type(v.id)
-                .is_some_and(|t| portable.judge(&written_type(t)))
+    check_portable_captures_with(prog, Some(checked), seed, |portable, v| {
+        if immediate_portable(v, portable) {
+            return None;
+        }
+        checked.facts.node_type(v.id).map_or_else(
+            || Some("missing binding type".into()),
+            |ty| portable.check_capture(ty).err(),
+        )
     })
 }
 
-fn check_portable_captures_with<P: Phase>(
-    prog: &Program<P>,
-    admit_let: impl Fn(&Portable<'_>, &S<Expr<P>>) -> bool,
+fn check_portable_captures_with<'a, P: Phase>(
+    prog: &'a Program<P>,
+    checked: Option<&'a Checked>,
+    seed: &'a TypecheckSeed,
+    let_reason: impl Fn(&Properties, &S<Expr<P>>) -> Option<String>,
 ) -> Result<(), TypeError> {
-    let portable_params: BTreeMap<&str, Vec<usize>> = prog
+    let mut portable_params: BTreeMap<&str, Vec<usize>> = prog
         .fns
         .iter()
         .filter_map(|d| {
@@ -903,10 +802,32 @@ fn check_portable_captures_with<P: Phase>(
             (!idxs.is_empty()).then_some((d.name.as_str(), idxs))
         })
         .collect();
+    for (name, decl) in seed.environment().iter() {
+        let indices: Vec<_> = declaration_params(decl)
+            .iter()
+            .enumerate()
+            .filter_map(|(i, t)| {
+                matches!(t,Type::Coeffect(_,row) if row.is_portable()).then_some(i)
+            })
+            .collect();
+        if !indices.is_empty() {
+            portable_params.entry(name.as_str()).or_insert(indices);
+        }
+    }
     if portable_params.is_empty() {
         return Ok(());
     }
-    let mut code_names: BTreeSet<&str> = prog.fns.iter().map(|d| d.name.as_str()).collect();
+    let external = seed
+        .environment()
+        .keys()
+        .map(|n| n.as_str())
+        .filter(|n| !seed.effect_operations().contains_key(*n));
+    let mut code_names: BTreeSet<&str> = prog
+        .fns
+        .iter()
+        .map(|d| d.name.as_str())
+        .chain(external)
+        .collect();
     for t in &prog.types {
         for c in &t.ctors {
             code_names.insert(c.name.as_str());
@@ -914,53 +835,45 @@ fn check_portable_captures_with<P: Phase>(
     }
     let walk = PortableWalk {
         portable_params,
-        portable: Portable::new(prog),
+        portable: Properties::with_imports(
+            prog,
+            seed.data_types()
+                .iter()
+                .map(|(n, d)| (n.as_str(), d.param_names(), &d.evidence)),
+        ),
         code_names,
-        admit_let,
+        let_reason,
     };
+    let schemes: BTreeMap<_, _> = checked
+        .into_iter()
+        .flat_map(|c| &c.defs.decls)
+        .map(|d| (d.name.as_str(), declaration_params(&d.ty)))
+        .collect();
     for d in &prog.fns {
-        let ok: BTreeSet<String> = d
+        let ok = d
             .params
             .iter()
-            .filter(|p| {
-                is_portable_param(p) || p.ty.as_ref().is_some_and(|t| walk.portable.judge(t))
+            .enumerate()
+            .map(|(i, p)| {
+                let reason = if is_portable_param(p) {
+                    None
+                } else if let Some(ty) = schemes.get(d.name.as_str()).and_then(|args| args.get(i)) {
+                    walk.portable.check_capture(ty).err()
+                } else if let Some(ty) = &p.ty {
+                    walk.portable.refusal(ty)
+                } else {
+                    // Defer unannotated parameters until checking supplies a scheme.
+                    checked.map(|_| "missing parameter type".to_owned())
+                };
+                (p.name.clone(), reason)
             })
-            .map(|p| p.name.clone())
             .collect();
         walk.calls(&d.body, &ok)?;
     }
     Ok(())
 }
 
-// The zonked type of a checked node in the written-type shapes
-// [`Portable::walk`] can see through. Anything else becomes a bare variable,
-// which the walk refuses.
-fn written_type(t: &crate::types::Type) -> Ty {
-    use crate::types::Type;
-    let all = |ts: &[Type]| ts.iter().map(written_type).collect();
-    match t {
-        Type::Int => Ty::Int,
-        Type::I64 => Ty::I64,
-        Type::U64 => Ty::U64,
-        Type::Bool => Ty::Bool,
-        Type::Unit => Ty::Unit,
-        Type::Float => Ty::Float,
-        Type::Char => Ty::Char,
-        Type::Str => Ty::Str,
-        Type::Con(n, args) => Ty::Con(n.as_str().to_string(), all(args)),
-        Type::Tuple(ts) => Ty::Tuple(all(ts)),
-        Type::UnboxedTuple(ts) => Ty::UnboxedTuple(all(ts)),
-        Type::UnboxedRecord(fs) => Ty::UnboxedRecord(
-            fs.iter()
-                .map(|(n, a)| (n.as_str().to_string(), written_type(a)))
-                .collect(),
-        ),
-        _ => Ty::Var(String::new()),
-    }
-}
-
-// A `let` value that is portable data before any type is inferred.
-fn immediate_portable<P: Phase>(v: &S<Expr<P>>, portable: &Portable<'_>) -> bool {
+fn immediate_portable<P: Phase>(v: &S<Expr<P>>, portable: &Properties) -> bool {
     match &v.node {
         Expr::Int(_)
         | Expr::Float(_)
@@ -975,15 +888,19 @@ fn immediate_portable<P: Phase>(v: &S<Expr<P>>, portable: &Portable<'_>) -> bool
 
 struct PortableWalk<'a, F> {
     portable_params: BTreeMap<&'a str, Vec<usize>>,
-    portable: Portable<'a>,
+    portable: Properties,
     code_names: BTreeSet<&'a str>,
-    admit_let: F,
+    let_reason: F,
 }
 
 impl<F> PortableWalk<'_, F> {
-    fn calls<P: Phase>(&self, e: &S<Expr<P>>, ok: &BTreeSet<String>) -> Result<(), TypeError>
+    fn calls<P: Phase>(
+        &self,
+        e: &S<Expr<P>>,
+        ok: &BTreeMap<String, Option<String>>,
+    ) -> Result<(), TypeError>
     where
-        F: Fn(&Portable<'_>, &S<Expr<P>>) -> bool,
+        F: Fn(&Properties, &S<Expr<P>>) -> Option<String>,
     {
         // A `let` scopes its name over the body: admitted when its value is
         // portable data, and withdrawn when it shadows an admitted name with
@@ -991,11 +908,7 @@ impl<F> PortableWalk<'_, F> {
         if let Expr::Let(name, v, body) = &e.node {
             self.calls(v, ok)?;
             let mut inner = ok.clone();
-            if (self.admit_let)(&self.portable, v) {
-                inner.insert(name.clone());
-            } else {
-                inner.remove(name);
-            }
+            inner.insert(name.clone(), (self.let_reason)(&self.portable, v));
             return self.calls(body, &inner);
         }
         if let Expr::Call(f, args) = &e.node {
@@ -1019,16 +932,31 @@ impl<F> PortableWalk<'_, F> {
     }
 
     // A single argument flowing into a `@ portable` parameter.
-    fn arg<P: Phase>(&self, arg: &S<Expr<P>>, ok: &BTreeSet<String>) -> Result<(), TypeError> {
-        let bad =
-            |subject: String| Err(ErrKind::PortableCapturesNonportable { subject }.at(arg.span));
+    fn arg<P: Phase>(
+        &self,
+        arg: &S<Expr<P>>,
+        ok: &BTreeMap<String, Option<String>>,
+    ) -> Result<(), TypeError> {
+        let allowed = |name: &str| {
+            ok.get(name)
+                .map_or_else(|| self.code_names.contains(name), Option::is_none)
+        };
+        let bad = |subject: String| {
+            let reason = ok.get(&subject).and_then(Option::as_ref);
+            let err = ErrKind::PortableCapturesNonportable { subject }.at(arg.span);
+            Err(if let Some(note) = reason {
+                err.note(note.clone())
+            } else {
+                err
+            })
+        };
         match &arg.node {
             Expr::Lam(params, body) => {
                 let mut bound: Vec<String> = params.iter().map(|p| p.name.clone()).collect();
                 let mut free = BTreeSet::new();
                 free_names(body, &mut bound, &mut free);
                 for name in &free {
-                    if !self.code_names.contains(name.as_str()) && !ok.contains(name) {
+                    if !allowed(name) {
                         return bad(name.clone());
                     }
                 }
@@ -1036,133 +964,10 @@ impl<F> PortableWalk<'_, F> {
             }
             // A bare code reference or a relayed `@ portable` value is already
             // portable.
-            Expr::Var(g) if self.code_names.contains(g.as_str()) || ok.contains(g) => Ok(()),
+            Expr::Var(g) if allowed(g) => Ok(()),
             Expr::Var(g) => bad(g.clone()),
             _ => bad("a computed closure".into()),
         }
-    }
-}
-
-// The domain positions of a function-typed parameter that carry the scoped-token
-// contract: `f : (Builder @ noescape) -> a` yields `[0]`. Phase-generic: the
-// contract map is built from the desugared (Core-phase) declarations.
-fn noescape_domains<P: Phase>(p: &Param<P>) -> Vec<usize> {
-    let Some(Ty::Fun(doms, _, _)) = &p.ty else {
-        return Vec::new();
-    };
-    doms.iter()
-        .enumerate()
-        .filter(|(_, d)| matches!(d, Ty::Coeffect(_, row) if row.is_noescape_only()))
-        .map(|(j, _)| j)
-        .collect()
-}
-
-// Enforce `@ noescape` on scoped-token callbacks: at every call handing a
-// closure to a parameter typed `(T @ noescape) -> a`, the closure's token
-// argument must not outlive the call. The value analysis (`token_escapes`)
-// rejects the directly expressible escapes: the token returned as the result,
-// embedded in returned data, aliased through a `let` that then flows out, or
-// captured by another closure. Runs on the desugared (Core-phase) bodies, where
-// statement sugar is gone, so value position is honest. The callback must be a
-// closure literal, a top-level function, or a relayed parameter carrying the
-// same contract; anything else cannot be checked and is rejected.
-fn check_noescape_contracts(prog: &Program<Core>) -> Result<(), TypeError> {
-    let mut contracts: BTreeMap<&str, Vec<(usize, usize)>> = BTreeMap::new();
-    for d in &prog.fns {
-        for (i, p) in d.params.iter().enumerate() {
-            for j in noescape_domains(p) {
-                contracts.entry(d.name.as_str()).or_default().push((i, j));
-            }
-        }
-    }
-    if contracts.is_empty() {
-        return Ok(());
-    }
-    let ctors: BTreeSet<String> = prog
-        .types
-        .iter()
-        .flat_map(|t| t.ctors.iter().map(|c| c.name.clone()))
-        .collect();
-    let fns: BTreeMap<&str, &Decl<Core>> = prog.fns.iter().map(|d| (d.name.as_str(), d)).collect();
-    for d in &prog.fns {
-        // Parameters of the enclosing function that carry the same contract at
-        // the same position may be relayed onward unchecked here; their own call
-        // sites are checked where a concrete closure is supplied.
-        let relays: BTreeSet<(String, usize)> = d
-            .params
-            .iter()
-            .flat_map(|p| noescape_domains(p).into_iter().map(|j| (p.name.clone(), j)))
-            .collect();
-        walk_noescape_calls(&d.body, &contracts, &ctors, &fns, &relays)?;
-    }
-    Ok(())
-}
-
-fn walk_noescape_calls(
-    e: &S<Expr<Core>>,
-    contracts: &BTreeMap<&str, Vec<(usize, usize)>>,
-    ctors: &BTreeSet<String>,
-    fns: &BTreeMap<&str, &Decl<Core>>,
-    relays: &BTreeSet<(String, usize)>,
-) -> Result<(), TypeError> {
-    if let Expr::Call(h, args) = &e.node {
-        if let Expr::Var(callee) = &h.node {
-            if let Some(sites) = contracts.get(callee.as_str()) {
-                for (i, j) in sites {
-                    if let Some(arg) = args.get(*i) {
-                        check_noescape_arg(arg, *j, callee, ctors, fns, relays)?;
-                    }
-                }
-            }
-        }
-    }
-    let mut out = Ok(());
-    e.node.each_child(&mut |c| {
-        if out.is_ok() {
-            out = walk_noescape_calls(c, contracts, ctors, fns, relays);
-        }
-    });
-    out
-}
-
-fn check_noescape_arg(
-    arg: &S<Expr<Core>>,
-    j: usize,
-    callee: &str,
-    ctors: &BTreeSet<String>,
-    fns: &BTreeMap<&str, &Decl<Core>>,
-    relays: &BTreeSet<(String, usize)>,
-) -> Result<(), TypeError> {
-    let escape = |token: &str, span: Span| {
-        Err(ErrKind::NoescapeTokenEscapes {
-            token: token.to_string(),
-            callee: callee.to_string(),
-        }
-        .at(span))
-    };
-    match &arg.node {
-        Expr::Lam(params, body) => {
-            let Some(p) = params.get(j) else {
-                return Ok(());
-            };
-            effects::token_escapes(body, &p.name, ctors, &mut BTreeSet::new())
-                .map_or(Ok(()), |span| escape(&p.name, span))
-        }
-        // A top-level function as the callback: its own body is the closure body.
-        Expr::Var(g) if fns.contains_key(g.as_str()) => {
-            let d = fns[g.as_str()];
-            let Some(p) = d.params.get(j) else {
-                return Ok(());
-            };
-            effects::token_escapes(&d.body, &p.name, ctors, &mut BTreeSet::new())
-                .map_or(Ok(()), |span| escape(&p.name, span))
-        }
-        // A relayed parameter carrying the same contract at the same position.
-        Expr::Var(g) if relays.contains(&(g.clone(), j)) => Ok(()),
-        _ => Err(ErrKind::NoescapeUncheckable {
-            callee: callee.to_string(),
-        }
-        .at(arg.span)),
     }
 }
 
@@ -1185,14 +990,16 @@ const INJECTIONS: &[(&str, Injection)] = &[
 // on the tree, so moving one past a `Rewrite` that erases that shape disarms it
 // silently.
 enum Pass {
+    PortableCaptures,
     Check(fn(&Program) -> Result<(), TypeError>),
     Rewrite(fn(&mut Program) -> Result<(), TypeError>),
 }
 
 impl Pass {
-    fn run(&self, prog: &mut Program) -> Result<(), TypeError> {
+    fn run(&self, prog: &mut Program, seed: &TypecheckSeed) -> Result<(), TypeError> {
         match *self {
             Self::Check(f) => f(prog),
+            Self::PortableCaptures => check_portable_captures(prog, seed),
             Self::Rewrite(f) => f(prog),
         }
     }
@@ -1222,10 +1029,7 @@ const SURFACE_PASSES: &[(&str, Pass)] = &[
     // parse, so anything left is a reserved fact or a misplaced certificate.
     ("reject_coeffect_tys", Pass::Check(reject_coeffect_tys)),
     ("check_once_linearity", Pass::Check(check_once_linearity)),
-    (
-        "check_portable_captures",
-        Pass::Check(check_portable_captures),
-    ),
+    ("check_portable_captures", Pass::PortableCaptures),
     ("expand_synonyms", Pass::Rewrite(expand_synonyms)),
     ("expand_aliases", Pass::Rewrite(expand_aliases)),
 ];
@@ -1243,9 +1047,23 @@ pub fn desugar(prog: Program) -> Result<Program<Core>, TypeError> {
 /// # Errors
 /// Fails on malformed sugar, reported as a type error.
 pub fn desugar_with_scope(
+    prog: Program,
+    external_classes: &BTreeMap<String, String>,
+    external_values: &BTreeMap<String, String>,
+) -> Result<Program<Core>, TypeError> {
+    desugar_seeded(
+        prog,
+        external_classes,
+        external_values,
+        &TypecheckSeed::default(),
+    )
+}
+
+pub(crate) fn desugar_seeded(
     mut prog: Program,
     external_classes: &BTreeMap<String, String>,
     external_values: &BTreeMap<String, String>,
+    seed: &TypecheckSeed,
 ) -> Result<Program<Core>, TypeError> {
     for (_, inject) in INJECTIONS {
         inject(&mut prog);
@@ -1256,7 +1074,7 @@ pub fn desugar_with_scope(
     // throw-effects and throw-ops take part in `check_effect_dups`.
     let errors = lower_errors(&mut prog);
     for (_, pass) in SURFACE_PASSES {
-        pass.run(&mut prog)?;
+        pass.run(&mut prog, seed)?;
     }
     // Sequenced rather than manifested: it reads the imported class and helper
     // names, which are arguments to this function and not program state. It
@@ -1368,7 +1186,7 @@ pub fn desugar_with_scope(
         prelude_end: prog.prelude_end,
     };
     assign_ids(&mut out);
-    check_noescape_contracts(&out)?;
+    effects::check_noescape_contracts(&out)?;
     Ok(out)
 }
 

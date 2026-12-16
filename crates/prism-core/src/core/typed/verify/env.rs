@@ -1,6 +1,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 
+use crate::types::variance::Variances;
 use prism_common::sym::Sym;
+use std::sync::Arc;
 
 use crate::core::builtins::Builtin;
 use crate::types::ty::Label;
@@ -102,6 +104,7 @@ impl OperationSig {
 /// Declarations needed to check Core nodes independently of the producer.
 #[derive(Clone, Debug, Default)]
 pub struct VerifyEnv {
+    pub(in crate::core::typed) variances: Option<Arc<Variances>>,
     pub(super) constructors: BTreeMap<Sym, ConstructorSig>,
     pub(super) newtype_constructors: BTreeSet<Sym>,
     pub(super) boxed_nominals: BTreeSet<Sym>,
@@ -110,11 +113,16 @@ pub struct VerifyEnv {
 }
 
 impl VerifyEnv {
+    pub fn set_variances(&mut self, signs: Variances) {
+        self.variances = Some(Arc::new(signs));
+    }
+
     /// An empty environment, suitable for Core containing only functions and
     /// intrinsic nodes.
     #[must_use]
     pub const fn new() -> Self {
         Self {
+            variances: None,
             constructors: BTreeMap::new(),
             newtype_constructors: BTreeSet::new(),
             boxed_nominals: BTreeSet::new(),

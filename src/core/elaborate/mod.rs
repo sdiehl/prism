@@ -596,6 +596,14 @@ pub fn elaborate_typed(
     let raw = Core { fns };
     let compatibility = raw.clone();
     let mut verify_env = build_verify_env(&checked.defs.ctors, &checked.defs.eff_ops)?;
+    verify_env.set_variances(
+        checked
+            .defs
+            .data
+            .iter()
+            .map(|(n, d)| (Sym::from(n), d.evidence.variance.clone()))
+            .collect(),
+    );
     for constructor in super::opt::newtype_ctors(prog) {
         verify_env.mark_newtype_constructor(constructor);
     }

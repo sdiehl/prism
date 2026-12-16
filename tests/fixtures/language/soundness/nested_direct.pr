@@ -1,0 +1,17 @@
+effect Ask
+  ask() : Int
+
+effect Pick
+  pick() : Int
+
+fn inner() =
+  handle ask() + pick() with
+    ask() resume k => k(10)
+    return x => x
+
+fn main() =
+  let saved =
+    handle inner() with
+      pick() resume k => \() -> k(1)() + k(2)()
+      return x => \() -> x
+  println(saved())

@@ -15,7 +15,7 @@ use crate::core::{
     elaborate_typed, newtype_ctors, reachable_fns, Core, ElaboratedCore, Hashes, TypedCore,
     TypedElaborated, VerifyEnv,
 };
-use crate::error::{Error, TypeError};
+use crate::error::Error;
 use crate::flags::WarnDupes;
 use crate::names::ENTRY_POINT;
 use crate::resolve::{
@@ -24,7 +24,7 @@ use crate::resolve::{
 };
 use crate::sym::Sym;
 use crate::syntax::ast::{self, Core as CorePhase, Program};
-use crate::syntax::desugar::{check_portable_captures_checked, desugar, retarget_cooperative};
+use crate::syntax::desugar::{desugar, retarget_cooperative};
 use crate::syntax::reflect::parse_unit;
 use crate::tc::{check_tooltips, Warning, WarningOrigin};
 use crate::types::{check as typecheck, check_allow_holes, Checked};
@@ -783,16 +783,13 @@ fn finish_front(
         Phase::Typecheck,
         src,
         || {
-            let checked = if opts.typed_tooltips {
+            if opts.typed_tooltips {
                 check_tooltips(&program)
             } else if opts.allow_holes {
                 check_allow_holes(&program)
             } else {
                 typecheck(&program)
-            }?;
-            // The `@ portable` capture contract reads inferred `let` types.
-            check_portable_captures_checked(&program, &checked)?;
-            Ok::<_, TypeError>(checked)
+            }
         },
         |c: &Checked| RowExtras::default().count(CountKey::Defs, c.defs.decls.len()),
     )?;

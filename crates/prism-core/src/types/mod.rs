@@ -7,9 +7,11 @@ use ty::EffRow;
 
 pub use prism_syntax::coeffect;
 pub mod deps;
+pub mod properties;
 pub mod repr;
 pub mod sig;
 pub mod ty;
+pub mod variance;
 
 pub use repr::{
     is_or_null_element, is_or_null_element_in, layout_of_type, layout_of_type_in, repr_of_type,

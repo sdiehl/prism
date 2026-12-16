@@ -1,0 +1,17 @@
+type Crate(a) = Pack(a)
+
+newtype Consumer(a) = Consume((a) -> Int)
+
+fn widen(c : Crate((Int) -> Int)) : Crate(((Int) -> Int) @ once) = c
+
+fn narrow(c : Consumer(((Int) -> Int) @ once)) : Consumer((Int) -> Int) = c
+
+fn increment_one(x : Int) = x + 1
+
+fn invoke(f : ((Int) -> Int) @ once) = f(41)
+
+fn main() =
+  match widen(Pack(increment_one)) of
+    Pack(f) => println(f(41))
+  match narrow(Consume(invoke)) of
+    Consume(k) => println(k(increment_one))

@@ -1,0 +1,86 @@
+-- Generate the JSON input for pipeline.pr from two independently owned layers.
+import Config (..)
+import Json (to_json_string, ToJson)
+import Wire (..)
+import Test (..)
+import Quickcheck (..)
+
+type TileSettings = TileSettings {
+  threshold: Int,
+  tiles: List(String)
+} deriving (Eq, Serialize, ToJson, Arbitrary)
+
+type TileLayer = TileLayer { cutoff: Field(Int), names: Field(List(String)) }
+
+fn merge_tiles(x : TileLayer, y : TileLayer) =
+  TileLayer {
+    cutoff = merge_field(x.cutoff, y.cutoff),
+    names = merge_field(x.names, y.names)
+  }
+
+fn tile_layer(origin, settings : TileSettings) =
+  TileLayer {
+    cutoff = setting(origin, settings.threshold),
+    names = setting(origin, settings.tiles)
+  }
+
+fn finish_tiles(layer : TileLayer) =
+  let cutoff = required_field("tiles.threshold", layer.cutoff)
+  let names = required_field("tiles.tiles", layer.names)
+  map_result(build_tiles, config_zip(cutoff, names))
+
+fn build_tiles(pair) =
+  let (n, xs) = pair
+  TileSettings { threshold = n, tiles = xs }
+
+fn settings() =
+  let defaults = TileLayer {
+    cutoff = merge_field(
+        fallback("grayscale", 128),
+        require_field(
+            "grayscale",
+            "byte",
+            "expected 0..255",
+            \(n) -> n >= 0 && n <= 255,
+          ),
+      ),
+    names = empty_field()
+  }
+  let survey = TileLayer {
+    cutoff = empty_field(),
+    names = setting("survey", ["north", "south", "delta"])
+  }
+  finish_tiles(merge_tiles(defaults, survey))
+
+fn main() =
+  match settings() of
+    Ok(value) =>
+      println(to_json_string(value))
+      exit(0)
+    Err(issues) =>
+      println(show(issues))
+      exit(1)
+
+fn observe_tiles(x : TileLayer) =
+  (field_evidence(x.cutoff), field_evidence(x.names))
+
+fn tile_laws(inputs) =
+  match inputs of
+    (x, y, z) =>
+      let zero = TileLayer { cutoff = empty_field(), names = empty_field() }
+      merge_laws(
+          merge_tiles,
+          observe_tiles,
+          zero,
+          tile_layer("x", x),
+          tile_layer("y", y),
+          tile_layer("z", z),
+        )
+
+test fn tile_merge_laws() =
+  expect(
+      passed(
+          quickcheck(gen_triple(arb_gen(), arb_gen(), arb_gen()), tile_laws),
+        ),
+      "tile layer merge",
+    )

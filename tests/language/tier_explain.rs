@@ -167,3 +167,69 @@ fn tier_explain_is_stable_across_processes() {
 fn tier_explain_is_deterministic() {
     assert_eq!(explain(LOCAL_SRC), explain(LOCAL_SRC));
 }
+
+#[test]
+fn suspension_evidence_distinguishes_handlers_captures_and_unknown_calls() {
+    let cases: &[(&str, &[&str])] = &[
+        (
+            include_str!("../fixtures/language/finally/resumed_across.pr"),
+            &[
+                "main  NonSuspending  direct resumption inside installed handler",
+                "go  Unknown  handler for ask supplied by caller",
+            ],
+        ),
+        (
+            include_str!("../fixtures/language/finally/delayed.pr"),
+            &[
+                "step  MaySuspend  continuation for pause used as a value or captured",
+                "drive  Unknown  opaque callback in drive",
+            ],
+        ),
+        (
+            include_str!("../fixtures/language/soundness/scoped_tail.pr"),
+            &[
+                "consume  NonSuspending  no deferred or unresolved calls",
+                "with_builder  Unknown  opaque callback in with_builder",
+            ],
+        ),
+        (
+            include_str!("../fixtures/language/soundness/scoped_wait.pr"),
+            &[
+                "dispatch  Unknown  opaque callback in dispatch",
+                "work  Unknown  handler for park supplied by caller",
+            ],
+        ),
+        (
+            include_str!("../fixtures/language/soundness/scoped_park.pr"),
+            &[
+                "use_ticket  NonSuspending  no deferred or unresolved calls",
+                "work  MaySuspend  Concurrent.recv can reach a saving handler for Concurrent.poll_recv",
+            ],
+        ),
+        (
+            include_str!("../fixtures/language/finally/parked.pr"),
+            &["segment  MaySuspend  Concurrent.recv can reach a saving handler for Concurrent.poll_recv"],
+        ),
+        (
+            include_str!("../../examples/fixtures/net/reactor.pr"),
+            &[
+                "worker  MaySuspend  Concurrent.await_ready can reach a saving handler for Concurrent.poll_ready",
+                "waiting  MaySuspend  Concurrent.await_ready can reach a saving handler for Concurrent.poll_ready",
+            ],
+        ),
+        (
+            include_str!("../../examples/fixtures/net/scoped_wait.pr"),
+            &["worker  MaySuspend  Concurrent.recv can reach a saving handler for Concurrent.poll_recv"],
+        ),
+    ];
+    for (source, rows) in cases {
+        let plan = dump(DumpPhase::EffectPlan, &with_prelude(source)).unwrap();
+        for row in *rows {
+            let expected = format!("suspension  {row}");
+            assert!(
+                plan.lines().any(|line| line == expected),
+                "{expected} missing from {plan}"
+            );
+        }
+    }
+}

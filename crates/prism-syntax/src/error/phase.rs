@@ -123,6 +123,9 @@ pub enum TypedCoreSimplifyFailure {
 /// Typed effect lowering could not produce a verified `EffectLowered` program.
 #[derive(Clone, Debug, Error, PartialEq, Eq)]
 pub enum TypedCoreEffectLoweringFailure {
+    /// Both construction attempts declined before verification.
+    #[error("unsupported effect lowering: {shape}")]
+    Unsupported { shape: String },
     /// The built `EffectLowered` tree failed the independent verifier; the
     /// phase marker is never forged around an unverified tree.
     #[error("typed effect lowering produced an unverifiable program: {first}")]
@@ -227,6 +230,9 @@ impl Error {
             Self::TypedCoreErasure(_) => code::TYPED_CORE_ERASURE,
             Self::TypedCoreSpecialization(_) => code::TYPED_CORE_SPECIALIZATION,
             Self::TypedCoreSimplify(_) => code::TYPED_CORE_SIMPLIFY,
+            Self::TypedCoreEffectLowering(TypedCoreEffectLoweringFailure::Unsupported {
+                ..
+            }) => code::UNSUPPORTED_EFFECT_SHAPE,
             Self::TypedCoreEffectLowering(_) => code::TYPED_CORE_EFFECT_LOWERING,
             Self::InternalInvariant(_) => ErrorCode::new(ErrorPhase::Internal, code::INTERNAL),
         }
@@ -240,6 +246,23 @@ mod tests {
         TYPED_CORE_CONSTRUCTION, TYPED_CORE_ENVIRONMENT, TYPED_CORE_ERASURE, TYPED_CORE_SIMPLIFY,
         TYPED_CORE_SPECIALIZATION, TYPED_CORE_VERIFICATION,
     };
+
+    #[test]
+    fn unsupported_effect_shapes_are_distinct_from_verifier_failures() {
+        let shape = "a handler inside a masked callback";
+        let unsupported = Error::from(TypedCoreEffectLoweringFailure::Unsupported {
+            shape: shape.into(),
+        });
+        assert_eq!(unsupported.code(), code::UNSUPPORTED_EFFECT_SHAPE);
+        assert_eq!(unsupported.kind(), "Codegen Error");
+        assert!(unsupported.to_string().contains(shape));
+        let verification = Error::from(TypedCoreEffectLoweringFailure::Verification {
+            first: "missing binder".into(),
+            count: 1,
+        });
+        assert_eq!(verification.code(), code::TYPED_CORE_EFFECT_LOWERING);
+        assert_eq!(verification.kind(), "Internal Error");
+    }
 
     #[test]
     fn typed_core_failures_use_their_canonical_codes() {

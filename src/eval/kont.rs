@@ -121,6 +121,7 @@ use prism_common::binary::{
 use crate::store::codec::{BUILTINS, CORE_OPS, FLOAT_OPS, NEG_LANES};
 use crate::store::CodecError;
 use crate::sym::Sym;
+use crate::types::properties::Properties;
 use crate::types::ty::Type;
 
 use super::{Atom, Cmp, Env, Frame, HandleInfo, Node, Obs, Rv};
@@ -308,32 +309,11 @@ impl std::fmt::Display for SuspendError {
 
 impl std::error::Error for SuspendError {}
 
-/// Whether the suspend codec has a wire encoding for every value of this ground
-/// type.
-///
-/// This is the type-level projection of the value shapes [`encode_kont`]
-/// serializes (the `value` match above, one arm per `Tag::V*` variant). Scalars,
-/// `Char`, `Str`, tuples, and algebraic data with encodable fields all round-trip,
-/// so a capture of such a type can cross a move. A function type answers `false`, not
-/// because the codec lacks a `VClosure` tag but because a closure's portability
-/// turns on its own captured environment, which a static per-closure pass does
-/// not inspect; an abstract or unresolved type is likewise undecidable here.
-/// A `false` therefore means "cannot prove portable", never "provably not".
+/// Conservative portability without a declaration environment. Named
+/// datatypes need their checked constructor summaries to prove portability.
 #[must_use]
 pub fn portable_value_type(ty: &Type) -> bool {
-    match ty {
-        Type::Unit
-        | Type::Int
-        | Type::I64
-        | Type::U64
-        | Type::Bool
-        | Type::Float
-        | Type::Char
-        | Type::Str => true,
-        Type::Tuple(fields) => fields.iter().all(portable_value_type),
-        Type::Con(_, args) => args.iter().all(portable_value_type),
-        _ => false,
-    }
+    Properties::default().check_capture(ty).is_ok()
 }
 
 // One discriminant for every runtime shape the table can hold, across all six
@@ -502,6 +482,7 @@ const OBS_INT: u64 = 0;
 const OBS_STR: u64 = 1;
 const OBS_BOOL: u64 = 2;
 const OBS_OUT: u64 = 3;
+const OBS_NET: u64 = 4;
 
 // ------------------------------- encoding ----------------------------------
 
@@ -1046,6 +1027,10 @@ fn put_obs(out: &mut Vec<u8>, o: &Obs) {
         Obs::Bool(b) => {
             put_uvarint(out, OBS_BOOL);
             out.push(u8::from(*b));
+        }
+        Obs::Net(s) => {
+            put_uvarint(out, OBS_NET);
+            put_str(out, s);
         }
         Obs::Out => put_uvarint(out, OBS_OUT),
     }
@@ -1623,6 +1608,7 @@ fn read_obs(r: &mut Reader<'_>) -> Result<Obs, CodecError> {
         OBS_STR => Obs::Str(r.string()?),
         OBS_BOOL => Obs::Bool(r.bool()?),
         OBS_OUT => Obs::Out,
+        OBS_NET => Obs::Net(r.string()?),
         _ => return Err(CodecError::Malformed),
     })
 }

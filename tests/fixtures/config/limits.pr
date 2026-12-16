@@ -1,0 +1,7 @@
+import Wire (..)
+
+stable Limits {
+  V1 = { retries: Int }
+}
+
+fn config() = Limits { retries = 3 }

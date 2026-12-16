@@ -238,42 +238,12 @@ pub fn param_loc(f: &TypedCoreFn, flow: &ThunkFlow) -> Loc {
         .collect()
 }
 
-/// The functions whose body lets an effectful thunk escape untrackably (the
-/// per-function witnesses of [`escape_reason`]). Local monadification seeds its
-/// monadic region from these.
+/// Functions whose bodies let an effectful thunk escape the tracked flow.
 pub fn escaping_fns(fns: &[TypedCoreFn], lat: &Latent, flow: &ThunkFlow) -> BTreeSet<Sym> {
     fns.iter()
         .filter(|f| esc(f.body(), &param_loc(f, flow), lat, flow).is_some())
         .map(TypedCoreFn::name)
         .collect()
-}
-
-/// The first function that lets an effectful thunk escape into a position the
-/// rewrite cannot thread evidence to, and the shape that let it.
-///
-/// Those positions are: buried in a constructor or tuple, extracted later by a
-/// `case` the flow does not follow, or handed to a dynamic application or an
-/// effect operation, whose callee is not a statically known function. A program
-/// with one cannot be threaded by value.
-///
-/// The shape travels with the name because a decline that says only that
-/// something escaped is one undifferentiated wall, and these shapes want
-/// different answers.
-#[must_use]
-pub fn escape_reason(
-    fns: &[TypedCoreFn],
-    lat: &Latent,
-    flow: &ThunkFlow,
-    widen: bool,
-) -> Option<(Sym, &'static str)> {
-    // Under the widened convention a thunk's own type says which evidence it
-    // takes, so a position the flow cannot follow is no longer a position the
-    // rewrite cannot reach: the force site reads the convention off the value.
-    if widen {
-        return None;
-    }
-    fns.iter()
-        .find_map(|f| esc(f.body(), &param_loc(f, flow), lat, flow).map(|why| (f.name(), why)))
 }
 
 // An effectful thunk buried inside a constructor or tuple (a top-level thunk

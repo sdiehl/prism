@@ -114,6 +114,39 @@ The final command prints:
 
 Tests are deliberately production-neutral. Normal builds remove test declarations before module interfaces, executable Core identities, and native artifacts are computed. Improving a test does not change the program being shipped.
 
+## Shrink and replay a failing property
+
+Save this deliberately false property as `shrinking.pr` in a directory outside the project. It says that reversing any list leaves the list unchanged.
+
+```prism,ignore
+import Test (..)
+import Quickcheck (..)
+
+fn palindrome(xs : List(Int)) = reverse(xs) == xs
+
+test fn reverse_identity() =
+  property("reverse_identity", gen_list(gen_int), shrink_list(shrink_int), palindrome)
+```
+
+Run `prism test shrinking.pr`. The generator produces a list, the predicate checks it, and the shrinker tries smaller lists in a fixed order. The failure includes these lines.
+
+```output
+Original: [2, -5, -2, 0]
+Shrunk: [-1, 0]
+Iteration: 3 (size 4)
+Shrinks: 2 (11 candidates checked)
+Seed: 2463534242 (case seed 579164552674403098)
+Path: 1.4
+```
+
+The reduced list makes the mistake easy to see. Reversing it gives `[0, -1]`. A one-element list always passes. Reproduce this failure without running the first three cases.
+
+```shell
+prism test shrinking.pr shrinking::reverse_identity --exact --seed 2463534242 --case 3 --shrink-path 1.4
+```
+
+The seed selects the stream. Case 3 selects its fourth input. The path records two accepted children, first index 1 and then index 4. Replay repeats the search and checks that path. Change the predicate to `reverse(reverse(xs)) == xs` and run the replay command again. Prism reports that the case now passes. Run `prism test shrinking.pr` without the replay flags to check all 100 inputs against the corrected property.
+
 ## Read a diagnostic as a workflow
 
 Change `Green` to the misspelling `Gren` in the first test and run `prism test`. A useful diagnostic answers three questions:
@@ -204,6 +237,63 @@ prism dump stdlib-hash .
 This supports precise rebuilds, reproducible package pins, lineage, and replay: unchanged content already has a stable name, and a change propagates through its dependency closure.
 
 One limit matters. A Core hash is not a proof that all differently written programs with the same mathematical result will be recognized as equivalent. Equal identities name the same canonical compiler form under Prism's hashing scheme. Unequal identities do not prove that two programs could never behave the same.
+
+## Check and evaluate configuration
+
+Save this as `service.pr` in your project. A configuration entry is an ordinary function with no arguments. You can keep a separate `main` in the same file.
+
+```prism
+import Wire (..)
+import Json (..)
+
+type Service = Service {
+  port: Int,
+  replicas: Int
+} deriving (Serialize, Stable, ToJson)
+
+fn config() = Service { port = 8080, replicas = 3 }
+
+fn staging() = Service { port = 8080, replicas = 1 }
+```
+
+```shell
+prism config check service.pr
+prism config eval service.pr > service.wire
+prism config eval service.pr:staging --format json --json 2> staging.status.json
+```
+
+The last command prints `{"port":8080,"replicas":1}`. The selector defaults to `config`. A project directory selects the entry file in its manifest. A file inside a project uses the enclosing project's prelude, source roots and locked dependencies.
+
+`check` verifies the selected function without running it. Its inferred effect row must be closed and empty. A local handler can discharge an effect before the function returns. The result must be concrete data with compiler-derived `Serialize` and `Stable` instances. A current `stable` rung qualifies. JSON output also requires `ToJson`. The totality badge reports available evidence and is optional.
+
+`eval` writes the complete stable Wire frame to stdout by default. Use `--format json` for the JSON value. Use `--json` separately for a machine-readable status record. On success, `check` writes status to stdout and `eval` writes it to stderr. Errors go to stderr. A successful evaluation emits a `ConfigEval` record under the `prism-config-status-v1` schema. It links two identities.
+
+- `recipe` commits to the selected definition's Core hash, the resolved namespace and pinned roots. Editing a helper can change this identity even if the result stays the same.
+- `value` is the BLAKE3 digest of the complete Wire frame, including its shape. Changing the output format or increasing a sufficient budget leaves both identities unchanged.
+
+`--max-steps` defaults to 1,000,000 interpreter transitions. If the entry exhausts the budget, `ConfigBudgetExceeded` reports the consumed steps and available call stack. No value or checkpoint is emitted. The driver runs the encoder separately on the completed value and reports `codec_steps`. Its limit is the larger of the default and the requested budget. Step limits do not bound memory or elapsed time.
+
+### Combine settings from several sources
+
+Use [Config](../stdlib/config.md) when several sources contribute to a record. Give each field a path and each contribution a label. This example prints `Ok(8080)`.
+
+```prism
+import Config (..)
+
+fn port() =
+  let inputs = merge_field(fallback("base", 80), setting("site", 8080))
+  let rule =
+    require_field("network", "positive", "use a positive port", \(n) -> n > 0)
+  required_field("service.port", merge_field(inputs, rule))
+
+fn main() = println(show(port()))
+```
+
+An explicit setting wins over all defaults. If two sites supply the same value, `field_evidence` shows both labels. If they disagree, `required_field` reports a conflict with the Wire body digest and origins of each value. Defaults can disagree without causing an error when an explicit setting exists. A list counts as one value, so changing its order matters.
+
+Use `optional_field` to allow a missing value. Combine the results for distinct paths with `config_zip` to collect every problem in field order, then use `map_result` to build the record. Only the finished record needs to be stable. Keep the rule ID and its predicate consistent across layers. Rules run on the selected value, and every failed rule reports both its own origins and the candidate origins.
+
+For fields with a domain-specific merge, `resolve_field` passes the resolver all distinct active values in Wire order. A set of enabled features, for example, can take their union. Test a custom merge with `merge_laws` and generated triples. The laws check identity, commutativity, associativity and idempotence.
 
 ## What you can now build
 

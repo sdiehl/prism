@@ -1,0 +1,38 @@
+-- Returning a saved resumption exits both handlers. Each later invocation
+-- reinstates both handlers, including their return and cleanup clauses.
+effect Pause
+  pause() : Int
+
+type Step = Done(Int) | Waiting(() -> Step ! {IO})
+
+fn inner() : Int ! {Pause, IO} =
+  handle pause() with
+    return n =>
+      println("return")
+      n
+    finally => println("inner")
+
+fn outer() : Int ! {Pause, IO} =
+  handle inner() with
+    return n => n
+    finally => println("outer")
+
+fn step() : Step ! {IO} =
+  handle outer() with
+    pause() resume k =>
+      println("save")
+      Waiting(\() -> k(42))
+    return n => Done(n)
+
+fn drive(s) =
+  match s of
+    Done(n) => println(n)
+    Waiting(next) =>
+      println("resume")
+      drive(next())
+
+fn main() =
+  let s = step()
+  println("outside")
+  drive(s)
+  drive(s)

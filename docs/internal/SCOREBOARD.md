@@ -29,7 +29,7 @@ compaction, above it is not.
 | surface AST      |    2,137 |     1,514 |       363 |        205 |  0.14 |
 | syntax codecs    |     none |      none |     2,996 |      2,456 |   n/a |
 | lint             |     none |      none |     1,190 |        866 |   n/a |
-| checker          |   12,815 |    10,115 |     4,239 |      3,390 |  0.34 |
+| checker          |   12,987 |    10,303 |     4,239 |      3,390 |  0.33 |
 
 What each row counts:
 
@@ -98,7 +98,7 @@ What each row counts:
   by; the row is here so the package's growth per rule stays public. Its own
   tests are left out of the count.
 - **checker**, threshold ratio 0.50 or lower at full coverage: recorded, not
-  judged, at 0.34. The Prism side checks the subset the bootstrap workbench
+  judged, at 0.33. The Prism side checks the subset the bootstrap workbench
   supports, so the number says what a subset costs, not what the full checker
   will. That subset is no longer the pure first-order one it was: this release
   added written effect rows, parameterized effect labels, shared handler effect

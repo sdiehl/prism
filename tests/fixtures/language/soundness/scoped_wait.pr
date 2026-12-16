@@ -1,0 +1,36 @@
+type Ticket = Ticket(Int)
+
+effect Wait
+  park() : Unit
+
+fn use_ticket(t) =
+  match t of
+    Ticket(n) =>
+      println("use")
+      n
+
+fn dispatch(cancelled, body : (Ticket @ noescape) -> Int ! {Wait, IO}) =
+  handle body(Ticket(42)) with
+    park() resume k =>
+      println("park")
+      if cancelled then
+        println("cancel")
+        0
+      else
+        println("resume")
+        k(())
+    return x => x
+
+fn lend(cancelled, body : (Ticket @ noescape) -> Int ! {Wait, IO}) =
+  handle dispatch(cancelled, body) with
+    return x => x
+    finally => println("close")
+
+fn work(t) =
+  park()
+  use_ticket(t)
+
+fn main() =
+  println(lend(false, use_ticket))
+  println(lend(false, work))
+  println(lend(true, work))

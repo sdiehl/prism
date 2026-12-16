@@ -1,0 +1,18 @@
+effect Ask
+  ask() : Int
+
+type Saved(e : Row) = Saved(() -> Int ! {| e})
+
+fn apply_rule(f : () -> Int ! {| e}) : Int ! { | e} = f()
+
+fn read(x) =
+  match x of
+    Saved(f) => apply_rule(\() -> f())
+
+fn main() =
+  let r =
+    handle read(Saved(\() -> ask())) + ask() with
+      ask() resume k => k(5)
+      return x => x
+  println(r)
+  println(read(Saved(\() -> 7)))

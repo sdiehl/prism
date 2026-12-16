@@ -1,0 +1,364 @@
+import Config (..)
+import Wire (..)
+import Data.Bytes (bytes_eq, bytes_hash)
+import Test (..)
+import Quickcheck (..)
+
+type Service = Service {
+  port: Int,
+  replicas: Int
+} deriving (Eq, Show, Serialize, Stable)
+
+type ServiceLayer = ServiceLayer {
+  port_input: Field(Int),
+  count_input: Field(Int)
+}
+
+fn empty_service() =
+  ServiceLayer { port_input = empty_field(), count_input = empty_field() }
+
+fn merge_service(x : ServiceLayer, y : ServiceLayer) =
+  ServiceLayer {
+    port_input = merge_field(x.port_input, y.port_input),
+    count_input = merge_field(x.count_input, y.count_input)
+  }
+
+fn service_evidence(x : ServiceLayer) =
+  (field_evidence(x.port_input), field_evidence(x.count_input))
+
+fn build_service(pair) =
+  let (p, n) = pair
+  Service { port = p, replicas = n }
+
+fn finish_service(x : ServiceLayer) =
+  let port = required_field("deployment.service.port", x.port_input)
+  let count = required_field("deployment.service.replicas", x.count_input)
+  map_result(build_service, config_zip(port, count))
+
+-- A closed set of capabilities. Combining them is set union.
+type Features = Features(Bool, Bool) deriving (Eq, Show, Serialize, Stable)
+
+type Label = Anonymous | Named(String) deriving (Eq, Show, Serialize, Stable)
+
+type Deployment = Deployment {
+  service: Service,
+  features: Features,
+  label: Label
+} deriving (Eq, Show, Serialize, Stable)
+
+type DeploymentLayer = DeploymentLayer {
+  server: ServiceLayer,
+  flags: Field(Features),
+  name: Field(String)
+}
+
+fn empty_deployment() =
+  DeploymentLayer {
+    server = empty_service(),
+    flags = empty_field(),
+    name = empty_field()
+  }
+
+fn merge_deployment(x : DeploymentLayer, y : DeploymentLayer) =
+  DeploymentLayer {
+    server = merge_service(x.server, y.server),
+    flags = merge_field(x.flags, y.flags),
+    name = merge_field(x.name, y.name)
+  }
+
+fn deployment_evidence(x : DeploymentLayer) =
+  (service_evidence(x.server), field_evidence(x.flags), field_evidence(x.name))
+
+fn union_features(x, y) =
+  match (x, y) of
+    (Features(a, b), Features(c, d)) => Features(a || c, b || d)
+
+fn resolve_features(values) =
+  foldl(union_features, Features(false, false), values)
+
+fn build_deployment(pair) =
+  let ((server, features), label) = pair
+  Deployment {
+    service = server,
+    features = features,
+    label = unwrap_or(Anonymous, map_option(Named, label))
+  }
+
+fn finish_deployment(x : DeploymentLayer) =
+  let label = optional_field("deployment.label", x.name)
+  let features = resolve_field("deployment.features", x.flags, resolve_features)
+  map_result(
+      build_deployment,
+      config_zip(config_zip(finish_service(x.server), features), label),
+    )
+
+fn positive(origin) =
+  require_field(origin, "positive", "must be positive", \(n) -> n > 0)
+
+fn base_layer() =
+  DeploymentLayer {
+    server = ServiceLayer {
+      port_input = positive("network"),
+      count_input = merge_field(fallback("base", 1), positive("capacity"))
+    },
+    flags = setting("base", Features(true, false)),
+    name = empty_field()
+  }
+
+fn site_layer() =
+  DeploymentLayer {
+    server = ServiceLayer {
+      port_input = setting("site", 8080),
+      count_input = fallback("site", 2)
+    },
+    flags = setting("site", Features(false, true)),
+    name = empty_field()
+  }
+
+fn app_layer(n) =
+  DeploymentLayer {
+    server = ServiceLayer {
+      port_input = setting("app", 8080),
+      count_input = setting("app", n)
+    },
+    flags = empty_field(),
+    name = empty_field()
+  }
+
+fn assembled(x, y, z) =
+  finish_deployment(merge_deployment(x, merge_deployment(y, z)))
+
+-- Keep the error alternative explicit for the pure CLI entry.
+type Checked = Ready(Deployment) | Invalid(String) deriving (Serialize, Stable)
+
+fn checked(x, y, z) =
+  match assembled(x, y, z) of
+    Ok(d) => Ready(d)
+    Err(issues) => Invalid(show(issues))
+
+fn config() = checked(base_layer(), site_layer(), app_layer(3))
+
+fn reversed() = checked(app_layer(3), site_layer(), base_layer())
+
+fn main() = println(show(assembled(base_layer(), site_layer(), app_layer(3))))
+
+-- Generate contributions, never raw collections that could violate Field's
+-- invariants. Repeated labels and equal values are intentional.
+type Input = Input(Int, Bool, Bool, Bool) deriving (Show, Arbitrary)
+
+fn sample(input) =
+  match input of
+    Input(n, explicit, a, b) =>
+      let origin =
+        if a then
+          "site"
+        else
+          "app"
+      let candidate =
+        if explicit then
+          setting(origin, n)
+        else
+          fallback(origin, n)
+      DeploymentLayer {
+        server = ServiceLayer {
+          port_input = merge_field(candidate, positive(origin)),
+          count_input = if b then setting(origin, n) else field_note(origin)
+        },
+        flags = setting(origin, Features(a, b)),
+        name = if explicit then setting(origin, origin) else empty_field()
+      }
+
+fn features_of(input) =
+  match input of
+    Input(_, _, a, b) => Features(a, b)
+
+fn layer_laws(triple) =
+  let (i, j, k) = triple
+  let x = sample(i)
+  let y = sample(j)
+  let z = sample(k)
+  let service = merge_laws(
+      merge_service,
+      service_evidence,
+      empty_service(),
+      x.server,
+      y.server,
+      z.server,
+    )
+  let deployment = merge_laws(
+      merge_deployment,
+      deployment_evidence,
+      empty_deployment(),
+      x,
+      y,
+      z,
+    )
+  let features = merge_laws(
+      union_features,
+      \(f) -> f,
+      Features(false, false),
+      features_of(i),
+      features_of(j),
+      features_of(k),
+    )
+  service && deployment && features && assembled(x, y, z) == assembled(z, x, y)
+
+fn inputs() : Gen((Input, Input, Input)) =
+  gen_triple(arb_gen(), arb_gen(), arb_gen())
+
+test fn product_laws() =
+  let result = quickcheck(inputs(), layer_laws)
+  expect(passed(result), show(result))
+
+-- Ordered concatenation has an identity and associates, but is neither
+-- commutative nor idempotent. Replay the counterexample with its case seed.
+fn ordered(triple) =
+  let (i, j, k) = triple
+  merge_laws(append, \(xs) -> xs, [], [features_of(i)], [features_of(j)], [
+      features_of(k),
+    ])
+
+test fn reject_ordered_resolver() =
+  let run = Cfg { seed = 42u64, count = 10, max_size = 4 }
+  match check_with(run, inputs(), ordered) of
+    Passed(_) => fail()
+    Failed(_, index, seed, size) =>
+      expect_equal(13679457532755275413u64, seed)
+      expect(
+          index == 0 && size == 1 && not(ordered(gen_at(inputs(), seed, size))),
+          "ordered replay",
+        )
+
+fn expected() =
+  Deployment {
+    service = Service { port = 8080, replicas = 3 },
+    features = Features(true, true),
+    label = Anonymous
+  }
+
+fn permutations(x, y, z) =
+  [
+      assembled(x, y, z),
+      assembled(x, z, y),
+      assembled(y, x, z),
+      assembled(y, z, x),
+      assembled(z, x, y),
+      assembled(z, y, x),
+    ]
+
+fn check_frames(results : List(Result(Deployment, List(Issue)))) =
+  match results of
+    [] => ()
+    Err(_) :: _ => fail()
+    Ok(value) :: rest =>
+      let frame = wire_encode_stable(value)
+      expect(bytes_eq(wire_encode_stable(expected()), frame), "frame drift")
+      expect_equal(expected(), wire_decode_stable(frame))
+      check_frames(rest)
+
+test fn stable_permutations() =
+  check_frames(permutations(base_layer(), site_layer(), app_layer(3)))
+
+fn source(n : Int, origins) = Contribution(bytes_hash(encode(n)), origins)
+
+test fn provenance() =
+  let a = setting("a", 1)
+  let b = setting("b", 1)
+  let both = merge_field(b, merge_field(a, b))
+  let note = merge_field(field_note("readme"), field_note("readme"))
+  let f = merge_field(note, merge_field(both, fallback("base", 2)))
+  expect_equal(
+      Evidence([source(1, ["a", "b"])], [source(2, ["base"])], [], ["readme"]),
+      field_evidence(f),
+    )
+  expect_equal(Ok(1), required_field("n", f))
+  let conflict = merge_field(f, setting("c", 2))
+  let cs = [source(1, ["a", "b"]), source(2, ["c"])]
+  expect_equal(
+      Err([Issue("n", ExplicitConflict(cs))]),
+      required_field("n", conflict),
+    )
+  let ds = merge_field(
+      fallback("c", 2),
+      merge_field(fallback("b", 1), fallback("a", 1)),
+    )
+  expect_equal(Err([Issue("n", DefaultConflict(cs))]), required_field("n", ds))
+  expect_equal(Ok(3), required_field("n", merge_field(ds, setting("app", 3))))
+
+test fn atomic_lists() =
+  let x = setting("x", [1, 2])
+  let y = setting("y", [2, 1])
+  let result = required_field("tiles", merge_field(x, y))
+  expect(is_err(result), "list order must matter")
+  expect_equal(result, required_field("tiles", merge_field(y, x)))
+
+test fn missing_and_rejected() =
+  let x = empty_deployment()
+  let missing = [
+      Issue("deployment.features", MissingRequired),
+      Issue("deployment.service.port", MissingRequired),
+      Issue("deployment.service.replicas", MissingRequired),
+    ]
+  expect_equal(Err(missing), finish_deployment(x))
+  let even = require_field("team", "even", "must be even", \(n) -> n % 2 == 0)
+  let extra =
+    DeploymentLayer {
+      server = ServiceLayer {
+        port_input = empty_field(),
+        count_input = merge_field(even, positive("team"))
+      },
+      flags = empty_field(),
+      name = empty_field()
+    }
+  let sources = [source(-1, ["app"])]
+  let path = "deployment.service.replicas"
+  let errors = [
+      Issue(path, Rejected("even", "must be even", ["team"], sources)),
+      Issue(
+          path,
+          Rejected(
+              "positive",
+              "must be positive",
+              ["capacity", "team"],
+              sources,
+            ),
+        ),
+    ]
+  let cases = permutations(base_layer(), extra, app_layer(-1))
+  expect_equal(map(\(_) -> Err(errors), cases), cases)
+
+test fn resolved_value_is_checked_once_combined() =
+  let a = setting("audit", Features(true, false))
+  let b = setting("metrics", Features(false, true))
+  let rule = require_field(
+      "ops",
+      "complete",
+      "enable both",
+      \(v) -> v == Features(true, true),
+    )
+  let pair = merge_field(rule, merge_field(a, b))
+  expect_equal(
+      Ok(Features(true, true)),
+      resolve_field("features", pair, resolve_features),
+    )
+  expect(
+      is_err(resolve_field("features", merge_field(rule, a), resolve_features)),
+      "constraint missing",
+    )
+  expect(is_err(required_field("features", pair)), "resolver must be opt-in")
+
+test fn validation_keeps_all_paths_and_origins() =
+  let setting_a = setting("a", 0)
+  let input = merge_field(setting_a, setting("b", 0))
+  let checked_value = merge_field(input, positive("schema"))
+  let label = optional_field("deployment.label", checked_value)
+  let port = required_field("deployment.service.port", checked_value)
+  let reason = Rejected("positive", "must be positive", ["schema"], [
+      source(0, ["a", "b"]),
+    ])
+  let expected_errors = [
+      Issue("deployment.label", reason),
+      Issue("deployment.service.port", reason),
+    ]
+  expect_equal(Err(expected_errors), config_zip(port, label))
+  expect_equal(Err(expected_errors), config_zip(label, port))

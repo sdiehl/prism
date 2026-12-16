@@ -3,6 +3,7 @@
 
 use std::io::Write;
 
+use super::property::Property;
 use super::runner::{Outcome, OutcomeKind, Tally};
 
 const fn status(kind: Option<OutcomeKind>) -> &'static str {
@@ -23,6 +24,7 @@ const fn status(kind: Option<OutcomeKind>) -> &'static str {
 pub(crate) fn line(
     out: &mut dyn Write,
     id: &str,
+    input: &str,
     outcome: &Outcome,
     show_output: bool,
 ) -> std::io::Result<()> {
@@ -52,8 +54,16 @@ pub(crate) fn line(
                 writeln!(out, "  {l}")?;
             }
         }
-        for entry in &failure.context {
-            writeln!(out, "  context: {entry}")?;
+        if let Some(property) = Property::decode(&failure.context) {
+            writeln!(
+                out,
+                "{property}\n  Reproduce: {}",
+                property.command(input, id)
+            )?;
+        } else {
+            for entry in &failure.context {
+                writeln!(out, "  context: {entry}")?;
+            }
         }
     }
     let show = !outcome.passed() || show_output;

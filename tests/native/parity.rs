@@ -26,7 +26,7 @@ use std::{env, fs};
 
 use indoc::indoc;
 use prism::error::Error;
-use prism::{build_on, default_roots, Config};
+use prism::{build_on, default_roots, Config, Root};
 
 #[cfg(feature = "mlir")]
 use crate::support::have;
@@ -1114,4 +1114,50 @@ fn check_cost_manifest(run: &CorpusRun) {
         missing.len(),
         missing.join("\n")
     );
+}
+
+// Compare the complete structured failure, not just the reduced value. The
+// property runs once by discovery and once by direct case replay per build.
+fn check_property_replay(
+    name: &str,
+    build: impl Fn(&str, &[Root], &Path, &Config) -> Result<(), Error>,
+) {
+    let full = source(Path::new("tests/cases/prism_test/shrinking.pr"));
+    let expected = interpreted(&full);
+    assert!(expected.starts_with("prism-test-failure-v1:"));
+    let roots = default_roots(Path::new("."));
+    let replay = ["prism-property-v1", "2463534242", "3", "1.4"];
+    for (level, opt) in crate::LEVELS {
+        let bin = temp_bin(name, level);
+        build(&full, &roots, &bin, &quiet_cfg().with_opt(opt)).unwrap();
+        for args in [&[][..], &replay[..]] {
+            let output = Command::new(&bin)
+                .args(args)
+                .env(CHECK_LEAKS, "1")
+                .output()
+                .unwrap();
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(
+                output.status.success() && leak_free(&stderr),
+                "{name} {level}: {stderr}"
+            );
+            assert_eq!(
+                output.stdout,
+                expected.as_bytes(),
+                "{name} {level} {args:?}"
+            );
+        }
+        cleanup_bin(&bin);
+    }
+}
+
+#[test]
+fn property_replay_llvm_matches_interpreter() {
+    check_property_replay("shrink-llvm", build_on);
+}
+
+#[cfg(feature = "mlir")]
+#[test]
+fn property_replay_mlir_matches_interpreter() {
+    check_property_replay("shrink-mlir", build_mlir_on);
 }

@@ -5,13 +5,14 @@
 //! flags a handled block whose value would carry a scoped operation (a var's
 //! get/put, a named handler's private ops) out of scope.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use marginalia::Span;
 
+use super::contracts::{clause, noescape_domains, Binding, Locals};
 use super::pat_vars;
 use crate::names;
-use crate::syntax::ast::{Core, Expr, HandlerArm, Sugar, SugarArm, Surface, S};
+use crate::syntax::ast::{Core, Decl, Expr, HandlerArm, Pattern, Sugar, SugarArm, Surface, S};
 
 const RESUME: &str = "resume";
 
@@ -262,82 +263,454 @@ fn token_free_in(e: &S<Expr<Core>>, token: &str) -> bool {
     }
 }
 
-// The `@ noescape` scoped-token analysis: does the VALUE of `e` carry `token`
-// out? The structure mirrors `escapes` above; the difference is what carries.
-// There the scoped things are effect-op names, escaping through closures that
-// perform them; here the token is a first-class value, so a bare `Var(token)` in
-// value position is itself the escape, and a lambda whose body uses the token
-// free is a carrier (the closure could outlive the call). Shares `escapes`'s
-// documented hole: a non-constructor call result is opaque, so a callee can
-// smuggle its argument back out. This early diagnostic covers directly
-// expressible escapes (returned, embedded in data, aliased, or captured).
-pub(in crate::syntax::desugar) fn token_escapes(
+// Each entry relates one helper input to its result. A branch may discard
+// the input, so Discarded is the bottom of the may-flow lattice.
+#[derive(Clone, Copy, Debug, Default, Eq, Ord, PartialEq, PartialOrd)]
+enum Relation {
+    #[default]
+    Discarded,
+    Alias,
+    // A checked callback or resumption can be called inside its scope.
+    // The callable itself still carries the captured token.
+    ScopedCallable,
+    Contains,
+    Unknown,
+}
+
+impl Relation {
+    fn join(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::Discarded, r) | (r, Self::Discarded) => r,
+            (a, b) if a == b => a,
+            _ => Self::Unknown,
+        }
+    }
+
+    fn live(self) -> bool {
+        self != Self::Discarded
+    }
+}
+
+// Diagnostic witnesses never participate in the recursive relation lattice.
+// Keep the first live branch in source order and truncate long local chains.
+const MAX_STEPS: usize = 5;
+const CHILD_OPERATION: &str = "Concurrent.fork";
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum Cause {
+    Alias,
+    Wrapped,
+    Child,
+    Saved,
+    Unknown,
+}
+
+impl Cause {
+    pub(super) const fn advice(self) -> (&'static str, &'static str) {
+        match self {
+            Self::Alias => (
+                "the callback returns the scoped value or an alias",
+                "Consume the value inside the callback and return the result.",
+            ),
+            Self::Wrapped => (
+                "the callback result can carry the scoped value in data or a closure",
+                "Return ordinary data and finish using the scoped value before the callback exits.",
+            ),
+            Self::Child => (
+                "a child fiber captures the scoped value and can outlive the callback",
+                "Open the resource inside the child or send it ordinary data instead.",
+            ),
+            Self::Saved => (
+                "a saved resumption can use the scoped value after cleanup",
+                "Resume directly inside the callback or keep the owner outside the scheduler.",
+            ),
+            Self::Unknown => (
+                "the checker cannot prove that this use keeps the value in scope",
+                "Use a known consuming helper or forward a callback with the same contract.",
+            ),
+        }
+    }
+}
+
+pub(super) struct Escape {
+    pub span: Span,
+    pub cause: Cause,
+    pub steps: Vec<String>,
+}
+
+#[derive(Clone, Default)]
+struct Tracked {
+    relation: Relation,
+    span: Span,
+    saved: bool,
+    steps: Vec<String>,
+}
+
+impl Tracked {
+    fn new(relation: Relation) -> Self {
+        Self {
+            relation,
+            ..Self::default()
+        }
+    }
+
+    fn join(mut self, other: Self) -> Self {
+        if !self.relation.live() {
+            return other;
+        }
+        self.relation = self.relation.join(other.relation);
+        self
+    }
+
+    fn through(mut self, step: String, span: Span) -> Self {
+        self.span = span;
+        if self.steps.len() < MAX_STEPS {
+            self.steps.push(step);
+        } else if self.steps.len() == MAX_STEPS {
+            self.steps.push("…".into());
+        }
+        self
+    }
+
+    fn escape(self, cause: Cause) -> Escape {
+        Escape {
+            span: self.span,
+            cause: if self.saved { Cause::Saved } else { cause },
+            steps: self.steps,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+struct Summary {
+    result: Relation,
+    retained: Option<Cause>,
+}
+
+// Distinguish matching the token itself (which consumes its brand) from
+// matching a wrapper containing the token (which can recover the token).
+type Input<'a> = (&'a str, usize, Relation);
+
+#[derive(Clone, Default)]
+struct Scope<'a> {
+    values: BTreeMap<String, Tracked>,
+    helpers: BTreeMap<String, (&'a str, usize)>,
+}
+
+impl Scope<'_> {
+    fn capture(&self, e: &S<Expr<Core>>) -> Option<Tracked> {
+        self.values.iter().find_map(|(name, flow)| {
+            (flow.relation.live() && token_free_in(e, name)).then(|| flow.clone())
+        })
+    }
+
+    fn bind(&mut self, name: &str, value: Tracked) {
+        self.helpers.remove(name);
+        self.values.insert(name.to_owned(), value);
+    }
+}
+
+pub(super) fn token_escapes<'a>(
     e: &S<Expr<Core>>,
     token: &str,
     ctors: &BTreeSet<String>,
-    tainted: &mut BTreeSet<String>,
-) -> Option<Span> {
-    let carries_here =
-        |x: &S<Expr<Core>>| matches!(&x.node, Expr::Var(n) if n == token || tainted.contains(n));
-    match &e.node {
-        Expr::Var(n) if n == token || tainted.contains(n) => Some(e.span),
-        Expr::Lam(ps, b) => {
-            (!ps.iter().any(|p| p.name == token) && token_free_in(b, token)).then_some(e.span)
+    fns: &BTreeMap<&'a str, &'a Decl<Core>>,
+    locals: &Locals<'a>,
+) -> Option<Escape> {
+    let mut flow = TokenFlow {
+        ctors,
+        fns,
+        summaries: BTreeMap::new(),
+        retained: None,
+    };
+    let mut root = Scope::default();
+    for (name, binding) in locals {
+        root.bind(name, Tracked::default());
+        if let Binding::Known(d, offset) = binding {
+            root.helpers.insert(name.clone(), (&d.name, *offset));
         }
-        Expr::Let(x, v, b) => {
-            if token_escapes(v, token, ctors, &mut tainted.clone()).is_some() || carries_here(v) {
-                // The bound name now holds (something containing) the token.
-                // Distinguishing "carries" from "is the final escape" is the
-                // value-position question the recursion into `b` answers.
-                tainted.insert(x.clone());
-            } else {
-                tainted.remove(x);
+    }
+    root.bind(token, Tracked::new(Relation::Alias));
+    // Discover only reachable input positions. Recursive calls read the
+    // previous approximation. Each result can grow at most twice, and its
+    // retention bit once, independent of call depth or recursion order.
+    loop {
+        flow.retained = None;
+        let result = flow.analyze(e, &root);
+        let escape = flow.retained.take().or_else(|| {
+            let cause = match result.relation {
+                Relation::Discarded => return None,
+                Relation::Alias => Cause::Alias,
+                Relation::Contains => Cause::Wrapped,
+                Relation::ScopedCallable => Cause::Saved,
+                Relation::Unknown => Cause::Unknown,
+            };
+            let mut escape = result.escape(cause);
+            escape.steps.push("callback result".into());
+            Some(escape)
+        });
+        let inputs: Vec<_> = flow.summaries.keys().copied().collect();
+        let mut changed = false;
+        for &(name, index, input) in &inputs {
+            let decl = fns[name];
+            let mut scope = Scope::default();
+            for (i, param) in decl.params.iter().enumerate() {
+                scope.bind(
+                    &param.name,
+                    Tracked::new(if i == index {
+                        input
+                    } else {
+                        Relation::Discarded
+                    }),
+                );
             }
-            token_escapes(b, token, ctors, tainted)
+            flow.retained = None;
+            let result = flow.analyze(&decl.body, &scope);
+            let summary = flow.summaries.entry((name, index, input)).or_default();
+            let previous = *summary;
+            summary.result = summary.result.join(result.relation);
+            summary.retained = summary
+                .retained
+                .or_else(|| flow.retained.as_ref().map(|e| e.cause));
+            changed |= *summary != previous;
         }
-        Expr::If(_, t, f) => token_escapes(t, token, ctors, tainted)
-            .or_else(|| token_escapes(f, token, ctors, &mut tainted.clone())),
-        Expr::Match(_, arms) => arms.iter().find_map(|a| {
-            let mut t2 = tainted.clone();
-            let mut bound = BTreeSet::new();
-            pat_vars(&a.pat, &mut bound);
-            for n in &bound {
-                t2.remove(n);
+        if !changed && inputs.len() == flow.summaries.len() {
+            return escape;
+        }
+    }
+}
+
+struct TokenFlow<'a> {
+    ctors: &'a BTreeSet<String>,
+    fns: &'a BTreeMap<&'a str, &'a Decl<Core>>,
+    summaries: BTreeMap<Input<'a>, Summary>,
+    retained: Option<Escape>,
+}
+
+impl<'a> TokenFlow<'a> {
+    fn target(&self, e: &S<Expr<Core>>, scope: &Scope<'a>) -> Option<(&'a str, usize)> {
+        match &e.node {
+            Expr::Var(name) if scope.values.contains_key(name) => scope.helpers.get(name).copied(),
+            Expr::Var(name) => self.fns.get(name.as_str()).map(|d| (d.name.as_str(), 0)),
+            Expr::Call(head, args) => {
+                let (name, offset) = self.target(head, scope)?;
+                let supplied = offset + args.len();
+                (supplied < self.fns[name].params.len()).then_some((name, supplied))
             }
-            if bound.contains(token) {
-                return None;
+            Expr::Ann(inner, _) | Expr::Inst(inner, _) => self.target(inner, scope),
+            _ => None,
+        }
+    }
+
+    fn analyze(&mut self, e: &S<Expr<Core>>, scope: &Scope<'a>) -> Tracked {
+        match &e.node {
+            Expr::Var(name) => {
+                let Some(flow) = scope.values.get(name).filter(|f| f.relation.live()) else {
+                    return Tracked::default();
+                };
+                flow.clone().through(name.clone(), e.span)
             }
-            token_escapes(&a.body, token, ctors, &mut t2)
-        }),
-        Expr::Tuple(es) | Expr::List(es) => es
-            .iter()
-            .find_map(|v| token_escapes(v, token, ctors, &mut tainted.clone())),
-        Expr::Call(h, args) => match &h.node {
-            Expr::Var(n) if ctors.contains(n) => args
-                .iter()
-                .find_map(|v| token_escapes(v, token, ctors, &mut tainted.clone())),
-            // A non-constructor call consumes its arguments; its result is
-            // opaque (the shared documented hole).
-            _ => None,
-        },
-        Expr::Pipe(v, h) => match &h.node {
-            Expr::Var(n) if ctors.contains(n) => token_escapes(v, token, ctors, tainted),
-            _ => None,
-        },
-        Expr::RecordCreate(_, fs) => fs
-            .iter()
-            .find_map(|(_, v)| token_escapes(v, token, ctors, &mut tainted.clone())),
-        Expr::RecordUpdate(b, _, fs) => token_escapes(b, token, ctors, &mut tainted.clone())
-            .or_else(|| {
-                fs.iter()
-                    .find_map(|(_, v)| token_escapes(v, token, ctors, &mut tainted.clone()))
-            }),
-        Expr::Handle(b, _, _)
-        | Expr::FieldAccess(b, _)
-        | Expr::Ann(b, _)
-        | Expr::Inst(b, _)
-        | Expr::Mask(_, b)
-        | Expr::Neg(b) => token_escapes(b, token, ctors, tainted),
-        _ => None,
+            Expr::Lam(..) => {
+                let Some(mut input) = scope.capture(e) else {
+                    return Tracked::default();
+                };
+                input.relation = Relation::Contains;
+                input.through("closure".into(), e.span)
+            }
+            Expr::Let(name, value, body) => {
+                let mut inner = scope.clone();
+                let result = self.analyze(value, scope);
+                let live = result.relation.live();
+                inner.bind(name, result);
+                if !live {
+                    if let Some(target) = self.target(value, scope) {
+                        inner.helpers.insert(name.clone(), target);
+                    }
+                }
+                self.analyze(body, &inner)
+            }
+            Expr::If(cond, yes, no) => {
+                self.analyze(cond, scope);
+                self.analyze(yes, scope).join(self.analyze(no, scope))
+            }
+            Expr::Match(scrutinee, arms) => {
+                let input = self.analyze(scrutinee, scope);
+                let mut returned = Tracked::default();
+                for arm in arms {
+                    let mut names = BTreeSet::new();
+                    pat_vars(&arm.pat, &mut names);
+                    let mut inner = scope.clone();
+                    let field = match (&arm.pat.node, input.relation) {
+                        (Pattern::Var(_), _) => input.relation,
+                        (_, Relation::Contains | Relation::Unknown) => Relation::Unknown,
+                        _ => Relation::Discarded,
+                    };
+                    for name in names {
+                        inner.bind(
+                            &name,
+                            Tracked {
+                                relation: field,
+                                ..input.clone()
+                            },
+                        );
+                    }
+                    if let Some(guard) = &arm.guard {
+                        self.analyze(guard, &inner);
+                    }
+                    returned = returned.join(self.analyze(&arm.body, &inner));
+                }
+                returned
+            }
+            Expr::Handle(body, arms, _) => {
+                let input = self.analyze(body, scope);
+                // The result of a computation may be a scalar even when
+                // its suspended suffix still needs a borrowed value.
+                let captures = arms
+                    .iter()
+                    .find(|a| matches!(a, HandlerArm::Op(..)))
+                    .and_then(|_| scope.capture(body));
+                let mut result = Tracked::default();
+                for arm in arms {
+                    let mut inner = scope.clone();
+                    let bound = if matches!(arm, HandlerArm::Return(..)) {
+                        input.clone()
+                    } else {
+                        Tracked::default()
+                    };
+                    let body = clause(arm, |name| inner.bind(name, bound.clone()));
+                    if let HandlerArm::Op(_, _, k, _) = arm {
+                        if let Some(capture) = &captures {
+                            inner.bind(
+                                k,
+                                Tracked {
+                                    relation: Relation::ScopedCallable,
+                                    saved: true,
+                                    ..capture
+                                        .clone()
+                                        .through(format!("resumption {k}"), body.span)
+                                },
+                            );
+                        }
+                    }
+                    let answer = self.analyze(body, &inner);
+                    if !matches!(arm, HandlerArm::Finally(_)) {
+                        result = result.join(answer);
+                    }
+                }
+                result
+            }
+            Expr::Call(head, args) => self.call(head, args, scope, e.span),
+            Expr::Pipe(value, head) => self.call(head, std::slice::from_ref(value), scope, e.span),
+            Expr::Ann(inner, _) | Expr::Inst(inner, _) | Expr::Mask(_, inner) => {
+                self.analyze(inner, scope)
+            }
+            _ => {
+                let mut result = Tracked::default();
+                e.node.each_child(&mut |child| {
+                    let input = self.analyze(child, scope);
+                    if input.relation.live() && !result.relation.live() {
+                        result = Tracked {
+                            relation: Relation::Contains,
+                            span: e.span,
+                            ..input
+                        };
+                    }
+                });
+                result
+            }
+        }
+    }
+
+    fn call(
+        &mut self,
+        head: &S<Expr<Core>>,
+        args: &[S<Expr<Core>>],
+        scope: &Scope<'a>,
+        span: Span,
+    ) -> Tracked {
+        let function = self.analyze(head, scope);
+        let mut returned = match function.relation {
+            Relation::Discarded | Relation::ScopedCallable => Tracked::default(),
+            _ => {
+                self.retained
+                    .get_or_insert_with(|| function.escape(Cause::Unknown));
+                Tracked::new(Relation::Unknown)
+            }
+        };
+        let target = self.target(head, scope);
+        for (i, arg) in args.iter().enumerate() {
+            let mut input = self.analyze(arg, scope);
+            if !input.relation.live() {
+                continue;
+            }
+            let label = match &head.node {
+                Expr::Var(n) => n.as_str(),
+                _ => "call",
+            };
+            let argument =
+                if args.len() == 1 && input.steps.len() == 1 && matches!(arg.node, Expr::Var(_)) {
+                    input.steps[0].as_str()
+                } else {
+                    "..."
+                };
+            let step = format!("{}({argument})", names::bare_name(label));
+            input = input.through(step, span);
+            if !scope.values.contains_key(label)
+                && self.ctors.contains(label)
+                && matches!(head.node, Expr::Var(_))
+            {
+                input.relation = Relation::Contains;
+                returned = returned.join(input);
+                continue;
+            }
+            let Some((name, offset)) = target else {
+                let cause = if label == CHILD_OPERATION && !scope.values.contains_key(label) {
+                    Cause::Child
+                } else {
+                    Cause::Unknown
+                };
+                self.retained.get_or_insert_with(|| input.escape(cause));
+                returned = Tracked::new(Relation::Unknown);
+                continue;
+            };
+            let decl = self.fns[name];
+            if offset + args.len() < decl.params.len() {
+                // The partial application closes over all supplied arguments.
+                input.relation = Relation::Contains;
+                returned = returned.join(input);
+                continue;
+            }
+            let position = offset + i;
+            let Some(param) = decl.params.get(position) else {
+                self.retained
+                    .get_or_insert_with(|| input.escape(Cause::Unknown));
+                returned = Tracked::new(Relation::Unknown);
+                continue;
+            };
+            if !noescape_domains(param).is_empty() {
+                if let Expr::Lam(params, body) = &arg.node {
+                    let mut inner = scope.clone();
+                    for param in params {
+                        inner.bind(&param.name, Tracked::default());
+                    }
+                    returned = returned.join(self.analyze(body, &inner));
+                    // The domain restricts the callback's own token. It
+                    // says nothing about a captured outer token, so also
+                    // check whether the helper retains the callback.
+                    input.relation = Relation::ScopedCallable;
+                }
+            }
+            let summary = self
+                .summaries
+                .entry((name, position, input.relation))
+                .or_default();
+            if let Some(cause) = summary.retained {
+                self.retained
+                    .get_or_insert_with(|| input.clone().escape(cause));
+            }
+            input.relation = summary.result;
+            returned = returned.join(input);
+        }
+        returned
     }
 }

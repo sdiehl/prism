@@ -26,6 +26,7 @@ use crate::verify::run::{run_with, VerifyOptions};
 
 pub mod bootstrap;
 pub mod check_world;
+pub mod config;
 pub mod docs;
 pub mod exec;
 pub mod explain;

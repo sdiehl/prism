@@ -6,6 +6,7 @@
 //! stable and a one-byte edit to a single tile moves exactly that tile's node plus
 //! the outputs that depend on it.
 
+use serde_json::Value;
 use std::path::{Path, PathBuf};
 use std::process::{self, Command};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -59,14 +60,26 @@ impl Drop for TempDir {
     }
 }
 
-// Copy the committed pipeline, config, and tiles into a fresh working directory so
+// Generate the config in a fresh working directory and copy the pipeline and tiles so
 // each test runs hermetically and never mutates the checked-in fixtures.
 fn stage() -> TempDir {
     let src = example_dir();
     let dir = TempDir::new("run");
-    for name in ["pipeline.pr", "config.json"] {
+    for name in ["pipeline.pr", "settings.pr"] {
         fs::copy(src.join(name), dir.path.join(name)).unwrap();
     }
+    let generated = prism(&dir.path, &["run", "settings.pr"]);
+    assert!(
+        generated.status.success(),
+        "settings failed: {}",
+        String::from_utf8_lossy(&generated.stderr)
+    );
+    let expected = fs::read(src.join("config.json")).unwrap();
+    assert_eq!(
+        serde_json::from_slice::<Value>(&generated.stdout).unwrap(),
+        serde_json::from_slice::<Value>(&expected).unwrap()
+    );
+    fs::write(dir.path.join("config.json"), generated.stdout).unwrap();
     for tile in ["north.gray", "south.gray", "delta.gray"] {
         fs::copy(
             src.join("tiles").join(tile),

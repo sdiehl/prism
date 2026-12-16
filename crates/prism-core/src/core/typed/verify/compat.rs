@@ -1,5 +1,7 @@
 use std::collections::BTreeMap;
 
+use crate::types::coeffect::CoeffectFact;
+use crate::types::variance::{Variance, Variances};
 use prism_common::sym::Sym;
 use prism_syntax::names;
 
@@ -74,20 +76,27 @@ pub fn union_rows(left: &EffRow, right: &EffRow) -> Result<EffRow, RowUnionError
 
 #[must_use]
 pub fn core_subtype(actual: &CoreType, expected: &CoreType) -> bool {
-    core_subtype_at(actual, expected, 0)
+    core_subtype_at(actual, expected, 0, None)
 }
 
-fn core_subtype_at(actual: &CoreType, expected: &CoreType, bound: usize) -> bool {
+pub(super) fn core_subtype_at(
+    actual: &CoreType,
+    expected: &CoreType,
+    bound: usize,
+    signs: Option<&Variances>,
+) -> bool {
     if actual == expected {
         return true;
     }
     match (actual, expected) {
-        (CoreType::Source(actual), CoreType::Source(expected)) => source_repr_eq(actual, expected),
+        (CoreType::Source(actual), CoreType::Source(expected)) => {
+            source_subtype(actual, expected, signs)
+        }
         (CoreType::Thunk(actual), CoreType::Thunk(expected)) => {
-            sig_subtype(actual, expected, bound)
+            sig_subtype(actual, expected, bound, signs)
         }
         (CoreType::Function(actual), CoreType::Function(expected)) => {
-            fn_sig_subtype(actual, expected, bound)
+            fn_sig_subtype(actual, expected, bound, signs)
         }
         // Mutable cells and reuse tokens are invariant in their payload.
         (CoreType::Ref(actual), CoreType::Ref(expected))
@@ -205,14 +214,20 @@ fn row_reinterpretable(actual: &EffRow, expected: &EffRow) -> bool {
     row_included(&closed, expected)
 }
 
-fn fn_sig_subtype(actual: &CoreFnSig, expected: &CoreFnSig, bound: usize) -> bool {
+fn fn_sig_subtype(
+    actual: &CoreFnSig,
+    expected: &CoreFnSig,
+    bound: usize,
+    signs: Option<&Variances>,
+) -> bool {
     let Some((actual, expected)) = alpha_align_fn_sigs(actual, expected, bound)
         .or_else(|| specialize_ambient_row(actual, expected, bound))
     else {
         return false;
     };
     let nested = bound + expected.quantifiers().len();
-    params_eq(&actual, &expected, nested) && sig_subtype(actual.body(), expected.body(), nested)
+    params_eq(&actual, &expected, nested)
+        && sig_subtype(actual.body(), expected.body(), nested, signs)
 }
 
 /// A function polymorphic in the row its body runs at is a subtype of that
@@ -366,6 +381,52 @@ fn alpha_align_fn_sigs(
     Some((actual, expected))
 }
 
+fn source_subtype(actual: &Type, expected: &Type, signs: Option<&Variances>) -> bool {
+    if actual == expected {
+        return true;
+    }
+    match (actual, expected) {
+        (Type::Con(n, xs), Type::Con(m, ys)) if n == m && xs.len() == ys.len() => {
+            let vs = signs.and_then(|m| m.get(n)).map(Vec::as_slice);
+            xs.iter()
+                .zip(ys)
+                .enumerate()
+                .all(|(i, (a, b))| match Variance::at(*n, vs, i) {
+                    Variance::Covariant => source_subtype(a, b, signs),
+                    Variance::Contravariant => source_subtype(b, a, signs),
+                    _ => source_repr_eq(a, b),
+                })
+        }
+        (Type::Coeffect(a, x), Type::Coeffect(b, y)) if x == y => source_subtype(a, b, signs),
+        (_, Type::Coeffect(b, row)) if row.is_multiplicity_only() => {
+            source_subtype(actual, b, signs)
+        }
+        (Type::Coeffect(a, row), _)
+            if row.is_multiplicity_only() && row.multiplicity() != Some(CoeffectFact::Once) =>
+        {
+            source_subtype(a, expected, signs)
+        }
+        (Type::Fun(xs, r, x), Type::Fun(ys, s, y)) => {
+            xs.len() == ys.len()
+                && row_repr_eq(r, s)
+                && xs.iter().zip(ys).all(|(a, b)| source_subtype(b, a, signs))
+                && source_subtype(x, y, signs)
+        }
+        (Type::Tuple(xs), Type::Tuple(ys)) | (Type::UnboxedTuple(xs), Type::UnboxedTuple(ys)) => {
+            xs.len() == ys.len() && xs.iter().zip(ys).all(|(a, b)| source_subtype(a, b, signs))
+        }
+        (Type::UnboxedRecord(xs), Type::UnboxedRecord(ys)) => {
+            xs.len() == ys.len()
+                && xs
+                    .iter()
+                    .zip(ys)
+                    .all(|((n, a), (m, b))| n == m && source_subtype(a, b, signs))
+        }
+        (Type::OrNull(a), Type::OrNull(b)) => source_subtype(a, b, signs),
+        _ => source_repr_eq(actual, expected),
+    }
+}
+
 fn source_repr_eq(actual: &Type, expected: &Type) -> bool {
     if actual == expected
         || matches!(
@@ -421,8 +482,13 @@ fn row_repr_eq(actual: &EffRow, expected: &EffRow) -> bool {
         })
 }
 
-fn sig_subtype(actual: &CompSig, expected: &CompSig, bound: usize) -> bool {
-    core_subtype_at(actual.result(), expected.result(), bound)
+fn sig_subtype(
+    actual: &CompSig,
+    expected: &CompSig,
+    bound: usize,
+    signs: Option<&Variances>,
+) -> bool {
+    core_subtype_at(actual.result(), expected.result(), bound, signs)
         && row_included(actual.effects(), expected.effects())
 }
 

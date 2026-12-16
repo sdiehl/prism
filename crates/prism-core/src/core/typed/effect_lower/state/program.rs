@@ -4,6 +4,7 @@ use prism_common::fresh::Fresh;
 
 use super::super::super::verify::{row_included, union_rows};
 use super::super::abi;
+use super::super::checks::kind_name;
 use super::super::latent;
 use super::super::peel;
 use super::super::walk;
@@ -22,26 +23,21 @@ use crate::core::typed::{TypedCompKind, TypedValueKind};
 use crate::types::ty::Label;
 use prism_syntax::names::ENTRY_POINT;
 
-/// A thunk type nothing threads evidence into, with every label the value
-/// channel fuses removed from its row: an operation the type admits but no
-/// caller performs has no handler left in the rewritten program, and the row
-/// that named it would otherwise claim an effect that no longer exists there.
-/// Labels the state channel fuses stay, as every uncarried position kept them
-/// before the value channel existed.
-/// The fused operations a declaration's returned thunk performs, read through
-/// the locals its body binds: the same answer the body pass reaches for the
-/// value it returns.
+/// Preserve mask depths for the signature as well as the operation set for
+/// the body. A returned closure needs one evidence argument per depth.
 fn returned_ops(
     f: &TypedCoreFn,
     plan: &FoldPlan,
     latent: &Latent,
     flow: &ThunkFlow,
-) -> BTreeSet<Sym> {
-    flow::result_sig_in(f.body(), &flow::param_loc(f, flow), latent, flow)
+) -> (BTreeSet<Sym>, Sig) {
+    let returned = flow::result_sig_in(f.body(), &flow::param_loc(f, flow), latent, flow);
+    let ops = returned
         .iter()
         .map(|m| m.id)
         .filter(|id| plan.ops.contains(id))
-        .collect()
+        .collect();
+    (ops, returned)
 }
 
 /// Whether a carrying position takes evidence as a parameter of its own.
@@ -50,9 +46,8 @@ fn returned_ops(
 /// it takes none: the type the pattern recovers is what says which evidence its
 /// force site hands it. A position spelled as a thunk of a function is not
 /// buried but is the carrier itself, so that one is threaded.
-fn threads_at_position(declared: &CoreType, plan: &FoldPlan) -> bool {
-    !plan.widen
-        || matches!(declared, CoreType::Thunk(inner)
+fn threads_at_position(declared: &CoreType) -> bool {
+    matches!(declared, CoreType::Thunk(inner)
             if matches!(inner.result(), CoreType::Function(_)))
 }
 
@@ -202,15 +197,7 @@ pub fn thread_program(
         minted = minted_analysis(&reified, latent, flow);
         (&reified[..], &remaining, &minted.0, &minted.1)
     };
-    let folded = StateAnalysis::new(
-        ids,
-        latent,
-        flow,
-        env,
-        analysis.entry.clone(),
-        analysis.widen,
-        analysis.reify,
-    );
+    let folded = StateAnalysis::new(ids, latent, flow, env, analysis.entry.clone());
 
     // The canonical evidence name per fused operation. A forwarding handler
     // shadows one of these for its source; nothing else rebinds them.
@@ -267,7 +254,7 @@ pub fn thread_program(
             let why = threader
                 .why
                 .take()
-                .unwrap_or_else(|| "a body dropped without a reason".to_string());
+                .unwrap_or_else(|| format!("cannot thread {}", kind_name(f.body().kind())));
             return analysis.decline(format!("`{}`: {why}", f.name().as_str()));
         };
         // A function's threaded row is its declared row with the fused labels
@@ -544,7 +531,7 @@ fn reified_program(
                     f.name().as_str(),
                     reifier
                         .why
-                        .unwrap_or_else(|| "no reified rewrite".to_string())
+                        .unwrap_or_else(|| format!("cannot reify {}", kind_name(f.body().kind())))
                 ));
             };
             // The member declares what it still performs after its reified
@@ -569,7 +556,7 @@ fn reified_program(
                 f.name().as_str(),
                 reifier
                     .why
-                    .unwrap_or_else(|| "no reified rewrite".to_string())
+                    .unwrap_or_else(|| format!("cannot reify {}", kind_name(f.body().kind())))
             ));
         };
         // Call sites must see the widened row through intermediate callers too.
@@ -816,7 +803,7 @@ fn threaded_signature(
             continue;
         }
         let declared = widen_buried(declared, plan, ids, env)?;
-        param_tys[index] = if carried.is_empty() || !threads_at_position(&declared, plan) {
+        param_tys[index] = if carried.is_empty() || !threads_at_position(&declared) {
             stripped_type(&declared, plan, env, producer.as_ref().map(|p| &p.row))
         } else {
             threaded_thunk_type(
@@ -835,33 +822,25 @@ fn threaded_signature(
         // A consumer's result follows its returned thunk when the flow says
         // the result carries fused operations.
         None => {
-            let ret_ops = returned_ops(f, plan, latent, flow);
+            let (ret_ops, returned) = returned_ops(f, plan, latent, flow);
             let declared = widen_buried(f.sig().body().result(), plan, ids, env)?;
             let mut quantifiers = f.sig().quantifiers().to_vec();
-            let result = if ret_ops.is_empty() || !threads_at_position(&declared, plan) {
+            let result = if ret_ops.is_empty() || !threads_at_position(&declared) {
                 stripped_type(&declared, plan, env, None)
-            } else if let Some(ambient) = returned_ambient(&declared, &ret_ops, plan, ids, env) {
-                quantifiers.push(CoreQuantifier::Row(ambient));
-                threaded_thunk_type(
-                    &declared,
-                    &ret_ops,
-                    plan,
-                    ids,
-                    env,
-                    Some(&EffRow::Var(ambient)),
-                    Some(f.sig().body().effects()),
-                    None,
-                )?
             } else {
+                let ambient = returned_ambient(&declared, &ret_ops, plan, ids, env).map(|name| {
+                    quantifiers.push(CoreQuantifier::Row(name));
+                    EffRow::Var(name)
+                });
                 threaded_thunk_type(
                     &declared,
                     &ret_ops,
                     plan,
                     ids,
                     env,
-                    None,
+                    ambient.as_ref(),
                     Some(f.sig().body().effects()),
-                    None,
+                    Some(&returned),
                 )?
             };
             Ok(CoreFnSig::new(
@@ -956,7 +935,7 @@ fn thread_function(
             continue;
         }
         let buried = widen_buried(declared.ty(), plan, ids, env).ok()?;
-        let widened = if carried.is_empty() || !threads_at_position(&buried, plan) {
+        let widened = if carried.is_empty() || !threads_at_position(&buried) {
             stripped_type(&buried, plan, env, producer.as_ref().map(|p| &p.row))
         } else {
             threaded_thunk_type(
@@ -982,7 +961,7 @@ fn thread_function(
         // producer widens that producer's ambient to it. A result that
         // carries is threaded to the row the prepass declared for it.
         threader.row = row.clone();
-        let ret_ops = returned_ops(f, plan, latent, flow);
+        let (ret_ops, _) = returned_ops(f, plan, latent, flow);
         let result_row = threader
             .signatures
             .get(&f.name())

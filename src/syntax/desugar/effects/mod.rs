@@ -19,6 +19,7 @@ use crate::syntax::ast::{
     Qualifier, Sugar, SugarArm, Surface, S,
 };
 
+mod contracts;
 mod defaults;
 mod escape;
 mod handlers;
@@ -26,9 +27,9 @@ mod paths;
 mod vars;
 mod views;
 
+pub(in crate::syntax::desugar) use contracts::check_noescape_contracts;
 use defaults::fill_call;
 pub(crate) use escape::referenced_names;
-pub(in crate::syntax::desugar) use escape::token_escapes;
 use handlers::{rw_arms, rw_named, wrap_vals};
 use vars::rw_var_decl;
 use views::{check_views, pat_vars, rw_view_match};

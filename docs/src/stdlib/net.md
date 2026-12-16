@@ -14,7 +14,7 @@ run_net(\() -> with_tcp_connection("127.0.0.1:8080", \(s) -> receive(s, 1024)))
 
 Reads answer `Chunk(Bytes)` or `End`: a chunk is whatever has arrived, up to the size asked for, and `End` is the peer's orderly close. Writes report how many bytes the kernel took, because a short write is an ordinary outcome and not a failure; `send_all` is the loop over that. Every operation answers a `Result` whose error side is the small closed `NetError` below, never a platform `errno`: the same failure has to be the same Prism value on every host, so a program that branches on an error is branching on what happened rather than on which libc it was built against.
 
-Ownership is lexical, not collected. The close is each bracket's `finally` clause, so it runs on return and on abandonment: a body that answers `Ok` or `Err`, and one that leaves by performing `fail()` or by being cancelled, whose continuation a handler outside drops, both release the socket before the run goes on. The bracket intercepts none of those effects to do it, so they stay out of the row of a program that touches the network.
+The bracket closes its socket in `finally` on return or abandonment. If an outer handler saves a continuation and returns without resuming, the socket is already closed when the continuation runs later. This can happen when a fiber yields or waits on a channel. For a socket needed across steps, run the scheduler inside the bracket and have the owner handle socket requests from fibers. Join the fibers before returning.
 
 A handle outliving its bracket is not a hazard even where the escape check cannot see it, only a mistake with a deterministic answer: closing retires the handle for good and the counter never reissues it, so a stale `Stream` reports `Closed` rather than reaching whatever socket the OS opened next. An operation offered a live handle of the wrong kind (accepting on a stream, reading from a listener) reports `Closed` for the same reason, in both tiers.
 
@@ -65,15 +65,32 @@ newtype Stream = Stream(Int)
 
 A connected socket. Opened by `with_tcp_accept` or `with_tcp_connection` and valid only inside it.
 
+### `Source`
+
+```prism,def,h-b519898cb1adf0a94283c473de4bfa0fc4722e24dff54bdc2757ebe80c424209
+type Source = Listen(String, Int) | Connect(String) deriving (Eq, Show)
+```
+
+Bind a listener or connect a stream before starting a reactor.
+
+### `Sources`
+
+```prism,def,h-930547d9b996af62a08badfa0feaecacc75548adb680bf408fde547bb74d4348
+newtype Sources = Sources(List(Int))
+```
+
+A group of sockets with a single lexical owner.
+
 ## Effects
 
 ### `Net`
 
-```prism,def,h-7bb9bf199e8ea243f9038a6f9ac8275040625e59d39f05b5150e693cb10b5744
+```prism,def,h-760791b9c74d91c36d40392da4f01d38bb13942eb9db7939edeccb27eb98615f
 effect Net
   net_listen(String, Int, Int) : Result(Int, NetError)
   net_accept(Int) : Result(Int, NetError)
   net_connect(String, Int) : Result(Int, NetError)
+  net_poll(List(Int), Int) : Result(List(Int), NetError)
   net_recv(Int, Int) : Result(Bytes, NetError)
   net_send(Int, Bytes, Int) : Result(Int, NetError)
   net_close(Int) : Result(Unit, NetError)
@@ -89,7 +106,7 @@ The error side is already a `NetError`, so a foreign handler answers in the voca
 
 ### `run_net`
 
-```prism,sig,h-57395350c7f043137a6096b26247a660ac0aaf900348e4d84862c01fe9f0591a
+```prism,sig,h-72dcfce410c77ed3d86ccccf213296193cb013cfef45b6a990be6bd63c49e9ed
 run_net : forall e0 a. (() -> a ! {IO, Net.Net, e0}) -> a ! {IO, e0}
 ```
 
@@ -111,7 +128,7 @@ Split an address into its host and port. The spelling is the one every address q
 
 ### `with_tcp_listener`
 
-```prism,sig,h-fb6ee46bcd3f8f78516709079e5b19380b6e786b609a52d32ffc4379c913bb5f
+```prism,sig,h-8a3bf6ebbc5255b19fc7f88faa4d14b29ae1dce7160f4db16ad327d5a7c78699
 with_tcp_listener : forall e0 a. (String, Int, (Net.Listener @ noescape) -> a ! {Net.Net, e0}) -> Result(a, Net.NetError) ! {Net.Net, e0}
 ```
 
@@ -135,7 +152,7 @@ Wait for the next connection on `l` and run `body` with it, closing it when `bod
 
 ### `with_tcp_connection`
 
-```prism,sig,h-7ce8d31d2d414ea5d52a517b47f8563c86868c5e8f8509cd5447c87b848c1c44
+```prism,sig,h-70f57f5ee16302329797d96c90eb4d2742a93dfaf824ef24a5ddcc5e07182e2d
 with_tcp_connection : forall e0 a. (String, (Net.Stream @ noescape) -> a ! {Net.Net, e0}) -> Result(a, Net.NetError) ! {Net.Net, e0}
 ```
 
@@ -188,3 +205,43 @@ listener_address : (Net.Listener) -> Result(String, Net.NetError) ! {Net.Net}
 ```
 
 The address `l` is bound to. This is how a listener opened on port `0` finds out which port it was given, which is what a test binds when it must not collide with whatever else is running on the machine.
+
+### `with_sources`
+
+```prism,sig,h-ffd0cbd8c7b73d344c1bb04ad3f5aa7f9f651621bade837c458c0d4d000551ca
+with_sources : forall e0 a. (List(Net.Source), (Net.Sources @ noescape) -> a ! {Net.Net, e0}) -> Result(a, Net.NetError) ! {Net.Net, e0}
+```
+
+Acquire in list order and close in reverse order, including on partial acquisition failure. Keep the whole reactor run inside this callback.
+
+### `source_address`
+
+```prism,sig,h-caae30daa7adda3d4733923596cd5f430c365de42142f0c2f9c6e679a45e6ef5
+source_address : (Net.Sources, Int) -> Result(String, Net.NetError) ! {Net.Net}
+```
+
+Local address of the socket at a zero-based registration index.
+
+### `receive_at`
+
+```prism,sig,h-447a80cb94e74d4d8f82bb568a5236d2c508d80e5f39bc1a06a771f23c11d7e4
+receive_at : (Net.Sources, Int, Int) -> Result(Net.Received, Net.NetError) ! {Net.Net}
+```
+
+Read a stream after its index becomes ready.
+
+### `accept_at`
+
+```prism,sig,h-e7ca54bd175db64c9a977839d6856c60884e5b559dcd0368d6ffaae52dccea22
+accept_at : forall e0 a. (Net.Sources, Int, (Net.Stream @ noescape) -> a ! {Net.Net, e0}) -> Result(a, Net.NetError) ! {Net.Net, e0}
+```
+
+Accept one client after a listener becomes ready.
+
+### `run_reactor`
+
+```prism,sig,h-a2e5f39f33bb7bdaf3038c241ddc2cab0a213312c23cc9c73f84f0009f587526
+run_reactor : forall e0 a. (Net.Sources, Int, (Int, Int) -> Bool, () -> a ! {Concurrent.Async(a), Fail, Net.Net, e0}) -> a ! {Fail, Net.Net, e0}
+```
+
+Run FIFO fibers with read readiness inside with_sources. Workers use Concurrent.await_ready with a zero-based index. The owner can serve reads and accepts through an enclosing handler, keeping the group out of forked closures. Only an idle scheduler polls, for at most ms milliseconds per idle turn. An empty observation expires all current waits. The pure comparator selects one ready index, with ties going to the first waiter.

@@ -224,6 +224,12 @@ pub(crate) fn lower_value_type(ty: &Type) -> CoreType {
         Function(Vec<CoreQuantifier>, usize, EffRow),
     }
 
+    if !matches!(
+        ty,
+        Type::Forall(..) | Type::RowForall(..) | Type::Fun(..) | Type::Coeffect(..)
+    ) {
+        return CoreType::Source(clone_type(ty));
+    }
     let mut work = vec![Task::Type(clone_type(ty))];
     let mut output = Vec::new();
     while let Some(task) = work.pop() {

@@ -17,10 +17,11 @@ use std::path::{Path, PathBuf};
 
 use crate::cli::test::TestOptions;
 use crate::cli::{enclosing_project, is_project, CmdError, CmdResult, TEST_WITHOUT_PATH};
+use crate::driver::{interpret_io_on_with_args_policy, IoPolicy};
 use crate::error::Error;
 use crate::eval::{Run, Rv};
 use crate::names::bare_name;
-use crate::{interpret_io_on_with_args, Config};
+use crate::Config;
 
 use super::discovery::{self, TestPlan, TestTarget};
 use super::{decode_failure, events, junit, report, Failure, TEST_FAILURE_SCHEMA};
@@ -121,7 +122,7 @@ pub(crate) fn run(file: Option<&Path>, options: &TestOptions, cfg: &Config) -> C
     let cfg = &discovery::test_config(cfg);
     let input = resolve_input(file)?;
     let plan = discover(&input, cfg).map_err(|e| (e, String::new(), input.display_name()))?;
-    let selected = select(&plan, options);
+    let selected = select(&plan, options).map_err(|e| (e, String::new(), input.display_name()))?;
 
     if options.list {
         list(&selected, options);
@@ -141,7 +142,7 @@ pub(crate) fn run(file: Option<&Path>, options: &TestOptions, cfg: &Config) -> C
         return Ok(());
     }
 
-    execute(&selected, options, cfg)
+    execute(&selected, options, cfg, &input.display_name())
 }
 
 // The resolved test input: a project directory or a single file.
@@ -176,8 +177,9 @@ fn discover(input: &Input, cfg: &Config) -> Result<TestPlan, Error> {
 // Substring (default) or exact selection over logical IDs, narrowed to the tests
 // carrying any requested `--tag`, preserving the logical-ID order the plan is
 // already sorted into.
-fn select<'a>(plan: &'a TestPlan, options: &TestOptions) -> Vec<&'a TestTarget> {
-    plan.targets
+fn select<'a>(plan: &'a TestPlan, options: &TestOptions) -> Result<Vec<&'a TestTarget>, Error> {
+    let selected: Vec<_> = plan
+        .targets
         .iter()
         .filter(|t| match &options.filter {
             None => true,
@@ -191,7 +193,27 @@ fn select<'a>(plan: &'a TestPlan, options: &TestOptions) -> Vec<&'a TestTarget> 
                     .iter()
                     .any(|tag| t.descriptor.tags.contains(tag))
         })
-        .collect()
+        .collect();
+    if let Some(path) = &options.shrink_path {
+        if options.case.is_none() || super::property::path_length(path).is_none() {
+            return Err(Error::ResolveCommand(
+                "use --case with a shrink path of root or dot-separated child indices".into(),
+            ));
+        }
+    }
+    if options.case.is_some() {
+        if options.seed.is_none() {
+            return Err(Error::ResolveCommand(
+                "property case replay requires --seed".into(),
+            ));
+        }
+        if !matches!(selected.as_slice(), [target] if target.descriptor.skip.is_none()) {
+            return Err(Error::ResolveCommand(
+                "select one runnable test to replay a property case".into(),
+            ));
+        }
+    }
+    Ok(selected)
 }
 
 fn list(selected: &[&TestTarget], options: &TestOptions) {
@@ -233,7 +255,7 @@ pub(crate) fn list_output(
     let cfg = &discovery::test_config(cfg);
     let input = resolve_input(file).map_err(|(e, _, _)| e)?;
     let plan = discover(&input, cfg)?;
-    Ok(render_list(&select(&plan, options), options.json))
+    Ok(render_list(&select(&plan, options)?, options.json))
 }
 
 /// Render a structured [`Failure`] to `prism-test-events-v1` bytes through the same
@@ -291,7 +313,12 @@ impl Tally {
     }
 }
 
-fn execute(selected: &[&TestTarget], options: &TestOptions, cfg: &Config) -> CmdResult {
+fn execute(
+    selected: &[&TestTarget],
+    options: &TestOptions,
+    cfg: &Config,
+    input: &str,
+) -> CmdResult {
     let stdout = io::stdout();
     let mut out = stdout.lock();
     if options.json {
@@ -301,7 +328,7 @@ fn execute(selected: &[&TestTarget], options: &TestOptions, cfg: &Config) -> Cmd
     let mut tally = Tally::default();
     let mut results = Vec::with_capacity(selected.len());
     for target in selected {
-        let outcome = run_one(target, cfg);
+        let outcome = run_one(target, cfg, options);
         tally.record(&outcome);
         if options.json {
             let _ = events::emit_outcome(
@@ -314,6 +341,7 @@ fn execute(selected: &[&TestTarget], options: &TestOptions, cfg: &Config) -> Cmd
             let _ = report::line(
                 &mut out,
                 &target.descriptor.logical_id,
+                input,
                 &outcome,
                 options.show_output,
             );
@@ -387,9 +415,14 @@ pub(crate) fn run_report(
     let cfg = &discovery::test_config(cfg);
     let input = resolve_input(file).map_err(|(e, _, _)| e)?;
     let plan = discover(&input, cfg)?;
-    Ok(select(&plan, options)
+    Ok(select(&plan, options)?
         .into_iter()
-        .map(|target| (target.descriptor.logical_id.clone(), run_one(target, cfg)))
+        .map(|target| {
+            (
+                target.descriptor.logical_id.clone(),
+                run_one(target, cfg, options),
+            )
+        })
         .collect())
 }
 
@@ -406,12 +439,12 @@ pub(crate) fn event_bytes(
     let cfg = &discovery::test_config(cfg);
     let input = resolve_input(file).map_err(|(e, _, _)| e)?;
     let plan = discover(&input, cfg)?;
-    let selected = select(&plan, options);
+    let selected = select(&plan, options)?;
     let mut out: Vec<u8> = Vec::new();
     let _ = writeln!(out, "{}", events::suite_started(selected.len()));
     let mut tally = Tally::default();
     for target in &selected {
-        let outcome = run_one(target, cfg);
+        let outcome = run_one(target, cfg, options);
         tally.record(&outcome);
         let _ = events::emit_outcome(
             &mut out,
@@ -434,24 +467,35 @@ pub(crate) fn event_bytes(
 }
 
 // Run one test in a fresh world and classify the outcome.
-fn run_one(target: &TestTarget, cfg: &Config) -> Outcome {
+fn run_one(target: &TestTarget, cfg: &Config, options: &TestOptions) -> Outcome {
     if let Some(reason) = &target.descriptor.skip {
         return Outcome::skip(reason.clone());
     }
     let harness = synthesize(&target.full_src, &target.entry_name);
     let mut sink: Vec<u8> = Vec::new();
     let mut input = Cursor::new(Vec::new());
-    let result = interpret_io_on_with_args(
+    let result = interpret_io_on_with_args_policy(
         &harness,
         &target.roots,
         &mut sink,
         &mut input,
         cfg,
-        Vec::new(),
+        super::property::arguments(options),
+        IoPolicy::Checked(options.max_steps),
     );
     let output = String::from_utf8_lossy(&sink).into_owned();
     match result {
-        Ok(run) => classify(&run, output),
+        Ok(run) => {
+            let outcome = classify(&run, output);
+            if options.shrink_path.is_some() && outcome.passed() {
+                return Outcome::fail(
+                    OutcomeKind::Fail,
+                    "expected a property failure during replay".into(),
+                    outcome.output,
+                );
+            }
+            outcome
+        }
         Err(error) => Outcome::fail(error_kind(&error), error_message(&error), output),
     }
 }

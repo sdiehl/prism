@@ -79,10 +79,8 @@ fn nested_open() : Unit = (\(action : () -> Unit ! {| e}) -> ())(\() -> ())
 -- independently of the declaration-signature support added in K1d.
 fn annotated_open() : Unit = (\() -> () : () -> Unit ! {| e})()
 
--- Constructor fields also need a declaration-local row scope before they can
--- be represented. The authority accepts the free field tail; the shadow keeps
--- the constructor unavailable instead of erasing it.
-type Runner = Runner(() -> Unit ! {| e})
+-- The field tail is bound by the datatype.
+type Runner(e : Row) = Runner(() -> Unit ! {| e})
 
 fn make_runner() = Runner(\() -> ())
 

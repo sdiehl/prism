@@ -77,46 +77,30 @@ pub struct HandleJudgment {
 }
 
 /// Judge one arm from the neutral classifier's verdict on its erased clone.
-///
-/// # Errors
-///
-/// Why the arm cannot be threaded, naming the arm.
 pub(super) fn judge(
     arm: &TypedHandleOp,
     erased: &HandleOp,
     resume: ResumeUse,
     latent: &Latent,
-    widen: bool,
-    reify: bool,
-) -> Result<ClauseClass, String> {
-    if let Some(kind) = is_fold(erased, resume, widen) {
-        return Ok(ClauseClass::Fold(kind));
+) -> ClauseClass {
+    if let Some(kind) = is_fold(erased, resume, true) {
+        return ClauseClass::Fold(kind);
     }
     if is_take(arm, latent) {
-        return Ok(ClauseClass::Take);
+        return ClauseClass::Take;
     }
     if resume.tail {
-        return Ok(if folds_op(arm.body(), arm.name(), latent) {
+        return if folds_op(arm.body(), arm.name(), latent) {
             ClauseClass::Forward
         } else {
-            ClauseClass::Direct(direct_kind(erased, resume, widen))
-        });
+            ClauseClass::Direct(direct_kind(erased, resume, true))
+        };
     }
     let resumes = free_comp_vars(arm.body()).contains(&arm.resume().name());
     if !resumes {
-        return Ok(ClauseClass::Abort);
+        return ClauseClass::Abort;
     }
-    if reify {
-        return Ok(ClauseClass::Reified);
-    }
-    let how = if resume.multishot {
-        "more than once or lets it escape"
-    } else if resume.in_thunk {
-        "inside a thunk"
-    } else {
-        "off the tail"
-    };
-    Err(format!("`{}` resumes {how}", arm.name().as_str()))
+    ClauseClass::Reified
 }
 
 /// Classify every arm of a handle on its own, before the handler's class is
@@ -127,8 +111,6 @@ pub(super) fn judge(
 pub(super) fn judge_arms(
     h: &TypedComp,
     latent: &Latent,
-    widen: bool,
-    reify: bool,
 ) -> Result<Vec<(Sym, ClauseClass)>, String> {
     let TypedCompKind::Handle {
         ops: clauses,
@@ -145,13 +127,8 @@ pub(super) fn judge_arms(
         .arms()
         .iter()
         .zip(erased.iter_with_use())
-        .map(|(arm, (clause, resume))| {
-            Ok((
-                arm.name(),
-                judge(arm, clause, resume, latent, widen, reify)?,
-            ))
-        })
-        .collect::<Result<_, String>>()?;
+        .map(|(arm, (clause, resume))| (arm.name(), judge(arm, clause, resume, latent)))
+        .collect();
     // A bracket catches nothing and only delimits its cleanup.
     if arms.is_empty() && finally_body.is_none() {
         return Err("a handler with no arm".into());
@@ -164,12 +141,7 @@ pub(super) fn judge_arms(
 ///
 /// # Errors
 /// The refusing arm or handler shape, in the words the tier explainer shows.
-pub fn judge_handle(
-    h: &TypedComp,
-    latent: &Latent,
-    widen: bool,
-    reify: bool,
-) -> Result<HandleJudgment, String> {
+pub fn judge_handle(h: &TypedComp, latent: &Latent) -> Result<HandleJudgment, String> {
     let TypedCompKind::Handle {
         ops: clauses,
         return_binder,
@@ -179,7 +151,7 @@ pub fn judge_handle(
     else {
         return Err("not a handle".into());
     };
-    let arms = judge_arms(h, latent, widen, reify)?;
+    let arms = judge_arms(h, latent)?;
     // One reified arm makes the whole handler reified: the queue answers every
     // arm of it, so an arm that could have threaded a parameter on its own has
     // no say in the handler's class.
@@ -209,7 +181,7 @@ pub fn judge_handle(
         .iter()
         .filter(|(_, class)| matches!(class, ClauseClass::Fold(_)))
         .count();
-    let class = if folds > 0 && (widen || stops.is_empty()) && folds + stops.len() == arms.len() {
+    let class = if folds > 0 && folds + stops.len() == arms.len() {
         // A fold's return clause is a state transformer. The identity
         // transformer is the writer special case; a get-style `\s -> r` is the
         // general one, applied to the final accumulator.
@@ -248,11 +220,7 @@ pub fn judge_handle(
         // A re-emitting forwarder threads the accumulator straight into the
         // outer evidence, so its return clause must pass the source's final
         // value through unchanged.
-        if !passes_return(
-            rv,
-            rb.as_ref(),
-            widen && unit_source(return_binder.as_ref()),
-        ) {
+        if !passes_return(rv, rb.as_ref(), unit_source(return_binder.as_ref())) {
             return Err(if rb.is_none() {
                 format!("a forwarder of {} with no return clause", named())
             } else {

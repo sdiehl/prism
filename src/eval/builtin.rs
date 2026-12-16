@@ -540,6 +540,7 @@ pub(super) fn str_builtin(b: Builtin, vals: &[Rv], args: &[String]) -> Result<Rv
         (B::NetSend, [Rv::Int(h), Rv::Buf(b), Rv::Int(off)]) => Ok(net::send(*h, b, *off)),
         (B::NetClose, [Rv::Int(h)]) => Ok(net::close(*h)),
         (B::NetLocalAddr, [Rv::Int(h)]) => Ok(net::local_addr(*h)),
+        (B::NetPoll, [Rv::Buf(keys), Rv::Int(ms)]) => Ok(net::poll_ready(keys, *ms)),
         (B::NetPeerAddr, [Rv::Int(h)]) => Ok(net::peer_addr(*h)),
         // `exit` is intercepted in `step` (it sets the machine's exit status
         // and unwinds), so it never reaches the value-returning builtin path.

@@ -12,6 +12,7 @@
 //! S5:hello  a String observation (read_line, read_file, getenv, arg)
 //! B1:1      a Bool observation (file_exists)
 //! O0:       an output boundary (print, println)
+//! N…:       a network event with its request, result and event digest
 //! ```
 //!
 //! The length prefix makes any payload round-trip, newlines and `:` included, so
@@ -25,6 +26,7 @@ const TAG_INT: char = 'I';
 const TAG_STR: char = 'S';
 const TAG_BOOL: char = 'B';
 const TAG_OUT: char = 'O';
+const TAG_NET: char = 'N';
 const DELIM: char = ':';
 
 /// A malformed `.replay` frame, located by its character offset.
@@ -48,6 +50,7 @@ fn tag_payload(o: &Obs) -> (char, String) {
         Obs::Int(n) => (TAG_INT, n.to_string()),
         Obs::Str(s) => (TAG_STR, s.clone()),
         Obs::Bool(b) => (TAG_BOOL, if *b { "1" } else { "0" }.to_string()),
+        Obs::Net(s) => (TAG_NET, s.clone()),
         Obs::Out => (TAG_OUT, String::new()),
     }
 }
@@ -121,6 +124,7 @@ fn decode_one(tag: char, payload: &str) -> Result<Obs, TraceError> {
             .map_err(|_| TraceError::BadInt(payload.to_string())),
         TAG_BOOL => Ok(Obs::Bool(payload == "1")),
         TAG_OUT => Ok(Obs::Out),
+        TAG_NET => Ok(Obs::Net(payload.to_string())),
         TAG_STR => Ok(Obs::Str(payload.to_string())),
         other => Err(TraceError::UnknownTag(other)),
     }

@@ -8,6 +8,7 @@
 
 use std::fmt::Write;
 
+use super::property::Property;
 use super::runner::{Outcome, OutcomeKind};
 use super::Failure;
 
@@ -91,7 +92,11 @@ pub(crate) fn test_failed_structured(id: &str, failure: &Failure) -> String {
     append_opt(&mut s, "expected", failure.expected.as_deref());
     append_opt(&mut s, "actual", failure.actual.as_deref());
     append_opt(&mut s, "diff", failure.diff.as_deref());
-    if !failure.context.is_empty() {
+    if let Some(property) = Property::decode(&failure.context) {
+        if let Ok(json) = serde_json::to_string(&property) {
+            let _ = write!(s, ",\"property\":{json}");
+        }
+    } else if !failure.context.is_empty() {
         let items = failure
             .context
             .iter()

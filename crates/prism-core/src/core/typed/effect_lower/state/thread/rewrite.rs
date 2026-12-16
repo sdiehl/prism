@@ -191,7 +191,7 @@ impl Threader<'_> {
         param: &CoreType,
         body: &EffRow,
     ) -> Result<Option<(CoreType, Receiver)>, String> {
-        if !self.plan.widen || thunk_row(param).is_none() {
+        if thunk_row(param).is_none() {
             return Ok(None);
         }
         let carried = carrier_ops(param, self.plan, self.env);
@@ -971,9 +971,6 @@ impl Threader<'_> {
         loc: &Loc,
         evs: &BTreeMap<Sym, Sym>,
     ) -> Option<TypedValue> {
-        if !self.plan.widen {
-            return Some(self.retyped.rebuild_through(v));
-        }
         let stored = |this: &mut Self, fields: &[TypedValue]| {
             fields
                 .iter()
@@ -1174,7 +1171,7 @@ impl Threader<'_> {
     ) -> Option<(TypedPattern, R)> {
         let mut saved = Vec::new();
         let mut p = p.clone();
-        if self.plan.widen {
+        {
             self.widen_pattern(&mut p);
             let mut shadow = |this: &mut Self, b: &TypedBinder| {
                 saved.push((b.name(), this.retyped.remove(b.name())));
@@ -1261,9 +1258,6 @@ impl Threader<'_> {
 
     /// A scrutinee read at whatever type its binder now has.
     pub(in super::super) fn scrutinee(&self, v: &TypedValue) -> TypedValue {
-        if !self.plan.widen {
-            return v.clone();
-        }
         self.retyped.rebuild_through(v)
     }
 
@@ -1446,7 +1440,7 @@ impl Threader<'_> {
             // is the take slice. A `do` would be an operation the threading
             // missed.
             TypedCompKind::Handle { .. } => {
-                let judged = match judge_handle(c, self.latent, self.plan.widen, self.plan.reify) {
+                let judged = match judge_handle(c, self.latent) {
                     Ok(judged) => judged,
                     Err(why) => return self.bail(why),
                 };
@@ -1764,8 +1758,7 @@ impl Threader<'_> {
         ev: &TypedBinder,
         instantiation: &[CoreInstantiation],
         args: Vec<TypedValue>,
-        st: &TypedBinder,
-        paired: bool,
+        result: Option<CoreType>,
     ) -> Option<TypedComp> {
         let CoreType::Thunk(thunk) = ev.ty() else {
             return None;
@@ -1784,50 +1777,16 @@ impl Threader<'_> {
         } else {
             instantiation.to_vec()
         };
-        // An unpaired clause answers with the accumulator it was handed, which
-        // is what the threading names it by. A paired one answers with the pair
-        // its own signature declares, read from that signature at this site's
-        // instantiation rather than rebuilt here.
-        let result = if paired {
-            let applied = if clause.quantifiers().is_empty() {
-                clause.as_ref().clone()
-            } else {
-                instantiate_fn(clause, &instantiation).ok()?
-            };
-            applied.body().result().clone()
-        } else {
-            st.ty().clone()
-        };
-        Some(TypedComp::new(
-            CompSig::new(result, clause.body().effects().clone()),
-            TypedCompKind::App {
-                callee: Box::new(force),
-                instantiation,
-                args,
-            },
-        ))
-    }
-
-    /// [`Self::apply_clause`] where the caller already knows what the clause
-    /// answers: a stopping arm's is the payload its fold stops with, which the
-    /// scope names rather than reads back off the accumulator.
-    pub(super) fn apply_clause_at(
-        ev: &TypedBinder,
-        instantiation: &[CoreInstantiation],
-        args: Vec<TypedValue>,
-        result: CoreType,
-    ) -> Option<TypedComp> {
-        let CoreType::Thunk(thunk) = ev.ty() else {
-            return None;
-        };
-        let force = TypedComp::new(thunk.as_ref().clone(), TypedCompKind::Force(binder_var(ev)));
-        let CoreType::Function(clause) = thunk.result() else {
-            return None;
-        };
-        let instantiation = if clause.quantifiers().is_empty() {
-            Vec::new()
-        } else {
-            instantiation.to_vec()
+        // A stopping arm supplies its payload, an ordinary arm its
+        // accumulator. A paired arm declares its own instantiated result.
+        let result = match result {
+            Some(known) => known,
+            None if clause.quantifiers().is_empty() => clause.body().result().clone(),
+            None => instantiate_fn(clause, &instantiation)
+                .ok()?
+                .body()
+                .result()
+                .clone(),
         };
         Some(TypedComp::new(
             CompSig::new(result, clause.body().effects().clone()),

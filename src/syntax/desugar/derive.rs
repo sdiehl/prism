@@ -21,6 +21,7 @@ use crate::syntax::ast::{
     Arm, BigInt, BinOp, Constraint, Ctor, CtorShape, DataDecl, Decl, Expr, Fip, InstanceDecl,
     IntLit, Param, PathOp, PathStep, Pattern, Program, Row, Suffix, Total, Ty, S,
 };
+use crate::types::properties::PORTABLE_DERIVE;
 use crate::types::{
     ARBITRARY_CLASS, CONS, EQ_CLASS, FROM_JSON_CLASS, HASH_CLASS, IDENTIFIABLE,
     IDENTIFIABLE_BUNDLE, LENS, LIST, NIL, NONE, OPTION, ORD_CLASS, PLATE_CLASS, SERIALIZE_CLASS,
@@ -154,6 +155,9 @@ pub(super) fn derive_instances(
     for d in &prog.types {
         let derives = expand_derives(&d.deriving);
         for (class, cspan) in &derives {
+            if class == PORTABLE_DERIVE {
+                continue;
+            }
             // Lens is not a class: it synthesizes plain `<f>_of` / `with_<f>`
             // accessors, so it bypasses the class-existence and instance paths.
             if class == LENS {
@@ -1243,21 +1247,45 @@ fn ty_mentions(t: &Ty, name: &str) -> bool {
     }
 }
 
+const MIN_GENERATOR_SIZE: usize = 0;
+
+fn size_exhausted(z: Span) -> S<Expr> {
+    sp(
+        Expr::Bin(
+            BinOp::Le,
+            Box::new(evar("size", z)),
+            Box::new(eint(MIN_GENERATOR_SIZE, z)),
+        ),
+        z,
+    )
+}
+
 // One constructor's generator, built from the property-test combinators so all
 // recursion is suspended inside `Gen` closures. A recursive `arbitrary` on a
 // direct effectful path breaks effect reconciliation, so the derivation never
 // self-calls in the method body; instead it composes `Gen` values that the
-// runner forces, drawing each field a size smaller (`gen_resize(size - 1, ..)`)
-// so the spine shrinks toward a base constructor.
+// runner forces. Even a base constructor can contain a product whose
+// fields draw lengths in [0, size]. A negative size gives them an empty range.
 fn ctor_gen(c: &Ctor, lib: &impl Fn(&str) -> String, z: Span) -> S<Expr> {
     let size_m1 = sp(
         Expr::Bin(BinOp::Sub, Box::new(evar("size", z)), Box::new(eint(1, z))),
         z,
     );
+    let child_size = sp(
+        Expr::If(
+            Box::new(size_exhausted(z)),
+            Box::new(eint(MIN_GENERATOR_SIZE, z)),
+            Box::new(size_m1),
+        ),
+        z,
+    );
     let field = || {
         call(
             evar(&lib(QC_GEN_RESIZE), z),
-            vec![size_m1.clone(), call(evar(&lib(QC_ARB_GEN), z), vec![], z)],
+            vec![
+                child_size.clone(),
+                call(evar(&lib(QC_ARB_GEN), z), vec![], z),
+            ],
             z,
         )
     };
@@ -1316,13 +1344,9 @@ fn derive_arbitrary(d: &DataDecl, class: &str, lib: &impl Fn(&str) -> String) ->
         choose_gen(&all, lib, z)
     } else {
         let base_set = if base.is_empty() { all.clone() } else { base };
-        let guard = sp(
-            Expr::Bin(BinOp::Le, Box::new(evar("size", z)), Box::new(eint(0, z))),
-            z,
-        );
         sp(
             Expr::If(
-                Box::new(guard),
+                Box::new(size_exhausted(z)),
                 Box::new(choose_gen(&base_set, lib, z)),
                 Box::new(choose_gen(&all, lib, z)),
             ),
