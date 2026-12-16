@@ -5,6 +5,7 @@
 //! target implements. The backend-neutral lowering walker writes into a `Buf`
 //! through an `Isa` and never names a concrete target instruction.
 
+use prism_core::core::simd::Lane as Elements;
 use std::collections::BTreeSet;
 use std::fmt::Write;
 
@@ -192,6 +193,10 @@ impl FloatIntrinsic {
 /// Semantic lowering remains in Prism; implementations only render the target's
 /// primitive instructions and control-flow operations.
 pub trait Isa {
+    fn wide(&self) -> Option<&dyn WideIsa> {
+        None
+    }
+
     fn const_int(&self, b: &mut Buf, n: i64) -> String;
     fn const_float(&self, b: &mut Buf, f: f64) -> String;
     fn fresh_zero(&self, b: &mut Buf) -> String;
@@ -245,4 +250,68 @@ pub trait Isa {
     // verify. `seen` tracks what has been declared.
     fn declare(&self, out: &mut String, seen: &mut BTreeSet<String>, sym: &str, arity: usize);
     fn str_global(&self, out: &mut String, idx: usize, s: &str);
+}
+
+/// Physical register classes on an internal direct call. Product fields
+/// are individual arguments and a single aggregate result at return.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Lane {
+    Word,
+    Vector,
+    Fields(usize),
+}
+
+pub(crate) const AGGREGATE_ABI: bool = cfg!(any(target_arch = "aarch64", target_arch = "x86_64"));
+pub(crate) const VECTOR_WORDS: usize = 2;
+
+impl Lane {
+    pub(crate) const fn words(self) -> usize {
+        match self {
+            Self::Word => 1,
+            Self::Vector => VECTOR_WORDS,
+            Self::Fields(n) => n,
+        }
+    }
+}
+
+/// One lane-wise operation. Ordered comparisons select the right operand
+/// on ties and unordered inputs, including signed zero and NaNs.
+#[derive(Clone, Copy, Debug)]
+pub enum VectorOp {
+    Add,
+    Sub,
+    And,
+    Or,
+    Xor,
+    FAdd,
+    FSub,
+    FMul,
+    SelectLt,
+    SelectGt,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub enum Convert32 {
+    NarrowFloat,
+    WidenFloat,
+    SignExtend,
+}
+
+/// Optional native aggregate instructions. The shared emitter selects
+/// positions, field order and ownership before requesting any instruction.
+pub trait WideIsa {
+    fn vector_binary(
+        &self,
+        b: &mut Buf,
+        op: VectorOp,
+        elements: Elements,
+        x: &str,
+        y: &str,
+    ) -> String;
+    fn convert32(&self, b: &mut Buf, op: Convert32, x: &str) -> String;
+    fn define(&self, name: &str, params: &[(String, Lane)], result: Lane) -> String;
+    fn invoke(&self, b: &mut Buf, dst: &str, name: &str, args: &[(String, Lane)], result: Lane);
+    fn finish(&self, b: &mut Buf, value: &str, result: Lane);
+    fn pack(&self, b: &mut Buf, values: &[String], lane: Lane) -> String;
+    fn unpack(&self, b: &mut Buf, value: &str, lane: Lane) -> Vec<String>;
 }

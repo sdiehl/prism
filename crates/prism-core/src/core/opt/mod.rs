@@ -23,6 +23,7 @@ use prism_syntax::ast::{Core as CorePhase, Program};
 use prism_syntax::error::suggest;
 
 mod lint;
+pub mod validate;
 
 const PASS_FINGERPRINT_SCHEMA: &[u8] = b"prism-core-pass-fingerprint-v1";
 

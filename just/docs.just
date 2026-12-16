@@ -3,7 +3,7 @@
 wasm:
     cargo rustc --lib --crate-type cdylib --target wasm32-unknown-unknown --profile wasm-release --no-default-features --features wasm
     wasm-bindgen target/wasm32-unknown-unknown/wasm-release/prism.wasm --target web --out-dir web/pkg --out-name prism
-    cp web/pkg/prism.js web/pkg/prism_bg.wasm docs/src/pkg/
+    node docs/scripts/sync-runner.mjs
 
 # Regenerate embedded playground examples.
 [group('web')]
@@ -109,9 +109,15 @@ docs-core:
     cargo build --release
     PRISM_BIN=target/release/prism bash docs/scripts/gen-core.sh
 
+# Regenerate the prepared prelude, the standard-library fingerprint table the binary embeds.
+[group('generated artifacts')]
+prelude: build-release
+    PRISM_PREPARED_PRELUDE=0 PRISM_COMPILER_CACHE=0 target/release/prism dump prepared-prelude lib/prelude.pr > target/prepared_prelude.tsv
+    mv target/prepared_prelude.tsv src/driver/prepared_prelude.tsv
+
 # Regenerate every content-addressed standard-library artifact.
 [group('generated artifacts')]
-hash: docs-gen
+hash: docs-gen prelude
     INSTA_UPDATE=always cargo test --test snapshots shape_digests
 
 # Check every committed generated artifact for drift.

@@ -14,11 +14,14 @@
 //!   value. Classification looks through [`peel`]; every rewrite that consumes
 //!   a fact carries the original value forward unchanged, so a
 //!   `Reinterpret`/`LoweredRepr`/`NewtypeRepr` wrapper is never lost.
-//! - An entry dies with its scope: [`FactEnv::narrow`] removes entries a
+//! - An entry dies with its scope: [`FactEnv::narrow`] invalidates entries a
 //!   binder shadows and entries whose value mentions a shadowed name, so no
 //!   fact survives into a region where inlining it would capture.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
+use std::sync::Arc;
+
+use imbl::OrdMap;
 
 use prism_common::sym::Sym;
 
@@ -108,11 +111,23 @@ pub(crate) fn discriminable(value: &TypedValue) -> bool {
     )
 }
 
-/// The binder-to-fact environment for one scope region.
+// The shared map copies only the search path on scope entry. Record the
+// dependencies once, then check shadowing only for facts actually queried.
+// Scopes on a single path have strictly increasing depths. Siblings never
+// share updates, so they can safely use the same depth.
+#[derive(Debug)]
+struct Scoped<T> {
+    value: T,
+    depth: usize,
+    dependencies: BTreeSet<Sym>,
+}
+
 #[derive(Clone, Debug, Default)]
 pub(crate) struct FactEnv {
-    entries: BTreeMap<Sym, (FactKind, TypedValue)>,
-    refinements: BTreeMap<Sym, RefinedCtor>,
+    depth: usize,
+    shadowed: OrdMap<Sym, usize>,
+    entries: OrdMap<Sym, Arc<Scoped<(FactKind, TypedValue)>>>,
+    refinements: OrdMap<Sym, Arc<Scoped<RefinedCtor>>>,
 }
 
 impl FactEnv {
@@ -120,64 +135,65 @@ impl FactEnv {
         Self::default()
     }
 
-    /// Record what `name` holds, if the value classifies as a fact. A value
-    /// that proves nothing leaves no entry.
+    fn visible<'a, T>(&self, entry: &'a Scoped<T>) -> Option<&'a T> {
+        entry
+            .dependencies
+            .iter()
+            .all(|name| {
+                self.shadowed
+                    .get(name)
+                    .is_none_or(|depth| *depth <= entry.depth)
+            })
+            .then_some(&entry.value)
+    }
+
     pub(crate) fn bind(&mut self, name: Sym, value: &TypedValue) {
         if let Some(kind) = classify(value) {
-            self.entries.insert(name, (kind, value.clone()));
+            self.entries.insert(
+                name,
+                Arc::new(Scoped {
+                    value: (kind, value.clone()),
+                    dependencies: free_value_vars(value),
+                    depth: self.depth,
+                }),
+            );
         }
     }
 
-    /// The fact retained for `name`, if any.
     pub(crate) fn fact(&self, name: Sym) -> Option<Fact<'_>> {
-        self.entries
-            .get(&name)
-            .map(|(kind, value)| Fact { kind: *kind, value })
+        let (kind, value) = self.visible(self.entries.get(&name)?)?;
+        Some(Fact { kind: *kind, value })
     }
 
-    /// Record that `name` is proven to be the given constructor in this
-    /// region.
     pub(crate) fn refine_ctor(&mut self, name: Sym, refined: RefinedCtor) {
-        self.refinements.insert(name, refined);
+        self.refinements.insert(
+            name,
+            Arc::new(Scoped {
+                dependencies: refined
+                    .fields
+                    .iter()
+                    .flatten()
+                    .map(TypedBinder::name)
+                    .collect(),
+                value: refined,
+                depth: self.depth,
+            }),
+        );
     }
 
-    /// The constructor refinement proven for `name` in this region, if any.
     pub(crate) fn refinement(&self, name: Sym) -> Option<&RefinedCtor> {
-        self.refinements.get(&name)
+        self.visible(self.refinements.get(&name)?)
     }
 
-    /// The environment with every entry `binders` invalidates removed: those
-    /// whose key a binder shadows, and those whose value (or, for a
-    /// refinement, whose recorded field binders) mentions a shadowed name
-    /// (inlining which would capture).
     pub(crate) fn narrow(&self, binders: &[Sym]) -> Self {
-        if binders.is_empty() {
-            return self.clone();
+        let mut local = self.clone();
+        local.depth += 1;
+        for name in binders {
+            local.entries.remove(name);
+            local.refinements.remove(name);
+            local.shadowed.insert(*name, local.depth);
         }
-        let shadowed: BTreeSet<Sym> = binders.iter().copied().collect();
-        Self {
-            entries: self
-                .entries
-                .iter()
-                .filter(|(name, (_, value))| {
-                    !shadowed.contains(name) && free_value_vars(value).is_disjoint(&shadowed)
-                })
-                .map(|(name, entry)| (*name, entry.clone()))
-                .collect(),
-            refinements: self
-                .refinements
-                .iter()
-                .filter(|(name, refined)| {
-                    !shadowed.contains(name)
-                        && refined
-                            .fields
-                            .iter()
-                            .flatten()
-                            .all(|binder| !shadowed.contains(&binder.name()))
-                })
-                .map(|(name, refined)| (*name, refined.clone()))
-                .collect(),
-        }
+        local
     }
 
     /// Resolve a scrutinee to a value whose head shape is known, through at

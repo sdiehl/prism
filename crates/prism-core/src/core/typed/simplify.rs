@@ -21,7 +21,7 @@
 use std::collections::BTreeSet;
 
 use crate::core::builtins::Builtin;
-use crate::core::CoreOp;
+use crate::core::{fv, CoreOp};
 use crate::types::ty::EffRow;
 use prism_common::sym::Sym;
 use prism_syntax::error::TypedCoreSimplifyFailure;
@@ -622,8 +622,21 @@ impl Rewrite for Simplifier {
         self.descend_value(v, env)
     }
 
-    #[allow(clippy::too_many_lines)]
     fn comp(&mut self, comp: &TypedComp, env: &Env) -> TypedComp {
+        self.with_suffix(comp, env, &mut None)
+    }
+}
+
+impl Simplifier {
+    // Only a chain of retained binds can propagate the rewritten suffix's
+    // free names. Branches and replacements start their own lazy scan.
+    #[allow(clippy::too_many_lines)]
+    fn with_suffix(
+        &mut self,
+        comp: &TypedComp,
+        env: &Env,
+        suffix: &mut Option<fv::Set>,
+    ) -> TypedComp {
         // Bind spines recurse per node ahead of the shared descent; grow
         // stack segments inside the recursion, same discipline as
         // `descend_comp`.
@@ -634,9 +647,10 @@ impl Rewrite for Simplifier {
                 if let TypedCompKind::Return(v) = &rhs2.kind {
                     benv.bind(x.name, v);
                 }
-                let body2 = self.comp(body, &benv);
+                let body2 = self.with_suffix(body, &benv, suffix);
                 if let Some(sequence) = case_of_sequence(x, &rhs2, &body2) {
                     self.ticks += 1;
+                    *suffix = None;
                     return sequence;
                 }
                 // Case-of-case (terminating-by-construction): when `rhs` is a
@@ -645,6 +659,7 @@ impl Rewrite for Simplifier {
                 // the spot.
                 if let Some(coc) = case_of_case(x, &rhs2, &body2) {
                     self.ticks += 1;
+                    *suffix = None;
                     return coc;
                 }
                 // Used-once-thunk inlining (canonical immediate-force shape):
@@ -663,6 +678,7 @@ impl Rewrite for Simplifier {
                             );
                             if forces_x && !free_comp_vars(rest).contains(&x.name) {
                                 self.ticks += 1;
+                                *suffix = None;
                                 return TypedComp::new(
                                     body2.sig.clone(),
                                     TypedCompKind::Bind(c.clone(), y.clone(), rest.clone()),
@@ -672,11 +688,16 @@ impl Rewrite for Simplifier {
                     }
                 }
                 if matches!(rhs2.kind, TypedCompKind::Return(_))
-                    && !free_comp_vars(&body2).contains(&x.name)
+                    && !suffix
+                        .get_or_insert_with(|| free_comp_vars(&body2))
+                        .contains(&x.name)
                 {
                     self.ticks += 1; // dead-let
                     body2
                 } else {
+                    if let Some(free) = suffix {
+                        fv::prepend_bind(free, x.name, free_comp_vars(&rhs2));
+                    }
                     TypedComp::new(
                         comp.sig.clone(),
                         TypedCompKind::Bind(Box::new(rhs2), x.clone(), Box::new(body2)),
@@ -1581,6 +1602,30 @@ mod tests {
 
     // A shadowing inner binder of the same name invalidates the outer env
     // entry rather than being satisfied by it.
+    #[test]
+    fn shadowing_only_invalidates_dependent_facts_in_that_branch() {
+        let x = sym("x");
+        let y = sym("y");
+        let mut parent = Env::new();
+        parent.bind(y, &var("x", source(Type::Int)));
+        parent.refine_ctor(
+            sym("v"),
+            RefinedCtor {
+                name: sym("Some"),
+                fields: vec![Some(TypedBinder::new(x, source(Type::Int)))],
+            },
+        );
+        let mut child = parent.narrow(&[x]);
+        assert!(child.fact(y).is_none());
+        assert!(child.refinement(sym("v")).is_none());
+        child.bind(y, &var("x", source(Type::Int)));
+        assert!(child.fact(y).is_some());
+        assert!(child.narrow(&[x]).fact(y).is_none());
+        let sibling = parent.narrow(&[sym("z")]);
+        assert!(sibling.fact(y).is_some());
+        assert!(sibling.refinement(sym("v")).is_some());
+    }
+
     #[test]
     fn shadowing_binder_narrows_the_outer_env_entry() {
         let env = VerifyEnv::new();

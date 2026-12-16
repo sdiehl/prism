@@ -1,6 +1,7 @@
 import { createElement, Github, Play } from "lucide";
 import init, { core_ir, diagnostics, dump, dump_hir, fmt, tokens } from "../pkg/prism.js";
 import { exampleMeta, examples } from "./examples.js";
+import { createRunner } from "./runner.js";
 import "./styles.css";
 
 interface Diag {
@@ -323,31 +324,24 @@ function onEdit(): void {
   timer = window.setTimeout(recheck, 140);
 }
 
-// Run executes in a Web Worker so a runaway program can be terminated. If it
-// does not answer within the budget, the worker is killed and replaced.
-const HALT_MS = 5000;
-let worker = makeWorker();
-let runTimer = 0;
-function makeWorker(): Worker {
-  return new Worker(new URL("./worker.ts", import.meta.url), { type: "module" });
-}
+let warm = false;
+const submit = createRunner(
+  () => new Worker(new URL("./worker.ts", import.meta.url), { type: "module" }),
+  () => {
+    warm = true;
+    if (ready && out.textContent === WARMING) out.textContent = "Ready.";
+  },
+  (text) => {
+    runBtn.disabled = false;
+    show(text);
+  },
+);
+const WARMING = "Warming interpreter...";
 function runProgram(): void {
-  if (!ready) return;
+  if (!ready || !submit(src.value)) return;
   out.textContent = "Running...";
   out.className = "out dim";
   runBtn.disabled = true;
-  worker.onmessage = (e: MessageEvent<string>) => {
-    window.clearTimeout(runTimer);
-    runBtn.disabled = false;
-    show(e.data);
-  };
-  runTimer = window.setTimeout(() => {
-    worker.terminate();
-    worker = makeWorker();
-    runBtn.disabled = false;
-    show(`error: execution halted after ${HALT_MS / 1000}s (possible infinite loop)`);
-  }, HALT_MS);
-  worker.postMessage(src.value);
 }
 
 const names = exampleMeta.map((example) => example.id);
@@ -401,7 +395,7 @@ sel.onchange = () => {
 
 init().then(() => {
   ready = true;
-  out.textContent = "Ready.";
+  if (!out.classList.contains("err")) out.textContent = warm ? "Ready." : WARMING;
   runBtn.disabled = false;
   fmtBtn.disabled = false;
   dumpBtn.disabled = false;

@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.28.0 - Orchid
+
+- `--verify-opt` checks supported rewrites for changes to results, string operations, callback order, recursion, effects and traps.
+- Direct native calls can pass unboxed products and SIMD vectors without allocating wrapper cells.
+- `Data.FlatArray` can load and store pairs of floats or integers as SIMD vectors.
+- Long sequences of operations under effect handlers compile faster.
+- Independent library handlers keep their effect rows and cleanup behavior when combined.
+- Cold builds reuse the standard library fingerprint instead of recomputing it.
+- Long `let` chains and polymorphic calls typecheck faster with bounded stack use.
+- `tier-explain` and `effect-plan` prepare Core only once per report.
+- Differential tests check masked state, multiple resumptions and cleanup order.
+- The playground and docs warm the interpreter and keep a spare for timeouts.
+
 ## 0.27.0 - Violet
 
 - TCP fibers can wait for socket readiness while other fibers keep running.

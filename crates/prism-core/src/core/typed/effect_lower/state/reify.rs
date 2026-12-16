@@ -17,6 +17,8 @@
 //! and the driver that reads it. The functions a reified operation reaches
 //! form an island: inside it every body is cells, outside it nothing changes.
 
+pub(super) mod analysis;
+
 use prism_common::fresh::Fresh;
 use prism_common::sym::Sym;
 use prism_syntax::names;
@@ -86,13 +88,7 @@ pub(super) struct Reifier<'a> {
     pub(super) env: &'a VerifyEnv,
     /// The operation numbering `EOp` cells carry.
     pub(super) ids: &'a OpIds,
-    /// Which thunk parameters carry which operations, so a parameter typed
-    /// over a bare row variable is still known to answer with cells.
-    pub(super) flow: &'a ThunkFlow,
-    /// Which parameters a driver in their function forces: a driver reads
-    /// cells, so such a parameter is cells at every caller, whatever it
-    /// performs.
-    pub(super) driven: &'a BTreeMap<Sym, BTreeSet<usize>>,
+    pub(super) sites: &'a analysis::DriverSites,
     /// Every function's signature as the program declared it: what a call
     /// site's arguments are asked to fit, once its carrying positions are
     /// retyped.
@@ -253,17 +249,13 @@ impl Reifier<'_> {
     /// That callee forces the parameter as its type says, plain, and the
     /// caller settles the thunk before handing it over.
     pub(super) fn carries(&self, callee: Sym, position: usize) -> bool {
-        (self
-            .flow
-            .param
-            .get(&callee)
-            .and_then(|params| params.get(position))
-            .is_some_and(|sig| sig.iter().any(|m| self.reified.contains(&m.id)))
-            && !self.reads_plain(callee, position))
-            || self
+        self.sites.may_carry(callee, position)
+            && (self
+                .sites
                 .driven
                 .get(&callee)
                 .is_some_and(|positions| positions.contains(&position))
+                || !self.reads_plain(callee, position))
     }
 
     /// Whether a row reifies as `owner` reads it: it spells a reified
@@ -2040,20 +2032,12 @@ fn driver(
             args: hands(&resumed),
         },
     );
-    let resume_lambda = lam(
-        vec![resume_value],
-        TypedComp::new(
-            redrive.sig().clone(),
-            TypedCompKind::Bind(
-                Box::new(applied.clone()),
-                resumed.clone(),
-                Box::new(redrive.clone()),
-            ),
-        ),
-    );
-    let resume = TypedValue::new(
-        CoreType::Thunk(Box::new(resume_lambda.sig().clone())),
-        TypedValueKind::Thunk(Box::new(resume_lambda)),
+    let resume = queue_resume(
+        resume_value.clone(),
+        applied.clone(),
+        resumed.clone(),
+        redrive.clone(),
+        redrive.sig().clone(),
     );
 
     // The callable convention is decided by the type: a resumption whose
@@ -2087,9 +2071,15 @@ fn driver(
         .map_or_else(|| argument.clone(), |p| p.carried.clone());
 
     let cells_resume = if reifying {
-        let Some(lambda) =
-            cell_answering_resume(&result, &ambient, &clause_row, applied, resumed, &redrive)
-        else {
+        let Some(lambda) = cell_answering_resume(
+            &result,
+            &ambient,
+            &clause_row,
+            resume_value,
+            applied,
+            resumed,
+            &redrive,
+        ) else {
             return reifier.refuse("a resumption answer no word carries");
         };
         Some(lambda)
@@ -2263,6 +2253,7 @@ fn cell_answering_resume(
     result: &CoreType,
     ambient: &EffRow,
     row: &EffRow,
+    parameter: TypedBinder,
     applied: TypedComp,
     resumed: TypedBinder,
     redrive: &TypedComp,
@@ -2277,17 +2268,30 @@ fn cell_answering_resume(
             Box::new(abi::epure(word, row.clone())),
         ),
     );
+    let sig = answered.sig().clone();
+    Some(queue_resume(parameter, applied, resumed, answered, sig))
+}
+
+/// Every resume applies the captured queue before re-entering the driver.
+/// The declared signature can admit a wider row than the driver uses.
+fn queue_resume(
+    parameter: TypedBinder,
+    applied: TypedComp,
+    resumed: TypedBinder,
+    answer: TypedComp,
+    sig: CompSig,
+) -> TypedValue {
     let lambda = lam(
-        vec![TypedBinder::new(Sym::from(names::RESUME_VAL), abi::word())],
+        vec![parameter],
         TypedComp::new(
-            answered.sig().clone(),
-            TypedCompKind::Bind(Box::new(applied), resumed, Box::new(answered)),
+            sig,
+            TypedCompKind::Bind(Box::new(applied), resumed, Box::new(answer)),
         ),
     );
-    Some(TypedValue::new(
+    TypedValue::new(
         CoreType::Thunk(Box::new(lambda.sig().clone())),
         TypedValueKind::Thunk(Box::new(lambda)),
-    ))
+    )
 }
 
 /// A cell read as the value inside it, where no operation cell can arrive:
@@ -2389,14 +2393,12 @@ fn spelled_resume(
             args,
         },
     );
-    let body = TypedComp::new(
+    Some(queue_resume(
+        answer,
+        applied,
+        resumed,
+        redrive,
         fun.body().clone(),
-        TypedCompKind::Bind(Box::new(applied), resumed, Box::new(redrive)),
-    );
-    let lambda = lam(vec![answer], body);
-    Some(TypedValue::new(
-        CoreType::Thunk(Box::new(lambda.sig().clone())),
-        TypedValueKind::Thunk(Box::new(lambda)),
     ))
 }
 
@@ -2715,289 +2717,6 @@ fn describe(value: &TypedValue) -> String {
     match &peel(value).kind {
         TypedValueKind::Var { name, .. } => format!("{} : {}", name.as_str(), value.ty()),
         _ => format!("<{}>", value.ty()),
-    }
-}
-
-/// Whether a driver stands in `f`: a handle whose clauses answer a reified
-/// operation.
-pub(super) fn hosts_driver(f: &TypedCoreFn, reified: &BTreeSet<Sym>) -> bool {
-    installs_handler_for(f, reified)
-}
-
-/// Direct callbacks share the enclosing ambient. A lambda that answers
-/// with cells runs at the island row instead, so building it (for example
-/// as a dictionary method) must not charge its caller for the cell driver.
-pub(super) fn calls_any(f: &TypedCoreFn, callees: &BTreeSet<Sym>, effects: &BTreeSet<Sym>) -> bool {
-    let mut pending = vec![f.body()];
-    while let Some(comp) = pending.pop() {
-        if matches!(comp.kind(), TypedCompKind::Lam(..))
-            && Reifier::thunk_body_row(comp.sig())
-                .labels()
-                .into_iter()
-                .any(|label| effects.contains(&label.name))
-        {
-            continue;
-        }
-        if let TypedCompKind::Call { callee, .. } = comp.kind() {
-            if callees.contains(callee) {
-                return true;
-            }
-        }
-        walk::each_subterm(comp, &mut |child| pending.push(child));
-    }
-    false
-}
-
-/// Whether some handle in `f` names one of `ops`.
-pub(super) fn installs_handler_for(f: &TypedCoreFn, ops: &BTreeSet<Sym>) -> bool {
-    let mut pending = vec![f.body()];
-    while let Some(comp) = pending.pop() {
-        if let TypedCompKind::Handle { ops: arms, .. } = comp.kind() {
-            if arms.arms().iter().any(|arm| ops.contains(&arm.name())) {
-                return true;
-            }
-        }
-        walk::each_subterm(comp, &mut |child| pending.push(child));
-    }
-    false
-}
-
-/// The row quantifiers of each function some call instantiates at a row a
-/// reified effect reaches: one naming such an effect, or one tailed by a
-/// reifying quantifier of the caller, less the effects the callee's own
-/// drivers consume on that quantifier where that consumption is bounded
-/// (see [`consumed_on_quantifiers`]). A value typed over such a quantifier
-/// is cells whatever its declaration spells, since the declaration is read
-/// at every instantiation.
-pub(super) fn reifying_quantifiers(
-    fns: &[TypedCoreFn],
-    reified: &BTreeSet<Sym>,
-    env: &VerifyEnv,
-) -> BTreeMap<Sym, BTreeSet<Sym>> {
-    let effects = reified_effects(reified, env);
-    let quantifiers: BTreeMap<Sym, &[CoreQuantifier]> = fns
-        .iter()
-        .map(|f| (f.name(), f.sig().quantifiers()))
-        .collect();
-    let consumed: BTreeMap<Sym, BTreeMap<Sym, BTreeSet<Sym>>> = fns
-        .iter()
-        .map(|f| (f.name(), consumed_on_quantifiers(f, env)))
-        .collect();
-    let mut reaching: BTreeMap<Sym, BTreeMap<Sym, BTreeSet<Sym>>> = BTreeMap::new();
-    loop {
-        let mut changed = false;
-        for caller in fns {
-            let mut pending = vec![caller.body()];
-            while let Some(comp) = pending.pop() {
-                if let TypedCompKind::Call {
-                    callee,
-                    instantiation,
-                    ..
-                } = comp.kind()
-                {
-                    let declared = quantifiers.get(callee).copied().unwrap_or_default();
-                    for (quantifier, bound) in declared.iter().zip(instantiation) {
-                        let (CoreQuantifier::Row(quantifier), CoreInstantiation::Row(row)) =
-                            (quantifier, bound)
-                        else {
-                            continue;
-                        };
-                        let mut flowing: BTreeSet<Sym> = row
-                            .labels()
-                            .into_iter()
-                            .map(|label| label.name)
-                            .filter(|name| effects.contains(name))
-                            .collect();
-                        if let EffRow::Var(v) = row.tail() {
-                            if let Some(inherited) =
-                                reaching.get(&caller.name()).and_then(|own| own.get(v))
-                            {
-                                flowing.extend(inherited.iter().copied());
-                            }
-                        }
-                        if let Some(consumed) =
-                            consumed.get(callee).and_then(|own| own.get(quantifier))
-                        {
-                            flowing.retain(|name| !consumed.contains(name));
-                        }
-                        let slot = reaching
-                            .entry(*callee)
-                            .or_default()
-                            .entry(*quantifier)
-                            .or_default();
-                        for name in flowing {
-                            changed |= slot.insert(name);
-                        }
-                    }
-                }
-                walk::each_subterm(comp, &mut |child| pending.push(child));
-            }
-        }
-        if !changed {
-            break;
-        }
-    }
-    reaching
-        .into_iter()
-        .map(|(f, own)| {
-            let own: BTreeSet<Sym> = own
-                .into_iter()
-                .filter(|(_, reaching)| !reaching.is_empty())
-                .map(|(quantifier, _)| quantifier)
-                .collect();
-            (f, own)
-        })
-        .filter(|(_, own)| !own.is_empty())
-        .collect()
-}
-
-/// The effects the reified operations belong to, by name.
-pub(super) fn reified_effects(reified: &BTreeSet<Sym>, env: &VerifyEnv) -> BTreeSet<Sym> {
-    reified
-        .iter()
-        .filter_map(|op| env.operation(*op))
-        .map(|operation| operation.effect().name)
-        .collect()
-}
-
-/// The effects the handles in `f` answer on each of its row quantifiers,
-/// where nothing else `f` reads over the quantifier reaches it from a
-/// caller: a handle whose body row is tailed by the quantifier answers its
-/// clauses' effects out of whatever that quantifier is instantiated at, so
-/// the caller's instantiation need not make the quantifier reifying. That
-/// holds only while every value `f` reads over the quantifier is a parameter
-/// that handle forces, once, inside its own body, and while `f`'s result is
-/// not typed over the quantifier. A parameter read past the handle or beside
-/// it, a forced one read a second time, or one forced by another handle
-/// answering other effects, arrives at the row its caller built it at, cells
-/// where that row names the effect, and reading it as direct code returned a
-/// heap cell as a word; such a handle consumes nothing.
-fn consumed_on_quantifiers(f: &TypedCoreFn, env: &VerifyEnv) -> BTreeMap<Sym, BTreeSet<Sym>> {
-    let params: BTreeSet<Sym> = f.params().iter().map(TypedBinder::name).collect();
-    // A name bound by returning a parameter, or another such name, reads as
-    // that parameter; the bind that introduces it is not a read of it.
-    let mut aliases: BTreeMap<Sym, Sym> = BTreeMap::new();
-    let mut introductions: BTreeMap<Sym, usize> = BTreeMap::new();
-    let mut pending = vec![f.body()];
-    while let Some(comp) = pending.pop() {
-        if let TypedCompKind::Bind(head, binder, _) = comp.kind() {
-            if let TypedCompKind::Return(value) = head.kind() {
-                if let TypedValueKind::Var { name, .. } = &peel(value).kind {
-                    let root = *aliases.get(name).unwrap_or(name);
-                    if params.contains(&root) {
-                        aliases.insert(binder.name(), root);
-                        *introductions.entry(root).or_default() += 1;
-                    }
-                }
-            }
-        }
-        walk::each_subterm(comp, &mut |child| pending.push(child));
-    }
-    let mut uses: BTreeMap<Sym, usize> = BTreeMap::new();
-    walk::each_var(f.body(), &mut |value| {
-        if let TypedValueKind::Var { name, .. } = &value.kind {
-            *uses.entry(*aliases.get(name).unwrap_or(name)).or_default() += 1;
-        }
-    });
-    let reads = |name: Sym| {
-        uses.get(&name).copied().unwrap_or(0) - introductions.get(&name).copied().unwrap_or(0)
-    };
-    let bounded = |quantifier: Sym, forced: &BTreeSet<usize>| {
-        !mentions_row_var(f.sig().body().result(), quantifier)
-            && f.params().iter().enumerate().all(|(i, param)| {
-                !mentions_row_var(param.ty(), quantifier)
-                    || (forced.contains(&i) && reads(param.name()) == 1)
-            })
-    };
-    let mut out: BTreeMap<Sym, BTreeSet<Sym>> = BTreeMap::new();
-    let mut pending = vec![f.body()];
-    while let Some(comp) = pending.pop() {
-        if let TypedCompKind::Handle { body, ops, .. } = comp.kind() {
-            if let EffRow::Var(quantifier) = body.sig().effects().tail() {
-                if bounded(*quantifier, &forced_within(body, f.params())) {
-                    out.entry(*quantifier).or_default().extend(
-                        ops.arms()
-                            .iter()
-                            .filter_map(|arm| env.operation(arm.name()))
-                            .map(|operation| operation.effect().name),
-                    );
-                }
-            }
-        }
-        walk::each_subterm(comp, &mut |child| pending.push(child));
-    }
-    out
-}
-
-/// Whether any row in a type, the rows of the data it names included, is
-/// tailed by the variable.
-fn mentions_row_var(ty: &CoreType, quantifier: Sym) -> bool {
-    let seen = std::cell::Cell::new(false);
-    map_rows_ty(ty, &|row| {
-        if matches!(row.tail(), EffRow::Var(v) if *v == quantifier) {
-            seen.set(true);
-        }
-        row.clone()
-    });
-    seen.get()
-}
-
-/// The positions of the parameters a handle body forces: the body itself,
-/// or the body of a handle nested in it.
-fn forced_within(body: &TypedComp, params: &[TypedBinder]) -> BTreeSet<usize> {
-    let position = |body: &TypedComp| {
-        forced_name(body, &mut BTreeMap::new())
-            .and_then(|name| params.iter().position(|p| p.name() == name))
-    };
-    let mut out: BTreeSet<usize> = position(body).into_iter().collect();
-    let mut pending = vec![body];
-    while let Some(comp) = pending.pop() {
-        if let TypedCompKind::Handle { body, .. } = comp.kind() {
-            out.extend(position(body));
-        }
-        walk::each_subterm(comp, &mut |child| pending.push(child));
-    }
-    out
-}
-
-/// The positions of the parameters a driver in `f` forces: the body of a
-/// handle whose clauses answer a reified operation, followed through the
-/// names it binds by returning a parameter, down to the thunk it forces.
-pub(super) fn driven_params(f: &TypedCoreFn, reified: &BTreeSet<Sym>) -> BTreeSet<usize> {
-    let mut driven = BTreeSet::new();
-    let mut pending = vec![f.body()];
-    while let Some(comp) = pending.pop() {
-        if let TypedCompKind::Handle { body, ops, .. } = comp.kind() {
-            if ops.arms().iter().any(|arm| reified.contains(&arm.name())) {
-                if let Some(name) = forced_name(body, &mut BTreeMap::new()) {
-                    driven.extend(f.params().iter().position(|p| p.name() == name));
-                }
-            }
-        }
-        walk::each_subterm(comp, &mut |child| pending.push(child));
-    }
-    driven
-}
-
-/// The name a handle body forces, through the names it binds by returning
-/// another name.
-fn forced_name(body: &TypedComp, aliases: &mut BTreeMap<Sym, Sym>) -> Option<Sym> {
-    let named = |value: &TypedValue, aliases: &BTreeMap<Sym, Sym>| match &peel(value).kind {
-        TypedValueKind::Var { name, .. } => Some(*aliases.get(name).unwrap_or(name)),
-        _ => None,
-    };
-    match body.kind() {
-        TypedCompKind::Bind(head, binder, tail) => {
-            if let TypedCompKind::Return(value) = head.kind() {
-                if let Some(name) = named(value, aliases) {
-                    aliases.insert(binder.name(), name);
-                }
-            }
-            forced_name(tail, aliases)
-        }
-        TypedCompKind::App { callee, .. } => forced_name(callee, aliases),
-        TypedCompKind::Force(thunk) => named(thunk, aliases),
-        _ => None,
     }
 }
 
@@ -3436,6 +3155,7 @@ impl Rewrite for Resign<'_> {
 
 #[cfg(test)]
 mod tests {
+
     use prism_common::fresh::Fresh;
 
     use super::super::super::fixtures::{int, nullary_thunk};
@@ -3517,13 +3237,14 @@ mod tests {
         let env = env_with(&[(TICK, "Tick", Type::Int)]);
         let cells = BTreeSet::from([Sym::new(TICK)]);
         let ids = OpIds::assign(&cells).expect("one operation");
-        let quantified = reifying_quantifiers(&fns, &cells, &env);
+        let effects = analysis::reified_effects(&cells, &env);
+        let quantified = analysis::reifying_quantifiers(&fns, &effects, &env);
         let own = BTreeSet::from([Sym::new("e")]);
         assert_eq!(quantified.get(&Sym::new("f")), Some(&own));
         let members = BTreeSet::from([Sym::new("f")]);
         let sigs: BTreeMap<Sym, CoreFnSig> =
             fns.iter().map(|f| (f.name(), f.sig().clone())).collect();
-        let driven = BTreeMap::new();
+        let sites = analysis::DriverSites::collect(&fns, &cells, flow);
         let extended = BTreeSet::new();
         let latent = Latent::new();
         let row = EffRow::singleton("Tick");
@@ -3540,8 +3261,7 @@ mod tests {
             members: &members,
             env: &env,
             ids: &ids,
-            flow,
-            driven: &driven,
+            sites: &sites,
             sigs: &sigs,
             extended: &extended,
             latent: &latent,

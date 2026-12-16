@@ -56,7 +56,7 @@ macro_rules! float_ops {
         $variant:ident $name:literal $tag:literal $wire:literal $sig:literal
             $( sym $sym:literal )? ;
     )* ) => {
-        #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+        #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize)]
         pub enum FloatOp { $( $variant, )* }
 
         impl FloatOp {
@@ -327,7 +327,7 @@ enum Flag {
 // `builtin_hash_tags_are_frozen`) because the content hash commits to it.
 macro_rules! builtins {
     (
-        non_enum_surface: [ $( ($ne_name:literal, $ne_arity:literal, $ne_kind:ident) ),* $(,)? ],
+        non_enum_surface: [ $( ($ne_name:expr, $ne_arity:literal, $ne_kind:ident) ),* $(,)? ],
         registry: [ $(
             $variant:ident $name:literal $tag:literal $wire:literal $abi:ident
                 $( surface $arity:literal $kind:ident $sig:literal )?
@@ -342,7 +342,7 @@ macro_rules! builtins {
         /// (`show_i64`/`show_u64`, fixed-width arithmetic). `name()` is the single
         /// string source; the IR, interpreter dispatch, and codegen all key off
         /// the enum so a name can never drift.
-        #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+        #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize)]
         pub enum Builtin { $( $variant, )* }
 
         impl Builtin {
@@ -431,8 +431,8 @@ macro_rules! builtins {
 
 builtins! {
     non_enum_surface: [
-        ("print", 1, Print),
-        ("println", 1, Println),
+        (PRINT, 1, Print),
+        (PRINTLN, 1, Println),
         ("prim_print", 1, Print),
         ("prim_println", 1, Println),
         ("prim_read_int", 0, ReadInt),
@@ -657,6 +657,10 @@ builtins! {
     SimdI32And "simd_iand4" "SimdI32And" 134 RAW surface 2 Str "(I32x4, I32x4) -> I32x4";
     SimdI32Or "simd_ior4" "SimdI32Or" 135 RAW surface 2 Str "(I32x4, I32x4) -> I32x4";
     SimdI32Xor "simd_ixor4" "SimdI32Xor" 136 RAW surface 2 Str "(I32x4, I32x4) -> I32x4";
+    TbufLoad2 "tbuf_load2" "TbufLoad2" 154 IDX1 surface 2 Str "(FloatBuf, Int) -> F64x2";
+    TbufStore2 "tbuf_store2" "TbufStore2" 155 IDX1 surface 3 Str "(FloatBuf, Int, F64x2) -> FloatBuf";
+    IbufLoad2 "ibuf_load2" "IbufLoad2" 156 IDX1 surface 2 Str "(IntBuf, Int) -> I64x2";
+    IbufStore2 "ibuf_store2" "IbufStore2" 157 IDX1 surface 3 Str "(IntBuf, Int, I64x2) -> IntBuf";
     ]
 }
 
@@ -704,6 +708,8 @@ impl Builtin {
             Self::IbufGet => "prism_tbuf_get".into(),
             Self::IbufSet => "prism_tbuf_set".into(),
             Self::IbufBlit => "prism_tbuf_blit".into(),
+            Self::IbufLoad2 => Self::TbufLoad2.sym(),
+            Self::IbufStore2 => Self::TbufStore2.sym(),
             _ => format!("prism_{}", self.name()),
         }
     }
@@ -723,12 +729,15 @@ pub fn builtin(name: &str) -> Option<(usize, BuiltinKind)> {
         .or_else(|| float_surface(name))
 }
 
+pub const PRINT: &str = "print";
+pub const PRINTLN: &str = "println";
+
 /// The surface output builtins (`print`/`println`).
 ///
 /// Their calls route through the interceptable `Output` capability when the
 /// `Replay` machinery is in scope. Lives here, with the rest of the builtin name
 /// knowledge, so the desugarer's world-handler decision does not re-spell them.
-pub const OUTPUT_BUILTINS: &[&str] = &["print", "println"];
+pub const OUTPUT_BUILTINS: &[&str] = &[PRINT, PRINTLN];
 
 #[cfg(test)]
 mod tag_tests {
@@ -958,6 +967,10 @@ mod tag_tests {
                 (Builtin::SimdI32And, "SimdI32And"),
                 (Builtin::SimdI32Or, "SimdI32Or"),
                 (Builtin::SimdI32Xor, "SimdI32Xor"),
+                (Builtin::TbufLoad2, "TbufLoad2"),
+                (Builtin::TbufStore2, "TbufStore2"),
+                (Builtin::IbufLoad2, "IbufLoad2"),
+                (Builtin::IbufStore2, "IbufStore2"),
             ],
             Builtin::hash_tag,
         );

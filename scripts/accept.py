@@ -153,6 +153,11 @@ def package_references(env: dict[str, str]) -> int:
     return 0
 
 
+def prepared_prelude(env: dict[str, str]) -> int:
+    """After the digests, so the table embeds the blessed standard library."""
+    return run(["just", "prelude"], env=env)
+
+
 def book_figures(env: dict[str, str]) -> int:
     figure_env = dict(env)
     figure_env["PRISM_BIN"] = str(ROOT / "target" / "release" / "prism")
@@ -183,6 +188,7 @@ FAMILIES: tuple[tuple[str, Callable[[str], bool]], ...] = (
     ("cost manifest", lambda p: p == "tests/cost_manifest.txt"),
     ("optimizer baseline", lambda p: p == "tests/optimizer_baseline.txt"),
     ("stdlib reference", lambda p: p.startswith("docs/src/stdlib/")),
+    ("prepared prelude", lambda p: p == "src/driver/prepared_prelude.tsv"),
     (
         "package references",
         lambda p: p.startswith("docs/src/packages/")
@@ -250,6 +256,7 @@ def main() -> int:
         # badges and digests the blessed sources, so it must read the new ones.
         ("stdlib doctests and reference", lambda: stdlib_reference(env)),
         ("package doctests and references", lambda: package_references(env)),
+        ("prepared prelude", lambda: prepared_prelude(env)),
         ("golden test pass (cold)", lambda: golden_test_pass(env)),
         ("book figures", lambda: book_figures(env)),
         ("Lean fixture manifest", lambda: lean_fixture_manifest(env)),

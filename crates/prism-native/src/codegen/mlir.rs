@@ -1,9 +1,10 @@
+mod wide;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
 
 use super::abi::{idx64, STATIC_CELL, STR_TAG};
 use super::emit::{emit_with_isa, escape_str, str_builtin_decls};
-use super::isa::{Buf, Cmp, FloatBinOp, FloatIntrinsic, IntOp, Isa};
+use super::isa::{Buf, Cmp, FloatBinOp, FloatIntrinsic, IntOp, Isa, WideIsa};
 use prism_core::core::LoweredCore;
 use prism_core::types::CtorInfo;
 
@@ -13,6 +14,14 @@ use prism_core::types::CtorInfo;
 struct MlirText;
 
 impl Isa for MlirText {
+    fn wide(&self) -> Option<&dyn WideIsa> {
+        if super::isa::AGGREGATE_ABI {
+            Some(self)
+        } else {
+            None
+        }
+    }
+
     fn const_int(&self, b: &mut Buf, n: i64) -> String {
         let t = b.tmp();
         b.line(&format!("{t} = llvm.mlir.constant({n} : i64) : i64"));

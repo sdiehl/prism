@@ -17,7 +17,7 @@ use crate::resolve::default_roots;
 
 #[cfg(feature = "native")]
 use super::{
-    finish_lowered, lowered_core_with_identity, lowered_spine_with_identity, validated_lowered_core,
+    finish_lowered, lowered_core_with_identity, lowered_spine_with_identity, stage_validation_error,
 };
 use super::{reuse_lowered_core, Config};
 
@@ -207,6 +207,13 @@ fn build_on_report_transactional(
     out: &Path,
     cfg: &Config,
 ) -> Result<NativeBuildReport, Error> {
+    // An explicit verification request must reach the optimizer even when
+    // the linker can reuse a complete artifact. Reuse the spine on a miss.
+    let verified = cfg
+        .optimizer_diagnostics()
+        .verify_opt
+        .then(|| lowered_spine_with_identity(src, roots, cfg))
+        .transpose()?;
     let artifact_cache = NativeArtifactCache::for_build(src, roots, cfg)?;
     if let Some(cache) = &artifact_cache {
         if let Some(output_hash) = cache.materialize(out)? {
@@ -234,7 +241,10 @@ fn build_on_report_transactional(
             session.record_miss();
         }
     }
-    let (checked, spine, sigs, hashes) = lowered_spine_with_identity(src, roots, cfg)?;
+    let (checked, spine, sigs, hashes) = match verified {
+        Some(spine) => spine,
+        None => lowered_spine_with_identity(src, roots, cfg)?,
+    };
     require_main(&checked)?;
     let native_kont_table =
         native_kont_table_of(&hashes, roots, cfg, NativeKontIdentityRows::Full)?;
@@ -242,7 +252,11 @@ fn build_on_report_transactional(
     // returns below without ever running the ownership passes; the erased
     // clone exists only to give the key a stable content encoding.
     let semantic_cache = NativeArtifactCache::for_semantic_build(
-        || validated_lowered_core(spine.core().clone().erase()),
+        || {
+            spine
+                .native_snapshot()
+                .map_err(|violations| stage_validation_error("lowered", &violations))
+        },
         &sigs,
         spine.constructors(),
         &native_kont_table,

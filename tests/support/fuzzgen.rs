@@ -8,7 +8,8 @@
 //! clean signal: a compile failure is a generator bug, and any observation-trace
 //! divergence across tiers, backends, or optimizer levels is a compiler bug.
 //!
-//! Three program families are produced. The pure family exercises the typed
+//! The [effects] module exercises observable handler interactions.
+//! The pure family exercises the typed
 //! core (arithmetic, comparison, `if`, `let`). The effectful family wraps a
 //! generated body in either a full handler or a `partial` handler forwarding
 //! its residual row to an outer handler, so the residual-handler lowering is
@@ -20,6 +21,8 @@
 //! across every tier with the same shrink loop.
 
 use std::fmt::Write as _;
+
+pub mod effects;
 
 /// A small deterministic LCG. Seeded generation keeps the corpus reproducible,
 /// which the determinism gate requires; the constants are the well-known
@@ -776,13 +779,22 @@ pub fn generate_arena(seed: u64, count: usize) -> Vec<Program> {
 /// return the minimal program and the last failure it produced. `still_fails`
 /// returns `Some(reason)` for a failing program, `None` for a passing one.
 pub fn shrink(
-    mut program: Program,
-    mut failure: String,
+    program: Program,
+    failure: String,
     still_fails: impl Fn(&Program) -> Option<String>,
 ) -> (Program, String) {
+    shrink_with(program, failure, Program::reductions, still_fails)
+}
+
+fn shrink_with<T>(
+    mut program: T,
+    mut failure: String,
+    reductions: impl Fn(&T) -> Vec<T>,
+    still_fails: impl Fn(&T) -> Option<String>,
+) -> (T, String) {
     loop {
         let mut smaller = None;
-        for candidate in program.reductions() {
+        for candidate in reductions(&program) {
             if let Some(reason) = still_fails(&candidate) {
                 smaller = Some((candidate, reason));
                 break;

@@ -18,6 +18,10 @@ _Noreturn void prism_tbuf_oob(void);
 long prism_tbuf_new(long n, long init);
 long prism_tbuf_len(long b);
 long prism_tbuf_get(long b, long i);
+long prism_tbuf_load2(long b, long i);
+long prism_tbuf_store2(long b, long i, long v);
+long prism_tbuf_read_pair(long b, long i);
+long prism_tbuf_write_pair(long b, long i, long lo, long hi);
 long prism_tbuf_set(long b, long i, long x);
 long prism_tbuf_blit(long dst, long dstart, long src, long sstart, long n);
 

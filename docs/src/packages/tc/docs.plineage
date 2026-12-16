@@ -47,7 +47,7 @@
       }
     },
     {
-      "id": "prism-core-hash-v2:9511fe9cbfe85ab149985c0e44c1e44820d321c7e4a48f1fa5a0406a574c05d7",
+      "id": "prism-core-hash-v2:848451c9f4e3220e75be63a1e8feaba86552bf7cc5590b57a1d038af3e199acf",
       "kind": "stdlib-root",
       "payload": {
         "role": "stdlib",
@@ -55,7 +55,7 @@
         "origin": null,
         "artifact_kind": "embedded-stdlib",
         "scheme": "prism-core-hash-v2",
-        "root": "9511fe9cbfe85ab149985c0e44c1e44820d321c7e4a48f1fa5a0406a574c05d7"
+        "root": "848451c9f4e3220e75be63a1e8feaba86552bf7cc5590b57a1d038af3e199acf"
       }
     },
     {
@@ -80,14 +80,14 @@
       }
     },
     {
-      "id": "sha256:614f4b7047898e8e78710d8d7c850af3e86ad7e34217a279fb3d2db966708d5b",
+      "id": "sha256:2a6c7577f35fdc0decdb1c4ed5bb7b61ed00c2703f93fbed8a51f80680c3fb61",
       "kind": "compiler-identity",
       "payload": {
-        "fingerprint": "compiler=0.27.0;hash-scheme=prism-core-hash-v2;target=aarch64-apple-darwin;backend=docs;source-root=prism-core-hash-v2:dc46ddb44f54c6721a30ca6014f1391765ed440c0c998bf26406baf9ed5f7fd5;stdlib-root=prism-core-hash-v2:9511fe9cbfe85ab149985c0e44c1e44820d321c7e4a48f1fa5a0406a574c05d7;opt=O1;passes=level-default;disabled=none;backend-opt=2;scheduler=cooperative;erasures=true;fuse=false;borrow-infer=true;rt-checks=false;native-kont-frames=false;",
+        "fingerprint": "compiler=0.28.0;hash-scheme=prism-core-hash-v2;target=aarch64-apple-darwin;backend=docs;source-root=prism-core-hash-v2:dc46ddb44f54c6721a30ca6014f1391765ed440c0c998bf26406baf9ed5f7fd5;stdlib-root=prism-core-hash-v2:848451c9f4e3220e75be63a1e8feaba86552bf7cc5590b57a1d038af3e199acf;opt=O1;passes=level-default;disabled=none;backend-opt=2;scheduler=cooperative;erasures=true;fuse=false;borrow-infer=true;rt-checks=false;native-kont-frames=false;",
         "rows": [
           {
             "key": "compiler",
-            "value": "0.27.0"
+            "value": "0.28.0"
           },
           {
             "key": "hash-scheme",
@@ -107,7 +107,7 @@
           },
           {
             "key": "stdlib-root",
-            "value": "prism-core-hash-v2:9511fe9cbfe85ab149985c0e44c1e44820d321c7e4a48f1fa5a0406a574c05d7"
+            "value": "prism-core-hash-v2:848451c9f4e3220e75be63a1e8feaba86552bf7cc5590b57a1d038af3e199acf"
           },
           {
             "key": "opt",
@@ -192,7 +192,7 @@
     },
     {
       "from": "sha256:0c6b92d155f1edf4c80245a7be0c9a36ed296f2a71210c68b325b6988c1f1ad9",
-      "to": "prism-core-hash-v2:9511fe9cbfe85ab149985c0e44c1e44820d321c7e4a48f1fa5a0406a574c05d7",
+      "to": "prism-core-hash-v2:848451c9f4e3220e75be63a1e8feaba86552bf7cc5590b57a1d038af3e199acf",
       "kind": "input"
     },
     {
@@ -202,7 +202,7 @@
     },
     {
       "from": "sha256:0c6b92d155f1edf4c80245a7be0c9a36ed296f2a71210c68b325b6988c1f1ad9",
-      "to": "sha256:614f4b7047898e8e78710d8d7c850af3e86ad7e34217a279fb3d2db966708d5b",
+      "to": "sha256:2a6c7577f35fdc0decdb1c4ed5bb7b61ed00c2703f93fbed8a51f80680c3fb61",
       "kind": "identified-by"
     },
     {

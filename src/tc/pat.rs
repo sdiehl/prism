@@ -159,13 +159,7 @@ impl Tc<'_> {
                                 info.fields.iter().map(|f| f.as_str()),
                             ))
                         })?;
-                    let mut ft = info.args[fi].clone();
-                    for (pn, t) in &tsubs {
-                        ft = ft.subst_var(*pn, t);
-                    }
-                    for (pn, r) in &rsubs {
-                        ft = ft.subst_row_var(*pn, r);
-                    }
+                    let ft = info.args[fi].instantiate(&tsubs, &rsubs);
                     let ft = self.apply(&ft);
                     env2 = self.check_pat(&env2, fpat, &ft)?;
                 }
@@ -216,13 +210,7 @@ impl Tc<'_> {
                 }
                 let mut env2 = env.clone();
                 for (sub, arg) in subs.iter().zip(&info.args) {
-                    let mut at = arg.clone();
-                    for (pn, t) in &tsubs {
-                        at = at.subst_var(*pn, t);
-                    }
-                    for (pn, r) in &rsubs {
-                        at = at.subst_row_var(*pn, r);
-                    }
+                    let at = arg.instantiate(&tsubs, &rsubs);
                     let at = self.apply(&at);
                     env2 = self.check_pat(&env2, sub, &at)?;
                 }
@@ -232,19 +220,10 @@ impl Tc<'_> {
     }
 
     fn field_type(&self, info: &super::CtorInfo, fi: usize, ty: &Type) -> Type {
-        let params = match ty {
-            Type::Con(_, ps) => ps.clone(),
-            _ => vec![],
+        let ft = match ty {
+            Type::Con(_, args) => info.instantiate_field(fi, args),
+            _ => info.args[fi].clone(),
         };
-        let mut ft = info.args[fi].clone();
-        for ((pn, k), t) in info.params.iter().zip(&info.param_kinds).zip(params.iter()) {
-            match (k, t) {
-                // A `Row`-kinded argument carries an effect row; substitute the
-                // row variable, not a type variable.
-                (Kind::Row, Type::Row(r)) => ft = ft.subst_row_var(*pn, r),
-                _ => ft = ft.subst_var(*pn, t),
-            }
-        }
         self.apply(&ft)
     }
 

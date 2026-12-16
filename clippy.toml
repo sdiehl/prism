@@ -1,4 +1,4 @@
 # Function-size ratchet: lowered stepwise as oversized functions are split.
-# The four exhaustive Core/Expr walkers above this carry reviewed
+# Exhaustive Core/Expr walkers above this carry reviewed
 # function-local allows. Do not raise; lower when the band below clears.
-too-many-lines-threshold = 285
+too-many-lines-threshold = 280

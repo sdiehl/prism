@@ -49,13 +49,7 @@ impl Tc<'_> {
                         info.fields.iter().map(|f| f.as_str()),
                     ))
                 })?;
-            let mut ft = info.args[fi].clone();
-            for (pn, t) in &tsubs {
-                ft = ft.subst_var(*pn, t);
-            }
-            for (pn, r) in &rsubs {
-                ft = ft.subst_row_var(*pn, r);
-            }
+            let ft = info.args[fi].instantiate(&tsubs, &rsubs);
             let ft = self.apply(&ft);
             self.check(env, field_expr, &ft)?;
         }
@@ -124,13 +118,7 @@ impl Tc<'_> {
                         info.fields.iter().map(|f| f.as_str()),
                     ))
                 })?;
-            let mut ft = info.args[fi].clone();
-            for (pn, t) in &tsubs {
-                ft = ft.subst_var(*pn, t);
-            }
-            for (pn, r) in &rsubs {
-                ft = ft.subst_row_var(*pn, r);
-            }
+            let ft = info.args[fi].instantiate(&tsubs, &rsubs);
             let ft = self.apply(&ft);
             self.check(env, field_expr, &ft)?;
         }

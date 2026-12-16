@@ -436,7 +436,9 @@ impl<'a> Builder<'a> {
                         (first, speculative_binder, speculative_rest)
                     }
                 } else {
-                    let first = self.comp(first, None).map_err(|error| {
+                    let field = product_field_demand(raw, &first, &rest, expected)
+                        .map(|ty| CompSig::new(lower_value_type(ty), self.solver.fresh_row()));
+                    let first = self.comp(first, field.as_ref()).map_err(|error| {
                         error.at(BuildContext::Binding {
                             binder: raw,
                             part: BindPart::First,
@@ -1324,6 +1326,46 @@ impl<'a> Builder<'a> {
         }
         discharged
     }
+}
+
+// Record literals erase to positional products. When a nested literal is
+// let-bound before the outer product is built, pass the declared field
+// witness through that binding so its field names survive reconstruction.
+fn product_field_demand<'a>(
+    raw: Sym,
+    mut first: &Comp,
+    mut rest: &Comp,
+    expected: Option<&'a CompSig>,
+) -> Option<&'a Type> {
+    let CoreType::Source(ty @ (Type::UnboxedRecord(_) | Type::UnboxedTuple(_))) =
+        expected?.result()
+    else {
+        return None;
+    };
+    while let Comp::Bind(_, _, tail) = first {
+        first = tail;
+    }
+    if !matches!(first, Comp::Return(Value::UnboxedTuple(_))) {
+        return None;
+    }
+    while let Comp::Bind(_, name, tail) = rest {
+        if *name == raw {
+            return None;
+        }
+        rest = tail;
+    }
+    let Comp::Return(Value::UnboxedTuple(fields)) = rest else {
+        return None;
+    };
+    let i = fields
+        .iter()
+        .position(|v| matches!(v,Value::Var(n) if *n==raw))?;
+    let field = match ty {
+        Type::UnboxedRecord(fs) => &fs.get(i)?.1,
+        Type::UnboxedTuple(ts) => ts.get(i)?,
+        _ => return None,
+    };
+    matches!(field, Type::UnboxedRecord(_)).then_some(field)
 }
 
 /// The `(U64, U64) -> U64` signature an `I64` arithmetic op takes on the

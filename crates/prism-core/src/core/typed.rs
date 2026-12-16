@@ -27,7 +27,7 @@ pub mod verify;
 pub mod violation;
 
 pub use authority::{audit, verify, TypedCore, UncheckedTypedCore};
-pub use build::{build_typed, build_verify_env, core_fn_sig, dict_type};
+pub use build::{build_typed, build_typed_owned, build_verify_env, core_fn_sig, dict_type};
 // The raw typed passes, exposed for the driver's ordered stage runner (which
 // owns verification boundaries and the SCC fixed-point cache).
 pub use cse::cse;

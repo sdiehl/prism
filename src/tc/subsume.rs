@@ -921,6 +921,7 @@ mod tests {
     use crate::resolve::resolve;
     use crate::syntax::ast::{Core, Program};
     use crate::syntax::desugar::desugar;
+    use crate::tc::session::Context;
     use crate::tc::{PathRes, Tc};
 
     // A bare Tc with empty environments, enough to drive row rewriting.
@@ -934,7 +935,7 @@ mod tests {
         canonical: &'a super::super::Canon,
     ) -> Tc<'a> {
         Tc {
-            ctx: Vec::new(),
+            ctx: Context::default(),
             next: 0,
             seeds: 0,
             ctors,
@@ -1299,14 +1300,17 @@ mod tests {
         let marker = t.fresh_id();
         t.ctx.push(Entry::Marker(marker));
         let young = t.push_ex();
-        t.ctx[0] = Entry::SolvedRow(
-            owner,
-            EffRow::Extend(
-                Label {
-                    name: "Broken".into(),
-                    args: vec![Type::Exist(young)],
-                },
-                Box::new(EffRow::Empty),
+        t.ctx.solve(
+            0,
+            Entry::SolvedRow(
+                owner,
+                EffRow::Extend(
+                    Label {
+                        name: "Broken".into(),
+                        args: vec![Type::Exist(young)],
+                    },
+                    Box::new(EffRow::Empty),
+                ),
             ),
         );
         assert!(matches!(t.drop_marker(marker), Err(TcErr::Ice(_))));

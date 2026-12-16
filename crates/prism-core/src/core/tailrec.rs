@@ -193,10 +193,36 @@ pub fn trmc_resumption_safe(body: &Comp) -> bool {
 // classification must see the same shape the backend lowers.
 #[must_use]
 pub fn reassoc(c: &Comp) -> Comp {
-    Reassociate.rewrite_comp(c, &())
+    Reassociate::default().rewrite_comp(c, &())
 }
 
-struct Reassociate;
+// Both postorder traversals visit the continuation last. On leaving a
+// bind whose continuation is itself a bind, the previous query belongs to
+// that child's tail. Reassociation preserves the source free names.
+#[derive(Default)]
+struct Reassociate {
+    suffix: Option<fv::Set>,
+}
+
+impl Reassociate {
+    fn continuation(&mut self, rest: &Comp) {
+        match (rest, &mut self.suffix) {
+            (Comp::Bind(head, binder, _), Some(free)) => {
+                fv::prepend_bind(free, *binder, fv::comp(head));
+            }
+            _ => self.suffix = None,
+        }
+    }
+
+    fn can_float(&mut self, inner: Sym, outer: Sym, rest: &Comp) -> bool {
+        inner.as_str() == names::WILD
+            || (inner != outer
+                && !self
+                    .suffix
+                    .get_or_insert_with(|| fv::comp(rest))
+                    .contains(&inner))
+    }
+}
 
 impl Rewrite for Reassociate {
     type Ctx = ();
@@ -215,13 +241,16 @@ impl Rewrite for Reassociate {
     }
 
     fn leave_comp(&mut self, source: &Comp, rewritten: Comp, _cx: &Self::Ctx) -> Comp {
-        if !matches!(source, Comp::Bind(..)) {
+        let Comp::Bind(_, _, source_rest) = source else {
             return rewritten;
-        }
+        };
         let Comp::Bind(first, binder, rest) = rewritten else {
             unreachable!("a bind rebuild remains a bind");
         };
-        rebind(*first, binder, *rest)
+        self.continuation(source_rest);
+        rebind(*first, binder, *rest, |inner| {
+            self.can_float(inner, binder, source_rest)
+        })
     }
 }
 
@@ -239,19 +268,12 @@ fn clone_value(value: &Value) -> Value {
     CoreClone.rewrite_value(value, &())
 }
 
-fn rebind(m: Comp, x: Sym, n: Comp) -> Comp {
+fn rebind(m: Comp, x: Sym, n: Comp, mut can_float: impl FnMut(Sym) -> bool) -> Comp {
     let mut head = m;
     let mut prefix = Vec::new();
-    let mut free_in_rest = None;
     loop {
         match head {
-            Comp::Bind(first, binder, rest)
-                if binder.as_str() == names::WILD
-                    || (binder != x
-                        && !free_in_rest
-                            .get_or_insert_with(|| fv::comp(&n))
-                            .contains(&binder)) =>
-            {
+            Comp::Bind(first, binder, rest) if can_float(binder) => {
                 prefix.push((first, binder));
                 head = *rest;
             }
@@ -460,6 +482,7 @@ fn normalized_view(body: &Comp) -> (Vec<Normalized<'_>>, NormalizedId) {
     let mut nodes = Vec::new();
     let mut results = Vec::new();
     let mut work = vec![NormalizeFrame::Comp(body)];
+    let mut capture = Reassociate::default();
     while let Some(frame) = work.pop() {
         match frame {
             NormalizeFrame::Comp(comp) => match comp {
@@ -493,7 +516,14 @@ fn normalized_view(body: &Comp) -> (Vec<Normalized<'_>>, NormalizedId) {
                 let first = results
                     .pop()
                     .expect("a normalized bound computation exists");
-                results.push(rebind_view(first, binder, rest_id, rest, &mut nodes));
+                capture.continuation(rest);
+                results.push(rebind_view(
+                    first,
+                    binder,
+                    rest_id,
+                    |inner| capture.can_float(inner, binder, rest),
+                    &mut nodes,
+                ));
             }
             NormalizeFrame::FinishIf => {
                 let no = results.pop().expect("a normalized else branch exists");
@@ -523,11 +553,10 @@ fn rebind_view(
     mut first: NormalizedId,
     binder: Sym,
     rest: NormalizedId,
-    rest_source: &Comp,
+    mut can_float: impl FnMut(Sym) -> bool,
     nodes: &mut Vec<Normalized<'_>>,
 ) -> NormalizedId {
     let mut prefix = Vec::new();
-    let mut free_in_rest = None;
     while let Normalized::Bind {
         first: inner,
         binder: inner_binder,
@@ -535,12 +564,7 @@ fn rebind_view(
     } = &nodes[first]
     {
         let (inner, inner_binder, inner_rest) = (*inner, *inner_binder, *inner_rest);
-        let safe = inner_binder.as_str() == names::WILD
-            || (inner_binder != binder
-                && !free_in_rest
-                    .get_or_insert_with(|| fv::comp(rest_source))
-                    .contains(&inner_binder));
-        if !safe {
+        if !can_float(inner_binder) {
             break;
         }
         prefix.push((first, inner, inner_binder));
@@ -844,6 +868,32 @@ mod tests {
             ))),
         );
         assert_eq!(classes(&body, 1), [TailClass::TrmcCons]);
+    }
+
+    #[test]
+    fn suffix_liveness_matches_a_fresh_walk_under_shadowing() {
+        let x = Sym::new("x");
+        let y = Sym::new("y");
+        let z = Sym::new("z");
+        let mut scan = Reassociate::default();
+        let mut body = Comp::Return(Value::Var(y));
+        for (binder, used) in [(y, x), (x, z), (z, z), (x, y)] {
+            scan.continuation(&body);
+            for inner in [x, y, z] {
+                assert_eq!(
+                    scan.can_float(inner, binder, &body),
+                    inner != binder && !fv::comp(&body).contains(&inner)
+                );
+            }
+            body = Comp::Bind(
+                Box::new(Comp::Return(Value::Var(used))),
+                binder,
+                Box::new(body),
+            );
+        }
+        let other = Comp::Return(Value::Var(x));
+        scan.continuation(&other);
+        assert!(!scan.can_float(x, z, &other));
     }
 
     #[test]

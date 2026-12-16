@@ -95,7 +95,15 @@ pub(super) enum Binding {
     Local,
 }
 
-pub(super) type Vars = BTreeMap<String, Binding>;
+// Lexical children need a snapshot, including bindings shadowed by the
+// child. Share unchanged paths instead of copying all earlier lets.
+pub(super) type Vars<T = Binding> = imbl::OrdMap<String, T>;
+
+fn bind_local<T: Clone>(env: &Vars<T>, name: String, binding: T) -> Vars<T> {
+    let mut child = env.clone();
+    child.insert(name, binding);
+    child
+}
 
 // The scope-directed surface rewrite: walks an expression carrying `env` (the
 // in-scope `var` cells and named handler instances) and rewrites their uses into
@@ -159,8 +167,7 @@ fn rw_inner(e: &S<Expr>, env: &Vars, cx: &mut Cx) -> Result<S<Expr<Core>>, TypeE
         Expr::Hole(name) => Expr::Hole(name.clone()),
         Expr::Let(x, v, b) => {
             let v2 = rw(v, env, cx)?;
-            let mut env2 = env.clone();
-            env2.insert(x.clone(), Binding::Local);
+            let env2 = bind_local(env, x.clone(), Binding::Local);
             Expr::Let(x.clone(), Box::new(v2), Box::new(rw(b, &env2, cx)?))
         }
         Expr::Lam(ps, b) => {
@@ -1123,4 +1130,42 @@ fn fold_quals(quals: &[Qualifier], body: S<Expr>, span: Span, cx: &mut Cx) -> S<
         };
     }
     acc
+}
+
+#[cfg(test)]
+mod scope_tests {
+    use std::cell::Cell;
+
+    use super::{bind_local, Vars};
+
+    const BINDINGS: usize = 4_000;
+    // Allow path copying in the persistent tree, but never a full scope
+    // copy per let (nearly eight million binding copies on this probe).
+    const MAX_COPIES_PER_LET: usize = 256;
+
+    struct Counted<'a>(&'a Cell<usize>);
+
+    impl Clone for Counted<'_> {
+        fn clone(&self) -> Self {
+            self.0.set(self.0.get() + 1);
+            Self(self.0)
+        }
+    }
+
+    #[test]
+    fn sequential_let_scope_copy_budget() {
+        let copies = Cell::new(0);
+        let mut scope = Vars::new();
+        for i in 0..BINDINGS {
+            let child = bind_local(&scope, format!("x{i}"), Counted(&copies));
+            assert_eq!(scope.len(), i);
+            scope = child;
+        }
+        assert_eq!(scope.len(), BINDINGS);
+        assert!(
+            copies.get() <= MAX_COPIES_PER_LET * BINDINGS,
+            "{} copies",
+            copies.get()
+        );
+    }
 }

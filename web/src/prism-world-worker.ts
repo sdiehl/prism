@@ -4,7 +4,8 @@
 // line per tick. Doing it off the main thread keeps the universe interactive
 // while a law re-evolves. Law hashes and the law source come from the same
 // bundle, so the identity a tab shows is the compiler's own content hash.
-import init, { resident_hash, resident_run, resident_source } from "../pkg/prism.js";
+import { resident_hash, resident_run, resident_source } from "../pkg/prism.js";
+import { ensureReady } from "./warm.js";
 
 // A request carries an id the main thread matches replies against. `run` evolves
 // a grid (a seed, or a forked frame's bits) under a law; `meta` fetches the law
@@ -30,15 +31,6 @@ interface Scope {
   postMessage(data: unknown): void;
 }
 const ctx = globalThis as unknown as Scope;
-
-let ready: Promise<unknown> | undefined;
-const ensureReady = (): Promise<unknown> => {
-  ready ??= init().catch((err) => {
-    ready = undefined;
-    throw err;
-  });
-  return ready;
-};
 
 ctx.onmessage = (e) => {
   const req = e.data;

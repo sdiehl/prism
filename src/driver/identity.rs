@@ -48,6 +48,7 @@ use crate::types::{Checked, Env, Type, TypecheckSeed};
 use super::downstream::cache_enabled;
 use super::front::{run_front, Front, FrontRequest};
 use super::input::field;
+use super::prepared::prepared_stdlib_hash;
 use super::{elaborated, hash_meta, stage_validation_error, with_prelude, Config};
 #[cfg(feature = "native")]
 use super::{ArtifactField, ArtifactIdentity};
@@ -1186,9 +1187,11 @@ fn stdlib_hash_uncached() -> Result<StdlibHash, Error> {
     namespace_layers(&stdlib_driver_src(), &[Root::Embedded(STDLIB)])
 }
 
-// Store query kind and schema tag for the durable fingerprint table.
+// Store query kind and schema tag for the durable fingerprint table. The v2
+// encoding writes the three header lines as two fields; v1 gave each a trailing
+// empty digest field.
 const STDLIB_LAYERS_QUERY: &str = "stdlib-layers";
-const STDLIB_LAYERS_SCHEMA: &str = "stdlib-layers.v1";
+const STDLIB_LAYERS_SCHEMA: &str = "stdlib-layers.v2";
 
 // Line tags of the durable fingerprint encoding.
 const LAYER_SCHEME: &str = "scheme";
@@ -1199,23 +1202,24 @@ const LAYER_SHAPE: &str = "shape";
 const LAYER_CLASS: &str = "class";
 const LAYER_INSTANCE: &str = "instance";
 
-/// The standard-library fingerprint, memoized process-wide and durably in the
-/// store. See [`StdlibHash`].
+/// The standard-library fingerprint, memoized in memory and in the store.
 ///
-/// The fingerprint is a pure function of the compiler binary (the stdlib is
-/// embedded in it), yet computing it elaborates the whole stdlib, and a build
-/// reads it on every front miss (the lineage sidecar, the continuation table,
-/// and the artifact identity fold in its root; the clone warnings compare
-/// against its definition layer). So the durable key is the binary fingerprint
-/// under a schema tag, gated like every other durable query. A malformed or
-/// swept stored table is a miss, never an error.
+/// On a cold miss, use the verified embedded table if enabled and current.
+/// Publish exactly the same durable bytes as elaboration would produce. The
+/// opt-out must work even if an earlier request in the process used the table.
 ///
 /// # Errors
 /// Fails on a store open or write failure, or if the embedded stdlib does not
 /// elaborate (a compiler bug).
 pub(super) fn stdlib_layers(cfg: &Config) -> Result<StdlibHash, Error> {
-    static CACHE: OnceLock<StdlibHash> = OnceLock::new();
-    if let Some(cached) = CACHE.get() {
+    static PREPARED: OnceLock<StdlibHash> = OnceLock::new();
+    static COMPUTED: OnceLock<StdlibHash> = OnceLock::new();
+    let cache = if cfg.flags().prepared_prelude {
+        &PREPARED
+    } else {
+        &COMPUTED
+    };
+    if let Some(cached) = cache.get() {
         return Ok(cached.clone());
     }
     let durable = if cache_enabled(cfg) {
@@ -1240,31 +1244,51 @@ pub(super) fn stdlib_layers(cfg: &Config) -> Result<StdlibHash, Error> {
     let layers = if let Some(layers) = stored {
         layers
     } else {
-        let layers = stdlib_hash()?;
+        let prepared = cfg
+            .flags()
+            .prepared_prelude
+            .then(prepared_stdlib_hash)
+            .flatten();
+        let layers = match prepared {
+            Some(table) => table,
+            None => stdlib_hash()?,
+        };
         if let Some((store, key)) = &durable {
-            let bytes = encode_layers(&layers);
-            let hash = blake3::hash(&bytes).to_hex().to_string();
-            match store.put(&hash, &bytes)? {
+            let text = encode_layers(&layers);
+            let hash = blake3::hash(text.as_bytes()).to_hex().to_string();
+            match store.put(&hash, text.as_bytes())? {
                 Written::New | Written::Hit => {}
             }
             store.put_query(STDLIB_LAYERS_QUERY, key, &hash)?;
         }
         layers
     };
-    let _ = CACHE.set(layers.clone());
+    let _ = cache.set(layers.clone());
     Ok(layers)
 }
 
-// One tab-separated line per entry: the three header fields, then every layer
-// entry as `<layer> <name> <digest>` in name order.
+// One tab-separated line per entry: the three `<tag> <value>` header lines, then
+// every layer entry as `<layer> <name> <digest>` in name order. No line carries
+// trailing whitespace, so the text survives a whitespace-normalizing hook when
+// it is committed as the prepared prelude.
 //
 // The encoding is content-addressed, so it must be a function of the layers
 // alone. The definition table is keyed by `Sym`, whose order is the interner's
 // allocation order and so differs between processes that interned different
 // names first; emitting it in that order gave one stdlib several encodings and
 // tripped the store's injectivity check. Sort by the spelled name instead.
-fn encode_layers(layers: &StdlibHash) -> Vec<u8> {
+pub(super) fn encode_layers(layers: &StdlibHash) -> String {
     let mut out = String::new();
+    for (tag, value) in [
+        (LAYER_SCHEME, layers.scheme),
+        (LAYER_VERSION, layers.version),
+        (LAYER_ROOT, layers.root.as_str()),
+    ] {
+        out.push_str(tag);
+        out.push('\t');
+        out.push_str(value);
+        out.push('\n');
+    }
     let mut line = |tag: &str, name: &str, digest: &str| {
         out.push_str(tag);
         out.push('\t');
@@ -1273,9 +1297,6 @@ fn encode_layers(layers: &StdlibHash) -> Vec<u8> {
         out.push_str(digest);
         out.push('\n');
     };
-    line(LAYER_SCHEME, layers.scheme, "");
-    line(LAYER_VERSION, layers.version, "");
-    line(LAYER_ROOT, layers.root.as_str(), "");
     let defs: BTreeMap<&str, &Digest> = layers
         .defs
         .iter()
@@ -1293,23 +1314,25 @@ fn encode_layers(layers: &StdlibHash) -> Vec<u8> {
     for (name, digest) in &layers.instances {
         line(LAYER_INSTANCE, name, digest.as_str());
     }
-    out.into_bytes()
+    out
+}
+
+/// The value of a `<tag> <value>` header line, when the tag matches and the
+/// value is exactly one non-empty field.
+pub(super) fn header_value<'a>(line: &'a str, tag: &str) -> Option<&'a str> {
+    let (t, value) = line.split_once('\t')?;
+    (t == tag && !value.is_empty() && !value.contains('\t')).then_some(value)
 }
 
 // The inverse of `encode_layers`. The scheme and version lines must name this
 // binary's constants: the two are static strings, so a table from any other
 // producer is a miss rather than a value with a foreign tag.
-fn decode_layers(bytes: &[u8]) -> Option<StdlibHash> {
+pub(super) fn decode_layers(bytes: &[u8]) -> Option<StdlibHash> {
     let text = std::str::from_utf8(bytes).ok()?;
     let mut lines = text.lines();
-    let header = |tag: &str, line: Option<&str>| -> Option<String> {
-        let (t, rest) = line?.split_once('\t')?;
-        let (value, empty) = rest.split_once('\t')?;
-        (t == tag && empty.is_empty() && !value.is_empty()).then(|| value.to_string())
-    };
-    let scheme = header(LAYER_SCHEME, lines.next())?;
-    let version = header(LAYER_VERSION, lines.next())?;
-    let root = header(LAYER_ROOT, lines.next())?;
+    let scheme = header_value(lines.next()?, LAYER_SCHEME)?;
+    let version = header_value(lines.next()?, LAYER_VERSION)?;
+    let root = header_value(lines.next()?, LAYER_ROOT)?;
     if scheme != HASH_SCHEME || version != env!("CARGO_PKG_VERSION") {
         return None;
     }
@@ -1371,7 +1394,7 @@ mod stdlib_layer_codec_tests {
     #[test]
     fn layers_round_trip_through_the_store_encoding() {
         let layers = sample();
-        let decoded = decode_layers(&encode_layers(&layers)).expect("decodes");
+        let decoded = decode_layers(encode_layers(&layers).as_bytes()).expect("decodes");
         assert_eq!(decoded.root, layers.root);
         assert_eq!(decoded.defs, layers.defs);
         assert_eq!(decoded.shapes, layers.shapes);
@@ -1393,7 +1416,7 @@ mod stdlib_layer_codec_tests {
             (later, crate::core::hash_str("d3")),
             (earlier, crate::core::hash_str("d4")),
         ]);
-        let text = String::from_utf8(encode_layers(&layers)).expect("utf8");
+        let text = encode_layers(&layers);
         let earlier_at = text.find("def\taa_layer_probe\t").expect("earlier line");
         let later_at = text.find("def\tzz_layer_probe\t").expect("later line");
         assert!(
@@ -1406,10 +1429,13 @@ mod stdlib_layer_codec_tests {
     fn a_foreign_or_damaged_table_is_a_miss() {
         let mut foreign = sample();
         foreign.version = "0.0.0";
-        assert!(decode_layers(&encode_layers(&foreign)).is_none());
-        let mut bytes = encode_layers(&sample());
-        bytes.truncate(bytes.len() - 3);
-        assert!(decode_layers(&bytes).is_none());
+        assert!(decode_layers(encode_layers(&foreign).as_bytes()).is_none());
+        let mut text = encode_layers(&sample());
+        text.truncate(text.len() - 3);
+        assert!(decode_layers(text.as_bytes()).is_none());
         assert!(decode_layers(b"def\tmap\n").is_none());
+        // The retired v1 header carried a trailing empty field.
+        let v1 = encode_layers(&sample()).replacen('\n', "\t\n", 1);
+        assert!(decode_layers(v1.as_bytes()).is_none());
     }
 }

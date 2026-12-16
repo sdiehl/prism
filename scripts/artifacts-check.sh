@@ -46,6 +46,12 @@ regen_diff() {
 quiet() { "$@" >/dev/null; }
 gen_fixtures() { (cd models && ./gen_fixtures.sh); }
 gen_figures() { PRISM_BIN="$PRISM" bash docs/scripts/gen-core.sh; }
+# From scratch: neither the embedded table nor the store memo may answer.
+gen_prelude() {
+    PRISM_PREPARED_PRELUDE=0 PRISM_COMPILER_CACHE=0 "$PRISM" dump prepared-prelude \
+        lib/prelude.pr >"$tmp/prepared_prelude.gen" &&
+        cp "$tmp/prepared_prelude.gen" src/driver/prepared_prelude.tsv
+}
 
 # The release binary generates the docs; the fixture manifest pins the debug
 # binary's output, as its CI job does.
@@ -75,6 +81,10 @@ check "fixture manifest (models/fixtures/core-hashes.tsv)" \
 check "book compiler figures (docs/examples)" \
     "regenerated in place, review the diff and commit" \
     regen_diff docs/examples gen_figures
+
+check "prepared prelude (src/driver/prepared_prelude.tsv)" \
+    "regenerated in place, review the diff and commit" \
+    regen_diff src/driver/prepared_prelude.tsv gen_prelude
 
 if [ "$fails" -gt 0 ]; then
     printf '\nartifacts-check: %d stale artifact(s)\n%s' "$fails" "$report" >&2

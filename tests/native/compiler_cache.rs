@@ -8,10 +8,11 @@ use prism::driver::effect_strategy_on;
 use prism::lineage::{
     record_fact, FactInput, FactLedger, FactOutcome, FactScope, QueryFact, QueryKind,
 };
+use prism::stdlib::STDLIB;
 use prism::store::disk::Store;
 use prism::{
     build_on_report, check_modules_on, with_prelude, CompilerSession, Config, EffectStrategy,
-    NativeCacheStatus, SessionStats,
+    NativeCacheStatus, OptLevel, Root, SessionStats,
 };
 
 use crate::support::{assert_same_binary, require_cc, TempDir};
@@ -21,6 +22,7 @@ use crate::support::{assert_same_binary, require_cc, TempDir};
 const SEQUENTIAL_QUERY_THREADS: usize = 1;
 const PARALLEL_QUERY_THREADS: usize = 4;
 const FINAL_EDIT_INDEX: usize = 4;
+const STDLIB_QUERIES: &str = "queries/stdlib-layers";
 const NATIVE_OBJECT_QUERIES: &str = "queries/native-object";
 const RUNTIME_OBJECT_QUERIES: &str = "queries/runtime-object";
 const RETIRED_OPTIMIZED_SCC_QUERIES: &str = "queries/optimized-scc";
@@ -706,6 +708,8 @@ fn scc_backend_matches_the_whole_program_oracle() {
     let tmp = TempDir::new("compiler-cache", "scc-whole-oracle");
     let roots = [prism::Root::Embedded(prism::stdlib::STDLIB)];
     for (index, example) in [
+        "examples/fixtures/compiler/unboxed_cross.pr",
+        "examples/fixtures/compiler/vec128_cross.pr",
         "examples/accum.pr",
         "examples/eff_poly.pr",
         "tests/cases/run/wire_laws.pr",
@@ -966,4 +970,63 @@ fn session_semantic_hit_matches_cold_native_build() {
             writes: 2
         }
     );
+}
+
+// Use fresh processes so neither the prepared table nor the process memo can
+// mask a different durable result. The identity clone exercises diagnostics.
+#[test]
+fn prepared_prelude_preserves_cold_and_warm_query_bytes() {
+    let tmp = TempDir::new("prepared-prelude", "queries");
+    let source = tmp.join("identity.pr");
+    fs::write(&source, "fn myIdentity(x) = x\nfn main() = myIdentity(0)\n").unwrap();
+    let probe = |mode: &str| {
+        let root = tmp.join(mode);
+        let invoke = || {
+            let result = Command::new(env!("CARGO_BIN_EXE_prism"))
+                .env("PRISM_PREPARED_PRELUDE", mode)
+                .env("PRISM_COMPILER_CACHE", "1")
+                .env("PRISM_STORE_PATH", &root)
+                .env_remove("PRISM_STORE")
+                .args(["run", "--warn-stdlib-dupes=warn"])
+                .arg(&source)
+                .output()
+                .unwrap();
+            assert!(result.status.success(), "{result:?}");
+            assert!(String::from_utf8_lossy(&result.stderr).contains("myIdentity"));
+            let bindings = query_bindings(&root, STDLIB_QUERIES);
+            assert!(!bindings.is_empty());
+            (result.stdout, result.stderr, bindings)
+        };
+        let cold = invoke();
+        assert_eq!(cold, invoke());
+        cold
+    };
+    assert_eq!(probe("0"), probe("1"));
+}
+
+#[test]
+fn relational_validation_preserves_artifacts_and_identity() {
+    require_cc();
+    let tmp = TempDir::new("compiler-cache", "verify-opt");
+    let src = with_prelude(include_str!(
+        "../../examples/fixtures/compiler/known_closure.pr"
+    ));
+    let roots = [Root::Embedded(STDLIB)];
+    let mut cfg = Config::default();
+    cfg.update_flags(|flags| {
+        flags.opt_level = OptLevel::O2;
+        flags.compiler_cache = false;
+        flags.store_path = Some(tmp.store_root());
+    });
+    let bin = tmp.join("program");
+    let plain = build_on_report(&src, &roots, &bin, &cfg).unwrap();
+    let bytes = fs::read(&bin).unwrap();
+    let output = Command::new(&bin).output().unwrap();
+    assert!(output.status.success());
+    cfg.update_flags(|flags| flags.verify_opt = true);
+    let checked = build_on_report(&src, &roots, &bin, &cfg).unwrap();
+    assert!(plain.definition_hashes.is_some());
+    assert_eq!(plain.definition_hashes, checked.definition_hashes);
+    assert_same_binary("verify-opt", &bytes, &fs::read(&bin).unwrap());
+    assert_eq!(output, Command::new(&bin).output().unwrap());
 }

@@ -338,6 +338,8 @@ pub const RC_DEC: &str = "prism_rc_dec";
 // mention is the global's address. The C runtime keeps its own prism_str_lit
 // for the strings it builds internally.
 pub const BOX: &str = "prism_box";
+pub const TBUF_READ_PAIR: &str = "prism_tbuf_read_pair";
+pub const TBUF_WRITE_PAIR: &str = "prism_tbuf_write_pair";
 pub const UNBOX: &str = "prism_unbox";
 
 // IO intrinsics (the lowered forms of `Comp::Io`).
@@ -393,6 +395,8 @@ const ALL: &[&str] = &[
     RC_DEC,
     BOX,
     UNBOX,
+    TBUF_READ_PAIR,
+    TBUF_WRITE_PAIR,
     PRINT_INT,
     PRINT_FLOAT,
     PRINT_NL,

@@ -38,6 +38,8 @@ pub enum BuildMode {
 #[derive(Clone, Debug, Default)]
 pub(super) struct OptimizerDiagnostics {
     pub core_lint: bool,
+    /// Compare verified late Core before and after each pass.
+    pub verify_opt: bool,
     pub dump_core: Option<OsString>,
     pub opt_stats: bool,
 }
@@ -271,6 +273,7 @@ impl Config {
     pub(super) fn optimizer_diagnostics(&self) -> OptimizerDiagnostics {
         OptimizerDiagnostics {
             core_lint: self.flags.core_lint,
+            verify_opt: self.flags.verify_opt,
             dump_core: self.flags.dump_core.clone(),
             opt_stats: self.flags.opt_stats,
         }

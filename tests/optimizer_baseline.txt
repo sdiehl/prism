@@ -12,5 +12,5 @@ examples/fixtures/compiler/ho_once_wrapper.pr	128	0	0
 examples/fixtures/compiler/iter_callback.pr	1391	28	9
 examples/fixtures/compiler/known_closure.pr	66	0	0
 examples/fixtures/compiler/opaque_kill.pr	115	5	0
-examples/fixtures/compiler/unboxed_cross.pr	123	13	0
-examples/fixtures/compiler/vec128_cross.pr	108	16	0
+examples/fixtures/compiler/unboxed_cross.pr	123	11	0
+examples/fixtures/compiler/vec128_cross.pr	108	10	0

@@ -126,3 +126,21 @@ fn applied_class_method_checks_locally() {
         "a fully applied class method in a local `let` should check"
     );
 }
+
+#[test]
+fn block_shadowing_restores_the_outer_polymorphic_binding() {
+    let source = prism::with_prelude(
+        r"fn main() =
+  let ident = \(x) -> x
+  let a = ident(6)
+  let b = if ident(true) then
+    let ident = a + 1
+    let after = ident * 2
+    after
+  else
+    0
+  println(ident(b))
+",
+    );
+    assert_eq!(prism::interpret(&source).unwrap().term, "14\n");
+}

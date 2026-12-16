@@ -224,6 +224,8 @@ pub struct DynFlags {
     /// optimizer-equivalence sweep, the example compile) and not on a whole test
     /// suite, where it would disable the cache under test.
     pub core_lint: bool,
+    /// Compare verified late Core before and after each pass.
+    pub verify_opt: bool,
     /// `PRISM_RT_CHECKS` (default off): compile the native C runtime with
     /// `-DPRISM_RT_DEBUG`, inserting a cheap validity check at every cell
     /// dereference (non-null, aligned, live refcount, in-bounds field). Off by
@@ -341,6 +343,11 @@ pub struct DynFlags {
     /// artifacts from the content-addressed query store. Set to `0` for the
     /// from-scratch oracle or when investigating invalidation.
     pub compiler_cache: bool,
+    /// `PRISM_PREPARED_PRELUDE` (default on): answer the standard-library
+    /// fingerprint from the table prepared into the binary when that table is
+    /// current for it. Set to `0` for the from-scratch oracle, which elaborates
+    /// the embedded standard library in every cold process instead.
+    pub prepared_prelude: bool,
     /// `PRISM_STORE` (default off): after a successful compile, commit the
     /// program's definitions into the on-disk content-addressed store. The store
     /// is a cache, never required for correctness, so it is opt-in and does
@@ -403,6 +410,7 @@ impl Default for DynFlags {
     fn default() -> Self {
         Self {
             core_lint: false,
+            verify_opt: false,
             rt_checks: false,
             native_kont_frames: false,
             dump_core: None,
@@ -427,6 +435,7 @@ impl Default for DynFlags {
             erasures: true,
             thread_nontail: true,
             compiler_cache: true,
+            prepared_prelude: true,
             store: false,
             store_path: None,
             tool_packages_root: None,
@@ -462,6 +471,7 @@ impl DynFlags {
     pub fn from_env_over(base: &Self) -> Self {
         Self {
             core_lint: base.core_lint || env_present("PRISM_CORE_LINT"),
+            verify_opt: base.verify_opt || env_present("PRISM_VERIFY_OPT"),
             rt_checks: base.rt_checks || env_present("PRISM_RT_CHECKS"),
             native_kont_frames: base.native_kont_frames || env_present("PRISM_NATIVE_KONT_FRAMES"),
             dump_core: env::var_os("PRISM_DUMP_CORE")
@@ -493,6 +503,7 @@ impl DynFlags {
             erasures: env_bool("PRISM_ERASURES", base.erasures),
             thread_nontail: env_bool("PRISM_THREAD_NONTAIL", base.thread_nontail),
             compiler_cache: env_bool("PRISM_COMPILER_CACHE", base.compiler_cache),
+            prepared_prelude: env_bool("PRISM_PREPARED_PRELUDE", base.prepared_prelude),
             store: base.store || env_present("PRISM_STORE"),
             store_path: env::var_os("PRISM_STORE_PATH")
                 .map(PathBuf::from)
@@ -547,6 +558,7 @@ impl DynFlags {
     fn apply_toml_entry(&mut self, key: &str, val: &toml::Value) -> Result<(), FlagError> {
         match key {
             "core-lint" => self.core_lint = toml_bool(key, val)?,
+            "verify-opt" => self.verify_opt = toml_bool(key, val)?,
             "rt-checks" => self.rt_checks = toml_bool(key, val)?,
             "native-kont-frames" => self.native_kont_frames = toml_bool(key, val)?,
             "opt-stats" => self.opt_stats = toml_bool(key, val)?,
@@ -562,6 +574,7 @@ impl DynFlags {
             "fuse" => self.fuse = toml_bool(key, val)?,
             "borrow-infer" => self.borrow_infer = toml_bool(key, val)?,
             "compiler-cache" => self.compiler_cache = toml_bool(key, val)?,
+            "prepared-prelude" => self.prepared_prelude = toml_bool(key, val)?,
             "store" => self.store = toml_bool(key, val)?,
             "query-threads" => self.query_threads = toml_pos_int(key, val)?,
             "opt-level" => self.opt_level = toml_parsed(key, val, OptLevel::parse)?,

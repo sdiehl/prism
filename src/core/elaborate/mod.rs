@@ -10,15 +10,14 @@ use super::cbpv::{
     Value,
 };
 use super::typed::{
-    build_typed, build_verify_env, core_fn_sig, dict_type, Elaborated as TypedElaborated,
+    build_typed_owned, build_verify_env, core_fn_sig, dict_type, Elaborated as TypedElaborated,
     TypedCore, VerifyEnv,
 };
 use super::{verify_typed_core, CoreFnSig};
 use crate::hir::{self, CheckedHir, NodeFacts, NodeRes};
-use crate::types::ty::EffRow;
 use crate::types::{
-    infer_expr_env, Checked, CtorInfo, Dict, Env, FieldRef, NominalRepr, Type, CONS, DIV_CLASS,
-    EQ_CLASS, LIST, NIL, NUM_CLASS, ORD_CLASS, SHOW_CLASS,
+    Checked, CtorInfo, Dict, Env, FieldRef, NominalRepr, Type, CONS, DIV_CLASS, EQ_CLASS, LIST,
+    NIL, NUM_CLASS, ORD_CLASS, SHOW_CLASS,
 };
 use crate::wired::Indexable;
 use prism_common::fresh::Fresh;
@@ -37,8 +36,10 @@ use prism_syntax::names::{
 };
 
 mod dict;
+mod effects;
 mod expr;
 mod match_compile;
+mod records;
 mod show;
 
 struct Elab<'a> {
@@ -57,7 +58,6 @@ struct Elab<'a> {
     // use `checked`'s facts; re-inferred REPL expressions supply a complete,
     // independent fact artifact so colliding numeric ids cannot fall through.
     hir: CheckedHir<'a>,
-    effect_ops: BTreeSet<String>,
     // True when the `Output` capability is in scope (the prelude declares it), so
     // `print`/`println` route through the interceptable `out_print`/`out_println`
     // ops. A prelude-free program has no `Output` handler, so it prints directly.
@@ -65,8 +65,29 @@ struct Elab<'a> {
     show_fns: Vec<CoreFn>,
     show_sigs: BTreeMap<Sym, CoreFnSig>,
     show_seen: BTreeSet<String>,
-    // True when the expression and every HIR fact came from the same check pass.
-    strict: bool,
+}
+
+impl<'a> Elab<'a> {
+    fn new(
+        checked: &'a Checked,
+        hir: CheckedHir<'a>,
+        arity: BTreeMap<String, usize>,
+        consts: BTreeMap<String, &'a S<Expr<CorePhase>>>,
+    ) -> Self {
+        Self {
+            fresh: Fresh::new(),
+            ctors: &checked.defs.ctors,
+            arity,
+            consts,
+            expansion: ExpansionMap::new(),
+            checked,
+            hir,
+            route_output: effects::routes_output(checked),
+            show_fns: Vec::new(),
+            show_sigs: BTreeMap::new(),
+            show_seen: BTreeSet::new(),
+        }
+    }
 }
 
 // Persistent, so the per-binder scope extension at every `let`, lambda, and
@@ -112,28 +133,6 @@ fn unboxed_unsupported(span: Span) -> Error {
     }
     .at(span)
     .into()
-}
-
-fn row_mentions_effect(row: &EffRow, effect: &str) -> bool {
-    match row {
-        EffRow::Extend(label, rest) => {
-            label.name.as_str() == effect || row_mentions_effect(rest, effect)
-        }
-        _ => false,
-    }
-}
-
-fn checked_routes_output(checked: &Checked) -> bool {
-    let Some(mut ty) = checked.interface.env.get(&Sym::from("print")).cloned() else {
-        return false;
-    };
-    loop {
-        match ty {
-            Type::Forall(_, body) | Type::RowForall(_, body) => ty = *body,
-            Type::Fun(_, row, _) => return row_mentions_effect(&row, names::OUTPUT_EFFECT),
-            _ => return false,
-        }
-    }
 }
 
 fn checked_decl_scheme<'a>(checked: &'a Checked, name: &str) -> Result<&'a Type, Error> {
@@ -399,13 +398,6 @@ pub fn elaborate_typed(
         .map(|d| (d.name.clone(), d.params.len()))
         .collect();
     builtin_arities(&mut arity);
-    let effect_ops: BTreeSet<String> = checked.defs.eff_ops.keys().cloned().collect();
-    // Keep print routing in lockstep with the checker, which rewrites
-    // `print`/`println` from `IO` to `Output` only for programs that include the
-    // replay driver surface. Key on the checked scheme, not the arity table after
-    // builtins and constants have been merged in.
-    let route_output =
-        effect_ops.contains(names::OUTPUT_PRINT_OP) && checked_routes_output(checked);
     let consts: BTreeMap<String, &S<Expr<CorePhase>>> = prog
         .fns
         .iter()
@@ -413,21 +405,7 @@ pub fn elaborate_typed(
         .map(|d| (d.name.clone(), &d.body))
         .collect();
 
-    let mut elab = Elab {
-        fresh: Fresh::new(),
-        ctors: &checked.defs.ctors,
-        arity,
-        consts,
-        expansion: ExpansionMap::new(),
-        checked,
-        hir: hir::build(checked),
-        route_output,
-        effect_ops,
-        show_fns: Vec::new(),
-        show_sigs: BTreeMap::new(),
-        show_seen: BTreeSet::new(),
-        strict: true,
-    };
+    let mut elab = Elab::new(checked, hir::build(checked), arity, consts);
 
     let mut fns = Vec::with_capacity(prog.fns.len());
     let mut signatures = BTreeMap::new();
@@ -612,8 +590,11 @@ pub fn elaborate_typed(
             verify_env.mark_boxed_nominal(Sym::from(name.as_str()));
         }
     }
-    let typed = verify_typed_core(build_typed(raw, &signatures, &verify_env)?, &verify_env)
-        .map_err(typed_verification_error)?;
+    let typed = verify_typed_core(
+        build_typed_owned(raw, signatures, &verify_env)?,
+        &verify_env,
+    )
+    .map_err(typed_verification_error)?;
     let erased = typed.clone().erase();
     if erased != compatibility {
         return Err(TypedCoreErasureFailure.into());
@@ -720,24 +701,11 @@ pub(crate) fn elaborate_expr_defs(
     facts: Option<&NodeFacts>,
     consts: &BTreeMap<String, S<Expr<CorePhase>>>,
 ) -> Result<(Comp, Vec<CoreFn>), Error> {
-    let effect_ops: BTreeSet<String> = checked.defs.eff_ops.keys().cloned().collect();
-    let mut elab = Elab {
-        fresh: Fresh::new(),
-        ctors: &checked.defs.ctors,
-        arity: arity.clone(),
-        consts: consts.iter().map(|(k, v)| (k.clone(), v)).collect(),
-        expansion: ExpansionMap::new(),
-        checked,
-        // A re-inferred expression carries its own complete fact artifact under
-        // fresh ids; a konst body shares the checked program's facts.
-        hir: facts.map_or_else(|| hir::build(checked), |f| hir::build_for_expr(checked, f)),
-        route_output: effect_ops.contains(names::OUTPUT_PRINT_OP) && checked_routes_output(checked),
-        effect_ops,
-        show_fns: Vec::new(),
-        show_sigs: BTreeMap::new(),
-        show_seen: BTreeSet::new(),
-        strict: true,
-    };
+    // A re-inferred expression carries its own complete fact artifact under
+    // fresh ids. A konst body shares the checked program's facts.
+    let hir = facts.map_or_else(|| hir::build(checked), |f| hir::build_for_expr(checked, f));
+    let consts = consts.iter().map(|(k, v)| (k.clone(), v)).collect();
+    let mut elab = Elab::new(checked, hir, arity.clone(), consts);
     let comp = elab.elab(e, &Locals::new())?;
     Ok((comp, elab.show_fns))
 }

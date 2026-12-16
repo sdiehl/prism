@@ -137,3 +137,8 @@ stub-check:
 [group('quality')]
 doc-check:
     RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --workspace --quiet
+
+# Check every late pass on every standard library module and example.
+[group('tests')]
+verify-opt: build-release
+    python3 scripts/verify-opt.py

@@ -33,9 +33,9 @@ use prism_syntax::names::{self, FOREVER, REPEAT_WHILE};
 use super::super::specialize_support::free_comp_vars;
 use super::super::verify::{instantiate_value_scheme, ConstructorSig, VerifyEnv};
 use super::super::{
-    CompSig, CoreFnSig, CoreInstantiation, CoreQuantifier, CoreType, LoweredType, TypedBinder,
-    TypedComp, TypedCompKind, TypedCoreFn, TypedHandleOp, TypedHandler, TypedPattern, TypedValue,
-    TypedValueKind,
+    on_core_stack, CompSig, CoreFnSig, CoreInstantiation, CoreQuantifier, CoreType, LoweredType,
+    TypedBinder, TypedComp, TypedCompKind, TypedCoreFn, TypedHandleOp, TypedHandler, TypedPattern,
+    TypedValue, TypedValueKind,
 };
 use super::as_var;
 use super::plan::EffectPlan;
@@ -415,6 +415,12 @@ impl Eraser<'_> {
     // loops included), so it is matched first; a `break` handler (wrapping the
     // driver call) before `continue` (whose handler nests inside the body).
     fn erase(&mut self, c: &TypedComp, env: &mut TypeEnv) -> TypedComp {
+        // A flat source block becomes a deep bind chain. Check the remaining
+        // stack at every descent, including nested control templates.
+        on_core_stack(|| self.erase_on_core_stack(c, env))
+    }
+
+    fn erase_on_core_stack(&mut self, c: &TypedComp, env: &mut TypeEnv) -> TypedComp {
         if let Some(body) = match_return(c) {
             if !self.has_foreign_effect(body) {
                 let mark = self.generated.len();
@@ -2012,6 +2018,34 @@ mod tests {
     use crate::types::ty::Label;
 
     use super::*;
+
+    const DEEP_BINDS: usize = 12_000;
+
+    #[test]
+    fn control_erasure_preserves_deep_binds_and_restores_scope() {
+        on_core_stack(|| {
+            let name = Sym::new("shadowed");
+            let binder = TypedBinder::new(name, CoreType::Source(Type::Unit));
+            let mut body = value_return(unit_value_typed());
+            for _ in 0..DEEP_BINDS {
+                body = bind(value_return(unit_value_typed()), binder.clone(), body);
+            }
+            let plan = EffectPlan::analyze(&[]);
+            let mut env = TypeEnv::new();
+            env.insert(name, CoreType::Source(Type::Int));
+            let erased = test_eraser(&plan).erase(&body, &mut env);
+            assert_eq!(env.get(&name), Some(&CoreType::Source(Type::Int)));
+            let mut cursor = &erased;
+            for _ in 0..DEEP_BINDS {
+                let TypedCompKind::Bind(_, local, tail) = cursor.kind() else {
+                    panic!("erasure dropped a bind");
+                };
+                assert_eq!(local.ty(), binder.ty());
+                cursor = tail;
+            }
+            assert!(matches!(cursor.kind(), TypedCompKind::Return(_)));
+        });
+    }
 
     fn test_eraser(plan: &EffectPlan) -> Eraser<'_> {
         Eraser {

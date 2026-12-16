@@ -176,6 +176,22 @@ unknown
 
 > **Try it:** Add `Ultraviolet(Int)` to `Reading`. Let the compiler show every match that became incomplete, then decide separately what `describe` and `visible_name` should do with it.
 
+## Try two samples at once
+
+Imagine turning up the volume on two audio samples. A `FlatArray(Float)` stores samples side by side. `fa_fload(samples, 0)` reads the first two into a single value. `simd_fsplat(2.0)` supplies the same gain to both lanes, so one multiplication doubles both samples.
+
+```prism
+{{#include ../../examples/packed.pr}}
+```
+
+```output
+3.5
+0
+7
+```
+
+The first line comes from the original array. The other two lines come from the updated copy. We wrote the pair starting at index 1, so we used `fa_fstore_unaligned`. The [aligned version](../spec.md#packed-buffers) expects an even index. Both require room for two samples.
+
 ## Checkpoint
 
 You are ready to continue when you can explain:

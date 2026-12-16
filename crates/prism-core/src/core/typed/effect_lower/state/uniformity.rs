@@ -627,8 +627,7 @@ pub fn produces(
         }
         TypedCompKind::Bind(m, x, n) => {
             produces(m, loc, ops, latent, flow) || {
-                let mut loc2 = loc.clone();
-                loc2.insert(x.name(), flow::result_sig_in(m, loc, latent, flow));
+                let loc2 = flow::bind_loc(m, x, loc, latent, flow);
                 produces(n, &loc2, ops, latent, flow)
             }
         }
@@ -663,8 +662,7 @@ pub fn tail_kind(
             kinds.get(operation).copied()
         }
         TypedCompKind::Bind(mm, x, n) if !produces(mm, loc, ops, latent, flow) => {
-            let mut loc2 = loc.clone();
-            loc2.insert(x.name(), flow::result_sig_in(mm, loc, latent, flow));
+            let loc2 = flow::bind_loc(mm, x, loc, latent, flow);
             tail_kind(n, &loc2, ops, kinds, latent, flow)
         }
         _ => None,
@@ -687,16 +685,17 @@ fn reads_produced_value(
         .copied()
         .filter(|op| !plan.value_shaped(*op) && !plan.reified.contains(op))
         .collect();
-    fns.iter().any(|f| {
-        binds_produced_value(
-            f.body(),
-            &flow::param_loc(f, flow),
-            &ops,
-            plan,
-            latent,
-            flow,
-        )
-    })
+    !ops.is_empty()
+        && fns.iter().any(|f| {
+            binds_produced_value(
+                f.body(),
+                &flow::param_loc(f, flow),
+                &ops,
+                plan,
+                latent,
+                flow,
+            )
+        })
 }
 
 fn binds_produced_value(
@@ -725,11 +724,10 @@ fn binds_produced_value(
     let rebuilt =
         plan.answer == StateAnswerMode::Accumulator && *x.ty() == CoreType::Source(Type::Unit);
     let read = !rebuilt
-        && free_comp_vars(n).contains(&x.name())
-        && needs_producer_result(m, loc, ops, plan, latent, flow);
+        && needs_producer_result(m, loc, ops, plan, latent, flow)
+        && free_comp_vars(n).contains(&x.name());
     read || binds_produced_value(m, loc, ops, plan, latent, flow) || {
-        let mut loc2 = loc.clone();
-        loc2.insert(x.name(), flow::result_sig_in(m, loc, latent, flow));
+        let loc2 = flow::bind_loc(m, x, loc, latent, flow);
         binds_produced_value(n, &loc2, ops, plan, latent, flow)
     }
 }
@@ -747,8 +745,7 @@ fn needs_producer_result(
 ) -> bool {
     if plan.answer == StateAnswerMode::Producer {
         if let TypedCompKind::Bind(m, x, n) = head.kind() {
-            let mut inner = loc.clone();
-            inner.insert(x.name(), flow::result_sig_in(m, loc, latent, flow));
+            let inner = flow::bind_loc(m, x, loc, latent, flow);
             return needs_producer_result(n, &inner, ops, plan, latent, flow);
         }
     }
@@ -798,52 +795,19 @@ fn value_coincident(
     }
 }
 
-/// Whether the threaded loop's answer is the one the program means, which is the
-/// precondition the threading itself runs under.
-///
-/// In [`StateAnswerMode::Producer`] the loop yields the accumulator while the
-/// answer is the producer's value, so the two must coincide: every fold handle's
-/// body must be value-coincident. Otherwise the builder must preserve the
-/// producer's result separately from its accumulator.
-#[must_use]
-pub fn threads(plan: &FoldPlan, fns: &[TypedCoreFn], analysis: &StateAnalysis<'_>) -> bool {
-    let StateAnalysis { ids, .. } = analysis;
-    if plan.ops.iter().any(|op| ids.id(*op).is_none()) {
-        analysis.note("an operation without an id");
-        return false;
-    }
-    if plan.answer != StateAnswerMode::Producer {
-        return true;
-    }
-    match coincides(plan, fns, analysis) {
-        Ok(true) => true,
-        Ok(false) => {
-            analysis.note("a fold body whose answer is not the accumulator");
-            false
-        }
-        Err(why) => {
-            analysis.note(why);
-            false
-        }
-    }
-}
-
-/// Whether every fold handle's body answers with the accumulator it threads.
-///
-/// `Err` when the handles cannot be collected at all, which is a different
-/// answer from a body that does not coincide: the caller decides which of the
-/// two it can recover from.
+/// A producer can return just the accumulator only if every fold body
+/// answers with that same value. Use the handles collected for this attempt.
 fn coincides(
     plan: &FoldPlan,
     fns: &[TypedCoreFn],
+    handles: &[&TypedComp],
     analysis: &StateAnalysis<'_>,
-) -> Result<bool, String> {
+) -> bool {
     let StateAnalysis { latent, flow, .. } = analysis;
-    let handles = fusion_handles(fns, latent)?;
     // A producer can be called under several handlers. Every clause for
     // its final read must pass the same state to both applications of k.
     let mut reads: BTreeSet<_> = plan.pins.keys().copied().collect();
-    for handle in &handles {
+    for handle in handles {
         if let TypedCompKind::Handle { ops, .. } = handle.kind() {
             if !ops.arms().iter().any(|arm| reads.contains(&arm.name())) {
                 continue;
@@ -855,7 +819,7 @@ fn coincides(
             }
         }
     }
-    Ok(handles.iter().all(|h| {
+    handles.iter().all(|h| {
         let TypedCompKind::Handle { body, .. } = h.kind() else {
             return true;
         };
@@ -865,13 +829,13 @@ fn coincides(
         let folding = judge_handle(h, latent)
             .is_ok_and(|judged| matches!(judged.class, HandleClass::Fold { .. }));
         !folding || value_coincident(body, &reads, fns, latent, flow, &mut BTreeSet::new())
-    }))
+    })
 }
 
 /// The fused operations a function is latent in, which are the ones whose
 /// accumulator it threads. Empty for a function that is not a producer.
-pub(super) fn producer_ops(f: &TypedCoreFn, ops: &BTreeSet<Sym>, latent: &Latent) -> BTreeSet<Sym> {
-    latent.get(&f.name()).map_or_default(|s| {
+pub(super) fn producer_ops(name: Sym, ops: &BTreeSet<Sym>, latent: &Latent) -> BTreeSet<Sym> {
+    latent.get(&name).map_or_default(|s| {
         s.iter()
             .map(|m| m.id)
             .filter(|id| ops.contains(id))
@@ -932,7 +896,7 @@ pub fn fold_uniform(
     // reified rewrite because they run under one.
     let producers: Vec<_> = fns
         .iter()
-        .map(|f| producer_ops(f, &ops, latent))
+        .map(|f| producer_ops(f.name(), &ops, latent))
         .filter(|ops| !ops.is_empty())
         .collect();
     // A stored value or payload may cross scopes with incompatible evidence
@@ -1251,10 +1215,9 @@ pub fn fold_uniform(
     // accumulator carries the value beside it instead of rebuilding it. The
     // accumulator-only conventions stay where they hold, because the pair costs
     // a product at every scope boundary that crosses a function.
-    if plan.answer == StateAnswerMode::Producer
-        && !plan.early.short_circuits()
-        && coincides(&plan, fns, analysis) == Ok(false)
-    {
+    let needs_pair =
+        plan.answer == StateAnswerMode::Producer && !coincides(&plan, fns, &handles, analysis);
+    if needs_pair && !plan.early.short_circuits() {
         plan.answer = StateAnswerMode::Pair;
     }
 
@@ -1288,7 +1251,7 @@ pub fn fold_uniform(
     for f in fns {
         // A reified operation threads nothing, so its producers have no
         // threaded signature to check for it.
-        let ops = &producer_ops(f, &plan.ops, latent) - &plan.reified;
+        let ops = &producer_ops(f.name(), &plan.ops, latent) - &plan.reified;
         if !ops.is_empty() {
             let Some(named) = name_ambient(f, &ops, &plan, ids) else {
                 return analysis.decline(format!("`{}`: no ambient row", f.name().as_str()));
@@ -1299,6 +1262,14 @@ pub fn fold_uniform(
         }
     }
 
+    // Preserve the order of decline reasons. A short-circuiting fold cannot
+    // carry a separate producer answer through its existing step protocol.
+    if plan.ops.iter().any(|op| ids.id(*op).is_none()) {
+        return analysis.decline("an operation without an id");
+    }
+    if needs_pair && plan.answer == StateAnswerMode::Producer {
+        return analysis.decline("a fold body whose answer is not the accumulator");
+    }
     Some(plan)
 }
 
@@ -1425,8 +1396,7 @@ fn mixed_call(
         }
         TypedCompKind::Bind(m, x, n) => {
             mixed_call(m, loc, ops, latent, flow, mixed);
-            let mut loc2 = loc.clone();
-            loc2.insert(x.name(), flow::result_sig_in(m, loc, latent, flow));
+            let loc2 = flow::bind_loc(m, x, loc, latent, flow);
             mixed_call(n, &loc2, ops, latent, flow, mixed);
         }
         _ => {

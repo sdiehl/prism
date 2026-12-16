@@ -207,6 +207,29 @@ impl Tc<'_> {
         scheme
     }
 
+    /// Check initializers in order, generalizing before extending the scope.
+    /// Tooltip inference delimits an effect row at each node, so it must
+    /// re-enter the regular judgment for each nested binding.
+    fn bind_lets<'e>(
+        &mut self,
+        env: &Env,
+        mut expr: &'e S<Expr<Core>>,
+        mut nested: impl FnMut(NodeId),
+    ) -> Result<(Env, &'e S<Expr<Core>>), TypeError> {
+        let mut scope = env.clone();
+        while let Expr::Let(name, value, rest) = &expr.node {
+            let ty = self.synth(&scope, value)?;
+            let scheme = self.generalize_let(&scope, value, &ty);
+            scope.insert_local(Sym::from(name), scheme);
+            expr = rest;
+            if self.track_tooltips || !matches!(expr.node, Expr::Let(..)) {
+                break;
+            }
+            nested(expr.id);
+        }
+        Ok((scope, expr))
+    }
+
     // Record a syntactically direct operation. This is the only source of a
     // singleton operation summary; all calls through a type/signature row are
     // expanded conservatively by `note_opaque_row` below.
@@ -320,10 +343,7 @@ impl Tc<'_> {
     }
 
     fn check_node(&mut self, env: &Env, e: &S<Expr<Core>>, ty: &Type) -> Result<(), TypeError> {
-        // Checking recurses per surface node, so a long statement block (a
-        // right-nested `Let` chain) is deep recursion; grow stack segments
-        // inside the recursion, same discipline as desugar and the typed-Core
-        // builder.
+        // Branches and nested initializers still recurse outside block spines.
         stacker::maybe_grow(TC_MIN_STACK, TC_GROW_STACK, || {
             self.check_node_inner(env, e, ty)
         })
@@ -467,15 +487,9 @@ impl Tc<'_> {
                 self.check(env, t, ty)?;
                 self.check(env, e2, ty)
             }
-            (Expr::Let(x, v, b), _) => {
-                let tv = self.synth(env, v)?;
-                // Types generalize for a syntactic value only; any
-                // constraint-obligated existential stays monomorphic besides
-                // (see `generalize` and `generalize_local`).
-                let g = self.generalize_let(env, v, &tv);
-                let mut env2 = env.clone();
-                env2.insert_local(Sym::from(x), g);
-                self.check(&env2, b, ty)
+            (Expr::Let(..), _) => {
+                let (scope, tail) = self.bind_lets(env, e, |_| {})?;
+                self.check(&scope, tail, ty)
             }
             (Expr::Match(s, arms), _) => {
                 let ts = self.synth(env, s)?;
@@ -819,15 +833,15 @@ impl Tc<'_> {
                 self.check(env, e2, &tt)?;
                 Ok(self.apply(&tt))
             }
-            Expr::Let(x, v, b) => {
-                let tv = self.synth(env, v)?;
-                // Types generalize for a syntactic value only; any
-                // constraint-obligated existential stays monomorphic besides
-                // (see `generalize` and `generalize_local`).
-                let g = self.generalize_let(env, v, &tv);
-                let mut env2 = env.clone();
-                env2.insert_local(Sym::from(x), g);
-                self.synth(&env2, b)
+            Expr::Let(..) => {
+                let mut nested = Vec::new();
+                let (scope, tail) = self.bind_lets(env, e, |id| nested.push(id))?;
+                let result = self.synth(&scope, tail)?;
+                // The outer node is recorded by synth_expecting. Preserve the
+                // postorder of the intermediate nodes for checked HIR.
+                self.pending
+                    .extend(nested.into_iter().rev().map(|id| (id, result.clone())));
+                Ok(result)
             }
             Expr::Lam(ps, body) => {
                 let mut env2 = env.clone();
@@ -1236,19 +1250,17 @@ impl Tc<'_> {
                         // what the fresh *existentials* below do for the op's row
                         // variables.
                         let mut skolems = Vec::new();
+                        let mut types = Vec::new();
                         for v in Self::op_signature_vars(&op_params, &op_ret) {
                             let sk = Sym::fresh_named(v);
-                            for q in &mut op_params {
-                                *q = q.subst_var(v, &Type::Var(sk));
-                            }
-                            op_ret = op_ret.subst_var(v, &Type::Var(sk));
+                            types.push((v, Type::Var(sk)));
                             self.ctx.push(Entry::Uni(sk));
                             skolems.push(sk);
                         }
                         // Open the op's free row variables per handler clause, so a
                         // row-polymorphic argument (`fork`'s fiber thunk) does not
                         // pin the handler's answer row to a rigid variable.
-                        self.open_op_rows(&mut op_params, &mut op_ret);
+                        self.open_op_rows(&mut op_params, &mut op_ret, &types);
                         let mut env2 = env.clone();
                         for (pname, pty) in params.iter().zip(op_params.iter()) {
                             env2.insert_local(Sym::from(pname), pty.clone());
@@ -1773,18 +1785,29 @@ impl Tc<'_> {
     // stored signature; a handler clause opens it fresh so it unifies downstream
     // with the reified answer row instead of leaking a rigid variable. Ops with
     // no free row variable are untouched.
-    fn open_op_rows(&mut self, params: &mut [Type], ret: &mut Type) {
+    fn open_op_rows(&mut self, params: &mut [Type], ret: &mut Type, types: &[(Sym, Type)]) {
         let mut rows = BTreeSet::new();
         for p in params.iter() {
             super::env::collect_row_vars(p, &mut rows);
         }
         super::env::collect_row_vars(ret, &mut rows);
-        for v in rows {
-            let e = EffRow::Exist(self.push_ex_row());
-            for p in params.iter_mut() {
-                *p = p.subst_row_var(v, &e);
+        let bindings: Vec<_> = rows
+            .into_iter()
+            .map(|v| (v, EffRow::Exist(self.push_ex_row())))
+            .collect();
+        Self::instantiate_op(params, ret, types, &bindings);
+    }
+
+    fn instantiate_op(
+        params: &mut [Type],
+        ret: &mut Type,
+        types: &[(Sym, Type)],
+        rows: &[(Sym, EffRow)],
+    ) {
+        if !types.is_empty() || !rows.is_empty() {
+            for ty in params.iter_mut().chain([ret]) {
+                *ty = ty.instantiate(types, rows);
             }
-            *ret = ret.subst_row_var(v, &e);
         }
     }
 
@@ -1808,12 +1831,8 @@ impl Tc<'_> {
         if rows.is_empty() {
             return;
         }
-        for v in rows {
-            for p in params.iter_mut() {
-                *p = p.subst_row_var(v, &target);
-            }
-            *ret = ret.subst_row_var(v, &target);
-        }
+        let bindings: Vec<_> = rows.into_iter().map(|v| (v, target.clone())).collect();
+        Self::instantiate_op(params, ret, &[], &bindings);
         // The op's own effect label was just absorbed into the ambient tail
         // (`perform_ty`, rule 1), and that same tail is what the callback row
         // variable now binds to; a higher-order op like `fork(() -> a ! {Async(a)
@@ -1864,11 +1883,12 @@ impl Tc<'_> {
         }
         let mut rv = BTreeSet::new();
         collect_type_vars(&ret, &mut rv);
-        for v in rv {
-            if !pv.contains(&v) {
-                let e = self.push_ex();
-                ret = ret.subst_var(v, &Type::Exist(e));
-            }
+        let fresh: Vec<_> = rv
+            .difference(&pv)
+            .map(|&v| (v, Type::Exist(self.push_ex())))
+            .collect();
+        if !fresh.is_empty() {
+            ret = ret.instantiate(&fresh, &[]);
         }
         self.bind_op_rows_to_ambient(&mut params, &mut ret);
         Ok(Type::fun(params, ret))

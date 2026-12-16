@@ -6,7 +6,8 @@
 //! only; the algorithms that drive them live in `infer`, `context`,
 //! `subsume`, and the other sibling modules.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::ops::{Deref, Range};
 
 use marginalia::Span;
 
@@ -90,6 +91,109 @@ pub(super) enum Entry {
     SolvedRow(u32, EffRow),
 }
 
+impl Entry {
+    const fn existential(&self) -> Option<u32> {
+        match self {
+            Self::Ex(id) | Self::Solved(id, _) | Self::ExRow(id) | Self::SolvedRow(id, _) => {
+                Some(*id)
+            }
+            Self::Uni(_) | Self::RowUni(_) | Self::Marker(_) => None,
+        }
+    }
+}
+
+/// Context order determines scope. Type and row existentials use a single
+/// fresh supply, so both can share a lookup index. Only the ordered entries
+/// are ever iterated when making a checking or diagnostic decision.
+#[derive(Clone, Default)]
+pub(super) struct Context {
+    entries: Vec<Entry>,
+    positions: HashMap<u32, usize>,
+}
+
+impl Deref for Context {
+    type Target = [Entry];
+
+    fn deref(&self) -> &[Entry] {
+        &self.entries
+    }
+}
+
+impl FromIterator<Entry> for Context {
+    fn from_iter<T: IntoIterator<Item = Entry>>(entries: T) -> Self {
+        let mut ctx = Self::default();
+        ctx.extend(entries);
+        ctx
+    }
+}
+
+impl Extend<Entry> for Context {
+    fn extend<T: IntoIterator<Item = Entry>>(&mut self, entries: T) {
+        for entry in entries {
+            self.push(entry);
+        }
+    }
+}
+
+impl Context {
+    pub(super) fn position(&self, id: u32) -> Option<usize> {
+        self.positions.get(&id).copied()
+    }
+
+    pub(super) fn push(&mut self, entry: Entry) {
+        if let Some(id) = entry.existential() {
+            let previous = self.positions.insert(id, self.entries.len());
+            debug_assert!(previous.is_none());
+        }
+        self.entries.push(entry);
+    }
+
+    pub(super) fn solve(&mut self, at: usize, solution: Entry) {
+        debug_assert_eq!(self.entries[at].existential(), solution.existential());
+        self.entries[at] = solution;
+    }
+
+    pub(super) fn clear(&mut self) {
+        self.entries.clear();
+        self.positions.clear();
+    }
+
+    pub(super) fn truncate(&mut self, at: usize) {
+        for entry in self.entries.drain(at..) {
+            if let Some(id) = entry.existential() {
+                self.positions.remove(&id);
+            }
+        }
+    }
+
+    fn reindex(&mut self, start: usize) {
+        for (i, entry) in self.entries.iter().enumerate().skip(start) {
+            if let Some(id) = entry.existential() {
+                self.positions.insert(id, i);
+            }
+        }
+    }
+
+    pub(super) fn splice(&mut self, range: Range<usize>, entries: impl IntoIterator<Item = Entry>) {
+        let start = range.start;
+        for old in self.entries.splice(range, entries) {
+            if let Some(id) = old.existential() {
+                self.positions.remove(&id);
+            }
+        }
+        self.reindex(start);
+    }
+
+    pub(super) fn retire_unis(&mut self, names: &[Sym]) {
+        let before = self.len();
+        self.entries
+            .retain(|entry| !matches!(entry, Entry::Uni(name) if names.contains(name)));
+        if before != self.len() {
+            self.reindex(0);
+        }
+    }
+}
+
 // One dispatch site: the constraints instantiated at `span`, resolved together
 // into the site's dict vector at the end of the declaration.
 pub(super) struct Wanted {
@@ -126,7 +230,7 @@ pub(super) struct HoleSite {
 }
 
 pub(super) struct Tc<'a> {
-    pub(super) ctx: Vec<Entry>,
+    pub(super) ctx: Context,
     pub(super) next: u32,
     pub(super) seeds: u32,
     pub(super) ctors: &'a BTreeMap<String, CtorInfo>,
@@ -421,4 +525,32 @@ pub(super) struct PendingResidual {
 pub(super) struct BodyWitness {
     pub(super) effects: Effects,
     pub(super) closed: bool,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Context, Entry, Sym, Type};
+
+    #[test]
+    fn context_positions_follow_scope_edits_and_rollback() {
+        let a = Sym::from("a");
+        let mut ctx: Context = [Entry::Ex(0), Entry::Uni(a), Entry::ExRow(1)]
+            .into_iter()
+            .collect();
+        let original = ctx.clone();
+        ctx.splice(0..1, [Entry::Ex(2), Entry::Solved(0, Type::Exist(2))]);
+        assert_eq!(ctx.position(1), Some(3));
+        ctx.retire_unis(&[a]);
+        assert_eq!(ctx.position(1), Some(2));
+        ctx.truncate(2);
+        assert_eq!(ctx.position(1), None);
+        ctx.push(Entry::Ex(1));
+        ctx.solve(2, Entry::Solved(1, Type::Exist(0)));
+        assert_eq!(ctx.position(1), Some(2));
+        ctx = original;
+        assert_eq!(ctx.position(2), None);
+        assert!(matches!(ctx[ctx.position(1).unwrap()], Entry::ExRow(1)));
+        ctx.clear();
+        assert_eq!(ctx.position(0), None);
+    }
 }

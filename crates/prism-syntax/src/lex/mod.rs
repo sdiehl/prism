@@ -10,7 +10,7 @@ use std::convert::Infallible;
 
 use logos::Logos;
 use marginalia::{TriviaLexer, TriviaTable};
-use offsides::{LayoutConfig, LayoutLexer, LayoutMode, OpenerRule};
+use offsides::{Layout, LayoutConfig, LayoutLexer, LayoutMode, OpenerRule};
 
 use crate::error::LexError;
 
@@ -209,24 +209,137 @@ pub fn lex_raw(src: &str) -> Result<(Vec<LexSpanned>, TriviaTable), LexError> {
 pub fn lex(src: &str) -> Result<(Vec<LexSpanned>, TriviaTable), LexError> {
     let (clean, table) = lex_raw(src)?;
     let clean = inject_decl_openers(clean, src);
-    let cfg = LayoutConfig::new(opens_block)
+    Ok((layout(src, layout_positions(src, clean)), table))
+}
+
+// Preserve a real token's start alongside the position used for indentation.
+// Virtual tokens take their positions from the layout engine.
+struct LayoutToken {
+    start: Option<usize>,
+    token: Token,
+}
+
+impl Layout for LayoutToken {
+    fn v_open() -> Self {
+        Self {
+            start: None,
+            token: Token::VOpen,
+        }
+    }
+    fn v_close() -> Self {
+        Self {
+            start: None,
+            token: Token::VClose,
+        }
+    }
+    fn v_sep() -> Self {
+        Self {
+            start: None,
+            token: Token::VSemi,
+        }
+    }
+}
+
+type LayoutItem = (usize, LayoutToken, usize);
+
+// Conditional openers and indentation comparisons only inspect a column
+// on the first token of a line. Offsides scans the whole line prefix for
+// every lookup, so use column zero for interior tokens. Ends stay exact
+// for multiline tokens and virtual separators and closes. A virtual open
+// always uses a line's first token.
+fn layout_positions(src: &str, tokens: Vec<LexSpanned>) -> impl Iterator<Item = LayoutItem> + '_ {
+    let mut previous = None;
+    let mut line_start = 0;
+    tokens.into_iter().map(move |(lo, token, hi)| {
+        let mut position = lo;
+        if let Some(prev) = previous.replace(lo) {
+            if let Some(newline) = src[prev..lo].rfind('\n') {
+                line_start = prev + newline + 1;
+            } else {
+                position = line_start;
+            }
+        }
+        (
+            position,
+            LayoutToken {
+                start: Some(lo),
+                token,
+            },
+            hi,
+        )
+    })
+}
+
+fn layout(src: &str, tokens: impl Iterator<Item = LayoutItem>) -> Vec<LexSpanned> {
+    let cfg = LayoutConfig::new(|t: &LayoutToken| opens_block(&t.token))
         .with_mode(LayoutMode::Eager)
         .with_opener_rule(OpenerRule::Conditional)
         .with_brackets(
-            |t| matches!(t, Token::LParen | Token::LBracket | Token::LBrace),
-            |t| matches!(t, Token::RParen | Token::RBracket | Token::RBrace),
+            |t| matches!(t.token, Token::LParen | Token::LBracket | Token::LBrace),
+            |t| matches!(t.token, Token::RParen | Token::RBracket | Token::RBrace),
         )
-        .with_carry_openers(|t| matches!(t, Token::Fn));
-    // The layout pass only forwards errors from its input, which is infallible.
-    let layered = LayoutLexer::new(clean.into_iter().map(Ok::<_, Infallible>), src, cfg);
-    // Strip the synthetic head openers: they have served their purpose once the
-    // layout pass has opened each declaration body, and the grammar never names
-    // them.
-    let tokens = layered
-        .filter_map(|r| match r {
-            Ok((_, Token::VHead, _)) => None,
-            Ok(t) => Some(t),
+        .with_carry_openers(|t| matches!(t.token, Token::Fn));
+    let input = tokens.map(Ok::<_, Infallible>);
+    LayoutLexer::new(input, src, cfg)
+        .filter_map(|item| {
+            let Ok((lo, LayoutToken { start, token }, hi)) = item;
+            (token != Token::VHead).then_some((start.unwrap_or(lo), token, hi))
         })
-        .collect();
-    Ok((tokens, table))
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fmt::Write;
+
+    use super::{inject_decl_openers, layout, layout_positions, lex, lex_raw, LayoutToken};
+
+    const BINDINGS: usize = 4_000;
+
+    #[test]
+    fn nested_let_column_work_is_bounded_by_source_bytes() {
+        let mut src = String::from("fn main() =\n  ");
+        for i in 0..BINDINGS {
+            write!(src, "let x{i} = {i} in ").unwrap();
+        }
+        src.push_str("()");
+        let (tokens, _) = lex_raw(&src).unwrap();
+        let tokens = layout_positions(&src, tokens);
+        // Each lookup scans from the preceding newline. No two lookups
+        // should pay for the same byte of a long line.
+        let prefix_bytes: usize = tokens
+            .map(|(lo, _, _)| {
+                let prefix = &src[..lo];
+                prefix.len() - prefix.rfind('\n').map_or(0, |i| i + 1)
+            })
+            .sum();
+        assert!(prefix_bytes <= src.len(), "{prefix_bytes} bytes scanned");
+    }
+
+    #[test]
+    fn layout_matches_original_offsets_including_virtual_tokens() {
+        for src in [
+            "  fn main() =\r\n\t\tlet x = 1 in x\r\n",
+            "class Show(a)\n  fn show(x : a) : String\nfn f(x) = x",
+            "fn f(x) =\n  if x then\n    \"λ {x}\"\n  else\n    \"ok\"",
+            "fn f(\n  x : Int,\n  y : Int\n) =\n  x + y",
+            "fn g() =\n  let s = \"\"\"\n    text\n    \"\"\"\n  s",
+        ] {
+            let (raw, _) = lex_raw(src).unwrap();
+            let original = inject_decl_openers(raw, src)
+                .into_iter()
+                .map(|(lo, token, hi)| {
+                    (
+                        lo,
+                        LayoutToken {
+                            start: Some(lo),
+                            token,
+                        },
+                        hi,
+                    )
+                });
+            let expected = layout(src, original);
+            assert_eq!(lex(src).unwrap().0, expected, "{src}");
+        }
+    }
 }

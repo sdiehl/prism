@@ -1161,3 +1161,11 @@ fn property_replay_llvm_matches_interpreter() {
 fn property_replay_mlir_matches_interpreter() {
     check_property_replay("shrink-mlir", build_mlir_on);
 }
+
+#[test]
+fn duplicate_fixture_stems_have_distinct_artifacts() {
+    let first = temp_bin("state", "scoped_wait");
+    let second = temp_bin("state", "scoped_wait");
+    assert_ne!(first, second);
+    assert_ne!(first.with_extension("bc"), second.with_extension("bc"));
+}

@@ -15,6 +15,7 @@
     "typecheck": "tsc --noEmit",
     "lint": "biome check .",
     "format": "biome format --write .",
+    "check:runner": "node test/runner.mjs",
     "check:viewer": "node test/build.mjs && node test/viewer.mjs"
   },
   "dependencies": {

@@ -239,14 +239,26 @@ impl EffRow {
 
     #[must_use]
     pub fn subst_row_var(&self, name: Sym, with: &Self) -> Self {
+        self.replace_free(&|_| None, &|n| (n == name).then_some(with))
+    }
+
+    fn replace_free<'a>(
+        &self,
+        types: &dyn Fn(Sym) -> Option<&'a Type>,
+        rows: &dyn Fn(Sym) -> Option<&'a Self>,
+    ) -> Self {
         match self {
-            Self::Var(n) if *n == name => with.clone(),
-            Self::Extend(l, r) => Self::Extend(
+            Self::Var(n) => rows(*n).unwrap_or(self).clone(),
+            Self::Extend(label, tail) => Self::Extend(
                 Label {
-                    name: l.name,
-                    args: l.args.iter().map(|a| a.subst_row_var(name, with)).collect(),
+                    name: label.name,
+                    args: label
+                        .args
+                        .iter()
+                        .map(|arg| arg.replace_free(types, rows))
+                        .collect(),
                 },
-                Box::new(r.subst_row_var(name, with)),
+                Box::new(tail.replace_free(types, rows)),
             ),
             other => other.clone(),
         }
@@ -668,65 +680,58 @@ impl Type {
 
     #[must_use]
     pub fn subst_var(&self, name: Sym, with: &Self) -> Self {
-        match self {
-            Self::Var(n) if *n == name => with.clone(),
-            Self::Forall(n, t) if *n != name => Self::Forall(*n, Box::new(t.subst_var(name, with))),
-            Self::RowForall(n, t) => Self::RowForall(*n, Box::new(t.subst_var(name, with))),
-            Self::Fun(ps, row, r) => Self::Fun(
-                ps.iter().map(|p| p.subst_var(name, with)).collect(),
-                row.map_args(&|a| a.subst_var(name, with)),
-                Box::new(r.subst_var(name, with)),
-            ),
-            Self::Con(n, ps) => Self::Con(*n, ps.iter().map(|p| p.subst_var(name, with)).collect()),
-            Self::App(h, a) => Self::app(h.subst_var(name, with), a.subst_var(name, with)),
-            Self::Tuple(ts) => Self::Tuple(ts.iter().map(|t| t.subst_var(name, with)).collect()),
-            Self::UnboxedTuple(ts) => {
-                Self::UnboxedTuple(ts.iter().map(|t| t.subst_var(name, with)).collect())
-            }
-            Self::UnboxedRecord(fs) => Self::UnboxedRecord(
-                fs.iter()
-                    .map(|(n, t)| (*n, t.subst_var(name, with)))
-                    .collect(),
-            ),
-            Self::OrNull(a) => Self::OrNull(Box::new(a.subst_var(name, with))),
-            Self::Coeffect(a, r) => Self::Coeffect(Box::new(a.subst_var(name, with)), r.clone()),
-            Self::Row(r) => Self::Row(r.map_args(&|a| a.subst_var(name, with))),
-            other => other.clone(),
-        }
+        self.replace_free(&|n| (n == name).then_some(with), &|_| None)
     }
 
     #[must_use]
     pub fn subst_row_var(&self, name: Sym, with: &EffRow) -> Self {
+        self.replace_free(&|_| None, &|n| (n == name).then_some(with))
+    }
+
+    /// Substitute type and row parameters together. Replacements are
+    /// simultaneous and must be fresh with respect to nested binders.
+    #[must_use]
+    pub fn instantiate(&self, types: &[(Sym, Self)], rows: &[(Sym, EffRow)]) -> Self {
+        if types.is_empty() && rows.is_empty() {
+            return self.clone();
+        }
+        self.replace_free(
+            &|name| types.iter().find(|(n, _)| *n == name).map(|(_, ty)| ty),
+            &|name| rows.iter().find(|(n, _)| *n == name).map(|(_, row)| row),
+        )
+    }
+
+    pub(super) fn replace_free<'a>(
+        &self,
+        types: &dyn Fn(Sym) -> Option<&'a Self>,
+        rows: &dyn Fn(Sym) -> Option<&'a EffRow>,
+    ) -> Self {
+        let subst = |ty: &Self| ty.replace_free(types, rows);
         match self {
-            Self::Fun(ps, row, r) => Self::Fun(
-                ps.iter().map(|p| p.subst_row_var(name, with)).collect(),
-                row.subst_row_var(name, with),
-                Box::new(r.subst_row_var(name, with)),
+            Self::Var(name) => types(*name).unwrap_or(self).clone(),
+            Self::Forall(n, t) => Self::Forall(
+                *n,
+                Box::new(t.replace_free(&|v| if v == *n { None } else { types(v) }, rows)),
             ),
-            Self::Forall(n, t) => Self::Forall(*n, Box::new(t.subst_row_var(name, with))),
-            Self::RowForall(n, t) if *n != name => {
-                Self::RowForall(*n, Box::new(t.subst_row_var(name, with)))
-            }
-            Self::Con(n, ps) => {
-                Self::Con(*n, ps.iter().map(|p| p.subst_row_var(name, with)).collect())
-            }
-            Self::App(h, a) => Self::app(h.subst_row_var(name, with), a.subst_row_var(name, with)),
-            Self::Tuple(ts) => {
-                Self::Tuple(ts.iter().map(|t| t.subst_row_var(name, with)).collect())
-            }
-            Self::UnboxedTuple(ts) => {
-                Self::UnboxedTuple(ts.iter().map(|t| t.subst_row_var(name, with)).collect())
-            }
-            Self::UnboxedRecord(fs) => Self::UnboxedRecord(
-                fs.iter()
-                    .map(|(n, t)| (*n, t.subst_row_var(name, with)))
-                    .collect(),
+            Self::RowForall(n, t) => Self::RowForall(
+                *n,
+                Box::new(t.replace_free(types, &|v| if v == *n { None } else { rows(v) })),
             ),
-            Self::OrNull(a) => Self::OrNull(Box::new(a.subst_row_var(name, with))),
-            Self::Coeffect(a, r) => {
-                Self::Coeffect(Box::new(a.subst_row_var(name, with)), r.clone())
+            Self::Fun(ps, row, result) => Self::Fun(
+                ps.iter().map(subst).collect(),
+                row.replace_free(types, rows),
+                Box::new(subst(result)),
+            ),
+            Self::Con(n, ps) => Self::Con(*n, ps.iter().map(subst).collect()),
+            Self::App(h, a) => Self::app(subst(h), subst(a)),
+            Self::Tuple(ts) => Self::Tuple(ts.iter().map(subst).collect()),
+            Self::UnboxedTuple(ts) => Self::UnboxedTuple(ts.iter().map(subst).collect()),
+            Self::UnboxedRecord(fs) => {
+                Self::UnboxedRecord(fs.iter().map(|(n, t)| (*n, subst(t))).collect())
             }
-            Self::Row(r) => Self::Row(r.subst_row_var(name, with)),
+            Self::OrNull(a) => Self::OrNull(Box::new(subst(a))),
+            Self::Coeffect(a, r) => Self::Coeffect(Box::new(subst(a)), r.clone()),
+            Self::Row(r) => Self::Row(r.replace_free(types, rows)),
             other => other.clone(),
         }
     }
@@ -1128,5 +1133,40 @@ pub fn show_type_with_effects(ty: &Type, e: &Effects) -> String {
         ty.show()
     } else {
         format!("{} ! {}", ty.show(), show_effects(e))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{EffRow, Label, Sym, Type};
+
+    #[test]
+    fn simultaneous_instantiation_respects_type_and_row_binders() {
+        let a = Sym::from("a");
+        let b = Sym::from("b");
+        let effect = Sym::from("State");
+        let row = |ty, tail| {
+            Type::Row(EffRow::Extend(
+                Label {
+                    name: effect,
+                    args: vec![ty],
+                },
+                Box::new(tail),
+            ))
+        };
+        let body = row(Type::Var(a), EffRow::Var(a));
+        let input = Type::Tuple(vec![
+            body.clone(),
+            Type::Forall(a, Box::new(body.clone())),
+            Type::RowForall(a, Box::new(body)),
+        ]);
+        assert_eq!(
+            input.instantiate(&[(a, Type::Var(b)), (b, Type::I64)], &[(a, EffRow::Empty)]),
+            Type::Tuple(vec![
+                row(Type::Var(b), EffRow::Empty),
+                Type::Forall(a, Box::new(row(Type::Var(a), EffRow::Empty))),
+                Type::RowForall(a, Box::new(row(Type::Var(b), EffRow::Var(a)))),
+            ])
+        );
     }
 }

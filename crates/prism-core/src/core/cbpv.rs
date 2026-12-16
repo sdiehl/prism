@@ -6,6 +6,7 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use super::builtins::{Builtin, FloatOp};
 use super::effect_shape::{classify_resume, ResumeUse};
+use super::native_shape::NativeSignature;
 use super::traverse::Visit;
 use super::work::on_core_stack;
 use crate::types::Type;
@@ -211,7 +212,7 @@ impl Value {
 // re-elaborate `-x` as the `Num` negate method, which must produce
 // byte-identical Core to this node so the swap is invisible. `U64` has no lane:
 // negating an unsigned value is rejected in the typechecker.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum NegLane {
     Int,
     I64,
@@ -686,13 +687,20 @@ impl ElaboratedCore {
 /// let _ = LoweredCore::new(Core { fns: Vec::new() });
 /// ```
 #[derive(Clone, Debug)]
-pub struct LoweredCore(Core);
+pub struct LoweredCore(Core, pub(super) BTreeMap<Sym, NativeSignature>);
 
 impl LoweredCore {
+    /// Monomorphic aggregate witnesses retained at verified erasure.
+    /// Structural input has no witnesses and uses the ordinary word ABI.
+    #[must_use]
+    pub const fn aggregate_signatures(&self) -> &BTreeMap<Sym, NativeSignature> {
+        &self.1
+    }
+
     /// Wrap output that the checked public transition already validated.
     #[must_use]
     pub(super) const fn new(core: Core) -> Self {
-        Self(core)
+        Self(core, BTreeMap::new())
     }
 }
 

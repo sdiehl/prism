@@ -298,7 +298,7 @@ pub(super) fn materialize_scc_bitcode(
 }
 
 fn scc_key(
-    core: &Core,
+    core: &LoweredCore,
     ctors: &BTreeMap<String, CtorInfo>,
     members: &[Sym],
     shallow: &crate::core::Hashes,
@@ -326,9 +326,9 @@ fn scc_key(
         field(&mut hasher, &[reachability]);
     }
 
-    // Cross-SCC calls depend on the direct callee's symbol and arity, never its
-    // body. Constructor layout depends only on constructors this SCC allocates
-    // or matches. These are semantic Core facts, not name parsing.
+    // Only a concrete aggregate signature may admit a specialized leaf.
+    // Include its body because eligibility depends on supported uses.
+    // Ordinary calls still depend only on symbol and arity.
     let arities = core
         .fns
         .iter()
@@ -337,6 +337,16 @@ fn scc_key(
     let mut direct = BTreeSet::new();
     for member in members {
         direct.extend(dependencies.direct_deps(*member));
+    }
+    for name in members.iter().chain(&direct) {
+        if let Some(sig) = core.aggregate_signatures().get(name) {
+            field(&mut hasher, name.as_str().as_bytes());
+            field(&mut hasher, shallow[name].as_bytes());
+            field(
+                &mut hasher,
+                &serde_json::to_vec(sig).map_err(|e| Error::InternalInvariant(e.to_string()))?,
+            );
+        }
     }
     for dependency in direct {
         field(&mut hasher, dependency.as_str().as_bytes());

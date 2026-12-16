@@ -34,9 +34,7 @@ use super::super::super::specialize_support::{substitute_witnesses, Rewrite};
 use super::super::super::traverse::Visit;
 use super::super::super::verify::{substitute_core_type, substitute_sig};
 use super::super::super::{CoreFnSig, CoreInstantiation, CoreQuantifier, CoreType};
-use super::super::{
-    TypedBinder, TypedComp, TypedCompKind, TypedCoreFn, TypedValue, TypedValueKind,
-};
+use super::super::{reachable, reachable_from, TypedBinder, TypedComp, TypedCompKind, TypedCoreFn};
 
 /// The instance budget. A call whose instantiation *grows* the row it passes
 /// would request a fresh instance forever, so past this many the pass reports
@@ -76,45 +74,20 @@ pub fn instantiate_carriers(fns: &[TypedCoreFn]) -> Option<Vec<TypedCoreFn>> {
     // A declaration every call site instantiated is dead now, and a dead
     // declaration still carries the polymorphic carrier the instances exist to
     // settle. Dropping it is what lets the gates below see one shape.
-    let live = reachable(&all);
+    // Library builds have no entry point. Every retained declaration can
+    // still call a polymorphic original, including through another function.
+    let live = if all.iter().any(|f| f.name().as_str() == names::ENTRY_POINT) {
+        reachable(&all)
+    } else {
+        let roots = all
+            .iter()
+            .map(TypedCoreFn::name)
+            .filter(|n| !sources.contains(n))
+            .collect();
+        reachable_from(&all, roots)
+    };
     all.retain(|f| !sources.contains(&f.name()) || live.contains(&f.name()));
     Some(all)
-}
-
-/// The declarations the entry point still reaches, over direct calls and
-/// first-class references to top-level names. A declaration every call site
-/// instantiated stays out even though its own body still calls it.
-fn reachable(fns: &[TypedCoreFn]) -> BTreeSet<Sym> {
-    struct Names(BTreeSet<Sym>);
-    impl Visit for Names {
-        fn comp(&mut self, comp: &TypedComp) -> bool {
-            if let TypedCompKind::Call { callee, .. } = comp.kind() {
-                self.0.insert(*callee);
-            }
-            true
-        }
-
-        fn value(&mut self, value: &TypedValue) -> bool {
-            if let TypedValueKind::Var { name, .. } = value.kind() {
-                self.0.insert(*name);
-            }
-            true
-        }
-    }
-    let by_name: BTreeMap<Sym, &TypedCoreFn> = fns.iter().map(|f| (f.name(), f)).collect();
-    let mut visited = BTreeSet::new();
-    let mut queue = vec![Sym::new(names::ENTRY_POINT)];
-    while let Some(name) = queue.pop() {
-        if !visited.insert(name) {
-            continue;
-        }
-        if let Some(function) = by_name.get(&name) {
-            let mut found = Names(BTreeSet::new());
-            found.walk_comp(function.body());
-            queue.extend(found.0.into_iter().filter(|n| by_name.contains_key(n)));
-        }
-    }
-    visited
 }
 
 // A callback used at both empty and effectful rows needs separate calling

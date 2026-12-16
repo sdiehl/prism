@@ -2125,7 +2125,7 @@ use strip::strip_state;
 use thread::{a_kind, Threader};
 #[cfg(test)]
 use uniformity::lexical_types;
-pub use uniformity::{fold_uniform, produces, tail_kind, threads};
+pub use uniformity::{fold_uniform, produces, tail_kind};
 
 #[cfg(test)]
 mod tests;

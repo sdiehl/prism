@@ -31,7 +31,7 @@ pub mod walk;
 use crate::core::effect_abi::{
     add_synthetic_ctor, EBOUNCE, EOP, EPURE, ERESUME, PEND, SDONE, SMORE, TQCONS, TQNIL,
 };
-use crate::core::{EffectStrategy, LoweredCore, OpGrades};
+use crate::core::{EffectStrategy, LoweredCore, NativeSignature, OpGrades};
 use crate::flags::{DynFlags, EffectLowerOptions};
 use crate::types::ty::{EffRow, Label};
 use crate::types::{CtorInfo, Type};
@@ -144,6 +144,14 @@ impl TypedLowering {
         &self.core
     }
 
+    /// Snapshot the verified lowered program for native artifact lookup.
+    ///
+    /// # Errors
+    /// Returns the structural stage violations of the erased snapshot.
+    pub fn native_snapshot(&self) -> Result<LoweredCore, Vec<String>> {
+        erase_with_signatures(self.core.clone())
+    }
+
     /// The verifier environment paired with [`Self::core`].
     #[must_use]
     pub const fn env(&self) -> &VerifyEnv {
@@ -236,7 +244,7 @@ impl LoweringFacts {
         audit(&core, &self.env)
             .map_err(|violations| verification_failure(&violations))
             .map_err(TypedLoweringTransitionError::Invariant)?;
-        let core = LoweredCore::validate(core.erase()).map_err(|violations| {
+        let core = erase_with_signatures(core).map_err(|violations| {
             TypedLoweringTransitionError::Invariant(TypedCoreEffectLoweringFailure::Internal {
                 msg: format!(
                     "final lowered Core failed structural validation:\n{}",
@@ -250,6 +258,20 @@ impl LoweringFacts {
             strategy: self.strategy,
         })
     }
+}
+
+fn erase_with_signatures<P: TypedCorePhase>(
+    core: TypedCore<P>,
+) -> Result<LoweredCore, Vec<String>> {
+    let signatures = core
+        .functions()
+        .iter()
+        .filter_map(|f| NativeSignature::of(f.sig()).map(|sig| (f.name(), sig)))
+        .collect();
+
+    let mut lowered = LoweredCore::validate(core.erase())?;
+    lowered.1 = signatures;
+    Ok(lowered)
 }
 
 fn verification_failure(violations: &[CoreViolation]) -> TypedCoreEffectLoweringFailure {
@@ -384,7 +406,8 @@ pub fn lower_effects_with_options(
     options: &EffectLowerOptions,
     grades: &OpGrades,
 ) -> Result<TypedLowering, TypedCoreEffectLoweringFailure> {
-    on_core_stack(|| lower_prepared_program(core, env, ctors, *options, grades))
+    let prepared = prepare_with_options(core, env, ctors, options, grades)?;
+    prepared.lower_with(|_, _| ()).map(|(lowered, ())| lowered)
 }
 
 /// Preparation determines which functions are reachable,
@@ -393,12 +416,43 @@ pub fn lower_effects_with_options(
 ///
 #[derive(Debug)]
 pub struct Prepared {
+    options: EffectLowerOptions,
     fns: Vec<TypedCoreFn>,
     env: VerifyEnv,
     ctors: BTreeMap<String, CtorInfo>,
 }
 
 impl Prepared {
+    /// Render a diagnostic from the exact input and verified output of lowering.
+    /// The callback only borrows the artifacts, so neither tree escapes with the report.
+    ///
+    /// # Errors
+    /// Propagates construction and independent verification failures.
+    pub fn inspect<T>(
+        self,
+        render: impl FnOnce(&[TypedCoreFn], &TypedLowering) -> T,
+    ) -> Result<T, TypedCoreEffectLoweringFailure> {
+        self.lower_with(render).map(|(_, report)| report)
+    }
+
+    fn lower_with<T>(
+        self,
+        render: impl FnOnce(&[TypedCoreFn], &TypedLowering) -> T,
+    ) -> Result<(TypedLowering, T), TypedCoreEffectLoweringFailure> {
+        on_core_stack(|| {
+            if self.fns.iter().any(|f| raw_effects(f.body())) {
+                let result = lower_effectful(&self)?;
+                let report = render(&self.fns, &result);
+                Ok((result, report))
+            } else {
+                // Pure lowering verifies the prepared functions without rewriting them.
+                let result = lowered(self.fns, self.env, self.ctors, EffectStrategy::Pure)?;
+                let report = render(result.core.functions(), &result);
+                Ok((result, report))
+            }
+        })
+    }
+
     /// Reachable functions after effect preparation.
     #[must_use]
     pub fn functions(&self) -> &[TypedCoreFn] {
@@ -515,7 +569,12 @@ fn prepare_on_core_stack(
     } else {
         ctors.clone()
     };
-    Ok(Prepared { fns, env, ctors })
+    Ok(Prepared {
+        options,
+        fns,
+        env,
+        ctors,
+    })
 }
 
 /// Assign operation ids once from the whole prepared program. Strategies may
@@ -572,9 +631,6 @@ pub fn threaded_state_typed(
     let Some(plan) = state::fold_uniform(&fns, &analysis, false) else {
         return Ok(None);
     };
-    if !state::threads(&plan, &fns, &analysis) {
-        return Ok(None);
-    }
     let mut fresh = prism_common::fresh::Fresh::new();
     let Some(state::Threaded { functions, env }) = state::thread_program(
         &fns,
@@ -590,23 +646,12 @@ pub fn threaded_state_typed(
         .map_err(|violations| verification_failure(&violations))
 }
 
-fn lower_prepared_program(
-    core: TypedCore<Elaborated>,
-    env: &VerifyEnv,
-    ctors: &BTreeMap<String, CtorInfo>,
-    options: EffectLowerOptions,
-    grades: &OpGrades,
-) -> Result<TypedLowering, TypedCoreEffectLoweringFailure> {
-    let prepared = prepare_with_options(core, env, ctors, &options, grades)?;
-    let fns = prepared.fns;
-    let env = &prepared.env;
-    let ctors = &prepared.ctors;
-
-    if !fns.iter().any(|f| raw_effects(f.body())) {
-        return lowered(fns, prepared.env, prepared.ctors, EffectStrategy::Pure);
-    }
-
-    let ops = operation_ids(&fns)?;
+fn lower_effectful(prepared: &Prepared) -> Result<TypedLowering, TypedCoreEffectLoweringFailure> {
+    let options = prepared.options;
+    let fns = prepared.functions();
+    let env = prepared.env();
+    let ctors = prepared.constructors();
+    let ops = operation_ids(fns)?;
     let drift = DriftLog::new(options.quiet());
 
     // The consolidated route sees the program with every operation that
@@ -618,8 +663,8 @@ fn lower_prepared_program(
     // any other.
     let nontail = options
         .thread_nontail()
-        .then(|| erase_nontail::erase_nontail_resumes(&fns));
-    let source = nontail.as_ref().map_or(fns.as_slice(), Vec::as_slice);
+        .then(|| erase_nontail::erase_nontail_resumes(fns));
+    let source = nontail.as_ref().map_or(fns, Vec::as_slice);
     let instantiated = state::instantiate_carriers(source);
     let base = instantiated.as_ref().map_or(source, Vec::as_slice);
     let (state_latent, state_flow) = flow::deep_latent(base, &carriers);
@@ -641,9 +686,6 @@ fn lower_prepared_program(
         let Some(plan) = state::fold_uniform(state_fns, &state_analysis, cells_only) else {
             continue;
         };
-        if !state::threads(&plan, state_fns, &state_analysis) {
-            continue;
-        }
         let mut fresh = prism_common::fresh::Fresh::new();
         let Some(state::Threaded {
             mut functions,
@@ -786,9 +828,12 @@ fn lowered(
 // The functions reachable from the entry point, over direct calls and
 // first-class references to top-level names.
 fn reachable(fns: &[TypedCoreFn]) -> BTreeSet<Sym> {
+    reachable_from(fns, vec![Sym::new(ENTRY_POINT)])
+}
+
+fn reachable_from(fns: &[TypedCoreFn], mut queue: Vec<Sym>) -> BTreeSet<Sym> {
     let map: BTreeMap<Sym, &TypedCoreFn> = fns.iter().map(|f| (f.name(), f)).collect();
     let mut visited: BTreeSet<Sym> = BTreeSet::new();
-    let mut queue = vec![Sym::new(ENTRY_POINT)];
     while let Some(name) = queue.pop() {
         if visited.contains(&name) {
             continue;

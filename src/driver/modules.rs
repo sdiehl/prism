@@ -28,6 +28,7 @@ use super::identity::{
     ModuleInterface,
 };
 use super::input::field;
+use super::prepared::stdlib_source_digest;
 use super::scheduler::QueryScheduler;
 use super::{Config, PRELUDE, ROOT_MODULE_NAME};
 
@@ -46,7 +47,6 @@ const CHECKED_BODY_QUERY: &str = "checked-body";
 // defaulting those facts away: typed residual lowering must never reconstruct
 // operation provenance from an effect-label-only interface.
 const CHECKED_BODY_FORMAT: FormatTag = FormatTag::new("prism-checked-body-v2");
-const STANDARD_FOUNDATION_SCHEMA: &[u8] = b"prism-standard-foundation-input-v1";
 const INJECTED_FOUNDATION_NAME: &str = "__query_injected_foundation";
 const INJECTED_FOUNDATION_SOURCE: &str = "fn __query_injected_foundation() : Unit = ()\n";
 
@@ -624,14 +624,7 @@ fn standard_foundation_identity(src: &str) -> String {
     if !src.starts_with(PRELUDE) {
         return String::new();
     }
-    let mut hasher = blake3::Hasher::new();
-    field(&mut hasher, STANDARD_FOUNDATION_SCHEMA);
-    field(&mut hasher, PRELUDE.as_bytes());
-    for (name, source) in STDLIB {
-        field(&mut hasher, name.as_bytes());
-        field(&mut hasher, source.as_bytes());
-    }
-    hasher.finalize().to_hex().to_string()
+    stdlib_source_digest()
 }
 
 #[derive(Clone, Serialize, Deserialize)]

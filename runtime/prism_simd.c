@@ -5,7 +5,7 @@
  * two-word cell carrying no children, so `prism_rc_dec` frees it without
  * treating the raw lanes as child pointers (the `prism_box` discipline, two
  * words wide). Float lanes are the doubles' bit patterns; integer lanes are the
- * two's-complement values. `min`/`max` use a plain `a < b ? a : b`, the same
+ * two's-complement values. `min` and `max` use ordered comparisons, the same
  * formula the interpreter uses, so NaN and signed-zero behavior agrees by
  * construction rather than by matching a platform intrinsic's choice. The
  * per-op work is scalar and branch-free enough that the C compiler is free to
@@ -17,9 +17,6 @@
 
 #include <string.h>
 
-/* Payload width of a vector cell, in words: two 64-bit lanes, or four 32-bit
- * lanes packed into the same two words. */
-#define PRISM_SIMD_WORDS 2
 /* Traversable children of a vector cell. The lanes are raw bit patterns, never
  * tagged values, so this is honestly zero: the arity word is the field count the
  * generic walker reads (`prism_cell_has_children` in prism_mem.c admits every
@@ -39,7 +36,7 @@
 /* A fresh two-lane vector cell holding the two raw words. It is otherwise an
  * ordinary counted cell that dup/drop and the leak balance treat like any
  * other. */
-static long prism_simd_vec(long w0, long w1) {
+long prism_simd_vec(long w0, long w1) {
     long *p = prism_alloc(PRISM_SIMD_WORDS);
     p[PRISM_ARITY_W] = PRISM_SIMD_CHILDREN;
     p[PRISM_HDR_WORDS + 0] = w0;
@@ -62,7 +59,7 @@ static long f64_bits(double d) {
 /* Read lane `i` (0 or 1) of a vector cell. An out-of-range index is a codegen
  * or type error, not a recoverable condition: trap rather than read past the
  * cell, matching the interpreter's deterministic fault. */
-static long prism_simd_word(long v, long i) {
+long prism_simd_word(long v, long i) {
     if (i != 0 && i != 1) {
         fprintf(stderr, "fatal: simd lane index %ld out of bounds\n", i);
         abort();

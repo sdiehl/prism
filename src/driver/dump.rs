@@ -55,6 +55,7 @@ use super::identity::{module_interface, namespace_root_of};
 #[cfg(feature = "native")]
 use super::identity::{native_kont_table_of, NativeKontIdentityRows};
 use super::module_graph::module_graph;
+use super::prepared::encode_prepared;
 use super::report::types_section;
 use super::{
     check_on, elaborated, front_verdict_on, frontend, hash_meta, lowered_core, prelude_fn_names,
@@ -110,6 +111,7 @@ pub enum DumpPhase {
     Dupes,
     Namespace,
     StdlibHash,
+    PreparedPrelude,
     Fbip,
     Lowered,
     Tier,
@@ -159,6 +161,7 @@ impl DumpPhase {
         Self::Dupes,
         Self::Namespace,
         Self::StdlibHash,
+        Self::PreparedPrelude,
         Self::Fbip,
         Self::Lowered,
         Self::Tier,
@@ -209,6 +212,7 @@ impl DumpPhase {
             Self::Dupes => "dupes",
             Self::Namespace => "namespace",
             Self::StdlibHash => "stdlib-hash",
+            Self::PreparedPrelude => "prepared-prelude",
             Self::Fbip => "fbip",
             Self::Lowered => "lowered",
             Self::Tier => "tier",
@@ -633,6 +637,17 @@ pub fn dump_on(phase: DumpPhase, src: &str, roots: &[Root], cfg: &Config) -> Res
                 "defs": entries,
             });
             pretty_json(&doc)
+        }
+        // The prepared prelude (`super::prepared`): the stdlib fingerprint as
+        // the table the binary embeds, always elaborated from scratch here so a
+        // regeneration can never copy a stale table forward. Ignores `src` and
+        // `roots` like `stdlib-hash`. The CLI prints the text with a final
+        // newline of its own, so the last line is left open here and the
+        // written file is exactly the table.
+        DumpPhase::PreparedPrelude => {
+            let mut text = encode_prepared(&stdlib_hash()?);
+            text.pop();
+            Ok(text)
         }
         // The whole standard library's fingerprint. Ignores `src`/`roots`: the
         // stdlib is embedded, so the file argument is only a CLI placeholder.

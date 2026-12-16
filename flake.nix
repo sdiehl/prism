@@ -102,6 +102,7 @@
               ./lib
               ./runtime
               ./rust-toolchain.toml
+              ./src/driver/prepared_prelude.tsv
               ./examples/boids.pr
               ./examples/chaos_swarm.pr
               ./examples/fixtures/runtime/incr_resident.pr

@@ -1,8 +1,11 @@
 //! Accumulator-threading transformation and local escape checks.
 
+mod evidence;
 mod rewrite;
+mod take;
 mod value;
 
+use self::evidence::Evidence;
 use super::super::checks::kind_name;
 use super::super::union_effects;
 use super::super::{
@@ -12,7 +15,7 @@ use super::judgment::{judge_handle, HandleClass, HandleJudgment};
 use super::resume::strip_resume;
 use super::strip::strip_state;
 use super::uniformity::{
-    body_folds, branch_resumes, forced_source_type, is_take, lexical_types, row_tail,
+    body_folds, branch_resumes, forced_source_type, lexical_types, producer_ops, row_tail,
 };
 use super::{
     accumulator_type, bound_producer_result, carried_result, carried_value, carrier_ops,
@@ -27,7 +30,7 @@ use super::{
     TypedHandleOp, TypedPattern, TypedValue, TypedValueKind, VerifyEnv, STATE_ACC,
 };
 use super::{generic_quantifiers, residual_row, unit_source, value_scheme, Channel};
-use crate::core::TypedHandler;
+use crate::core::{fv, TypedHandler};
 
 /// The step a threaded result carries its pair inside, or `None` where the pair
 /// is the whole result. Read off the type rather than off the scope, because the
@@ -36,43 +39,6 @@ use crate::core::TypedHandler;
 fn carried_step(ty: &CoreType) -> Option<StepAt> {
     let at = StepAt::of(ty)?;
     pair_parts(&CoreType::Source(at.more.clone())).map(|_| at)
-}
-
-/// The argument of `g(n)` when a computation evaluates to a unary application
-/// of `g` through A-normal-form binds, the seed resolved to its source value.
-fn anf_app_arg(g: Sym, c: &TypedComp) -> Option<TypedValue> {
-    let mut subst: BTreeMap<Sym, TypedValue> = BTreeMap::new();
-    let mut cur = c;
-    loop {
-        match cur.kind() {
-            TypedCompKind::Bind(m, x, n) => {
-                let TypedCompKind::Return(v) = m.kind() else {
-                    return None;
-                };
-                subst.insert(x.name(), v.clone());
-                cur = n;
-            }
-            TypedCompKind::App { callee, args, .. } => {
-                let TypedCompKind::Force(v) = callee.kind() else {
-                    return None;
-                };
-                let name = as_var(v)?;
-                let resolved = as_var(&resolve(
-                    &binder_var(&TypedBinder::new(name, v.ty().clone())),
-                    &subst,
-                ))
-                .unwrap_or(name);
-                if resolved != g {
-                    return None;
-                }
-                let [a] = args.as_slice() else {
-                    return None;
-                };
-                return Some(resolve(a, &subst));
-            }
-            _ => return None,
-        }
-    }
 }
 
 /// The accumulator binder and body of a clause written as a state transformer,
@@ -258,38 +224,74 @@ pub(super) struct Threader<'a> {
     pub why: Option<String>,
 }
 
-/// Constant context for the `stake` lowering: the downstream evidence, the
-/// operation, the active evidence map (for rewriting non-producer subterms),
-/// the live resume aliases, and the take's own `Step` instantiation.
-struct TakeSite<'a> {
-    ev: &'a TypedBinder,
-    op: Sym,
-    evs: &'a BTreeMap<Sym, Sym>,
-    aliases: &'a BTreeSet<Sym>,
-    step: &'a StepAt,
+/// Right-associate a bind spine in one pass. Rotating one
+/// head at a time would clone the remaining continuation at every step.
+/// Each head inherits the enclosing bind's answer, while the original tail
+/// keeps its own signature. Stop at every non-bind, including handlers.
+fn associate_binds(mut body: &TypedComp) -> TypedComp {
+    let mut spine = Vec::new();
+    let mut pending = Vec::new();
+    while let TypedCompKind::Bind(head, binder, tail) = body.kind() {
+        pending.push((head.as_ref(), binder));
+        while let Some((term, target)) = pending.pop() {
+            if let TypedCompKind::Bind(left, inner, right) = term.kind() {
+                pending.push((right.as_ref(), target));
+                pending.push((left.as_ref(), inner));
+            } else {
+                spine.push((body.sig(), term, target));
+            }
+        }
+        body = tail;
+    }
+    spine
+        .into_iter()
+        .rev()
+        .fold(body.clone(), |tail, (sig, head, binder)| {
+            TypedComp::new(
+                sig.clone(),
+                TypedCompKind::Bind(Box::new(head.clone()), binder.clone(), Box::new(tail)),
+            )
+        })
+}
+
+/// Liveness belongs to this exact bind spine. Branches and newly associated
+/// spines start their own scan. A binder hides its name only in the tail.
+#[derive(Clone, Copy)]
+struct Spine<'a> {
+    body: &'a TypedComp,
+    reads: &'a [bool],
+}
+
+impl<'a> Spine<'a> {
+    fn with_reads<T>(body: &TypedComp, visit: impl FnOnce(Spine<'_>) -> T) -> T {
+        let mut heads = Vec::new();
+        let mut tail = body;
+        while let TypedCompKind::Bind(head, binder, next) = tail.kind() {
+            heads.push((head, binder.name()));
+            tail = next;
+        }
+        let mut reads = Vec::with_capacity(heads.len());
+        if let Some(((_, first), rest)) = heads.split_first() {
+            let mut free = free_comp_vars(tail);
+            for (head, name) in rest.iter().rev() {
+                reads.push(free.contains(name));
+                fv::prepend_bind(&mut free, *name, free_comp_vars(head));
+            }
+            reads.push(free.contains(first));
+        }
+        visit(Spine {
+            body,
+            reads: &reads,
+        })
+    }
+
+    const fn tail(self, body: &'a TypedComp) -> (bool, Self) {
+        let (&read, reads) = self.reads.split_last().expect("one entry per bind");
+        (read, Self { body, reads })
+    }
 }
 
 impl Threader<'_> {
-    /// Surface the first operation of a compound head before threading it.
-    fn associate_bind(
-        c: &TypedComp,
-        m: &TypedComp,
-        x: &TypedBinder,
-        n: &TypedComp,
-    ) -> Option<TypedComp> {
-        let TypedCompKind::Bind(a, y, b) = m.kind() else {
-            return None;
-        };
-        let tail = TypedComp::new(
-            c.sig().clone(),
-            TypedCompKind::Bind(b.clone(), x.clone(), Box::new(n.clone())),
-        );
-        Some(TypedComp::new(
-            c.sig().clone(),
-            TypedCompKind::Bind(a.clone(), y.clone(), Box::new(tail)),
-        ))
-    }
-
     /// Refuse the shape being threaded, keeping the first reason given: an
     /// outer site that fails because an inner one did adds nothing to it.
     pub(super) fn bail<T>(&mut self, why: impl Into<String>) -> Option<T> {
@@ -722,27 +724,49 @@ impl Threader<'_> {
         Some(Self::bind(app, sv, case))
     }
 
+    /// A binder follows the rewritten head, including widened thunks.
+    /// Record that same type for subsequent reads in either channel.
+    fn rebound(&mut self, x: &TypedBinder, head: &TypedComp) -> TypedBinder {
+        let ty = head.sig().result();
+        if ty == x.ty() {
+            return x.clone();
+        }
+        self.retyped.insert(x.name(), ty.clone());
+        TypedBinder::new(x.name(), ty.clone())
+    }
+
+    fn rewritten_binding(
+        &mut self,
+        head: &TypedComp,
+        binder: &TypedBinder,
+        rewritten: &TypedComp,
+        loc: &Loc,
+    ) -> (TypedBinder, Loc) {
+        (
+            self.rebound(binder, rewritten),
+            flow::bind_loc(head, binder, loc, self.latent, self.flow),
+        )
+    }
+
     /// Thread the accumulator through a bind whose head performs one of the
     /// fused operations, rebinding the head's value only where the tail reads
     /// it and guarding the tail where the scope can stop.
     fn thread_producing_bind(
         &mut self,
-        m: &TypedComp,
-        x: &TypedBinder,
-        n: &TypedComp,
+        spine: Spine<'_>,
         evs: &BTreeMap<Sym, Sym>,
         loc: &Loc,
         st: &TypedBinder,
     ) -> Option<TypedComp> {
+        let TypedCompKind::Bind(m, x, n) = spine.body.kind() else {
+            return None;
+        };
+        let (reads, tail) = spine.tail(n);
         let st2 = TypedBinder::new(self.mint("st"), st.ty().clone());
         let tm = self.thread_st(m, evs, loc, st)?;
-        let mut loc2 = loc.clone();
-        loc2.insert(
-            x.name(),
-            flow::result_sig_in(m, loc, self.latent, self.flow),
-        );
-        let tn = self.thread_st(n, evs, &loc2, &st2)?;
-        let tn = if free_comp_vars(n).contains(&x.name()) {
+        let loc2 = flow::bind_loc(m, x, loc, self.latent, self.flow);
+        let tn = self.thread_st_spine(tail, evs, &loc2, &st2)?;
+        let tn = if reads {
             // A read exposes the prior accumulator and a write exposes unit. A
             // producing head outside those operation shapes has no value the
             // threaded accumulator can recreate. Producer-answer plans decline;
@@ -776,6 +800,33 @@ impl Threader<'_> {
         Some(Self::bind(tm, st2, tn))
     }
 
+    const fn call(
+        sig: CompSig,
+        callee: Sym,
+        instantiation: Vec<CoreInstantiation>,
+        args: Vec<TypedValue>,
+    ) -> TypedComp {
+        TypedComp::new(
+            sig,
+            TypedCompKind::Call {
+                callee,
+                instantiation,
+                args,
+            },
+        )
+    }
+
+    fn value_application(
+        &self,
+        callee: Sym,
+        instantiation: &[CoreInstantiation],
+    ) -> Option<(Vec<CoreInstantiation>, CoreFnSig)> {
+        let sig = self.signatures.get(&callee)?;
+        let inst = self.producer_instantiation(sig, instantiation)?;
+        let applied = instantiate_fn(sig, &inst).ok()?;
+        Some((inst, applied))
+    }
+
     /// Thread the accumulator through a call to a function planned as a
     /// producer of the fused operations: pass the evidence its operations need
     /// and the accumulator itself, and instantiate the quantifiers the plan
@@ -796,18 +847,13 @@ impl Threader<'_> {
         // signature declares. A scope threading an accumulator can reach a
         // producer that also carries a value-channel operation, and narrowing
         // to the operations this scope threads would drop that argument.
-        let callee_ops: BTreeSet<Sym> = self.latent.get(&callee).map_or_default(|s| {
-            s.iter()
-                .map(|m| m.id)
-                .filter(|id| self.plan.ops.contains(id))
-                .collect()
-        });
+        let callee_ops = producer_ops(callee, &self.plan.ops, self.latent);
         let mut a: Vec<TypedValue> = args
             .iter()
             .map(|arg| self.rewrite_value(arg, loc, evs))
             .collect::<Option<_>>()?;
         let callee_sig = self.latent.get(&callee).cloned();
-        a.extend(self.evidence_args(evs, &callee_ops, callee_sig.as_ref(), st.ty())?);
+        a.extend(self.evidence_args(evs, &callee_ops, callee_sig.as_ref(), Some(st.ty()))?);
         // A producer of value-channel operations alone takes no accumulator
         // and answers with its own value, stepped over the abort's payload
         // when one of them aborts: the accumulator runs straight through it,
@@ -867,15 +913,7 @@ impl Threader<'_> {
         // caller's residual argument. Any other callee gained the row last.
         let named = sig
             .as_ref()
-            .and_then(|sig| {
-                let EffRow::Var(tail) = sig.body().effects().tail() else {
-                    return None;
-                };
-                sig.quantifiers()
-                    .iter()
-                    .position(|q| matches!(q, CoreQuantifier::Row(name) if name == tail))
-            })
-            .filter(|slot| *slot < instantiation.len());
+            .and_then(|sig| Self::ambient_slot(sig, instantiation.len()));
         match (named, &sig) {
             (Some(slot), Some(sig)) => {
                 let residual = self.residual_instantiation(&inst[slot..=slot]);
@@ -894,13 +932,11 @@ impl Threader<'_> {
             }
         }
         let result = self.threaded_result(st, c.sig().result())?;
-        Some(TypedComp::new(
+        Some(Self::call(
             CompSig::new(result, self.row.clone()),
-            TypedCompKind::Call {
-                callee,
-                instantiation: inst,
-                args: a,
-            },
+            callee,
+            inst,
+            a,
         ))
     }
 
@@ -914,16 +950,13 @@ impl Threader<'_> {
         args: Vec<TypedValue>,
         st: &TypedBinder,
     ) -> Option<TypedComp> {
-        let sig = self.signatures.get(&callee)?.clone();
-        let inst = self.producer_instantiation(&sig, instantiation)?;
-        let answer = instantiate_fn(&sig, &inst).ok()?.body().result().clone();
-        let call = TypedComp::new(
+        let (inst, applied) = self.value_application(callee, instantiation)?;
+        let answer = applied.body().result().clone();
+        let call = Self::call(
             CompSig::new(answer.clone(), self.row.clone()),
-            TypedCompKind::Call {
-                callee,
-                instantiation: inst,
-                args,
-            },
+            callee,
+            inst,
+            args,
         );
         let r = TypedBinder::new(self.mint("r"), answer.clone());
         let Some(raised) = StepAt::of(&answer) else {
@@ -975,20 +1008,31 @@ impl Threader<'_> {
         loc: &Loc,
         st: &TypedBinder,
     ) -> Option<TypedComp> {
-        // A bind spine is threaded a node at a time, so the recursion is as deep
-        // as the program's longest sequence; grow stack segments inside it, the
-        // same discipline the shared descent keeps.
-        let out = on_core_stack(|| self.thread_st_on_core_stack(c, evs, loc, st));
-        self.dropped(c, out)
+        Spine::with_reads(c, |spine| self.thread_st_spine(spine, evs, loc, st))
     }
 
-    fn thread_st_on_core_stack(
+    fn thread_st_spine(
         &mut self,
-        c: &TypedComp,
+        spine: Spine<'_>,
         evs: &BTreeMap<Sym, Sym>,
         loc: &Loc,
         st: &TypedBinder,
     ) -> Option<TypedComp> {
+        // A bind spine is threaded a node at a time, so the recursion is as deep
+        // as the program's longest sequence; grow stack segments inside it, the
+        // same discipline the shared descent keeps.
+        let out = on_core_stack(|| self.thread_st_on_core_stack(spine, evs, loc, st));
+        self.dropped(spine.body, out)
+    }
+
+    fn thread_st_on_core_stack(
+        &mut self,
+        spine: Spine<'_>,
+        evs: &BTreeMap<Sym, Sym>,
+        loc: &Loc,
+        st: &TypedBinder,
+    ) -> Option<TypedComp> {
+        let c = spine.body;
         // A value-channel operation that resumes takes no accumulator and
         // answers with its own value, so a scope threading state runs straight
         // through it. Only an abort among them decides anything here, since the
@@ -1004,19 +1048,19 @@ impl Threader<'_> {
         // carriers declare and answers with its own value, and the
         // accumulator passes through it untouched.
         let valued: BTreeSet<Sym> = evs.keys().copied().filter(|op| !ops.contains(op)).collect();
-        Some(match c.kind() {
-            // `let g = handle s(()) with <stake>; g(n)`: a parameter-passing
-            // early-terminating handler, lowered via the `Step` protocol.
-            TypedCompKind::Bind(m, g, rest) if self.take_seed(m, g.name(), rest).is_some() => {
-                let seed = self.take_seed(m, g.name(), rest)?;
-                self.thread_take(m, &seed, evs, loc, st)?
+        // Resolve the seed only once, including any intervening ANF binds.
+        if let TypedCompKind::Bind(handle, binder, rest) = c.kind() {
+            if let Some(seed) = self.take_seed(handle, binder.name(), rest) {
+                return self.thread_take(handle, &seed, evs, loc, st);
             }
+        }
+        Some(match c.kind() {
             // Re-associate a let-bound compound computation so its inner
             // operations surface as flat producing binds: state threading is
             // associative, and without this a `do op` buried in a bound
             // computation is opaque to the per-operation threading.
-            TypedCompKind::Bind(m, x, n) if matches!(m.kind(), TypedCompKind::Bind(..)) => {
-                let flat = Self::associate_bind(c, m, x, n)?;
+            TypedCompKind::Bind(m, ..) if matches!(m.kind(), TypedCompKind::Bind(..)) => {
+                let flat = associate_binds(c);
                 self.thread_st(&flat, evs, loc, st)?
             }
             // A bind whose head performs an operation, where the head already
@@ -1027,27 +1071,23 @@ impl Threader<'_> {
                 if self.pairs() && produces(m, loc, &ops, self.latent, self.flow) =>
             {
                 let tm = self.thread_st(m, evs, loc, st)?;
-                let mut loc2 = loc.clone();
-                loc2.insert(
-                    x.name(),
-                    flow::result_sig_in(m, loc, self.latent, self.flow),
-                );
-                let reads = free_comp_vars(n).contains(&x.name());
+                let loc2 = flow::bind_loc(m, x, loc, self.latent, self.flow);
+                let (reads, tail) = spine.tail(n);
                 let (st2, val) = self.pair_binders(&tm, reads.then_some(x))?;
                 if let Some(val) = &val {
                     if val.ty() != x.ty() {
                         self.retyped.insert(x.name(), val.ty().clone());
                     }
                 }
-                let tn = self.thread_st(n, evs, &loc2, &st2)?;
+                let tn = self.thread_st_spine(tail, evs, &loc2, &st2)?;
                 self.split_pair(tm, st2, val, tn)?
             }
             // A bind whose head performs an operation: thread the accumulator
             // through it and rebind. The head's result is bound only if the tail
             // still needs it: a read observes the pre-operation accumulator, a
             // write yields unit.
-            TypedCompKind::Bind(m, x, n) if produces(m, loc, &ops, self.latent, self.flow) => {
-                self.thread_producing_bind(m, x, n, evs, loc, st)?
+            TypedCompKind::Bind(m, ..) if produces(m, loc, &ops, self.latent, self.flow) => {
+                self.thread_producing_bind(spine, evs, loc, st)?
             }
             // An abort performed inside a threaded scope takes no accumulator:
             // it never resumes, so its clause answers a step whose done payload
@@ -1161,18 +1201,8 @@ impl Threader<'_> {
                 } else {
                     self.rewrite_head(m, x, n, loc, evs)?
                 };
-                let x2 = if m2.sig().result() == x.ty() {
-                    x.clone()
-                } else {
-                    self.retyped.insert(x.name(), m2.sig().result().clone());
-                    TypedBinder::new(x.name(), m2.sig().result().clone())
-                };
-                let mut loc2 = loc.clone();
-                loc2.insert(
-                    x.name(),
-                    flow::result_sig_in(m, loc, self.latent, self.flow),
-                );
-                let n2 = self.thread_st(n, evs, &loc2, st)?;
+                let (x2, loc2) = self.rewritten_binding(m, x, &m2, loc);
+                let n2 = self.thread_st_spine(spine.tail(n).1, evs, &loc2, st)?;
                 self.bound(m2, x2, n2)?
             }
             // A tail call to a producer: append this call site's evidence, in the
@@ -1237,7 +1267,7 @@ impl Threader<'_> {
                     .map(|masked| masked.id)
                     .filter(|operation| self.plan.ops.contains(operation))
                     .collect();
-                a.extend(self.evidence_args(evs, &carried, Some(&flowed), st.ty())?);
+                a.extend(self.evidence_args(evs, &carried, Some(&flowed), Some(st.ty()))?);
                 a.push(binder_var(st));
                 let mut inst = self.residual_instantiation(instantiation);
                 self.widen_ambient(fun, &mut inst);
@@ -1463,31 +1493,9 @@ impl Threader<'_> {
         let mut ev_params = shadow_params;
         ev_params.push(acc);
         let lam = Self::lam(ev_params, ev_body);
-        let inner = TypedBinder::new(
-            self.mint("ev"),
-            CoreType::Thunk(Box::new(lam.sig().clone())),
-        );
-        self.evidence_types.insert(inner.name(), inner.ty().clone());
-        self.shadow(evs, clause.name(), inner.name());
-        let thunk = TypedValue::new(inner.ty().clone(), TypedValueKind::Thunk(Box::new(lam)));
-
-        // Shadow the forwarded operation's evidence with that fresh source
-        // evidence while threading the handled body. Every other operation keeps
-        // the evidence active here.
-        let mut evs2 = evs.clone();
-        evs2.insert(clause.name(), inner.name());
+        let (inner, evs2) = self.forwarding_evidence(evs, clause.name(), lam);
         let threaded = self.thread_st(body, &evs2, loc, st)?;
-        Some(TypedComp::new(
-            threaded.sig().clone(),
-            TypedCompKind::Bind(
-                Box::new(TypedComp::new(
-                    CompSig::new(thunk.ty().clone(), EffRow::Empty),
-                    TypedCompKind::Return(thunk),
-                )),
-                inner,
-                Box::new(threaded),
-            ),
-        ))
+        Some(inner.bind(threaded))
     }
 
     /// Whether a handle discharges its operations in tail position without
@@ -1538,7 +1546,7 @@ impl Threader<'_> {
         let under = self.handle_evidence(evs, ops)?;
         // A clause is a value of the enclosing scope, so it answers with the
         // evidence that scope holds and not with its siblings'.
-        let mut bound: Vec<(TypedBinder, TypedValue)> = Vec::new();
+        let mut bound = Vec::new();
         for clause in ops.arms() {
             // An operation the value channel carries takes no accumulator here
             // either: its clause is the one every other value-channel site
@@ -1548,16 +1556,10 @@ impl Threader<'_> {
             } else {
                 self.consumer_clause(clause, evs, loc, st)?
             };
-            let ty = CoreType::Thunk(Box::new(lam.sig().clone()));
-            let ev = TypedBinder::new(*under.get(&clause.name())?, ty.clone());
-            self.evidence_types.insert(ev.name(), ty.clone());
-            let thunk = TypedValue::new(ty, TypedValueKind::Thunk(Box::new(lam)));
-            bound.push((ev, thunk));
+            bound.push(self.clause_evidence(*under.get(&clause.name())?, lam));
         }
         let threaded = self.thread_st(body, &under, loc, st)?;
-        Some(bound.into_iter().rev().fold(threaded, |rest, (ev, thunk)| {
-            Self::bind(Self::returning(thunk, ev.ty().clone()), ev, rest)
-        }))
+        Some(Evidence::install(bound, threaded))
     }
 
     /// One clause of a direct consumer, as the evidence its perform sites
@@ -1664,7 +1666,7 @@ impl Threader<'_> {
         // and then returning the state. The arms of a consumer read and write
         // nothing between them, because the state they share is unit, so they
         // bind independently in clause order.
-        let mut bound: Vec<(TypedBinder, TypedValue)> = Vec::new();
+        let mut bound = Vec::new();
         for clause in ops.arms() {
             // An operation the value channel carries takes no accumulator: its
             // clause is the one every other value-channel site calls, and the
@@ -1735,13 +1737,7 @@ impl Threader<'_> {
                 };
                 Self::lam(ev_params, ev_body)
             };
-            let ev = TypedBinder::new(
-                *under.get(&clause.name())?,
-                CoreType::Thunk(Box::new(ev_lam.sig().clone())),
-            );
-            self.evidence_types.insert(ev.name(), ev.ty().clone());
-            let thunk = TypedValue::new(ev.ty().clone(), TypedValueKind::Thunk(Box::new(ev_lam)));
-            bound.push((ev, thunk));
+            bound.push(self.clause_evidence(*under.get(&clause.name())?, ev_lam));
         }
         if let Some(at) = &step_at {
             self.step = Some(at.clone());
@@ -1774,7 +1770,6 @@ impl Threader<'_> {
         let seed = step_at
             .as_ref()
             .map_or_else(unit_value, |at| at.smore(unit_value()));
-        let bind = |head: TypedComp, x: TypedBinder, tail: TypedComp| Self::bind(head, x, tail);
         let read_fin = TypedComp::new(
             CompSig::new(fin.ty().clone(), EffRow::Empty),
             TypedCompKind::Return(binder_var(&fin)),
@@ -1791,7 +1786,7 @@ impl Threader<'_> {
             }
             _ => {
                 let body_done = self.consumer_unwrap(step_at.as_ref(), threaded);
-                bind(body_done, fin, bind(read_fin, rv, rb))
+                Self::bind(body_done, fin, Self::bind(read_fin, rv, rb))
             }
         };
         self.evidence_types = saved_evidence;
@@ -1801,7 +1796,7 @@ impl Threader<'_> {
         if !self.plan.early.short_circuits() {
             self.step = saved_step;
         }
-        let inner = bind(
+        let inner = Self::bind(
             TypedComp::new(
                 CompSig::new(seed.ty().clone(), EffRow::Empty),
                 TypedCompKind::Return(seed),
@@ -1809,16 +1804,7 @@ impl Threader<'_> {
             st0,
             after,
         );
-        Some(bound.into_iter().rev().fold(inner, |tail, (ev, thunk)| {
-            bind(
-                TypedComp::new(
-                    CompSig::new(thunk.ty().clone(), EffRow::Empty),
-                    TypedCompKind::Return(thunk),
-                ),
-                ev,
-                tail,
-            )
-        }))
+        Some(Evidence::install(bound, inner))
     }
 
     /// A consumer clause's side effects, then the unit state it was handed.
@@ -1990,7 +1976,7 @@ impl Threader<'_> {
             None => None,
         };
         let mut handle_acc: Option<CoreType> = None;
-        let mut ev_binds: Vec<(TypedBinder, TypedValue)> = Vec::with_capacity(clauses.arms().len());
+        let mut ev_binds = Vec::with_capacity(clauses.arms().len());
         for (index, clause) in clauses.arms().iter().enumerate() {
             let (acc, inner) = transformer(clause.body())?;
             // One handle threads one accumulator, so its clauses must agree on
@@ -2042,13 +2028,7 @@ impl Threader<'_> {
             // The evidence binder is typed by the clause that actually inhabits
             // it: a handle is a concrete site, and its clause is the handler's
             // own monomorphic lambda, not the operation's scheme re-quantified.
-            let ev = TypedBinder::new(
-                *under.get(&clause.name())?,
-                CoreType::Thunk(Box::new(lam.sig().clone())),
-            );
-            self.evidence_types.insert(ev.name(), ev.ty().clone());
-            let thunk = TypedValue::new(ev.ty().clone(), TypedValueKind::Thunk(Box::new(lam)));
-            ev_binds.push((ev, thunk));
+            ev_binds.push(self.clause_evidence(*under.get(&clause.name())?, lam));
         }
 
         // `g = \(acc0) -> <body threaded from acc0>`, closing over the evidence.
@@ -2119,20 +2099,14 @@ impl Threader<'_> {
         // A thunk of a lambda is typed by the lambda's own signature; building
         // the type a second time by hand is how the two drift.
         let g_ty = CoreType::Thunk(Box::new(g_lam.sig().clone()));
-        let mut out = TypedComp::new(
+        let out = TypedComp::new(
             CompSig::new(g_ty.clone(), EffRow::Empty),
             TypedCompKind::Return(TypedValue::new(
                 g_ty,
                 TypedValueKind::Thunk(Box::new(g_lam)),
             )),
         );
-        for (binder, thunk) in ev_binds.into_iter().rev() {
-            let bound = TypedComp::new(
-                CompSig::new(thunk.ty().clone(), EffRow::Empty),
-                TypedCompKind::Return(thunk),
-            );
-            out = Self::bind(bound, binder, out);
-        }
+        let out = Evidence::install(ev_binds, out);
         self.evidence_types = saved_evidence;
         self.row = saved_row;
         Some(out)
@@ -2258,398 +2232,6 @@ impl Threader<'_> {
         let inner = Self::bind(read_fin(), s.clone(), rbody);
         let middle = Self::bind(read_fin(), r, inner);
         Some(Self::bind(threaded, fin, middle))
-    }
-
-    /// The seed of `let g = handle s(()) with <stake>; g(n)`, or `None` when
-    /// this bind is not that shape: the handle's single clause must be a take,
-    /// and `g(n)` is matched through its A-normal-form binds with the seed
-    /// resolved back to its source value.
-    fn take_seed(&self, m: &TypedComp, g: Sym, rest: &TypedComp) -> Option<TypedValue> {
-        let TypedCompKind::Handle { ops, .. } = m.kind() else {
-            return None;
-        };
-        let [clause] = ops.arms() else {
-            return None;
-        };
-        if !is_take(clause, self.latent) {
-            return None;
-        }
-        anf_app_arg(g, rest)
-    }
-
-    /// Lower a `stake` via the `Step` protocol.
-    ///
-    /// The clause `\(cnt) -> if c then { do op(x); resume(next) } else <drop>`
-    /// becomes the source's evidence over `Step (dstep, cnt)`: it pairs its
-    /// counter with the downstream state, re-emits into the downstream evidence
-    /// while resuming, and yields `SDone` when it drops the continuation. The
-    /// handled body threads from the combined seed `SMore (st, n)`, and the
-    /// consumer takes back the downstream step the loop carried.
-    fn thread_take(
-        &mut self,
-        handle: &TypedComp,
-        seed: &TypedValue,
-        evs: &BTreeMap<Sym, Sym>,
-        loc: &Loc,
-        st: &TypedBinder,
-    ) -> Option<TypedComp> {
-        let TypedCompKind::Handle { body, ops, .. } = handle.kind() else {
-            return None;
-        };
-        let [clause] = ops.arms() else {
-            return None;
-        };
-        let op = clause.name();
-        let TypedCompKind::Return(v) = clause.body().kind() else {
-            return None;
-        };
-        let TypedValueKind::Thunk(t) = &peel(v).kind else {
-            return None;
-        };
-        let TypedCompKind::Lam(ps, inner) = t.kind() else {
-            return None;
-        };
-        let [cnt] = ps.as_slice() else {
-            return None;
-        };
-        let mut aliases = BTreeSet::new();
-        aliases.insert(clause.resume().name());
-
-        // The take's own step: its payload pairs the downstream step with the
-        // counter, and both constructors carry the same pair.
-        let pair_ty = Type::Tuple(vec![
-            source_type(st.ty()).ok()?,
-            source_type(cnt.ty()).ok()?,
-        ]);
-        let step = StepAt::new(pair_ty.clone(), pair_ty.clone());
-        let downstream = self.evidence(evs, op, st.ty())?;
-
-        // Evidence for the source: unpack the step, run the clause's leading
-        // counter-test binds and branch, threading the resume side into the
-        // downstream evidence and the drop side into `SDone`.
-        let dstep = TypedBinder::new(self.mint("ds"), st.ty().clone());
-        let take = TakeSite {
-            ev: &downstream,
-            op,
-            evs,
-            aliases: &aliases,
-            step: &step,
-        };
-        let smore_body = self.take_clause(inner, &take, loc, &dstep, cnt)?;
-        let tstep = TypedBinder::new(self.mint("ts"), step.ty());
-        // The SDone payload is the outer take pair (downstream step, counter),
-        // not the bare downstream step; both the pattern and the reconstructed
-        // value carry it.
-        let sd = TypedBinder::new(self.mint("sd"), CoreType::Source(pair_ty));
-        let sd_val = step.sdone(binder_var(&sd));
-        let evt_body = TypedComp::new(
-            smore_body.sig().clone(),
-            TypedCompKind::Case(
-                binder_var(&tstep),
-                vec![
-                    self.step_pair_arm(&step, true, dstep.clone(), cnt.clone(), smore_body)?,
-                    (
-                        step.done_pattern(sd),
-                        TypedComp::new(
-                            CompSig::new(step.ty(), EffRow::Empty),
-                            TypedCompKind::Return(sd_val),
-                        ),
-                    ),
-                ],
-            ),
-        );
-        let mut evt_params = clause.params().to_vec();
-        evt_params.push(tstep);
-        let evt_lam = Self::lam(evt_params, evt_body);
-        let evt = TypedBinder::new(
-            self.mint("ev"),
-            CoreType::Thunk(Box::new(evt_lam.sig().clone())),
-        );
-        self.evidence_types.insert(evt.name(), evt.ty().clone());
-        let evt_thunk = TypedValue::new(evt.ty().clone(), TypedValueKind::Thunk(Box::new(evt_lam)));
-
-        // Thread the source from the combined seed with the take's evidence
-        // shadowing its operation, then take back the downstream step the loop
-        // carried: `SMore` or `SDone`, same payload.
-        let seedvar = TypedBinder::new(self.mint("st"), step.ty());
-        let combined = step.smore(TypedValue::new(
-            CoreType::Source(Type::Tuple(vec![
-                source_type(st.ty()).ok()?,
-                source_type(seed.ty()).ok()?,
-            ])),
-            TypedValueKind::Tuple(vec![binder_var(st), seed.clone()]),
-        ));
-        self.shadow(evs, op, evt.name());
-        let mut evs_src = evs.clone();
-        evs_src.insert(op, evt.name());
-        let saved_step = self.step.replace(step.clone());
-        let threaded = self.thread_st(body, &evs_src, loc, &seedvar)?;
-        self.step = saved_step;
-        let fin = TypedBinder::new(self.mint("fin"), step.ty());
-        let d1 = TypedBinder::new(self.mint("d"), st.ty().clone());
-        let w1 = TypedBinder::new(self.mint("w"), cnt.ty().clone());
-        let d2 = TypedBinder::new(self.mint("d"), st.ty().clone());
-        let w2 = TypedBinder::new(self.mint("w"), cnt.ty().clone());
-        let ret_d = |d: &TypedBinder| {
-            TypedComp::new(
-                CompSig::new(d.ty().clone(), EffRow::Empty),
-                TypedCompKind::Return(binder_var(d)),
-            )
-        };
-        let extract = TypedComp::new(
-            CompSig::new(st.ty().clone(), EffRow::Empty),
-            TypedCompKind::Case(
-                binder_var(&fin),
-                vec![
-                    self.step_pair_arm(&step, true, d1.clone(), w1, ret_d(&d1))?,
-                    self.step_pair_arm(&step, false, d2.clone(), w2, ret_d(&d2))?,
-                ],
-            ),
-        );
-        let bind = |head: TypedComp, x: TypedBinder, tail: TypedComp| Self::bind(head, x, tail);
-        let seeded = bind(
-            TypedComp::new(
-                CompSig::new(combined.ty().clone(), EffRow::Empty),
-                TypedCompKind::Return(combined),
-            ),
-            seedvar,
-            bind(threaded, fin, extract),
-        );
-        Some(bind(
-            TypedComp::new(
-                CompSig::new(evt_thunk.ty().clone(), EffRow::Empty),
-                TypedCompKind::Return(evt_thunk),
-            ),
-            evt,
-            seeded,
-        ))
-    }
-
-    /// The `SMore` arm of a take's evidence: keep the clause's leading
-    /// counter-testing binds, then transform the tail `if`: the resuming side
-    /// folds the downstream evidence and continues, and the dropping side stops
-    /// with `SDone` carrying the current downstream step and counter.
-    fn take_clause(
-        &mut self,
-        c: &TypedComp,
-        t: &TakeSite<'_>,
-        loc: &Loc,
-        dstep: &TypedBinder,
-        cnt: &TypedBinder,
-    ) -> Option<TypedComp> {
-        Some(match c.kind() {
-            TypedCompKind::Bind(m, x, n) => {
-                let tail = self.take_clause(n, t, loc, dstep, cnt)?;
-                TypedComp::new(
-                    tail.sig().clone(),
-                    TypedCompKind::Bind(m.clone(), x.clone(), Box::new(tail)),
-                )
-            }
-            TypedCompKind::If(cond, b1, b2) => {
-                let (resume_b, drop_b, invert) = if branch_resumes(b1, t.aliases) {
-                    (b1, b2, false)
-                } else {
-                    (b2, b1, true)
-                };
-                let more = self.take_thread(resume_b, t, loc, dstep)?;
-                let d = TypedBinder::new(self.mint("d"), drop_b.sig().result().clone());
-                let stopped = t.step.sdone(TypedValue::new(
-                    CoreType::Source(Type::Tuple(vec![
-                        source_type(dstep.ty()).ok()?,
-                        source_type(cnt.ty()).ok()?,
-                    ])),
-                    TypedValueKind::Tuple(vec![binder_var(dstep), binder_var(cnt)]),
-                ));
-                let dropped = TypedComp::new(
-                    CompSig::new(t.step.ty(), EffRow::Empty),
-                    TypedCompKind::Bind(
-                        Box::new(self.rewrite(drop_b, loc, t.evs)?),
-                        d,
-                        Box::new(TypedComp::new(
-                            CompSig::new(t.step.ty(), EffRow::Empty),
-                            TypedCompKind::Return(stopped),
-                        )),
-                    ),
-                );
-                let (bt, be) = if invert {
-                    (dropped, more)
-                } else {
-                    (more, dropped)
-                };
-                TypedComp::new(
-                    bt.sig().clone(),
-                    TypedCompKind::If(cond.clone(), Box::new(bt), Box::new(be)),
-                )
-            }
-            _ => return None,
-        })
-    }
-
-    /// Thread the resuming branch of a take clause into `SMore ((dstep'), next)`:
-    /// each re-emit folds into the downstream evidence, advancing the downstream
-    /// step, and the parameter-passing resume becomes the new step carrying the
-    /// advanced downstream step and the next counter value.
-    fn take_thread(
-        &mut self,
-        c: &TypedComp,
-        t: &TakeSite<'_>,
-        loc: &Loc,
-        dstep: &TypedBinder,
-    ) -> Option<TypedComp> {
-        Some(match c.kind() {
-            // Right-associate a bind-of-bind so a re-emit at the tail of a
-            // sub-block surfaces as a head this pass can rewrite.
-            TypedCompKind::Bind(m, x, n) if matches!(m.kind(), TypedCompKind::Bind(..)) => {
-                let reassoc = Self::associate_bind(c, m, x, n)?;
-                return self.take_thread(&reassoc, t, loc, dstep);
-            }
-            TypedCompKind::Bind(m, x, n) if is_alias_return(m, t.aliases) => {
-                let mut a2 = t.aliases.clone();
-                a2.insert(x.name());
-                return self.take_thread(n, &TakeSite { aliases: &a2, ..*t }, loc, dstep);
-            }
-            // A re-emit: fold the downstream evidence, advancing the step.
-            TypedCompKind::Bind(m, x, n) if matches!(m.kind(), TypedCompKind::Do { operation, .. } if *operation == t.op) =>
-            {
-                let TypedCompKind::Do {
-                    args,
-                    instantiation,
-                    ..
-                } = m.kind()
-                else {
-                    unreachable!("guarded above")
-                };
-                let mut a: Vec<TypedValue> = args
-                    .iter()
-                    .map(|arg| self.rewrite_value(arg, loc, t.evs))
-                    .collect::<Option<_>>()?;
-                a.push(binder_var(dstep));
-                let ds2 = TypedBinder::new(self.mint("ds"), dstep.ty().clone());
-                let CoreType::Thunk(thunk) = t.ev.ty() else {
-                    return None;
-                };
-                let CoreType::Function(fun) = thunk.result() else {
-                    return None;
-                };
-                // The forced clause may already be instantiated; keep the
-                // source Do's arguments only when the clause is still
-                // polymorphic, and derive the App body (result and residual
-                // row) from that instantiated signature rather than an empty
-                // row.
-                let inst = if fun.quantifiers().is_empty() {
-                    Vec::new()
-                } else {
-                    instantiation.clone()
-                };
-                let applied = instantiate_fn(fun, &inst).ok()?;
-                let call = TypedComp::new(
-                    applied.body().clone(),
-                    TypedCompKind::App {
-                        callee: Box::new(TypedComp::new(
-                            thunk.as_ref().clone(),
-                            TypedCompKind::Force(binder_var(t.ev)),
-                        )),
-                        instantiation: inst,
-                        args: a,
-                    },
-                );
-                let mut cont = self.take_thread(n, t, loc, &ds2)?;
-                if free_comp_vars(n).contains(&x.name()) {
-                    cont = TypedComp::new(
-                        cont.sig().clone(),
-                        TypedCompKind::Bind(
-                            Box::new(TypedComp::new(
-                                CompSig::new(CoreType::Source(Type::Unit), EffRow::Empty),
-                                TypedCompKind::Return(unit_value()),
-                            )),
-                            x.clone(),
-                            Box::new(cont),
-                        ),
-                    );
-                }
-                Self::bind(call, ds2, cont)
-            }
-            // The double application `k(())(next)`: stop with the carried step.
-            TypedCompKind::Bind(m, kr, n) if resume_call(m, t.aliases) => {
-                let TypedCompKind::App { callee, args, .. } = n.kind() else {
-                    return None;
-                };
-                if !matches!(callee.kind(), TypedCompKind::Force(k)
-                    if as_var(k) == Some(kr.name()))
-                {
-                    return None;
-                }
-                let [next] = args.as_slice() else {
-                    return None;
-                };
-                if !free_value_vars(next).is_disjoint(t.aliases) {
-                    return None;
-                }
-                let stepped = t.step.smore(TypedValue::new(
-                    CoreType::Source(Type::Tuple(vec![
-                        source_type(dstep.ty()).ok()?,
-                        source_type(next.ty()).ok()?,
-                    ])),
-                    TypedValueKind::Tuple(vec![binder_var(dstep), next.clone()]),
-                ));
-                TypedComp::new(
-                    CompSig::new(t.step.ty(), EffRow::Empty),
-                    TypedCompKind::Return(stepped),
-                )
-            }
-            TypedCompKind::Bind(m, x, n) if free_comp_vars(m).is_disjoint(t.aliases) => {
-                let tail = self.take_thread(n, t, loc, dstep)?;
-                TypedComp::new(
-                    tail.sig().clone(),
-                    TypedCompKind::Bind(m.clone(), x.clone(), Box::new(tail)),
-                )
-            }
-            TypedCompKind::If(v, tb, e) if free_value_vars(v).is_disjoint(t.aliases) => {
-                let t2 = self.take_thread(tb, t, loc, dstep)?;
-                let e2 = self.take_thread(e, t, loc, dstep)?;
-                TypedComp::new(
-                    t2.sig().clone(),
-                    TypedCompKind::If(v.clone(), Box::new(t2), Box::new(e2)),
-                )
-            }
-            _ => return None,
-        })
-    }
-
-    /// `Ctor(p) => case p of (a, b) => body`: a step over a state pair, unpacked
-    /// in two steps because codegen binds only flat `Var` subpatterns.
-    ///
-    /// `None` when either component's source type cannot be recovered: a helper
-    /// may never invent a witness where extraction fails, so an unrecoverable
-    /// pair declines the whole take rather than shipping a fiction.
-    fn step_pair_arm(
-        &mut self,
-        step: &StepAt,
-        more: bool,
-        a: TypedBinder,
-        b: TypedBinder,
-        body: TypedComp,
-    ) -> Option<(TypedPattern, TypedComp)> {
-        let p = TypedBinder::new(
-            self.mint("p"),
-            CoreType::Source(Type::Tuple(vec![
-                source_type(a.ty()).ok()?,
-                source_type(b.ty()).ok()?,
-            ])),
-        );
-        let inner = TypedComp::new(
-            body.sig().clone(),
-            TypedCompKind::Case(
-                binder_var(&p),
-                vec![(TypedPattern::Tuple(vec![Some(a), Some(b)]), body)],
-            ),
-        );
-        let pattern = if more {
-            step.more_pattern(p)
-        } else {
-            step.done_pattern(p)
-        };
-        Some((pattern, inner))
     }
 
     /// [`Self::step_fold`] for a clause that ends the fold rather than
@@ -2791,4 +2373,23 @@ pub(super) fn thunk_row(ty: &CoreType) -> Option<&EffRow> {
         return None;
     };
     Some(fun.body().effects())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn suffix_reads_stop_at_shadowing_but_include_the_shadowing_head() {
+        let x = TypedBinder::new(Sym::new("x"), CoreType::Source(Type::Unit));
+        let read = || Threader::returning(binder_var(&x), x.ty().clone());
+        let unit = || Threader::returning(unit_value(), x.ty().clone());
+        for (head, outer_read) in [(unit(), false), (read(), true)] {
+            let inner = Threader::bind(head, x.clone(), read());
+            let body = Threader::bind(unit(), x.clone(), inner);
+            Spine::with_reads(&body, |spine| {
+                assert_eq!(spine.reads, &[true, outer_read]);
+            });
+        }
+    }
 }

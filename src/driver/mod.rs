@@ -9,13 +9,13 @@ use crate::core::typed::effect_lower::{FinishedLowering, TypedLoweringTransition
 use crate::core::typed::{
     explain_effect_tiers, explain_suspension, insert_rc as insert_typed_rc,
     lower_effects as lower_typed_effects, prepare_effects, reuse as reuse_typed, EffectPlan,
-    Prepared, TypedLowering,
+    TypedLowering,
 };
 use crate::core::{
     balanced, fip_annots, hash_program, hash_root, insert_rc, pp_core_pretty, reachable_fns, reuse,
     typed_verification_error, verify_typed_core, Comp, Core, DepGraph, Digest, EffectStrategy,
-    ElaboratedCore, Hashes, LoweredCore, OpGrades, TypedCore, TypedEffectLowered, TypedElaborated,
-    TypedReuseLowered, Value, VerifyEnv,
+    ElaboratedCore, Hashes, LoweredCore, OpGrades, TypedCore, TypedCoreFn, TypedEffectLowered,
+    TypedElaborated, TypedReuseLowered, Value, VerifyEnv,
 };
 use crate::error::{render_warning, Error, SourceMap, TypeError};
 use crate::names::ENTRY_POINT;
@@ -54,6 +54,7 @@ mod module_graph;
 mod modules;
 #[cfg(feature = "native")]
 mod native;
+mod prepared;
 mod prune;
 mod query;
 mod report;
@@ -118,6 +119,7 @@ pub use module_graph::{
     MODULE_GRAPH_FORMAT,
 };
 pub use modules::{check_modules_on, CheckedModule, ModuleCheckReport};
+pub use prepared::prepared_stdlib_hash;
 pub use query::{query_on, type_tokens};
 pub use report::{report, report_at, report_on, shape_digests_of};
 pub use semantic_patch::{
@@ -665,11 +667,6 @@ fn validated_elaborated_core(core: Core) -> Result<ElaboratedCore, Error> {
         .map_err(|violations| stage_validation_error("elaborated", &violations))
 }
 
-#[cfg(feature = "native")]
-fn validated_lowered_core(core: Core) -> Result<LoweredCore, Error> {
-    LoweredCore::validate(core).map_err(|violations| stage_validation_error("lowered", &violations))
-}
-
 fn lower_opt(
     typed: TypedCore<TypedElaborated>,
     verify_env: &VerifyEnv,
@@ -853,53 +850,27 @@ pub fn effect_strategy_on(full: &str, base: &Path, cfg: &Config) -> Result<Effec
 }
 
 fn typed_effect_facts(src: &str, roots: &[Root], cfg: &Config) -> Result<EffectStrategy, Error> {
+    inspect_effects(src, roots, cfg, |_, lowering| lowering.strategy())
+}
+
+fn inspect_effects<T>(
+    src: &str,
+    roots: &[Root],
+    cfg: &Config,
+    render: impl FnOnce(&[TypedCoreFn], &TypedLowering) -> T,
+) -> Result<T, Error> {
     let mut cfg = cfg.clone();
     cfg.update_flags(|flags| flags.quiet = true);
     let (_, checked, _, typed, verify_env) =
         run_front(src, roots, &cfg, FrontRequest::Full)?.into_typed_pre();
-    let lowering = lower_typed_effects(
+    let prepared = prepare_effects(
         typed,
         &verify_env,
         &checked.defs.ctors,
         cfg.flags(),
         &checked.op_grades(),
     )?;
-    Ok(lowering.strategy())
-}
-
-/// The prepared tree, the plan solved for it, and the lowering selected for
-/// them: everything the tier artifacts render, computed once from one front end.
-struct TierFacts {
-    prepared: Prepared,
-    plan: EffectPlan,
-    lowering: TypedLowering,
-}
-
-/// Solve the tier facts for one program.
-///
-/// The plan is a fact about the prepared tree, so it is computed from the same
-/// preparation the strategy decision runs on.
-fn tier_facts(src: &str, roots: &[Root], cfg: &Config) -> Result<TierFacts, Error> {
-    let mut cfg = cfg.clone();
-    cfg.update_flags(|flags| flags.quiet = true);
-    let (_, checked, _, typed, verify_env) =
-        run_front(src, roots, &cfg, FrontRequest::Full)?.into_typed_pre();
-    let grades = checked.op_grades();
-    let echo = typed.clone();
-    let lowering = lower_typed_effects(
-        typed,
-        &verify_env,
-        &checked.defs.ctors,
-        cfg.flags(),
-        &grades,
-    )?;
-    let prepared = prepare_effects(echo, &verify_env, &checked.defs.ctors, cfg.flags(), &grades)?;
-    let plan = EffectPlan::analyze(prepared.functions());
-    Ok(TierFacts {
-        prepared,
-        plan,
-        lowering,
-    })
+    Ok(prepared.inspect(render)?)
 }
 
 /// The effect plan and its verified lowering strategy.
@@ -907,10 +878,12 @@ fn tier_facts(src: &str, roots: &[Root], cfg: &Config) -> Result<TierFacts, Erro
 /// # Errors
 /// Fails on front-end or typed effect-lowering verification errors.
 pub(crate) fn typed_effect_plan(src: &str, roots: &[Root], cfg: &Config) -> Result<String, Error> {
-    let facts = tier_facts(src, roots, cfg)?;
-    let mut text = facts.plan.render_verified(&facts.lowering);
-    explain_suspension(facts.prepared.functions(), &facts.plan, &mut text);
-    Ok(text)
+    inspect_effects(src, roots, cfg, |functions, lowering| {
+        let plan = EffectPlan::analyze(functions);
+        let mut text = plan.render_verified(lowering);
+        explain_suspension(functions, &plan, &mut text);
+        text
+    })
 }
 
 /// The same facts in prose for each reachable definition.
@@ -918,12 +891,13 @@ pub(crate) fn typed_effect_plan(src: &str, roots: &[Root], cfg: &Config) -> Resu
 /// # Errors
 /// Fails on front-end or typed effect-lowering verification errors.
 pub(crate) fn typed_tier_explain(src: &str, roots: &[Root], cfg: &Config) -> Result<String, Error> {
-    let facts = tier_facts(src, roots, cfg)?;
-    Ok(explain_effect_tiers(
-        facts.prepared.functions(),
-        &facts.plan,
-        facts.lowering.strategy(),
-    ))
+    inspect_effects(src, roots, cfg, |functions, lowering| {
+        explain_effect_tiers(
+            functions,
+            &EffectPlan::analyze(functions),
+            lowering.strategy(),
+        )
+    })
 }
 
 /// The CBPV core IR of the snippet's own functions (prelude elided),

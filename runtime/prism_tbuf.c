@@ -2,6 +2,7 @@
  * copied from prism_array_set/prism_buf_set. See prism_tbuf.h. */
 #include "prism_tbuf.h"
 #include "prism_mem.h"
+#include "prism_simd.h"
 
 /* The length word sits first in the payload; the element words follow it. */
 #define PRISM_TBUF_LEN_W (PRISM_HDR_WORDS)
@@ -52,19 +53,50 @@ long prism_tbuf_get(long b, long i) {
     return prism_box(tbuf_data(p)[i]);
 }
 
-long prism_tbuf_set(long b, long i, long x) {
-    long *p = (long *)b;
+/* Check the complete range before borrowing, copying or writing. */
+static void tbuf_range(long *p, long offset, long count) {
     long len = tbuf_len(p);
-    if (i < 0 || i >= len) prism_tbuf_oob();
-    if (p[PRISM_RC_W] == 1) { /* uniquely owned: write in place (FBIP) */
-        tbuf_data(p)[i] = x;
+    if (offset < 0 || count < 0 || offset > len || count > len - offset) prism_tbuf_oob();
+}
+
+static long tbuf_write(long b, long i, const long *src, long count) {
+    long *p = (long *)b;
+    tbuf_range(p, i, count);
+    long len = tbuf_len(p);
+    long *q = p;
+    if (p[PRISM_RC_W] == 1) {
         prism_rc_inc(b); /* survive the caller's drop of the borrowed arg */
-        return b;
+    } else {
+        q = tbuf_alloc(len);
+        memcpy(tbuf_data(q), tbuf_data(p), (size_t)len * sizeof(long));
     }
-    long *q = tbuf_alloc(len); /* shared: copy then set */
-    memcpy(tbuf_data(q), tbuf_data(p), (size_t)len * sizeof(long));
-    tbuf_data(q)[i] = x;
+    memmove(tbuf_data(q) + i, src, (size_t)count * sizeof(long));
     return (long)q;
+}
+
+long prism_tbuf_set(long b, long i, long x) {
+    return tbuf_write(b, i, &x, 1);
+}
+
+/* Borrowed until the caller drops b. Only word alignment is required. */
+long prism_tbuf_read_pair(long b, long i) {
+    long *p = (long *)b;
+    tbuf_range(p, i, PRISM_SIMD_WORDS);
+    return (long)(tbuf_data(p) + i);
+}
+
+long prism_tbuf_write_pair(long b, long i, long lo, long hi) {
+    const long words[PRISM_SIMD_WORDS] = {lo, hi};
+    return tbuf_write(b, i, words, PRISM_SIMD_WORDS);
+}
+
+long prism_tbuf_load2(long b, long i) {
+    const long *words = (const long *)prism_tbuf_read_pair(b, i);
+    return prism_simd_vec(words[0], words[1]);
+}
+
+long prism_tbuf_store2(long b, long i, long v) {
+    return prism_tbuf_write_pair(b, i, prism_simd_word(v, 0), prism_simd_word(v, 1));
 }
 
 /* A buffer equal to `dst` but with `dst[dstart..dstart+n)` overwritten by
@@ -72,19 +104,7 @@ long prism_tbuf_set(long b, long i, long x) {
    a fresh copy. Both ranges are bounds-checked without overflowing. `src` is only
    read; overlapping ranges within one buffer are handled (memmove). */
 long prism_tbuf_blit(long dst, long dstart, long src, long sstart, long n) {
-    long *d = (long *)dst;
     long *s = (long *)src;
-    long dlen = tbuf_len(d), slen = tbuf_len(s);
-    if (n < 0 || dstart < 0 || sstart < 0) prism_tbuf_oob();
-    if (dstart > dlen || n > dlen - dstart) prism_tbuf_oob();
-    if (sstart > slen || n > slen - sstart) prism_tbuf_oob();
-    if (d[PRISM_RC_W] == 1) { /* uniquely owned: blit in place */
-        memmove(tbuf_data(d) + dstart, tbuf_data(s) + sstart, (size_t)n * sizeof(long));
-        prism_rc_inc(dst);
-        return dst;
-    }
-    long *q = tbuf_alloc(dlen); /* shared: copy then blit */
-    memcpy(tbuf_data(q), tbuf_data(d), (size_t)dlen * sizeof(long));
-    memmove(tbuf_data(q) + dstart, tbuf_data(s) + sstart, (size_t)n * sizeof(long));
-    return (long)q;
+    tbuf_range(s, sstart, n);
+    return tbuf_write(dst, dstart, tbuf_data(s) + sstart, n);
 }

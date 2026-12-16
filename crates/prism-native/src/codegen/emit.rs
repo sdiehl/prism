@@ -11,7 +11,15 @@ use std::fmt::Write;
 use std::mem::size_of;
 use std::slice;
 
-use serde::{Deserialize, Serialize};
+mod pipeline;
+mod wide;
+pub(crate) use pipeline::{
+    closure_summary_with_isa, emit_closure_adapters_with_isa, emit_closure_dispatch_with_isa,
+    emit_lowered_with_isa, emit_selected_plan_with_isa, emit_selected_with_isa,
+    plan_closures_from_summaries_with_isa, plan_closures_with_isa, ClosurePlan,
+    SelectedEmissionError,
+};
+pub use pipeline::{emit_with_isa, ClosureSummary};
 
 const CLOSURE_TAG_SCHEME: &[u8] = b"prism-closure-tag-v1";
 const CLOSURE_TAG_MASK: u64 = i64::MAX.cast_unsigned();
@@ -38,14 +46,12 @@ use prism_core::core::builtins::BUILTINS;
 use prism_core::core::builtins::{builtin, AbiArg, AbiResult, Builtin, BuiltinKind, FloatOp};
 use prism_core::core::effect_abi::{is_free_monad_driver, EOP};
 use prism_core::core::tailrec::{
-    loops_as_tail_call, reassoc, trmc_mode, trmc_resumption_safe, trmc_shape, TrmcMode, TrmcShape,
+    loops_as_tail_call, trmc_mode, trmc_resumption_safe, trmc_shape, TrmcMode, TrmcShape,
 };
-use prism_core::core::{
-    fv, reachable_fns, Comp, Core, CoreFn, CoreOp, CorePat, IoOp, LoweredCore, NegLane, Value,
-};
+use prism_core::core::{fv, Comp, CoreFn, CoreOp, CorePat, IoOp, LoweredCore, NegLane, Value};
 use prism_core::types::{CtorInfo, Type};
 use prism_syntax::kw;
-use prism_syntax::names::{closure_cap, generated_param};
+use prism_syntax::names::generated_param;
 
 // Variable identity stays `Sym` end-to-end; the value is the SSA register name
 // (`%t3`, `%a0`, ...), the legitimate output-edge text.
@@ -119,6 +125,7 @@ pub(crate) struct Cg<'a, I> {
     cur_arity: usize,
     ctors: &'a BTreeMap<String, CtorInfo>,
     fn_arities: BTreeMap<String, usize>,
+    workers: wide::Workers,
     pub lams: Vec<LamInfo>,
     // Curry adapters memoized by (target lam, supplied arg count), so dispatch
     // planning and emission agree on adapter tags.
@@ -144,17 +151,23 @@ pub(crate) struct Cg<'a, I> {
 }
 
 impl<'a, I: Isa> Cg<'a, I> {
-    fn new(
-        isa: &'a I,
-        ctors: &'a BTreeMap<String, CtorInfo>,
-        fn_arities: BTreeMap<String, usize>,
-    ) -> Self {
+    fn new(isa: &'a I, ctors: &'a BTreeMap<String, CtorInfo>, core: &LoweredCore) -> Self {
+        let fn_arities = core
+            .fns
+            .iter()
+            .map(|f| (f.name.to_string(), f.params.len()))
+            .collect();
         Self {
             isa,
             b: Buf::default(),
             cur_arity: 0,
             ctors,
             fn_arities,
+            workers: if isa.wide().is_some() {
+                wide::workers(core)
+            } else {
+                BTreeMap::new()
+            },
             lams: Vec::new(),
             adapters: BTreeMap::new(),
             strs: Vec::new(),
@@ -388,14 +401,8 @@ impl<'a, I: Isa> Cg<'a, I> {
                 Comp::Lam(params, body) => self.alloc_closure(regs, params, body),
                 _ => Err("unsupported thunk form (non-lam)".into()),
             },
-            // A locally-constructed-and-projected unboxed product is scalarized
-            // away by the optimizer (case-of-known-product), so it never reaches
-            // codegen: that is the zero-cell win. One that escapes across a
-            // non-inlined boundary survives to here; until true cross-boundary
-            // flattening (product-in-registers), it is boxed exactly like a tuple,
-            // which keeps observable behavior identical (only the layout, not the
-            // semantics, differs). `UnboxedRecord` never reaches codegen: a record
-            // lowers positionally to `UnboxedTuple` at elaboration.
+            // The word entry materializes escaping products as tuples.
+            // Direct aggregate calls use the separate verified lane plan.
             Value::Tuple(fields) | Value::UnboxedTuple(fields) => {
                 let fvs = self.values(regs, fields)?;
                 Ok(self.alloc_obj(0, &fvs))
@@ -428,6 +435,55 @@ impl<'a, I: Isa> Cg<'a, I> {
                 Err("unboxed record value reached codegen; records lower positionally".into())
             }
         }
+    }
+
+    fn lower_io(&mut self, regs: &Regs, op: IoOp, args: &[Value]) -> Result<String, String> {
+        match op {
+            IoOp::Print => {
+                let r = self.value(regs, &args[0])?;
+                self.isa
+                    .call_void(&mut self.b, rt::PRINT_INT, slice::from_ref(&r));
+                self.rc_dec(&r);
+            }
+            IoOp::PrintF => {
+                let r = self.value(regs, &args[0])?;
+                // Pass the raw double bits; the runtime formats them with the same
+                // shortest-round-trip layout as `show_float` (not C `%g`).
+                let bits = self.unbox(&r);
+                self.isa
+                    .call_void(&mut self.b, rt::PRINT_FLOAT, slice::from_ref(&bits));
+                self.rc_dec(&r);
+            }
+            IoOp::PrintS => {
+                let r = self.value(regs, &args[0])?;
+                let cp = self.dst(|i, b, d| i.inttoptr(b, d, &r));
+                let bp = self.dst(|i, b, d| i.gep(b, d, &cp, HDR_BYTES));
+                self.isa.printf_str(&mut self.b, &bp);
+                self.rc_dec(&r);
+            }
+            IoOp::PrintNl => {
+                self.isa.call_void(&mut self.b, rt::PRINT_NL, &[]);
+            }
+            IoOp::ReadInt => {
+                // The runtime returns an already-encoded Int (a tagged
+                // immediate, or a bignum cell when the value exceeds the
+                // 63-bit immediate range), so no retag here: shifting a
+                // full-width i64 would silently drop bit 62.
+                return Ok(self.dst(|i, b, d| i.call(b, d, rt::READ_INT, &[])));
+            }
+            IoOp::ReadLine => return Ok(self.dst(|i, b, d| i.call(b, d, rt::READ_LINE, &[]))),
+            IoOp::Rand => {
+                let t = self.dst(|i, b, d| i.call(b, d, rt::RAND, &[]));
+                return Ok(self.retag(&t));
+            }
+            IoOp::Srand => {
+                let r = self.value(regs, &args[0])?;
+                let ut = self.untag(&r);
+                self.isa
+                    .call_void(&mut self.b, rt::SRAND, slice::from_ref(&ut));
+            }
+        }
+        Ok(self.isa.const_int(&mut self.b, 0))
     }
 
     fn lower(&mut self, regs: &Regs, c: &Comp) -> Result<String, String> {
@@ -466,56 +522,7 @@ impl<'a, I: Isa> Cg<'a, I> {
                     self.alloc_closure(&temp_regs, &rem_names, &body)
                 }
             }
-            Comp::Io(op, args) => match op {
-                IoOp::Print => {
-                    let r = self.value(regs, &args[0])?;
-                    self.isa
-                        .call_void(&mut self.b, rt::PRINT_INT, slice::from_ref(&r));
-                    self.rc_dec(&r);
-                    Ok(self.isa.const_int(&mut self.b, 0))
-                }
-                IoOp::PrintF => {
-                    let r = self.value(regs, &args[0])?;
-                    // Pass the raw double bits; the runtime formats them with the same
-                    // shortest-round-trip layout as `show_float` (not C `%g`).
-                    let bits = self.unbox(&r);
-                    self.isa
-                        .call_void(&mut self.b, rt::PRINT_FLOAT, slice::from_ref(&bits));
-                    self.rc_dec(&r);
-                    Ok(self.isa.const_int(&mut self.b, 0))
-                }
-                IoOp::PrintS => {
-                    let r = self.value(regs, &args[0])?;
-                    let cp = self.dst(|i, b, d| i.inttoptr(b, d, &r));
-                    let bp = self.dst(|i, b, d| i.gep(b, d, &cp, HDR_BYTES));
-                    self.isa.printf_str(&mut self.b, &bp);
-                    self.rc_dec(&r);
-                    Ok(self.isa.const_int(&mut self.b, 0))
-                }
-                IoOp::PrintNl => {
-                    self.isa.call_void(&mut self.b, rt::PRINT_NL, &[]);
-                    Ok(self.isa.const_int(&mut self.b, 0))
-                }
-                IoOp::ReadInt => {
-                    // The runtime returns an already-encoded Int (a tagged
-                    // immediate, or a bignum cell when the value exceeds the
-                    // 63-bit immediate range), so no retag here: shifting a
-                    // full-width i64 would silently drop bit 62.
-                    Ok(self.dst(|i, b, d| i.call(b, d, rt::READ_INT, &[])))
-                }
-                IoOp::ReadLine => Ok(self.dst(|i, b, d| i.call(b, d, rt::READ_LINE, &[]))),
-                IoOp::Rand => {
-                    let t = self.dst(|i, b, d| i.call(b, d, rt::RAND, &[]));
-                    Ok(self.retag(&t))
-                }
-                IoOp::Srand => {
-                    let r = self.value(regs, &args[0])?;
-                    let ut = self.untag(&r);
-                    self.isa
-                        .call_void(&mut self.b, rt::SRAND, slice::from_ref(&ut));
-                    Ok(self.isa.const_int(&mut self.b, 0))
-                }
-            },
+            Comp::Io(op, args) => self.lower_io(regs, *op, args),
             // `error(v)` is the Exn fault, not a clean exit: an internal string
             // message routes through `prism_fatal`, an `error(n)` int payload
             // through `prism_error_int`. Both report to stderr and terminate with
@@ -1200,10 +1207,12 @@ impl<'a, I: Isa> Cg<'a, I> {
             .collect()
     }
 
-    fn function(&mut self, f: &CoreFn) -> Result<String, String> {
+    fn function(&mut self, f: &CoreFn, body: &Comp) -> Result<String, String> {
         self.current_owner = Some(f.name);
-        let body = reassoc(&f.body);
-        if let Some(mode) = trmc_mode(f.name.as_str(), f.params.len(), &body) {
+        if let Some(body) = self.direct_body(f, body, false)? {
+            return Ok(body);
+        }
+        if let Some(mode) = trmc_mode(f.name.as_str(), f.params.len(), body) {
             // The rewrite threads and fills one cell in place, which a second
             // resumption of the surrounding continuation would corrupt. Effect
             // lowering reifies every multishot handler before emission, so a
@@ -1211,13 +1220,13 @@ impl<'a, I: Isa> Cg<'a, I> {
             // assert that precondition here so a future pass reordering trips
             // rather than silently miscompiling.
             assert!(
-                trmc_resumption_safe(&body),
+                trmc_resumption_safe(body),
                 "TRMC rewrite of `{}` reached a body with a resumable effect node; \
                  effect lowering must run before emission so the in-place hole cannot \
                  be observed by a second resumption",
                 f.name.as_str()
             );
-            return self.trmc_function(f, &body, mode);
+            return self.trmc_function(f, body, mode);
         }
         self.b.reset();
         let mut regs = Regs::new();
@@ -1231,7 +1240,7 @@ impl<'a, I: Isa> Cg<'a, I> {
         if is_free_monad_driver(f.name.as_str()) {
             self.isa.call_void(&mut self.b, rt::DRIVE_STEP, &[]);
         }
-        self.lower_tail(&regs, &body)?;
+        self.lower_tail(&regs, body)?;
         Ok(format!("{header}{}{}", self.b.body, self.isa.fn_close()))
     }
 
@@ -1302,7 +1311,7 @@ impl<'a, I: Isa> Cg<'a, I> {
             all_params.push(r);
         }
         for (i, p) in params.iter().enumerate() {
-            let r = format!("%{}", prism_syntax::names::generated_param(i));
+            let r = format!("%{}", generated_param(i));
             regs.insert(*p, r.clone());
             all_params.push(r);
         }
@@ -1331,442 +1340,6 @@ impl<'a, I: Isa> Cg<'a, I> {
         }
         Ok(format!("{header}{}{}", self.b.body, self.isa.fn_close()))
     }
-}
-
-pub(crate) enum SelectedEmissionError {
-    Codegen(String),
-}
-
-impl From<String> for SelectedEmissionError {
-    fn from(error: String) -> Self {
-        Self::Codegen(error)
-    }
-}
-
-/// Lowers fully prepared Core through an external instruction backend.
-///
-/// The shared walker owns evaluation order, representation, reference counting,
-/// and tail-call lowering. The [`Isa`] implementation only spells instructions.
-///
-/// Takes the stage-checked lowered product, never a bare `Core`: the pipeline
-/// constructs [`LoweredCore`] after verified effect lowering, and an external
-/// producer goes through [`LoweredCore::validate_structural`], so a supposedly
-/// lowered program cannot be forged from public parts.
-///
-/// # Errors
-/// Returns a diagnostic when the lowered Core violates a code-generation
-/// invariant or the backend cannot emit a required construct.
-pub fn emit_with_isa<I: Isa>(
-    isa: &I,
-    core: &LoweredCore,
-    ctors: &BTreeMap<String, CtorInfo>,
-) -> Result<String, String> {
-    emit_lowered_with_isa(isa, core, ctors)
-}
-
-// The crate-internal entry for callers that already hold the pipeline's own
-// lowered `Core` (the LLVM module builder, whose product was constructed behind
-// the same verified boundary).
-pub(crate) fn emit_lowered_with_isa<I: Isa>(
-    isa: &I,
-    core: &Core,
-    ctors: &BTreeMap<String, CtorInfo>,
-) -> Result<String, String> {
-    emit_with_isa_selection(isa, core, ctors, None, true).map_err(|error| match error {
-        SelectedEmissionError::Codegen(error) => error,
-    })
-}
-
-/// Lower a selected set of top-level definitions while retaining the complete
-/// program arity table for cross-SCC calls. This boundary is intentionally
-/// limited to definitions that do not mint closures or indirect-call
-/// dispatchers; those require the whole-program closure-tag plan.
-///
-/// # Errors
-/// Returns a diagnostic when selection is empty, a selected definition is not
-/// independently emit-able, or ordinary code generation fails.
-pub(crate) fn emit_selected_with_isa<I: Isa>(
-    isa: &I,
-    core: &Core,
-    ctors: &BTreeMap<String, CtorInfo>,
-    selected: &BTreeSet<Sym>,
-) -> Result<String, SelectedEmissionError> {
-    if selected.is_empty() {
-        return Err(SelectedEmissionError::Codegen(
-            "ICE: empty backend SCC selection".to_string(),
-        ));
-    }
-    emit_with_isa_selection(isa, core, ctors, Some(selected), false)
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ClosureSummary {
-    lams: Vec<ClosureShape>,
-    used_apply: BTreeSet<usize>,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-struct ClosureShape {
-    tag: usize,
-    owner: String,
-    params: usize,
-    free_vars: usize,
-}
-
-impl ClosureSummary {
-    fn of(lams: &[LamInfo], used_apply: &BTreeSet<usize>) -> Self {
-        Self {
-            lams: lams
-                .iter()
-                .map(|lambda| ClosureShape {
-                    tag: lambda.tag,
-                    owner: lambda.owner.to_string(),
-                    params: lambda.params.len(),
-                    free_vars: lambda.free_vars.len(),
-                })
-                .collect(),
-            used_apply: used_apply.clone(),
-        }
-    }
-
-    #[must_use]
-    pub fn validate(&self) -> bool {
-        let mut tags = BTreeSet::new();
-        let mut owner_counts = BTreeMap::<&str, usize>::new();
-        for lambda in &self.lams {
-            if !tags.insert(lambda.tag) {
-                return false;
-            }
-            *owner_counts.entry(&lambda.owner).or_default() += 1;
-        }
-        owner_counts.into_iter().all(|(owner, count)| {
-            let owner = Sym::new(owner);
-            (0..count).all(|ordinal| tags.contains(&closure_tag(owner, ordinal)))
-        })
-    }
-}
-
-#[derive(Clone, Debug)]
-pub(crate) struct ClosurePlan {
-    lams: Vec<LamInfo>,
-    adapters: BTreeMap<(usize, usize), usize>,
-    used_apply: BTreeSet<usize>,
-    ordinary_lams: usize,
-}
-
-impl ClosurePlan {
-    pub(crate) fn fingerprint(&self) -> String {
-        let mut hasher = blake3::Hasher::new();
-        // Cache-bust counter for the closure-plan shard key, not a compat version:
-        // a bump misses stale codegen shards; no old plan is ever read back.
-        hasher.update(b"prism-closure-plan-v2");
-        for lambda in &self.lams {
-            hasher.update(&lambda.tag.to_le_bytes());
-            hasher.update(lambda.owner.as_str().as_bytes());
-            hasher.update(&lambda.params.len().to_le_bytes());
-            hasher.update(&lambda.free_vars.len().to_le_bytes());
-            match &lambda.body {
-                LamBody::Core(_) => {
-                    hasher.update(b"core");
-                }
-                LamBody::Curry { target } => {
-                    hasher.update(b"curry");
-                    hasher.update(&self.lams[*target].tag.to_le_bytes());
-                }
-            }
-        }
-        for arity in &self.used_apply {
-            hasher.update(&arity.to_le_bytes());
-        }
-        hasher.finalize().to_hex().to_string()
-    }
-
-    pub(crate) fn dispatch_arities(&self) -> BTreeSet<usize> {
-        let mut arities = self
-            .lams
-            .iter()
-            .map(|lambda| lambda.params.len())
-            .collect::<BTreeSet<_>>();
-        arities.extend(self.used_apply.iter().copied());
-        arities
-    }
-
-    pub(crate) const fn has_adapters(&self) -> bool {
-        self.ordinary_lams < self.lams.len()
-    }
-}
-
-pub(crate) fn closure_summary_with_isa<I: Isa>(
-    isa: &I,
-    core: &Core,
-    ctors: &BTreeMap<String, CtorInfo>,
-    selected: &BTreeSet<Sym>,
-) -> Result<ClosureSummary, String> {
-    let live = reachable_fns(core);
-    let fn_arities = core
-        .fns
-        .iter()
-        .map(|function| (function.name.to_string(), function.params.len()))
-        .collect();
-    let mut cg = Cg::new(isa, ctors, fn_arities);
-    for function in &core.fns {
-        if live.contains(&function.name) && selected.contains(&function.name) {
-            let _ = cg.function(function)?;
-        }
-    }
-    let mut index = 0;
-    while index < cg.lams.len() {
-        let _ = cg.lam_fn(index)?;
-        index += 1;
-    }
-    let summary = ClosureSummary::of(&cg.lams, &cg.used_apply);
-    if summary.validate() {
-        Ok(summary)
-    } else {
-        Err("ICE: invalid SCC closure summary".to_string())
-    }
-}
-
-pub(crate) fn plan_closures_from_summaries_with_isa<I: Isa>(
-    isa: &I,
-    core: &Core,
-    ctors: &BTreeMap<String, CtorInfo>,
-    summaries: &[ClosureSummary],
-) -> Result<ClosurePlan, String> {
-    if !summaries.iter().all(ClosureSummary::validate) {
-        return Err("ICE: invalid SCC closure summary".to_string());
-    }
-    let fn_arities = core
-        .fns
-        .iter()
-        .map(|function| (function.name.to_string(), function.params.len()))
-        .collect();
-    let mut cg = Cg::new(isa, ctors, fn_arities);
-    for summary in summaries {
-        cg.used_apply.extend(summary.used_apply.iter().copied());
-        for lambda in &summary.lams {
-            let owner = Sym::new(&lambda.owner);
-            let params = (0..lambda.params)
-                .map(|index| Sym::new(&generated_param(index)))
-                .collect();
-            let free_vars = (0..lambda.free_vars)
-                .map(|index| Sym::new(&closure_cap(index)))
-                .collect();
-            cg.lams.push(LamInfo {
-                tag: lambda.tag,
-                owner,
-                params,
-                free_vars,
-                body: LamBody::Core(Comp::Return(Value::Unit)),
-            });
-            *cg.owner_ordinals.entry(owner).or_default() += 1;
-            if !cg.used_closure_tags.insert(lambda.tag) {
-                return Err("ICE: closure tag collision across SCC summaries".to_string());
-            }
-        }
-    }
-    cg.lams.sort_by_key(|lambda| lambda.tag);
-    let ordinary_lams = cg.lams.len();
-    loop {
-        let before = (cg.lams.len(), cg.used_apply.len());
-        for arity in cg.apply_arities() {
-            cg.plan_dispatch(arity)?;
-        }
-        if (cg.lams.len(), cg.used_apply.len()) == before {
-            break;
-        }
-    }
-    Ok(ClosurePlan {
-        lams: cg.lams,
-        adapters: cg.adapters,
-        used_apply: cg.used_apply,
-        ordinary_lams,
-    })
-}
-
-pub(crate) fn plan_closures_with_isa<I: Isa>(
-    isa: &I,
-    core: &Core,
-    ctors: &BTreeMap<String, CtorInfo>,
-) -> Result<ClosurePlan, String> {
-    let selected = core
-        .fns
-        .iter()
-        .map(|function| function.name)
-        .collect::<BTreeSet<_>>();
-    let summary = closure_summary_with_isa(isa, core, ctors, &selected)?;
-    plan_closures_from_summaries_with_isa(isa, core, ctors, &[summary])
-}
-
-fn cg_from_closure_plan<'a, I: Isa>(
-    isa: &'a I,
-    core: &Core,
-    ctors: &'a BTreeMap<String, CtorInfo>,
-    plan: &ClosurePlan,
-) -> Cg<'a, I> {
-    let fn_arities = core
-        .fns
-        .iter()
-        .map(|function| (function.name.to_string(), function.params.len()))
-        .collect();
-    let mut cg = Cg::new(isa, ctors, fn_arities);
-    cg.lams.clone_from(&plan.lams);
-    cg.adapters.clone_from(&plan.adapters);
-    cg.used_apply.clone_from(&plan.used_apply);
-    cg.used_closure_tags = cg.lams.iter().map(|lambda| lambda.tag).collect();
-    cg
-}
-
-pub(crate) fn emit_closure_adapters_with_isa<I: Isa>(
-    isa: &I,
-    core: &Core,
-    ctors: &BTreeMap<String, CtorInfo>,
-    plan: &ClosurePlan,
-) -> Result<String, String> {
-    let mut cg = cg_from_closure_plan(isa, core, ctors, plan);
-    let mut bodies = String::new();
-    for index in plan.ordinary_lams..cg.lams.len() {
-        bodies.push_str(&cg.lam_fn(index)?);
-        bodies.push('\n');
-    }
-    Ok(finish_module(isa, &cg, &bodies, ""))
-}
-
-pub(crate) fn emit_closure_dispatch_with_isa<I: Isa>(
-    isa: &I,
-    core: &Core,
-    ctors: &BTreeMap<String, CtorInfo>,
-    plan: &ClosurePlan,
-    arity: usize,
-) -> Result<String, String> {
-    let mut cg = cg_from_closure_plan(isa, core, ctors, plan);
-    let dispatch = cg.apply_dispatch(arity)?;
-    Ok(finish_module(isa, &cg, "", &dispatch))
-}
-
-pub(crate) fn emit_selected_plan_with_isa<I: Isa>(
-    isa: &I,
-    core: &Core,
-    ctors: &BTreeMap<String, CtorInfo>,
-    selected: &BTreeSet<Sym>,
-) -> Result<String, String> {
-    if selected.is_empty() {
-        return Err("ICE: empty backend global-plan selection".to_string());
-    }
-    emit_with_isa_selection(isa, core, ctors, Some(selected), true).map_err(|error| match error {
-        SelectedEmissionError::Codegen(error) => error,
-    })
-}
-
-fn emit_with_isa_selection<I: Isa>(
-    isa: &I,
-    core: &Core,
-    ctors: &BTreeMap<String, CtorInfo>,
-    selected: Option<&BTreeSet<Sym>>,
-    owns_closure_plan: bool,
-) -> Result<String, SelectedEmissionError> {
-    let live = reachable_fns(core);
-    let fn_arities: BTreeMap<String, usize> = core
-        .fns
-        .iter()
-        .map(|f| (f.name.to_string(), f.params.len()))
-        .collect();
-    let mut fn_bodies = String::new();
-    let mut cg = Cg::new(isa, ctors, fn_arities);
-
-    for f in &core.fns {
-        if live.contains(&f.name) && selected.is_none_or(|members| members.contains(&f.name)) {
-            fn_bodies.push_str(&cg.function(f)?);
-            fn_bodies.push('\n');
-        }
-    }
-
-    // Emit every ordinary closure body first. Lowering a body can discover
-    // nested closures (`alloc_closure`), so re-check the length until it drains;
-    // only then are all `Core` lambdas (and every `App` arity in `used_apply`)
-    // known.
-    let mut lam_idx = 0;
-    while lam_idx < cg.lams.len() {
-        fn_bodies.push_str(&cg.lam_fn(lam_idx)?);
-        fn_bodies.push('\n');
-        lam_idx += 1;
-    }
-
-    if !owns_closure_plan {
-        return Ok(finish_module(isa, &cg, &fn_bodies, ""));
-    }
-
-    // The sharded backend validates each SCC's closure summary before folding
-    // them; hold the whole-program plan to the same check, so a tag minted out
-    // of its owner's dense ordinal range fails here with the sharded backend
-    // off too.
-    if !ClosureSummary::of(&cg.lams, &cg.used_apply).validate() {
-        return Err(SelectedEmissionError::Codegen(
-            "ICE: invalid whole-program closure summary".to_string(),
-        ));
-    }
-
-    // Stable closure tags, rather than traversal position, define the global
-    // dispatcher order. This makes folding independently discovered SCC
-    // summaries byte-identical to whole-program planning.
-    cg.lams.sort_by_key(|lambda| lambda.tag);
-
-    // Plan every curry adapter and follow-on apply arity to a fixpoint. This runs
-    // against the complete closure set, and adapter (`Curry`) bodies mint no
-    // further closures, so the adapters emitted just below are the last lambdas
-    // added. Each round strictly shrinks adapter arity (n == 0 mints nothing), so
-    // the fixpoint terminates.
-    loop {
-        let before = (cg.lams.len(), cg.used_apply.len());
-        for n in cg.apply_arities() {
-            cg.plan_dispatch(n)?;
-        }
-        if (cg.lams.len(), cg.used_apply.len()) == before {
-            break;
-        }
-    }
-
-    // Emit the curry-adapter bodies planned above (the lambdas appended since the
-    // closure loop drained).
-    while lam_idx < cg.lams.len() {
-        fn_bodies.push_str(&cg.lam_fn(lam_idx)?);
-        fn_bodies.push('\n');
-        lam_idx += 1;
-    }
-
-    // Every lambda arity needs a dispatcher, as does every arity an `App` calls,
-    // even with no matching lambda (a 0-arg apply on a dead path still has to
-    // resolve as a symbol).
-    let mut dispatch = String::new();
-    for n in cg.apply_arities() {
-        dispatch.push_str(&cg.apply_dispatch(n)?);
-        dispatch.push('\n');
-    }
-
-    Ok(finish_module(isa, &cg, &fn_bodies, &dispatch))
-}
-
-fn finish_module<I: Isa>(isa: &I, cg: &Cg<'_, I>, fn_bodies: &str, dispatch: &str) -> String {
-    let mut out = String::new();
-    let mut seen = BTreeSet::new();
-    isa.prelude(&mut out, &mut seen);
-    // Runtime declares beyond the static prelude are per-use, so modules that
-    // never leave the immediate fast path stay byte-stable. `declare` dedups
-    // against the prelude, since some runtime symbols appear in both.
-    for (sym, arity) in &cg.used_rt {
-        isa.declare(&mut out, &mut seen, sym, *arity);
-    }
-    // The owned-libm transcendentals, declared with their `f64 -> f64` signature.
-    for sym in &cg.used_fcall {
-        isa.declare_f(&mut out, &mut seen, sym);
-    }
-    for (i, s) in cg.strs.iter().enumerate() {
-        isa.str_global(&mut out, i, s);
-    }
-    out.push('\n');
-    out.push_str(fn_bodies);
-    out.push_str(dispatch);
-    out
 }
 
 /// Escape a string for an MLIR string literal: printable ASCII verbatim,
@@ -1805,24 +1378,6 @@ mod tests {
     use prism_core::core::builtins::{Builtin, BuiltinKind, BUILTINS};
 
     use super::super::abi;
-
-    #[test]
-    fn a_closure_summary_needs_unique_dense_tags() {
-        use super::{closure_tag, ClosureShape, ClosureSummary, Sym};
-        let shape = |ordinal| ClosureShape {
-            tag: closure_tag(Sym::new("main"), ordinal),
-            owner: "main".to_string(),
-            params: 1,
-            free_vars: 0,
-        };
-        let summary = |ordinals: &[usize]| ClosureSummary {
-            lams: ordinals.iter().map(|o| shape(*o)).collect(),
-            used_apply: [1].into(),
-        };
-        assert!(summary(&[0, 1]).validate());
-        assert!(!summary(&[0, 2]).validate());
-        assert!(!summary(&[0, 0]).validate());
-    }
 
     fn c_def(name: &str) -> i64 {
         let prefix = format!("#define {name} ");

@@ -304,6 +304,7 @@ const DEFAULT_BACKEND_OPT: &str = "2";
 /// cached native oracle artifacts, not hidden ambient state.
 const BEHAVIOR_ENV: &[&str] = &[
     "PRISM_CORE_LINT",
+    "PRISM_VERIFY_OPT",
     "PRISM_RT_CHECKS",
     "PRISM_NATIVE_KONT_FRAMES",
     "PRISM_OPT_LEVEL",
@@ -931,14 +932,17 @@ pub fn cleanup_bin(bin: &Path) {
     let _ = fs::remove_file(bin);
 }
 
-/// A per-case, per-process temp path for a native binary. The process id keeps
-/// concurrent test binaries (parity vs tier) from colliding; within one binary
-/// the caller's `tag` is what separates concurrent tests, so two `#[test]`
-/// threads that build the same `stem` must not pass the same tag. They would
-/// otherwise share this path, and one test's cleanup deletes the object
-/// directory the other's C compiler is still writing into.
+/// Fixtures in different directories can share both a stem and a tag.
+/// Put the unique prefix before any dots so changing the extension
+/// preserves isolation for the bitcode and object directories too.
+static NEXT_BINARY: AtomicUsize = AtomicUsize::new(0);
+
 pub fn temp_bin(tag: &str, stem: &str) -> PathBuf {
-    env::temp_dir().join(format!("prism_parity_{tag}_{}_{stem}", std::process::id()))
+    let sequence = NEXT_BINARY.fetch_add(1, Ordering::Relaxed);
+    env::temp_dir().join(format!(
+        "prism_parity_{}_{sequence}_{tag}_{stem}",
+        std::process::id()
+    ))
 }
 
 /// Bytes of context printed either side of a first difference.

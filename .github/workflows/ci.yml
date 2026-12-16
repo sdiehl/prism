@@ -321,6 +321,9 @@ jobs:
           cargo build --all --release 2>/dev/null
           ./target/release/prism fmt --check
 
+      - name: Validate late optimization passes
+        run: python3 scripts/verify-opt.py
+
       # The committed Standard Library Reference is generated from the stdlib
       # sources; fail if it drifts, and run the doctests in its `-- |` comments.
       - name: Check stdlib docs
@@ -641,6 +644,7 @@ jobs:
           pnpm install --frozen-lockfile
           pnpm lint
           pnpm typecheck
+          pnpm check:runner
           pnpm check:viewer
           pnpm build
 

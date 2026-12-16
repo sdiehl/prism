@@ -18,8 +18,7 @@ cargo rustc --lib --crate-type cdylib --target wasm32-unknown-unknown \
   --profile wasm-release --no-default-features --features wasm
 wasm-bindgen target/wasm32-unknown-unknown/wasm-release/prism.wasm \
   --target web --out-dir web/pkg --out-name prism
-mkdir -p docs/src/pkg
-cp -f web/pkg/prism.js web/pkg/prism_bg.wasm docs/src/pkg/
+node docs/scripts/sync-runner.mjs
 
 # 2. The compiler binary drives the docs preprocessor (which live-checks every
 #    ```prism block) and regenerates the Standard Library reference; build it and
@@ -32,7 +31,7 @@ cargo build --release --features native
 #     index carries every fact it renders, so the page is a pure consumer of it.
 ./target/release/prism index --stdlib --out web/public/stdlib-index.json
 
-# 3. The book (inline Run loads /pkg/prism.js). PRISM_MDBOOK_STRICT fails the
+# 3. The book (inline Run uses the shared worker). PRISM_MDBOOK_STRICT fails the
 #    build if a block that should type-check does not.
 PRISM_MDBOOK_STRICT=1 mdbook build docs
 
