@@ -1,3 +1,4 @@
+mod wide;
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
@@ -27,7 +28,7 @@ use super::emit::{
     plan_closures_from_summaries_with_isa, plan_closures_with_isa, ClosurePlan, ClosureSummary,
     SelectedEmissionError,
 };
-use super::isa::{Buf, Cmp, FloatBinOp, FloatIntrinsic, IntOp, Isa};
+use super::isa::{Buf, Cmp, FloatBinOp, FloatIntrinsic, IntOp, Isa, WideIsa};
 use super::native_kont;
 use super::rt;
 use prism_common::sym::Sym;
@@ -287,6 +288,29 @@ impl<'ctx> Inkwell<'ctx> {
         f
     }
 
+    fn begin_function(&self, f: FunctionValue<'ctx>, name: &str, params: &[String]) {
+        self.func.set(Some(f));
+        self.vals.borrow_mut().clear();
+        self.blocks.borrow_mut().clear();
+        if self.native_kont_enabled {
+            self.native_kont_func.replace(Some(NativeKontFunction {
+                symbol: name.to_string(),
+                params: params.to_vec(),
+            }));
+        } else {
+            self.native_kont_func.replace(None);
+        }
+        self.pending_musttail.set(false);
+        for (i, p) in params.iter().enumerate() {
+            let idx = u32::try_from(i).unwrap_or(u32::MAX);
+            if let Some(arg) = f.get_nth_param(idx) {
+                arg.set_name(nm(p));
+                self.set(p, arg);
+            } else {
+                self.ice(&format!("function `{name}` parameter {i} out of range"));
+            }
+        }
+    }
     fn call_direct(
         &self,
         f: FunctionValue<'ctx>,
@@ -584,6 +608,14 @@ impl<'ctx> Inkwell<'ctx> {
 }
 
 impl Isa for Inkwell<'_> {
+    fn wide(&self) -> Option<&dyn WideIsa> {
+        if super::isa::AGGREGATE_ABI && !self.native_kont_enabled {
+            Some(self)
+        } else {
+            None
+        }
+    }
+
     fn const_int(&self, b: &mut Buf, n: i64) -> String {
         let t = b.tmp();
         self.set(&t, self.i64t().const_int(n.cast_unsigned(), false).into());
@@ -935,27 +967,7 @@ impl Isa for Inkwell<'_> {
 
     fn fn_define(&self, name: &str, params: &[String]) -> String {
         let f = self.decl(name, self.i64_fn(params.len()));
-        self.func.set(Some(f));
-        self.vals.borrow_mut().clear();
-        self.blocks.borrow_mut().clear();
-        if self.native_kont_enabled {
-            self.native_kont_func.replace(Some(NativeKontFunction {
-                symbol: name.to_string(),
-                params: params.to_vec(),
-            }));
-        } else {
-            self.native_kont_func.replace(None);
-        }
-        self.pending_musttail.set(false);
-        for (i, p) in params.iter().enumerate() {
-            let idx = u32::try_from(i).unwrap_or(u32::MAX);
-            if let Some(arg) = f.get_nth_param(idx) {
-                arg.set_name(nm(p));
-                self.set(p, arg);
-            } else {
-                self.ice(&format!("function `{name}` parameter {i} out of range"));
-            }
-        }
+        self.begin_function(f, name, params);
         String::new()
     }
 
@@ -1094,7 +1106,7 @@ pub fn scc_function_map(
 }
 
 fn with_module<T>(
-    core: &Core,
+    core: &LoweredCore,
     ctors: &BTreeMap<String, CtorInfo>,
     native_kont_table: Option<&str>,
     native_kont_frames: bool,

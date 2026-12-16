@@ -223,6 +223,21 @@ fn tbuf_builtin(b: Builtin, vals: &[Rv]) -> Result<Rv, String> {
         (B::TbufLen | B::IbufLen, [Rv::TBuf(v)]) => {
             Ok(Rv::Int(i64::try_from(v.len()).unwrap_or(0)))
         }
+        (B::TbufLoad2 | B::IbufLoad2, [Rv::TBuf(v), Rv::Int(i)]) => {
+            let offset = usize::try_from(*i).map_err(|_| BUFFER_INDEX_ERROR.to_string())?;
+            let pair = v
+                .get(offset..)
+                .and_then(<[u64]>::first_chunk)
+                .ok_or_else(|| BUFFER_INDEX_ERROR.to_string())?;
+            Ok(Rv::Vec128(Rc::new(*pair)))
+        }
+        (B::TbufStore2 | B::IbufStore2, [Rv::TBuf(v), Rv::Int(i), Rv::Vec128(pair)]) => tbuf_copy(
+            v,
+            *i,
+            pair.as_slice(),
+            0,
+            i64::try_from(pair.len()).expect("vector width fits i64"),
+        ),
         (B::TbufGet, [Rv::TBuf(v), Rv::Int(i)]) => {
             tbuf_word(v, *i).map(|bits| Rv::Float(f64::from_bits(bits)))
         }
@@ -712,6 +727,10 @@ pub(super) fn str_builtin(b: Builtin, vals: &[Rv], args: &[String]) -> Result<Rv
         (
             B::TbufNew
             | B::TbufLen
+            | B::TbufLoad2
+            | B::TbufStore2
+            | B::IbufLoad2
+            | B::IbufStore2
             | B::TbufGet
             | B::TbufSet
             | B::TbufBlit

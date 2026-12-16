@@ -92,15 +92,26 @@ pub fn build_typed(
     signatures: &BTreeMap<Sym, CoreFnSig>,
     verify_env: &VerifyEnv,
 ) -> Result<UncheckedTypedCore<Elaborated>, Error> {
+    on_core_stack(|| build_typed_on_grown_stack(core, signatures.clone(), verify_env))
+}
+
+/// Build checked witnesses, reusing the elaborator's signature table.
+///
+/// # Errors
+/// Returns the same construction and environment failures as [`build_typed`].
+pub fn build_typed_owned(
+    core: Core,
+    signatures: BTreeMap<Sym, CoreFnSig>,
+    verify_env: &VerifyEnv,
+) -> Result<UncheckedTypedCore<Elaborated>, Error> {
     on_core_stack(|| build_typed_on_grown_stack(core, signatures, verify_env))
 }
 
 fn build_typed_on_grown_stack(
     core: Core,
-    signatures: &BTreeMap<Sym, CoreFnSig>,
+    mut signatures: BTreeMap<Sym, CoreFnSig>,
     verify_env: &VerifyEnv,
 ) -> Result<UncheckedTypedCore<Elaborated>, Error> {
-    let mut signatures = signatures.clone();
     // An inferred scheme `forall a. (...) -> a` whose result variable is
     // completely unanchored by parameters/effects can arise when a handler
     // installs the computation returned by the rest of a block. Probe those
@@ -109,10 +120,10 @@ fn build_typed_on_grown_stack(
     // a structural refinement pass over every function, not an entry-point or
     // source-name exception.
     for function in &core.fns {
-        let Some(signature) = signatures.get(&function.name).cloned() else {
+        let Some(signature) = signatures.get(&function.name) else {
             continue;
         };
-        let Some(result_var) = unanchored_result_quantifier(&signature) else {
+        let Some(result_var) = unanchored_result_quantifier(signature) else {
             continue;
         };
         let inferred = {
@@ -166,10 +177,10 @@ fn build_typed_on_grown_stack(
     loop {
         let mut changed = false;
         for function in &core.fns {
-            let Some(signature) = signatures.get(&function.name).cloned() else {
+            let Some(signature) = signatures.get(&function.name) else {
                 continue;
             };
-            if !has_unreported_param_row(&signature) {
+            if !has_unreported_param_row(signature) {
                 continue;
             }
             let inferred = {
@@ -230,12 +241,11 @@ fn build_typed_on_grown_stack(
     }
     let mut functions = Vec::with_capacity(core.fns.len());
     for function in core.fns {
-        let signature = signatures
-            .get(&function.name)
-            .ok_or_else(|| TypedCoreConstructionFailure::MissingGlobalSignature {
+        let signature = signatures.get(&function.name).ok_or_else(|| {
+            TypedCoreConstructionFailure::MissingGlobalSignature {
                 function: function.name.to_string(),
-            })?
-            .clone();
+            }
+        })?;
         if function.params.len() != signature.params().len() {
             return Err(TypedCoreConstructionFailure::ParameterArity {
                 function: function.name.to_string(),
@@ -271,7 +281,7 @@ fn build_typed_on_grown_stack(
             .map(|binder| builder.solver.zonk_binder(&binder))
             .collect();
         let body = builder.solver.zonk_comp(body);
-        let signature = builder.solver.final_fn_sig(&signature);
+        let signature = builder.solver.final_fn_sig(signature);
         functions.push(TypedCoreFn::new(
             function.name,
             params,

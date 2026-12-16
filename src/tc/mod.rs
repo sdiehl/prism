@@ -698,6 +698,14 @@ fn infer_expr_full(
 ) -> Result<CheckedExpr, TypeError> {
     let mut env = checked.interface.env.clone();
     env.extend(extra.iter().map(|(k, v)| (*k, v.clone())));
+    infer_in_scope(checked, &env, e)
+}
+
+pub(crate) fn infer_in_scope(
+    checked: &Checked,
+    env: &Env,
+    e: &S<Expr<Core>>,
+) -> Result<CheckedExpr, TypeError> {
     // Re-inference shares `eff_ops`, whose var-state markers lowered to the
     // pinned existentials below `seeds`. The fresh context must seed the same
     // floor, else subsume references existentials that do not exist.
@@ -750,14 +758,14 @@ fn infer_expr_full(
         generalized_lets: BTreeSet::new(),
     };
     let (t, effs) = tc.scoped_effects(|tc| {
-        let t = tc.synth(&env, e)?;
+        let t = tc.synth(env, e)?;
         tc.resolve_all()?;
         Ok(t)
     })?;
     tc.check_or_null_sites()?;
     tc.flush_holes();
     let t = tc.apply(&t);
-    let g = tc.generalize(&env, &t);
+    let g = tc.generalize(env, &t);
     tc.holes.sort_by_key(|h| (h.start, h.end, h.name.clone()));
     let dicts = tc.dicts;
     #[cfg(feature = "native")]
@@ -791,7 +799,7 @@ fn infer_expr_full(
 #[cfg(feature = "native")]
 fn query_tc(seed: &TypecheckSeed) -> Tc<'_> {
     Tc {
-        ctx: Vec::new(),
+        ctx: session::Context::default(),
         next: 0,
         seeds: 0,
         ctors: seed.constructors(),

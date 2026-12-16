@@ -69,3 +69,109 @@ pub fn fa_len(borrow xs : FlatArray(a)) : Int =
   match xs of
     FloatArr(b) => tbuf_len(b)
     IntArr(b) => ibuf_len(b)
+
+-- Two consecutive elements fill one 128-bit vector. Check the start against
+-- the last complete pair before passing it to the raw buffer primitive.
+fn pair_width() : Int = 2
+
+fn pair_fits(n : Int, i : Int) : Bool = i >= 0 && i <= n - pair_width()
+
+-- | Read a `F64x2` in increasing index order starting at element `i`.
+-- An odd start is allowed. Fail if either element is out of bounds.
+-- Time complexity: O(1).
+pub fn fa_fload_unaligned(xs : FlatArray(Float), i : Int) : F64x2 ! {Fail} =
+  match xs of
+    FloatArr(b) =>
+      if pair_fits(tbuf_len(b), i) then
+        tbuf_load2(b, i)
+      else
+        fail()
+    IntArr(_) => fail()
+
+-- | Read a `F64x2` in increasing index order starting at even element `i`.
+-- Fail on an odd start or an incomplete pair.
+-- Time complexity: O(1).
+pub fn fa_fload(xs : FlatArray(Float), i : Int) : F64x2 ! {Fail} =
+  if i % pair_width() == 0 then
+    fa_fload_unaligned(xs, i)
+  else
+    fail()
+
+-- | Return an array with the two lanes of `v` written starting at element `i`.
+-- An odd start is allowed. Fail if either element is out of bounds.
+-- Time complexity: O(1) for a unique buffer and O(n) for a shared buffer.
+pub fn fa_fstore_unaligned(
+  xs : FlatArray(Float),
+  i : Int,
+  v : F64x2
+) : FlatArray(Float) ! {Fail} =
+  match xs of
+    FloatArr(b) =>
+      if pair_fits(tbuf_len(b), i) then
+        FloatArr(tbuf_store2(b, i, v))
+      else
+        fail()
+    IntArr(_) => fail()
+
+-- | Return an array with the two lanes of `v` written starting at even element `i`.
+-- Fail on an odd start or an incomplete pair.
+-- Time complexity: O(1) for a unique buffer and O(n) for a shared buffer.
+pub fn fa_fstore(
+  xs : FlatArray(Float),
+  i : Int,
+  v : F64x2
+) : FlatArray(Float) ! {Fail} =
+  if i % pair_width() == 0 then
+    fa_fstore_unaligned(xs, i, v)
+  else
+    fail()
+
+-- | Read a `I64x2` in increasing index order starting at element `i`.
+-- An odd start is allowed. Fail if either element is out of bounds.
+-- Time complexity: O(1).
+pub fn fa_iload_unaligned(xs : FlatArray(I64), i : Int) : I64x2 ! {Fail} =
+  match xs of
+    IntArr(b) =>
+      if pair_fits(ibuf_len(b), i) then
+        ibuf_load2(b, i)
+      else
+        fail()
+    FloatArr(_) => fail()
+
+-- | Read a `I64x2` in increasing index order starting at even element `i`.
+-- Fail on an odd start or an incomplete pair.
+-- Time complexity: O(1).
+pub fn fa_iload(xs : FlatArray(I64), i : Int) : I64x2 ! {Fail} =
+  if i % pair_width() == 0 then
+    fa_iload_unaligned(xs, i)
+  else
+    fail()
+
+-- | Return an array with the two lanes of `v` written starting at element `i`.
+-- An odd start is allowed. Fail if either element is out of bounds.
+-- Time complexity: O(1) for a unique buffer and O(n) for a shared buffer.
+pub fn fa_istore_unaligned(
+  xs : FlatArray(I64),
+  i : Int,
+  v : I64x2
+) : FlatArray(I64) ! {Fail} =
+  match xs of
+    IntArr(b) =>
+      if pair_fits(ibuf_len(b), i) then
+        IntArr(ibuf_store2(b, i, v))
+      else
+        fail()
+    FloatArr(_) => fail()
+
+-- | Return an array with the two lanes of `v` written starting at even element `i`.
+-- Fail on an odd start or an incomplete pair.
+-- Time complexity: O(1) for a unique buffer and O(n) for a shared buffer.
+pub fn fa_istore(
+  xs : FlatArray(I64),
+  i : Int,
+  v : I64x2
+) : FlatArray(I64) ! {Fail} =
+  if i % pair_width() == 0 then
+    fa_istore_unaligned(xs, i, v)
+  else
+    fail()

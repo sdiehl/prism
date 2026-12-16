@@ -4,17 +4,17 @@
 
 use std::{mem, slice};
 
+use crate::core::builtins::{OUTPUT_BUILTINS, PRINTLN};
+use crate::tc::infer_in_scope;
 use prism_syntax::{kw, names};
 
 use super::{
-    builtin, infer_expr_env, show, small_int, to_float_lit, to_wrapped_i64, to_wrapped_u64,
-    unboxed_unsupported, wrap_binds, BTreeMap, BTreeSet, BinOp, Builtin, Chain, CheckedHandler,
-    Comp, CoreOp, CorePat, CorePhase, CtorInfo, Dict, Elab, Env, Error, Expansion, ExpansionMap,
-    Expr, FieldRef, HandleOp, HandlerArm, Indexable, IntLit, IoOp, Locals, NegLane, NodeId,
-    NodeRes, PathOp, PathStep, PathTerm, Rc, Span, Suffix, Sym, Type, Value, CONS, DIV_CLASS,
-    DIV_MOD_METHOD, DIV_QUOT_METHOD, ELAB_GROW_STACK, ELAB_MIN_STACK, EQ_CLASS, EQ_METHOD, NIL,
-    NUM_ADD_METHOD, NUM_CLASS, NUM_FROMINT_METHOD, NUM_MUL_METHOD, NUM_NEG_METHOD, NUM_SUB_METHOD,
-    ORD_CLASS, ORD_METHOD, S, SHOW_CLASS,
+    builtin, show, small_int, to_float_lit, to_wrapped_i64, to_wrapped_u64, wrap_binds, BTreeSet,
+    BinOp, Builtin, Comp, CoreOp, CorePhase, CtorInfo, Dict, Elab, Env, Error, Expansion,
+    ExpansionMap, Expr, Indexable, IntLit, IoOp, Locals, NegLane, NodeId, NodeRes, Rc, Suffix, Sym,
+    Type, Value, CONS, DIV_CLASS, DIV_MOD_METHOD, DIV_QUOT_METHOD, ELAB_GROW_STACK, ELAB_MIN_STACK,
+    EQ_CLASS, EQ_METHOD, NIL, NUM_ADD_METHOD, NUM_CLASS, NUM_FROMINT_METHOD, NUM_MUL_METHOD,
+    NUM_NEG_METHOD, NUM_SUB_METHOD, ORD_CLASS, ORD_METHOD, S, SHOW_CLASS,
 };
 
 impl Elab<'_> {
@@ -46,235 +46,40 @@ impl Elab<'_> {
         self.ctors.get(name)
     }
 
-    pub(super) fn extract_field_of(
-        scrut: Value,
-        ctor: &str,
-        fi: usize,
-        n: usize,
-        out: String,
-    ) -> Comp {
-        let binders = (0..n).map(|j| (j == fi).then(|| Sym::from(&out))).collect();
-        let pat = CorePat::Ctor(Sym::from(ctor), binders);
-        Comp::Case(scrut, vec![(pat, Comp::Return(Value::Var(out.into())))])
-    }
-
-    pub(super) fn field_access(
-        &mut self,
-        id: NodeId,
-        recv: &S<Expr<CorePhase>>,
-        field: &str,
-        locals: &Locals,
-    ) -> Result<Comp, Error> {
-        let ce = self.elab(recv, locals)?;
-        let ve = self.fresh();
-        let vf = self.fresh();
-        let Some(NodeRes::Field(field_ref)) = self.hir.res(id) else {
-            return Err(Error::InternalInvariant(format!(
-                "missing checked resolution for field `{field}` at node {}",
-                id.0
-            )));
-        };
-        let extract = Self::extract_field_of(
-            Value::Var(ve.clone().into()),
-            &field_ref.ctor,
-            field_ref.index,
-            field_ref.arity,
-            vf,
-        );
-        Ok(Comp::Bind(Box::new(ce), ve.into(), Box::new(extract)))
-    }
-
-    // Project the `fi`-th component out of a positional product (an unboxed record
-    // lowered to a tuple). A `Case` binding only that field and returning it
-    // reuses the product-destructuring RC and pattern machinery, so the projection
-    // is refcount-balanced by construction (the unbound fields drop, the bound one
-    // transfers out) exactly as a `let (_, x, _) = t` would be.
-    pub(super) fn extract_tuple_field_of(scrut: Value, fi: usize, n: usize, out: String) -> Comp {
-        let binders = (0..n).map(|j| (j == fi).then(|| Sym::from(&out))).collect();
-        let pat = CorePat::Tuple(binders);
-        Comp::Case(scrut, vec![(pat, Comp::Return(Value::Var(out.into())))])
-    }
-
-    // An unboxed record lowers to a positional unboxed tuple in its type's field
-    // order (which its value always matches, since record types unify only at the
-    // same field order). Field names are erased into positions; projection
-    // recovers them by index.
-    pub(super) fn elab_unboxed_record(
-        &mut self,
-        fields: &[(String, S<Expr<CorePhase>>)],
-        locals: &Locals,
-    ) -> Result<Comp, Error> {
-        let mut binds = Vec::new();
-        let mut vals = Vec::new();
-        for (_, elem) in fields {
-            let c = self.elab(elem, locals)?;
-            let v = self.fresh();
-            binds.push((c, v.clone()));
-            vals.push(Value::Var(v.into()));
-        }
-        Ok(wrap_binds(binds, Comp::Return(Value::UnboxedTuple(vals))))
-    }
-
-    // Field projection is a positional tuple `Case`: the type checker resolved the
-    // field to its index (the HIR's recorded resolution), so this reuses product
-    // destructuring and its refcount handling.
-    pub(super) fn elab_unboxed_field(
-        &mut self,
-        id: NodeId,
-        recv: &S<Expr<CorePhase>>,
-        span: Span,
-        locals: &Locals,
-    ) -> Result<Comp, Error> {
-        let Some(&NodeRes::UnboxedField(fi, n)) = self.hir.res(id) else {
-            return Err(unboxed_unsupported(span));
-        };
-        let ce = self.elab(recv, locals)?;
-        let ve = self.fresh();
-        let vf = self.fresh();
-        let extract = Self::extract_tuple_field_of(Value::Var(ve.clone().into()), fi, n, vf);
-        Ok(Comp::Bind(Box::new(ce), ve.into(), Box::new(extract)))
-    }
-
-    // Nested rebuild along each path: one single-arm Case per level, each arm
-    // ending in Return(Ctor), the exact shape the reuse analysis rewrites to
-    // in-place mutation when the spine is uniquely owned.
-    pub(super) fn elab_update_path(
-        &mut self,
-        id: NodeId,
-        base_expr: &S<Expr<CorePhase>>,
-        ups: &[(Vec<PathStep<CorePhase>>, PathOp<CorePhase>)],
-        locals: &Locals,
-    ) -> Result<Comp, Error> {
-        let Some(NodeRes::Paths(chains)) = self.hir.res(id) else {
-            return Err(Error::InternalInvariant(format!(
-                "missing checked update-path resolution for node {}",
-                id.0
-            )));
-        };
-        let chains = chains.clone();
-        let base_comp = self.elab(base_expr, locals)?;
-        let bv = self.fresh();
-        let mut binds = Vec::new();
-        let mut items = Vec::new();
-        for ((_, op), chain) in ups.iter().zip(chains) {
-            let c = self.elab(op.expr(), locals)?;
-            let v = self.fresh();
-            binds.push((c, v.clone()));
-            let val = Value::Var(v.into());
-            let term = match op {
-                PathOp::Set(_) => PathTerm::Set(val),
-                PathOp::Modify(_) => PathTerm::Modify(val),
-            };
-            items.push((chain, term));
-        }
-        let rebuilt = wrap_binds(binds, self.rebuild_path(&bv, items)?);
-        Ok(Comp::Bind(
-            Box::new(base_comp),
-            bv.into(),
-            Box::new(rebuilt),
-        ))
-    }
-
-    // One Case per level: bind every field, rebuild the constructor with the
-    // updated slots, recurse for paths that go deeper. Items at one level
-    // share the level's single constructor.
-    pub(super) fn rebuild_path(
-        &mut self,
-        scrut: &str,
-        items: Vec<(Chain, PathTerm)>,
-    ) -> Result<Comp, Error> {
-        let FieldRef {
-            ctor: cname,
-            arity: n,
-            ..
-        } = items
-            .first()
-            .and_then(|(chain, _)| chain.first())
-            .ok_or_else(|| Error::InternalInvariant("empty record-update path".into()))?
-            .clone();
-        let tag = self.ctors.get(&cname).map_or(0, |i| i.tag);
-        let fields: Vec<String> = (0..n).map(|_| self.fresh()).collect();
-        let mut vals: Vec<Value> = fields
-            .iter()
-            .map(|f| Value::Var(f.clone().into()))
-            .collect();
-        let mut groups: BTreeMap<usize, Vec<(Chain, PathTerm)>> = BTreeMap::new();
-        for (chain, v) in items {
-            groups.entry(chain[0].index).or_default().push((chain, v));
-        }
-        let mut binds = Vec::new();
-        for (fi, group) in groups {
-            if group[0].0.len() == 1 {
-                let term = group
-                    .into_iter()
-                    .next()
-                    .ok_or_else(|| {
-                        Error::InternalInvariant("empty record-update path group".into())
-                    })?
-                    .1;
-                vals[fi] = match term {
-                    PathTerm::Set(v) => v,
-                    // `~ f`: force the function value and apply it to the old
-                    // field, binding the result as the new field.
-                    PathTerm::Modify(f) => {
-                        let nv = self.fresh();
-                        let app = Comp::App(
-                            Box::new(Comp::Force(f)),
-                            vec![Value::Var(fields[fi].clone().into())],
-                        );
-                        binds.push((app, nv.clone()));
-                        Value::Var(nv.into())
-                    }
-                };
-            } else {
-                let sub = group
-                    .into_iter()
-                    .map(|(mut ch, v)| {
-                        ch.remove(0);
-                        (ch, v)
-                    })
-                    .collect();
-                let inner = self.rebuild_path(&fields[fi], sub)?;
-                let nv = self.fresh();
-                binds.push((inner, nv.clone()));
-                vals[fi] = Value::Var(nv.into());
-            }
-        }
-        let pat = CorePat::Ctor(
-            Sym::from(&cname),
-            fields.iter().map(|f| Some(Sym::from(f))).collect(),
-        );
-        let body = wrap_binds(binds, Comp::Return(Value::Ctor(cname.into(), tag, vals)));
-        Ok(Comp::Case(Value::Var(scrut.into()), vec![(pat, body)]))
-    }
-
-    pub(super) fn local_env(locals: &Locals) -> Env {
+    fn local_env(&self, locals: &Locals) -> (Env, Option<String>) {
         // A local with a known type contributes it; an untyped one (a pattern
         // binder) still shadows a same-named global so re-inference cannot pick
         // up the global's type. Without this a binder shadowing a top-level
         // constant would resolve to the constant's type, misdirecting print
         // dispatch. The sentinel var is unguarded, so printing falls back to Int.
-        locals
-            .iter()
-            .enumerate()
-            .map(|(i, (k, v))| {
-                let ty = v.clone().unwrap_or_else(|| {
-                    Type::Var(Sym::new(&names::local_shadow(
-                        u32::try_from(i).unwrap_or(u32::MAX),
-                    )))
-                });
-                (Sym::from(k), ty)
-            })
-            .collect()
+        let mut env = self.checked.interface.env.clone();
+        let mut last_shadow = None;
+        env.extend(locals.iter().enumerate().map(|(i, (k, v))| {
+            let ty = v.clone().unwrap_or_else(|| {
+                last_shadow = Some(k);
+                Type::Var(Sym::new(&names::local_shadow(
+                    u32::try_from(i).unwrap_or(u32::MAX),
+                )))
+            });
+            (Sym::from(k), ty)
+        }));
+        (env, last_shadow.cloned())
+    }
+
+    fn infer_scoped(&self, e: &S<Expr<CorePhase>>, env: &Env) -> Option<Type> {
+        let inferred = infer_in_scope(self.checked, env, e).ok()?;
+        inferred.holes.is_empty().then_some(inferred.ty)
     }
 
     pub(super) fn infer_local(&self, e: &S<Expr<CorePhase>>, locals: &Locals) -> Option<Type> {
-        infer_expr_env(self.checked, &Self::local_env(locals), e)
-            .ok()
-            .map(|(t, _)| t)
+        self.infer_scoped(e, &self.local_env(locals).0)
     }
 
     pub(super) fn local_ty(&self, e: &S<Expr<CorePhase>>, locals: &Locals) -> Option<Type> {
+        self.closed_ty(e).or_else(|| self.infer_local(e, locals))
+    }
+
+    fn closed_ty(&self, e: &S<Expr<CorePhase>>) -> Option<Type> {
         self.hir
             .node_type(e.id)
             .filter(|t| {
@@ -283,7 +88,6 @@ impl Elab<'_> {
                 ex.is_empty()
             })
             .cloned()
-            .or_else(|| self.infer_local(e, locals))
     }
 
     // Canonical form: an Int literal is an immediate when it fits the 63-bit
@@ -494,15 +298,13 @@ impl Elab<'_> {
                     ne,
                 ),
                 _ => {
-                    if self.strict {
-                        if let Some(t) = self.hir.node_type(a.id) {
-                            if !matches!(t, Type::Int | Type::Exist(_)) {
-                                return Err(Error::InternalInvariant(format!(
-                                    "missing Eq dispatch record at {:?} for type {}",
-                                    span,
-                                    t.show()
-                                )));
-                            }
+                    if let Some(t) = self.hir.node_type(a.id) {
+                        if !matches!(t, Type::Int | Type::Exist(_)) {
+                            return Err(Error::InternalInvariant(format!(
+                                "missing Eq dispatch record at {:?} for type {}",
+                                span,
+                                t.show()
+                            )));
                         }
                     }
                     let core_op = CoreOp::from_binop(op).ok_or_else(|| {
@@ -699,16 +501,58 @@ impl Elab<'_> {
         self.with_expansion(scoped, under)
     }
 
+    /// A block extends one scope. Only generalized values retain a snapshot
+    /// of the bindings visible at their definition, before their own name.
+    fn elab_lets(&mut self, first: &S<Expr<CorePhase>>, locals: &Locals) -> Result<Comp, Error> {
+        self.with_expansion(self.expansion.clone(), |elab| {
+            let mut scope = locals.clone();
+            let mut fallback = None;
+            let mut binds = Vec::new();
+            let mut tail = first;
+            while let Expr::Let(name, value, rest) = &tail.node {
+                let ty = if elab.hir.poly_let(value.id) {
+                    let bound = Rc::new(Expansion {
+                        value: (**value).clone(),
+                        locals: scope.clone(),
+                        snapshot: elab.expansion.clone(),
+                    });
+                    elab.expansion.insert(name.clone(), bound);
+                    None
+                } else {
+                    binds.push((elab.elab(value, &scope)?, name.clone()));
+                    let ty = elab.closed_ty(value).or_else(|| {
+                        let (env, _) = fallback.get_or_insert_with(|| elab.local_env(&scope));
+                        elab.infer_scoped(value, env)
+                    });
+                    elab.expansion.remove(name);
+                    ty
+                };
+                // Shadow sentinels depend on sorted positions. Rebuild on
+                // demand if inserting a name could renumber one of them.
+                if let Some((env, last_shadow)) = &mut fallback {
+                    match &ty {
+                        Some(t)
+                            if last_shadow.as_ref().is_none_or(|key| key <= name)
+                                || scope.contains_key(name) =>
+                        {
+                            env.insert(Sym::from(name), t.clone());
+                        }
+                        _ => fallback = None,
+                    }
+                }
+                scope.insert(name.clone(), ty);
+                tail = rest;
+            }
+            Ok(wrap_binds(binds, elab.elab(tail, &scope)?))
+        })
+    }
+
     pub(super) fn elab(&mut self, e: &S<Expr<CorePhase>>, locals: &Locals) -> Result<Comp, Error> {
-        // Elaboration recurses per surface node, so a long statement block (a
-        // right-nested `Let` chain) is deep recursion; grow stack segments on
-        // demand, same discipline as the desugar rewrite and typed-Core builder.
         stacker::maybe_grow(ELAB_MIN_STACK, ELAB_GROW_STACK, || {
             self.elab_inner(e, locals)
         })
     }
 
-    #[allow(clippy::too_many_lines)] // One arm per expression form; splitting hides the total.
     pub(super) fn elab_inner(
         &mut self,
         e: &S<Expr<CorePhase>>,
@@ -847,39 +691,7 @@ impl Elab<'_> {
                     Box::new(Comp::If(Value::Var(vc.into()), Box::new(ct), Box::new(ce))),
                 )
             }
-            Expr::Let(x, v, b) if self.hir.poly_let(v.id) => {
-                // The value generalized over types, and a `Bind` would fix one
-                // of them. Emit no bind: record the value with the scope it was
-                // written in, and let each use elaborate it at that use's own
-                // type. The name still enters `locals`, where it shadows a
-                // same-named global and routes call sites through the generic
-                // force-and-apply path; the type slot is empty because the
-                // binding has no one type for it to hold.
-                let bound = Rc::new(Expansion {
-                    value: (**v).clone(),
-                    locals: locals.clone(),
-                    snapshot: self.expansion.clone(),
-                });
-                let mut l2 = locals.clone();
-                l2.insert(x.clone(), None);
-                let mut scoped = self.expansion.clone();
-                scoped.insert(x.clone(), bound);
-                self.with_expansion(scoped, |s| s.elab(b, &l2))?
-            }
-            Expr::Let(x, v, b) => {
-                let cv = self.elab(v, locals)?;
-                // HIR-first (`local_ty`): the checker already recorded the
-                // bound expression's zonked type, so re-inference (which
-                // rebuilds a full checker Env from every visible local, an
-                // O(scope) cost per `let` that made long statement blocks
-                // quadratic) is only the fallback for nodes whose recorded
-                // type still carries free existentials.
-                let ty = self.local_ty(v, locals);
-                let mut l2 = locals.clone();
-                l2.insert(x.clone(), ty);
-                let cb = self.shadowing([x.as_str()], |s| s.elab(b, &l2))?;
-                Comp::Bind(Box::new(cv), x.clone().into(), Box::new(cb))
-            }
+            Expr::Let(..) => return self.elab_lets(e, locals),
             Expr::Lam(ps, body) => {
                 let names: Vec<String> = ps.iter().map(|p| p.name.clone()).collect();
                 let mut l2 = locals.clone();
@@ -957,143 +769,15 @@ impl Elab<'_> {
                 }
             }
             Expr::FieldAccess(recv, field) => self.field_access(e.id, recv, field, locals)?,
-            Expr::RecordCreate(ctor_name, field_exprs) => {
-                if let Some(info) = self.ctors.get(ctor_name).cloned() {
-                    let n_fields = info.args.len();
-                    let mut ordered: Vec<Option<(Comp, String)>> = vec![None; n_fields];
-                    for (fname, fexpr) in field_exprs {
-                        if let Some(fi) = info.fields.iter().position(|f| f.as_str() == fname) {
-                            let c = self.elab(fexpr, locals)?;
-                            let v = self.fresh();
-                            ordered[fi] = Some((c, v));
-                        }
-                    }
-                    let mut binds = Vec::new();
-                    let mut vals = Vec::new();
-                    for opt in ordered {
-                        let (c, v) = opt.ok_or_else(|| {
-                            Error::InternalInvariant(format!("missing field in record {ctor_name}"))
-                        })?;
-                        binds.push((c, v.clone()));
-                        vals.push(Value::Var(v.into()));
-                    }
-                    wrap_binds(
-                        binds,
-                        Comp::Return(Value::Ctor(ctor_name.clone().into(), info.tag, vals)),
-                    )
-                } else {
-                    Comp::Error(Value::Str(format!("unknown record {ctor_name}")))
-                }
-            }
-            Expr::Handle(body, arms, _) => {
-                let body_comp = self.elab(body, locals)?;
-                let mut ops = Vec::new();
-                let mut return_var = None;
-                let mut return_body = None;
-                let mut finally_body = None;
-                for arm in arms {
-                    match arm {
-                        // The cleanup clause binds nothing and runs after the
-                        // handler has been left, so it elaborates in the outer
-                        // scope.
-                        HandlerArm::Finally(arm_body) => {
-                            finally_body = Some(Box::new(self.elab(arm_body, locals)?));
-                        }
-                        HandlerArm::Return(x, arm_body) => {
-                            let mut l2 = locals.clone();
-                            l2.insert(x.clone(), None);
-                            return_var = Some(x.clone().into());
-                            let compiled =
-                                self.shadowing([x.as_str()], |s| s.elab(arm_body, &l2))?;
-                            return_body = Some(Box::new(compiled));
-                        }
-                        HandlerArm::Op(name, params, resume_var, arm_body) => {
-                            let mut l2 = locals.clone();
-                            l2.extend(params.iter().map(|p| (p.clone(), None)));
-                            l2.insert(resume_var.clone(), None);
-                            let bound = params
-                                .iter()
-                                .chain(slice::from_ref(resume_var))
-                                .map(String::as_str);
-                            let compiled = self.shadowing(bound, |s| s.elab(arm_body, &l2))?;
-                            ops.push(HandleOp {
-                                name: name.clone().into(),
-                                params: params.iter().map(Sym::from).collect(),
-                                resume: resume_var.clone().into(),
-                                body: compiled,
-                            });
-                        }
-                        #[expect(
-                            clippy::uninhabited_references,
-                            reason = "Never is uninhabited in Core; arm is unreachable"
-                        )]
-                        HandlerArm::Sugar(never) => match *never {},
-                    }
-                }
-                Comp::Handle {
-                    body: Box::new(body_comp),
-                    return_var,
-                    return_body,
-                    finally_body,
-                    // Sole validating build; the checker already rejects dups (E5008).
-                    ops: CheckedHandler::new(ops).expect("checker rejects duplicate ops"),
-                }
-            }
-            Expr::RecordUpdate(base_expr, ctor_name, field_exprs) => {
-                if let Some(info) = self.ctors.get(ctor_name).cloned() {
-                    let n_fields = info.args.len();
-                    let base_comp = self.elab(base_expr, locals)?;
-                    let base_var = self.fresh();
-                    let mut field_vars: Vec<String> = (0..n_fields).map(|_| self.fresh()).collect();
-                    let mut extract_binds: Vec<(Comp, String)> = Vec::new();
-                    for (fi, fv) in field_vars.iter().enumerate() {
-                        let extract = Comp::Case(
-                            Value::Var(base_var.clone().into()),
-                            vec![(
-                                CorePat::Ctor(
-                                    Sym::from(ctor_name),
-                                    (0..n_fields)
-                                        .map(|j| (j == fi).then(|| Sym::from(fv)))
-                                        .collect(),
-                                ),
-                                Comp::Return(Value::Var(fv.clone().into())),
-                            )],
-                        );
-                        extract_binds.push((extract, fv.clone()));
-                    }
-                    for (fname, fexpr) in field_exprs {
-                        if let Some(fi) = info.fields.iter().position(|f| f.as_str() == fname) {
-                            let c = self.elab(fexpr, locals)?;
-                            let v = self.fresh();
-                            field_vars[fi].clone_from(&v);
-                            extract_binds.push((c, v));
-                        }
-                    }
-                    let vals: Vec<Value> = field_vars
-                        .iter()
-                        .map(|v| Value::Var(v.clone().into()))
-                        .collect();
-                    let body = Comp::Return(Value::Ctor(ctor_name.clone().into(), info.tag, vals));
-                    let inner = wrap_binds(extract_binds, body);
-                    Comp::Bind(Box::new(base_comp), base_var.into(), Box::new(inner))
-                } else {
-                    Comp::Error(Value::Str(format!("unknown record {ctor_name}")))
-                }
+            Expr::RecordCreate(name, fields) => self.elab_record(name, fields, locals)?,
+            Expr::Handle(body, arms, _) => self.elab_handler(body, arms, locals)?,
+            Expr::RecordUpdate(base, name, fields) => {
+                self.elab_record_update(base, name, fields, locals)?
             }
             Expr::RecordUpdatePath(base_expr, ups) => {
                 self.elab_update_path(e.id, base_expr, ups, locals)?
             }
-            Expr::Mask(eff, body) => {
-                let ops = self
-                    .checked
-                    .defs
-                    .eff_ops
-                    .iter()
-                    .filter(|(_, i)| i.effect_name.as_str() == eff)
-                    .map(|(n, _)| Sym::from(n))
-                    .collect();
-                Comp::Mask(ops, Box::new(self.elab(body, locals)?))
-            }
+            Expr::Mask(eff, body) => self.elab_mask(eff, body, locals)?,
             // Sugar is unrepresentable in `Expr<Core>`, so the match is
             // exhaustive without it and no ICE arm is needed.
             #[expect(
@@ -1165,7 +849,7 @@ impl Elab<'_> {
             Expr::Var(name)
                 if !locals.contains_key(name)
                     && self.hir.evidence(f.id).is_some()
-                    && !matches!(name.as_str(), "print" | "println") =>
+                    && !OUTPUT_BUILTINS.contains(&name.as_str()) =>
             {
                 self.dict_call(name, f.id, vals, &mut binds)?
             }
@@ -1184,13 +868,13 @@ impl Elab<'_> {
             Expr::Var(name) if !locals.contains_key(name) => {
                 if let Some(info) = self.ctor(name) {
                     Comp::Return(Value::Ctor(name.clone().into(), info.tag, vals))
-                } else if self.effect_ops.contains(name) {
+                } else if self.checked.defs.eff_ops.contains_key(name) {
                     Comp::Do(name.clone().into(), vals)
-                } else if (name == "print" || name == "println")
+                } else if OUTPUT_BUILTINS.contains(&name.as_str())
                     && !vals.is_empty()
                     && !args.is_empty()
                 {
-                    let newline = name == "println";
+                    let newline = name == PRINTLN;
                     let v = vals
                         .into_iter()
                         .next()

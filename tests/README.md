@@ -25,6 +25,7 @@ The suite compiles as six binaries ([`compiler`](compiler.rs), [`differential`](
 - [Formatter](formatter/): Preserves syntax and comments through formatting.
 - [Typed holes](frontend/holes.rs) and [type queries](frontend/type_query.rs): Exercise reporting, filling, search, and bounded rechecked synthesis through the real CLI.
 - [ISA fixture](tooling/isa_fixture.rs): Compiles a tiny out-of-tree backend against the public shared-emitter API.
+- [Effect fuzzing](support/fuzzgen/effects.rs) checks state across masked resumptions and the order of cleanup on return or abandonment. The [trace gate](tier_equiv/gate.rs) compares 128 seeded programs with a separate output model and the interpreter at O0, O1 and O2. The [native gate](native/typed_fuzz.rs) checks the first six on LLVM and, with `--features mlir`, MLIR. Failures print the seed, index, configuration and reduced source. To replay case N, set `PRISM_TIER_FUZZ_CASES` to N + 1 and run `cargo test --release --test differential -- generated_effects_match`.
 - [Lean fuzz](differential/lean_fuzz.rs): Feeds deterministic generated Core through both the Rust interpreter and Lean CEK oracle.
 - [Native conformance](native/float_math_conformance.rs): Matches native float behavior to the interpreter.
 - [Native fusion](native/fuse_parity.rs): Checks deterministic fusion without semantic drift.

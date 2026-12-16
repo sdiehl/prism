@@ -9,6 +9,13 @@
 #ifndef PRISM_SIMD_H
 #define PRISM_SIMD_H
 
+/* Payload width of a vector cell, in words: two 64-bit lanes, or four 32-bit
+ * lanes packed into the same two words. */
+#define PRISM_SIMD_WORDS 2
+
+long prism_simd_vec(long w0, long w1);
+long prism_simd_word(long v, long i);
+
 long prism_simd_fsplat(long bits);
 long prism_simd_isplat(long x);
 long prism_simd_fadd(long a, long b);

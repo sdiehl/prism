@@ -1,6 +1,6 @@
 use std::collections::BTreeSet;
 
-use crate::core::opt::{dump_core, next_dump_run};
+use crate::core::opt::{dump_core, next_dump_run, validate};
 use crate::core::typed::specialize::ho_specialize as ho_specialize_typed;
 use crate::core::typed::specialize::specialize as specialize_typed;
 use crate::core::typed::{
@@ -62,13 +62,19 @@ fn run_typed_stage_plain<P: TypedCorePhase>(
     let dump_run = next_dump_run();
     let mut ord = 0;
     let mut stats = PassStats::default();
-    if dump_sink.is_some() || diagnostics.core_lint {
+    let verify = diagnostics.verify_opt && stage == PassStage::Late;
+    let inspect = dump_sink.is_some() || diagnostics.core_lint || verify;
+    let mut previous = None;
+    if inspect {
         let erased = typed.clone().erase();
         if let Some(sink) = &dump_sink {
             dump_core(sink, dump_run, ord, "input", &erased);
             ord += 1;
         }
         lint(&erased, "<input>");
+        if verify {
+            previous = Some(erased);
+        }
     }
     let mut current = typed;
     for &pass in passes {
@@ -77,12 +83,19 @@ fn run_typed_stage_plain<P: TypedCorePhase>(
             run_typed_pass(pass, current, newtype_ctors, env, diagnostics.opt_stats)?;
         let next = verify_typed_core(next, env).map_err(typed_verification_error)?;
         stats.record(pass.name(), ticks);
-        if dump_sink.is_some() || diagnostics.core_lint {
+        if inspect {
             let erased = next.clone().erase();
             lint(&erased, pass.name());
+            if let Some(before) = &previous {
+                validate::verify(pass, passes, before, &erased)
+                    .map_err(Error::InternalInvariant)?;
+            }
             if let Some(sink) = &dump_sink {
                 dump_core(sink, dump_run, ord, pass.name(), &erased);
                 ord += 1;
+            }
+            if verify {
+                previous = Some(erased);
             }
         }
         current = next;

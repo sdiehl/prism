@@ -279,73 +279,54 @@ entry:
 declare ptr @prism_alloc(i64) #0
 
 ; Function Attrs: nounwind
-define i64 @prismfn_main() #0 {
+define { i64, i64 } @prismwide_point() #0 {
 entry:
-  %t0 = call i64 @prismfn_point()
-  %t1 = inttoptr i64 %t0 to ptr
-  br label %b2
-
-b2:                                               ; preds = %entry
-  %t2 = getelementptr inbounds i8, ptr %t1, i64 24
-  %t3 = load i64, ptr %t2, align 8
-  call void @prism_rc_inc(i64 %t3)
-  call void @prism_rc_dec(i64 %t0)
-  br label %b0
-
-b1:                                               ; No predecessors!
-  call void @prism_match_error()
-  unreachable
-
-b0:                                               ; preds = %b2
-  %t6 = phi i64 [ %t3, %b2 ]
-  %t7 = call i64 @prismfn_point()
-  %t8 = inttoptr i64 %t7 to ptr
-  br label %b5
-
-b5:                                               ; preds = %b0
-  %t9 = getelementptr inbounds i8, ptr %t8, i64 32
-  %t10 = load i64, ptr %t9, align 8
-  call void @prism_rc_inc(i64 %t10)
-  call void @prism_rc_dec(i64 %t7)
-  br label %b3
-
-b4:                                               ; No predecessors!
-  call void @prism_match_error()
-  unreachable
-
-b3:                                               ; preds = %b5
-  %t13 = phi i64 [ %t10, %b5 ]
-  %t14 = and i64 %t6, %t13
-  %t16 = and i64 %t14, 1
-  %t17 = icmp eq i64 %t16, 1
-  br i1 %t17, label %b6, label %b7
-
-b6:                                               ; preds = %b3
-  %t19 = ashr i64 %t6, 1
-  %t21 = ashr i64 %t13, 1
-  %t22 = add i64 %t19, %t21
-  %t24 = shl i64 %t22, 1
-  %t25 = ashr i64 %t24, 1
-  %t26 = icmp eq i64 %t25, %t22
-  br i1 %t26, label %b9, label %b7
-
-b7:                                               ; preds = %b6, %b3
-  %t28 = call i64 @prism_rt_int_add(i64 %t6, i64 %t13)
-  br label %b8
-
-b9:                                               ; preds = %b6
-  %t27 = or i64 %t24, 1
-  br label %b8
-
-b8:                                               ; preds = %b7, %b9
-  %t29 = phi i64 [ %t27, %b9 ], [ %t28, %b7 ]
-  call void @prism_rc_dec(i64 %t6)
-  call void @prism_rc_dec(i64 %t13)
-  ret i64 %t29
+  ret { i64, i64 } { i64 3, i64 5 }
 }
 
 ; Function Attrs: nounwind
-declare void @prism_match_error() #0
+define i64 @prismfn_main() #0 {
+entry:
+  %t0 = call { i64, i64 } @prismwide_point()
+  %t1 = extractvalue { i64, i64 } %t0, 0
+  %t2 = extractvalue { i64, i64 } %t0, 1
+  call void @prism_rc_inc(i64 %t1)
+  call void @prism_rc_dec(i64 %t1)
+  call void @prism_rc_dec(i64 %t2)
+  %t5 = call { i64, i64 } @prismwide_point()
+  %t6 = extractvalue { i64, i64 } %t5, 0
+  %t7 = extractvalue { i64, i64 } %t5, 1
+  call void @prism_rc_inc(i64 %t7)
+  call void @prism_rc_dec(i64 %t6)
+  call void @prism_rc_dec(i64 %t7)
+  %t10 = and i64 %t1, %t7
+  %t12 = and i64 %t10, 1
+  %t13 = icmp eq i64 %t12, 1
+  br i1 %t13, label %b0, label %b1
+
+b0:                                               ; preds = %entry
+  %t15 = ashr i64 %t1, 1
+  %t17 = ashr i64 %t7, 1
+  %t18 = add i64 %t15, %t17
+  %t20 = shl i64 %t18, 1
+  %t21 = ashr i64 %t20, 1
+  %t22 = icmp eq i64 %t21, %t18
+  br i1 %t22, label %b3, label %b1
+
+b1:                                               ; preds = %b0, %entry
+  %t24 = call i64 @prism_rt_int_add(i64 %t1, i64 %t7)
+  br label %b2
+
+b3:                                               ; preds = %b0
+  %t23 = or i64 %t20, 1
+  br label %b2
+
+b2:                                               ; preds = %b1, %b3
+  %t25 = phi i64 [ %t23, %b3 ], [ %t24, %b1 ]
+  call void @prism_rc_dec(i64 %t1)
+  call void @prism_rc_dec(i64 %t7)
+  ret i64 %t25
+}
 
 ; Function Attrs: nounwind
 declare void @prism_rc_inc(i64) #0

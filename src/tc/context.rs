@@ -86,10 +86,10 @@ impl Tc<'_> {
     }
 
     fn solved_row(&self, v: u32) -> Option<EffRow> {
-        self.ctx.iter().find_map(|e| match e {
-            Entry::SolvedRow(w, r) if *w == v => Some(r.clone()),
+        match &self.ctx[self.ctx.position(v)?] {
+            Entry::SolvedRow(_, solution) => Some(solution.clone()),
             _ => None,
-        })
+        }
     }
 
     pub(super) fn solve_row(&mut self, v: u32, r: &EffRow) -> Result<(), TcErr> {
@@ -204,7 +204,7 @@ impl Tc<'_> {
         let i = self
             .index_unsolved_ex_row(v)
             .ok_or_else(|| TcErr::Ice(format!("solve_row: ^{v} escaped during rebasing")))?;
-        self.ctx[i] = Entry::SolvedRow(v, r);
+        self.ctx.solve(i, Entry::SolvedRow(v, r));
         Ok(())
     }
 
@@ -246,26 +246,26 @@ impl Tc<'_> {
 
     pub(super) fn index_ex(&self, v: u32) -> Option<usize> {
         self.ctx
-            .iter()
-            .position(|e| matches!(e, Entry::Ex(w) | Entry::Solved(w, _) if *w == v))
+            .position(v)
+            .filter(|&i| matches!(self.ctx[i], Entry::Ex(_) | Entry::Solved(..)))
     }
 
     pub(super) fn index_ex_row(&self, v: u32) -> Option<usize> {
         self.ctx
-            .iter()
-            .position(|e| matches!(e, Entry::ExRow(w) | Entry::SolvedRow(w, _) if *w == v))
+            .position(v)
+            .filter(|&i| matches!(self.ctx[i], Entry::ExRow(_) | Entry::SolvedRow(..)))
     }
 
     fn index_unsolved_ex(&self, v: u32) -> Option<usize> {
         self.ctx
-            .iter()
-            .position(|e| matches!(e, Entry::Ex(w) if *w == v))
+            .position(v)
+            .filter(|&i| matches!(self.ctx[i], Entry::Ex(_)))
     }
 
     fn index_unsolved_ex_row(&self, v: u32) -> Option<usize> {
         self.ctx
-            .iter()
-            .position(|e| matches!(e, Entry::ExRow(w) if *w == v))
+            .position(v)
+            .filter(|&i| matches!(self.ctx[i], Entry::ExRow(_)))
     }
 
     // Position of a rigid type-variable (skolem) in the context, the `Uni`
@@ -285,10 +285,10 @@ impl Tc<'_> {
     }
 
     pub(super) fn solved(&self, v: u32) -> Option<Type> {
-        self.ctx.iter().find_map(|e| match e {
-            Entry::Solved(w, t) if *w == v => Some(t.clone()),
+        match &self.ctx[self.ctx.position(v)?] {
+            Entry::Solved(_, solution) => Some(solution.clone()),
             _ => None,
-        })
+        }
     }
 
     pub(super) fn solve(&mut self, v: u32, t: Type) -> Result<(), TcErr> {
@@ -308,7 +308,7 @@ impl Tc<'_> {
                 t.show()
             )));
         }
-        self.ctx[i] = Entry::Solved(v, t);
+        self.ctx.solve(i, Entry::Solved(v, t));
         Ok(())
     }
 
@@ -401,8 +401,7 @@ impl Tc<'_> {
     // Escape into an outer existential is refused at solve time by
     // `well_formed_before`, so there is nothing to re-check here.
     pub(super) fn retire_unis(&mut self, ns: &[Sym]) {
-        self.ctx
-            .retain(|e| !matches!(e, Entry::Uni(w) if ns.contains(w)));
+        self.ctx.retire_unis(ns);
     }
 
     pub(super) fn drop_row_uni(&mut self, n: Sym) -> Result<(), TcErr> {
@@ -569,7 +568,7 @@ impl Tc<'_> {
         repl.push(Entry::ExRow(row));
         repl.push(Entry::Ex(ret));
         repl.push(Entry::Solved(a, fun));
-        self.ctx.splice(pos..=pos, repl);
+        self.ctx.splice(pos..pos + 1, repl);
         Ok(())
     }
 
@@ -586,7 +585,7 @@ impl Tc<'_> {
             .ok_or_else(|| TcErr::Ice(format!("splice_solved: ^{a} escaped scope")))?;
         let mut repl: Vec<Entry> = new_exs.iter().map(|e| Entry::Ex(*e)).collect();
         repl.push(Entry::Solved(a, solved));
-        self.ctx.splice(pos..=pos, repl);
+        self.ctx.splice(pos..pos + 1, repl);
         Ok(())
     }
 
@@ -598,7 +597,7 @@ impl Tc<'_> {
             .index_unsolved_ex(a)
             .ok_or_else(|| TcErr::Ice(format!("articulate_row_type: ^{a} escaped scope")))?;
         self.ctx.splice(
-            pos..=pos,
+            pos..pos + 1,
             [
                 Entry::ExRow(row),
                 Entry::Solved(a, Type::Row(EffRow::Exist(row))),

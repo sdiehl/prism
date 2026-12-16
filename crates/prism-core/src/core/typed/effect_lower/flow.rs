@@ -10,6 +10,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use imbl::OrdMap;
 use prism_common::sym::Sym;
 
 use super::super::verify::VerifyEnv;
@@ -24,8 +25,9 @@ use crate::types::ty::EffRow;
 
 /// The op set a thunk performs when forced (mask-aware, like `latent`).
 pub type Sig = BTreeSet<MaskOp>;
-/// Signatures of the thunk-valued variables in scope.
-pub type Loc = BTreeMap<Sym, Sig>;
+/// Signatures of the thunk-valued variables in scope. Each bind retains its
+/// parent scope, so share unchanged entries across the entire bind chain.
+pub type Loc = OrdMap<Sym, Sig>;
 
 /// The operations a type names, by the effect a row spells to name them.
 ///
@@ -483,6 +485,19 @@ fn bridged(mut v: &TypedValue) -> &TypedValue {
     v
 }
 
+/// Extend the continuation's scope from the original head. The rewritten
+/// head may have gained evidence parameters and determines the binder type,
+/// but its representation must never feed back into effect flow.
+pub(super) fn bind_loc(
+    head: &TypedComp,
+    binder: &TypedBinder,
+    loc: &Loc,
+    lat: &Latent,
+    flow: &ThunkFlow,
+) -> Loc {
+    loc.update(binder.name(), result_sig_in(head, loc, lat, flow))
+}
+
 /// [`result_sig`] read through [`value_sig_in`].
 #[must_use]
 pub fn result_sig_in(c: &TypedComp, loc: &Loc, lat: &Latent, flow: &ThunkFlow) -> Sig {
@@ -494,9 +509,7 @@ pub fn result_sig_in(c: &TypedComp, loc: &Loc, lat: &Latent, flow: &ThunkFlow) -
         // as data does, so only its type says what forcing it performs.
         TypedCompKind::App { .. } => flow.carriers.sig(c.sig().result()),
         TypedCompKind::Bind(m, x, n) => {
-            let rm = result_sig_in(m, loc, lat, flow);
-            let mut loc2 = loc.clone();
-            loc2.insert(x.name(), rm);
+            let loc2 = bind_loc(m, x, loc, lat, flow);
             result_sig_in(n, &loc2, lat, flow)
         }
         TypedCompKind::If(_, t, e) => {
@@ -529,8 +542,7 @@ pub fn performed(c: &TypedComp, loc: &Loc, lat: &Latent, flow: &ThunkFlow, out: 
         }
         TypedCompKind::Bind(m, x, n) => {
             performed(m, loc, lat, flow, out);
-            let mut loc2 = loc.clone();
-            loc2.insert(x.name(), result_sig_in(m, loc, lat, flow));
+            let loc2 = bind_loc(m, x, loc, lat, flow);
             performed(n, &loc2, lat, flow, out);
         }
         TypedCompKind::If(_, t, e) => {

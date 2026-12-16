@@ -436,7 +436,12 @@ fn semantic_query_hasher(
 // keys correctly from a small-stack caller too.
 #[cfg(feature = "native")]
 fn lowered_core_identity(core: &LoweredCore) -> Result<Vec<u8>, Error> {
-    serde_json::to_vec(&**core).map_err(|error| {
+    let signatures = core
+        .aggregate_signatures()
+        .iter()
+        .map(|(n, s)| (n.as_str(), s))
+        .collect::<BTreeMap<_, _>>();
+    serde_json::to_vec(&(&**core, signatures)).map_err(|error| {
         Error::InternalInvariant(format!("serialize lowered core for cache key: {error}"))
     })
 }

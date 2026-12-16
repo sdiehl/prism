@@ -56,3 +56,6 @@ pub use typed::{
     TypedCore, TypedCoreFn, TypedCorePhase, TypedForward, TypedHandleOp, TypedHandler,
     TypedPattern, TypedValue, TypedValueKind, UncheckedTypedCore, VerifyEnv,
 };
+
+mod native_shape;
+pub use native_shape::{NativeShape, NativeSignature};

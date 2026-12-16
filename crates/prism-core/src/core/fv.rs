@@ -11,6 +11,13 @@ use super::traverse::Visit;
 
 pub type Set = BTreeSet<Sym>;
 
+/// Extend a suffix backwards across a strict bind. The binder scopes only
+/// the continuation, so the head can restore a shadowed outer occurrence.
+pub(super) fn prepend_bind(free: &mut Set, binder: Sym, head: Set) {
+    free.remove(&binder);
+    free.extend(head);
+}
+
 /// Free names across a chain of binds, shared by both ownership passes.
 /// Count once per right-hand side mentioning a name. A backward pass
 /// hides each binder's count, then a forward pass removes the head's

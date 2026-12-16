@@ -11,7 +11,9 @@ pub mod rt;
 
 pub use emit::emit_with_isa;
 pub use emit::ClosureSummary;
-pub use isa::{Buf, Cmp, FloatBinOp, FloatIntrinsic, IntOp, Isa};
+pub use isa::{
+    Buf, Cmp, Convert32, FloatBinOp, FloatIntrinsic, IntOp, Isa, Lane, VectorOp, WideIsa,
+};
 pub use llvm::{
     compile_bitcode_to_object as compile_llvm_bitcode_to_object, emit as emit_llvm,
     emit_bitcode as emit_llvm_bc,

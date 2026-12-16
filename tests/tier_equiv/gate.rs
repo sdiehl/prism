@@ -17,6 +17,7 @@ use prism::core::{Comp, Core, Value};
 
 use prism::{default_roots, Config, Observation, ObservationTrace, OptLevel};
 
+use crate::support::fuzzgen::effects::{self, Failure};
 use crate::support::fuzzgen::{generate, generate_arena, shrink, Program, ProgramFamily};
 use crate::support::{
     corpus_candidates, corpus_is_sharded, heavy_corpus_delegated, parallel_check, parallel_each,
@@ -566,4 +567,91 @@ fn announces_shared(comp: &Comp) -> bool {
     let mut find = Find(false);
     find.walk_comp(comp);
     find.0
+}
+
+fn effect_oracle(
+    case: &effects::Case,
+    roots: &[prism::Root],
+    config: &Config,
+) -> Result<ObservationTrace, (Failure, String)> {
+    let full = prism::with_prelude(&case.render());
+    let run = prism::driver::observe_run_on(
+        &full,
+        roots,
+        &mut Vec::new(),
+        &mut std::io::Cursor::new(Vec::new()),
+        config,
+        Vec::new(),
+    )
+    .map_err(|error| (Failure::Build, error.to_string()))?;
+    let expected = case.expected();
+    if run.term != expected {
+        return Err((
+            Failure::Model,
+            format!("expected {expected:?}, observed {:?}", run.term),
+        ));
+    }
+    Ok(run.canonical_trace)
+}
+
+/// Compare each lowered trace directly to the interpreter, including the
+/// output before a capture, after each resume and at cleanup.
+#[test]
+fn generated_effects_match_the_model_and_interpreter() {
+    let roots = default_roots(Path::new("."));
+    let variants = variants();
+    let baseline = Variant::baseline();
+    let count = fuzz_cases().max(effects::SCENARIOS.len());
+    for (index, case) in effects::cases(count).enumerate() {
+        let reference = effect_oracle(&case, &roots, &baseline.config);
+        for variant in &variants {
+            effects::check(index, &case, variant.label, |candidate| {
+                let oracle = if *candidate == case {
+                    reference.clone()
+                } else {
+                    effect_oracle(candidate, &roots, &baseline.config)
+                }?;
+                let full = prism::with_prelude(&candidate.render());
+                let (trace, _) =
+                    prism::driver::observe_lowered_run_on(&full, &roots, &variant.config)
+                        .map_err(|error| (Failure::Build, error.to_string()))?;
+                if trace != oracle {
+                    return Err((
+                        Failure::Trace,
+                        format!("observed {trace:?}, expected {oracle:?}"),
+                    ));
+                }
+                Ok(())
+            });
+        }
+    }
+}
+
+#[test]
+fn effect_reductions_replay_the_same_failure() {
+    // Simulate a mismatch that needs a particular output event. A build
+    // error on a shorter input must never replace the trace mismatch.
+    const REQUIRED_LINES: usize = 6;
+    let mismatch = |case: &effects::Case| {
+        if case.expected().lines().count() < REQUIRED_LINES {
+            return Err((Failure::Build, "unrelated failure".into()));
+        }
+        Err((Failure::Trace, "lost output".into()))
+    };
+    let sample = effects::cases(DEFAULT_FUZZ_CASES)
+        .find(|case| {
+            case.scenario == effects::Scenario::EarlyExit
+                && case.expected().lines().count() > REQUIRED_LINES
+        })
+        .unwrap();
+    let first = effects::minimize(&sample, mismatch).unwrap();
+    assert_eq!(first, effects::minimize(&sample, mismatch).unwrap());
+    let (reduced, kind, _) = first;
+    assert_eq!(kind, Failure::Trace);
+    assert_eq!(reduced.expected().lines().count(), REQUIRED_LINES);
+    assert!(reduced.render().len() < sample.render().len());
+    assert!(reduced
+        .reductions()
+        .iter()
+        .all(|candidate| !matches!(mismatch(candidate), Err((Failure::Trace, _)))));
 }

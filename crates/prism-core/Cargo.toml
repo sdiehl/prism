@@ -12,6 +12,7 @@ description = "Prism compiler workspace member: types, CBPV core, flags"
 
 [dependencies]
 blake3 = "1"
+imbl = "7"
 num-bigint = "0.5.0"
 prism-common = { path = "../prism-common" }
 prism-syntax = { path = "../prism-syntax" }

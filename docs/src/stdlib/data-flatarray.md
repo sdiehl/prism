@@ -72,3 +72,67 @@ fa_len(fa_new(3, 0.0))
 ```output
 3
 ```
+
+### `fa_fload_unaligned`
+
+```prism,sig,h-1347b78ce37e85811ad5f4f337b1cc8f9fc389a809df7ed135cd5147c812a85e
+fa_fload_unaligned : (Data.FlatArray.FlatArray(Float), Int) -> F64x2 ! {Fail}
+```
+
+Read a `F64x2` in increasing index order starting at element `i`. An odd start is allowed. Fail if either element is out of bounds. Time complexity: O(1).
+
+### `fa_fload`
+
+```prism,sig,h-fd220530107549706497a25627699187fa807e8b725e6d82b371dcbf2bb49ea8
+fa_fload : (Data.FlatArray.FlatArray(Float), Int) -> F64x2 ! {Fail}
+```
+
+Read a `F64x2` in increasing index order starting at even element `i`. Fail on an odd start or an incomplete pair. Time complexity: O(1).
+
+### `fa_fstore_unaligned`
+
+```prism,sig,h-59a2fdfd946b9bc20bb2ab640d54db638b07b7a5f33caa99cfb006ffb7442e44
+fa_fstore_unaligned : (Data.FlatArray.FlatArray(Float), Int, F64x2) -> Data.FlatArray.FlatArray(Float) ! {Fail}
+```
+
+Return an array with the two lanes of `v` written starting at element `i`. An odd start is allowed. Fail if either element is out of bounds. Time complexity: O(1) for a unique buffer and O(n) for a shared buffer.
+
+### `fa_fstore`
+
+```prism,sig,h-bc5371bf789c72999170767cb47cbf0c487020b2f89c698e199ed6c102b1d8b1
+fa_fstore : (Data.FlatArray.FlatArray(Float), Int, F64x2) -> Data.FlatArray.FlatArray(Float) ! {Fail}
+```
+
+Return an array with the two lanes of `v` written starting at even element `i`. Fail on an odd start or an incomplete pair. Time complexity: O(1) for a unique buffer and O(n) for a shared buffer.
+
+### `fa_iload_unaligned`
+
+```prism,sig,h-3681d6ff7fd0e29b038ec26f68b664a1d2a8a30be030a4dacc86eb350d007f7b
+fa_iload_unaligned : (Data.FlatArray.FlatArray(I64), Int) -> I64x2 ! {Fail}
+```
+
+Read a `I64x2` in increasing index order starting at element `i`. An odd start is allowed. Fail if either element is out of bounds. Time complexity: O(1).
+
+### `fa_iload`
+
+```prism,sig,h-ad7b2cae7320d970ecca3c2443b90f582e9f42ba31b49669ab700e4cb21434e4
+fa_iload : (Data.FlatArray.FlatArray(I64), Int) -> I64x2 ! {Fail}
+```
+
+Read a `I64x2` in increasing index order starting at even element `i`. Fail on an odd start or an incomplete pair. Time complexity: O(1).
+
+### `fa_istore_unaligned`
+
+```prism,sig,h-2dce2c7a325dd0a8de4619574558062ee032c4db86250b3b59b78dd501a00a44
+fa_istore_unaligned : (Data.FlatArray.FlatArray(I64), Int, I64x2) -> Data.FlatArray.FlatArray(I64) ! {Fail}
+```
+
+Return an array with the two lanes of `v` written starting at element `i`. An odd start is allowed. Fail if either element is out of bounds. Time complexity: O(1) for a unique buffer and O(n) for a shared buffer.
+
+### `fa_istore`
+
+```prism,sig,h-52378deca2723718ca4d2c7aa65b130a743b48c73d018a3b64d573983930ecac
+fa_istore : (Data.FlatArray.FlatArray(I64), Int, I64x2) -> Data.FlatArray.FlatArray(I64) ! {Fail}
+```
+
+Return an array with the two lanes of `v` written starting at even element `i`. Fail on an odd start or an incomplete pair. Time complexity: O(1) for a unique buffer and O(n) for a shared buffer.

@@ -1,6 +1,9 @@
 //! Whole-program orchestration for state threading.
 
+use crate::core::typed::inline::calls_in;
+use crate::core::typed::specialize_support::free_comp_vars;
 use prism_common::fresh::Fresh;
+use prism_common::scc::tarjan_scc;
 
 use super::super::super::verify::{row_included, union_rows};
 use super::super::abi;
@@ -9,13 +12,14 @@ use super::super::latent;
 use super::super::peel;
 use super::super::walk;
 use super::reify;
+use super::reify::analysis::{self, DriverSites};
 use super::thread::thunk_row;
 use super::thread::Threader;
 use super::uniformity::producer_ops;
 use super::{
     flow, name_ambient, names, plan_producer, residual_row, returned_ambient, threaded_thunk_type,
     widen_buried, widen_stored, BTreeMap, BTreeSet, CompSig, CoreFnSig, CoreQuantifier, CoreType,
-    DriftLog, EffRow, FoldPlan, Latent, Loc, Retyped, Sig, StateAnalysis, Sym, ThunkFlow,
+    DriftLog, EffRow, FoldPlan, Latent, ProducerPlan, Retyped, Sig, StateAnalysis, Sym, ThunkFlow,
     TypedBinder, TypedComp, TypedCoreFn, TypedValue, VerifyEnv,
 };
 use crate::core::typed::traverse::{Rewrite, Visit};
@@ -151,7 +155,7 @@ pub fn thread_program(
     let name_all = |credited: &Latent| -> Option<Vec<TypedCoreFn>> {
         fns.iter()
             .map(|f| {
-                let threaded = &producer_ops(f, &plan.ops, credited) - &plan.reified;
+                let threaded = &producer_ops(f.name(), &plan.ops, credited) - &plan.reified;
                 name_ambient(f, &threaded, plan, ids).or_else(|| {
                     analysis.decline(format!("`{}`: no ambient row", f.name().as_str()))
                 })
@@ -165,13 +169,15 @@ pub fn thread_program(
     // not depend on how the rows it spells are named: a rehearsal over the
     // plainly named program says what every function is credited with, and
     // the program is then named and rewritten once more on that answer.
+    // Ambient naming changes only row variables. Both rewrites see the
+    // same handlers, parameter positions and flow of operations.
+    let sites = DriverSites::collect(fns, &plan.reified, flow);
     let credited: Latent = if plan.reified.is_empty() {
         (*latent).clone()
     } else {
         let named = name_all(latent)?;
-        let driven = driven_positions(&named, &plan.reified);
         let rehearsed =
-            reified_program(&named, plan, analysis, &driven, latent, &mut fresh.clone())?;
+            reified_program(&named, plan, analysis, &sites, latent, &mut fresh.clone())?;
         minted_analysis(&rehearsed, latent, flow).0
     };
     let named = name_all(&credited)?;
@@ -183,8 +189,6 @@ pub fn thread_program(
     // both answers with a cell that carries the accumulator. The parameter
     // positions the island drives are decided once here, and the reified
     // rewrite and the threader both read that decision.
-    let driven = driven_positions(fns, &plan.reified);
-    let cells = cells_positions(fns, plan, flow, &driven);
     let answered = plan.reified.clone();
     let reified;
     let remaining;
@@ -192,7 +196,7 @@ pub fn thread_program(
     let (fns, plan, latent, flow) = if plan.reified.is_empty() {
         (fns, plan, *latent, *flow)
     } else {
-        reified = reified_program(fns, plan, analysis, &driven, &credited, fresh)?;
+        reified = reified_program(fns, plan, analysis, &sites, &credited, fresh)?;
         remaining = plan.threaded();
         minted = minted_analysis(&reified, latent, flow);
         (&reified[..], &remaining, &minted.0, &minted.1)
@@ -218,7 +222,7 @@ pub fn thread_program(
         evidence_types: BTreeMap::new(),
         shadows: BTreeMap::new(),
         signatures: BTreeMap::new(),
-        cells,
+        cells: sites.cells,
         reified: answered,
         step: None,
         abort: None,
@@ -230,12 +234,14 @@ pub fn thread_program(
     };
     // Signature prepass: every call site rebuilds from its callee's
     // transformed signature, so those signatures exist before any body does.
+    let mut bodies = Vec::with_capacity(fns.len());
     for f in fns {
-        let sig = match threaded_signature(f, fns, plan, &folded, &threader.cells) {
+        let (sig, params, body) = match threaded_signature(f, fns, plan, &folded, &threader.cells) {
             Ok(sig) => sig,
             Err(why) => return analysis.decline(format!("`{}`: {why}", f.name().as_str())),
         };
         threader.signatures.insert(f.name(), sig);
+        bodies.push((params, body));
     }
     // The free-monad combinators reified cells call join the program after
     // threading and thread nothing themselves; a continuation handed to one
@@ -248,9 +254,9 @@ pub fn thread_program(
     }
 
     let mut out = Vec::with_capacity(fns.len());
-    for f in fns {
+    for (f, (params, body)) in fns.iter().zip(bodies) {
         threader.why = None;
-        let Some(lowered) = thread_function(&mut threader, f, fns, plan, &folded, &evs) else {
+        let Some(lowered) = thread_function(&mut threader, f, params, body, &evs) else {
             let why = threader
                 .why
                 .take()
@@ -283,6 +289,76 @@ pub fn thread_program(
     })
 }
 
+#[derive(Clone)]
+struct CellIsland {
+    row: EffRow,
+    masks: bool,
+    cleanups: bool,
+}
+
+// A library has no common driver. Join residual labels only across
+// connected cell producers, handlers and their callers. Ordinary shared
+// pure helpers must not give unrelated handlers a common ambient row.
+fn cell_groups(fns: &[TypedCoreFn], members: &BTreeSet<Sym>) -> Vec<Vec<usize>> {
+    if fns.iter().any(|f| f.name().as_str() == ENTRY_POINT) {
+        return vec![(0..fns.len()).collect()];
+    }
+    let index: BTreeMap<_, _> = fns.iter().enumerate().map(|(i, f)| (f.name(), i)).collect();
+    let mut callers = vec![Vec::new(); fns.len()];
+    let mut edges = vec![Vec::new(); fns.len()];
+    let mut pending = Vec::new();
+    for (i, f) in fns.iter().enumerate() {
+        if members.contains(&f.name()) {
+            pending.push(i);
+        }
+        for callee in calls_in(f.body())
+            .into_iter()
+            .chain(free_comp_vars(f.body()))
+        {
+            if let Some(&j) = index.get(&callee) {
+                callers[j].push(i);
+            }
+        }
+    }
+    let mut seen = BTreeSet::new();
+    while let Some(i) = pending.pop() {
+        if seen.insert(i) {
+            for &caller in &callers[i] {
+                edges[i].push(caller);
+                edges[caller].push(i);
+                pending.push(caller);
+            }
+        }
+    }
+    tarjan_scc(&edges)
+}
+
+// A driver drains pending cleanups and accounts for masking only if that
+// protocol can reach its cells. A disconnected handler must retain its
+// direct clause convention even if another library exports a bracket.
+fn cell_islands(
+    fns: &[TypedCoreFn],
+    members: &BTreeSet<Sym>,
+    labels: &BTreeMap<Sym, BTreeSet<Label>>,
+) -> BTreeMap<Sym, CellIsland> {
+    let mut rows = BTreeMap::new();
+    for group in cell_groups(fns, members) {
+        let all: BTreeSet<_> = group
+            .iter()
+            .flat_map(|&i| labels[&fns[i].name()].iter().cloned())
+            .collect();
+        let island = CellIsland {
+            row: EffRow::canonical(all, EffRow::Empty),
+            masks: group.iter().any(|&i| walk::contains_mask(fns[i].body())),
+            cleanups: group.iter().any(|&i| walk::contains_cleanup(fns[i].body())),
+        };
+        for i in group {
+            rows.insert(fns[i].name(), island.clone());
+        }
+    }
+    rows
+}
+
 /// Lower a program whose operations are reified.
 ///
 /// The island is the functions that perform one: they answer with cells. Every
@@ -292,16 +368,12 @@ fn reified_program(
     fns: &[TypedCoreFn],
     plan: &FoldPlan,
     analysis: &StateAnalysis<'_>,
-    driven: &BTreeMap<Sym, BTreeSet<usize>>,
+    sites: &DriverSites,
     credited: &Latent,
     fresh: &mut Fresh,
 ) -> Option<Vec<TypedCoreFn>> {
     let StateAnalysis {
-        ids,
-        latent,
-        flow,
-        env,
-        ..
+        ids, latent, env, ..
     } = analysis;
     // Every performer in the island answers over one row, so the cells, their
     // queues and the driver all agree on it: the labels the program's
@@ -315,14 +387,14 @@ fn reified_program(
     // cell itself or answers cells in turn. The entry is read by the runtime,
     // which reads no cell: what its row spells is faulted by the handle
     // wrapped around its body, a driver.
-    let reifying = reify::reifying_quantifiers(fns, &plan.reified, env);
-    let effects = reify::reified_effects(&plan.reified, env);
+    let effects = analysis::reified_effects(&plan.reified, env);
+    let reifying = analysis::reifying_quantifiers(fns, &effects, env);
     let entry = Sym::new(ENTRY_POINT);
     let members: BTreeSet<Sym> = fns
         .iter()
         .filter(|f| {
             let row = f.sig().body().effects();
-            !producer_ops(f, &plan.reified, latent).is_empty()
+            !producer_ops(f.name(), &plan.reified, latent).is_empty()
                 || (f.name() != entry
                     && row
                         .labels()
@@ -335,41 +407,29 @@ fn reified_program(
         })
         .map(TypedCoreFn::name)
         .collect();
-    let mut labels: BTreeSet<Label> = fns
-        .iter()
-        .filter(|f| members.contains(&f.name()))
-        .flat_map(|f| {
-            residual_row(f.sig().body().effects(), &plan.ops, env)
-                .labels()
-                .into_iter()
-                .cloned()
-                .collect::<Vec<_>>()
-        })
-        .collect();
     // A thunk literal handed to a cells position is a member without a name:
     // its body is rebuilt as cells too, so what that body performs beyond
     // the fused operations is the island's as well.
     let mut handed = HandedThunks {
         effects: &effects,
-        carries: |callee, position| {
-            flow.param
-                .get(&callee)
-                .and_then(|params| params.get(position))
-                .is_some_and(|sig| sig.iter().any(|m| plan.reified.contains(&m.id)))
-                || driven
-                    .get(&callee)
-                    .is_some_and(|positions| positions.contains(&position))
-        },
+        sites,
         ops: &plan.ops,
         env,
         bound: BTreeMap::new(),
         labels: BTreeSet::new(),
     };
+    let mut labels = BTreeMap::new();
     for f in fns {
+        handed.bound.clear();
         handed.walk_function(f);
+        let mut own = std::mem::take(&mut handed.labels);
+        if members.contains(&f.name()) {
+            let residual = residual_row(f.sig().body().effects(), &plan.ops, env);
+            own.extend(residual.labels().into_iter().cloned());
+        }
+        labels.insert(f.name(), own);
     }
-    labels.extend(handed.labels);
-    let row = EffRow::canonical(labels, EffRow::Empty);
+    let islands = cell_islands(fns, &members, &labels);
     // A function the threader runs at a gained ambient performs its threaded
     // operations through evidence typed over that ambient, and so do the
     // cells it builds, since a cells thunk reads the evidence of the scope
@@ -387,38 +447,29 @@ fn reified_program(
     // entry keeps its row; the runtime reads it.
     let mut extending: BTreeSet<Sym> = fns
         .iter()
-        .filter(|f| members.contains(&f.name()) || reify::hosts_driver(f, &plan.reified))
+        .filter(|f| members.contains(&f.name()) || sites.handles(f.name(), &plan.reified))
         .map(TypedCoreFn::name)
         .collect();
-    loop {
-        let grown: Vec<Sym> = fns
-            .iter()
-            .filter(|f| f.name() != entry && !extending.contains(&f.name()))
-            .filter(|f| {
-                let declared: BTreeSet<Sym> = f
-                    .sig()
-                    .body()
-                    .effects()
-                    .labels()
-                    .into_iter()
-                    .map(|label| label.name)
-                    .collect();
-                row.labels()
-                    .into_iter()
-                    .any(|label| !declared.contains(&label.name))
-                    && reify::calls_any(f, &extending, &effects)
-            })
-            .map(TypedCoreFn::name)
+    let candidates = fns.iter().filter(|f| f.name() != entry).filter(|f| {
+        let declared: BTreeSet<Sym> = f
+            .sig()
+            .body()
+            .effects()
+            .labels()
+            .into_iter()
+            .map(|label| label.name)
             .collect();
-        if grown.is_empty() {
-            break;
-        }
-        extending.extend(grown);
-    }
+        islands[&f.name()]
+            .row
+            .labels()
+            .into_iter()
+            .any(|label| !declared.contains(&label.name))
+    });
+    analysis::extend_callers(candidates, &effects, &mut extending);
     let ambients: BTreeMap<Sym, EffRow> = fns
         .iter()
         .filter_map(|f| {
-            let mut numbered: Vec<i64> = producer_ops(f, &threaded, credited)
+            let mut numbered: Vec<i64> = producer_ops(f.name(), &threaded, credited)
                 .iter()
                 .filter_map(|op| ids.id(*op))
                 .collect();
@@ -427,7 +478,7 @@ fn reified_program(
                 let tail = EffRow::Var(Sym::from(names::evidence_row(&numbered)));
                 (
                     f.name(),
-                    EffRow::canonical(row.labels().into_iter().cloned(), tail),
+                    EffRow::canonical(islands[&f.name()].row.labels().into_iter().cloned(), tail),
                 )
             })
         })
@@ -438,7 +489,7 @@ fn reified_program(
         .iter()
         .map(|f| {
             if extending.contains(&f.name()) {
-                reify::extend_tail(f, &row, &plan.ops, env)
+                reify::extend_tail(f, &islands[&f.name()].row, &plan.ops, env)
             } else {
                 f.clone()
             }
@@ -455,9 +506,9 @@ fn reified_program(
         .map(|(_, after)| after.name())
         .collect();
     let mut reifier = reify::Reifier {
-        row: row.clone(),
-        island: row.clone(),
-        home: row.clone(),
+        row: EffRow::Empty,
+        island: EffRow::Empty,
+        home: EffRow::Empty,
         ambients: &ambients,
         open: false,
         answering: None,
@@ -467,16 +518,15 @@ fn reified_program(
         members: &members,
         env,
         ids,
-        flow,
-        driven,
+        sites,
         sigs: &sigs,
         extended: &widened_tails,
         latent: credited,
         names: BTreeMap::new(),
         reifying_quantifiers: &reifying,
         reifying: BTreeSet::new(),
-        masks: fns.iter().any(|f| walk::contains_mask(f.body())),
-        cleanups: fns.iter().any(|f| walk::contains_cleanup(f.body())),
+        masks: false,
+        cleanups: false,
         drivers: Vec::new(),
         answer: None,
         quantifiers: Vec::new(),
@@ -488,6 +538,11 @@ fn reified_program(
     let mut generated = Vec::new();
     let mut widened: BTreeMap<Sym, CoreFnSig> = BTreeMap::new();
     for f in &extended {
+        let island = &islands[&f.name()];
+        let row = &island.row;
+        reifier.masks = island.masks;
+        reifier.cleanups = island.cleanups;
+        reifier.island = row.clone();
         // A member answering cells over its row quantifier (the tail of its
         // declared row, extended by the island and given no ambient) answers
         // them over the island's labels ahead of that quantifier, as a
@@ -502,14 +557,14 @@ fn reified_program(
                 f.sig().body().effects().tail().clone(),
             ),
             None if members.contains(&f.name())
-                || reify::hosts_driver(f, &plan.reified)
-                || !reify::installs_handler_for(f, &threaded) =>
+                || sites.handles(f.name(), &plan.reified)
+                || !sites.handles(f.name(), &threaded) =>
             {
                 row.clone()
             }
             None => {
                 let declared = residual_row(f.sig().body().effects(), &plan.ops, env);
-                match union_rows(&declared, &row) {
+                match union_rows(&declared, row) {
                     Ok(cells) => cells,
                     Err(why) => {
                         return analysis.decline(format!(
@@ -582,62 +637,10 @@ fn reified_program(
     Some(out)
 }
 
-/// The signature a function declares once its fused operations are threaded.
-///
-/// A consumer's declared row is its original row with the discharged effects
-/// subtracted, not whatever its rewritten tail locally reports: the handle
-/// removed exactly those labels, and every call site's expectation is computed
-/// from this signature. A producer's is the residual it was planned under.
-/// The parameter positions the reified rewrite reads as cells: the flow says
-/// the thunk there performs a reified operation, or a driver in the callee
-/// forces it. Such a position is typed by that rewrite and takes no evidence:
-/// the cells behind it were built where the evidence of every threaded label
-/// they perform is in scope, and no handler for such a label stands between
-/// the building and the forcing, since a handle over cells is promoted.
-fn cells_positions(
-    fns: &[TypedCoreFn],
-    plan: &FoldPlan,
-    flow: &ThunkFlow,
-    driven: &BTreeMap<Sym, BTreeSet<usize>>,
-) -> BTreeMap<Sym, BTreeSet<usize>> {
-    if plan.reified.is_empty() {
-        return BTreeMap::new();
-    }
-    fns.iter()
-        .map(|f| {
-            let mut positions = driven.get(&f.name()).cloned().unwrap_or_default();
-            if let Some(params) = flow.param.get(&f.name()) {
-                positions.extend(
-                    params
-                        .iter()
-                        .enumerate()
-                        .filter(|(_, sig)| sig.iter().any(|m| plan.reified.contains(&m.id)))
-                        .map(|(i, _)| i),
-                );
-            }
-            (f.name(), positions)
-        })
-        .filter(|(_, positions)| !positions.is_empty())
-        .collect()
-}
-
-/// The parameter positions each function's callers drive as cells, by the
-/// function's own signature: a thunk parameter whose row performs a reified
-/// operation. Decided once per threading, so every reader agrees.
-fn driven_positions(
-    fns: &[TypedCoreFn],
-    reified: &BTreeSet<Sym>,
-) -> BTreeMap<Sym, BTreeSet<usize>> {
-    fns.iter()
-        .map(|f| (f.name(), reify::driven_params(f, reified)))
-        .filter(|(_, positions)| !positions.is_empty())
-        .collect()
-}
-
 /// The labels the bodies of thunk literals handed to cells positions keep
 /// beyond the fused operations.
-struct HandedThunks<'a, F: Fn(Sym, usize) -> bool> {
-    carries: F,
+struct HandedThunks<'a> {
+    sites: &'a DriverSites,
     effects: &'a BTreeSet<Sym>,
     ops: &'a BTreeSet<Sym>,
     env: &'a VerifyEnv,
@@ -646,7 +649,7 @@ struct HandedThunks<'a, F: Fn(Sym, usize) -> bool> {
     labels: BTreeSet<Label>,
 }
 
-impl<F: Fn(Sym, usize) -> bool> Visit for HandedThunks<'_, F> {
+impl Visit for HandedThunks<'_> {
     // A returned or stored thunk can answer with cells without ever being
     // passed as a call argument. Its own residual effects belong to the
     // continuation even when constructing the thunk is pure.
@@ -671,7 +674,7 @@ impl<F: Fn(Sym, usize) -> bool> Visit for HandedThunks<'_, F> {
             }
             TypedCompKind::Call { callee, args, .. } => {
                 for (position, arg) in args.iter().enumerate() {
-                    if !(self.carries)(*callee, position) {
+                    if !self.sites.may_carry(*callee, position) {
                         continue;
                     }
                     let row = match &arg.kind {
@@ -757,13 +760,27 @@ fn minted_analysis(fns: &[TypedCoreFn], latent: &Latent, flow: &ThunkFlow) -> (L
     (extended, flow)
 }
 
+/// The signature pass commits the evidence layout and returned operations.
+/// Body construction must not infer either again from the rewritten terms.
+enum BodyPlan {
+    Unchanged,
+    Consumer(BTreeSet<Sym>),
+    Producer(Box<ProducerPlan>),
+}
+
+/// The signature a function declares once its fused operations are threaded.
+///
+/// A consumer's declared row is its original row with the discharged effects
+/// subtracted, not whatever its rewritten tail locally reports: the handle
+/// removed exactly those labels, and every call site's expectation is computed
+/// from this signature. A producer's is the residual it was planned under.
 fn threaded_signature(
     f: &TypedCoreFn,
     fns: &[TypedCoreFn],
     plan: &FoldPlan,
     analysis: &StateAnalysis<'_>,
     cells: &BTreeMap<Sym, BTreeSet<usize>>,
-) -> Result<CoreFnSig, String> {
+) -> Result<(CoreFnSig, Vec<TypedBinder>, BodyPlan), String> {
     let StateAnalysis {
         ids,
         latent,
@@ -774,9 +791,9 @@ fn threaded_signature(
     // A function the analysis never saw was minted by the reified rewrite
     // and performs nothing the threader answers; it keeps its shape.
     let Some(sigs) = flow.param.get(&f.name()) else {
-        return Ok(f.sig().clone());
+        return Ok((f.sig().clone(), Vec::new(), BodyPlan::Unchanged));
     };
-    let ops = producer_ops(f, &plan.ops, latent);
+    let ops = producer_ops(f.name(), &plan.ops, latent);
     let producer = if ops.is_empty() {
         None
     } else {
@@ -786,6 +803,7 @@ fn threaded_signature(
         || residual_row(f.sig().body().effects(), &plan.ops, env),
         |producer| producer.row.clone(),
     );
+    let mut params = f.params().to_vec();
     let mut param_tys: Vec<CoreType> = f.sig().params().to_vec();
     for (index, sig) in sigs.iter().enumerate() {
         let carried: BTreeSet<Sym> = sig
@@ -802,21 +820,41 @@ fn threaded_signature(
         {
             continue;
         }
-        let declared = widen_buried(declared, plan, ids, env)?;
-        param_tys[index] = if carried.is_empty() || !threads_at_position(&declared) {
-            stripped_type(&declared, plan, env, producer.as_ref().map(|p| &p.row))
-        } else {
-            threaded_thunk_type(
-                &declared,
-                &carried,
-                plan,
-                ids,
-                env,
-                Some(&row),
-                Some(f.sig().body().effects()),
-                Some(sig),
-            )?
+        let transform = |ty: &CoreType| {
+            let buried = widen_buried(ty, plan, ids, env)?;
+            if carried.is_empty() || !threads_at_position(&buried) {
+                Ok(stripped_type(
+                    &buried,
+                    plan,
+                    env,
+                    producer.as_ref().map(|p| &p.row),
+                ))
+            } else {
+                threaded_thunk_type(
+                    &buried,
+                    &carried,
+                    plan,
+                    ids,
+                    env,
+                    Some(&row),
+                    Some(f.sig().body().effects()),
+                    Some(sig),
+                )
+            }
         };
+        // A callback can be exposed at a closed row while its lexical
+        // binder still refers to the enclosing row. Preserve both views.
+        let parameter = params
+            .get_mut(index)
+            .ok_or("more parameters in the flow than bound")?;
+        let public = transform(declared)?;
+        let local = if parameter.ty() == declared {
+            public.clone()
+        } else {
+            transform(parameter.ty())?
+        };
+        *parameter = TypedBinder::new(parameter.name(), local);
+        param_tys[index] = public;
     }
     match producer {
         // A consumer's result follows its returned thunk when the flow says
@@ -843,10 +881,10 @@ fn threaded_signature(
                     Some(&returned),
                 )?
             };
-            Ok(CoreFnSig::new(
-                quantifiers,
-                param_tys,
-                CompSig::new(result, row),
+            Ok((
+                CoreFnSig::new(quantifiers, param_tys, CompSig::new(result, row)),
+                params,
+                BodyPlan::Consumer(ret_ops),
             ))
         }
         Some(producer) => {
@@ -863,10 +901,14 @@ fn threaded_signature(
             let mut all = param_tys;
             all.extend(producer.evidence.iter().map(|b| b.ty().clone()));
             all.extend(producer.accumulator.iter().map(|b| b.ty().clone()));
-            Ok(CoreFnSig::new(
-                producer.quantifiers.clone(),
-                all,
-                CompSig::new(producer.result.clone(), producer.row.clone()),
+            Ok((
+                CoreFnSig::new(
+                    producer.quantifiers.clone(),
+                    all,
+                    CompSig::new(producer.result.clone(), producer.row.clone()),
+                ),
+                params,
+                BodyPlan::Producer(Box::new(producer)),
             ))
         }
     }
@@ -877,37 +919,11 @@ fn threaded_signature(
 fn thread_function(
     threader: &mut Threader<'_>,
     f: &TypedCoreFn,
-    fns: &[TypedCoreFn],
-    plan: &FoldPlan,
-    analysis: &StateAnalysis<'_>,
+    mut params: Vec<TypedBinder>,
+    body_plan: BodyPlan,
     evs: &BTreeMap<Sym, Sym>,
 ) -> Option<TypedCoreFn> {
-    let StateAnalysis {
-        ids,
-        latent,
-        flow,
-        env,
-        ..
-    } = analysis;
-    let Some(sigs) = flow.param.get(&f.name()) else {
-        return Some(f.clone());
-    };
-    let loc: Loc = f
-        .params()
-        .iter()
-        .map(TypedBinder::name)
-        .zip(sigs.iter().cloned())
-        .collect();
-    let ops = producer_ops(f, &plan.ops, latent);
-    let producer = if ops.is_empty() {
-        None
-    } else {
-        Some(plan_producer(f, &ops, plan, ids, fns, latent, env).ok()?)
-    };
-    let row = producer.as_ref().map_or_else(
-        || residual_row(f.sig().body().effects(), &plan.ops, env),
-        |producer| producer.row.clone(),
-    );
+    let loc = flow::param_loc(f, threader.flow);
     threader.evidence_types.clear();
     threader.shadows.clear();
     // Source binder names are lexical, so the retype map is
@@ -918,153 +934,102 @@ fn thread_function(
     // already threaded whoever receives it, producer or consumer: its
     // declared type is the threaded thunk type, and every read of that
     // parameter follows it.
-    let sigs = flow.param.get(&f.name())?;
-    let mut params = f.params().to_vec();
-    for (index, sig) in sigs.iter().enumerate() {
-        let carried: BTreeSet<Sym> = sig
-            .iter()
-            .map(|m| m.id)
-            .filter(|id| plan.ops.contains(id))
-            .collect();
-        let declared = params.get(index)?;
-        if threader
-            .cells
-            .get(&f.name())
-            .is_some_and(|positions| positions.contains(&index))
-        {
-            continue;
+    let signature = threader.signatures.get(&f.name())?;
+    for (param, original) in params.iter().zip(f.params()) {
+        if param.ty() != original.ty() {
+            threader.retyped.insert(param.name(), param.ty().clone());
         }
-        let buried = widen_buried(declared.ty(), plan, ids, env).ok()?;
-        let widened = if carried.is_empty() || !threads_at_position(&buried) {
-            stripped_type(&buried, plan, env, producer.as_ref().map(|p| &p.row))
-        } else {
-            threaded_thunk_type(
-                &buried,
-                &carried,
-                plan,
-                ids,
-                env,
-                Some(&row),
-                Some(f.sig().body().effects()),
-                Some(sig),
-            )
-            .ok()?
-        };
-        if widened == *declared.ty() {
-            continue;
-        }
-        threader.retyped.insert(declared.name(), widened.clone());
-        params[index] = TypedBinder::new(declared.name(), widened);
     }
-    if ops.is_empty() {
-        // A consumer's body runs at its residual row: a call it makes to a
-        // producer widens that producer's ambient to it. A result that
-        // carries is threaded to the row the prepass declared for it.
-        threader.row = row.clone();
-        let (ret_ops, _) = returned_ops(f, plan, latent, flow);
-        let result_row = threader
-            .signatures
-            .get(&f.name())
-            .filter(|_| !ret_ops.is_empty())
-            .and_then(|sig| thunk_row(sig.body().result()))
-            .cloned();
-        // The quantifier a returned carrier binds lives on this function's own
-        // scheme, so the lambda that returns it must not bind it a second time
-        // inside its own type.
-        let quantifiers = threader.signatures.get(&f.name()).map_or_else(
-            || f.sig().quantifiers().to_vec(),
-            |sig| sig.quantifiers().to_vec(),
-        );
-        threader.scheme_row = result_row
-            .as_ref()
-            .and_then(|row| match row.tail() {
-                EffRow::Var(name) => Some(*name),
-                _ => None,
-            })
-            .filter(|name| {
-                quantifiers
-                    .iter()
-                    .any(|q| matches!(q, CoreQuantifier::Row(bound) if bound == name))
-            });
-        let body = match result_row {
-            Some(result_row) => threader.rewrite_tail(f.body(), &loc, evs, &result_row, &ret_ops),
-            None => threader.rewrite(f.body(), &loc, evs),
-        };
-        threader.row = EffRow::Empty;
-        threader.scheme_row = None;
-        let body = body?;
-        let sig = CoreFnSig::new(
-            quantifiers,
-            params.iter().map(|p| p.ty().clone()).collect(),
-            CompSig::new(body.sig().result().clone(), row),
-        );
-        Some(TypedCoreFn::new(
-            f.name(),
-            params,
-            body,
-            sig,
-            f.dict_arity(),
-        ))
-    } else {
-        let producer = producer?;
-        for binder in &producer.evidence {
-            threader
-                .evidence_types
-                .insert(binder.name(), binder.ty().clone());
-        }
-        // Each handler's evidence hides the next one out: a mask in the body
-        // reads through this chain to the handler it reaches.
-        for outer in &producer.evidence {
-            if let Some(inner) = names::ev_inner(outer.name().as_str()) {
-                threader.shadows.insert(Sym::from(inner), outer.name());
-            }
-        }
-        threader.row = producer.row.clone();
-        // A top-level producer in an early-exit program threads a stepped
-        // accumulator, and its guards consume the same one Step decision a
-        // handle scope would have published for it. A value producer
-        // threads under its own abort, if any.
-        let body = if let Some(accumulator) = &producer.accumulator {
-            threader.step.clone_from(&producer.step);
-            let body = threader.thread_st(f.body(), evs, &loc, accumulator);
-            threader.step = None;
+    let row = signature.body().effects().clone();
+    let quantifiers = signature.quantifiers().to_vec();
+    threader.row = row.clone();
+    let body = match body_plan {
+        BodyPlan::Unchanged => return Some(f.clone()),
+        BodyPlan::Consumer(ret_ops) => {
+            let result_row = thunk_row(signature.body().result())
+                .filter(|_| !ret_ops.is_empty())
+                .cloned();
+            // The function already binds this row. A returned lambda may not
+            // quantify it again.
+            threader.scheme_row = result_row
+                .as_ref()
+                .and_then(|row| match row.tail() {
+                    EffRow::Var(name) => Some(*name),
+                    _ => None,
+                })
+                .filter(|name| {
+                    quantifiers
+                        .iter()
+                        .any(|q| matches!(q, CoreQuantifier::Row(bound) if bound == name))
+                });
+            let body = match result_row {
+                Some(result_row) => {
+                    threader.rewrite_tail(f.body(), &loc, evs, &result_row, &ret_ops)
+                }
+                None => threader.rewrite(f.body(), &loc, evs),
+            };
+            threader.scheme_row = None;
             body
-        } else {
-            threader.abort.clone_from(&producer.abort);
-            let early = producer.abort.is_some();
-            let body = threader.thread_val(f.body(), evs, &loc, early);
-            threader.abort = None;
-            body
-        };
-        threader.row = EffRow::Empty;
-        let body = body?;
-        // A producer's declared row is its ambient, and its body has to end
-        // there. A call to a consumer of the effect this function also
-        // produces keeps the function's own declared residual instead, which
-        // is a second open tail beside the ambient, and no rule unions two.
-        if let (EffRow::Var(ambient), EffRow::Var(tail)) =
-            (producer.row.tail(), body.sig().effects().tail())
-        {
-            if ambient != tail {
-                return threader
-                    .bail("a consumer called where its residual row is not this scope's ambient");
-            }
         }
-        let params = producer.params(&params);
-        // The declared row is the planned residual, whatever the body's
-        // final node locally says: it ends in the ambient variable, which
-        // a caller instantiates away.
-        let sig = CoreFnSig::new(
-            producer.quantifiers.clone(),
-            params.iter().map(|p| p.ty().clone()).collect(),
-            CompSig::new(body.sig().result().clone(), producer.row.clone()),
-        );
-        Some(TypedCoreFn::new(
-            f.name(),
-            params,
-            body,
-            sig,
-            f.dict_arity(),
-        ))
-    }
+        BodyPlan::Producer(producer) => {
+            for binder in &producer.evidence {
+                threader
+                    .evidence_types
+                    .insert(binder.name(), binder.ty().clone());
+            }
+            // Each handler's evidence hides the next one out: a mask in the body
+            // reads through this chain to the handler it reaches.
+            for outer in &producer.evidence {
+                if let Some(inner) = names::ev_inner(outer.name().as_str()) {
+                    threader.shadows.insert(Sym::from(inner), outer.name());
+                }
+            }
+            // A top-level producer in an early-exit program threads a stepped
+            // accumulator, and its guards consume the same one Step decision a
+            // handle scope would have published for it. A value producer
+            // threads under its own abort, if any.
+            let body = if let Some(accumulator) = &producer.accumulator {
+                threader.step.clone_from(&producer.step);
+                let body = threader.thread_st(f.body(), evs, &loc, accumulator);
+                threader.step = None;
+                body
+            } else {
+                threader.abort.clone_from(&producer.abort);
+                let early = producer.abort.is_some();
+                let body = threader.thread_val(f.body(), evs, &loc, early);
+                threader.abort = None;
+                body
+            };
+            let body = body?;
+            // A producer's declared row is its ambient, and its body has to end
+            // there. A call to a consumer of the effect this function also
+            // produces keeps the function's own declared residual instead, which
+            // is a second open tail beside the ambient, and no rule unions two.
+            if let (EffRow::Var(ambient), EffRow::Var(tail)) =
+                (producer.row.tail(), body.sig().effects().tail())
+            {
+                if ambient != tail {
+                    return threader.bail(
+                        "a consumer called where its residual row is not this scope's ambient",
+                    );
+                }
+            }
+            params = producer.params(&params);
+            Some(body)
+        }
+    };
+    threader.row = EffRow::Empty;
+    let body = body?;
+    let sig = CoreFnSig::new(
+        quantifiers,
+        params.iter().map(|p| p.ty().clone()).collect(),
+        CompSig::new(body.sig().result().clone(), row),
+    );
+    Some(TypedCoreFn::new(
+        f.name(),
+        params,
+        body,
+        sig,
+        f.dict_arity(),
+    ))
 }

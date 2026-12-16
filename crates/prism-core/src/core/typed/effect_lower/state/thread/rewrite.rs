@@ -115,17 +115,7 @@ impl Threader<'_> {
             return None;
         }
         let mut inst = instantiation.to_vec();
-        for q in gained {
-            inst.push(match q {
-                CoreQuantifier::Type(name) if names::is_effect_param(name.as_str()) => {
-                    CoreInstantiation::Type(self.effect_param(*name, instantiation))
-                }
-                CoreQuantifier::Type(_) => CoreInstantiation::Type(self.done()?),
-                CoreQuantifier::Row(_) => {
-                    CoreInstantiation::Row(self.gained_row(sig.body().effects()))
-                }
-            });
-        }
+        self.extend_instantiation(sig, instantiation, &mut inst, || self.done())?;
         Some(inst)
     }
 
@@ -1293,12 +1283,7 @@ impl Threader<'_> {
         Some(match c.kind() {
             TypedCompKind::Bind(m, x, n) => {
                 let m2 = self.rewrite_head(m, x, n, loc, evs)?;
-                let x2 = self.rebound(x, &m2);
-                let mut loc2 = loc.clone();
-                loc2.insert(
-                    x.name(),
-                    flow::result_sig_in(m, loc, self.latent, self.flow),
-                );
+                let (x2, loc2) = self.rewritten_binding(m, x, &m2, loc);
                 let n2 = self.rewrite_tail(n, &loc2, evs, row, forced)?;
                 Self::bind(m2, x2, n2)
             }
@@ -1329,17 +1314,6 @@ impl Threader<'_> {
             }
             _ => self.rewrite(c, loc, evs)?,
         })
-    }
-
-    /// The binder of a head whose value the rewrite retyped (an escaping
-    /// producer thunk gaining parameters) follows it, and so does every read
-    /// of the binder after it.
-    fn rebound(&mut self, x: &TypedBinder, head: &TypedComp) -> TypedBinder {
-        if head.sig().result() == x.ty() {
-            return x.clone();
-        }
-        self.retyped.insert(x.name(), head.sig().result().clone());
-        TypedBinder::new(x.name(), head.sig().result().clone())
     }
 
     /// A branch's row is derived from its arms, as the verifier derives it: an
@@ -1521,12 +1495,7 @@ impl Threader<'_> {
             }
             TypedCompKind::Bind(m, x, n) => {
                 let m2 = self.rewrite_head(m, x, n, loc, evs)?;
-                let x2 = self.rebound(x, &m2);
-                let mut loc2 = loc.clone();
-                loc2.insert(
-                    x.name(),
-                    flow::result_sig_in(m, loc, self.latent, self.flow),
-                );
+                let (x2, loc2) = self.rewritten_binding(m, x, &m2, loc);
                 let n2 = self.rewrite(n, &loc2, evs)?;
                 Self::bind(m2, x2, n2)
             }
@@ -1578,14 +1547,7 @@ impl Threader<'_> {
                     .as_ref()
                     .map_or_else(|| c.sig().clone(), |applied| applied.body().clone());
                 let args = self.call_args(args, applied.as_ref(), Some(*callee), loc, evs)?;
-                TypedComp::new(
-                    sig,
-                    TypedCompKind::Call {
-                        callee: *callee,
-                        instantiation,
-                        args,
-                    },
-                )
+                Self::call(sig, *callee, instantiation, args)
             }
             TypedCompKind::App {
                 callee,
@@ -1677,11 +1639,15 @@ impl Threader<'_> {
         evs: &BTreeMap<Sym, Sym>,
         operations: &BTreeSet<Sym>,
         sig: Option<&Sig>,
-        acc: &CoreType,
+        acc: Option<&CoreType>,
     ) -> Option<Vec<TypedValue>> {
         let mut args = Vec::new();
-        for at in self.reaching(evs, operations, sig)? {
-            args.push(binder_var(&self.evidence(&at.0, at.1, acc)?));
+        for (at, op) in self.reaching(evs, operations, sig)? {
+            let evidence = match acc {
+                Some(ty) => self.evidence(&at, op, ty)?,
+                None => self.value_evidence(&at, op)?,
+            };
+            args.push(binder_var(&evidence));
         }
         Some(args)
     }

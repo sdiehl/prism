@@ -1,9 +1,5 @@
--- Compiler fixture for a 128-bit vector crossing a non-inlined call boundary.
--- `dot2` takes and returns SIMD values and has two call sites, so it is never
--- inlined and its arguments cross a real native call today. A vector calling
--- convention would keep the lanes in one register across that boundary; the
--- scalar interpreter defines the semantics, so the printed value is identical
--- on every tier regardless.
+-- Two calls keep dot2 out of line. Each argument crosses the call as a
+-- packed vector and the result is a scalar Float.
 
 fn dot2(a : F64x2, b : F64x2) : Float =
   let p = simd_fmul(a, b)

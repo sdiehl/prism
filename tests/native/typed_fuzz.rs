@@ -9,11 +9,13 @@
 //! Backend and optimizer parity checks consume the same generator through the
 //! same shrink loop, so every comparison uses one program distribution.
 
+use std::cell::Cell;
 use std::fs;
 use std::path::Path;
 
-use prism::default_roots;
+use prism::{default_roots, Config, Error, Root};
 
+use crate::support::fuzzgen::effects::{self, Failure};
 use crate::support::fuzzgen::{generate, generate_arena, shrink, Program};
 use crate::support::{check_native_parity, require_cc, TempDir};
 
@@ -83,4 +85,45 @@ fn generated_arena_programs_agree_across_all_tiers() {
             );
         }
     }
+}
+
+const EFFECT_FAMILY: &str = "typed-fuzz-effects";
+const CASES_PER_SCENARIO: usize = 2;
+
+fn check_effect_backend(
+    backend: &str,
+    build: impl Fn(&str, &[Root], &Path, &Config) -> Result<(), Error>,
+) {
+    require_cc();
+    let scratch = TempDir::new(EFFECT_FAMILY, backend);
+    let path = scratch.join("candidate.pr");
+    let roots = default_roots(Path::new("."));
+    let count = CASES_PER_SCENARIO * effects::SCENARIOS.len();
+    for (index, case) in effects::cases(count).enumerate() {
+        for (label, opt) in crate::LEVELS {
+            let config = crate::configured(opt, true);
+            let tag = format!("{EFFECT_FAMILY}-{backend}-{label}");
+            effects::check(index, &case, &tag, |candidate| {
+                fs::write(&path, candidate.render()).unwrap();
+                let kind = Cell::new(Failure::Build);
+                check_native_parity(&path, &tag, |full, binary| {
+                    build(full, &roots, binary, &config)?;
+                    kind.set(Failure::Trace);
+                    Ok(())
+                })
+                .map_err(|reason| (kind.get(), reason))
+            });
+        }
+    }
+}
+
+#[test]
+fn generated_effects_llvm_matches_interpreter() {
+    check_effect_backend("llvm", prism::build_on);
+}
+
+#[cfg(feature = "mlir")]
+#[test]
+fn generated_effects_mlir_matches_interpreter() {
+    check_effect_backend("mlir", prism::build_mlir_on);
 }

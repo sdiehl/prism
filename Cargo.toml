@@ -1,6 +1,6 @@
 [package]
 name = "prism"
-version = "0.27.0"
+version = "0.28.0"
 authors = ["Stephen Diehl <stephen.m.diehl@gmail.com>"]
 categories = ["compilers"]
 default-run = "prism"
@@ -57,6 +57,9 @@ libm = "0.2.16"
 # entry point on the wasm target and catch that class before it ships.
 [target.'cfg(target_arch = "wasm32")'.dev-dependencies]
 wasm-bindgen-test = "0.3"
+
+[build-dependencies]
+blake3 = "1"
 
 [dev-dependencies]
 blake3 = "1"
@@ -196,7 +199,7 @@ exclude = ["tools/prismup"]
 resolver = "2"
 
 [workspace.package]
-version = "0.27.0"
+version = "0.28.0"
 authors = ["Stephen Diehl <stephen.m.diehl@gmail.com>"]
 edition = "2021"
 license = "MIT"

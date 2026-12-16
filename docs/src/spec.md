@@ -647,7 +647,9 @@ A constructor may instead take _named_ fields, `C { f : T, ... }`, making the ty
 
 ### 6.11 Unboxed Products {#unboxed-products}
 
-A product may be written **unboxed** so its fields are carried inline rather than behind a heap cell: `#(a, b)` is an unboxed tuple and `#{ x : a, y : b }` an unboxed record, whose field is read with `e.#field`. A record lowers positionally to the same product representation, so projection reuses the tuple machinery and reference counting is balanced by construction. A product built and consumed within one function scalarizes away entirely, creating no cell at all; one that escapes across a boundary the optimizer cannot see through is boxed by each native backend, value-identical to the interpreter. Whether a given product is boxed is therefore a cost fact decided by the backend, never a difference an observer can name.
+An **unboxed** product lets the compiler carry its fields separately. Write `#(a, b)` for an unboxed tuple. For a record of type `#{ x : Int, y : Int }`, write `#{ x = 3, y = 4 }` and read a field with `point.#x`.
+
+For example, if one function constructs a point and another adds its coordinates, a direct native call can pass the two integers separately, even when neither function is inlined. A call through a closure can still require a heap cell for the point. Both forms give the same result.
 
 ```prism
 {{#include ../examples/unboxed_products.pr}}
@@ -1203,13 +1205,24 @@ A `never op(x) => e` clause is **non-resumable**: it discards the continuation. 
 
 ### 8.4 Masking {#masking}
 
-Operations are answered by the nearest enclosing handler of their effect. `mask<E>(e)` is how an expression declines that default for `E`: inside `e`, an operation of `E` skips the nearest handler and is answered by the next one out. Its typing rule adds one occurrence of `E` to the body's row, and a handler that discharges `E` removes exactly one occurrence. A bare `E` operation therefore has row `{E}`, one mask gives `{E, E}`, and two masks give `{E, E, E}`. The multiplicity survives function and lambda boundaries, so a caller with too few applicable handlers is rejected during checking rather than reaching an unhandled operation at runtime.
+A settings screen previews a dark theme while the user's saved theme is still light. How can it show both?
+
+`main` supplies the saved theme. Inside `preview`, a second handler temporarily overrides it. An ordinary `theme()` asks the nearest handler. Wrapping that same call in `mask<Theme>(...)` skips one `Theme` handler for just that expression.
 
 ```prism
 {{#include ../examples/mask.pr}}
 ```
 
-The need arises the moment two handlers of one effect share a scope, which happens whenever code installs a handler of `E` around user code while itself wanting the `E` of its own caller: a wrapper that intercepts every `ask` to log it and then delegates the real question outward, a test harness that handles `State` for the code under test while its own bookkeeping uses the ambient state. Without `mask`, the wrapper's own operations are captured by the handler it just installed, which is at best the wrong answer and at worst an infinite loop; with it, they are addressed past it. Masks nest, so a double mask adds two occurrences and skips two handlers. Masking skips handlers by position; a [named handler](#named-handlers) addresses one by name.
+```text
+Preview: dark
+Saved: light
+```
+
+The mask leaves the preview in place. Another ordinary `theme()` inside `preview` would still return `"dark"`. Handlers for other effects, including the one that prints the two lines, are unaffected.
+
+**How the checker counts handlers.** Each mask adds one occurrence of the effect to the expression's effect row. Each handler removes one. For example, `theme()` needs `{Theme}`, and `mask<Theme>(theme())` needs `{Theme, Theme}`. The preview handler accounts for one occurrence, leaving the caller responsible for the other. Remove the handler in `main` and the checker reports that `Theme` is missing from its declared row `{IO}`.
+
+Two nested masks skip two handlers and require three occurrences. The count survives calls and lambdas. To choose a handler by name instead of counting outward, use a [named handler](#named-handlers).
 
 ### 8.5 Named Handlers {#named-handlers}
 
@@ -2080,7 +2093,7 @@ A read is **failable**: a missing index or key performs the `Fail` effect ([erro
 
 ### 10.8 SIMD Vectors {#simd-vectors}
 
-`F64x2` and `I64x2` are opaque baseline 128-bit vectors. Each operation acts on both lanes as one vector operation.
+Prism has four opaque 128-bit vector types. `F64x2` and `I64x2` hold two 64-bit lanes. `F32x4` and `I32x4` hold four 32-bit lanes. The table shows the two-lane operations. Append `4` for their four-lane counterparts, as in `simd_fadd4`. Direct native calls can pass and return the entire vector in packed form.
 
 | Purpose             | `F64x2`                               | `I64x2`                              |
 | ------------------- | ------------------------------------- | ------------------------------------ |
@@ -2091,16 +2104,39 @@ A read is **failable**: a missing index or key performs the `Fail` effect ([erro
 | Minimum and maximum | `simd_fmin`, `simd_fmax`              | none                                 |
 | Bitwise operations  | none                                  | `simd_iand`, `simd_ior`, `simd_ixor` |
 
-| Semantic guarantee                 | Contract                                                                                                                                               |
-| ---------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| Opacity                            | Vectors have no `show`, equality, ordering, hash, or serialization.                                                                                    |
-| Observation                        | A program can observe a vector only by extracting its scalar lanes.                                                                                    |
-| Reference semantics                | The scalar interpreter defines every operation, independently of host SIMD availability.                                                               |
-| Native parity                      | Each native backend reproduces every lane bit for bit, including NaN payloads, signed zero, and subnormals.                                            |
-| Floating-point minimum and maximum | Each lane uses `a < b ? a : b`; the false branch selects `b`, including for unordered comparisons, rather than invoking a platform-specific intrinsic. |
+| Semantic guarantee                 | Contract                                                                                                               |
+| ---------------------------------- | ---------------------------------------------------------------------------------------------------------------------- |
+| Opacity                            | Vectors have no `show`, equality, ordering, hash, or serialization.                                                    |
+| Observation                        | A program can observe a vector only by extracting its scalar lanes.                                                    |
+| Reference semantics                | The scalar interpreter defines every operation, independently of host SIMD availability.                               |
+| Native parity                      | Each native backend reproduces every lane bit for bit, including NaN payloads, signed zero, and subnormals.            |
+| Floating-point minimum and maximum | Minimum selects `a` when `a < b`. Maximum selects `a` when `a > b`. Both select `b` on ties and unordered comparisons. |
 
 ```prism
 {{#include ../../examples/simd.pr}}
+```
+
+#### Moving two elements at a time {#packed-buffers}
+
+[`Data.FlatArray`](stdlib/data-flatarray.md) can read or replace two consecutive elements at once. The index counts **elements**, starting at zero. Lane 0 corresponds to element `i` and lane 1 to element `i + 1`.
+
+| Array element | Vector  | Load              | Store                 |
+| ------------- | ------- | ----------------- | --------------------- |
+| `Float`       | `F64x2` | `fa_fload(xs, i)` | `fa_fstore(xs, i, v)` |
+| `I64`         | `I64x2` | `fa_iload(xs, i)` | `fa_istore(xs, i, v)` |
+
+These operations require an even starting index. Append `_unaligned` to allow any starting index. An invalid alignment, negative index or incomplete pair performs `Fail`. A store returns a new array value. Any reference to the original array still sees the original elements.
+
+Here the first pair is `[0, 3.5]`. Doubling both lanes gives `[0, 7]`. Storing that pair one place to the right requires the unaligned operation.
+
+```prism
+{{#include ../examples/packed.pr}}
+```
+
+```text
+3.5
+0
+7
 ```
 
 ### 10.9 Optic Paths {#optic-paths}

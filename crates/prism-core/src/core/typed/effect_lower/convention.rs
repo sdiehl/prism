@@ -15,6 +15,7 @@
 use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet};
 
+use imbl::OrdMap;
 use prism_common::sym::Sym;
 use prism_syntax::names::{self, ENTRY_POINT};
 
@@ -57,7 +58,8 @@ impl Demand {
     }
 }
 
-type Loc = BTreeMap<Sym, Demand>;
+// Discovery and rewriting retain each enclosing scope across a bind.
+type Loc = OrdMap<Sym, Demand>;
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 struct Instance {
@@ -705,7 +707,7 @@ mod tests {
         let facts = Facts::new(&functions, &latent, &joined);
         let quiet_name = Sym::from("quiet");
         let quiet = fixtures::var(quiet_name, fixtures::action_ty());
-        let loc = Loc::from([(quiet_name, Demand::pure())]);
+        let loc = Loc::new().update(quiet_name, Demand::pure());
 
         let instance = facts
             .call_instance(Sym::from(fixtures::RUN), &[quiet], &loc)
@@ -721,10 +723,10 @@ mod tests {
         let facts = Facts::new(&functions, &latent, &joined);
         let effectful_name = Sym::from("effectful");
         let effectful = fixtures::var(effectful_name, fixtures::action_ty());
-        let effectful_loc = Loc::from([(
+        let effectful_loc = Loc::new().update(
             effectful_name,
             Demand::Known(joined.param[&Sym::from(fixtures::RUN)][0].clone()),
-        )]);
+        );
         assert_eq!(
             facts.call_instance(Sym::from(fixtures::RUN), &[effectful], &effectful_loc),
             None,

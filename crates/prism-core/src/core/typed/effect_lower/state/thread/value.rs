@@ -9,18 +9,18 @@
 
 use super::super::super::checks::kind_name;
 use super::super::super::subtract::subtract_row;
-use crate::core::{TypedHandleOp, TypedHandler};
+use crate::core::TypedHandleOp;
 
 use super::super::super::super::specialize_support::free_comp_vars;
 use super::super::super::{union_effects, union_rows};
 use super::super::resume::strip_resume;
 use super::super::{evidence_binders, value_abort, value_clause_type, value_scheme, Abort};
 use super::{
-    binder_var, evidence_depth, flow, generic_quantifiers, instantiate_fn, label_args, mem, names,
-    on_core_stack, passes_return, produces, residual_row, source_type, unit_source, unit_value,
-    BTreeMap, BTreeSet, CompSig, CoreFnSig, CoreInstantiation, CoreQuantifier, CoreType, EffRow,
-    Loc, Sig, StepAt, Sym, Threader, Type, TypedBinder, TypedComp, TypedCompKind, TypedPattern,
-    TypedValue, TypedValueKind,
+    associate_binds, binder_var, evidence_depth, flow, generic_quantifiers, instantiate_fn,
+    label_args, mem, names, on_core_stack, passes_return, producer_ops, produces, residual_row,
+    source_type, unit_source, unit_value, BTreeMap, BTreeSet, CompSig, CoreFnSig,
+    CoreInstantiation, CoreQuantifier, CoreType, EffRow, Evidence, Loc, Sig, StepAt, Sym, Threader,
+    Type, TypedBinder, TypedComp, TypedCompKind, TypedPattern, TypedValue, TypedValueKind,
 };
 
 /// An abort's payload: its parameters tupled, one alone, or unit.
@@ -76,8 +76,8 @@ impl Threader<'_> {
         Some(match c.kind() {
             // Re-associate a let-bound compound computation so its inner
             // operations surface as flat producing binds.
-            TypedCompKind::Bind(m, x, n) if matches!(m.kind(), TypedCompKind::Bind(..)) => {
-                let flat = Self::associate_bind(c, m, x, n)?;
+            TypedCompKind::Bind(m, ..) if matches!(m.kind(), TypedCompKind::Bind(..)) => {
+                let flat = associate_binds(c);
                 self.thread_val(&flat, evs, loc, early)?
             }
             // A bind whose head performs an operation. A head that can abort
@@ -105,13 +105,9 @@ impl Threader<'_> {
                 let x2 = if head_early {
                     x.clone()
                 } else {
-                    self.follow(x, tm.sig().result())
+                    self.rebound(x, &tm)
                 };
-                let mut loc2 = loc.clone();
-                loc2.insert(
-                    x.name(),
-                    flow::result_sig_in(m, loc, self.latent, self.flow),
-                );
+                let loc2 = flow::bind_loc(m, x, loc, self.latent, self.flow);
                 let tn = self.thread_val(n, evs, &loc2, early)?;
                 if head_early {
                     let step = StepAt::new(source_type(x.ty()).ok()?, self.done()?);
@@ -188,12 +184,7 @@ impl Threader<'_> {
             // A pure head passes through; its binder follows the head it binds.
             TypedCompKind::Bind(m, x, n) => {
                 let m2 = self.rewrite_head(m, x, n, loc, evs)?;
-                let x2 = self.follow(x, m2.sig().result());
-                let mut loc2 = loc.clone();
-                loc2.insert(
-                    x.name(),
-                    flow::result_sig_in(m, loc, self.latent, self.flow),
-                );
+                let (x2, loc2) = self.rewritten_binding(m, x, &m2, loc);
                 let n2 = self.thread_val(n, evs, &loc2, early)?;
                 Self::bind(m2, x2, n2)
             }
@@ -205,35 +196,18 @@ impl Threader<'_> {
                 instantiation,
                 args,
             } if produces(c, loc, &ops, self.latent, self.flow) => {
-                let callee_ops: BTreeSet<Sym> = self.latent.get(callee).map_or_default(|s| {
-                    s.iter()
-                        .map(|m| m.id)
-                        .filter(|id| ops.contains(id))
-                        .collect()
-                });
+                let callee_ops = producer_ops(*callee, &ops, self.latent);
                 let Some(aborts) = self.head_aborts(&callee_ops) else {
                     return self.bail(format!(
                         "a call to `{}`, which aborts with an operation this scope cannot answer",
                         callee.as_str()
                     ));
                 };
-                let (inst, applied) = {
-                    let new_sig = self.signatures.get(callee)?;
-                    let inst = self.producer_instantiation(new_sig, instantiation)?;
-                    let applied = instantiate_fn(new_sig, &inst).ok()?;
-                    (inst, applied)
-                };
+                let (inst, applied) = self.value_application(*callee, instantiation)?;
                 let mut a = self.call_args(args, Some(&applied), Some(*callee), loc, evs)?;
                 let callee_sig = self.latent.get(callee).cloned();
-                a.extend(self.value_evidence_args(evs, &callee_ops, callee_sig.as_ref())?);
-                let call = TypedComp::new(
-                    applied.body().clone(),
-                    TypedCompKind::Call {
-                        callee: *callee,
-                        instantiation: inst,
-                        args: a,
-                    },
-                );
+                a.extend(self.evidence_args(evs, &callee_ops, callee_sig.as_ref(), None)?);
+                let call = Self::call(applied.body().clone(), *callee, inst, a);
                 self.lift(call, early, aborts)?
             }
             TypedCompKind::Case(v, arms) => {
@@ -281,7 +255,7 @@ impl Threader<'_> {
                 let inst = self.producer_instantiation(fun, instantiation)?;
                 let applied = instantiate_fn(fun, &inst).ok()?;
                 let mut a = self.call_args(args, Some(&applied), None, loc, evs)?;
-                a.extend(self.value_evidence_args(evs, &carried, Some(&flowed))?);
+                a.extend(self.evidence_args(evs, &carried, Some(&flowed), None)?);
                 let force = TypedComp::new(thunk.as_ref().clone(), TypedCompKind::Force(v2));
                 let app = TypedComp::new(
                     applied.body().clone(),
@@ -423,13 +397,7 @@ impl Threader<'_> {
                 self.direct_clause(clause, &outer, loc, None)
             };
             let lam = lam?;
-            let ty = CoreType::Thunk(Box::new(lam.sig().clone()));
-            let ev = TypedBinder::new(*under.get(&clause.name())?, ty.clone());
-            self.evidence_types.insert(ev.name(), ty.clone());
-            bound.push((
-                ev,
-                TypedValue::new(ty, TypedValueKind::Thunk(Box::new(lam))),
-            ));
+            bound.push(self.clause_evidence(*under.get(&clause.name())?, lam));
         }
 
         // The step a resumed operation answers with is the one its own abort
@@ -544,9 +512,7 @@ impl Threader<'_> {
                 Self::bind(threaded, fin, answer)
             }
         };
-        Some(bound.into_iter().rev().fold(out, |acc, (ev, thunk)| {
-            Self::bind(Self::returning(thunk, ev.ty().clone()), ev, acc)
-        }))
+        Some(Evidence::install(bound, out))
     }
 
     /// Lower a re-emitting forwarder on the value channel: a handler whose one
@@ -605,21 +571,12 @@ impl Threader<'_> {
         let ev_body = self.thread_val(&stripped, evs, loc, aborts)?;
         let params = self.clause_binders(clause.params());
         let lam = Self::lam(params, ev_body);
-        let inner = TypedBinder::new(
-            self.mint("ev"),
-            CoreType::Thunk(Box::new(lam.sig().clone())),
-        );
-        self.evidence_types.insert(inner.name(), inner.ty().clone());
-        self.shadow(evs, clause.name(), inner.name());
-        let thunk = TypedValue::new(inner.ty().clone(), TypedValueKind::Thunk(Box::new(lam)));
-        let mut evs2 = evs.clone();
-        evs2.insert(clause.name(), inner.name());
+        let (inner, evs2) = self.forwarding_evidence(evs, clause.name(), lam);
         // An abort this handle does not name stays live in the body, whose
         // answer already steps; the identity return passes that step on.
         let early = self.passes_abort(c, loc);
         let threaded = self.thread_val(body, &evs2, loc, early)?;
-        let ty = inner.ty().clone();
-        Some(Self::bind(Self::returning(thunk, ty), inner, threaded))
+        Some(inner.bind(threaded))
     }
 
     /// A direct clause behind the operation's parameters: its body with the
@@ -894,17 +851,6 @@ impl Threader<'_> {
         ))))
     }
 
-    /// A binder follows the head it binds: a head the rewrite retyped retypes
-    /// its binder and every read after it.
-    fn follow(&mut self, x: &TypedBinder, ty: &CoreType) -> TypedBinder {
-        if ty == x.ty() {
-            x.clone()
-        } else {
-            self.retyped.insert(x.name(), ty.clone());
-            TypedBinder::new(x.name(), ty.clone())
-        }
-    }
-
     /// A clause's binders: the operation's own, or one unit binder when the
     /// operation is nullary, since a clause is applied.
     pub(super) fn clause_binders(&mut self, params: &[TypedBinder]) -> Vec<TypedBinder> {
@@ -931,19 +877,6 @@ impl Threader<'_> {
             value_clause_type(op, done, &self.row, &[], self.env)?
         };
         Some(TypedBinder::new(name, ty))
-    }
-
-    fn value_evidence_args(
-        &mut self,
-        evs: &BTreeMap<Sym, Sym>,
-        operations: &BTreeSet<Sym>,
-        sig: Option<&Sig>,
-    ) -> Option<Vec<TypedValue>> {
-        let mut args = Vec::new();
-        for (at, op) in self.reaching(evs, operations, sig)? {
-            args.push(binder_var(&self.value_evidence(&at, op)?));
-        }
-        Some(args)
     }
 
     /// Apply a value clause; the result is the clause's own, instantiated
@@ -1004,32 +937,47 @@ impl Threader<'_> {
     ) -> Option<Vec<CoreInstantiation>> {
         let mut inst = self.residual_instantiation(instantiation);
         self.widen_ambient(sig, &mut inst);
-        for q in sig.quantifiers().iter().skip(instantiation.len()) {
+        self.extend_instantiation(sig, instantiation, &mut inst, || self.live_done())?;
+        Some(inst)
+    }
+
+    /// Appended quantifiers have one order. The caller decides which abort
+    /// payload is in scope at this point in the computation.
+    pub(super) fn extend_instantiation(
+        &self,
+        sig: &CoreFnSig,
+        original: &[CoreInstantiation],
+        inst: &mut Vec<CoreInstantiation>,
+        done: impl Fn() -> Option<Type>,
+    ) -> Option<()> {
+        for q in sig.quantifiers().iter().skip(original.len()) {
             inst.push(match q {
                 CoreQuantifier::Type(name) if names::is_effect_param(name.as_str()) => {
-                    CoreInstantiation::Type(self.effect_param(*name, instantiation))
+                    CoreInstantiation::Type(self.effect_param(*name, original))
                 }
-                CoreQuantifier::Type(_) => CoreInstantiation::Type(self.live_done()?),
+                CoreQuantifier::Type(_) => CoreInstantiation::Type(done()?),
                 CoreQuantifier::Row(_) => {
                     CoreInstantiation::Row(self.gained_row(sig.body().effects()))
                 }
             });
         }
-        Some(inst)
+        Some(())
     }
 
-    /// A carrier may already bind the ambient row in its source scheme.
-    /// Its original row argument must admit the evidence passed at this force.
+    /// The ambient can occupy a source slot or be appended by threading.
+    pub(super) fn ambient_slot(sig: &CoreFnSig, supplied: usize) -> Option<usize> {
+        let EffRow::Var(tail) = sig.body().effects().tail() else {
+            return None;
+        };
+        sig.quantifiers()
+            .iter()
+            .take(supplied)
+            .position(|q| matches!(q, CoreQuantifier::Row(name) if name == tail))
+    }
+
     pub(super) fn widen_ambient(&self, sig: &CoreFnSig, inst: &mut [CoreInstantiation]) {
-        if let EffRow::Var(tail) = sig.body().effects().tail() {
-            let slot = sig
-                .quantifiers()
-                .iter()
-                .position(|q| matches!(q, CoreQuantifier::Row(name) if name == tail));
-            if let Some(slot) = slot.filter(|slot| *slot < inst.len()) {
-                inst[slot] =
-                    CoreInstantiation::Row(self.widened(sig.body().effects(), &inst[slot]));
-            }
+        if let Some(slot) = Self::ambient_slot(sig, inst.len()) {
+            inst[slot] = CoreInstantiation::Row(self.widened(sig.body().effects(), &inst[slot]));
         }
     }
 
@@ -1046,80 +994,6 @@ impl Threader<'_> {
                 "a handle at a row its scope's row does not join ({why})"
             )),
         }
-    }
-
-    /// The evidence map a handle's body threads under: each clause's
-    /// operation bound to the evidence this handle provides for it. That is
-    /// the canonical `ev@<id>` the producers expect, unless the scope already
-    /// binds evidence under that name: a handle's binders join the one
-    /// sequence its function lowers to, so reusing a name the scope holds
-    /// would capture every later reference the scope makes to its own
-    /// evidence, and such a handle binds a fresh name instead.
-    ///
-    /// A handle whose operation the scope carries no evidence for is the
-    /// origin of that operation's evidence: nothing outside it performs the
-    /// operation, so no enclosing binder answers it. It takes the canonical
-    /// name, which is exactly what a producer called under it expects.
-    pub(super) fn handle_evidence(
-        &mut self,
-        evs: &BTreeMap<Sym, Sym>,
-        clauses: &TypedHandler,
-    ) -> Option<BTreeMap<Sym, Sym>> {
-        let mut out = evs.clone();
-        for clause in clauses.arms() {
-            let canonical = if let Some(canonical) = evs.get(&clause.name()).copied() {
-                canonical
-            } else {
-                let id = self.ids.id(clause.name());
-                let Some(name) = id.map(|id| Sym::from(prism_syntax::names::ev(id))) else {
-                    return self.bail(format!(
-                        "a handle of `{}`, for which this scope holds no evidence",
-                        clause.name().as_str()
-                    ));
-                };
-                out.insert(clause.name(), name);
-                name
-            };
-            if self.evidence_types.contains_key(&canonical) {
-                let fresh = self.mint("ev");
-                self.shadow(evs, clause.name(), fresh);
-                out.insert(clause.name(), fresh);
-            }
-        }
-        Some(out)
-    }
-
-    /// Record that `inner`, a handle's evidence for `op`, hides the evidence
-    /// `evs` already holds for it, so a mask under the handle can reach past.
-    pub(super) fn shadow(&mut self, evs: &BTreeMap<Sym, Sym>, op: Sym, inner: Sym) {
-        if let Some(outer) = evs.get(&op) {
-            self.shadows.insert(inner, *outer);
-        }
-    }
-
-    /// The evidence map a mask's body threads under: each masked operation
-    /// bound to the evidence its innermost handler hides, so the body's
-    /// performs reach the next handler out, which is what a mask means.
-    /// Both handlers are then fixed binders in scope and the mask itself
-    /// lowers to nothing. A masked operation whose hidden evidence this scope
-    /// cannot name, because the handler it skips lies outside the function, or
-    /// one this scope does not thread at all, is not resolved here.
-    pub(super) fn masked_evidence(
-        &mut self,
-        evs: &BTreeMap<Sym, Sym>,
-        masked: &[Sym],
-    ) -> Option<BTreeMap<Sym, Sym>> {
-        let mut out = evs.clone();
-        for op in masked {
-            let Some(outer) = evs.get(op).and_then(|ev| self.shadows.get(ev)).copied() else {
-                return self.bail(format!(
-                    "a mask of `{}` whose skipped handler this scope does not hold",
-                    op.as_str()
-                ));
-            };
-            out.insert(*op, outer);
-        }
-        Some(out)
     }
 
     /// A row argument for the tail of `position` joined with this site's row:

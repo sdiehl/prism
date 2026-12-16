@@ -22,6 +22,7 @@
 /// | codegen lambdas | `prismlam_` | `l` |
 /// | codegen apply dispatchers | `prismap_` | `a` |
 /// | codegen TRMC helpers ([`trmc_symbol`]) | `prismtrmc_` | `t` |
+/// | aggregate workers | `prismwide_` | `w` |
 /// | C runtime (`runtime/*.c`) | `prism_` | `_` |
 ///
 /// No two strings agreeing at index 5 can differ in prefix, and no two of these
@@ -40,6 +41,7 @@ pub(crate) const SYM_NAMESPACE: &str = "prism";
 pub(crate) const SYM_FN: &str = "prismfn_";
 pub(crate) const SYM_LAM: &str = "prismlam_";
 pub(crate) const SYM_APPLY: &str = "prismap_";
+const SYM_WIDE: &str = "prismwide_";
 pub(crate) const SYM_TRMC: &str = "prismtrmc_";
 pub(crate) const SYM_RUNTIME: &str = "prism_";
 
@@ -82,6 +84,8 @@ const _: () = {
         discriminant(SYM_TRMC),
         discriminant(SYM_RUNTIME),
     );
+    let w = discriminant(SYM_WIDE);
+    assert!(w != f && w != l && w != a && w != t && w != r);
     assert!(
         f != l
             && f != a
@@ -210,6 +214,10 @@ fn decode_core_name(encoded: &str) -> Option<String> {
 #[must_use]
 pub fn native_symbol(name: &str) -> String {
     format!("{SYM_FN}{}", encode_core_name(name))
+}
+
+pub(super) fn wide_symbol(name: &str) -> String {
+    format!("{SYM_WIDE}{}", encode_core_name(name))
 }
 
 /// Native symbol for the codegen-generated lambda body carrying `tag`.

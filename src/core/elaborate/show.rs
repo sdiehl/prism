@@ -30,10 +30,11 @@ impl Elab<'_> {
         // leaves default to Int and the spine prints as the interpreter's does.
         // A *free* rigid var is an enclosing function's parameter, which needs
         // runtime type info, so it stays unresolved and the caller falls back.
-        [self.hir.node_type(e.id).cloned(), self.local_ty(e, locals)]
-            .into_iter()
-            .flatten()
-            .find_map(default_printable)
+        self.hir
+            .node_type(e.id)
+            .cloned()
+            .and_then(default_printable)
+            .or_else(|| self.local_ty(e, locals).and_then(default_printable))
     }
 
     // Direct lowering of a `print`/`println` argument to the runtime printer,

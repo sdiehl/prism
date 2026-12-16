@@ -30,6 +30,10 @@ fn configured(opt: OptLevel, erasures: bool) -> Config {
 
 mod support;
 
+#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+#[path = "native/aggregate_abi.rs"]
+mod aggregate_abi;
+
 #[path = "native/compiler_cache.rs"]
 mod compiler_cache;
 #[path = "native/effect_convention.rs"]
@@ -54,6 +58,8 @@ mod parity;
 mod partial_handler_fuzz;
 #[path = "native/perf_gate.rs"]
 mod perf_gate;
+#[path = "native/prepared_prelude.rs"]
+mod prepared_prelude;
 #[path = "native/proc_parity.rs"]
 mod proc_parity;
 #[path = "native/recursion_schemes.rs"]

@@ -43,6 +43,28 @@ pub struct CtorInfo {
 }
 
 impl CtorInfo {
+    /// Instantiate a field at the applied constructor head, respecting row kinds.
+    #[must_use]
+    pub fn instantiate_field(&self, field: usize, args: &[Type]) -> Type {
+        let lookup = |name| {
+            self.params
+                .iter()
+                .zip(&self.param_kinds)
+                .zip(args)
+                .find_map(|((&param, kind), arg)| (name == param).then_some((kind, arg)))
+        };
+        self.args[field].replace_free(
+            &|name| match lookup(name)? {
+                (Kind::Row, Type::Row(_)) => None,
+                (_, ty) => Some(ty),
+            },
+            &|name| match lookup(name)? {
+                (Kind::Row, Type::Row(row)) => Some(row),
+                _ => None,
+            },
+        )
+    }
+
     /// A stable content encoding for cache keys, not the `Debug` rendering.
     ///
     /// Fields use canonical renderings and length prefixes to avoid ambiguity.
@@ -124,15 +146,22 @@ impl EffOpInfo {
     // substituting each declared effect parameter for the supplied argument.
     #[must_use]
     pub fn instantiate(&self, args: &[Type]) -> (Vec<Type>, Type) {
-        let mut params = self.params.clone();
-        let mut ret = self.ret.clone();
-        for (p, t) in self.eff_params.iter().zip(args) {
-            for q in &mut params {
-                *q = q.subst_var(*p, t);
+        let apply = |ty: &Type| {
+            if self.eff_params.is_empty() {
+                return ty.clone();
             }
-            ret = ret.subst_var(*p, t);
-        }
-        (params, ret)
+            ty.replace_free(
+                &|name| {
+                    self.eff_params
+                        .iter()
+                        .zip(args)
+                        .find(|(n, _)| **n == name)
+                        .map(|(_, ty)| ty)
+                },
+                &|_| None,
+            )
+        };
+        (self.params.iter().map(apply).collect(), apply(&self.ret))
     }
 }
 

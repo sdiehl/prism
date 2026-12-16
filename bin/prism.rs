@@ -82,6 +82,9 @@ struct Cli {
     /// Run Core Lint between optimization passes
     #[arg(long, global = true)]
     core_lint: bool,
+    /// Compare supported definitions before and after every late optimization pass
+    #[arg(long, global = true)]
+    verify_opt: bool,
     /// Print per-pass rewrite counts to stderr
     #[arg(long, global = true)]
     opt_stats: bool,
@@ -840,6 +843,9 @@ fn main() -> ExitCode {
     // overrides it, the same "explicit flag wins" rule as `-O`/`--scheduler`.
     if cli.fuse {
         cfg.update_flags(|flags| flags.fuse = true);
+    }
+    if cli.verify_opt {
+        cfg.update_flags(|flags| flags.verify_opt = true);
     }
     if cli.core_lint {
         cfg.update_flags(|flags| flags.core_lint = true);

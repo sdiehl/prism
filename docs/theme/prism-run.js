@@ -17,7 +17,8 @@
 // A `language-prism` block with none of these classes (e.g. built without the
 // preprocessor) falls back to a plain Run button.
 (function () {
-  var ready = null; // Promise<module>, created on first use.
+  var workerUrl = new URL("../pkg/worker.js", document.currentScript.src);
+  var ready;
 
   var ICON_RUN =
     '<svg class="prism-run-ico" viewBox="0 0 24 24" width="13" height="13" fill="currentColor" aria-hidden="true"><path d="M8 5v14l11-7z"/></svg>';
@@ -28,12 +29,17 @@
   var ICON_CROSS =
     '<svg class="prism-run-ico" viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12"/></svg>';
 
-  function loadWasm() {
+  // All runnable examples on a page share a warm worker and one spare.
+  // Resolve relative to the theme script even on nested package pages.
+  function loadRunner() {
     if (!ready) {
-      ready = import("../pkg/prism.js").then(function (m) {
-        return m.default().then(function () {
-          return m;
-        });
+      ready = import("../pkg/runner.js").then(function (m) {
+        return m.createSnippetRunner(function () {
+          return new Worker(workerUrl, { type: "module" });
+        }, pageModules());
+      }).catch(function (error) {
+        ready = undefined;
+        throw error;
       });
     }
     return ready;
@@ -55,32 +61,14 @@
   // Package pages ship their package sources as a JSON bundle (one script tag
   // per page, emitted by the preprocessor), so a block that imports a package
   // module runs in the browser the way it does inside the package project.
-  var modulesCache; // undefined = unread, null = none on this page
   function pageModules() {
-    if (modulesCache === undefined) {
-      modulesCache = null;
-      var tag = document.querySelector("script.prism-modules");
-      if (tag) {
-        try {
-          modulesCache = JSON.parse(tag.textContent);
-        } catch (e) {
-          modulesCache = null;
-        }
-      }
+    var tag = document.querySelector("script.prism-modules");
+    if (!tag) return;
+    try {
+      return JSON.parse(tag.textContent);
+    } catch (e) {
+      return;
     }
-    return modulesCache;
-  }
-
-  function runSource(m, source) {
-    var mods = pageModules();
-    if (mods && typeof m.run_with_modules === "function") {
-      var names = Object.keys(mods);
-      var sources = names.map(function (n) {
-        return mods[n];
-      });
-      return m.run_with_modules(source, names, sources);
-    }
-    return m.run(source);
   }
 
   // The full content hash a reference block carries, as an `h-<hex>` class, or
@@ -184,20 +172,17 @@
     output.hidden = true;
 
     if (!ghost) {
+      if (!ready) loadRunner().catch(function () {}); // A click retries a failed preload.
       runBtn.addEventListener("click", function () {
         runBtn.disabled = true;
         runLabel.textContent = "Running";
         output.hidden = false;
         output.textContent = "";
         output.classList.remove("prism-run-err");
-        loadWasm().then(
-          function (m) {
-            var result;
-            try {
-              result = runSource(m, source);
-            } catch (e) {
-              result = "error: " + ((e && e.message) || e);
-            }
+        loadRunner().then(function (execute) {
+          return execute(source);
+        }).then(
+          function (result) {
             var isErr = /^error:/.test(result);
             output.textContent = result === "" ? "(no output)" : result;
             output.classList.toggle("prism-run-err", isErr);

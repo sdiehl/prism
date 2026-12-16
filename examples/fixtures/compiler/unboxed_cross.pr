@@ -1,9 +1,5 @@
--- Compiler fixture for an unboxed product surviving a non-inlined call
--- boundary. `polar` builds the product in one function and `norm2` consumes it
--- in another; each has two call sites, so neither is inlined and the product
--- is boxed to cross the boundary today. A cross-function unboxed ABI would let
--- the fields travel in registers; the printed value must be byte-identical
--- either way.
+-- Two call sites keep polar and norm2 out of line. The pair travels from
+-- polar to norm2 as two fields without allocating a product cell.
 
 fn polar(re : Float, im : Float) : #{ re : Float, im : Float } =
   #{ re = re, im = im }
