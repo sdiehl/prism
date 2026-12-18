@@ -1,0 +1,9 @@
+
+import Wire (..)
+
+stable Save {
+  V1 = { hero: String, depth: Int },
+  V2 = { ..V1, fog: Int = 30 }
+}
+
+fn main() = println("ok")

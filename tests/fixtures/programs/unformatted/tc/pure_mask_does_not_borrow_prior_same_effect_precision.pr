@@ -1,0 +1,12 @@
+effect E
+  one() : Int
+  two() : Int
+
+fn run() : Int ! {E} =
+  handle (handle one() + mask<E>(5) with partial {
+    one() resume k => k(1),
+    return r => r
+  }) with partial {
+    one() resume k => k(1),
+    return r => r
+  }

@@ -265,7 +265,11 @@ fn pattern_mutations() -> GeneratedLane {
             cases.push((
                 format!("{shell}:{atom}"),
                 format!(
-                    "fn pattern_mutation_{index}(v) =\n  match v of\n    {pat} => 0\n    _ => 1\n"
+                    r"fn pattern_mutation_{index}(v) =
+  match v of
+    {pat} => 0
+    _ => 1
+"
                 ),
             ));
         }
@@ -282,15 +286,37 @@ fn vertical_mutations() -> GeneratedLane {
             let index = cases.len();
             let body = match shape {
                 "closed-if" => {
-                    format!("{one}if x then\n{two}1\n{one}else\n{two}0\n")
+                    format!(
+                        r"{one}if x then
+{two}1
+{one}else
+{two}0
+"
+                    )
                 }
                 "open-if" => {
-                    format!("{one}if x > 0 then\n{two}1\n{one}elif x < 0 then\n{two}2\n{one}0\n")
+                    format!(
+                        r"{one}if x > 0 then
+{two}1
+{one}elif x < 0 then
+{two}2
+{one}0
+"
+                    )
                 }
                 "match" => {
-                    format!("{one}match x of\n{two}0 => 1\n{two}_ => 2\n")
+                    format!(
+                        r"{one}match x of
+{two}0 => 1
+{two}_ => 2
+"
+                    )
                 }
-                "try" => format!("{one}let y = r?\n{one}y\n"),
+                "try" => format!(
+                    r"{one}let y = r?
+{one}y
+"
+                ),
                 _ => unreachable!("closed vertical shape matrix"),
             };
             cases.push((
@@ -312,8 +338,10 @@ fn cross_mutations() -> GeneratedLane {
                 cases.push((
                     format!("{ty}|{pat}|{width}"),
                     format!(
-                        "fn cross_mutation_{index}(v : {ty}, r) : {ty} =\n\
-                         {indent}let {pat} = r?\n{indent}v\n"
+                        r"fn cross_mutation_{index}(v : {ty}, r) : {ty} =
+{indent}let {pat} = r?
+{indent}v
+"
                     ),
                 ));
             }
@@ -652,12 +680,13 @@ const COST_RATIO_HIGH: f64 = 2.30;
 // escaping on the way into the Prism string literal that carries it.
 fn cost_unit(index: usize) -> String {
     format!(
-        "fn fa{index}(a : Int, b : Int) : Int = a + b * 2 - 1\n\
-         type Tb{index} = Ca{index}(Int) | Cb{index}(String, Bool)\n\
-         fn fc{index}(x : Tb{index}) : Int =\n\
-         \x20 match x of\n\
-         \x20   Ca{index}(n) => n + fa{index}(n, 1)\n\
-         \x20   Cb{index}(s, p) => if p then 1 else 0\n"
+        r"fn fa{index}(a : Int, b : Int) : Int = a + b * 2 - 1
+type Tb{index} = Ca{index}(Int) | Cb{index}(String, Bool)
+fn fc{index}(x : Tb{index}) : Int =
+  match x of
+    Ca{index}(n) => n + fa{index}(n, 1)
+    Cb{index}(s, p) => if p then 1 else 0
+"
     )
 }
 
@@ -670,19 +699,8 @@ fn cost_program(units: usize) -> String {
     let subject: String = (0..units).map(cost_unit).collect();
     let literal = subject.replace('\n', "\\n");
     format!(
-        "import Syntax.Parse (..)\n\
-         \n\
-         fn subject() : String = \"{literal}\"\n\
-         \n\
-         fn declared(items, n) =\n\
-         \x20 match items of\n\
-         \x20   Nil => n\n\
-         \x20   Cons(_, rest) => declared(rest, n + 1)\n\
-         \n\
-         fn main() =\n\
-         \x20 match parse_source(subject()) of\n\
-         \x20   Ok(items) => println(\"parsed {{declared(items, 0)}}\")\n\
-         \x20   Err(_) => println(\"refused\")\n"
+        include_str!("../fixtures/programs/unformatted/templates/parse_subject.pr.in"),
+        literal = literal
     )
 }
 
@@ -818,7 +836,7 @@ fn depth_axes(depth: usize) -> Vec<(&'static str, String)> {
         (
             "pattern-ctor",
             nested(
-                "fn f(x : Int) : Int =\n  match x of\n    ",
+                include_str!("../fixtures/programs/unformatted/parser_parity/depth_axes.pr"),
                 "Wrap(",
                 "y",
                 ")",
@@ -829,7 +847,7 @@ fn depth_axes(depth: usize) -> Vec<(&'static str, String)> {
         (
             "pattern-list",
             nested(
-                "fn f(x : Int) : Int =\n  match x of\n    ",
+                include_str!("../fixtures/programs/unformatted/parser_parity/depth_axes.pr"),
                 "[",
                 "y",
                 "]",
@@ -840,7 +858,7 @@ fn depth_axes(depth: usize) -> Vec<(&'static str, String)> {
         (
             "pattern-tuple",
             nested(
-                "fn f(x : Int) : Int =\n  match x of\n    ",
+                include_str!("../fixtures/programs/unformatted/parser_parity/depth_axes.pr"),
                 "(",
                 "y",
                 ", 1)",
@@ -851,7 +869,7 @@ fn depth_axes(depth: usize) -> Vec<(&'static str, String)> {
         (
             "pattern-record",
             nested(
-                "fn f(x : Int) : Int =\n  match x of\n    ",
+                include_str!("../fixtures/programs/unformatted/parser_parity/depth_axes.pr"),
                 "Wrap { field = ",
                 "y",
                 " }",

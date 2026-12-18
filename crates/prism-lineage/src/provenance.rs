@@ -59,6 +59,10 @@ pub enum CapOp {
     EnvArgsCount,
     EnvArg,
     EnvGetenv,
+    EnvProbeEnabled,
+    StorePut,
+    StoreHas,
+    StoreGet,
     ConsoleReadLine,
     ConsoleReadInt,
     ProcessSystem,
@@ -112,6 +116,10 @@ impl CapOp {
         match self {
             Self::EnvArgsCount => "Env.args_count",
             Self::EnvArg => "Env.arg",
+            Self::StoreGet => "Store.get",
+            Self::StoreHas => "Store.has",
+            Self::StorePut => "Store.put",
+            Self::EnvProbeEnabled => "Env.probe_enabled",
             Self::EnvGetenv => "Env.getenv",
             Self::ConsoleReadLine => "Console.read_line",
             Self::ConsoleReadInt => "Console.read_int",
@@ -147,6 +155,10 @@ impl CapOp {
 
 pub const OP_ENV_ARGS_COUNT: CapOp = CapOp::EnvArgsCount;
 pub const OP_ENV_ARG: CapOp = CapOp::EnvArg;
+pub const OP_STORE_GET: CapOp = CapOp::StoreGet;
+pub const OP_STORE_HAS: CapOp = CapOp::StoreHas;
+pub const OP_STORE_PUT: CapOp = CapOp::StorePut;
+pub const OP_ENV_PROBE_ENABLED: CapOp = CapOp::EnvProbeEnabled;
 pub const OP_ENV_GETENV: CapOp = CapOp::EnvGetenv;
 pub const OP_CONSOLE_READ_LINE: CapOp = CapOp::ConsoleReadLine;
 pub const OP_CONSOLE_READ_INT: CapOp = CapOp::ConsoleReadInt;
@@ -183,6 +195,10 @@ pub const ALL_CAP_OPS: &[CapOp] = &[
     OP_ENV_ARGS_COUNT,
     OP_ENV_ARG,
     OP_ENV_GETENV,
+    OP_ENV_PROBE_ENABLED,
+    OP_STORE_PUT,
+    OP_STORE_HAS,
+    OP_STORE_GET,
     OP_CONSOLE_READ_LINE,
     OP_CONSOLE_READ_INT,
     OP_PROCESS_SYSTEM,

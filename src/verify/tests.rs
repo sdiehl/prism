@@ -19,7 +19,7 @@ use crate::verify::run::VerifyOptions;
 use crate::verify::store as verify_store;
 use crate::verify::vc::VcStatus;
 use crate::verify::wf::{self, WfError};
-use crate::verify::{normalize, query, run, smtlib, solver, vc};
+use crate::verify::{check, normalize, query, run, smtlib, solver, vc};
 
 fn var(i: u32) -> LogicExpr {
     LogicExpr::var(VarId(i))
@@ -426,10 +426,7 @@ fn z3_discharges_portable_fragment_corpus() {
 /// and digest across releases. Re-bless with `PRISM_BLESS_SMT=1`.
 #[test]
 fn query_v1_compat_fixture() {
-    let path = concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/tests/fixtures/smt/sample.query"
-    );
+    let path = "../../tests/fixtures/smt/sample.query";
     let got = query::SmtQuery::build(&sample()).render();
     if std::env::var("PRISM_BLESS_SMT").is_ok() {
         std::fs::write(path, &got).expect("write smt fixture");
@@ -451,23 +448,19 @@ fn parse_prog(src: &str) -> Program {
 }
 
 #[test]
+fn contract_parameter_shadows_logic_function() {
+    let prog = parse_prog(include_str!(
+        "../../tests/fixtures/programs/unformatted/verify/logic_shadow.pr"
+    ));
+    assert!(check::check_program(&prog).is_err());
+}
+
+#[test]
 fn vc_generates_postconditions_and_flags_unsupported_bodies() {
     // `clamp` is in the scalar fragment: one obligation per `ensures` clause.
     // `viac`'s body calls a runtime function, so it is pending, not rejected.
     let prog = parse_prog(
-        "\
-fn clamp(x: Int, lo: Int, hi: Int): Int
-  requires lo <= hi
-  ensures |r| lo <= r
-  ensures |r| r <= hi
-  = if x < lo then lo else if x > hi then hi else x
-
-fn dbl(y: Int): Int = y + y
-
-fn viac(x: Int): Int
-  ensures |r| r >= 0
-  = dbl(x)
-",
+        include_str!("../../tests/fixtures/programs/unformatted/verify/vc_generates_postconditions_and_flags_unsupported_bodies.pr"),
     );
     let vcs = vc::generate(&prog).expect("VC generation");
     let clamp = vcs
@@ -496,18 +489,7 @@ fn verify_discharges_valid_and_refutes_invalid() {
     // `inc` provably meets both postconditions; `bad` does not (`r > 100` has a
     // counterexample under `x >= 0`).
     let prog = parse_prog(
-        "\
-fn inc(x: Int): Int
-  requires x >= 0
-  ensures |r| r > x
-  ensures |r| r >= 0
-  = x + 1
-
-fn bad(x: Int): Int
-  requires x >= 0
-  ensures |r| r > 100
-  = x + 1
-",
+        include_str!("../../tests/fixtures/programs/unformatted/verify/verify_discharges_valid_and_refutes_invalid.pr"),
     );
     let report = run::run(&prog, &exe).expect("verify runs");
     let out = report.render();
@@ -521,7 +503,12 @@ fn bad(x: Int): Int
 
 #[test]
 fn missing_solver_is_reported_not_silently_accepted() {
-    let prog = parse_prog("fn inc(x: Int): Int\n  ensures |r| r > x\n  = x + 1\n");
+    let prog = parse_prog(
+        r"fn inc(x: Int): Int
+  ensures |r| r > x
+  = x + 1
+",
+    );
     let report = run::run(&prog, "prism_no_such_solver_exe").expect("verify runs");
     assert!(report.render().contains("not found"));
     assert!(
@@ -541,19 +528,14 @@ fn ranking_for(src: &str, name: &str) -> RankStatus {
         .status
 }
 
-const COUNTDOWN: &str = "\
-total fn count(n: Int): Int
-  requires n >= 0
-  decreases n
-  = if n == 0 then 0 else count(n - 1)
-";
+const COUNTDOWN: &str =
+    include_str!("../../tests/fixtures/programs/unformatted/verify/countdown.pr");
 
 #[test]
 fn ranking_covers_entry_and_every_recursive_edge() {
     // Two self-calls guarded by nested conditions: each is a recursive SCC edge and
     // gets a nonnegativity and a decrease obligation, plus one entry obligation.
-    let src = "\
-total fn twostep(n: Int): Int
+    let src = r"total fn twostep(n: Int): Int
   requires n >= 0
   decreases n
   = if n == 0 then 0 else if n == 1 then 1 else twostep(n - 1) + twostep(n - 2)
@@ -591,8 +573,7 @@ total fn twostep(n: Int): Int
 fn ranking_emits_call_site_precondition() {
     // A recursive `total fn` calling a contracted helper must discharge the helper's
     // precondition at the call site, so consuming the helper's totality is sound.
-    let src = "\
-total fn needs_pos(x: Int): Int
+    let src = r"total fn needs_pos(x: Int): Int
   requires x >= 1
   = x
 
@@ -616,8 +597,7 @@ total fn callpre(n: Int): Int
 fn ranking_pending_on_measure_outside_fragment() {
     // A nonlinear measure is outside the linear-integer fragment, so the function is
     // reported pending with a precise reason, never "non-total".
-    let src = "\
-total fn f(n: Int): Int
+    let src = r"total fn f(n: Int): Int
   requires n >= 0
   decreases n * n
   = if n == 0 then 0 else f(n - 1)
@@ -633,17 +613,9 @@ fn ranking_pends_mutual_recursion() {
     // Mutual recursion needs one SCC-wide measure; neither member may verify on its
     // own (each shows zero self-edges), so both stay pending. This guards against an
     // unsound "verified with zero decrease obligations".
-    let src = "\
-total fn ping(n: Int): Int
-  requires n >= 0
-  decreases n
-  = if n == 0 then 0 else pong(n - 1)
-
-total fn pong(n: Int): Int
-  requires n >= 0
-  decreases n
-  = if n == 0 then 0 else ping(n - 1)
-";
+    let src = include_str!(
+        "../../tests/fixtures/programs/unformatted/verify/ranking_pends_mutual_recursion.pr"
+    );
     for name in ["ping", "pong"] {
         match ranking_for(src, name) {
             RankStatus::Pending(reason) => assert!(reason.contains("mutual"), "{name}: {reason}"),
@@ -658,8 +630,7 @@ total fn pong(n: Int): Int
 fn ranking_pends_higher_order_body() {
     // A call to a higher-order parameter could hide a recursive call, so the measure
     // stays pending rather than being verified with zero recursive edges.
-    let src = "\
-total fn apply_ho(f: Int, n: Int): Int
+    let src = r"total fn apply_ho(f: Int, n: Int): Int
   requires n >= 0
   decreases n
   = if n == 0 then 0 else f(n)
@@ -678,17 +649,7 @@ fn z3_verifies_decreasing_and_refutes_nondecreasing() {
         eprintln!("skipping z3_verifies_decreasing_and_refutes_nondecreasing: no z3");
         return;
     };
-    let src = "\
-total fn count(n: Int): Int
-  requires n >= 0
-  decreases n
-  = if n == 0 then 0 else count(n - 1)
-
-total fn bad(n: Int): Int
-  requires n >= 0
-  decreases n
-  = if n == 0 then 0 else bad(n + 1)
-";
+    let src = include_str!("../../tests/fixtures/programs/unformatted/verify/z3_verifies_decreasing_and_refutes_nondecreasing.pr");
     let report = run::run(&parse_prog(src), &exe).expect("verify runs");
     let out = report.render();
     assert!(
@@ -717,18 +678,7 @@ fn z3_keeps_termination_and_partial_correctness_distinct() {
     // `id_nonneg` closes both its contract and its ranking measure, so total
     // correctness is derived. `term_only` has no postcondition contract, so its
     // verified termination never becomes a derived total-correctness claim.
-    let src = "\
-total fn id_nonneg(n: Int): Int
-  requires n >= 0
-  ensures |r| r >= 0
-  decreases n
-  = n
-
-total fn term_only(n: Int): Int
-  requires n >= 0
-  decreases n
-  = if n == 0 then 0 else term_only(n - 1)
-";
+    let src = include_str!("../../tests/fixtures/programs/unformatted/verify/z3_keeps_termination_and_partial_correctness_distinct.pr");
     let report = run::run(&parse_prog(src), &exe).expect("verify runs");
     let out = report.render();
     assert!(report.all_clear(), "both functions verify:\n{out}");
@@ -749,10 +699,7 @@ total fn term_only(n: Int): Int
 /// per-obligation digests across releases. Re-bless with `PRISM_BLESS_SMT=1`.
 #[test]
 fn ranking_query_v1_compat_fixture() {
-    let path = concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/tests/fixtures/smt/ranking_countdown.smt"
-    );
+    let path = "../../tests/fixtures/smt/ranking_countdown.smt";
     let got = ranking::render_smt(&parse_prog(COUNTDOWN));
     if std::env::var("PRISM_BLESS_SMT").is_ok() {
         std::fs::write(path, &got).expect("write ranking fixture");
@@ -1113,10 +1060,7 @@ fn fixture_certificate() -> SmtCertificate {
 /// `PRISM_BLESS_SMT=1`.
 #[test]
 fn result_v1_compat_fixture() {
-    let path = concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/tests/fixtures/smt/sample.result"
-    );
+    let path = "../../tests/fixtures/smt/sample.result";
     let got = fixture_result().encode();
     if std::env::var("PRISM_BLESS_SMT").is_ok() {
         std::fs::write(path, &got).expect("write result fixture");
@@ -1133,10 +1077,7 @@ fn result_v1_compat_fixture() {
 /// The committed `prism-smt-certificate-v1` bytes. Re-bless with `PRISM_BLESS_SMT=1`.
 #[test]
 fn certificate_v1_compat_fixture() {
-    let path = concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/tests/fixtures/smt/sample.certificate"
-    );
+    let path = "../../tests/fixtures/smt/sample.certificate";
     let got = fixture_certificate().encode();
     if std::env::var("PRISM_BLESS_SMT").is_ok() {
         std::fs::write(path, &got).expect("write certificate fixture");
@@ -1163,8 +1104,7 @@ fn z3_verify_mints_stores_and_reuses_certificates() {
     };
     let g = temp_store("e2e");
     let prog = parse_prog(
-        "\
-fn inc(x: Int): Int
+        r"fn inc(x: Int): Int
   requires x >= 0
   ensures |r| r > x
   ensures |r| r >= 0
@@ -1218,18 +1158,7 @@ fn cvc5_exe() -> Option<String> {
     solver_exe(CVC5_ENV, CVC5_BIN)
 }
 
-const CONTRACT_PROG: &str = "\
-fn inc(x: Int): Int
-  requires x >= 0
-  ensures |r| r > x
-  ensures |r| r >= 0
-  = x + 1
-
-fn bad(x: Int): Int
-  requires x >= 0
-  ensures |r| r > 100
-  = x + 1
-";
+const CONTRACT_PROG: &str = include_str!("../../tests/fixtures/programs/unformatted/verify/verify_discharges_valid_and_refutes_invalid.pr");
 
 #[test]
 fn cvc5_discharges_valid_and_refutes_invalid() {
@@ -1257,8 +1186,7 @@ fn z3_and_cvc5_agree_on_a_valid_contract() {
         return;
     };
     let prog = parse_prog(
-        "\
-fn inc(x: Int): Int
+        r"fn inc(x: Int): Int
   requires x >= 0
   ensures |r| r > x
   = x + 1
@@ -1275,4 +1203,34 @@ fn inc(x: Int): Int
         "both solvers agree the contract holds:\n{}",
         report.render()
     );
+}
+
+#[test]
+fn ranking_requires_terminating_helpers_and_unshadowed_parameters() {
+    let divergent = r"fn spin(n: Int): Int = spin(n)
+total fn f(n: Int): Int
+  requires n >= 0
+  decreases n
+  = spin(n)
+";
+    let shadow = r"total fn f(n: Int): Int
+  requires n >= 0
+  decreases n
+  =
+    let n = n + 1
+    if n == 0 then 0 else f(n - 1)
+";
+    assert!(
+        matches!(ranking_for(divergent, "f"), RankStatus::Pending(msg) if msg.contains("spin"))
+    );
+    assert!(matches!(ranking_for(shadow, "f"), RankStatus::Pending(_)));
+    let harmless = r"total fn f(n: Int): Int
+  requires n >= 0
+  decreases n
+  = if n == 0 then (let n = 1 in n) else f(n - 1)
+";
+    assert!(matches!(
+        ranking_for(harmless, "f"),
+        RankStatus::Obligations { .. }
+    ));
 }

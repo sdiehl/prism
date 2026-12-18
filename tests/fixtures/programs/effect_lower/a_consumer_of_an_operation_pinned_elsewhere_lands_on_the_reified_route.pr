@@ -1,0 +1,27 @@
+effect Counter
+  get() : Int
+  bump() : Unit
+
+fn twice() : Int ! {Counter} =
+  bump()
+  get() * 2
+
+fn counted() : Int =
+  let run =
+    handle twice() with
+      get() resume k => \(s) -> k(s)(s)
+      bump() resume k => \(s) -> k(())(s + 1)
+      return r => \(_s) -> r
+  run(0)
+
+fn add_get(total) : Int ! {Counter} =
+  bump()
+  total + get()
+
+fn main() =
+  let total = counted()
+  let more =
+    handle add_get(total) with
+      get() resume k => k(7)
+      bump() resume k => k(())
+  println(more)

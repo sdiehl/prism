@@ -1,0 +1,17 @@
+effect Gen
+  gen() : Int
+
+type Box(a) = Box(a)
+
+fn stored() : Box(() -> Int ! {Gen}) = Box(\() -> gen() + gen())
+
+fn force(b : Box(() -> Int ! {Gen})) : Int ! {Gen} =
+  match b of
+    Box(f) => f()
+
+fn main() =
+  let total =
+    handle force(stored()) with
+      gen() resume k => k(3)
+      return r => r
+  println(total)

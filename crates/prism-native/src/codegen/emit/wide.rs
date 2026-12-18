@@ -426,7 +426,7 @@ impl<I: Isa> Cg<'_, I> {
                 }
                 Step::Load(buf, at) => {
                     let args = [regs[buf].clone(), self.untag(&regs[at])];
-                    self.used_rt.insert(rt::TBUF_READ_PAIR.into(), args.len());
+                    self.used_rt.insert(rt::TBUF_READ_PAIR.into());
                     let addr = self.dst(|i, b, d| i.call(b, d, rt::TBUF_READ_PAIR, &args));
                     let base = self.dst(|i, b, d| i.inttoptr(b, d, &addr));
                     // Both words borrow the checked slice until the buffer drop.
@@ -444,7 +444,7 @@ impl<I: Isa> Cg<'_, I> {
                         regs[lo].clone(),
                         regs[hi].clone(),
                     ];
-                    self.used_rt.insert(rt::TBUF_WRITE_PAIR.into(), args.len());
+                    self.used_rt.insert(rt::TBUF_WRITE_PAIR.into());
                     regs.push(self.dst(|i, b, d| i.call(b, d, rt::TBUF_WRITE_PAIR, &args)));
                     self.rc_dec(&regs[buf]);
                     self.rc_dec(&regs[at]);

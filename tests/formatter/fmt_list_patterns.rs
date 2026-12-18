@@ -14,7 +14,11 @@ fn formatted(src: &str) -> String {
 
 fn arms(pats: &[&str]) -> String {
     use std::fmt::Write;
-    let mut src = String::from("fn f(v) =\n  match v of\n");
+    let mut src = String::from(
+        r"fn f(v) =
+  match v of
+",
+    );
     for (i, p) in pats.iter().enumerate() {
         let _ = writeln!(src, "    {p} => {i}");
     }

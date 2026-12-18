@@ -1,0 +1,21 @@
+effect Pick
+  pick(String, String) : Int
+
+class Blank(a)
+  blank : (a, a) -> Int
+
+instance blankString : Blank(String)
+  fn blank(_, _) = 7
+
+fn third(_, _, x) = x
+
+fn main() =
+  let f = \(_, _) -> "none"
+  println(f([1, 2, 3], show(12)))
+  println(third(show(34), [1], 5))
+  println(blank(show(56), "r"))
+  let r =
+    handle pick(show(1), show(2)) + 1 with
+      pick(_, _) resume k => k(40)
+      return v => v
+  println(r)

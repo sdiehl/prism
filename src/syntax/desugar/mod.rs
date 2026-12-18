@@ -59,6 +59,7 @@ pub(super) type PatMap = BTreeMap<String, (usize, bool)>;
 pub(super) type FnSig = Vec<(String, Option<S<Expr>>)>;
 
 pub(super) struct Cx {
+    prelude_range: bool,
     pub(super) next: Fresh,
     pub(super) ctors: BTreeSet<String>,
     // Per constructor: arity and field names (empty when positional). Drives the
@@ -1129,6 +1130,12 @@ pub(crate) fn desugar_seeded(
         })
         .collect();
     let mut cx = Cx {
+        prelude_range: prog
+            .fns
+            .iter()
+            .rev()
+            .find(|d| d.name == names::SRANGE)
+            .is_some_and(|d| d.span.start < prog.prelude_end),
         next: Fresh::new(),
         ctors,
         ctor_shapes,
@@ -1320,6 +1327,7 @@ fn core_decl(d: Decl, cx: &mut Cx) -> Result<Decl<Core>, TypeError> {
 /// Fails on malformed sugar, reported as a type error.
 pub fn desugar_expr(e: &S<Expr>) -> Result<S<Expr<Core>>, TypeError> {
     let mut cx = Cx {
+        prelude_range: false,
         next: Fresh::new(),
         ctors: BTreeSet::new(),
         ctor_shapes: BTreeMap::new(),

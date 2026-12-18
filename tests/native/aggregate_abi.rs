@@ -60,36 +60,8 @@ fn main() =
   println(simd_iextract4(mix(x, y), 2))
 ";
 
-const PACKED: &str = r"
-fn main() =
-  let buf = ibuf_set(ibuf_new(4, 3i64), 1, 7i64)
-  let v = ibuf_load2(buf, 1)
-  let out = ibuf_store2(buf, 0, simd_iadd(v, v))
-  println(ibuf_get(out, 0))
-  println(ibuf_get(out, 1))
-  println(ibuf_get(buf, 0))
-";
-const CHECKED: &str = r"
-import Data.FlatArray (..)
-
-fn main() =
-  let xs = fa_set(fa_new(4, 2i64), 2, 9i64)
-  let v = fa_iload_unaligned(xs, 1)
-  let ys = fa_istore(xs, 0, v)
-  let zs = fa_istore_unaligned(ys, 1, fa_iload(ys, 0))
-  println(fa_get(xs, 1))
-  println(fa_get(ys, 1))
-  println(fa_get(zs, 1))
-  println(fa_get(zs, 2))
-  let f = fa_fstore(fa_new(2, 1.0), 0, simd_fsplat(7.5))
-  println(simd_fextract(fa_fload_unaligned(f, 0), 1))
-  println(succeeds(\() -> fa_iload(xs, 1)))
-  println(succeeds(\() -> fa_istore(xs, 1, v)))
-  println(succeeds(\() -> fa_iload_unaligned(xs, -1)))
-  println(succeeds(\() -> fa_fstore_unaligned(f, 1, simd_fsplat(1.0))))
-  println(succeeds(\() -> fa_fload(fa_new(0, 1.0), 0)))
-  println(succeeds(\() -> fa_istore_unaligned(xs, 3, v)))
-";
+const PACKED: &str = include_str!("../fixtures/programs/unformatted/aggregate_abi/packed.pr");
+const CHECKED: &str = include_str!("../fixtures/programs/unformatted/aggregate_abi/checked.pr");
 const OOB: &str = "buffer index out of bounds";
 const PACKED_BYTES: &str = r#"
 fn main() =

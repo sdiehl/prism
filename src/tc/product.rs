@@ -295,13 +295,13 @@ pub struct CheckedView {
 /// narrow compiler transitions that own presentation-only facts.
 ///
 /// ```compile_fail
-/// fn corrupt(checked: &mut prism::types::Checked) {
+/// fn corrupt(checked: &mut prism_compiler::types::Checked) {
 ///     checked.decls.clear();
 /// }
 /// ```
 ///
 /// ```compile_fail
-/// use prism::types::{Checked, CheckedView};
+/// use prism_compiler::types::{Checked, CheckedView};
 ///
 /// fn forge(view: CheckedView) -> Checked {
 ///     Checked { view }
@@ -371,7 +371,7 @@ impl Checked {
         self.view.facts.adopt_tooltips(tooltips.view.facts);
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-hooks"))]
     pub(crate) fn replace_node_facts_for_test(&mut self, facts: NodeFacts) {
         self.view.facts = facts;
     }

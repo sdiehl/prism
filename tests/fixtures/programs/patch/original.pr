@@ -1,0 +1,2 @@
+-- | Increment a number.
+pub fn inc(x : Int) : Int = x + 1

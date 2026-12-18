@@ -317,7 +317,11 @@ fn shared_subexpression_is_one_entry() {
 // central invariant.
 #[test]
 fn stdlib_corpus_roundtrips() {
-    let src = prism::with_prelude("import Replay (..)\nimport Concurrent (..)\n");
+    let src = prism::with_prelude(
+        r"import Replay (..)
+import Concurrent (..)
+",
+    );
     let (core, hashes, metas) = prism::driver::store_def_inputs(&src).expect("front end");
     assert!(core.fns.len() > 50, "corpus should be substantial");
 

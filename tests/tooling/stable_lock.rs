@@ -13,60 +13,15 @@ use prism::Root;
 
 // A three-rung additive family, every route `auto`. Purely additive so `auto`
 // derives both directions of every edge.
-const BASE: &str = r#"
-import Wire (..)
-
-stable Save {
-  V1 = { hero: String, depth: Int },
-  V2 = { ..V1, fog: Int = 30 },
-  V3 = { ..V2, mist: Int = 5 },
-  migrations {
-    V1 -> V2 = auto
-    V2 -> V3 = auto
-    V1 -> V3 = auto
-  }
-}
-
-fn main() = println("ok")
-"#;
+const BASE: &str = include_str!("../fixtures/programs/unformatted/stable_lock/base.pr");
 
 // The same family with the `V1 -> V2` upgrade default changed. The default rides
 // in the upgrade hash, so this moves the `V1 -> V2` edge and the `V1 -> V3` route.
-const DRIFT: &str = r#"
-import Wire (..)
-
-stable Save {
-  V1 = { hero: String, depth: Int },
-  V2 = { ..V1, fog: Int = 99 },
-  V3 = { ..V2, mist: Int = 5 },
-  migrations {
-    V1 -> V2 = auto
-    V2 -> V3 = auto
-    V1 -> V3 = auto
-  }
-}
-
-fn main() = println("ok")
-"#;
+const DRIFT: &str = include_str!("../fixtures/programs/unformatted/stable_lock/drift.pr");
 
 // The same family with only the `V2 -> V3` upgrade default changed. This moves the
 // `V2 -> V3` edge and the `V1 -> V3` route, but must leave `V1 -> V2` untouched.
-const UNRELATED: &str = r#"
-import Wire (..)
-
-stable Save {
-  V1 = { hero: String, depth: Int },
-  V2 = { ..V1, fog: Int = 30 },
-  V3 = { ..V2, mist: Int = 7 },
-  migrations {
-    V1 -> V2 = auto
-    V2 -> V3 = auto
-    V1 -> V3 = auto
-  }
-}
-
-fn main() = println("ok")
-"#;
+const UNRELATED: &str = include_str!("../fixtures/programs/unformatted/stable_lock/unrelated.pr");
 
 fn roots() -> Vec<Root> {
     vec![Root::Embedded(prism::stdlib::STDLIB)]
@@ -174,16 +129,7 @@ fn drift_is_scoped_to_crossing_edges() {
 // manifest and is never checked, exactly as an unfrozen rung is not checked.
 #[test]
 fn family_without_migrations_is_not_locked() {
-    const NO_TABLE: &str = r#"
-import Wire (..)
-
-stable Save {
-  V1 = { hero: String, depth: Int },
-  V2 = { ..V1, fog: Int = 30 }
-}
-
-fn main() = println("ok")
-"#;
+    const NO_TABLE: &str = include_str!("../fixtures/programs/unformatted/stable_lock/no_table.pr");
     assert!(
         derive(NO_TABLE).is_empty(),
         "a family with no migrations table is not locked"

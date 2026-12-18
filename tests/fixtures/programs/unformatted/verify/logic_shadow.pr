@@ -1,0 +1,4 @@
+logic fn nonneg(x: Int): Bool = x >= 0
+fn f(nonneg: Int): Int
+  requires nonneg(nonneg)
+  = nonneg

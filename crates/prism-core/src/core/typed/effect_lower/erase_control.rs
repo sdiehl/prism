@@ -25,11 +25,12 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::iter;
 
 use crate::core::effect_abi::{DONE_TAG, MORE_TAG, SDONE, SMORE, STEP};
-use crate::core::CoreOp;
+use crate::core::{CoreOp, OpGrades};
 use crate::types::ty::EffRow;
 use crate::types::Type;
 use prism_common::fresh::Fresh;
 use prism_common::sym::Sym;
+use prism_syntax::ast::Grade;
 use prism_syntax::names::{self, FOREVER, REPEAT_WHILE};
 
 use super::super::specialize_support::free_comp_vars;
@@ -328,8 +329,12 @@ pub(crate) struct Erased {
 
 /// Rewrite recognized `break`/`continue`/`return` control handlers to direct
 /// control flow, leaving unmatched handlers for the general lowering.
-pub(crate) fn erase_control(fns: &[TypedCoreFn], plan: &EffectPlan) -> Erased {
+pub(crate) fn erase_control(fns: &[TypedCoreFn], plan: &EffectPlan, grades: &OpGrades) -> Erased {
     let mut eraser = Eraser {
+        abandoning: grades
+            .iter()
+            .filter_map(|(op, g)| (*g == Grade::Never).then_some(*op))
+            .collect(),
         fresh: ControlFresh::new(),
         generated: Vec::new(),
         used_step: false,
@@ -364,6 +369,7 @@ pub(crate) fn erase_control(fns: &[TypedCoreFn], plan: &EffectPlan) -> Erased {
 }
 
 struct Eraser<'a> {
+    abandoning: BTreeSet<Sym>,
     fresh: ControlFresh,
     generated: Vec<TypedCoreFn>,
     used_step: bool,
@@ -449,6 +455,9 @@ impl Eraser<'_> {
 
     fn erase_on_core_stack(&mut self, c: &TypedComp, env: &mut TypeEnv) -> TypedComp {
         if let Some(body) = match_return(c) {
+            if let Some(result) = self.promote_block(body, env, true) {
+                return result;
+            }
             if !self.has_foreign_effect(body) {
                 let mark = self.generated.len();
                 let result = comp_result_type(c);
@@ -509,6 +518,13 @@ impl Eraser<'_> {
                 TypedComp::new(sig, TypedCompKind::Return(v2))
             }
             TypedCompKind::Bind(m, x, n) => {
+                // See the intact break handler before ordinary control erasure
+                // separates the driver from the local it updates.
+                if matches!(m.kind(), TypedCompKind::RefNew(_)) && contains_control_signal(n) {
+                    if let Some(result) = self.promote_block(c, env, false) {
+                        return result;
+                    }
+                }
                 let m2 = self.erase(m, env);
                 let m_changed = m2.sig() != m.sig();
                 let x2 = if m_changed {
@@ -520,7 +536,7 @@ impl Eraser<'_> {
                 let n2 = self.erase(n, env);
                 restore(env, x2.name(), shadowed);
                 if let TypedCompKind::RefNew(initial) = m2.kind() {
-                    if let Some(promoted) = self.promote(initial, x2.name(), &n2, env) {
+                    if let Some(promoted) = self.promote(initial, x2.name(), &n2, env, false) {
                         return promoted;
                     }
                 }
@@ -2063,6 +2079,7 @@ mod tests {
 
     fn test_eraser(plan: &EffectPlan) -> Eraser<'_> {
         Eraser {
+            abandoning: BTreeSet::new(),
             fresh: ControlFresh::new(),
             generated: Vec::new(),
             used_step: false,
@@ -2300,7 +2317,7 @@ mod tests {
             .expect("row-polymorphic control input verifies");
 
         let plan = EffectPlan::analyze(input.functions());
-        let erased = erase_control(input.functions(), &plan);
+        let erased = erase_control(input.functions(), &plan, &OpGrades::new());
         let output = verify(UncheckedTypedCore::<Elaborated>::new(erased.fns), &env)
             .expect("control-erased output verifies");
         assert_eq!(output.erase(), input.erase());

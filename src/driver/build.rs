@@ -508,11 +508,7 @@ pub fn verify_backend_recomposition_on(
 /// # Errors
 /// Fails on front-end, lowering, backend, or store errors.
 #[cfg(feature = "native")]
-pub(crate) fn explain_downstream_queries(
-    src: &str,
-    roots: &[Root],
-    cfg: &Config,
-) -> Result<(), Error> {
+pub fn explain_downstream_queries(src: &str, roots: &[Root], cfg: &Config) -> Result<(), Error> {
     let cfg = cfg.with_store_transaction().map_err(Error::Io)?;
     explain_downstream_queries_transactional(src, roots, &cfg)
 }

@@ -23,19 +23,9 @@
 //! - [`eval`]: the interpreter, the differential oracle every backend matches.
 //! - Supporting durable and diagnostic types: [`error`], [`flags`], [`sym`],
 //!   [`names`], [`resolve::Root`], [`store`], [`lineage`], [`stdlib`].
-//!
-//! Modules kept private (`pub(crate)`) are implementation detail with no
-//! stability commitment: keyword tables (`kw`), the formatter internals
-//! (surfaced only as [`fn@format`]), the wired-in stdlib symbol table (`wired`),
-//! the verification passes (`verify`, driven through the CLI), and the doc
-//! generator (`docs`, surfaced only through its re-exports).
 
 #![allow(clippy::many_single_char_names)]
-// `redundant_pub_crate` (nursery) and the rustc `unreachable_pub` lint pull in
-// opposite directions for a `pub(crate)` item in a `pub(crate)` module, the
-// honest visibility for an item shared between sibling crate-internal modules
-// (the `tc` <-> `types` split). Keep the precise `pub(crate)` and silence the
-// nursery half of the conflict.
+// Private sibling modules use explicit crate visibility.
 #![allow(clippy::redundant_pub_crate)]
 
 // Link in the mimalloc symbols so the C runtime shim resolves mi_*; no Rust code
@@ -44,26 +34,14 @@
 extern crate libmimalloc_sys as _;
 
 #[cfg(feature = "native")]
-// Public intentionally: external compiler hackers can implement `codegen::Isa`
-// and reuse Prism's semantic Core-to-instruction lowering for experimental
-// out-of-tree backends.
-#[cfg(feature = "native")]
 pub use prism_native as codegen;
-// The CLI command bodies. Native-only: it drives clap parsing, project builds, the
-// package manager, and the interpreter, none of which exist in a wasm build.
-#[cfg(feature = "native")]
-pub mod cli;
 pub mod core;
 pub mod debug;
-// Internal: the doc generator is driven by the CLI and the mdbook preprocessor;
-// its intended surface is the crate-root re-exports below, not the module.
 pub(crate) mod docs;
 pub mod driver;
 pub use prism_syntax::error;
 pub mod eval;
 pub use prism_core::flags;
-// Internal: the intended surface is the crate-root re-exports (`format`,
-// `format_check`, `format_wire_accept`), not the module's helpers.
 pub use prism_syntax::fmt;
 pub mod hir;
 // The code index: the whole-codebase artifact a program viewer reads. A
@@ -77,15 +55,6 @@ pub mod lineage;
 pub use prism_syntax::names;
 pub use prism_syntax::parse;
 pub mod patch;
-// The package manager and project manifests need a filesystem, so neither exists
-// in a wasm build. They sit behind `project` rather than `native` so a tool can
-// resolve a project's search path without linking the backend.
-#[cfg(feature = "project")]
-pub mod pkg;
-#[cfg(feature = "project")]
-pub mod project;
-#[cfg(feature = "native")]
-pub mod repl;
 pub mod resolve;
 pub mod scheme_canon;
 pub use scheme_canon::{canonical_scheme, SCHEME_CANON_CONTRACT};
@@ -98,18 +67,9 @@ pub use prism_common::record::RecordError;
 pub use prism_common::sym;
 pub mod syntax;
 pub(crate) mod tc;
-// `prism test` discovery and the harness runner. Native-only: it drives the CLI,
-// the project loader, and the interpreter, none of which exist in a wasm build.
-#[cfg(feature = "native")]
-pub mod testing;
-#[path = "types.rs"]
 pub mod types;
 
-// Internal: `prism verify` is driven through the CLI; the module exposes no
-// public items, so it is not a library surface.
 pub(crate) mod verify;
-#[cfg(feature = "wasm")]
-pub mod wasm;
 // Internal: the compiler's wired-in stdlib symbol table, not a library surface.
 pub(crate) mod wired;
 
@@ -120,9 +80,10 @@ pub use prism_common::{ASCII_PRINTABLE_HI, ASCII_PRINTABLE_LO};
 
 pub use core::{CorePass, EffectStrategy, OptLevel, PassSpec, PipelineError};
 pub use docs::{
-    accept, preprocess_book, project_expect_files, project_pages, stdlib_expect_files,
-    stdlib_modules, stdlib_pages, DocPage, ExpectFile, ExpectReport, Generated, ModuleSource,
-    Report, TypeSpan, TypeSpans, TYPESPANS_FORMAT,
+    accept, extract::PRAGMA_MARKER, preprocess_book, project_expect_files, project_pages,
+    project_pages_with_description, stdlib_expect_files, stdlib_modules, stdlib_pages, DocPage,
+    ExpectFile, ExpectReport, Generated, ModuleSource, Report, TypeSpan, TypeSpans, PROJECT_BLURB,
+    TYPESPANS_FORMAT,
 };
 pub use driver::{
     analyze, apply_semantic_patch, check, check_allow_holes_on_in, check_at, check_modules_on,
@@ -151,8 +112,8 @@ pub use driver::{
 };
 #[cfg(feature = "native")]
 pub use driver::{
-    attest_on, build, build_at, build_on, build_on_report, emit_ir,
-    verify_backend_recomposition_on, NativeBuildReport, NativeCacheStatus,
+    build, build_at, build_on, build_on_report, emit_ir, verify_backend_recomposition_on,
+    NativeBuildReport, NativeCacheStatus,
 };
 #[cfg(feature = "mlir")]
 pub use driver::{build_mlir, build_mlir_at, build_mlir_on};
@@ -163,8 +124,6 @@ pub use error::{
 pub use flags::{DynFlags, WarnDupes};
 pub use lineage::provenance::{Observation, ObservationTrace, OBSERVATION_TRACE_FORMAT};
 pub use prism_syntax::fmt::{format, format_check};
-#[cfg(feature = "project")]
-pub use project::{search_path, SearchPath};
 pub use resolve::{
     default_roots, project_roots, project_roots_with_packages_and_std, project_roots_with_std,
     resolve_modules_seeing, Occurrence, Root,
@@ -172,3 +131,6 @@ pub use resolve::{
 pub use stable::wire_fmt::format_wire_accept;
 pub use sym::Sym;
 pub use types::{show_effects, TypecheckSeed, TypecheckSeedError};
+
+pub const TARGET: &str = env!("PRISM_TARGET");
+pub use verify::run::{run_with, VerifyOptions, VerifyReport};

@@ -1,0 +1,32 @@
+type Wide = Wide(List(Int), List(Int))
+
+type Narrow = Narrow(List(Int))
+
+fn swap(w : Wide) : Wide =
+  match w of
+    Wide(xs, ys) => Wide(ys, xs)
+
+fn shrink(w : Wide) : Narrow =
+  match w of
+    Wide(xs, _) => Narrow(xs)
+
+fn first_sum(w : Wide) : Int =
+  match w of
+    Wide(xs, _) => sum(xs)
+
+fn bump(xs : List(Int)) : List(Int) =
+  match xs of
+    [] => Nil
+    x :: rest => Cons(x + 1, bump(rest))
+
+fn exercise(w : Wide) =
+  let swapped = swap(w)
+  println(first_sum(w))
+  println(first_sum(swapped))
+  match shrink(swap(swapped)) of
+    Narrow(xs) =>
+      println(sum(bump(xs)))
+      println(sum(xs))
+      println(sum(bump(xs)))
+
+fn main() = exercise(Wide([1, 2], [10, 20]))

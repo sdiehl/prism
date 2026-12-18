@@ -131,7 +131,11 @@ fn why_recompiled_uses_persisted_module_decisions() {
     let store = env::temp_dir().join(format!("prism-why-recompiled-{}", process::id()));
     let source = env::temp_dir().join(format!("prism-why-recompiled-{}.pr", process::id()));
     let _ = fs::remove_dir_all(&store);
-    fs::write(&source, "fn main() : Int = 42\n").unwrap();
+    fs::write(
+        &source,
+        include_str!("../fixtures/programs/shared/main_answer.pr"),
+    )
+    .unwrap();
     let first = prism()
         .args(["lineage", "why-recompiled", source.to_str().unwrap()])
         .env("PRISM_STORE_PATH", &store)
@@ -269,7 +273,11 @@ entry = "src/main.pr"
 "#,
     )
     .unwrap();
-    fs::write(dir.join("src").join("main.pr"), "fn main() = ()\n").unwrap();
+    fs::write(
+        dir.join("src").join("main.pr"),
+        include_str!("../fixtures/programs/shared/unit_main.pr"),
+    )
+    .unwrap();
 
     let out = prism()
         .arg("check")
@@ -364,7 +372,11 @@ fn check_explicit_file_checks_that_file_without_project() {
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir).unwrap();
     let file = dir.join("oneoff.pr");
-    fs::write(&file, "fn main() = ()\n").unwrap();
+    fs::write(
+        &file,
+        include_str!("../fixtures/programs/shared/unit_main.pr"),
+    )
+    .unwrap();
 
     let out = prism()
         .arg("check")
@@ -494,20 +506,7 @@ entry = "src/main.pr"
 "#,
     )
     .unwrap();
-    let program = r"effect Timer
-  sleep(Int) : Unit
-
-fn nap(d : Int) : Int ! {Timer} =
-  sleep(d)
-  d * 2
-
-fn main() =
-  let r =
-    handle nap(21) with
-      sleep(_d) resume k => k(())
-      return r => r
-  println(r)
-";
+    let program = include_str!("../fixtures/programs/project/project_effect_op_sharing_a_stdlib_op_name_builds_and_agrees.pr");
     fs::write(dir.join("src").join("main.pr"), program).unwrap();
 
     let project = load_project(&dir).expect("manifest loads");

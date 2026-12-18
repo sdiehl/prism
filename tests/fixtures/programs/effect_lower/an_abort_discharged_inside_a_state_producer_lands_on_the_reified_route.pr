@@ -1,0 +1,30 @@
+effect Raise
+  raise(Int) : Int
+
+effect Tick
+  tick(Unit) : Int
+
+fn total(n) : Int ! {Raise, Tick} =
+  let a = tick(())
+  let b =
+    if n == 0 then
+      raise(a)
+    else
+      n * tick(())
+  a + b
+
+fn recover(n) : Int ! {Tick} =
+  handle total(n) with
+    never raise(c) => 0 - c
+    return r => r
+
+fn run_one(n) =
+  let f =
+    handle recover(n) with
+      tick(u) resume k => \(s) -> k(s)(s + 1)
+      return r => \(_s) -> r
+  f(1)
+
+fn main() =
+  println(run_one(0))
+  println(run_one(3))

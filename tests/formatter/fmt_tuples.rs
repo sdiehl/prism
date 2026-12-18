@@ -18,7 +18,11 @@ fn formatted(src: &str) -> String {
 #[test]
 fn a_one_element_tuple_keeps_its_comma_in_every_position() {
     let out = formatted(
-        "fn one(v : (Int,)) : (Int,) =\n  match v of\n    (x,) => (x,)\nfn main() = println(one((1,)))\n",
+        r"fn one(v : (Int,)) : (Int,) =
+  match v of
+    (x,) => (x,)
+fn main() = println(one((1,)))
+",
     );
     for spelling in ["(Int,)", "(x,)", "(1,)"] {
         assert!(
@@ -39,7 +43,9 @@ fn a_one_element_tuple_keeps_its_comma_in_every_position() {
 fn a_broken_one_element_tuple_keeps_its_comma() {
     let wide = "a_rather_long_identifier_name + another_long_identifier_name + a_third_one_here";
     let out = formatted(&format!(
-        "fn wide(a_rather_long_identifier_name, another_long_identifier_name, a_third_one_here) =\n  ({wide},)\n"
+        r"fn wide(a_rather_long_identifier_name, another_long_identifier_name, a_third_one_here) =
+  ({wide},)
+"
     ));
     let sole_element_line = out
         .lines()

@@ -1,0 +1,48 @@
+[package]
+name = "prism-cli"
+version.workspace = true
+authors.workspace = true
+categories = ["compilers"]
+edition.workspace = true
+keywords = ["compiler", "cbpv", "effects", "llvm", "mlir"]
+license.workspace = true
+readme = "../../README.md"
+repository.workspace = true
+description = "Prism command line, projects, package manager and interactive shell"
+
+[lints]
+workspace = true
+
+[dependencies]
+anstyle = { version = "1", optional = true }
+blake3 = "1"
+clap = { version = "4", features = ["derive"], optional = true }
+glob = { version = "0.3", optional = true }
+marginalia = { version = "0.4.0", optional = true }
+prism-common = { path = "../prism-common" }
+prism-compiler = { path = "../prism-compiler", default-features = false }
+prism-core = { path = "../prism-core", features = ["native"] }
+rustyline = { version = "18.0", optional = true }
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["unbounded_depth"] }
+toml = "1"
+
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1", features = ["fs"] }
+
+[dev-dependencies]
+indoc = "2"
+prism-compiler = { path = "../prism-compiler", default-features = false, features = ["test-hooks"] }
+
+[features]
+default = ["native"]
+native = [
+  "prism-compiler/native",
+  "dep:anstyle",
+  "dep:clap",
+  "dep:glob",
+  "dep:marginalia",
+  "dep:rustyline",
+]
+mlir = ["native", "prism-compiler/mlir"]
+mimalloc = ["prism-compiler/mimalloc"]

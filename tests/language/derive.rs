@@ -50,15 +50,7 @@ fn native_out(tag: &str, src: &str) -> String {
     String::from_utf8_lossy(&out.stdout).into_owned()
 }
 
-const HASH_SRC: &str = r"
-type Color = Red | Green | Blue deriving (Eq, Hash)
-type Point = P { x: Int, y: Int } deriving (Eq, Hash)
-fn main() =
-  println(hash(P { x = 1, y = 2 }))
-  println(hash(P { x = 1, y = 2 }))
-  println(hash(P { x = 1, y = 3 }))
-  println(hash(Green))
-";
+const HASH_SRC: &str = include_str!("../fixtures/programs/unformatted/derive/hash_src.pr");
 
 #[test]
 fn hash_is_structural_and_hex() {
@@ -128,7 +120,9 @@ fn main() =
 "#;
     let printed = run(src);
     let all = prism::shape_digests_of(&prism::with_prelude(
-        "type T = T(Int, String)\nfn main() = println(\"ok\")\n",
+        r#"type T = T(Int, String)
+fn main() = println("ok")
+"#,
     ))
     .expect("shape digests");
     assert_eq!(printed.trim(), &all["T"][..16]);
@@ -155,53 +149,20 @@ fn main() = println("x")
 // The derived `Serialize` roundtrips end to end over the real wire library: a sum
 // tags each constructor, and decode peels the tag and reads the fields in order,
 // bottoming out in the library's primitive `Serialize(Int)` instance.
-const SER_SRC: &str = r"
-import Wire (..)
-
-type Shape = Circle(Int) | Rect(Int, Int) deriving (Show, Serialize)
-
-fn roundtrip(x : Shape) : Shape =
-  match decode(encode(x)) of
-    (v, _rest) => v
-
-fn body() =
-  println(show(roundtrip(Circle(7))))
-  println(show(roundtrip(Rect(3, 4))))
-
-fn main() = default(body, ())
-";
+const SER_SRC: &str = include_str!("../fixtures/programs/unformatted/derive/ser_src.pr");
 
 #[test]
 fn serialize_roundtrips_a_sum() {
     assert_eq!(run(SER_SRC), "Circle(7)\nRect(3, 4)\n");
 }
 
-const ARB_SRC: &str = r"
-import Test (..)
-import Quickcheck (..)
-
-type Tree = Leaf | Node(Tree, Int, Tree) deriving (Show, Arbitrary)
-
-fn one(seed : U64) : Tree = gen_at(arb_gen(), seed, 4)
-
-fn main() =
-  println(show(one(7u64)))
-  println(show(one(99u64)))
-  println(show(one(7u64)))
-";
+const ARB_SRC: &str = include_str!("../fixtures/programs/unformatted/derive/arb_src.pr");
 
 #[test]
 fn arbitrary_nested_fields_stop_at_zero_size() {
-    let source = r"
-import Test (..)
-import Quickcheck (..)
-type Entry = Entry(String) deriving (Show, Arbitrary)
-type Section = Section(Entry) deriving (Show, Arbitrary)
-fn sample(n) : Section = gen_at(arb_gen(), 42u64, n)
-fn main() =
-  println(show(sample(1)))
-  println(show(sample(0)))
-";
+    let source = include_str!(
+        "../fixtures/programs/unformatted/derive/arbitrary_nested_fields_stop_at_zero_size.pr"
+    );
     let expected = "Section(Entry(\"\"))\n".repeat(2);
     assert_eq!(run(source), expected);
     assert_eq!(native_out("nested", source), expected);
@@ -227,24 +188,7 @@ fn arbitrary_native_matches_interpreter() {
 // one shape from being interchanged, and no derived method can ever reach a value
 // of it. The derived context therefore omits it, so branding at a type with no
 // `Show` or `Eq` instance of its own still compiles and runs.
-const PHANTOM_SRC: &str = r#"
-type Draft = Draft
-type Final = Final
-
-type Doc(phase) = D { text : String, revision : Int } deriving (Eq, Show)
-
-fn drafted(t : String) : Doc(Draft) = D { text = t, revision = 0 }
-
-fn published(d : Doc(Draft)) : Doc(Final) =
-  D { text = d.text, revision = d.revision + 1 }
-
-fn main() =
-  let d = drafted("hi")
-  println(show(d))
-  println(show(published(d)))
-  println(show(d == drafted("hi")))
-  println(show(d == drafted("bye")))
-"#;
+const PHANTOM_SRC: &str = include_str!("../fixtures/programs/unformatted/derive/phantom_src.pr");
 
 #[test]
 fn a_phantom_parameter_needs_no_instance() {
@@ -278,23 +222,7 @@ fn main() = println(show(bagged()))
 // carries a brand no field mentions, and a lens shows and compares nothing, so
 // neither the lenses nor the derived `Show` demands anything of a brand type that
 // has no instances at all.
-const LENS_SRC: &str = r"
-import Data.Optic (..)
-
-type Point = Point { x: Int, y: Int } deriving (Lens, Show)
-
-type Metric = Metric
-
-type Tagged(brand) = Tagged { count: Int } deriving (Lens, Show)
-
-fn hits() : Tagged(Metric) = Tagged { count = 1 }
-
-fn main() =
-  let p = Point { x = 1, y = 2 }
-  println(show(view(point_x, p)))
-  println(show(lens_set(point_y, p, 9)))
-  println(show(over(tagged_count, \(n) -> n + 1, hits())))
-";
+const LENS_SRC: &str = include_str!("../fixtures/programs/unformatted/derive/lens_src.pr");
 
 #[test]
 fn field_lenses_are_type_qualified_and_brand_free() {
@@ -352,7 +280,7 @@ fn main() = println(1)
 fn lens_rejects_two_records_claiming_one_accessor() {
     let both = |first: &str, second: &str| {
         check_diag(&format!(
-            "type {first} = {first} {{ x: Int }} deriving (Lens)
+            r"type {first} = {first} {{ x: Int }} deriving (Lens)
 type {second} = {second} {{ x: Int }} deriving (Lens)
 fn main() = println(1)
 "
@@ -399,9 +327,19 @@ fn lens_rejects_accessor_that_shadows_a_function() {
         let func = "fn x_of(r) = 0";
         let ty = "type Point = Point { x: Int } deriving (Lens)";
         let src = if fn_first {
-            format!("{func}\n{ty}\nfn main() = println(1)\n")
+            format!(
+                r"{func}
+{ty}
+fn main() = println(1)
+"
+            )
         } else {
-            format!("{ty}\n{func}\nfn main() = println(1)\n")
+            format!(
+                r"{ty}
+{func}
+fn main() = println(1)
+"
+            )
         };
         check_diag(&src)
     };
@@ -425,7 +363,10 @@ fn lens_rejects_accessor_that_shadows_a_function() {
 // here rather than only through a derived instance.
 #[test]
 fn blake3_builtin_known_vectors() {
-    let src = "fn main() =\n  println(blake3(\"\"))\n  println(blake3(\"abc\"))\n";
+    let src = r#"fn main() =
+  println(blake3(""))
+  println(blake3("abc"))
+"#;
     let out = run(src);
     assert_eq!(
         out,

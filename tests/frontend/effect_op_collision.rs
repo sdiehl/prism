@@ -18,19 +18,13 @@ use crate::support::prism;
 const DUPLICATE_OP: &str = "E6007";
 
 // Two effects, one operation name, in a single source.
-const COLLIDING: &str = indoc! {"
-    effect Ping
-      beep(Int) : Unit
-
-    effect Pong
-      beep(Int) : Unit
-
-    fn main() = println(1)
-"};
+const COLLIDING: &str = include_str!("../fixtures/programs/effect_op_collision/colliding.pr");
 
 // A library module carrying the same collision, imported by a root that never
 // mentions the operation: the modular checker sees the module on its own.
-const MODULE_ROOT: &str = "import Beeper\nfn main() = println(1)\n";
+const MODULE_ROOT: &str = r"import Beeper
+fn main() = println(1)
+";
 
 fn module_roots() -> Vec<Root> {
     vec![Root::source_bundle(

@@ -1,0 +1,3 @@
+import Util
+
+fn main() : Unit = println(show_int(Util.twice(2)))

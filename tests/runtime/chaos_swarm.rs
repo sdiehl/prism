@@ -17,7 +17,12 @@ fn kernel() -> String {
 }
 
 fn run(main: &str) -> String {
-    let full = prism::with_prelude(&format!("{}\n{main}\n", kernel()));
+    let full = prism::with_prelude(&format!(
+        r"{}
+{main}
+",
+        kernel()
+    ));
     prism::interpret(&full)
         .expect("chaos_swarm interprets cleanly")
         .term

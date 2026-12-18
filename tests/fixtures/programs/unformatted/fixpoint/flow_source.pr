@@ -1,0 +1,13 @@
+fn main() = println(show(flow_entry(3)))
+
+fn flow_entry(n : Int) : Int = flow_even(n) + flow_shared(n)
+
+fn flow_even(n : Int) : Int = if n <= 0 then 0 else flow_odd(n - 1)
+
+fn flow_odd(n : Int) : Int = if n <= 0 then 1 else flow_even(n - 1) + flow_shared(n)
+
+fn flow_shared(n : Int) : Int = n * 2
+
+fn flow_orphan(n : Int) : Int = flow_shared(n) + flow_lonely(n)
+
+fn flow_lonely(n : Int) : Int = n + 1

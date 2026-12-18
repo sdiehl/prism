@@ -1,0 +1,1 @@
+fn main() : Unit ! {IO} = println(show_int(read_int()))

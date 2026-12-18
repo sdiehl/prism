@@ -30,23 +30,12 @@ use crate::scratch::{store_cfg, TempDir};
 // `oc_` prefix keeps the names clear of any prelude definition. Every hash here
 // is taken over pre-optimizer elaborated Core, the store's one identity regime,
 // so the fixtures are unambiguous whatever the optimizer does.
-const P_BASE: &str = r"fn oc_leaf(n : Int) : Int = n + 1
-fn oc_mid(n : Int) : Int = oc_leaf(n) * 2
-fn oc_top(n : Int) : Int =
-  let m = oc_mid(n)
-  m + oc_leaf(n)
-fn main() = println(oc_top(3))
-";
+const P_BASE: &str = include_str!("../fixtures/programs/unformatted/store_oracle/p_base.pr");
 
 // Edit the leaf's body only: its hash moves, and so must every definition that
 // transitively depends on it (`oc_mid`, `oc_top`, `main`).
-const P_EDIT_LEAF: &str = r"fn oc_leaf(n : Int) : Int = n + 2
-fn oc_mid(n : Int) : Int = oc_leaf(n) * 2
-fn oc_top(n : Int) : Int =
-  let m = oc_mid(n)
-  m + oc_leaf(n)
-fn main() = println(oc_top(3))
-";
+const P_EDIT_LEAF: &str =
+    include_str!("../fixtures/programs/unformatted/store_oracle/p_edit_leaf.pr");
 
 // Edit `oc_mid` only: `oc_leaf` is upstream and must be untouched; the closure is
 // `{oc_mid, oc_top, main}`.
@@ -60,13 +49,8 @@ fn main() = println(oc_top(3))
 
 // A local-binder rename (`m` becomes `doubled`) with the identical structure:
 // alpha-normalization erases binder spelling, so no hash may move.
-const P_RENAME_LOCAL: &str = r"fn oc_leaf(n : Int) : Int = n + 1
-fn oc_mid(n : Int) : Int = oc_leaf(n) * 2
-fn oc_top(n : Int) : Int =
-  let doubled = oc_mid(n)
-  doubled + oc_leaf(n)
-fn main() = println(oc_top(3))
-";
+const P_RENAME_LOCAL: &str =
+    include_str!("../fixtures/programs/unformatted/store_oracle/p_rename_local.pr");
 
 // The Merkle closure of these edits, by unqualified definition name.
 const LEAF_CLOSURE: [&str; 4] = ["main", "oc_leaf", "oc_mid", "oc_top"];
@@ -500,8 +484,12 @@ fn store_commit_and_rehash_agree_for_optimizer_touched_programs() {
 // schema under it.
 #[test]
 fn namespace_root_separates_types_of_different_shape() {
-    let base = "pub type Token = Token(Int)\nfn main() = println(1)\n";
-    let other = "pub type Token = Token(String)\nfn main() = println(1)\n";
+    let base = r"pub type Token = Token(Int)
+fn main() = println(1)
+";
+    let other = r"pub type Token = Token(String)
+fn main() = println(1)
+";
     let roots = default_roots(Path::new("."));
     let a = prism::namespace_root(&with_prelude(base), &roots).expect("namespace root a");
     let b = prism::namespace_root(&with_prelude(other), &roots).expect("namespace root b");

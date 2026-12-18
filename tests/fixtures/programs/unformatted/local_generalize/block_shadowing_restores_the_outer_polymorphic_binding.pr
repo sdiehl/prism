@@ -1,0 +1,10 @@
+fn main() =
+  let ident = \(x) -> x
+  let a = ident(6)
+  let b = if ident(true) then
+    let ident = a + 1
+    let after = ident * 2
+    after
+  else
+    0
+  println(ident(b))

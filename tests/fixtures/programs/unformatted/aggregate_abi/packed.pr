@@ -1,0 +1,8 @@
+
+fn main() =
+  let buf = ibuf_set(ibuf_new(4, 3i64), 1, 7i64)
+  let v = ibuf_load2(buf, 1)
+  let out = ibuf_store2(buf, 0, simd_iadd(v, v))
+  println(ibuf_get(out, 0))
+  println(ibuf_get(out, 1))
+  println(ibuf_get(buf, 0))

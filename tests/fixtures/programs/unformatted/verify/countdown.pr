@@ -1,0 +1,4 @@
+total fn count(n: Int): Int
+  requires n >= 0
+  decreases n
+  = if n == 0 then 0 else count(n - 1)

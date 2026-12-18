@@ -1,0 +1,10 @@
+effect Counter
+  tick() : Int
+
+fn go() : Int ! {Counter} = tick()
+
+fn main() : Int =
+  handle go() with {
+    tck() resume k => k(1),
+    return r => r
+  }

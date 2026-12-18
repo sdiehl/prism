@@ -1,0 +1,12 @@
+
+import Test (..)
+import Quickcheck (..)
+
+type Tree = Leaf | Node(Tree, Int, Tree) deriving (Show, Arbitrary)
+
+fn one(seed : U64) : Tree = gen_at(arb_gen(), seed, 4)
+
+fn main() =
+  println(show(one(7u64)))
+  println(show(one(99u64)))
+  println(show(one(7u64)))

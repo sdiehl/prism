@@ -854,7 +854,7 @@ fn query_tc(seed: &TypecheckSeed) -> Tc<'_> {
 /// instantiation, skolemization, function variance, and effect-row matching.
 #[cfg(feature = "native")]
 #[must_use]
-pub(crate) fn type_subsumes(actual: &Type, expected: &Type) -> bool {
+pub fn type_subsumes(actual: &Type, expected: &Type) -> bool {
     if actual == expected {
         return true;
     }
@@ -868,7 +868,7 @@ pub(crate) fn type_subsumes(actual: &Type, expected: &Type) -> bool {
 /// matched. Returned domains carry the substitutions learned by that match.
 #[cfg(feature = "native")]
 #[must_use]
-pub(crate) fn application_params(function: &Type, expected: &Type) -> Option<Vec<Type>> {
+pub fn application_params(function: &Type, expected: &Type) -> Option<Vec<Type>> {
     let seed = TypecheckSeed::default();
     let mut tc = query_tc(&seed);
     let mut current = function.clone();

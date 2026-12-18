@@ -1,0 +1,9 @@
+
+opaque newtype Ticket = Secret(Int) deriving (Portable)
+fn read(x : Ticket) : Int = match x of
+  Secret(i) => i
+fn ship(f : (() -> Int) @ portable) =
+  println(1)
+  f()
+fn send(x : Ticket) = ship(\() -> read(x))
+fn main() = println(send(Secret(42)))

@@ -37,3 +37,43 @@ stable Order {
 ";
     assert_eq!(fmt(src), src);
 }
+
+#[test]
+fn preserves_public_stable_and_internal_comments() {
+    let src = r"pub type Color =
+  Red
+  -- keep constructor
+  | Blue
+
+pub effect Zero
+  -- keep operation
+  zero() : Int
+
+pub class Thing(a)
+  -- keep method
+  thing : (a) -> a
+
+pub stable Save {
+  V1 = { hero: String }
+}
+";
+    let formatted = fmt(src);
+    for needle in [
+        "-- keep constructor",
+        "-- keep operation",
+        "-- keep method",
+        "pub stable Save",
+    ] {
+        assert!(formatted.contains(needle), "{formatted}");
+    }
+}
+
+#[test]
+fn overflow_pattern_remains_a_float() {
+    let formatted = fmt(r"fn classify(n) =
+  match n of
+    1e999 => 1
+    _ => 0
+");
+    assert!(formatted.contains("1e999 =>"), "{formatted}");
+}

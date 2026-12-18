@@ -1,0 +1,2 @@
+fn inc(n) = n + 1
+fn main() = println(inc(3))

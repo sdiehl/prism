@@ -1,0 +1,13 @@
+effect Abort
+  never abort(Unit) : Int
+fn aborter(n) : Int ! {Abort} =
+  if n < 0 then abort(()) else n * 2
+fn main() =
+  println(handle aborter(5) with {
+    never abort(u) => 0,
+    return r => r
+  })
+  println(handle aborter(0 - 1) with {
+    never abort(u) => 999,
+    return r => r
+  })

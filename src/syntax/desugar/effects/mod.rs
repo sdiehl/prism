@@ -9,14 +9,14 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use marginalia::Span;
 
-use super::expand_interp;
 use super::orpat::expand_arms;
 use super::{call, evar, lam1, sp, wrap_param_pats, Cx};
+use super::{eint, expand_interp};
 use crate::error::{ErrKind, TypeError};
 use crate::names::{self, COMPOSE, RET, UNIT_ARG};
 use crate::syntax::ast::{
     Arm, BinOp, Core, Expr, HandlerArm, HandlerMode, Marker, Param, PathOp, PathStep, Pattern,
-    Qualifier, Sugar, SugarArm, Surface, S,
+    Qualifier, Sugar, SugarArm, Surface, Ty, S,
 };
 
 mod contracts;
@@ -517,6 +517,20 @@ fn rw_sugar(
                 has_break = has_break || b;
                 has_continue = has_continue || c;
             }
+            // Introducing a counter cell costs more interpreter work than
+            // Emit when there is no mutable state to promote with it.
+            if quals.is_empty()
+                && !has_continue
+                && env
+                    .values()
+                    .any(|binding| matches!(binding, Binding::Var(_)))
+                && cx.prelude_range
+                && !env.contains_key(names::SRANGE)
+            {
+                if let Some(range) = counted_loop(x, s, body, span, cx) {
+                    return rw(&range, env, cx);
+                }
+            }
             let inner = fold_quals(quals, (**body).clone(), span, cx);
             let inner = wrap_if(has_continue, names::CONTINUE_OP, inner, span);
             let run = call((**s).clone(), vec![sp(Expr::Unit, s.span)], s.span);
@@ -740,6 +754,64 @@ fn validate_probe_name(name: &str, span: Span) -> Result<(), TypeError> {
         return Ok(());
     }
     Err(ErrKind::InvalidProbeName.at(span))
+}
+
+// Nested Emit consumers can retain one continuation per iteration. Fuse
+// the prelude producer with its consumer before constructing those handlers.
+// Bounds run under Emit in the general translation, so only move expressions
+// that cannot emit. Evaluate each once, before binding the iteration variable.
+fn counted_loop(
+    x: &str,
+    seq: &S<Expr>,
+    body: &S<Expr>,
+    span: Span,
+    cx: &mut Cx,
+) -> Option<S<Expr>> {
+    fn plain(e: &S<Expr>) -> bool {
+        match &e.node {
+            Expr::Int(_) | Expr::Var(_) => true,
+            Expr::Bin(BinOp::Add | BinOp::Sub, a, b) => plain(a) && plain(b),
+            _ => false,
+        }
+    }
+    let Expr::Call(f, args) = &seq.node else {
+        return None;
+    };
+    let [lo, hi] = args.as_slice() else {
+        return None;
+    };
+    if !matches!(&f.node, Expr::Var(n) if n == names::SRANGE) || !plain(lo) || !plain(hi) {
+        return None;
+    }
+    let fresh = cx.next.bump();
+    let index = format!("index@{fresh}");
+    let limit = format!("limit@{fresh}");
+    let read = || Box::new(evar(&index, span));
+    let bound = |e: &S<Expr>| Box::new(sp(Expr::Ann(Box::new(e.clone()), Ty::Int), e.span));
+    let cond = sp(
+        Expr::Bin(BinOp::Lt, read(), Box::new(evar(&limit, span))),
+        span,
+    );
+    let next = sp(Expr::Bin(BinOp::Add, read(), Box::new(eint(1, span))), span);
+    let step = sp(
+        Expr::Sugar(Sugar::Assign(index.clone(), Box::new(next))),
+        span,
+    );
+    let action = sp(Expr::Ann(Box::new(body.clone()), Ty::Unit), body.span);
+    let block = sp(
+        Expr::Let(UNIT_ARG.into(), Box::new(action), Box::new(step)),
+        span,
+    );
+    let iteration = sp(Expr::Let(x.into(), read(), Box::new(block)), span);
+    let driver = sp(
+        Expr::Sugar(Sugar::While(Some(Box::new(cond)), Box::new(iteration))),
+        span,
+    );
+    let loop_body = sp(Expr::Let(limit, bound(hi), Box::new(driver)), span);
+    Some(sp(
+        Expr::Sugar(Sugar::VarDecl(index, bound(lo), Box::new(loop_body))),
+        span,
+    ))
 }
 
 // `while cond do body` / `loop body` desugar to the tail-recursive prelude

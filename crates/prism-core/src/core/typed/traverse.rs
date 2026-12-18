@@ -644,7 +644,7 @@ pub(crate) fn count_free_comp_var_visits<T>(f: impl FnOnce() -> T) -> (T, usize)
 ///
 /// The default descent is the exhaustive node inventory for private typed
 /// passes. Implementors override only the nodes or witness leaves they change.
-/// Override `scoped_comp` for lexical shadowing and individual nodes for
+/// Override `scope_context` for lexical shadowing and individual nodes for
 /// extensions that depend on the rewritten right-hand side or scrutinee.
 pub(crate) trait Rewrite {
     type Ctx;
@@ -673,8 +673,18 @@ pub(crate) trait Rewrite {
         forward.clone()
     }
 
+    /// Rewrite declarations and their lexical references together.
+    /// Global callees, constructors and operation names are not locals.
+    fn local_name(&mut self, name: Sym, _cx: &Self::Ctx) -> Sym {
+        name
+    }
+
     fn binder(&mut self, binder: &TypedBinder, cx: &Self::Ctx) -> TypedBinder {
-        TypedBinder::new(binder.name, self.core_type(&binder.ty, cx))
+        TypedBinder {
+            name: self.local_name(binder.name, cx),
+            ty: self.core_type(&binder.ty, cx),
+            erasure: binder.erasure,
+        }
     }
 
     fn pattern(&mut self, pattern: &TypedPattern, cx: &Self::Ctx) -> TypedPattern {
@@ -710,18 +720,20 @@ pub(crate) trait Rewrite {
         self.descend_comp(comp, cx)
     }
 
-    /// The original binders are visible only in this child. Siblings use
-    /// the enclosing context, including the cleanup clause of a handler.
-    fn scoped_comp<'a>(
+    /// Derive one child context for the declarations and their uses.
+    /// RHSs, scrutinees, cleanup clauses and sibling arms keep the parent.
+    /// A context-neutral policy needs no clone or allocation.
+    fn scope_context<'a>(
         &mut self,
-        body: &TypedComp,
-        cx: &Self::Ctx,
+        _cx: &Self::Ctx,
         _binders: impl Iterator<Item = &'a TypedBinder>,
-    ) -> TypedComp {
-        self.comp(body, cx)
+    ) -> Option<Self::Ctx> {
+        None
     }
 
     fn function(&mut self, function: &TypedCoreFn, cx: &Self::Ctx) -> TypedCoreFn {
+        let inner = self.scope_context(cx, function.params.iter());
+        let cx = inner.as_ref().unwrap_or(cx);
         TypedCoreFn::new(
             function.name,
             function
@@ -774,7 +786,7 @@ pub(crate) trait Rewrite {
                 name,
                 instantiation,
             } => TypedValueKind::Var {
-                name: *name,
+                name: self.local_name(*name, cx),
                 instantiation: self.instantiations(instantiation, cx),
             },
             TypedValueKind::Int(value) => TypedValueKind::Int(*value),
@@ -839,19 +851,28 @@ pub(crate) trait Rewrite {
         work::rebuild();
         let kind = match &comp.kind {
             TypedCompKind::Return(value) => TypedCompKind::Return(self.value(value, cx)),
-            TypedCompKind::Bind(first, binder, rest) => TypedCompKind::Bind(
-                Box::new(self.comp(first, cx)),
-                self.binder(binder, cx),
-                Box::new(self.scoped_comp(rest, cx, std::iter::once(binder))),
-            ),
+            TypedCompKind::Bind(first, binder, rest) => {
+                let first = self.comp(first, cx);
+                let inner = self.scope_context(cx, std::iter::once(binder));
+                let cx = inner.as_ref().unwrap_or(cx);
+                TypedCompKind::Bind(
+                    Box::new(first),
+                    self.binder(binder, cx),
+                    Box::new(self.comp(rest, cx)),
+                )
+            }
             TypedCompKind::Force(value) => TypedCompKind::Force(self.value(value, cx)),
-            TypedCompKind::Lam(params, body) => TypedCompKind::Lam(
-                params
-                    .iter()
-                    .map(|binder| self.binder(binder, cx))
-                    .collect(),
-                Box::new(self.scoped_comp(body, cx, params.iter())),
-            ),
+            TypedCompKind::Lam(params, body) => {
+                let inner = self.scope_context(cx, params.iter());
+                let cx = inner.as_ref().unwrap_or(cx);
+                TypedCompKind::Lam(
+                    params
+                        .iter()
+                        .map(|binder| self.binder(binder, cx))
+                        .collect(),
+                    Box::new(self.comp(body, cx)),
+                )
+            }
             TypedCompKind::App {
                 callee,
                 instantiation,
@@ -886,10 +907,9 @@ pub(crate) trait Rewrite {
                 self.value(scrutinee, cx),
                 arms.iter()
                     .map(|(pattern, body)| {
-                        (
-                            self.pattern(pattern, cx),
-                            self.scoped_comp(body, cx, pattern_binders(pattern)),
-                        )
+                        let inner = self.scope_context(cx, pattern_binders(pattern));
+                        let cx = inner.as_ref().unwrap_or(cx);
+                        (self.pattern(pattern, cx), self.comp(body, cx))
                     })
                     .collect(),
             ),
@@ -915,42 +935,51 @@ pub(crate) trait Rewrite {
                 return_body,
                 finally_body,
                 ops,
-            } => TypedCompKind::Handle {
-                body: Box::new(self.comp(body, cx)),
-                return_binder: return_binder.as_ref().map(|binder| self.binder(binder, cx)),
-                return_body: return_body
+            } => {
+                let body = Box::new(self.comp(body, cx));
+                let finally_body = finally_body
                     .as_ref()
-                    .map(|body| Box::new(self.scoped_comp(body, cx, return_binder.iter()))),
-                finally_body: finally_body
-                    .as_ref()
-                    .map(|body| Box::new(self.comp(body, cx))),
-                ops: TypedHandler {
-                    arms: ops
-                        .arms
-                        .iter()
-                        .map(|arm| TypedHandleOp {
-                            name: arm.name,
-                            instantiation: self.instantiations(&arm.instantiation, cx),
-                            params: arm
-                                .params
-                                .iter()
-                                .map(|binder| self.binder(binder, cx))
-                                .collect(),
-                            resume: self.binder(&arm.resume, cx),
-                            body: self.scoped_comp(
-                                &arm.body,
-                                cx,
-                                arm.params.iter().chain([&arm.resume]),
-                            ),
-                        })
-                        .collect(),
-                    forwarded: ops
-                        .forwarded
-                        .iter()
-                        .map(|forward| self.forward(forward, cx))
-                        .collect(),
-                },
-            },
+                    .map(|body| Box::new(self.comp(body, cx)));
+                let ret = self.scope_context(cx, return_binder.iter());
+                let ret = ret.as_ref().unwrap_or(cx);
+                TypedCompKind::Handle {
+                    body,
+                    return_binder: return_binder
+                        .as_ref()
+                        .map(|binder| self.binder(binder, ret)),
+                    return_body: return_body
+                        .as_ref()
+                        .map(|body| Box::new(self.comp(body, ret))),
+                    finally_body,
+                    ops: TypedHandler {
+                        arms: ops
+                            .arms
+                            .iter()
+                            .map(|arm| {
+                                let inner =
+                                    self.scope_context(cx, arm.params.iter().chain([&arm.resume]));
+                                let cx = inner.as_ref().unwrap_or(cx);
+                                TypedHandleOp {
+                                    name: arm.name,
+                                    instantiation: self.instantiations(&arm.instantiation, cx),
+                                    params: arm
+                                        .params
+                                        .iter()
+                                        .map(|binder| self.binder(binder, cx))
+                                        .collect(),
+                                    resume: self.binder(&arm.resume, cx),
+                                    body: self.comp(&arm.body, cx),
+                                }
+                            })
+                            .collect(),
+                        forwarded: ops
+                            .forwarded
+                            .iter()
+                            .map(|forward| self.forward(forward, cx))
+                            .collect(),
+                    },
+                }
+            }
             TypedCompKind::Mask(effects, body) => {
                 TypedCompKind::Mask(effects.clone(), Box::new(self.comp(body, cx)))
             }
@@ -965,11 +994,16 @@ pub(crate) trait Rewrite {
             },
             TypedCompKind::Dup(value) => TypedCompKind::Dup(self.value(value, cx)),
             TypedCompKind::Drop(value) => TypedCompKind::Drop(self.value(value, cx)),
-            TypedCompKind::WithReuse { token, freed, body } => TypedCompKind::WithReuse {
-                token: self.binder(token, cx),
-                freed: self.value(freed, cx),
-                body: Box::new(self.scoped_comp(body, cx, std::iter::once(token))),
-            },
+            TypedCompKind::WithReuse { token, freed, body } => {
+                let freed = self.value(freed, cx);
+                let inner = self.scope_context(cx, std::iter::once(token));
+                let cx = inner.as_ref().unwrap_or(cx);
+                TypedCompKind::WithReuse {
+                    token: self.binder(token, cx),
+                    freed,
+                    body: Box::new(self.comp(body, cx)),
+                }
+            }
             TypedCompKind::Reuse(token, value) => {
                 TypedCompKind::Reuse(self.binder(token, cx), self.value(value, cx))
             }

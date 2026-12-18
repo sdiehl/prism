@@ -1,0 +1,20 @@
+type Color = Red | Green
+
+alias Ints = List(Int)
+
+effect Ask
+  ask() : Int
+
+class Pretty(a)
+  pretty : (a) -> String
+
+instance prettyColor : Pretty(Color)
+  fn pretty(c) = "c"
+
+pub let origin : Int = 0
+
+total fn ident(x: Int): Int = x
+
+fbip fn drop_it(c: Color): Unit = ()
+
+fn ask_twice(): Int ! {Ask} = ask() + ask()

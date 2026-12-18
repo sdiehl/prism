@@ -1,0 +1,11 @@
+fn collatz_len(start : Int) : Int =
+  var n := start
+  var acc := 0
+  while n /= 1 do
+    n := if even(n) then n / 2 else 3 * n + 1
+    acc += 1
+  acc + 1
+
+fn main() =
+  println("attest me")
+  println(collatz_len(27))

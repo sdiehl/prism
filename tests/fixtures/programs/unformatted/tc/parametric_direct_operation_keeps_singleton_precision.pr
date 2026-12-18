@@ -1,0 +1,9 @@
+effect Choice(a)
+  first(a) : a
+  second(a) : a
+
+fn run() : Int ! {} =
+  handle first(1) with partial {
+    first(x) resume k => k(x),
+    return r => r
+  }

@@ -36,13 +36,22 @@ fn a_compound_survives_an_each_step() {
 
 #[test]
 fn a_statement_field_path_prints_as_written() {
-    let src = "fn f() : Int =\n  var b : Board := start()\n  b.score += 7\n  b.origin.x := 9\n  b.score\n";
+    let src = r"fn f() : Int =
+  var b : Board := start()
+  b.score += 7
+  b.origin.x := 9
+  b.score
+";
     assert_format(src, src);
 }
 
 #[test]
 fn a_statement_path_through_an_index_keeps_its_brackets() {
-    let src = "fn f() : Int =\n  var cs : List(Cell) := start()\n  cs[0].hp -= 4\n  0\n";
+    let src = r"fn f() : Int =
+  var cs : List(Cell) := start()
+  cs[0].hp -= 4
+  0
+";
     assert_format(src, src);
 }
 
@@ -50,25 +59,40 @@ fn a_statement_path_through_an_index_keeps_its_brackets() {
 // is not the statement and keeps its explicit form.
 #[test]
 fn a_hand_written_brace_assignment_keeps_its_braces() {
-    let src = "fn f() : Int =\n  var b : Board := start()\n  b := { b | score = 1 }\n  b.score\n";
+    let src = r"fn f() : Int =
+  var b : Board := start()
+  b := { b | score = 1 }
+  b.score
+";
     assert_format(src, src);
 }
 
 #[test]
 fn a_var_annotation_prints_in_its_slot() {
-    let src = "fn f() : Int =\n  var n : Int := 0\n  n += 5\n  n\n";
+    let src = r"fn f() : Int =
+  var n : Int := 0
+  n += 5
+  n
+";
     assert_format(src, src);
 }
 
 #[test]
 fn an_unannotated_var_stays_bare() {
-    let src = "fn f() : Int =\n  var n := 0\n  n += 5\n  n\n";
+    let src = r"fn f() : Int =
+  var n := 0
+  n += 5
+  n
+";
     assert_format(src, src);
 }
 
 #[test]
 fn an_ambient_state_statement_prints_as_written() {
-    let src = "fn f() : Unit ! {State(Solver)} =\n  get().metas.next += 1\n  get().metas.forest := grow()\n";
+    let src = r"fn f() : Unit ! {State(Solver)} =
+  get().metas.next += 1
+  get().metas.forest := grow()
+";
     assert_format(src, src);
 }
 

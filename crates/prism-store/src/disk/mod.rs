@@ -284,7 +284,7 @@ impl Store {
     /// Writes made through the returned handle stage into a queue owned only by
     /// that transaction. Other store handles, even for the same root, remain
     /// eager and cannot observe its pending queue accidentally.
-    #[must_use = "dropping the transaction commits staged cache writes"]
+    #[must_use = "commit explicitly to publish staged cache writes"]
     pub fn transaction(&self) -> StoreTransaction {
         let pending = Arc::new(PendingWrites::default());
         StoreTransaction {
@@ -614,7 +614,7 @@ impl Store {
 /// objects. Committing another transaction or dropping an unrelated store can
 /// never publish this queue.
 #[derive(Debug)]
-#[must_use = "dropping the transaction commits staged cache writes"]
+#[must_use = "commit explicitly to publish staged cache writes"]
 pub struct StoreTransaction {
     store: Store,
     pending: Arc<PendingWrites>,
@@ -634,16 +634,6 @@ impl StoreTransaction {
     /// Fails when a device barrier or staged publication cannot be completed.
     pub fn commit(&self) -> io::Result<()> {
         commit_pending(&self.pending)
-    }
-}
-
-impl Drop for StoreTransaction {
-    fn drop(&mut self) {
-        // Backstop only: callers that need the cache-write error commit
-        // explicitly. Failure loses cache entries, never compiler correctness.
-        if let Err(error) = self.commit() {
-            eprintln!("prism: warning: store transaction commit failed: {error}");
-        }
     }
 }
 
@@ -899,11 +889,10 @@ struct PendingWrites {
 
 impl Drop for PendingWrites {
     fn drop(&mut self) {
-        // A Store clone explicitly joins this transaction. If it outlives the
-        // StoreTransaction guard and stages more writes, the last joined handle
-        // remains the ownership boundary and publishes those writes here.
-        if let Err(error) = commit_pending(self) {
-            eprintln!("prism: warning: final store transaction commit failed: {error}");
+        // The last joined handle owns cleanup, never publication. This
+        // also discards any suffix left by a failed commit.
+        for write in pending_lock(self).drain(..) {
+            let _ = fs::remove_file(write.tmp);
         }
     }
 }
@@ -1063,7 +1052,7 @@ const fn durability_barrier(_writes: &[PendingWrite]) -> io::Result<()> {
 ///
 /// # Errors
 /// Any filesystem failure while flushing or publishing. Entries not yet
-/// processed stay queued for the next commit (or the guard-drop backstop).
+/// processed stay queued for the next commit.
 fn commit_pending(pending: &PendingWrites) -> io::Result<()> {
     let writes: Vec<PendingWrite> = pending_lock(pending).clone();
     if writes.is_empty() {
@@ -1257,16 +1246,16 @@ mod defer_tests {
         assert_eq!(staged.get(H_OBJ).unwrap(), PAYLOAD);
     }
 
-    // Dropping the last guard is the backstop commit.
+    // Leaving a transaction without committing aborts publication.
     #[test]
-    fn transaction_drop_commits_staged_writes() {
+    fn transaction_drop_discards_staged_writes() {
         let tmp = TempDir::new("defer-drop");
         let store = Store::open_or_create(&tmp.path).unwrap();
         let transaction = store.transaction();
         transaction.store().put(H_OBJ, PAYLOAD).unwrap();
         assert!(!object_file(&tmp.path, H_OBJ).exists());
         drop(transaction);
-        assert!(object_file(&tmp.path, H_OBJ).exists());
+        assert!(!object_file(&tmp.path, H_OBJ).exists());
     }
 
     // Transactions for the same store never publish or expose each other's
@@ -1337,7 +1326,7 @@ mod defer_tests {
     }
 
     #[test]
-    fn joined_store_handle_finalizes_its_late_writes() {
+    fn joined_store_handle_discards_its_late_writes() {
         let tmp = TempDir::new("defer-joined-handle");
         let store = Store::open_or_create(&tmp.path).unwrap();
         let transaction = store.transaction();
@@ -1347,6 +1336,6 @@ mod defer_tests {
         joined.put(H_OBJ, PAYLOAD).unwrap();
         assert!(!store.has(H_OBJ));
         drop(joined);
-        assert!(store.has(H_OBJ));
+        assert!(!store.has(H_OBJ));
     }
 }

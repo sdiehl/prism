@@ -23,16 +23,8 @@ fn roots() -> Vec<prism::resolve::Root> {
 }
 
 // Reads every argument through the `Env` capability and prints it with its index.
-const ARGS_PROGRAM: &str = r#"
-fn dump(i, n) =
-  if i >= n then
-    ()
-  else
-    println(concat(concat(show_int(i), ": "), arg(i)))
-    dump(i + 1, n)
-
-fn main() = dump(0, args_count())
-"#;
+const ARGS_PROGRAM: &str =
+    include_str!("../fixtures/programs/unformatted/cli_replay/args_program.pr");
 
 #[test]
 fn argv_reads_replay_byte_for_byte() {

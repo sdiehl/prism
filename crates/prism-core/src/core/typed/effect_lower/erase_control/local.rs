@@ -3,11 +3,12 @@
 //! and execute the remainder on exit, avoiding a heap-allocated result tuple.
 use std::collections::BTreeSet;
 
+use super::super::{subtract::subtract_row, union_effects};
 use super::{
     as_var, bind, binder_value, contains_control_signal, core_type_has_active_var, free_comp_vars,
-    if_then, on_core_stack, peel_loop_spine, unit_value_typed, value_return, CompSig, ControlFresh,
-    CoreFnSig, CoreType, EffRow, Eraser, Sym, Type, TypeEnv, TypedBinder, TypedComp, TypedCompKind,
-    TypedCoreFn, TypedValue,
+    if_then, match_break, names, on_core_stack, peel_loop_spine, unit_value_typed, value_return,
+    CompSig, ControlFresh, CoreFnSig, CoreType, EffRow, Eraser, Sym, Type, TypeEnv, TypedBinder,
+    TypedComp, TypedCompKind, TypedCoreFn, TypedValue,
 };
 use crate::core::typed::traverse::Rewrite;
 
@@ -105,6 +106,7 @@ impl Locals {
 
 // A nested loop can introduce extra locals. Its exit passes only the
 // enclosing driver's prefix, in the same order in which it was declared.
+#[derive(Clone)]
 struct Driver {
     name: Sym,
     captures: Vec<TypedBinder>,
@@ -188,6 +190,8 @@ struct Promotion<'a, 'b> {
     owner: &'a Eraser<'b>,
     fresh: ControlFresh,
     generated: Vec<(Driver, Locals, TypedComp)>,
+    breaks: Vec<Driver>,
+    returns: bool,
 }
 
 impl Promotion<'_, '_> {
@@ -199,7 +203,6 @@ impl Promotion<'_, '_> {
         extra: &[&TypedComp],
     ) -> Option<Driver> {
         if core_type_has_active_var(body.sig().result())
-            || body.sig().effects() != &EffRow::Empty
             || locals
                 .0
                 .iter()
@@ -222,6 +225,15 @@ impl Promotion<'_, '_> {
         {
             return None;
         }
+        let mut row = extra.iter().fold(body.sig().effects().clone(), |row, c| {
+            union_effects(&row, c.sig().effects())
+        });
+        if self.returns {
+            row = subtract_row(&row, Sym::new(names::RETURN_EFFECT));
+        }
+        if !self.breaks.is_empty() {
+            row = subtract_row(&row, Sym::new(names::BREAK_EFFECT));
+        }
         Some(Driver {
             name: self
                 .fresh
@@ -229,7 +241,7 @@ impl Promotion<'_, '_> {
                 .name(),
             captures,
             slots: locals.0.len(),
-            sig: body.sig().clone(),
+            sig: CompSig::new(body.sig().result().clone(), row),
         })
     }
 
@@ -242,7 +254,6 @@ impl Promotion<'_, '_> {
         exit: TypedComp,
     ) -> Option<TypedComp> {
         if cond.sig().effects() != &EffRow::Empty
-            || update.sig().effects() != &EffRow::Empty
             || cond.sig().result() != &CoreType::Source(Type::Bool)
         {
             return None;
@@ -293,14 +304,29 @@ impl Promotion<'_, '_> {
                 c = rest;
                 continue;
             }
-            // A tail-position inner loop exits directly to its parent's
-            // back edge. A sequenced one needs the rest of this iteration.
-            if let Some(parent) = target {
-                if let Some((Some(test), step, None)) = peel_loop_spine(c) {
-                    let exit = parent.invoke(&locals);
-                    let start = self.loop_call(&mut locals, &env, &test, &step, exit)?;
-                    return rebuild(&locals, spine, start);
+            if let Some((test, step)) = match_break(head) {
+                if free_comp_vars(rest).contains(&binder.name()) {
+                    return None;
                 }
+                let exit = self.sequence(locals.clone(), &env, rest, target)?;
+                let join = self.driver(&locals, &env, &exit, &[])?;
+                let done = join.invoke(&locals);
+                self.breaks.push(join.clone());
+                let start = self.loop_call(&mut locals, &env, &test, &step, done)?;
+                self.breaks.pop();
+                self.generated.push((join, locals.clone(), exit));
+                return rebuild(&locals, spine, start);
+            }
+            // Simplification may flatten the thunk bindings and driver call
+            // into the surrounding block. Keep the discarded Unit proof
+            // from the same recognizer as the tail form.
+            if let Some((Some(test), step, rest)) = peel_loop_spine(c) {
+                let exit = match rest {
+                    Some(rest) => self.sequence(locals.clone(), &env, &rest, target)?,
+                    None => target?.invoke(&locals),
+                };
+                let start = self.loop_call(&mut locals, &env, &test, &step, exit)?;
+                return rebuild(&locals, spine, start);
             }
             if let Some((Some(test), step, None)) = peel_loop_spine(head) {
                 if free_comp_vars(rest).contains(&binder.name()) {
@@ -310,36 +336,57 @@ impl Promotion<'_, '_> {
                 let start = self.loop_call(&mut locals, &env, &test, &step, exit)?;
                 return rebuild(&locals, spine, start);
             }
-            let first =
-                if let Some((i, value)) = locals.update(head).filter(|(_, v)| locals.closed(v)) {
-                    locals.assign(i, value, &mut self.fresh, &mut spine);
-                    value_return(unit_value_typed())
-                } else {
-                    let read = locals.comp(head, &());
-                    if !locals.closed(&read) {
-                        // A branch writing several cells cannot join on one
-                        // value. Pass its outgoing state to a shared continuation
-                        // so the rest is evaluated once and never duplicated.
-                        if head.sig().result() != &CoreType::Source(Type::Unit)
-                            || free_comp_vars(rest).contains(&binder.name())
-                            || !ends_in_if(head)
-                        {
-                            return None;
-                        }
-                        let exit = self.sequence(locals.clone(), &env, rest, target)?;
-                        let join = self.driver(&locals, &env, &exit, &[])?;
-                        let branches = self.sequence(locals.clone(), &env, head, Some(&join))?;
-                        let out = rebuild(&locals, spine, branches)?;
-                        self.generated.push((join, locals, exit));
-                        return Some(out);
+            let first = if let Some((i, value)) = locals
+                .update(head)
+                .filter(|(_, v)| locals.closed(v) && !contains_control_signal(v))
+            {
+                locals.assign(i, value, &mut self.fresh, &mut spine);
+                value_return(unit_value_typed())
+            } else {
+                let read = locals.comp(head, &());
+                if !locals.closed(&read) || contains_control_signal(&read) {
+                    // A branch writing several cells cannot join on one
+                    // value. Pass its outgoing state to a shared continuation
+                    // so the rest is evaluated once and never duplicated.
+                    if head.sig().result() != &CoreType::Source(Type::Unit)
+                        || free_comp_vars(rest).contains(&binder.name())
+                        || !matches!(head.kind(), TypedCompKind::If(..) | TypedCompKind::Bind(..))
+                    {
+                        return None;
                     }
-                    read
-                };
+                    let exit = self.sequence(locals.clone(), &env, rest, target)?;
+                    let join = self.driver(&locals, &env, &exit, &[])?;
+                    let branches = self.sequence(locals.clone(), &env, head, Some(&join))?;
+                    let out = rebuild(&locals, spine, branches)?;
+                    self.generated.push((join, locals, exit));
+                    return Some(out);
+                }
+                read
+            };
             env.insert(binder.name(), binder.ty().clone());
             spine.push((first, binder.clone()));
             c = rest;
         }
         let tail = match (target, c.kind()) {
+            (
+                Some(d),
+                TypedCompKind::Do {
+                    operation, args, ..
+                },
+            ) if self.returns && names::is_return_op(operation.as_str()) => {
+                let [value] = args.as_slice() else {
+                    return None;
+                };
+                if value.ty() != d.sig.result() {
+                    return None;
+                }
+                value_return(value.clone())
+            }
+            (Some(_), TypedCompKind::Do { operation, .. })
+                if names::is_break_op(operation.as_str()) =>
+            {
+                self.breaks.last()?.invoke(&locals)
+            }
             (None, _) => locals.comp(c, &()),
             (Some(_), TypedCompKind::If(cond, yes, no)) => {
                 let left = self.sequence(locals.clone(), &env, yes, target)?;
@@ -366,35 +413,67 @@ impl Promotion<'_, '_> {
     }
 }
 
-fn ends_in_if(mut c: &TypedComp) -> bool {
-    while let TypedCompKind::Bind(_, _, rest) = c.kind() {
-        c = rest;
-    }
-    matches!(c.kind(), TypedCompKind::If(..))
-}
-
 impl Eraser<'_> {
+    pub(super) fn promote_block(
+        &mut self,
+        block: &TypedComp,
+        env: &TypeEnv,
+        returns: bool,
+    ) -> Option<TypedComp> {
+        let mut cur = block;
+        let mut prefix = Vec::new();
+        let mut scope = env.clone();
+        while let TypedCompKind::Bind(head, x, rest) = cur.kind() {
+            if let TypedCompKind::RefNew(initial) = head.kind() {
+                let mut out = self.promote(initial, x.name(), rest, &scope, returns)?;
+                for (m, b) in prefix.into_iter().rev() {
+                    out = bind(m, b, out);
+                }
+                return Some(out);
+            }
+            if contains_control_signal(head) {
+                return None;
+            }
+            scope.insert(x.name(), x.ty().clone());
+            prefix.push((head.as_ref().clone(), x.clone()));
+            cur = rest;
+        }
+        None
+    }
+
     pub(super) fn promote(
         &mut self,
         initial: &TypedValue,
         cell: Sym,
         body: &TypedComp,
         env: &TypeEnv,
+        returns: bool,
     ) -> Option<TypedComp> {
-        if body.sig().effects() != &EffRow::Empty
-            || self.has_foreign_effect(body)
-            || contains_control_signal(body)
-        {
+        if self.plan.escapes_in(self.owner?, body).iter().any(|op| {
+            !(self.abandoning.contains(op) || returns && names::is_return_op(op.as_str()))
+        }) {
             return None;
         }
         let mut attempt = Promotion {
             owner: self,
             fresh: ControlFresh(self.fresh.0.clone()),
             generated: Vec::new(),
+            breaks: Vec::new(),
+            returns,
         };
         let slot = attempt.fresh.binder(SLOT, initial.ty().clone());
         let locals = Locals(vec![(cell, slot.clone())]);
         let result = attempt.sequence(locals, env, body, None)?;
+        // A continue, hidden exit or captured control operation must
+        // retain its original handler. Never publish a partial rewrite.
+        if contains_control_signal(&result)
+            || attempt
+                .generated
+                .iter()
+                .any(|(_, _, c)| contains_control_signal(c))
+        {
+            return None;
+        }
         let Promotion {
             mut fresh,
             generated,

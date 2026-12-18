@@ -1,0 +1,33 @@
+effect Log
+  log(Int) : Int
+
+effect Ask
+  ask() : Int
+
+fn identity(x) = x
+fn invoke(f) = f()
+fn make_through(m) = m()
+
+fn run_all(fs, acc) =
+  match fs of
+    Nil => acc
+    Cons(f, rest) => run_all(rest, acc + f())
+
+fn logged(value) =
+  let fs = [\() -> log(1), \() -> log(2)]
+  let n =
+    handle run_all(fs, 0) with
+      log(item) resume k => k(item)
+      return result => result
+  n + {consumer}(value)
+
+fn request() : Int ! {{Ask}} = ask()
+
+fn answered() =
+  handle request() with
+    ask() resume k => k(40)
+    return result => result
+
+fn main() =
+  let value = {value}
+  logged(value) + answered()

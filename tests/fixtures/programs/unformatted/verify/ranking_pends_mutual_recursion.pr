@@ -1,0 +1,9 @@
+total fn ping(n: Int): Int
+  requires n >= 0
+  decreases n
+  = if n == 0 then 0 else pong(n - 1)
+
+total fn pong(n: Int): Int
+  requires n >= 0
+  decreases n
+  = if n == 0 then 0 else ping(n - 1)

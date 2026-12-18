@@ -1,0 +1,14 @@
+import Data.Pretty as P
+fn doc() =
+  P.group(
+    P.cat(
+      P.text("call("),
+      P.cat(
+        P.nest(2, P.cat(P.linebreak(), P.sep([P.text("one"), P.text("two")]))),
+        P.cat(P.linebreak(), P.text(")")),
+      ),
+    ),
+  )
+fn main() =
+  println(P.render(80, doc()))
+  println(P.render(8, doc()))

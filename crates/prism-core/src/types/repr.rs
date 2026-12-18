@@ -512,6 +512,18 @@ pub fn is_or_null_element_in(a: &Type, nominal_is_boxed: impl Fn(Sym) -> bool) -
     ) && layout_of_type_in(a, nominal_is_boxed).is_non_zero_word()
 }
 
+impl Type {
+    /// Register layout between a producer and its sole consuming instruction.
+    /// Captures, shared values and calls keep the ordinary value ABI.
+    #[must_use]
+    pub fn temporary_repr(&self) -> Repr {
+        match self {
+            Self::Float => Repr::Float64,
+            _ => repr_of_type(self),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{

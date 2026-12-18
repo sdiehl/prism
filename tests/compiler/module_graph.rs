@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 
 use prism::{module_graph, ModuleGraph, ModuleInvalidationCause, Root, MODULE_GRAPH_FORMAT};
 
-const SOURCE: &str = "import Data.List\nimport Data.Maybe\n";
+const SOURCE: &str = include_str!("../fixtures/programs/module_graph/source.pr");
 
 #[test]
 fn graph_is_canonical_versioned_and_self_verifying() {
@@ -28,7 +28,15 @@ fn graph_is_canonical_versioned_and_self_verifying() {
 fn graph_identity_moves_only_for_the_changed_source_node() {
     let roots = [Root::Embedded(prism::stdlib::STDLIB)];
     let before = module_graph(SOURCE, &roots).unwrap();
-    let after = module_graph(&format!("{SOURCE}\n-- trivia\n"), &roots).unwrap();
+    let after = module_graph(
+        &format!(
+            r"{SOURCE}
+-- trivia
+"
+        ),
+        &roots,
+    )
+    .unwrap();
 
     let changed = before
         .nodes
@@ -50,7 +58,10 @@ fn invalidation_walks_the_exact_reverse_dependency_cone() {
             BTreeMap::from([
                 (
                     "A".to_string(),
-                    "import B\npub fn a() : Int = B.b()\n".to_string(),
+                    r"import B
+pub fn a() : Int = B.b()
+"
+                    .to_string(),
                 ),
                 ("B".to_string(), body.to_string()),
                 (

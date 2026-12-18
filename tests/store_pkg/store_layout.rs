@@ -455,7 +455,10 @@ fn unboxed_program_commits_without_panicking() {
     cfg.update_flags(|flags| flags.store_path = Some(tmp.store_root()));
 
     let src = with_prelude(
-        "fn point() : #{ x : Int, y : Int } = #{ x = 1, y = 2 }\n\nfn main() : Int = point().#x + point().#y\n",
+        r"fn point() : #{ x : Int, y : Int } = #{ x = 1, y = 2 }
+
+fn main() : Int = point().#x + point().#y
+",
     );
     let roots = default_roots(Path::new("."));
 

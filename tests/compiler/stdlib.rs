@@ -65,22 +65,16 @@ fn control_recursion_laws_effects_and_order_hold() {
 
 #[test]
 fn data_pretty_layout_is_deterministic_and_preserves_invariants() {
-    let nested = r#"import Data.Pretty as P
-fn doc() =
-  P.group(
-    P.cat(
-      P.text("call("),
-      P.cat(
-        P.nest(2, P.cat(P.linebreak(), P.sep([P.text("one"), P.text("two")]))),
-        P.cat(P.linebreak(), P.text(")")),
-      ),
-    ),
-  )
-fn main() =
-  println(P.render(80, doc()))
-  println(P.render(8, doc()))
-"#;
-    assert_eq!(out(nested), "call(one two)\ncall(\n  one\n  two\n)\n");
+    let nested = include_str!("../fixtures/programs/unformatted/stdlib/nested.pr");
+    assert_eq!(
+        out(nested),
+        r"call(one two)
+call(
+  one
+  two
+)
+"
+    );
 
     let hardline = r#"import Data.Pretty as P
 fn main() =

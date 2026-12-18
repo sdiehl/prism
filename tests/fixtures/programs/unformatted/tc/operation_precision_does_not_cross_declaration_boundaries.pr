@@ -1,0 +1,17 @@
+effect Out
+  out() : Int
+
+effect Wrap
+  wrap(() -> Int ! {Wrap | e}) : Int
+
+effect E
+  one() : Int
+  two() : Int
+
+fn leaves_open() : Int ! {Out, Wrap} = wrap(\() -> out())
+
+fn clean() : Int ! {} =
+  handle one() with partial {
+    one() resume k => k(1),
+    return r => r
+  }

@@ -1,0 +1,11 @@
+fn peek(s) =
+  match s of
+    Nil => 0
+    Cons(a, _b) => a
+fn scan(cur, xs) =
+  match xs of
+    Nil => peek(cur)
+    Cons(h, t) =>
+      let step = Cons(h + peek(cur), Nil)
+      scan(step, t)
+fn main() = println(scan([0], [1, 2, 3]))

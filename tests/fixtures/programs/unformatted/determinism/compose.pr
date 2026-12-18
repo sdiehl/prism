@@ -1,0 +1,4 @@
+fn compose(f : (b) -> c, g : (a) -> b, x : a) : c = f(g(x))
+fn inc(n : Int) : Int = n + 1
+fn dbl(n : Int) : Int = n + n
+fn main() : Int = compose(inc, dbl, 20)

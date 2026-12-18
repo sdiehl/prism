@@ -1,0 +1,9 @@
+import Data.Fixpoint (..)
+
+fn grow(key : String, cur : Map(String, Map(Int, Unit))) : Map(Int, Unit) =
+  map_insert(map_size(fix_at(cur, key)), (), fix_at(cur, key))
+
+fn main() =
+  let seed = map_from_list([("x", map_empty)])
+  let uses = map_from_list([("x", ["x"])])
+  println(show(optional(\() -> map_size(fix_at(fix_least(seed, uses, grow), "x")))))

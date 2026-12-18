@@ -49,7 +49,11 @@ impl AcceptCase {
                 "fn f(a : Float, b : Float) : Float = a + b - a * b / b\n"
             }
             Self::FloatPlainRemainder => "fn g(a : Float, b : Float) : Float = a % b\n",
-            Self::I64LiteralContext => "fn f(x : I64) : I64 = x\nfn main() = println(show(f(7)))\n",
+            Self::I64LiteralContext => {
+                r"fn f(x : I64) : I64 = x
+fn main() = println(show(f(7)))
+"
+            }
             Self::I64ListLiteralContext => {
                 r"fn sums(xs : List(I64)) : I64 = foldl(\(a, x) -> a + x, 0i64, xs)
 fn main() = println(show(sums(([1, 2, 3] : List(I64)))))
@@ -138,7 +142,7 @@ fn main() =
   println(show(scale2(2.5)))
 ";
     assert_eq!(output(prog), "21\n6\n");
-    let msg = rejection("fn f(x : a) : a = x + 1\n");
+    let msg = rejection(include_str!("../fixtures/programs/shared/rigid_add.pr"));
     assert!(
         msg.contains("mismatch"),
         "a literal at an unconstrained rigid variable stays a mismatch, got: {msg}"
@@ -163,7 +167,12 @@ fn main() =
 // variable does not.
 #[test]
 fn no_implicit_coercion_names_both_lanes() {
-    let msg = rejection("fn main() =\n  let n = 3\n  println(show(n + 2.5))\n");
+    let msg = rejection(
+        r"fn main() =
+  let n = 3
+  println(show(n + 2.5))
+",
+    );
     assert!(
         msg.contains("Int") && msg.contains("Float") && msg.contains("mismatch"),
         "a lane mismatch must name both lanes, got: {msg}"
@@ -185,7 +194,11 @@ impl NonNumericCase {
     const fn src(self) -> &'static str {
         match self {
             Self::StringAddition => "fn main() = println(show(\"a\" + \"b\"))\n",
-            Self::UserTypeAddition => "type V = V(Int)\nfn f(a : V, b : V) : V = a + b\n",
+            Self::UserTypeAddition => {
+                r"type V = V(Int)
+fn f(a : V, b : V) : V = a + b
+"
+            }
         }
     }
 }

@@ -8,9 +8,15 @@
 
 use super::assert_format;
 
-const ONE_STEP: &str = "fn f() =\n  let a = #path hp\n  a\n";
+const ONE_STEP: &str = r"fn f() =
+  let a = #path hp
+  a
+";
 
-const MANY_STEPS: &str = "fn f() =\n  let a = #path pos.x\n  a\n";
+const MANY_STEPS: &str = r"fn f() =
+  let a = #path pos.x
+  a
+";
 
 #[test]
 fn a_one_step_literal_prints_as_written() {
@@ -28,7 +34,10 @@ fn a_multi_step_literal_keeps_its_dots() {
 // consulted on rather than the statement path.
 #[test]
 fn a_literal_survives_an_argument_position() {
-    let src = "fn f() =\n  let c = compose_lens(#path pos, #path x)\n  c\n";
+    let src = r"fn f() =
+  let c = compose_lens(#path pos, #path x)
+  c
+";
     assert_format(src, src);
 }
 
@@ -36,7 +45,13 @@ fn a_literal_survives_an_argument_position() {
 // and steps.
 #[test]
 fn spacing_is_normalized() {
-    assert_format("fn f() =\n  let a = #path   pos . x\n  a\n", MANY_STEPS);
+    assert_format(
+        r"fn f() =
+  let a = #path   pos . x
+  a
+",
+        MANY_STEPS,
+    );
 }
 
 // The restored surface must not leak the expansion. A printer that dropped the
@@ -55,12 +70,18 @@ fn the_expansion_is_never_printed() {
 // is a different program to the checker.
 #[test]
 fn an_anchored_literal_keeps_its_anchor() {
-    let src = "fn f() =\n  let a = #path Solver.metas.next\n  a\n";
+    let src = r"fn f() =
+  let a = #path Solver.metas.next
+  a
+";
     assert_format(src, src);
 }
 
 #[test]
 fn an_anchored_one_field_literal_prints_as_written() {
-    let src = "fn f() =\n  let a = #path Player.hp\n  a\n";
+    let src = r"fn f() =
+  let a = #path Player.hp
+  a
+";
     assert_format(src, src);
 }

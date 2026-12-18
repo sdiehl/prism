@@ -65,14 +65,18 @@ mod typed_hole_tests {
 
     #[test]
     fn ordinary_check_rejects_holes_with_the_dedicated_code() {
-        let program = core("fn main() : Int = ?todo");
+        let program = core(include_str!(
+            "../../tests/fixtures/programs/unformatted/shared/typed_hole.pr"
+        ));
         let error = check(&program).expect_err("ordinary checking must reject holes");
         assert_eq!(error.code(), Some(crate::error::TYPED_HOLE.as_str()));
     }
 
     #[test]
     fn inferred_context_reports_an_open_effect_row() {
-        let program = core("fn main() : Int = ?todo");
+        let program = core(include_str!(
+            "../../tests/fixtures/programs/unformatted/shared/typed_hole.pr"
+        ));
         let checked = check_allow_holes(&program).expect("allow mode");
         assert_eq!(checked.reports.holes[0].effects, "{| e0}");
     }
@@ -150,20 +154,7 @@ mod residual_operation_tests {
         symbols.iter().map(|symbol| symbol.as_str()).collect()
     }
 
-    const ADJACENT: &str = "
-effect E
-  one() : Int
-  two() : Int
-
-fn run() : Int ! {} =
-  handle (handle one() + two() with partial {
-    one() resume k => k(1),
-    return r => r
-  }) with partial {
-    two() resume k => k(2),
-    return r => r
-  }
-";
+    const ADJACENT: &str = include_str!("../../tests/fixtures/programs/unformatted/tc/adjacent.pr");
 
     #[test]
     fn adjacent_inline_partials_cancel_known_operation_subsets() {
@@ -194,7 +185,10 @@ fn run() : Int ! {} =
     fn signature_rows_remain_opaque_across_adjacent_partials() {
         let source = ADJACENT.replace(
             "fn run() : Int ! {} =\n  handle (handle one() + two()",
-            "fn work() : Int ! {E} = one() + two()\n\nfn run() : Int ! {E} =\n  handle (handle work()",
+            r"fn work() : Int ! {E} = one() + two()
+
+fn run() : Int ! {E} =
+  handle (handle work()",
         );
         let (program, checked) = checked(&source);
         let run = checked
@@ -216,15 +210,7 @@ fn run() : Int ! {} =
     #[test]
     fn handler_arm_uses_are_unioned_into_the_residual() {
         let (program, checked) = checked(
-            r"effect E
-  one() : Int
-  two() : Int
-
-fn run() : Int ! {E} =
-  handle one() with partial {
-    one() resume k => two(),
-    return r => r
-  }",
+            include_str!("../../tests/fixtures/programs/unformatted/tc/handler_arm_uses_are_unioned_into_the_residual.pr"),
         );
         let fact = residual(&program, &checked, "run");
         assert!(fact.forwarded_operations().is_empty());
@@ -234,15 +220,7 @@ fn run() : Int ! {E} =
     #[test]
     fn mask_forces_the_skipped_effect_to_remain_opaque() {
         let (program, checked) = checked(
-            r"effect E
-  one() : Int
-  two() : Int
-
-fn run() : Int ! {E} =
-  handle mask<E>(one()) with partial {
-    one() resume k => k(1),
-    return r => r
-  }",
+            include_str!("../../tests/fixtures/programs/unformatted/tc/mask_forces_the_skipped_effect_to_remain_opaque.pr"),
         );
         let fact = residual(&program, &checked, "run");
         assert_eq!(names(fact.forwarded_operations()), ["one"]);
@@ -252,18 +230,7 @@ fn run() : Int ! {E} =
     #[test]
     fn outer_partial_cancels_the_known_operation_masked_past_inner() {
         let (program, checked) = checked(
-            r"effect E
-  one() : Int
-  two() : Int
-
-fn run() : Int ! {} =
-  handle (handle mask<E>(one()) with partial {
-    one() resume k => k(1),
-    return r => r
-  }) with partial {
-    one() resume k => k(1),
-    return r => r
-  }",
+            include_str!("../../tests/fixtures/programs/unformatted/tc/outer_partial_cancels_the_known_operation_masked_past_inner.pr"),
         );
         let fact = residual(&program, &checked, "run");
         assert!(fact.residual_operations().is_empty());
@@ -276,19 +243,7 @@ fn run() : Int ! {} =
     #[test]
     fn a_binder_shadowing_the_continuation_loses_its_precision() {
         let (program, checked) = checked(
-            r"effect E
-  one() : Int
-
-effect F
-  other() : Int
-
-fn helper() : Int ! {F} = other()
-
-fn run() : Int ! {F} =
-  handle one() with partial {
-    one() resume k => (\(k) -> k())(helper),
-    return r => r
-  }",
+            include_str!("../../tests/fixtures/programs/unformatted/tc/a_binder_shadowing_the_continuation_loses_its_precision.pr"),
         );
         let fact = residual(&program, &checked, "run");
         assert!(
@@ -304,18 +259,7 @@ fn run() : Int ! {F} =
     #[test]
     fn pure_mask_does_not_borrow_prior_same_effect_precision() {
         let (program, checked) = checked(
-            r"effect E
-  one() : Int
-  two() : Int
-
-fn run() : Int ! {E} =
-  handle (handle one() + mask<E>(5) with partial {
-    one() resume k => k(1),
-    return r => r
-  }) with partial {
-    one() resume k => k(1),
-    return r => r
-  }",
+            include_str!("../../tests/fixtures/programs/unformatted/tc/pure_mask_does_not_borrow_prior_same_effect_precision.pr"),
         );
         let fact = residual(&program, &checked, "run");
         assert_eq!(names(fact.forwarded_effects()), ["E"]);
@@ -325,15 +269,7 @@ fn run() : Int ! {E} =
     #[test]
     fn parametric_direct_operation_keeps_singleton_precision() {
         let (_, checked) = checked(
-            r"effect Choice(a)
-  first(a) : a
-  second(a) : a
-
-fn run() : Int ! {} =
-  handle first(1) with partial {
-    first(x) resume k => k(x),
-    return r => r
-  }",
+            include_str!("../../tests/fixtures/programs/unformatted/tc/parametric_direct_operation_keeps_singleton_precision.pr"),
         );
         assert!(checked.defs.decls[0].effects.is_empty());
     }
@@ -341,17 +277,7 @@ fn run() : Int ! {} =
     #[test]
     fn thunk_operation_retains_its_latent_effect_row() {
         let (program, checked) = checked(
-            r"effect Out
-  out() : Int
-
-effect Wrap
-  wrap(() -> Int ! {Wrap | e}) : Int
-
-fn run() : Int ! {Out, Wrap} =
-  handle wrap(\() -> out()) with partial {
-    wrap(th) resume k => k(0),
-    return r => r
-  }",
+            include_str!("../../tests/fixtures/programs/unformatted/tc/thunk_operation_retains_its_latent_effect_row.pr"),
         );
         let run = checked
             .defs
@@ -371,15 +297,7 @@ fn run() : Int ! {Out, Wrap} =
     #[test]
     fn synthesized_lambda_keeps_latent_operations_out_of_handler_residual() {
         let (program, checked) = checked(
-            r"effect E
-  one() : Int
-  two() : Int
-
-fn make() : (() -> Int ! {E}) =
-  handle (\() -> two()) with partial {
-    one() resume k => k(1),
-    return f => f
-  }",
+            include_str!("../../tests/fixtures/programs/unformatted/tc/synthesized_lambda_keeps_latent_operations_out_of_handler_residual.pr"),
         );
         let make = checked
             .defs
@@ -412,23 +330,7 @@ fn run() : Unit ! {IO} =
     #[test]
     fn operation_precision_does_not_cross_declaration_boundaries() {
         let (program, checked) = checked(
-            r"effect Out
-  out() : Int
-
-effect Wrap
-  wrap(() -> Int ! {Wrap | e}) : Int
-
-effect E
-  one() : Int
-  two() : Int
-
-fn leaves_open() : Int ! {Out, Wrap} = wrap(\() -> out())
-
-fn clean() : Int ! {} =
-  handle one() with partial {
-    one() resume k => k(1),
-    return r => r
-  }",
+            include_str!("../../tests/fixtures/programs/unformatted/tc/operation_precision_does_not_cross_declaration_boundaries.pr"),
         );
         let fact = residual(&program, &checked, "clean");
         assert!(fact.residual_operations().is_empty());
@@ -450,16 +352,8 @@ mod handler_return_tests {
         desugar(resolved).expect("desugar handler fixture")
     }
 
-    const NO_RETURN_ARM: &str = "
-effect Box
-  take() : Int
-  put(Int) : Unit
-
-fn passes_through() =
-  handle put(1) with
-    take() resume k => k(0)
-    put(v) resume w => w(())
-";
+    const NO_RETURN_ARM: &str =
+        include_str!("../../tests/fixtures/programs/unformatted/tc/no_return_arm.pr");
 
     #[test]
     fn handler_without_return_arm_answers_at_the_body_type() {
@@ -476,7 +370,11 @@ fn passes_through() =
 
     #[test]
     fn concrete_use_of_the_implicit_answer_fails_at_the_use_site() {
-        let src = format!("{NO_RETURN_ARM}\nfn uses_it() : Int = passes_through()\n");
+        let src = format!(
+            r"{NO_RETURN_ARM}
+fn uses_it() : Int = passes_through()
+"
+        );
         let program = core(&src);
         let error = check(&program).expect_err("Unit answer used at Int must be a type error");
         assert_eq!(error.code(), Some("E1022"), "{error}");

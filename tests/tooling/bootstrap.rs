@@ -6,14 +6,13 @@ use serde_json::Value;
 use crate::support::{assert_success, prism};
 
 /// The pure first-order fixture and its pinned fail-closed boundary: a list,
-/// three rank-n paths, and a higher-kinded application stay uncovered.
+/// and three rank-n paths stay uncovered.
 const PURE_FIXTURE: &str = "tests/fixtures/bootstrap/t1.pr";
-const PURE_SUPPORTED: u64 = 81;
+const PURE_SUPPORTED: u64 = 82;
 const PURE_TOTAL: u64 = 94;
 const PURE_UNCOVERED: &[(&str, &str)] = &[
     ("later", "list"),
     ("nested", "nested-forall"),
-    ("higher_kinded", "higher-kinded-application"),
     ("annotated_nested", "nested-forall"),
     ("rankn_field", "nested-forall"),
 ];
@@ -94,6 +93,20 @@ fn check(fixture: &str) -> Value {
     serde_json::from_slice(&output.stdout).expect("bootstrap JSON")
 }
 
+// Minimum declaration, node, reference and evidence counts. These inputs
+// must also remain fully covered when the library gains new declarations.
+const CLASSES: &str = "tests/fixtures/bootstrap/classes.pr";
+const COVERAGE: &[(&str, usize, u64, usize, usize)] = &[
+    (CLASSES, 10, 56, 33, 10),
+    (LIST, 38, 468, 291, 0),
+    (MAP, 24, 424, 269, 11),
+    ("lib/std/Data/Set.pr", 10, 66, 42, 9),
+    ("lib/std/Data/Lattice.pr", 10, 120, 75, 21),
+    ("lib/std/Data/Contravariant.pr", 5, 24, 15, 1),
+    ("lib/std/Data/Bifunctor.pr", 3, 24, 15, 2),
+    ("lib/std/Data/Monad.pr", 5, 66, 41, 11),
+];
+
 #[test]
 fn native_checker_reproduces_interpreted_batch() {
     let reports = |native: bool| {
@@ -105,13 +118,64 @@ fn native_checker_reproduces_interpreted_batch() {
             cmd.arg("--native");
         }
         let output = cmd
-            .args([HOSTILE_FIXTURE, ROW_FIXTURE, HANDLER_FIXTURE, LIST, MAP])
+            .args(COVERAGE.iter().map(|row| row.0))
+            .args([HOSTILE_FIXTURE, ROW_FIXTURE, HANDLER_FIXTURE])
             .output()
             .expect("run bootstrap batch");
         assert_success(&output);
         output.stdout
     };
-    assert_eq!(reports(true), reports(false));
+    let native = reports(true);
+    assert_eq!(native, reports(false));
+    let batch: Vec<Value> = serde_json::from_slice(&native).expect("batch JSON");
+    for (i, &(source, decls, nodes, uses, dictionaries)) in COVERAGE.iter().enumerate() {
+        let report = &batch[i];
+        assert_eq!(report["source"], source);
+        let total = report["coverage"]["total_nodes"].as_u64().unwrap();
+        assert!(total >= nodes, "{source} lost resolved nodes");
+        assert_parity(report, total, total, &[]);
+        let facts = report["facts"].as_array().unwrap();
+        assert!(facts.len() >= decls, "{source} lost declarations");
+        let refs: Vec<_> = facts
+            .iter()
+            .flat_map(|f| f["uses"].as_array().unwrap())
+            .collect();
+        assert!(refs.len() >= uses, "{source} lost binding checks");
+        let evidence = refs
+            .iter()
+            .flat_map(|r| r["dictionaries"].as_array().unwrap())
+            .count();
+        assert!(evidence >= dictionaries, "{source} lost dispatch sites");
+    }
+    let fact = |name: &str| {
+        batch[0]["facts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["name"] == name)
+            .unwrap()
+    };
+    assert_eq!(
+        fact("concrete")["uses"][0]["dictionaries"][0],
+        "Global(measureOption, [Global(measureInt, [])])"
+    );
+    assert_eq!(
+        fact("superclass")["uses"][0]["dictionaries"][0],
+        "Super(Param(0), Precise, 0)"
+    );
+    assert_eq!(fact("combined")["constraints"][1], "Measure($1)");
+    assert_eq!(fact("combined")["uses"][0]["dictionaries"][0], "Param(1)");
+    assert_eq!(fact("sum_measures")["uses"][0]["target"], "Data.List.foldl");
+    assert_eq!(fact("separate")["uses"][0]["target"], "Left.keep");
+    assert_eq!(fact("separate")["uses"][2]["target"], "Right.keep");
+    let shadow = fact("shadow")["uses"].as_array().unwrap();
+    assert_eq!(
+        shadow
+            .iter()
+            .map(|r| r["target"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        ["measure", "#0", "#1", "#2", "#1"]
+    );
 }
 
 /// The report's shape, its parity verdict, and the contract it speaks, checked

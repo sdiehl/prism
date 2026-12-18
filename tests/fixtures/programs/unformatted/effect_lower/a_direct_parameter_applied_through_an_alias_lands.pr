@@ -1,0 +1,17 @@
+effect Gen
+  yield(Int) : Unit
+
+fn count(n) : Unit ! {Gen} =
+  if n > 0 then
+    yield(n)
+    count(n - 1)
+  else
+    ()
+
+fn with_cleanup(body : () -> Unit ! {Gen | e}, cleanup : () -> Int ! {| e}) : Int ! {| e} =
+  let c = cleanup
+  handle body() with
+    yield(v) resume k => k(()) + k(()) + v
+    return r => c()
+
+fn main() = println(with_cleanup(\() -> count(2), \() -> 100))

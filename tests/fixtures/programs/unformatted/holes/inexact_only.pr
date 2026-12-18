@@ -1,0 +1,7 @@
+type Widget = Widget { size : Int }
+
+fn identity(x) = x
+
+fn resizer() : ((Widget) -> Widget) ! {} = ?answer
+
+fn main() = println(identity(1))

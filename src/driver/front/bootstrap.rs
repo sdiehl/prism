@@ -16,8 +16,8 @@ use crate::resolve::Root;
 use crate::stdlib::STDLIB;
 use crate::syntax::reflect::splice;
 
-const DIRECTORY: &str = "target/bootstrap-mixed";
-const ENTRY: &str = "benches/syntax_worker.pr";
+const DIRECTORY: &str = "../../target/bootstrap-mixed";
+const ENTRY: &str = "../../benches/syntax_worker.pr";
 const MODULES: &[&str] = &["Syntax.Lex", "Syntax.Layout", "Syntax.Parse"];
 
 #[derive(Deserialize)]

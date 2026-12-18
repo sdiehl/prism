@@ -18,6 +18,61 @@ const MIN_ERASURE_CASES: usize = 20;
 const MIN_EXACT_SIZE_CASES: usize = 3;
 const MIN_SUMMARY_CONSUMER_CASES: usize = 3;
 #[test]
+fn buffer_write_preserves_snapshots_across_resumptions() {
+    require_cc();
+    let roots = default_roots(Path::new("."));
+    for path in [
+        "examples/lu.pr",
+        "tests/fixtures/tier_equiv/matrix_index.pr",
+        "tests/fixtures/tier_equiv/counted_exit.pr",
+        "tests/fixtures/tier_equiv/buffer_resume.pr",
+        "tests/fixtures/tier_equiv/buffer_alias.pr",
+        "tests/fixtures/language/finally/buffer_write.pr",
+        "tests/fixtures/language/finally/buffer_local.pr",
+    ] {
+        let case = Path::new(path);
+        for erasures in [true, false] {
+            let cfg = crate::configured(prism::OptLevel::O2, erasures);
+            check_native_parity(case, &format!("buffer-write-{erasures}"), |full, bin| {
+                build_on(full, &roots, bin, &cfg)
+            })
+            .unwrap();
+        }
+    }
+}
+
+// A known-constructor match binds a field the constructor accepted by
+// subtyping, so the inlined route and the uninlined one must both verify and
+// agree with the interpreter. The wildcard cases own heap arguments that every
+// route has to release.
+#[test]
+fn typed_rewrites_keep_field_and_parameter_binders() {
+    require_cc();
+    let roots = default_roots(Path::new("."));
+    let inlined = crate::configured(prism::OptLevel::O2, true);
+    let mut uninlined = crate::configured(prism::OptLevel::O2, true);
+    uninlined
+        .disable_pass(CorePass::Inline)
+        .expect("inlining can be disabled");
+    let unoptimized = crate::configured(prism::OptLevel::O0, true);
+    for path in [
+        "tests/fixtures/tier_equiv/derived_generator.pr",
+        "tests/fixtures/programs/parity/shadowed_operands.pr",
+        "tests/fixtures/tier_equiv/wildcard_params.pr",
+        "tests/fixtures/tier_equiv/nested_array_lu.pr",
+    ] {
+        let case = Path::new(path);
+        for (tag, cfg) in [
+            ("binders-inlined", &inlined),
+            ("binders-uninlined", &uninlined),
+            ("binders-o0", &unoptimized),
+        ] {
+            check_native_parity(case, tag, |full, bin| build_on(full, &roots, bin, cfg)).unwrap();
+        }
+    }
+}
+
+#[test]
 fn disabled_erasures_match_interpreter() {
     let floor_count = MIN_ERASURE_CASES;
     if heavy_corpus_delegated() {

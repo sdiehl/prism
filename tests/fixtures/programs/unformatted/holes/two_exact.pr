@@ -1,0 +1,5 @@
+type Widget = Widget { size : Int }
+
+fn choose(a : Widget, b : Widget) : Widget ! {} = ?answer
+
+fn main() = println(choose(Widget { size = 1 }, Widget { size = 2 }).size)

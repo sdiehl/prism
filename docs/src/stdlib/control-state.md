@@ -22,8 +22,8 @@ Read (`get`) and overwrite (`put`) a threaded state of type `s`.
 
 ### `run_state`
 
-```prism,sig,h-f121807c10760e7ad20a19a1edc040de7757a66b670c14050e66ef274ff14556
-run_state : forall e0 a b. (a, () -> b ! {Control.State.State(a), Var@cell@3, e0}) -> (b, a) ! {e0}
+```prism,sig,h-8d078ad323695af66794ea025968100593799827b50982470e11fc078ed64bc1
+run_state : forall e0 a b. (a, () -> b ! {Control.State.State(a), Var@cell@16, e0}) -> (b, a) ! {e0}
 ```
 
 Run `action`, threading `init` as the initial state; returns `(result, final_state)`. The state lives in a cell private to this run: `get` resumes with its current value, `put` overwrites it and resumes, and the final value is read back once the action returns.
@@ -38,16 +38,16 @@ run_state(1, \() -> state(\(s) -> (s * 2, s + 1)))
 
 ### `eval_state`
 
-```prism,sig,h-c59ba16398f437c744fa5cacb4fd765db5a406c9c668cbd33914f2202cb3641a
-eval_state : forall e0 a b. (a, () -> b ! {Control.State.State(a), Var@cell@3, e0}) -> b ! {e0}
+```prism,sig,h-eb6dc57530df0638bd299e7aacc0fa510a3f9fcd4978d080aa48be700178e7aa
+eval_state : forall e0 a b. (a, () -> b ! {Control.State.State(a), Var@cell@16, e0}) -> b ! {e0}
 ```
 
 Run `action` for its result only, discarding the final state.
 
 ### `exec_state`
 
-```prism,sig,h-35fe8019aa1a9d351ec41c57f0f9647ed2a1105c75fb87e98d3c5efd34e1a5a7
-exec_state : forall e0 a b. (a, () -> b ! {Control.State.State(a), Var@cell@3, e0}) -> a ! {e0}
+```prism,sig,h-684885bb44705aea48ec45412993a2a0548981cf84b4e30aad15c723250a3a42
+exec_state : forall e0 a b. (a, () -> b ! {Control.State.State(a), Var@cell@16, e0}) -> a ! {e0}
 ```
 
 Run `action` for its final state only, discarding the result.

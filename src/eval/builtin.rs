@@ -600,7 +600,9 @@ pub(super) fn str_builtin(b: Builtin, vals: &[Rv], args: &[String]) -> Result<Rv
         // is non-reproducible, which is why a `replayable` function may not use it.
         (B::Entropy, []) => {
             let mut buf = [0u8; 8];
-            let _ = fs::File::open("/dev/urandom").and_then(|mut f| f.read_exact(&mut buf));
+            fs::File::open("/dev/urandom")
+                .and_then(|mut f| f.read_exact(&mut buf))
+                .map_err(|_| "entropy source unavailable".to_string())?;
             let v = u64::from_le_bytes(buf) >> 1;
             Ok(Rv::Int(i64::try_from(v).unwrap_or(i64::MAX)))
         }
@@ -1128,15 +1130,9 @@ mod tests {
     // prints the shared PRISM_BUFFER_INDEX_ERROR macro from prism_internal.h.
     // Reading the runtime source here holds the two spellings in step, the way
     // rt.rs proves its prism_* symbols against the same files.
-    const RUNTIME_HEADER: &str = include_str!(concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/runtime/prism_internal.h"
-    ));
-    const BUFFER_C: &str = include_str!(concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/runtime/prism_buffer.c"
-    ));
-    const TBUF_C: &str = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/runtime/prism_tbuf.c"));
+    const RUNTIME_HEADER: &str = include_str!("../../runtime/prism_internal.h");
+    const BUFFER_C: &str = include_str!("../../runtime/prism_buffer.c");
+    const TBUF_C: &str = include_str!("../../runtime/prism_tbuf.c");
 
     #[test]
     fn buffer_index_error_text_is_shared_with_the_c_runtime() {

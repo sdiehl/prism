@@ -1,0 +1,14 @@
+type Point = Point(Int, Int)
+fn run(f : (() -> Int) @ portable) : Int = f()
+fn fst(p : Point) : Int =
+  match p of
+    Point(x, _) => x
+fn first(t : (Int, Int)) : Int =
+  match t of
+    (a, _) => a
+fn mk(x : Int) : Int =
+  let n = x + 1
+  let p = Point(n, x)
+  let pair = (n, x)
+  run(\() -> n + fst(p) + first(pair))
+fn main() = println(mk(7))

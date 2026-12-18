@@ -30,11 +30,11 @@ fn h(src: &str, name: &str) -> String {
 #[test]
 fn local_names_are_erased() {
     let a = h(
-        "fn k(n) =\n  let x = n + 1\n  x * x\nfn main() = println(k(3))",
+        include_str!("../fixtures/programs/unformatted/core_hash/local_names_are_erased.pr"),
         "k",
     );
     let b = h(
-        "fn k(n) =\n  let y = n + 1\n  y * y\nfn main() = println(k(3))",
+        include_str!("../fixtures/programs/unformatted/core_hash/renamed_locals.pr"),
         "k",
     );
     assert_eq!(a, b);
@@ -44,9 +44,16 @@ fn local_names_are_erased() {
 // substituted by hash, not by name), and the callee is identical up to its name.
 #[test]
 fn dependency_substitution_is_name_independent() {
-    let a = hashes("fn inc(n) = n + 1\nfn caller(n) = inc(n) * 2\nfn main() = println(caller(3))");
-    let b =
-        hashes("fn bump(n) = n + 1\nfn caller(n) = bump(n) * 2\nfn main() = println(caller(3))");
+    let a = hashes(
+        r"fn inc(n) = n + 1
+fn caller(n) = inc(n) * 2
+fn main() = println(caller(3))",
+    );
+    let b = hashes(
+        r"fn bump(n) = n + 1
+fn caller(n) = bump(n) * 2
+fn main() = println(caller(3))",
+    );
     assert_eq!(a["caller"], b["caller"]);
     assert_eq!(a["inc"], b["bump"]);
 }
@@ -86,11 +93,7 @@ fn metadata_is_committed_to_the_hash() {
 // else: `base` -> `g` -> `h` all move, the unrelated `other` is a cache hit.
 #[test]
 fn propagation_is_exactly_the_closure() {
-    const P: &str = r"fn base(n) = n + @
-fn g(n) = base(n) * 2
-fn h(n) = g(n) + 5
-fn other(n) = n * n
-fn main() = println(h(1) + other(1))";
+    const P: &str = include_str!("../fixtures/programs/unformatted/core_hash/local_names.pr");
     let a = hashes(&P.replace('@', "1"));
     let b = hashes(&P.replace('@', "2"));
     assert_ne!(a["base"], b["base"]);

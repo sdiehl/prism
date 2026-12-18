@@ -17,11 +17,7 @@ use prism::{Error, TypeError};
 // its body `x` is forced to the rigid `a`; but `x` is `bad`'s parameter, bound
 // outside the quantifier. Solving it to `a` escapes the skolem, so the call is
 // rejected. No prelude, so byte offsets line up with the source below.
-const REPRO: &str = r"fn useid(g: forall a. (a) -> a): Int = g(10)
-fn bad(x) =
-  let _ = useid(\(y) -> x)
-  x
-";
+const REPRO: &str = include_str!("../fixtures/programs/unformatted/skolem_escape/repro.pr");
 
 fn line_of(src: &str, byte: usize) -> usize {
     src[..byte].matches('\n').count() + 1

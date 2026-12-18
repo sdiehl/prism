@@ -1,0 +1,11 @@
+
+import Time (..)
+
+fn body() =
+  let a = wall_clock()
+  let b = mono_clock()
+  println(format_rfc3339(a))
+  println(show_int(instant_nanos(b)))
+
+fn main() =
+  run_clock_real(body)

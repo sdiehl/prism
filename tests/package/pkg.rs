@@ -43,11 +43,11 @@ fn pkg_top(n : Int) : Int =
 fn main() = println(pkg_top(3))
 ";
 const STORE_PKG_NAME: &str = "StorePkg";
-const STORE_PKG_SOURCE: &str = "pub fn answer() : Int = 41\n";
+const STORE_PKG_SOURCE: &str = include_str!("../fixtures/programs/shared/answer_41.pr");
 const STORE_PKG_ORIGIN: &str = "example.invalid/StorePkg";
 const STORE_PKG_OTHER_ORIGIN: &str = "example.invalid/OtherStorePkg";
 const STORE_PKG_TAG: &str = "v1";
-// The usage-gate golden a package commits at its root (mirrors bin/prism.rs's
+// The usage-gate golden a package commits at its root (mirrors crates/prism-cli/src/args.rs's
 // PACKAGE_USAGE_SUMMARY, which the binary crate does not export to tests): the
 // markdown projection of the usage summary.
 const USAGE_SUMMARY_GOLDEN: &str = "usage-summary.md";
@@ -360,7 +360,7 @@ fn foreign_std_lock_scheme_is_an_error() {
 #[test]
 fn stale_std_pin_loads_source_bundle_from_store() {
     let tmp = TempDir::new("pkg", "std-source");
-    let module_src = "pub fn answer() : Int = 42\n";
+    let module_src = include_str!("../fixtures/programs/shared/answer_42.pr");
     let bundle = encode_source_bundle([("StoreOnly", module_src)]);
     let root = Digest::of_bytes(blake3::hash(&bundle).as_bytes());
     let store = Store::open_or_create(tmp.store_root()).unwrap();
@@ -370,7 +370,12 @@ fn stale_std_pin_loads_source_bundle_from_store() {
     lock.pin_std(root);
     let std_root = prism::pkg::stdlib_source_root(&lock, &tmp.store_root()).unwrap();
     let roots = prism::project_roots_with_std(Path::new("/no/project/src"), &[], std_root);
-    let src = with_custom_prelude("", "import StoreOnly (answer)\nfn main() = answer()\n");
+    let src = with_custom_prelude(
+        "",
+        include_str!(
+            "../fixtures/programs/unformatted/pkg/stale_std_pin_loads_source_bundle_from_store.pr"
+        ),
+    );
 
     let checked = prism::check_on(&src, &roots).expect("store-served std module resolves");
     assert!(checked.defs.decls.iter().any(|d| d.name == "main"));
@@ -379,7 +384,10 @@ fn stale_std_pin_loads_source_bundle_from_store() {
 #[test]
 fn stale_std_pin_rejects_corrupt_store_bytes() {
     let tmp = TempDir::new("pkg", "std-source-corrupt");
-    let bundle = encode_source_bundle([("StoreOnly", "pub fn answer() : Int = 42\n")]);
+    let bundle = encode_source_bundle([(
+        "StoreOnly",
+        include_str!("../fixtures/programs/shared/answer_42.pr"),
+    )]);
     let root = Digest::of_bytes(blake3::hash(&bundle).as_bytes());
     let store = Store::open_or_create(tmp.store_root()).unwrap();
     store.put(&root, b"corrupt source bundle").unwrap();
@@ -417,11 +425,13 @@ entry = "src/main.pr"
     fs::write(project.join("src").join("Prelude.pr"), "").unwrap();
     fs::write(
         project.join("src").join("main.pr"),
-        "import StoreOnly (answer)\nfn main() = answer()\n",
+        include_str!(
+            "../fixtures/programs/unformatted/pkg/stale_std_pin_loads_source_bundle_from_store.pr"
+        ),
     )
     .unwrap();
 
-    let module_src = "pub fn answer() : Int = 42\n";
+    let module_src = include_str!("../fixtures/programs/shared/answer_42.pr");
     let bundle = encode_source_bundle([("StoreOnly", module_src)]);
     let root = Digest::of_bytes(blake3::hash(&bundle).as_bytes());
     let store = Store::open_or_create(tmp.store_root()).unwrap();
@@ -740,7 +750,11 @@ entry = "src/main.pr"
 "#,
     )
     .unwrap();
-    fs::write(project.join("src").join("main.pr"), "fn main() = ()\n").unwrap();
+    fs::write(
+        project.join("src").join("main.pr"),
+        include_str!("../fixtures/programs/shared/unit_main.pr"),
+    )
+    .unwrap();
     fs::write(
         project.join("prism.lock"),
         format!("prism-lock\tv2\n{STORE_PKG_NAME}\tfuture-scheme\tdeadbeef\thash deadbeef\n"),
@@ -800,7 +814,11 @@ fn signed_index_resolution_rejects_foreign_scheme() {
 fn publish_add_and_run_git_package_end_to_end() {
     let tmp = TempDir::new("pkg", "publish-add-run");
     let package = tmp.join("StorePkg.pr");
-    fs::write(&package, "pub fn answer() : Int = 41\n").unwrap();
+    fs::write(
+        &package,
+        include_str!("../fixtures/programs/shared/answer_41.pr"),
+    )
+    .unwrap();
 
     let publish = prism()
         .arg("pkg")
@@ -836,9 +854,23 @@ entry = "src/main.pr"
     .unwrap();
     fs::write(
         project.join("src").join("main.pr"),
-        "import StorePkg (answer)\nfn main() : Unit ! {IO} = println(show_int(answer() + 1))\n",
+        r"import StorePkg (answer)
+fn main() : Unit ! {IO} = println(show_int(answer() + 1))
+",
     )
     .unwrap();
+
+    let manifest = project.join("prism.toml");
+    let before = fs::read(&manifest).unwrap();
+    let failed = prism()
+        .args(["pkg", "add", "example.invalid/StorePkg@missing"])
+        .current_dir(&project)
+        .env("PRISM_STORE_PATH", tmp.store_root())
+        .env("PRISM_SIGN_MODE", "unsigned")
+        .output()
+        .unwrap();
+    assert!(!failed.status.success());
+    assert_eq!(fs::read(&manifest).unwrap(), before);
 
     let add = prism()
         .arg("pkg")
@@ -974,7 +1006,7 @@ fn check_world_reports_dependency_root_conflicts() {
     let root_b = store_package_bundle(
         &tmp.store_root(),
         STORE_PKG_NAME,
-        "pub fn answer() : Int = 42\n",
+        include_str!("../fixtures/programs/shared/answer_42.pr"),
     );
     let app_a = tmp.join("world").join("app-a");
     let app_b = tmp.join("world").join("app-b");

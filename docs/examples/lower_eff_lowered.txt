@@ -10,7 +10,7 @@ fn counter(ev@0, ev@1, st@) =
   (force ev@0)(4@st)
 fn run_counter(init) =
   return thunk { \s. return s } to ev@0
-  return thunk { \s2 _s. return s2 } to ev@1
+  return thunk { \s2 %local1. return s2 } to ev@1
   thunk { \5@acc.
     tick(ev@0, ev@1, 5@acc) to %i3
     tick(ev@0, ev@1, %i3) to %i4

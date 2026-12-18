@@ -23,6 +23,7 @@
 
 #include "prism_internal.h"
 #include "prism_mem.h"
+#include "prism_string.h"
 
 #define IMM(n) ((((long)(n)) << 1) | 1)
 
@@ -80,6 +81,27 @@ static void no_region_delegates(void) {
     p[PRISM_HDR_WORDS] = IMM(1);
     p[PRISM_HDR_WORDS + 1] = IMM(2);
     prism_rc_dec(cell);
+    assert(prism_live_cells == base);
+}
+
+/* Only a final decrement recycles a shell. A string's arity holds a byte
+ * length, so a small string must never supply storage for that many words. */
+static void recycled_cells(void) {
+    const long base = prism_live_cells;
+    const long fields[] = {IMM(1), IMM(2), IMM(3)};
+    const long arity = (long)(sizeof fields / sizeof fields[0]);
+    long original = prism_ctor(1, arity, fields);
+    prism_rc_inc(original);
+    prism_rc_dec(original);
+    long other = prism_ctor(2, arity, fields);
+    assert(original != other && prism_tag((void *)original) == 1);
+    prism_rc_dec(original);
+    prism_rc_dec(prism_str_lit("abc", arity));
+    long next = prism_ctor(3, arity, fields);
+    assert(next == original && prism_tag((void *)next) == 3);
+    assert(prism_field((void *)next, arity - 1) == fields[arity - 1]);
+    prism_rc_dec(other);
+    prism_rc_dec(next);
     assert(prism_live_cells == base);
 }
 
@@ -238,6 +260,7 @@ static void unbalanced_exit_traps(void) {
  * tagged-immediate return is the process exit code. */
 long prismfn_main(void) {
     no_region_delegates();
+    recycled_cells();
     region_lifecycle();
     promotion_dag();
     promotion_deep_chain();

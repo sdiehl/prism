@@ -483,6 +483,7 @@ const OBS_STR: u64 = 1;
 const OBS_BOOL: u64 = 2;
 const OBS_OUT: u64 = 3;
 const OBS_NET: u64 = 4;
+const OBS_CAPABILITY: u64 = 5;
 
 // ------------------------------- encoding ----------------------------------
 
@@ -1027,6 +1028,10 @@ fn put_obs(out: &mut Vec<u8>, o: &Obs) {
         Obs::Bool(b) => {
             put_uvarint(out, OBS_BOOL);
             out.push(u8::from(*b));
+        }
+        Obs::Capability(s) => {
+            put_uvarint(out, OBS_CAPABILITY);
+            put_str(out, s);
         }
         Obs::Net(s) => {
             put_uvarint(out, OBS_NET);
@@ -1608,6 +1613,7 @@ fn read_obs(r: &mut Reader<'_>) -> Result<Obs, CodecError> {
         OBS_STR => Obs::Str(r.string()?),
         OBS_BOOL => Obs::Bool(r.bool()?),
         OBS_OUT => Obs::Out,
+        OBS_CAPABILITY => Obs::Capability(r.string()?),
         OBS_NET => Obs::Net(r.string()?),
         _ => return Err(CodecError::Malformed),
     })

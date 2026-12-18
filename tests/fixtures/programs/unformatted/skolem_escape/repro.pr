@@ -1,0 +1,4 @@
+fn useid(g: forall a. (a) -> a): Int = g(10)
+fn bad(x) =
+  let _ = useid(\(y) -> x)
+  x

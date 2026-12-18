@@ -1,0 +1,9 @@
+import Incr (..)
+
+fn main() =
+  let r =
+    run_incr() fn
+      let a = input(10)
+      let b = memo(\() -> get(a) * 2)
+      get(b)
+  println(r)

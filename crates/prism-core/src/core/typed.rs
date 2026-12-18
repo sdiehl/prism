@@ -6,6 +6,8 @@
 //! passes outside the verified typed prefix.
 
 mod authority;
+mod local_ids;
+pub use local_ids::uniquify;
 #[cfg(feature = "test-hooks")]
 pub mod branch_probe;
 mod build;

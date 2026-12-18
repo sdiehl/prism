@@ -1,0 +1,14 @@
+effect Amb
+  choose(Int) : Int
+
+fn worker(k) : Int =
+  var s := 0
+  k()
+  s := s + 1
+  s
+
+fn main() =
+  println(handle worker(\() -> choose(2)) with {
+    choose(m) resume k => flatten(map(\(i) -> k(i), range(0, m))),
+    return r => Cons(r, Nil)
+  })

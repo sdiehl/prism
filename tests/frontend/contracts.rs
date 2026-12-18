@@ -6,19 +6,10 @@ use prism::DumpPhase;
 
 // The same two functions, once with a `logic fn` and contract clauses, once
 // bare. Their executable Core must be byte-identical.
-const WITH_CONTRACTS: &str = "\
-logic fn nonneg(x: Int): Bool = x >= 0
+const WITH_CONTRACTS: &str =
+    include_str!("../fixtures/programs/unformatted/contracts/with_contracts.pr");
 
-fn clamp(x: Int, lo: Int, hi: Int): Int
-  requires lo <= hi
-  ensures |r| nonneg(r)
-  = if x < lo then lo else if x > hi then hi else x
-
-fn use_it(): Int = clamp(5, 0, 10)
-";
-
-const WITHOUT_CONTRACTS: &str = "\
-fn clamp(x: Int, lo: Int, hi: Int): Int =
+const WITHOUT_CONTRACTS: &str = r"fn clamp(x: Int, lo: Int, hi: Int): Int =
   if x < lo then lo else if x > hi then hi else x
 
 fn use_it(): Int = clamp(5, 0, 10)
@@ -80,7 +71,12 @@ fn logical_checker_diagnostics() {
     // Each category maps to its own stable E8xxx code.
     assert_eq!(err_code("fn f(x: Int): Int requires y >= 0 = x\n"), "E8001"); // unresolved
     assert_eq!(
-        err_code("fn g(x: Int): Int = x\n\nfn f(x: Int): Int requires g(x) >= 0 = x\n"),
+        err_code(
+            r"fn g(x: Int): Int = x
+
+fn f(x: Int): Int requires g(x) >= 0 = x
+"
+        ),
         "E8002" // a runtime function is not in logical scope
     );
     assert_eq!(
@@ -88,11 +84,22 @@ fn logical_checker_diagnostics() {
         "E8003"
     ); // clause not Bool
     assert_eq!(
-        err_code("logic fn p(a: Int): Bool = a >= 0\n\nfn f(x: Int): Int requires p(x, x) = x\n"),
+        err_code(
+            r"logic fn p(a: Int): Bool = a >= 0
+
+fn f(x: Int): Int requires p(x, x) = x
+"
+        ),
         "E8004" // wrong arity
     );
     assert_eq!(
-        err_code("logic fn p(a: Int): Bool = a >= 0\nlogic fn p(a: Int): Bool = a <= 0\n\nfn f(x: Int): Int = x\n"),
+        err_code(
+            r"logic fn p(a: Int): Bool = a >= 0
+logic fn p(a: Int): Bool = a <= 0
+
+fn f(x: Int): Int = x
+"
+        ),
         "E8005" // duplicate logical declaration
     );
     assert_eq!(err_code("fn f(x: Int): Int requires \"hi\" = x\n"), "E8000"); // unsupported node
@@ -105,8 +112,7 @@ fn logical_checker_diagnostics() {
 
 #[test]
 fn valid_contract_and_logic_fn_check() {
-    let src = "\
-logic fn nonneg(x: Int): Bool = x >= 0
+    let src = r"logic fn nonneg(x: Int): Bool = x >= 0
 logic fn between(x: Int, lo: Int, hi: Int): Bool = lo <= x && x <= hi
 
 fn clamp(x: Int, lo: Int, hi: Int): Int
@@ -177,10 +183,11 @@ fn interface_is_deterministic() {
 
 #[test]
 fn dump_smt_emits_deterministic_obligations() {
-    let src = "fn clamp(x: Int, lo: Int, hi: Int): Int\n  \
-               requires lo <= hi\n  \
-               ensures |r| lo <= r\n  \
-               = if x < lo then lo else if x > hi then hi else x\n";
+    let src = r"fn clamp(x: Int, lo: Int, hi: Int): Int
+  requires lo <= hi
+  ensures |r| lo <= r
+  = if x < lo then lo else if x > hi then hi else x
+";
     let out = prism::dump(DumpPhase::Smt, src).expect("dump smt");
     assert_eq!(
         out,

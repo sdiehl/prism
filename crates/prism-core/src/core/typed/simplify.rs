@@ -29,7 +29,7 @@ use prism_syntax::error::TypedCoreSimplifyFailure;
 use super::facts::{classify, discriminable, peel, FactEnv, FactKind, RefinedCtor};
 use super::specialize_support::{free_comp_vars, free_value_vars, Rewrite};
 use super::traverse::{bind_value, pattern_binders};
-use super::verify::{instantiate_value_scheme, union_rows};
+use super::verify::{instantiate_value_scheme, representation_preserving_stable, union_rows};
 use super::{
     on_core_stack, CompSig, TypedBinder, TypedComp, TypedCompKind, TypedPattern, TypedValue,
     TypedValueKind, UncheckedTypedCore,
@@ -141,17 +141,23 @@ fn alias_at(alias: &TypedValue, occurrence: &TypedValue) -> Option<TypedValue> {
 // Bindings produced by matching `pat` against the known value `kv`, or `None`
 // if the pattern cannot match it. Binders carry their declared typed shape so
 // `build_arm` can construct a properly typed `Bind`.
+//
+// A constructor or product accepts a field at a subtype of its declared type,
+// while a `Bind` relates binder and value exactly. A field whose stored type
+// differs from its binder's is therefore bound through an explicit
+// representation-preserving cast, and the match declines when no such cast
+// exists.
 fn pat_match(pat: &TypedPattern, kv: &TypedValue) -> Option<Vec<(TypedBinder, TypedValue)>> {
     let fields_binds = |binders: &[Option<TypedBinder>], fields: &[TypedValue]| {
         binders
             .iter()
             .zip(fields)
-            .filter_map(|(b, f)| b.clone().map(|b| (b, f.clone())))
+            .filter_map(|(b, f)| b.clone().map(|b| bound_at(b, f)))
             .collect()
     };
     match (pat, &peel(kv).kind) {
         (TypedPattern::Wild, _) => Some(Vec::new()),
-        (TypedPattern::Var(binder), _) => Some(vec![(binder.clone(), kv.clone())]),
+        (TypedPattern::Var(binder), _) => Some(vec![bound_at(binder.clone(), kv)?]),
         (
             TypedPattern::Ctor { name, fields, .. },
             TypedValueKind::Ctor {
@@ -159,13 +165,26 @@ fn pat_match(pat: &TypedPattern, kv: &TypedValue) -> Option<Vec<(TypedBinder, Ty
                 fields: vfields,
                 ..
             },
-        ) if name == name2 && fields.len() == vfields.len() => Some(fields_binds(fields, vfields)),
+        ) if name == name2 && fields.len() == vfields.len() => fields_binds(fields, vfields),
         (
             TypedPattern::Tuple(fields),
             TypedValueKind::Tuple(vfields) | TypedValueKind::UnboxedTuple(vfields),
-        ) if fields.len() == vfields.len() => Some(fields_binds(fields, vfields)),
+        ) if fields.len() == vfields.len() => fields_binds(fields, vfields),
         _ => None,
     }
+}
+
+fn bound_at(binder: TypedBinder, value: &TypedValue) -> Option<(TypedBinder, TypedValue)> {
+    if binder.ty() == value.ty() {
+        return Some((binder, value.clone()));
+    }
+    representation_preserving_stable(value.ty(), binder.ty()).then(|| {
+        let cast = TypedValue::new(
+            binder.ty().clone(),
+            TypedValueKind::Reinterpret(Box::new(value.clone())),
+        );
+        (binder, cast)
+    })
 }
 
 // Fold a `Prim` over float literals, mirroring the evaluator's
@@ -574,16 +593,12 @@ fn case_of_sequence(x: &TypedBinder, rhs: &TypedComp, body: &TypedComp) -> Optio
 
 impl Rewrite for Simplifier {
     type Ctx = Env;
-    fn scoped_comp<'a>(
+    fn scope_context<'a>(
         &mut self,
-        body: &TypedComp,
         env: &Env,
         binders: impl Iterator<Item = &'a TypedBinder>,
-    ) -> TypedComp {
-        self.comp(
-            body,
-            &env.narrow(&binders.map(TypedBinder::name).collect::<Vec<_>>()),
-        )
+    ) -> Option<Self::Ctx> {
+        Some(env.narrow(&binders.map(TypedBinder::name).collect::<Vec<_>>()))
     }
 
     fn value(&mut self, v: &TypedValue, env: &Env) -> TypedValue {
@@ -623,7 +638,205 @@ impl Rewrite for Simplifier {
 impl Simplifier {
     // Only a chain of retained binds can propagate the rewritten suffix's
     // free names. Branches and replacements start their own lazy scan.
-    #[allow(clippy::too_many_lines)]
+    fn simplify_bind(
+        &mut self,
+        comp: &TypedComp,
+        env: &Env,
+        rhs: &TypedComp,
+        x: &TypedBinder,
+        body: &TypedComp,
+        suffix: &mut Option<fv::Set>,
+    ) -> TypedComp {
+        let rhs2 = self.comp(rhs, env);
+        let mut benv = env.narrow(&[x.name]);
+        if let TypedCompKind::Return(v) = &rhs2.kind {
+            benv.bind(x.name, v);
+        }
+        let body2 = self.with_suffix(body, &benv, suffix);
+        if let Some(sequence) = case_of_sequence(x, &rhs2, &body2) {
+            self.ticks += 1;
+            *suffix = None;
+            return sequence;
+        }
+        // Case-of-case (terminating-by-construction): when `rhs` is a
+        // case/if of known returns and `body` immediately scrutinizes
+        // `x`, float into the arms, collapsing the inner scrutinee on
+        // the spot.
+        if let Some(coc) = case_of_case(x, &rhs2, &body2) {
+            self.ticks += 1;
+            *suffix = None;
+            return coc;
+        }
+        // Used-once-thunk inlining (canonical immediate-force shape):
+        // a thunk bound and then immediately forced once collapses to
+        // its computation, dropping the allocation. Sound because
+        // Prism thunks are not memoized, so the inline runs it
+        // exactly as often; `x` not free in `rest` confirms the force
+        // was the only use.
+        if let TypedCompKind::Return(v) = &rhs2.kind {
+            if let TypedValueKind::Thunk(c) = &peel(v).kind {
+                if let TypedCompKind::Bind(forced, y, rest) = &body2.kind {
+                    let forces_x = matches!(
+                        &forced.kind,
+                        TypedCompKind::Force(fv)
+                            if matches!(&peel(fv).kind, TypedValueKind::Var { name, .. } if *name == x.name)
+                    );
+                    if forces_x && !free_comp_vars(rest).contains(&x.name) {
+                        self.ticks += 1;
+                        *suffix = None;
+                        return TypedComp::new(
+                            body2.sig.clone(),
+                            TypedCompKind::Bind(c.clone(), y.clone(), rest.clone()),
+                        );
+                    }
+                }
+            }
+        }
+        if matches!(rhs2.kind, TypedCompKind::Return(_))
+            && !suffix
+                .get_or_insert_with(|| free_comp_vars(&body2))
+                .contains(&x.name)
+        {
+            self.ticks += 1; // dead-let
+            body2
+        } else {
+            if let Some(free) = suffix {
+                fv::prepend_bind(free, x.name, free_comp_vars(&rhs2));
+            }
+            TypedComp::new(
+                comp.sig.clone(),
+                TypedCompKind::Bind(Box::new(rhs2), x.clone(), Box::new(body2)),
+            )
+        }
+    }
+
+    fn simplify_case(
+        &mut self,
+        comp: &TypedComp,
+        env: &Env,
+        scrut: &TypedValue,
+        arms: &[(TypedPattern, TypedComp)],
+    ) -> TypedComp {
+        // A first arm that matches unconditionally selects itself
+        // whatever the scrutinee holds; every later arm is
+        // unreachable. `pat_match` on a wildcard or variable pattern
+        // never fails, so this needs no shape knowledge at all.
+        if let Some((pat @ (TypedPattern::Wild | TypedPattern::Var(_)), body)) = arms.first() {
+            if let Some(binds) = pat_match(pat, scrut) {
+                self.ticks += 1;
+                return build_arm(binds, body);
+            }
+        }
+        // The same soundness rule `Cont::select` carries: selecting an
+        // arm by scanning in order treats every earlier arm's failed
+        // match as a proof of mismatch, which only a discriminable
+        // head provides. `known_shape` returns only such values today;
+        // the guard makes that obligation this rule's own rather than
+        // an invariant inherited from what the env happens to store.
+        if let Some(kv) = env.known_shape(scrut).filter(discriminable) {
+            for (pat, body) in arms {
+                if let Some(binds) = pat_match(pat, &kv) {
+                    self.ticks += 1; // case-of-known-constructor
+                    return build_arm(binds, body);
+                }
+            }
+        }
+        // A scrutinee an enclosing arm already refined collapses
+        // without a known value: the refinement proves the
+        // constructor, and the enclosing arm's field binders stand in
+        // for the fields.
+        if let TypedValueKind::Var { name, .. } = &peel(scrut).kind {
+            if let Some(selected) = env
+                .refinement(*name)
+                .and_then(|refined| select_refined(refined, scrut, arms))
+            {
+                self.ticks += 1;
+                return selected;
+            }
+        }
+        let scrut2 = self.value(scrut, env);
+        let arms2: Vec<(TypedPattern, TypedComp)> = arms
+            .iter()
+            .map(|(p, b)| {
+                let binders: Vec<_> = pattern_binders(p).map(TypedBinder::name).collect();
+                let mut e = env.narrow(&binders);
+                // Inside a constructor arm the scrutinee variable is
+                // provably that constructor with these field binders;
+                // record the refinement for nested scrutinies of the
+                // same variable.
+                if let TypedPattern::Ctor {
+                    name: ctor, fields, ..
+                } = p
+                {
+                    if let TypedValueKind::Var { name, .. } = &peel(&scrut2).kind {
+                        if !binders.contains(name) {
+                            e.refine_ctor(
+                                *name,
+                                RefinedCtor {
+                                    name: *ctor,
+                                    fields: fields.clone(),
+                                },
+                            );
+                        }
+                    }
+                }
+                (p.clone(), self.comp(b, &e))
+            })
+            .collect();
+        let row = branch_row(comp.sig.effects(), arms2.iter().map(|(_, body)| body));
+        TypedComp::new(
+            CompSig::new(comp.sig.result.clone(), row),
+            TypedCompKind::Case(scrut2, arms2),
+        )
+    }
+
+    fn simplify_if(
+        &mut self,
+        comp: &TypedComp,
+        env: &Env,
+        scrut: &TypedValue,
+        t: &TypedComp,
+        e: &TypedComp,
+    ) -> TypedComp {
+        let scrut2 = self.value(scrut, env);
+        // A literal condition selects its branch outright. The
+        // condition is a value, so discarding the untaken branch
+        // drops no effect.
+        if let TypedValueKind::Bool(b) = &peel(&scrut2).kind {
+            self.ticks += 1;
+            return if *b { t.clone() } else { e.clone() };
+        }
+        // A bare monomorphic variable condition is provably `true` in
+        // the then branch and `false` in the else branch; recording
+        // that as a constant fact lets later uses and nested
+        // conditions on the same variable fold. A wrapped or
+        // instantiated occurrence declines: the fabricated literal
+        // would not carry the variable's own type.
+        let refined = |b: bool| {
+            let mut branch_env = env.clone();
+            if let TypedValueKind::Var {
+                name,
+                instantiation,
+            } = &scrut2.kind
+            {
+                if instantiation.is_empty() {
+                    branch_env.bind(
+                        *name,
+                        &TypedValue::new(scrut2.ty.clone(), TypedValueKind::Bool(b)),
+                    );
+                }
+            }
+            branch_env
+        };
+        let t2 = self.comp(t, &refined(true));
+        let e2 = self.comp(e, &refined(false));
+        let row = branch_row(comp.sig.effects(), [&t2, &e2]);
+        TypedComp::new(
+            CompSig::new(comp.sig.result.clone(), row),
+            TypedCompKind::If(scrut2, Box::new(t2), Box::new(e2)),
+        )
+    }
+
     fn with_suffix(
         &mut self,
         comp: &TypedComp,
@@ -635,182 +848,10 @@ impl Simplifier {
         // `descend_comp`.
         on_core_stack(|| match &comp.kind {
             TypedCompKind::Bind(rhs, x, body) => {
-                let rhs2 = self.comp(rhs, env);
-                let mut benv = env.narrow(&[x.name]);
-                if let TypedCompKind::Return(v) = &rhs2.kind {
-                    benv.bind(x.name, v);
-                }
-                let body2 = self.with_suffix(body, &benv, suffix);
-                if let Some(sequence) = case_of_sequence(x, &rhs2, &body2) {
-                    self.ticks += 1;
-                    *suffix = None;
-                    return sequence;
-                }
-                // Case-of-case (terminating-by-construction): when `rhs` is a
-                // case/if of known returns and `body` immediately scrutinizes
-                // `x`, float into the arms, collapsing the inner scrutinee on
-                // the spot.
-                if let Some(coc) = case_of_case(x, &rhs2, &body2) {
-                    self.ticks += 1;
-                    *suffix = None;
-                    return coc;
-                }
-                // Used-once-thunk inlining (canonical immediate-force shape):
-                // a thunk bound and then immediately forced once collapses to
-                // its computation, dropping the allocation. Sound because
-                // Prism thunks are not memoized, so the inline runs it
-                // exactly as often; `x` not free in `rest` confirms the force
-                // was the only use.
-                if let TypedCompKind::Return(v) = &rhs2.kind {
-                    if let TypedValueKind::Thunk(c) = &peel(v).kind {
-                        if let TypedCompKind::Bind(forced, y, rest) = &body2.kind {
-                            let forces_x = matches!(
-                                &forced.kind,
-                                TypedCompKind::Force(fv)
-                                    if matches!(&peel(fv).kind, TypedValueKind::Var { name, .. } if *name == x.name)
-                            );
-                            if forces_x && !free_comp_vars(rest).contains(&x.name) {
-                                self.ticks += 1;
-                                *suffix = None;
-                                return TypedComp::new(
-                                    body2.sig.clone(),
-                                    TypedCompKind::Bind(c.clone(), y.clone(), rest.clone()),
-                                );
-                            }
-                        }
-                    }
-                }
-                if matches!(rhs2.kind, TypedCompKind::Return(_))
-                    && !suffix
-                        .get_or_insert_with(|| free_comp_vars(&body2))
-                        .contains(&x.name)
-                {
-                    self.ticks += 1; // dead-let
-                    body2
-                } else {
-                    if let Some(free) = suffix {
-                        fv::prepend_bind(free, x.name, free_comp_vars(&rhs2));
-                    }
-                    TypedComp::new(
-                        comp.sig.clone(),
-                        TypedCompKind::Bind(Box::new(rhs2), x.clone(), Box::new(body2)),
-                    )
-                }
+                self.simplify_bind(comp, env, rhs, x, body, suffix)
             }
-            TypedCompKind::Case(scrut, arms) => {
-                // A first arm that matches unconditionally selects itself
-                // whatever the scrutinee holds; every later arm is
-                // unreachable. `pat_match` on a wildcard or variable pattern
-                // never fails, so this needs no shape knowledge at all.
-                if let Some((pat @ (TypedPattern::Wild | TypedPattern::Var(_)), body)) =
-                    arms.first()
-                {
-                    if let Some(binds) = pat_match(pat, scrut) {
-                        self.ticks += 1;
-                        return build_arm(binds, body);
-                    }
-                }
-                // The same soundness rule `Cont::select` carries: selecting an
-                // arm by scanning in order treats every earlier arm's failed
-                // match as a proof of mismatch, which only a discriminable
-                // head provides. `known_shape` returns only such values today;
-                // the guard makes that obligation this rule's own rather than
-                // an invariant inherited from what the env happens to store.
-                if let Some(kv) = env.known_shape(scrut).filter(discriminable) {
-                    for (pat, body) in arms {
-                        if let Some(binds) = pat_match(pat, &kv) {
-                            self.ticks += 1; // case-of-known-constructor
-                            return build_arm(binds, body);
-                        }
-                    }
-                }
-                // A scrutinee an enclosing arm already refined collapses
-                // without a known value: the refinement proves the
-                // constructor, and the enclosing arm's field binders stand in
-                // for the fields.
-                if let TypedValueKind::Var { name, .. } = &peel(scrut).kind {
-                    if let Some(selected) = env
-                        .refinement(*name)
-                        .and_then(|refined| select_refined(refined, scrut, arms))
-                    {
-                        self.ticks += 1;
-                        return selected;
-                    }
-                }
-                let scrut2 = self.value(scrut, env);
-                let arms2: Vec<(TypedPattern, TypedComp)> = arms
-                    .iter()
-                    .map(|(p, b)| {
-                        let binders: Vec<_> = pattern_binders(p).map(TypedBinder::name).collect();
-                        let mut e = env.narrow(&binders);
-                        // Inside a constructor arm the scrutinee variable is
-                        // provably that constructor with these field binders;
-                        // record the refinement for nested scrutinies of the
-                        // same variable.
-                        if let TypedPattern::Ctor {
-                            name: ctor, fields, ..
-                        } = p
-                        {
-                            if let TypedValueKind::Var { name, .. } = &peel(&scrut2).kind {
-                                if !binders.contains(name) {
-                                    e.refine_ctor(
-                                        *name,
-                                        RefinedCtor {
-                                            name: *ctor,
-                                            fields: fields.clone(),
-                                        },
-                                    );
-                                }
-                            }
-                        }
-                        (p.clone(), self.comp(b, &e))
-                    })
-                    .collect();
-                let row = branch_row(comp.sig.effects(), arms2.iter().map(|(_, body)| body));
-                TypedComp::new(
-                    CompSig::new(comp.sig.result.clone(), row),
-                    TypedCompKind::Case(scrut2, arms2),
-                )
-            }
-            TypedCompKind::If(scrut, t, e) => {
-                let scrut2 = self.value(scrut, env);
-                // A literal condition selects its branch outright. The
-                // condition is a value, so discarding the untaken branch
-                // drops no effect.
-                if let TypedValueKind::Bool(b) = &peel(&scrut2).kind {
-                    self.ticks += 1;
-                    return if *b { (**t).clone() } else { (**e).clone() };
-                }
-                // A bare monomorphic variable condition is provably `true` in
-                // the then branch and `false` in the else branch; recording
-                // that as a constant fact lets later uses and nested
-                // conditions on the same variable fold. A wrapped or
-                // instantiated occurrence declines: the fabricated literal
-                // would not carry the variable's own type.
-                let refined = |b: bool| {
-                    let mut branch_env = env.clone();
-                    if let TypedValueKind::Var {
-                        name,
-                        instantiation,
-                    } = &scrut2.kind
-                    {
-                        if instantiation.is_empty() {
-                            branch_env.bind(
-                                *name,
-                                &TypedValue::new(scrut2.ty.clone(), TypedValueKind::Bool(b)),
-                            );
-                        }
-                    }
-                    branch_env
-                };
-                let t2 = self.comp(t, &refined(true));
-                let e2 = self.comp(e, &refined(false));
-                let row = branch_row(comp.sig.effects(), [&t2, &e2]);
-                TypedComp::new(
-                    CompSig::new(comp.sig.result.clone(), row),
-                    TypedCompKind::If(scrut2, Box::new(t2), Box::new(e2)),
-                )
-            }
+            TypedCompKind::Case(scrut, arms) => self.simplify_case(comp, env, scrut, arms),
+            TypedCompKind::If(scrut, t, e) => self.simplify_if(comp, env, scrut, t, e),
             TypedCompKind::UnboxedProject(value, field) => {
                 let value2 = self.value(value, env);
                 // Projecting from a record whose construction is in view

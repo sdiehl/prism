@@ -1,0 +1,26 @@
+effect Ask
+  ask() : Int
+
+fn shadow(x : Int) : Int =
+  let x = x + 1
+  x * 2
+
+fn arms(xs : List(Int)) : Int =
+  match xs of
+    [] => 0
+    x :: rest => x + arms(rest)
+
+fn asking(n : Int) : Int =
+  handle ask() + n with
+    ask() resume k => k(n)
+    return v => v * 2
+
+fn counting(limit : Int) : Int =
+  var total := 0
+  for i in srange(0, limit) do
+    total += i
+  total
+
+fn main() =
+  let f = \(y) -> y + shadow(1)
+  println(f(asking(arms([1, 2]) + counting(3))))

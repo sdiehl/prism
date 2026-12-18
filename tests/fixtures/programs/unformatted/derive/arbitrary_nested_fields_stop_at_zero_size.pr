@@ -1,0 +1,9 @@
+
+import Test (..)
+import Quickcheck (..)
+type Entry = Entry(String) deriving (Show, Arbitrary)
+type Section = Section(Entry) deriving (Show, Arbitrary)
+fn sample(n) : Section = gen_at(arb_gen(), 42u64, n)
+fn main() =
+  println(show(sample(1)))
+  println(show(sample(0)))

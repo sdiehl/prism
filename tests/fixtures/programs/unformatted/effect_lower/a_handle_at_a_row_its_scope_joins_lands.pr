@@ -1,0 +1,19 @@
+effect Tick
+  tick() : Int
+
+effect Peek
+  peek(Int) : Int
+
+fn both(a : () -> Int ! {| e}, b : () -> Int ! {| e}) : Int ! {| e} =
+  let x =
+    handle a() with
+      tick() resume k => k(1)
+      return r => r
+  x + b()
+
+fn main() =
+  let total =
+    handle both(\() -> tick() * 100, \() -> peek(2)) with
+      peek(n) resume k => k(n) * 10
+      return r => r
+  println(total)

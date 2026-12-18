@@ -11,15 +11,13 @@ use std::path::Path;
 use serde_json::Value;
 
 use prism::lineage::provenance::OP_FS_WRITE_FILE;
+use prism::store::bridge;
 
 use crate::support::{assert_success, prism, TempDir};
 
 // A program that observes one file, one environment variable, and its argument
 // count, then prints all three. Every observed input becomes a graph node.
-const PROGRAM: &str = "fn main() : Unit ! {IO} =\n  \
-    let cfg = read_file(\"input.json\")\n  \
-    let who = getenv(\"PRISM_RUN_USER\")\n  \
-    println(\"cfg={cfg} who={who} argc={args_count()}\")\n";
+const PROGRAM: &str = include_str!("../fixtures/programs/run_lineage/program.pr");
 
 const ENV_VAR: &str = "PRISM_RUN_USER";
 
@@ -460,10 +458,7 @@ fn verify_lineage_replays_and_rehashes_then_names_a_tampered_input() {
 
 // A program that reads a file and writes a derived one, so its run graph gains a
 // file-write output node keyed by the written path.
-const WRITE_PROGRAM: &str = "fn main() : Unit ! {IO} =\n  \
-    let cfg = read_file(\"input.json\")\n  \
-    write_file(\"out.txt\", \"seen:{cfg}\")\n  \
-    println(\"wrote out.txt\")\n";
+const WRITE_PROGRAM: &str = include_str!("../fixtures/programs/run_lineage/write_program.pr");
 
 // Record a run of an arbitrary program in `dir`, writing the named input files
 // first, and return the parsed `.plineage` sidecar.
@@ -742,14 +737,17 @@ fn mismatched_replay_names_the_event_index_and_expected_operation() {
     );
 }
 
-// The replay contract extends to writes: a program that writes a file re-executes the write on
+// The replay contract extends to writes: a program that writes a file consumes the recorded result on
 // replay, so its output event recurs identically and the trace digest is unchanged.
 #[test]
 fn record_and_replay_reproduce_identical_write_events() {
     let dir = TempDir::new("run-lineage", "h3-write");
     let target = dir.join("out.txt");
     let program = format!(
-        "fn main() : Unit ! {{IO}} =\n  write_file(\"{}\", \"payload\")\n  println(\"{{args_count()}}\")\n",
+        r#"fn main() : Unit ! {{IO}} =
+  write_file("{}", "payload")
+  println("{{args_count()}}")
+"#,
         target.display()
     );
     let full = prism::with_prelude(&program);
@@ -790,4 +788,71 @@ fn record_and_replay_reproduce_identical_write_events() {
         .observations
         .iter()
         .any(|observation| matches!(observation, prism::Observation::FileCommit { path, .. } if path == target.to_str().unwrap())));
+}
+
+#[test]
+fn replay_checks_requests_and_never_repeats_an_append() {
+    let dir = TempDir::new("run-lineage", "append-once");
+    let path = dir.join("out.txt");
+    let src = prism::with_prelude(&format!(
+        r#"fn main() =
+  let _ = append_file("{}", "payload")
+  println(getenv("PRISM_REPLAY_EXAMPLE"))
+"#,
+        path.display()
+    ));
+    let roots = prism::default_roots(Path::new("."));
+    let cfg = prism::Config::default();
+    let recorded = prism::record_run_on(
+        &src,
+        &roots,
+        &mut Vec::new(),
+        &mut std::io::empty(),
+        &cfg,
+        vec![],
+    )
+    .unwrap();
+    let replay =
+        |source: &str| prism::replay_run_on(source, &roots, &mut Vec::new(), &recorded.trace, &cfg);
+    let served = replay(&src).unwrap();
+    assert_eq!(served.canonical_trace, recorded.canonical_trace);
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "payload");
+    for changed in [
+        src.replace("payload", "different"),
+        src.replace("PRISM_REPLAY_EXAMPLE", "DIFFERENT"),
+        src.replace("append_file(", "write_file("),
+    ] {
+        assert!(replay(&changed).is_err());
+    }
+}
+
+#[test]
+fn replay_serves_store_reads_without_repeating_puts() {
+    let dir = TempDir::new("run-lineage", "store");
+    let root = dir.store_root();
+    let src = prism::with_prelude(&format!(
+        r#"fn main() =
+  let root = "{}"
+  let _ = prim_store_put(root, "slot", "recorded")
+  if prim_store_has(root, "slot") then
+    println(prim_store_get(root, "slot"))
+  else
+    println("absent")
+"#,
+        root.display()
+    ));
+    let roots = prism::default_roots(Path::new("."));
+    let cfg = prism::Config::default();
+    let mut out = Vec::new();
+    let recorded =
+        prism::record_run_on(&src, &roots, &mut out, &mut std::io::empty(), &cfg, vec![]).unwrap();
+    assert_eq!(out, b"recorded\n");
+    bridge::put(&root, "slot", "changed").unwrap();
+    let served =
+        prism::replay_run_on(&src, &roots, &mut Vec::new(), &recorded.trace, &cfg).unwrap();
+    assert_eq!(served.canonical_trace, recorded.canonical_trace);
+    assert_eq!(
+        bridge::get(&root, "slot").unwrap().as_deref(),
+        Some("changed")
+    );
 }

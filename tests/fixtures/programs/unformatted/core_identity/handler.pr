@@ -1,0 +1,15 @@
+effect Oracle
+  oracle_read() : Int
+  oracle_note(Int) : Unit
+
+fn consult() : Int ! {Oracle} =
+  let a = oracle_read()
+  oracle_note(a)
+  a + oracle_read()
+
+fn main() : Unit ! {IO} =
+  let r = handle consult() with
+    oracle_read() resume k => k(7)
+    oracle_note(v) resume k => k(())
+    return x => x
+  println(show(r))

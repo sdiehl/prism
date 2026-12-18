@@ -14,34 +14,14 @@ use serde_json::Value;
 
 // Exactly one binding of the expected type (`w`) and nothing else that fits:
 // the unambiguous case `--fill` is allowed to rewrite.
-const ONE_EXACT: &str = "\
-type Widget = Widget { size : Int }
-
-fn resize(w : Widget) : Widget ! {} = ?answer
-
-fn main() = println(resize(Widget { size = 1 }).size)
-";
+const ONE_EXACT: &str = include_str!("../fixtures/programs/unformatted/holes/one_exact.pr");
 
 // Two bindings of the expected type: a rewrite would be a coin flip.
-const TWO_EXACT: &str = "\
-type Widget = Widget { size : Int }
-
-fn choose(a : Widget, b : Widget) : Widget ! {} = ?answer
-
-fn main() = println(choose(Widget { size = 1 }, Widget { size = 2 }).size)
-";
+const TWO_EXACT: &str = include_str!("../fixtures/programs/unformatted/holes/two_exact.pr");
 
 // The only candidate is polymorphic: compatible by instantiation, not identical,
 // so no rewrite is licensed.
-const INEXACT_ONLY: &str = "\
-type Widget = Widget { size : Int }
-
-fn identity(x) = x
-
-fn resizer() : ((Widget) -> Widget) ! {} = ?answer
-
-fn main() = println(identity(1))
-";
+const INEXACT_ONLY: &str = include_str!("../fixtures/programs/unformatted/holes/inexact_only.pr");
 
 // A hole with no constraint on it fits every name in scope, so the human report
 // must truncate where the CLI says it does.
@@ -159,7 +139,11 @@ fn an_unconstrained_hole_truncates_its_candidate_list() {
 #[test]
 fn a_hole_free_file_reports_nothing() {
     let dir = TempDir::new("holes", "empty");
-    let path = write_case(&dir, "plain.pr", "fn main() = println(1)\n");
+    let path = write_case(
+        &dir,
+        "plain.pr",
+        include_str!("../fixtures/programs/shared/println_one.pr"),
+    );
     let out = run(&path, &["--at-hole"]);
     assert_eq!(success_stdout(&out), "");
 }

@@ -22,11 +22,11 @@ fn run_counter(init) =
         (force t@46)(t@45) to t@47
         (force t@47)(t@44)
       }
-    put(s2, k) =>
-      thunk { \_s.
+    put(s2, %local0) =>
+      thunk { \%local1.
         return s2 to t@48
         return () to t@49
-        return k to t@50
+        return %local0 to t@50
         (force t@50)(t@49) to t@51
         (force t@51)(t@48)
       }

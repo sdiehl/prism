@@ -1,0 +1,15 @@
+type Doc = Empty | Text(String) | Nest(Doc, Doc)
+
+type Wrap = Wrap(Doc)
+
+alias Docs = List(Doc)
+
+effect Render
+  emit_doc(Doc) : Unit
+
+class Pretty(a)
+  pretty : (a) -> Doc
+
+fn render(d: Doc): String = ""
+
+fn main(): Unit = ()

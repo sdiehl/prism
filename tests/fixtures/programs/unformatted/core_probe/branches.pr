@@ -1,0 +1,8 @@
+
+fn choose(x : Bool) =
+  if x then
+    if true then 7 else 9
+  else
+    if false then 11 else 13
+
+fn main() = println(choose(true) + choose(false))

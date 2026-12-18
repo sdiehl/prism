@@ -1,0 +1,12 @@
+type Row = Tip | Node(Int, Row)
+
+fn build(n : Int) : Row =
+  if n == 0 then Tip else Node(n, build(n - 1))
+
+fn len(r : Row) : Int =
+  match r of
+    Tip => 0
+    Node(_, rest) => 1 + len(rest)
+
+fn main() : Int =
+  len(build(2))

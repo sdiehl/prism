@@ -39,7 +39,7 @@ use super::{
 // mechanics, effect-runtime behavior) ships without moving code identity. Held
 // separate from the compiler version so a routine release does not needlessly
 // invalidate every snapshot.
-const RUNTIME_SEMANTICS_VERSION: &str = "1";
+const RUNTIME_SEMANTICS_VERSION: &str = "2";
 
 // The semantic execution identity a continuation snapshot is bound to: code
 // identity (the namespace root), the standard-library root it links against, the
@@ -78,8 +78,8 @@ pub(super) fn identity_of<'a>(
 
 /// # Examples
 /// ```
-/// let src = prism::with_prelude("fn main() = print(1 + 2)");
-/// let run = prism::interpret(&src).unwrap();
+/// let src = prism_compiler::with_prelude("fn main() = print(1 + 2)");
+/// let run = prism_compiler::interpret(&src).unwrap();
 /// assert_eq!(run.out[0].show(), "3");
 /// ```
 ///
@@ -204,13 +204,16 @@ pub fn interpret_io_on_with_args_deferred_holes(
     interpret_io_on_with_args_policy(src, roots, out_sink, input, cfg, args, IoPolicy::DeferHoles)
 }
 
-#[derive(Clone, Copy)]
-pub(crate) enum IoPolicy {
+#[derive(Clone, Copy, Debug)]
+pub enum IoPolicy {
     Checked(Option<usize>),
+    Test { entry: Sym, steps: usize },
     DeferHoles,
 }
 
-pub(crate) fn interpret_io_on_with_args_policy(
+/// # Errors
+/// Reports compilation, evaluation and input/output failures.
+pub fn interpret_io_on_with_args_policy(
     src: &str,
     roots: &[Root],
     out_sink: &mut dyn Write,
@@ -219,7 +222,15 @@ pub(crate) fn interpret_io_on_with_args_policy(
     args: Vec<String>,
     policy: IoPolicy,
 ) -> Result<Run, Error> {
+    let entry = match policy {
+        IoPolicy::Test { entry, .. } => entry,
+        _ => cfg.execution_entry(),
+    };
     let (core, budget) = match policy {
+        IoPolicy::Test { steps, .. } => (
+            prepared_core(src, roots, &cfg.clone().with_test_entry(entry))?,
+            Some(steps),
+        ),
         IoPolicy::Checked(budget) => (prepared_core(src, roots, cfg)?, budget),
         IoPolicy::DeferHoles => (prepared_core_deferred_holes(src, roots, cfg)?, None),
     };
@@ -229,7 +240,7 @@ pub(crate) fn interpret_io_on_with_args_policy(
         timing::Phase::Eval,
         "",
         || {
-            run_io_limited(&core, out_sink, input, args, Some(&identity), budget)
+            run_io_limited(&core, out_sink, input, args, Some(&identity), budget, entry)
                 .map_err(Error::RuntimeEvaluation)
         },
         |_| timing::RowExtras::default(),

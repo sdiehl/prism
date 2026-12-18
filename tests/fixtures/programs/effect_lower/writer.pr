@@ -1,0 +1,13 @@
+effect Writer
+  tell(Int) : Unit
+
+fn trace() : Unit ! {Writer} =
+  tell(1)
+  tell(2)
+
+fn run_writer() =
+  let f =
+    handle trace() with
+      tell(m) resume k => \(log) -> k(())(Cons(m, log))
+      return r => \(log) -> log
+  f(Nil)

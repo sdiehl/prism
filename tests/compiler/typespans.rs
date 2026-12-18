@@ -244,8 +244,7 @@ fn logic_expression_spans_are_a_distinct_level() {
     // erased before Core, so they carry the dedicated `logic` level. `extract`
     // validates the whole document through `from_json`, so this also proves the
     // logic spans nest cleanly with the body spans and never cross them.
-    let source = "\
-logic fn nonneg(x : Int) : Bool = x >= 0
+    let source = r"logic fn nonneg(x : Int) : Bool = x >= 0
 
 fn f(x : Int) : Int
   requires x >= 0

@@ -158,7 +158,12 @@ fn summaries_follow_stored_parameters_and_recursive_groups() {
     let report = |x, y| {
         dump(
             DumpPhase::TypeProperties,
-            &with_prelude(&format!("{x}\n{y}\n{data}\nfn main() = ()")),
+            &with_prelude(&format!(
+                r"{x}
+{y}
+{data}
+fn main() = ()"
+            )),
         )
         .unwrap()
     };

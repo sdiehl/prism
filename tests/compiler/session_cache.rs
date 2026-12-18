@@ -58,9 +58,20 @@ fn trivia_edit_reuses_semantics_and_rebases_diagnostics() {
     let session = CompilerSession::new();
     let cfg = Config::default().with_session(session.clone());
     let roots = [Root::Embedded(prism::stdlib::STDLIB)];
-    let before = with_prelude("fn answer() : Int ! {IO} =\n  let unused = 1\n  42\n");
-    let after =
-        with_prelude("\n-- shifted trivia\nfn answer () : Int ! {IO} =\n  let unused = 1\n  42\n");
+    let before = with_prelude(
+        r"fn answer() : Int ! {IO} =
+  let unused = 1
+  42
+",
+    );
+    let after = with_prelude(
+        r"
+-- shifted trivia
+fn answer () : Int ! {IO} =
+  let unused = 1
+  42
+",
+    );
 
     let first = check_on_in(&before, &roots, &cfg).unwrap();
     let second = check_on_in(&after, &roots, &cfg).unwrap();
@@ -120,7 +131,11 @@ fn trivia_edit_reuses_semantics_and_rebases_diagnostics() {
 fn imported_module_trivia_reuses_the_frontend_query() {
     let session = CompilerSession::new();
     let cfg = Config::default().with_session(session.clone());
-    let source = with_prelude("import Helper\nfn answer() : Int = Helper.value()\n");
+    let source = with_prelude(
+        r"import Helper
+fn answer() : Int = Helper.value()
+",
+    );
     let roots = |module: &str| {
         vec![
             Root::source_bundle(
@@ -134,7 +149,12 @@ fn imported_module_trivia_reuses_the_frontend_query() {
     let first = check_on_in(&source, &roots("pub fn value() : Int = 42\n"), &cfg).unwrap();
     let second = check_on_in(
         &source,
-        &roots("\n-- module trivia\npub fn value () : Int = 42\n"),
+        &roots(
+            r"
+-- module trivia
+pub fn value () : Int = 42
+",
+        ),
         &cfg,
     )
     .unwrap();

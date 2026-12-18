@@ -87,7 +87,11 @@ enum Frame<'a> {
         body: &'a Comp,
         outer_external: Set,
     },
-    RestoreExternal(Set),
+    LeaveBinding {
+        binder: Sym,
+        previous: Option<i64>,
+        outer_external: Set,
+    },
     BranchElse {
         alternative: &'a Comp,
         base: Env,
@@ -99,11 +103,6 @@ enum Frame<'a> {
     FinishCaseArm {
         state: CaseState<'a>,
         pattern_vars: Set,
-    },
-    WithReuseBody {
-        token: Sym,
-        body: &'a Comp,
-        outer_external: Set,
     },
     FinishLambda {
         parent_env: Env,
@@ -140,17 +139,25 @@ impl<'a> Simulator<'a> {
                 body,
                 outer_external,
             } => {
-                if binder.as_str() != names::WILD {
-                    self.env.insert(binder, 1);
-                }
-                self.external.clone_from(&outer_external);
-                self.external.remove(&binder);
-                self.frames.push(Frame::RestoreExternal(outer_external));
-                self.frames.push(Frame::Comp(body));
+                self.enter_binding(binder, body, outer_external, false);
                 Ok(())
             }
-            Frame::RestoreExternal(external) => {
-                self.external = external;
+            Frame::LeaveBinding {
+                binder,
+                previous,
+                outer_external,
+            } => {
+                let tokens = self.env.remove(&binder).unwrap_or_default();
+                if tokens != 0 {
+                    return Err(TokenFault::ScopeExit {
+                        var: binder,
+                        tokens,
+                    });
+                }
+                if let Some(count) = previous {
+                    self.env.insert(binder, count);
+                }
+                self.external = outer_external;
                 Ok(())
             }
             Frame::BranchElse { alternative, base } => {
@@ -168,18 +175,6 @@ impl<'a> Simulator<'a> {
                 state,
                 pattern_vars,
             } => self.finish_case_arm(state, pattern_vars),
-            Frame::WithReuseBody {
-                token,
-                body,
-                outer_external,
-            } => {
-                self.env.insert(token, 1);
-                self.external.clone_from(&outer_external);
-                self.external.remove(&token);
-                self.frames.push(Frame::RestoreExternal(outer_external));
-                self.frames.push(Frame::Comp(body));
-                Ok(())
-            }
             Frame::FinishLambda {
                 parent_env,
                 parent_external,
@@ -199,6 +194,25 @@ impl<'a> Simulator<'a> {
         }
     }
 
+    // Save the outer balance after the RHS has spent its tokens. A homonymous
+    // local owns an independent balance until its lexical scope ends.
+    fn enter_binding(&mut self, binder: Sym, body: &'a Comp, outer_external: Set, borrowed: bool) {
+        if binder.as_str() != names::WILD {
+            let previous = self.env.insert(binder, i64::from(!borrowed));
+            if borrowed {
+                self.external.insert(binder);
+            } else {
+                self.external.remove(&binder);
+            }
+            self.frames.push(Frame::LeaveBinding {
+                binder,
+                previous,
+                outer_external,
+            });
+        }
+        self.frames.push(Frame::Comp(body));
+    }
+
     fn comp(&mut self, comp: &'a Comp) -> Result<(), TokenFault> {
         match comp {
             Comp::Dup(Value::Var(var)) => {
@@ -209,11 +223,7 @@ impl<'a> Simulator<'a> {
                 // Renaming a loan extends it without spending or minting a token.
                 if let Comp::Return(Value::Var(var)) = &**bound {
                     if self.external.contains(var) && binder.as_str() != names::WILD {
-                        self.env.insert(*binder, 0);
-                        let outer_external = self.external.clone();
-                        self.external.insert(*binder);
-                        self.frames.push(Frame::RestoreExternal(outer_external));
-                        self.frames.push(Frame::Comp(body));
+                        self.enter_binding(*binder, body, self.external.clone(), true);
                         return Ok(());
                     }
                 }
@@ -260,8 +270,8 @@ impl<'a> Simulator<'a> {
                 self.frames.push(Frame::UseValue(cell));
             }
             Comp::WithReuse { token, freed, body } => {
-                self.frames.push(Frame::WithReuseBody {
-                    token: *token,
+                self.frames.push(Frame::BindRight {
+                    binder: *token,
                     body,
                     outer_external: self.external.clone(),
                 });
@@ -407,7 +417,11 @@ impl<'a> Simulator<'a> {
             if self.env.get(&var).copied().unwrap_or(0) != 0 {
                 return Err(TokenFault::ArmLeak { field: var });
             }
-            self.env.remove(&var);
+            if let Some(count) = state.base.get(&var) {
+                self.env.insert(var, *count);
+            } else {
+                self.env.remove(&var);
+            }
         }
         self.external.clone_from(&state.outer_external);
         state.merged = Some(match state.merged {
@@ -616,6 +630,26 @@ mod tests {
                 callee: observe,
             }
         );
+    }
+
+    #[test]
+    fn consuming_a_shadow_does_not_discharge_the_outer_token() {
+        let x = Sym::new("x");
+        let body = Comp::Bind(
+            Box::new(Comp::Return(Value::Unit)),
+            x,
+            Box::new(Comp::Return(Value::Var(x))),
+        );
+        let core = Core {
+            fns: vec![CoreFn {
+                name: Sym::new("caller"),
+                params: vec![x],
+                body,
+                dict_arity: 0,
+            }],
+        };
+        let error = balanced(&core, &Sigs::new()).expect_err("outer x is still live");
+        assert_eq!(error.fault, TokenFault::ScopeExit { var: x, tokens: 1 });
     }
 
     #[test]

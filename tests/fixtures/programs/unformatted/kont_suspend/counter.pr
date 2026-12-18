@@ -1,0 +1,9 @@
+
+fn go(i, n) =
+  if i >= n then
+    ()
+  else
+    println(show_int(i * i))
+    go(i + 1, n)
+
+fn main() = go(0, 8)

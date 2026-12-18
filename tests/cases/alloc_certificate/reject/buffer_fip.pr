@@ -1,0 +1,1 @@
+fip fn upd(b : FloatBuf, i : Int, v : Float) : FloatBuf = tbuf_set(b, i, v)

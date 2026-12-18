@@ -1,0 +1,17 @@
+effect Reg
+  reg_memo(() -> Int ! {Reg | e}) : Int
+  reg_get(Int) : Int
+
+type Node(e : Row) = MemoN(() -> Int ! {Reg | e}, Int)
+
+fn run_thunk(s : Option(Node(e)), action : () -> a ! {Reg | e}) : (Option(Node(e)), a) =
+  let f =
+    handle action() with
+      reg_memo(th) resume k => \(st) -> k(1)(Some(MemoN(th, 0)))
+      reg_get(n) resume k => \(st) -> k(n + 1)(st)
+      return x => \(st) -> (st, x)
+  f(s)
+
+fn main() =
+  let r = run_thunk(None, \() -> reg_get(reg_memo(\() -> reg_get(4))))
+  println(snd(r))

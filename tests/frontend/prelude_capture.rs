@@ -26,10 +26,11 @@ fn check(src: &str, mode: WarnDupes) -> Result<Vec<String>, Error> {
 
 // `count` is opened unqualified by the prelude's `import Data.List (..)`, so a
 // top-level definition of it takes the name from the library function.
-const CAPTURE: &str = "fn count(xs) = 0\nfn main() = println(count([1, 2]))\n";
+const CAPTURE: &str = include_str!("../fixtures/programs/unformatted/prelude_capture/capture.pr");
 
 // No prelude-opened name is touched: `tally` is the author's alone.
-const NO_CAPTURE: &str = "fn tally(xs) = 0\nfn main() = println(tally([1, 2]))\n";
+const NO_CAPTURE: &str =
+    include_str!("../fixtures/programs/unformatted/prelude_capture/no_capture.pr");
 
 #[test]
 fn capture_names_the_definition_and_the_library_symbol() {

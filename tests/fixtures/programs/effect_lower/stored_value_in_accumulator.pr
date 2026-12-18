@@ -1,0 +1,25 @@
+effect Gen
+  gen() : Int
+
+effect Tick
+  tick() : Int
+
+type Box(a) = Box(a)
+
+fn stored() : Box(() -> Int ! {Gen}) = Box(\() -> gen() + gen())
+
+fn force(b : Box(() -> Int ! {Gen})) : Int ! {Gen, Tick} =
+  match b of
+    Box(f) => f() + tick()
+
+fn inner() : Int ! {Gen} =
+  handle force(stored()) with
+    tick() resume k => k(1) + 1
+    return r => r
+
+fn main() =
+  let total =
+    handle inner() with
+      gen() resume k => k(3)
+      return r => r
+  println(total)

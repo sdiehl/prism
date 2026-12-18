@@ -424,6 +424,12 @@ impl Checker {
             }
             .at(span));
         };
+        if scope.get(name).is_some() {
+            return Err(ErrKind::LogicUnsupported {
+                detail: format!("a call to local `{name}`"),
+            }
+            .at(f.span));
+        }
         let Some(def) = self.logic.get(name) else {
             return Err(self.unbound(name, f.span));
         };

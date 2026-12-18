@@ -1,0 +1,7 @@
+-- | Double a number.
+fn double(x: Int): Int = x * 2
+
+-- | Quadruple via double.
+pub fn quad(x: Int): Int = double(double(x))
+
+fn main(): Unit ! {IO} = print(show(quad(3)))

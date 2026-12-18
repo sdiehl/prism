@@ -548,7 +548,8 @@ fn prepare_on_core_stack(
         // about one tree, so this one is recomputed: on the vars-gone tree an
         // erased `var` no longer reads as a latent effect that would make an
         // otherwise pure loop body look foreign.
-        let erased = erase_control::erase_control(&vars_gone, &EffectPlan::analyze(&vars_gone));
+        let erased =
+            erase_control::erase_control(&vars_gone, &EffectPlan::analyze(&vars_gone), grades);
         (erased.fns, erased.used_step)
     } else {
         (fns, false)

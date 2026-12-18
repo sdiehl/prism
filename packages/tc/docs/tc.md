@@ -53,6 +53,7 @@ type VTy
   | VUnit
   | VString
   | VCon(String, List(VTy))
+  | VApp(VTy, List(VTy))
   | VTuple(List(VTy))
   | VThunk(CTy)
   | VVar(Name(TyVarSpace))

@@ -6,7 +6,7 @@ use prism::{check_modules_on, CompilerSession, Config, DynFlags, Root, SessionSt
 
 const SEQUENTIAL_THREADS: usize = 1;
 const PARALLEL_THREADS: usize = 4;
-const ROOT: &str = "import A\nfn main() : Int = A.total()\n";
+const ROOT: &str = include_str!("../fixtures/programs/unformatted/module_queries/root.pr");
 const BEFORE_VALUE: i64 = 41;
 const AFTER_VALUE: i64 = 42;
 const EXPECTED_CUTOFF_HITS: u64 = 3;
@@ -26,7 +26,11 @@ fn roots_with_b(b_source: &str) -> Vec<Root> {
         BTreeMap::from([
             (
                 "A".to_string(),
-                "import B\nimport C\npub fn total() : Int = B.value() + C.value()\n".to_string(),
+                r"import B
+import C
+pub fn total() : Int = B.value() + C.value()
+"
+                .to_string(),
             ),
             ("B".to_string(), b_source.to_string()),
             ("C".to_string(), "pub fn value() : Int = 1\n".to_string()),
@@ -117,7 +121,12 @@ fn module_trivia_edit_reuses_every_checked_body() {
     let cfg = session_config(PARALLEL_THREADS, session);
     check_modules_on(ROOT, &roots(BEFORE_VALUE), &cfg).unwrap();
 
-    let trivia = roots_with_b("\n-- shifted trivia\npub fn value () : Int = 41\n");
+    let trivia = roots_with_b(
+        r"
+-- shifted trivia
+pub fn value () : Int = 41
+",
+    );
     let warm = check_modules_on(ROOT, &trivia, &cfg).unwrap();
 
     assert!(warm.root_reused);
@@ -239,7 +248,9 @@ fn durable_checked_hir_rehydrates_resolution_facts() {
     let mut cfg = config(PARALLEL_THREADS);
     cfg.update_flags(|flags| flags.compiler_cache = true);
     cfg.update_flags(|flags| flags.store_path = Some(store.clone()));
-    let root = "import B\nfn main() : Int = B.read(B.point())\n";
+    let root = r"import B
+fn main() : Int = B.read(B.point())
+";
 
     let cold = check_modules_on(root, &module_roots, &cfg).unwrap();
     let warm = check_modules_on(root, &module_roots, &cfg).unwrap();
@@ -278,7 +289,9 @@ fn deriving_module_uses_interface_scope_and_durable_checked_body() {
     )];
     module_roots.push(Root::Embedded(prism::stdlib::STDLIB));
     let source = prism::with_prelude(
-        "import Shape\nfn main() : Bool = eq(Shape.circle(1), Shape.circle(1))\n",
+        r"import Shape
+fn main() : Bool = eq(Shape.circle(1), Shape.circle(1))
+",
     );
     let mut cfg = config(PARALLEL_THREADS);
     cfg.update_flags(|flags| flags.compiler_cache = true);
@@ -359,9 +372,18 @@ fn declaration_evidence_is_stable_across_workers_and_invalidates_dependants() {
         fn main() = ()
     "};
     let modules = |field: &str, argument: &str, derive: &str| {
-        vec![Root::source_bundle("modules".to_owned(),BTreeMap::from([
-        ("Identity".to_owned(),format!("opaque type Ticket = Secret({field}) {derive}\nopaque type Vessel(a) = Private({argument})\npub fn read(x : Ticket) : Int = 42\n"))
-    ]))]
+        vec![Root::source_bundle(
+            "modules".to_owned(),
+            BTreeMap::from([(
+                "Identity".to_owned(),
+                format!(
+                    r"opaque type Ticket = Secret({field}) {derive}
+opaque type Vessel(a) = Private({argument})
+pub fn read(x : Ticket) : Int = 42
+"
+                ),
+            )]),
+        )]
     };
     let dir = std::env::temp_dir().join(format!("prism-evidence-{}", std::process::id()));
     let _ = fs::remove_dir_all(&dir);

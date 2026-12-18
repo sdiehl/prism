@@ -46,6 +46,7 @@ fn green_row(subject: &str, cert: CertStatus) -> RootAudit {
 const fn report(rows: Vec<RootAudit>) -> AuditReport {
     AuditReport {
         verdict: Verdict::Unsigned,
+        allow_unsigned: true,
         rows,
         repoints: Vec::new(),
         log_head: None,
@@ -166,7 +167,17 @@ fn attest_emits_then_reuses() {
 }
 
 #[test]
-fn audit_verifies_and_prints_the_certificate() {
+fn empty_audit_still_enforces_signature_policy() {
+    let mut rep = report(Vec::new());
+    rep.allow_unsigned = false;
+    assert!(!rep.ok());
+    rep.allow_unsigned = true;
+    rep.verdict = Verdict::Invalid("invalid signature".into());
+    assert!(!rep.ok());
+}
+
+#[test]
+fn audit_labels_the_unauthenticated_claim() {
     let tmp = TempDir::new("cert", "audit-ok");
     let store = store_in(&tmp);
     emit(
@@ -176,8 +187,8 @@ fn audit_verifies_and_prints_the_certificate() {
     .unwrap();
 
     let status = check_cert(&store, SUBJECT);
-    let CertStatus::Verified(desc) = &status else {
-        panic!("expected a verified certificate, got {status:?}");
+    let CertStatus::Unverifiable(desc) = &status else {
+        panic!("expected an unauthenticated claim, got {status:?}");
     };
     assert!(desc.contains("parity-passed"), "description: {desc}");
 
@@ -185,7 +196,7 @@ fn audit_verifies_and_prints_the_certificate() {
     assert!(rep.ok());
     let rendered = rep.render();
     assert!(
-        rendered.contains("cert: parity-passed"),
+        rendered.contains("cert: parity-passed") && rendered.contains("[unverifiable]"),
         "render:\n{rendered}"
     );
 }

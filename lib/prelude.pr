@@ -226,7 +226,7 @@ fn odd(n) = not(even(n))
 -- ```
 fn gcd(a, b) =
   if b == 0 then
-    a
+    abs(a)
   else
     gcd(b, mod(a, b))
 
@@ -238,7 +238,11 @@ fn gcd(a, b) =
 -- ```output
 -- 12
 -- ```
-fn lcm(a, b) = a / gcd(a, b) * b
+fn lcm(a, b) =
+  if a == 0 then
+    0
+  else
+    abs(a / gcd(a, b) * b)
 
 fn int_pow_go(base, n, acc) =
   if n == 0 then
@@ -481,6 +485,34 @@ fn at_array(a : Array(e), i : Int) : e =
     array_get(a, i)
   else
     fail()
+
+-- | Read a FloatBuf element, performing Fail for an invalid index.
+fn at_float_buf(b : FloatBuf, i : Int) : Float =
+  if i >= 0 && i < tbuf_len(b) then
+    tbuf_get(b, i)
+  else
+    fail()
+
+-- | Read an IntBuf element, performing Fail for an invalid index.
+fn at_int_buf(b : IntBuf, i : Int) : I64 =
+  if i >= 0 && i < ibuf_len(b) then
+    ibuf_get(b, i)
+  else
+    fail()
+
+-- | Replace a FloatBuf element, ignoring an out-of-range write.
+fn put_float_buf(b : FloatBuf, i : Int, v : Float) : FloatBuf =
+  if i >= 0 && i < tbuf_len(b) then
+    tbuf_set(b, i, v)
+  else
+    b
+
+-- | Replace an IntBuf element, ignoring an out-of-range write.
+fn put_int_buf(b : IntBuf, i : Int, v : I64) : IntBuf =
+  if i >= 0 && i < ibuf_len(b) then
+    ibuf_set(b, i, v)
+  else
+    b
 
 -- | The hash-map value for `k`, or `fail()` if absent. Backs `m[k]`.
 -- Time complexity: the same as `hm_lookup`: expected O(|k|), with a linear
@@ -1425,8 +1457,10 @@ instance eqBool : Eq(Bool)
 instance eqStr : Eq(String)
   fn eq(x, y) = str_eq(x, y)
 
+-- For class-based equality and ordering, all NaNs form one equivalence
+-- class above the numbers. Primitive floating comparisons retain IEEE rules.
 instance eqFloat : Eq(Float)
-  fn eq(x, y) = x == y
+  fn eq(x, y) = x == y || x /= x && y /= y
 
 instance eqChar : Eq(Char)
   fn eq(x, y) = ord(x) == ord(y)
@@ -1463,7 +1497,14 @@ instance ordChar : Ord(Char)
 
 instance ordFloat : Ord(Float)
   fn cmp(x, y) =
-    if x < y then
+    if x /= x then
+      if y /= y then
+        0
+      else
+        1
+    elif y /= y then
+      -1
+    elif x < y then
       -1
     elif x > y then
       1

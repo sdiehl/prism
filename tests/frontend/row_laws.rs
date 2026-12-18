@@ -118,7 +118,10 @@ fn discharge_cases(rng: &mut SplitMix64, index: usize) -> (Case, Case) {
     };
     let handler_case = Case {
         decl: format!(
-            "fn {name}(x : Int) : Int =\n  handle perform_{index}(x) with\n    {}_op() resume k => k(1)\n",
+            r"fn {name}(x : Int) : Int =
+  handle perform_{index}(x) with
+    {}_op() resume k => k(1)
+",
             handled.to_lowercase()
         ),
         expected: format!("(Int) -> Int{}", closed_row_suffix(&residual)),
@@ -164,7 +167,10 @@ fn inferred_rows_match_the_set_algebra_model() {
     for effect in EFFECTS {
         write!(
             source,
-            "effect {effect}\n  {}_op() : Int\n\n",
+            r"effect {effect}
+  {}_op() : Int
+
+",
             effect.to_lowercase()
         )
         .expect("writing to a String cannot fail");

@@ -1,0 +1,15 @@
+
+fn factor(x : Float) =
+  let a = row(zeros(3, 3), 0, 0.0, 2.0, 1.0)
+  let b = row(a, 1, 4.0, 2.0, x)
+  let matrix = row(b, 2, 2.0, 5.0, 4.0)
+  try
+    let r = lu(matrix)
+    display(r.l)
+    display(r.u)
+    for k in srange(0, 3) do
+      println(int_of_i64(ibuf_get(r.p, k)))
+  catch
+    Singular(j) => println(j)
+
+fn main() =

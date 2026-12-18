@@ -1,0 +1,18 @@
+effect Peek
+  peek() : Int
+
+fn direct_a() : Int = direct_b(1)
+
+fn direct_b(n) : Int = direct_a()
+
+fn probe_it() : Int ! {Peek} =
+  if peek() == 0 then
+    direct_a()
+  else
+    7
+
+fn main() =
+  println(handle probe_it() with {
+    peek() resume k => k(1) + k(2),
+    return r => r
+  })

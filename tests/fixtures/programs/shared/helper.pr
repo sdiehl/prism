@@ -1,0 +1,1 @@
+fn helper(x : Int) : Int = x + 1

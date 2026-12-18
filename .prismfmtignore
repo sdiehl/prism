@@ -7,3 +7,6 @@
 # re-pinning it. Naming one of these paths explicitly still formats it.
 tests/fixtures/parser/compaction
 tests/fixtures/parser/compaction_check.pr
+
+# Exact compiler inputs, including parser errors, trivia and span offsets.
+tests/fixtures/programs/unformatted

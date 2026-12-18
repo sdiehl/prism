@@ -18,8 +18,7 @@ const PROGRAMS: &[(&str, &str)] = &[
     // Single-op handler with an explicit-continuation clause and a `return` arm.
     (
         "single_return",
-        "\
-effect Reader
+        r"effect Reader
   ask(Unit) : Int
 fn use_env(x) : Int ! {Reader} = x + ask(())
 fn main() =
@@ -33,8 +32,7 @@ fn main() =
     // the result type is checked by `run`'s signature.
     (
         "no_return",
-        "\
-effect Reader
+        r"effect Reader
   ask(Unit) : Int
 fn use_env(x) : Int ! {Reader} = x + ask(())
 fn run() : Int =
@@ -47,61 +45,20 @@ fn main() = println(run())
     // Multi-op handler: two ops of one effect (get/put), both resumed once.
     (
         "multi_op",
-        "\
-effect Store
-  get(Unit) : Int
-  put(Int) : Unit
-fn prog() : Int ! {Store} =
-  let a = get(())
-  put(a + 1)
-  let b = get(())
-  a + b
-fn main() =
-  println(handle prog() with {
-    get(u) resume k => k(7),
-    put(v) resume k => k(()),
-    return r => r
-  })
-",
+        include_str!("../fixtures/programs/unformatted/tier_handler_parity/multi_op.pr"),
     ),
     // A `once`-graded op: the clause resumes exactly once, in tail position, and
     // the continuation is never named. Two performs, one clause.
     (
         "once_grade",
-        "\
-effect Ask
-  once ask(Unit) : Int
-fn asker() : Int ! {Ask} =
-  let a = ask(())
-  let b = ask(())
-  a + b
-fn main() =
-  println(handle asker() with {
-    once ask(u) => 21,
-    return r => r
-  })
-",
+        include_str!("../fixtures/programs/unformatted/tier_handler_parity/once_grade.pr"),
     ),
     // A `never`-graded op: the clause resumes zero times (the captured
     // continuation is discarded and the clause body becomes the handler result).
     // Exercised on both the taken and untaken abort path.
     (
         "never_grade",
-        "\
-effect Abort
-  never abort(Unit) : Int
-fn aborter(n) : Int ! {Abort} =
-  if n < 0 then abort(()) else n * 2
-fn main() =
-  println(handle aborter(5) with {
-    never abort(u) => 0,
-    return r => r
-  })
-  println(handle aborter(0 - 1) with {
-    never abort(u) => 999,
-    return r => r
-  })
-",
+        include_str!("../fixtures/programs/unformatted/tier_handler_parity/never_grade.pr"),
     ),
     // Multishot: the clause resumes its continuation many times (once per
     // candidate) and concatenates the outcomes. `k` is an ordinary closure.
@@ -119,77 +76,20 @@ fn main() =
     // handler, so each performs to a different enclosing region.
     (
         "nested",
-        "\
-effect Ask
-  ask(Unit) : Int
-effect Log
-  log(Int) : Unit
-fn work() : Int ! {Ask, Log} =
-  let a = ask(())
-  log(a)
-  a + 1
-fn run() =
-  handle (handle work() with {
-      ask(u) resume k => k(10),
-      return r => r
-    }) with
-    log(n) resume k => k(())
-    return r => r
-fn main() = println(run())
-",
+        include_str!("../fixtures/programs/unformatted/tier_handler_parity/nested.pr"),
     ),
     // Nested handlers with non-tail resumption: the inner clause binds the
     // resume's result, prints it, then keeps computing, and its body performs Log
     // known only to the outer handler, so resumptions forward out and back.
     (
         "nested_nontail",
-        "\
-effect Ask
-  ask(Unit) : Int
-effect Log
-  log(Int) : Unit
-fn work() : Int ! {Ask, Log} =
-  let a = ask(())
-  log(a)
-  let b = ask(())
-  log(b)
-  a + b
-fn run() =
-  handle (handle work() with {
-      ask(u) resume k => let r = k(10) in let _ = println(r) in r + 100,
-      return r => r * 2
-    }) with
-    log(n) resume k =>
-      println(n)
-      k(())
-    return r => r
-fn main() = println(run())
-",
+        include_str!("../fixtures/programs/unformatted/tier_handler_parity/nested_nontail.pr"),
     ),
     // A single handler mixing all three grades: `once ask`, a many `double`
     // (explicit tail resume), and `never quit` (discards the continuation).
     (
         "mixed_grades",
-        "\
-effect Mix
-  ask() : Int
-  double(Int) : Int
-  quit(Int) : Int
-fn mixed(n) : Int ! {Mix} =
-  let a = ask()
-  let b = double(a + n)
-  if b > 50 then quit(b) else 0
-  a + b
-fn run_mixed(n) =
-  handle mixed(n) with
-    once ask() => 10
-    double(x) resume k => k(x * 2)
-    never quit(code) => 0 - code
-    return r => r
-fn main() =
-  println(run_mixed(20))
-  println(run_mixed(1))
-",
+        include_str!("../fixtures/programs/unformatted/tier_handler_parity/mixed_grades.pr"),
     ),
     // Parameter-passing state handler: each clause returns a function of the
     // threaded state and the `return` arm closes over it. Exercises the state

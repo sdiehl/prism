@@ -38,7 +38,7 @@ mod build;
 mod cache;
 mod config;
 #[cfg(feature = "native")]
-pub(crate) mod configuration;
+pub mod configuration;
 mod decision;
 mod diff;
 mod downstream;
@@ -68,7 +68,7 @@ mod timing;
 mod verify;
 pub use artifact::{ArtifactBackend, ArtifactField, ArtifactIdentity, ArtifactRow};
 #[cfg(feature = "native")]
-pub(crate) use build::explain_downstream_queries;
+pub use build::explain_downstream_queries;
 pub use build::rc_balanced;
 #[cfg(feature = "native")]
 pub use build::{
@@ -78,7 +78,7 @@ pub use build::{
 #[cfg(feature = "mlir")]
 pub use build::{build_mlir, build_mlir_at, build_mlir_on};
 #[cfg(feature = "native")]
-pub(crate) use cache::CheckVerdictCache;
+pub use cache::CheckVerdictCache;
 #[cfg(feature = "native")]
 pub use cache::NativeCacheStatus;
 pub use config::{BackendOpt, BuildMode, Config, Scheduler};
@@ -86,8 +86,7 @@ pub use decision::ModuleQueryDecision;
 pub use diff::{
     diff_on, source_diff_on, DiffChangedDef, DiffNamedDef, SourceDiff, SOURCE_DIFF_FORMAT,
 };
-#[cfg(feature = "native")]
-pub(crate) use diff::{diff_on_roots, render_source_diff, source_diff_on_roots};
+pub use diff::{diff_on_roots, render_source_diff, source_diff_on_roots};
 pub use dump::{dump, dump_at, dump_on, DumpPhase, UnknownPhase};
 pub use execution::{
     debug_on, durable_run_on, interpret, interpret_at, interpret_deferred_holes, interpret_io_at,
@@ -98,20 +97,19 @@ pub use execution::{
     suspend_line_cuts, suspend_on, CutReport, CutTarget, DurableRun, RecordedRun, StepRuler,
     StepRulerRow, SuspendAtCut, SuspendCut, SuspendResult, STEP_RULER_FORMAT,
 };
-#[cfg(feature = "native")]
-pub(crate) use execution::{interpret_io_on_with_args_policy, IoPolicy};
+pub use execution::{interpret_io_on_with_args_policy, IoPolicy};
 use front::{run_front, run_front_verdict, Front, FrontRequest};
+#[cfg(feature = "native")]
+pub use identity::stdlib_value_schemes;
 pub(crate) use identity::NAMESPACE_FORMAT;
-pub(crate) use identity::{
-    addressable_surface, addressable_surface_in, stdlib_driver_src, AddressableSurface,
-};
+pub(crate) use identity::{addressable_surface, addressable_surface_in, AddressableSurface};
 pub use identity::{
     module_interface, namespace_identity, namespace_layers, namespace_root, public_surface,
-    stdlib_hash, ModuleInterface, ModuleInterfaceEntry, NamespaceIdentity, NamespaceLayers,
-    PublicDef, StdlibHash, MODULE_INTERFACE_FORMAT,
+    stdlib_driver_src, stdlib_hash, ModuleInterface, ModuleInterfaceEntry, NamespaceIdentity,
+    NamespaceLayers, PublicDef, StdlibHash, MODULE_INTERFACE_FORMAT,
 };
 #[cfg(feature = "native")]
-pub(crate) use identity::{stdlib_value_schemes, BuildIdentity, BuildRoot};
+pub(crate) use identity::{BuildIdentity, BuildRoot};
 pub use identity::{EnvelopeHeader, WireKind, NAMESPACE_ARTIFACT_KIND};
 pub use interface::RehydratedModuleInterface;
 pub use module_graph::{
@@ -133,7 +131,7 @@ pub use semantic_patch::{
 pub use session::{CompilerSession, QueryDecision, SessionStats};
 pub use timing::{PhaseTally, TimingSink};
 #[cfg(feature = "native")]
-pub use verify::attest_on;
+pub use verify::{compare_backends, BackendAgreement};
 
 pub use prism_syntax::error::source::{PRELUDE, PRELUDE_END_MARK};
 
@@ -233,8 +231,8 @@ pub fn example_program(src: &str) -> String {
 
 /// # Examples
 /// ```
-/// let src = prism::with_prelude("fn double(x : Int) : Int = x * 2");
-/// let checked = prism::check(&src).unwrap();
+/// let src = prism_compiler::with_prelude("fn double(x : Int) : Int = x * 2");
+/// let checked = prism_compiler::check(&src).unwrap();
 /// let double = checked.defs.decls.iter().find(|d| d.name == "double").unwrap();
 /// assert_eq!(double.ty.show(), "(Int) -> Int");
 /// ```
@@ -404,10 +402,10 @@ fn emit_warning(src: &str, w: &Warning) {
     eprint!("{}", render_warning(src, "<source>", &w.span, &w.msg, true));
 }
 
-// The full compile path (scheduler retarget, validators, pre-lowering optimizer),
-// as the legacy tuple its many consumers destructure. `pub(crate)` so the test
-// lane's discovery can key targets by the same checked-program surface; additive.
-pub(crate) fn frontend(
+/// Run the validated front end and pre-lowering optimizer for test discovery.
+/// # Errors
+/// Returns the first compilation failure.
+pub fn frontend(
     src: &str,
     roots: &[Root],
     cfg: &Config,
@@ -557,15 +555,12 @@ fn prepared_core(src: &str, roots: &[Root], cfg: &Config) -> Result<ElaboratedCo
     prepared_core_with_opts(src, roots, cfg, FrontRequest::Full)
 }
 
-// Prepare the verified unlowered interpreter program for a compiler-owned
-// oracle. Unlike `prepared_core`, this intentionally does not run effect
-// lowering and RC/reuse merely to discard their output: bootstrap executes the
-// elaborated tree, and the ordinary interpreter entry points retain that ICE
-// check unchanged. Crate-private so a language program cannot opt out of a
-// production validation lane. Its only caller is the CLI bootstrap path, so it
-// is gated with the `cli` module.
+/// Prepare verified pre-lowering Core for the bootstrap interpreter.
+/// Ordinary interpreter runs additionally check RC balance after lowering.
+/// # Errors
+/// Returns the first front-end failure.
 #[cfg(feature = "native")]
-pub(crate) fn prepared_oracle_core(
+pub fn prepared_oracle_core(
     src: &str,
     roots: &[Root],
     cfg: &Config,
@@ -1110,7 +1105,8 @@ fn strip_prelude(core: Core, prelude: &HashSet<Sym>) -> Core {
 // fip/fbip annotation, and the borrow mask. The last two affect
 // codegen (the mask drives `insert_rc`, fip pins the loop lowering), so a change
 // to either must change the hash even when the Core body is byte-identical.
-pub(crate) fn hash_meta(checked: &Checked, sigs: &Sigs, fips: &Fips) -> BTreeMap<Sym, String> {
+#[must_use]
+pub fn hash_meta(checked: &Checked, sigs: &Sigs, fips: &Fips) -> BTreeMap<Sym, String> {
     checked
         .defs
         .decls

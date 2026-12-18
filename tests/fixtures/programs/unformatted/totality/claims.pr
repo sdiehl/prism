@@ -1,0 +1,20 @@
+type Nat = Z | S(Nat)
+
+total fn double(x: Int): Int = x + x
+
+total fn quad(x: Int): Int = double(double(x))
+
+total fn depth(n: Nat): Int =
+  match n of
+    Z => 0
+    S(m) => 1 + depth(m)
+
+assume total fn ext(x: Int): Int = x
+
+total fn needs_helper(x: Int): Int = helper(x)
+
+fn helper(x: Int): Int = x + 1
+
+total fn divides(x: Int): Int = x / 2
+
+total fn bad_rec(n: Nat): Int = bad_rec(n)

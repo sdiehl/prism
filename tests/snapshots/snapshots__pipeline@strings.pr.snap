@@ -486,7 +486,6 @@ source_filename = "prism"
 @.str1 = private constant { i64, i64, i64, [7 x i8] } { i64 1152921504606846976, i64 1398034944, i64 6, [7 x i8] c" items\00" }, align 8
 @.str2 = private constant { i64, i64, i64, [7 x i8] } { i64 1152921504606846976, i64 1398034944, i64 6, [7 x i8] c"hello \00" }, align 8
 @.str3 = private constant { i64, i64, i64, [6 x i8] } { i64 1152921504606846976, i64 1398034944, i64 5, [6 x i8] c"world\00" }, align 8
-@.fmts = private constant [3 x i8] c"%s\00"
 @.str4 = private constant { i64, i64, i64, [6 x i8] } { i64 1152921504606846976, i64 1398034944, i64 5, [6 x i8] c"prism\00" }, align 8
 @prism_native_kont_table = constant [809 x i8] c"scheme  prism-core-hash-v2\0Abundle  b6737e648bb2a7f250501dc800bb5a1039c17c5336a9afc5ae7aabde7ef490fe\0Acompiler  <version>\0Atarget  <target>\0Abackend  llvm\0Aflag  source-root  prism-core-hash-v2:b6737e648bb2a7f250501dc800bb5a1039c17c5336a9afc5ae7aabde7ef490fe\0Aflag  stdlib-root  <stdlib-root>\0Aflag  opt  O1\0Aflag  passes  level-default\0Aflag  disabled  none\0Aflag  backend-opt  2\0Aflag  scheduler  cooperative\0Aflag  erasures  true\0Aflag  fuse  false\0Aflag  borrow-infer  true\0Aflag  rt-checks  false\0Aflag  native-kont-frames  false\0Afn      prismfn_describe  18e63c20be3a5d54856fcbc182a0428d49a49ac0c146bd2329e0df18b7f177bd  describe\0Afn      prismfn_greet  c29f78e53a40fc6f1a9897c39349a598f60c970a4615f97da3f5f7ea9a925a9b  greet\0Afn      prismfn_main  45e72d6ce79839422755da7f72c46ec6ca90f0e20f8a1277db1aa7bf8641e679  main\0A\00", section ",.prism_kont", align 1
 @prism_native_kont_state_map = constant [947 x i8] c"state-map 1\0Ascheme  prism-core-hash-v2\0Abundle  b6737e648bb2a7f250501dc800bb5a1039c17c5336a9afc5ae7aabde7ef490fe\0Acompiler  <version>\0Atarget  <target>\0Abackend  llvm\0Aflag  source-root  prism-core-hash-v2:b6737e648bb2a7f250501dc800bb5a1039c17c5336a9afc5ae7aabde7ef490fe\0Aflag  stdlib-root  <stdlib-root>\0Aflag  opt  O1\0Aflag  passes  level-default\0Aflag  disabled  none\0Aflag  backend-opt  2\0Aflag  scheduler  cooperative\0Aflag  erasures  true\0Aflag  fuse  false\0Aflag  borrow-infer  true\0Aflag  rt-checks  false\0Aflag  native-kont-frames  false\0Aslot-format prism-native-abi-word-v1\0Astate prismfn_describe 18e63c20be3a5d54856fcbc182a0428d49a49ac0c146bd2329e0df18b7f177bd describe arity 1 slots abi-word[arg0=%a0:word]\0Astate prismfn_greet c29f78e53a40fc6f1a9897c39349a598f60c970a4615f97da3f5f7ea9a925a9b greet arity 1 slots abi-word[arg0=%a0:word]\0Astate prismfn_main 45e72d6ce79839422755da7f72c46ec6ca90f0e20f8a1277db1aa7bf8641e679 main arity 0 slots abi-word[]\0A\00", section ",.prism_kont", align 1
@@ -614,44 +613,34 @@ entry:
   %t2 = call i64 @prism_str_concat(i64 ptrtoint (ptr @.str2 to i64), i64 ptrtoint (ptr @.str3 to i64))
   call void @prism_rc_dec.word(i64 ptrtoint (ptr @.str2 to i64))
   call void @prism_rc_dec.word(i64 ptrtoint (ptr @.str3 to i64))
-  %t3 = inttoptr i64 %t2 to ptr
-  %t4 = getelementptr inbounds i8, ptr %t3, i64 24
-  %0 = call i32 (ptr, ...) @printf(ptr @.fmts, ptr %t4)
+  call void @prism_print_int(i64 %t2)
   call void @prism_rc_dec.word(i64 %t2)
   call void @prism_print_nl()
-  %t10 = call i64 @prismfn_describe(i64 3)
-  %t11 = inttoptr i64 %t10 to ptr
-  %t12 = getelementptr inbounds i8, ptr %t11, i64 24
-  %1 = call i32 (ptr, ...) @printf(ptr @.fmts, ptr %t12)
-  call void @prism_rc_dec.word(i64 %t10)
+  %t8 = call i64 @prismfn_describe(i64 3)
+  call void @prism_print_int(i64 %t8)
+  call void @prism_rc_dec.word(i64 %t8)
   call void @prism_print_nl()
-  %t18 = call i64 @prismfn_describe(i64 7)
-  %t19 = inttoptr i64 %t18 to ptr
-  %t20 = getelementptr inbounds i8, ptr %t19, i64 24
-  %2 = call i32 (ptr, ...) @printf(ptr @.fmts, ptr %t20)
-  call void @prism_rc_dec.word(i64 %t18)
+  %t14 = call i64 @prismfn_describe(i64 7)
+  call void @prism_print_int(i64 %t14)
+  call void @prism_rc_dec.word(i64 %t14)
   call void @prism_print_nl()
-  %t28 = call i64 @prism_show_bool(i64 1)
-  %t29 = inttoptr i64 %t28 to ptr
-  %t30 = getelementptr inbounds i8, ptr %t29, i64 24
-  %3 = call i32 (ptr, ...) @printf(ptr @.fmts, ptr %t30)
-  call void @prism_rc_dec.word(i64 %t28)
+  %t22 = call i64 @prism_show_bool(i64 1)
+  call void @prism_print_int(i64 %t22)
+  call void @prism_rc_dec.word(i64 %t22)
   call void @prism_print_nl()
-  %t36 = call i64 @prism_str_len(i64 ptrtoint (ptr @.str4 to i64))
-  %t38 = shl i64 %t36, 1
-  %t39 = or i64 %t38, 1
+  %t28 = call i64 @prism_str_len(i64 ptrtoint (ptr @.str4 to i64))
+  %t30 = shl i64 %t28, 1
+  %t31 = or i64 %t30, 1
   call void @prism_rc_dec.word(i64 ptrtoint (ptr @.str4 to i64))
-  %t40 = call i64 @prism_show_int(i64 %t39)
-  %t41 = inttoptr i64 %t40 to ptr
-  %t42 = getelementptr inbounds i8, ptr %t41, i64 24
-  %4 = call i32 (ptr, ...) @printf(ptr @.fmts, ptr %t42)
-  call void @prism_rc_dec.word(i64 %t40)
+  %t32 = call i64 @prism_show_int(i64 %t31)
+  call void @prism_print_int(i64 %t32)
+  call void @prism_rc_dec.word(i64 %t32)
   call void @prism_print_nl()
   ret i64 0
 }
 
 ; Function Attrs: nounwind
-declare i32 @printf(ptr, ...) #0
+declare void @prism_print_int(i64) #0
 
 ; Function Attrs: nounwind
 declare void @prism_print_nl() #0

@@ -14,7 +14,7 @@ use inkwell::passes::PassBuilderOptions;
 use inkwell::targets::{
     CodeModel, FileType, InitializationConfig, RelocMode, Target, TargetMachine,
 };
-use inkwell::types::FunctionType;
+use inkwell::types::{BasicMetadataTypeEnum, FunctionType};
 use inkwell::values::{
     AnyValue, BasicMetadataValueEnum, BasicValueEnum, CallSiteValue, FloatValue, FunctionValue,
     GlobalValue, IntValue, LLVMTailCallKind, PointerValue, StructValue,
@@ -29,8 +29,10 @@ use super::emit::{
     SelectedEmissionError,
 };
 use super::isa::{Buf, Cmp, FloatBinOp, FloatIntrinsic, IntOp, Isa, WideIsa};
+use super::mangle::SYM_RUNTIME;
 use super::native_kont;
 use super::rt;
+use super::rt::AbiType;
 use prism_common::sym::Sym;
 use prism_core::core::{Core, LoweredCore};
 use prism_core::types::CtorInfo;
@@ -285,8 +287,46 @@ impl<'ctx> Inkwell<'ctx> {
         );
     }
 
-    fn decl(&self, name: &str, ty: FunctionType<'ctx>) -> FunctionValue<'ctx> {
+    fn runtime_type(&self, sig: &rt::Signature) -> FunctionType<'ctx> {
+        let params: Vec<BasicMetadataTypeEnum<'ctx>> = sig
+            .params
+            .iter()
+            .map(|ty| match ty {
+                AbiType::Word => self.i64t().into(),
+                AbiType::Pointer | AbiType::CString => self.ptr_t().into(),
+                AbiType::Double => self.ctx.f64_type().into(),
+                AbiType::Void => unreachable!("void runtime argument"),
+            })
+            .collect();
+        match sig.result {
+            AbiType::Word => self.i64t().fn_type(&params, false),
+            AbiType::Pointer | AbiType::CString => self.ptr_t().fn_type(&params, false),
+            AbiType::Double => self.ctx.f64_type().fn_type(&params, false),
+            AbiType::Void => self.ctx.void_type().fn_type(&params, false),
+        }
+    }
+
+    fn decl(&self, name: &str, requested: FunctionType<'ctx>) -> FunctionValue<'ctx> {
+        let ty = if name.starts_with(SYM_RUNTIME) {
+            rt::SIGNATURES.get(name).map_or_else(
+                || {
+                    self.ice(&format!("unregistered runtime function {name}"));
+                    requested
+                },
+                |sig| self.runtime_type(sig),
+            )
+        } else {
+            requested
+        };
+        if ty != requested {
+            self.ice(&format!(
+                "runtime ABI mismatch for {name}: expected {ty}, got {requested}"
+            ));
+        }
         if let Some(f) = self.module.get_function(name) {
+            if f.get_type() != ty {
+                self.ice(&format!("incompatible declarations of {name}"));
+            }
             return f;
         }
         let f = self.module.add_function(name, ty, None);
@@ -416,6 +456,10 @@ impl<'ctx> Inkwell<'ctx> {
         args: &[BasicMetadataValueEnum<'ctx>],
         name: &str,
     ) -> Option<CallSiteValue<'ctx>> {
+        // Never submit a call with a rejected prototype to LLVM.
+        if self.err.borrow().is_some() {
+            return None;
+        }
         // The walker positions the builder at a block before any call, so a
         // failure here breaks a structural invariant; record an ICE and return
         // `None` rather than panicking, keeping emission total.
@@ -1491,4 +1535,39 @@ pub fn emit_bitcode_with_native_kont_table(
             Err(format!("cannot write bitcode to {}", bc.display()))
         }
     })
+}
+
+#[cfg(test)]
+mod signature_tests {
+    use super::*;
+
+    #[test]
+    fn runtime_declarations_use_the_registered_type_even_on_first_use() {
+        let context = Context::create();
+        let isa = Inkwell::new(&context, false);
+        let wrong = isa.i64_fn(0);
+        let function = isa.decl(rt::ALLOC, wrong);
+        assert_eq!(
+            function.get_type(),
+            isa.runtime_type(&rt::SIGNATURES[rt::ALLOC])
+        );
+        assert!(isa
+            .err
+            .borrow()
+            .as_ref()
+            .is_some_and(|e| e.contains(rt::ALLOC)));
+    }
+
+    #[test]
+    fn redeclaring_an_internal_function_with_another_arity_fails() {
+        let context = Context::create();
+        let isa = Inkwell::new(&context, false);
+        isa.decl("callee", isa.i64_fn(1));
+        isa.decl("callee", isa.i64_fn(2));
+        assert!(isa
+            .err
+            .borrow()
+            .as_ref()
+            .is_some_and(|e| e.contains("callee")));
+    }
 }

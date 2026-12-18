@@ -38,6 +38,17 @@ fn on_compiler_stack(name: &'static str, gate: fn()) {
 }
 
 #[test]
+fn lu_llvm() {
+    let src = prism::with_prelude(include_str!("../examples/lu.pr"));
+    // The pipeline report emits portable continuation rows and drops
+    // the host triple and data layout. Pin the same source the gallery runs.
+    let report = prism::report(&src);
+    let (_, llvm) = report.rsplit_once("== llvm ==\n").unwrap();
+    assert!(llvm.contains("fmul double") && llvm.contains("fsub double"));
+    insta::assert_snapshot!(normalize_pipeline_report(llvm));
+}
+
+#[test]
 fn pipeline() {
     insta::glob!("cases/*.pr", |path| {
         let src = fs::read_to_string(path).unwrap();
@@ -149,17 +160,36 @@ fn nontight_effect_annotation_warns() {
             .map(|warning| warning.msg.clone())
             .collect()
     };
-    let loose = warns("effect Eff\n  op(Unit) : Int\nfn f() : Int ! {Eff} = 1\n");
+    let loose = warns(
+        r"effect Eff
+  op(Unit) : Int
+fn f() : Int ! {Eff} = 1
+",
+    );
     assert!(
         loose.iter().any(|m| m.contains("never performed")),
         "expected a non-tight effect-annotation warning, got {loose:?}"
     );
-    let forwarded = warns("effect Amb\n  choose(Int) : Int\nfn worker(k) : Int ! {Amb} =\n  var s := 0\n  k()\n  s := s + 1\n  s\n");
+    let forwarded = warns(
+        r"effect Amb
+  choose(Int) : Int
+fn worker(k) : Int ! {Amb} =
+  var s := 0
+  k()
+  s := s + 1
+  s
+",
+    );
     assert!(
         forwarded.iter().all(|m| !m.contains("never performed")),
         "{forwarded:?}"
     );
-    let tight = warns("effect Eff\n  op(Unit) : Int\nfn f() : Int ! {Eff} = op(())\n");
+    let tight = warns(
+        r"effect Eff
+  op(Unit) : Int
+fn f() : Int ! {Eff} = op(())
+",
+    );
     assert!(
         tight.iter().all(|m| !m.contains("never performed")),
         "a performed effect should not warn, got {tight:?}"
@@ -242,7 +272,9 @@ fn var_stays_pure() {
 fn bounded_stack_rule_is_fip_only() {
     let prog = |kw: &str| {
         prism::with_prelude(&format!(
-            "fip fn wrap(x) = x\n{kw} fn relay(x) = wrap(relay(x))\nfn main() = println((relay(1) : Int))"
+            r"fip fn wrap(x) = x
+{kw} fn relay(x) = wrap(relay(x))
+fn main() = println((relay(1) : Int))"
         ))
     };
     prism::dump(DumpPhase::Core, &prog("fbip")).expect("fbip may recurse non-tail");
@@ -292,16 +324,9 @@ fn fip_tail_recursion_lowers_to_a_loop() {
 #[cfg(feature = "native")]
 #[test]
 fn recursive_reuse_examples_lower_to_loops() {
-    let src = prism::with_prelude(indoc! {"
-            fn rev_onto(xs, acc) =
-              match xs of
-                Nil => acc
-                Cons(h, t) => rev_onto(t, Cons(h, acc))
-            fn bump(xs) =
-              match xs of
-                Nil => Nil
-                Cons(h, t) => Cons(h + 1, bump(t))
-            fn main() = println(sum(rev_onto([1,2,3], Nil)) + sum(bump([1,2,3])))"});
+    let src = prism::with_prelude(include_str!(
+        "fixtures/programs/unformatted/snapshots/recursive_reuse_examples_lower_to_loops.pr"
+    ));
     let ir = prism::emit_ir(&src).expect("recursive accumulator/TRMC examples must be accepted");
     let block = |sym: &str| {
         let start = ir
@@ -342,18 +367,7 @@ fn recursive_reuse_examples_lower_to_loops() {
 #[cfg(feature = "native")]
 #[test]
 fn a_borrowable_parameter_never_costs_a_loop_its_tail_call() {
-    let src = prism::with_prelude(indoc! {"
-            fn peek(s) =
-              match s of
-                Nil => 0
-                Cons(a, _b) => a
-            fn scan(cur, xs) =
-              match xs of
-                Nil => peek(cur)
-                Cons(h, t) =>
-                  let step = Cons(h + peek(cur), Nil)
-                  scan(step, t)
-            fn main() = println(scan([0], [1, 2, 3]))"});
+    let src = prism::with_prelude(include_str!("fixtures/programs/unformatted/snapshots/a_borrowable_parameter_never_costs_a_loop_its_tail_call.pr"));
     let ir = prism::emit_ir(&src).expect("scan must compile");
     let scan = prism::codegen::native_symbol("scan");
     let start = ir
@@ -448,13 +462,19 @@ fn borrow_rejects_laundered_effect() {
 #[test]
 fn mask_reports_effect_in_both_engines() {
     // The inferred row carries the masked effect.
-    let ok = "effect Ask\n  ask() : Int\nfn m() = mask<Ask>(5)\n";
+    let ok = r"effect Ask
+  ask() : Int
+fn m() = mask<Ask>(5)
+";
     let checked = prism::check(prism::with_prelude(ok).as_str()).unwrap();
     let m = checked.defs.decls.iter().find(|d| d.name == "m").unwrap();
     assert_eq!(prism::types::show_effects(&m.effects), "{Ask}");
     // And the purity gate (which reads that row) rejects a masked effect under a
     // `borrow` parameter, just as it does an ordinary one.
-    let bad = "effect Ask\n  ask() : Int\nfn g(borrow x) = mask<Ask>(x)\n";
+    let bad = r"effect Ask
+  ask() : Int
+fn g(borrow x) = mask<Ask>(x)
+";
     let err = prism::check(prism::with_prelude(bad).as_str()).unwrap_err();
     let msg = format!("{err}");
     assert!(msg.contains("borrow") && msg.contains("Ask"), "got: {msg}");
@@ -468,7 +488,11 @@ fn exit_code_and_stdout() {
     let path = env::temp_dir().join("prism_exit_case.pr");
     fs::write(
         &path,
-        "fn main() =\n  println(1)\n  exit(7)\n  println(2)\n",
+        r"fn main() =
+  println(1)
+  exit(7)
+  println(2)
+",
     )
     .unwrap();
     let out = prism().arg("run").arg(&path).output().unwrap();
@@ -529,7 +553,9 @@ fn read_file_missing_fails_loudly() {
     let _ = fs::remove_file(&missing);
     let prog = env::temp_dir().join("prism_read_missing.pr");
     let src = format!(
-        "fn main() =\n  print(read_file(\"{}\"))\n",
+        r#"fn main() =
+  print(read_file("{}"))
+"#,
         missing.display()
     );
     fs::write(&prog, src).unwrap();
@@ -548,7 +574,11 @@ fn unhandled_effect_traps_both_backends() {
     let prog = env::temp_dir().join("prism_unhandled_eff.pr");
     fs::write(
         &prog,
-        "effect Ask\n  ask() : Int\nfn f() = ask()\nfn main() = println(f())\n",
+        r"effect Ask
+  ask() : Int
+fn f() = ask()
+fn main() = println(f())
+",
     )
     .unwrap();
     let bin = PRISM;
@@ -684,8 +714,16 @@ fn print_show_consistency() {
         type Tree = Leaf | Node(Tree, Int, Tree) deriving (Show)
     "};
     for c in cases {
-        let direct = run_out(&format!("{prelude}fn main() =\n  print({c})\n"));
-        let shown = run_out(&format!("{prelude}fn main() =\n  print(show({c}))\n"));
+        let direct = run_out(&format!(
+            r"{prelude}fn main() =
+  print({c})
+"
+        ));
+        let shown = run_out(&format!(
+            r"{prelude}fn main() =
+  print(show({c}))
+"
+        ));
         assert_eq!(direct, shown, "print({c}) != print(show({c}))");
     }
 }
@@ -881,7 +919,11 @@ fn rc_balanced() {
 // in Cons form, so the sugar cannot appear in a canonical .pr case.
 #[test]
 fn singleton_list_pattern() {
-    let src = "fn main() =\n  match [7] of\n    [x] => print(x)\n    _ => print(0)\n";
+    let src = r"fn main() =
+  match [7] of
+    [x] => print(x)
+    _ => print(0)
+";
     let run = prism::interpret(&prism::with_prelude(src)).unwrap();
     assert_eq!(run.out.len(), 1);
     assert_eq!(run.out[0].show(), "7");
@@ -899,17 +941,9 @@ fn corpus_files() -> impl Iterator<Item = PathBuf> {
 
 #[test]
 fn first_class_callback_lowers() {
-    let src = prism::with_prelude(indoc! {"
-            effect Boom
-              boom(Int) : Int
-            fn apply(f : (Int) -> Int ! {Boom}, x : Int) : Int ! {Boom} = f(x)
-            fn risky(x) =
-              if x == 0 then boom(1) else x
-            fn main() =
-              handle apply(risky, 0) with
-                boom(v) resume k => 0 - v
-                return r => r
-        "});
+    let src = prism::with_prelude(include_str!(
+        "fixtures/programs/unformatted/snapshots/first_class_callback_lowers.pr"
+    ));
     assert_eq!(
         prism::effect_strategy_full(&src, Path::new(".")).unwrap(),
         prism::EffectStrategy::StateFusion

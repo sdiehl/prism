@@ -233,20 +233,7 @@ fn full_front_crosses_typed_newtype_prefix_across_corpus() {
 fn polymorphic_nullary_builder_keeps_one_live_specialized_clone() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
     let roots = prism::default_roots(root);
-    let source = r"import Blit (..)
-
-fn copy_one(src : s, dst : s) : s given Blit(s) = blit(src, 0, 1, dst, 0)
-
-fn ints() : Int =
-  array_get(copy_one(array_new(1, 1), array_new(1, 2)), 0)
-
-fn bools() : Bool =
-  array_get(copy_one(array_new(1, true), array_new(1, false)), 0)
-
-fn bool_score() : Int = if bools() then 1 else 0
-
-fn main() : Int = ints() + bool_score()
-";
+    let source = include_str!("../fixtures/programs/unformatted/typed_spine/polymorphic_nullary_builder_keeps_one_live_specialized_clone.pr");
     let full = prism::with_prelude(source);
     let typed_cfg = prism::Config::default().with_opt(prism::OptLevel::O1);
     let mut linted_cfg = typed_cfg.clone();

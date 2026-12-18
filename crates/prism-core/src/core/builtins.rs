@@ -330,7 +330,7 @@ macro_rules! builtins {
         non_enum_surface: [ $( ($ne_name:expr, $ne_arity:literal, $ne_kind:ident) ),* $(,)? ],
         registry: [ $(
             $variant:ident $name:literal $tag:literal $wire:literal $abi:ident
-                $( surface $arity:literal $kind:ident $sig:literal )?
+                $( surface $arity:literal $kind:ident $sig:literal )? $( internal $internal:literal )?
                 $( flags [ $( $flag:ident ),* ] )?
             ;
         )* ]
@@ -397,6 +397,13 @@ macro_rules! builtins {
                 self.flags().contains(&Flag::NativeDeferred)
             }
 
+            /// Physical word arguments at the runtime boundary, including
+            /// internal operations with no callable surface declaration.
+            #[must_use]
+            pub const fn runtime_arity(self) -> usize {
+                match self { $( Self::$variant => $($arity)? $($internal)?, )* }
+            }
+
             /// Surface arity and dispatch kind, or `None` for an elaborator-only
             /// builtin that is never surface-callable.
             #[must_use]
@@ -455,7 +462,7 @@ builtins! {
     ShowChar "show_char" "ShowChar" 6 IMM0 surface 1 Str "(Char) -> String";
     Blake3 "blake3" "Blake3" 7 RAW surface 1 Str "(String) -> String";
     ParseInt "parse_int" "ParseInt" 8 RAW surface 1 Str "(String) -> Option(Int)";
-    BigLit "big_lit" "BigLit" 9 RAW;
+    BigLit "big_lit" "BigLit" 9 RAW internal 1;
     ParseFloat "parse_float" "ParseFloat" 10 RAW surface 1 Str "(String) -> Float";
     PowFloat "pow_float" "PowFloat" 11 F01 surface 2 Str "(Float, Float) -> Float";
     Atan2 "atan2" "Atan2" 70 F01 surface 2 Str "(Float, Float) -> Float";
@@ -527,21 +534,21 @@ builtins! {
     ToU64 "to_u64" "ToU64" 30 RAW surface 1 Int "(Int) -> U64";
     IntOfI64 "int_of_i64" "IntOfI64" 31 RAW surface 1 Int "(I64) -> Int";
     IntOfU64 "int_of_u64" "IntOfU64" 32 RAW surface 1 Int "(U64) -> Int";
-    I64Add "i64_add" "I64Add" 33 RAW;
-    I64Sub "i64_sub" "I64Sub" 34 RAW;
-    I64Mul "i64_mul" "I64Mul" 35 RAW;
-    I64Div "i64_div" "I64Div" 36 RAW;
-    U64Div "u64_div" "U64Div" 37 RAW;
-    I64Rem "i64_rem" "I64Rem" 38 RAW;
-    U64Rem "u64_rem" "U64Rem" 39 RAW;
+    I64Add "i64_add" "I64Add" 33 RAW internal 2;
+    I64Sub "i64_sub" "I64Sub" 34 RAW internal 2;
+    I64Mul "i64_mul" "I64Mul" 35 RAW internal 2;
+    I64Div "i64_div" "I64Div" 36 RAW internal 2;
+    U64Div "u64_div" "U64Div" 37 RAW internal 2;
+    I64Rem "i64_rem" "I64Rem" 38 RAW internal 2;
+    U64Rem "u64_rem" "U64Rem" 39 RAW internal 2;
     I64Cmp "i64_cmp" "I64Cmp" 40 RETAG surface 2 Str "(I64, I64) -> Int";
     U64Cmp "u64_cmp" "U64Cmp" 41 RETAG surface 2 Str "(U64, U64) -> Int";
-    U64Add "u64_add" "U64Add" 42 RAW;
-    U64Sub "u64_sub" "U64Sub" 43 RAW;
-    U64Mul "u64_mul" "U64Mul" 44 RAW;
+    U64Add "u64_add" "U64Add" 42 RAW internal 2;
+    U64Sub "u64_sub" "U64Sub" 43 RAW internal 2;
+    U64Mul "u64_mul" "U64Mul" 44 RAW internal 2;
     ByteAt "byte_at" "ByteAt" 45 IDX1_RETAG surface 2 Str "(String, Int) -> Int";
     ByteLen "byte_len" "ByteLen" 46 RETAG surface 1 Str "(String) -> Int";
-    StringOfBytes "string_of_bytes" "StringOfBytes" 47 RAW;
+    StringOfBytes "string_of_bytes" "StringOfBytes" 47 RAW internal 1;
     ArrayPop "array_pop" "ArrayPop" 48 RAW surface 1 Str "forall a. (Array(a)) -> Array(a)";
     I64And "i64_and" "I64And" 49 RAW surface 2 Str "(I64, I64) -> I64";
     I64Or "i64_or" "I64Or" 50 RAW surface 2 Str "(I64, I64) -> I64";
@@ -585,10 +592,10 @@ builtins! {
     IbufGet "ibuf_get" "IbufGet" 102 IDX1 surface 2 Str "(IntBuf, Int) -> I64";
     IbufSet "ibuf_set" "IbufSet" 103 IDX1_F2 surface 3 Str "(IntBuf, Int, I64) -> IntBuf";
     IbufBlit "ibuf_blit" "IbufBlit" 104 IDX134 surface 5 Str "(IntBuf, Int, IntBuf, Int, Int) -> IntBuf";
-    SortPrim "sort_prim" "SortPrim" 66 RAW;
-    TaqSnoc "taq_snoc" "TaqSnoc" 67 RAW;
-    TaqConcat "taq_concat" "TaqConcat" 68 RAW;
-    TaqUncons "taq_uncons" "TaqUncons" 69 RAW;
+    SortPrim "sort_prim" "SortPrim" 66 RAW internal 2;
+    TaqSnoc "taq_snoc" "TaqSnoc" 67 RAW internal 2;
+    TaqConcat "taq_concat" "TaqConcat" 68 RAW internal 2;
+    TaqUncons "taq_uncons" "TaqUncons" 69 RAW internal 1;
     // Arena bump: hand out a raw cell for a constructor the arena-lowering pass
     // split into `alloc` + `init_at`. The `with_arena` handler discharges the
     // `alloc` operation into this call. `IMM0` untags the word count; the result
@@ -603,8 +610,8 @@ builtins! {
     // separated or dropped by a simplification that respects data flow. Their
     // verifier signatures are overrides seeded by the arena pass
     // (`() -> Int` and `forall a. (Int, a) -> a`).
-    ArenaEnter "arena_enter" "ArenaEnter" 106 RETAG;
-    ArenaExit "arena_exit" "ArenaExit" 107 IMM0;
+    ArenaEnter "arena_enter" "ArenaEnter" 106 RETAG internal 0;
+    ArenaExit "arena_exit" "ArenaExit" 107 IMM0 internal 2;
     // The effect trampoline's stack budget, the same data-dependent bracket as
     // the arena pair. A tail hop the native code cannot make a tail call nests
     // while `drive_enter` grants a unit of the runtime's depth budget (it
@@ -614,8 +621,8 @@ builtins! {
     // by the budget, and the driver's bounce cell is paid once per budget of
     // hops instead of once per hop. Signatures are overrides seeded by the
     // effect ABI (`() -> Int` and `forall e. (Int, Eff e) -> Eff e`).
-    DriveEnter "drive_enter" "DriveEnter" 149 RETAG;
-    DriveLeave "drive_leave" "DriveLeave" 150 IMM0;
+    DriveEnter "drive_enter" "DriveEnter" 149 RETAG internal 0;
+    DriveLeave "drive_leave" "DriveLeave" 150 IMM0 internal 2;
     // Baseline 128-bit SIMD (the `src/core/simd.rs` registry, wired to execution).
     // The hash tags are exactly the frozen `SimdOp::hash_tag`s, so content identity
     // matches the pinned registry (`simd_builtin_tags_match_registry` guards it).

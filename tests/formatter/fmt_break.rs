@@ -28,25 +28,40 @@ impl BreakCase {
     const fn src(self) -> &'static str {
         match self {
             Self::AggregateHug => {
-                "fn main() : Unit =\n  let x = input(map_from_list([(\"neo\", 3), (\"trinity\", 7), (\"morpheus\", 5), (\"cypher\", 2), (\"tank\", 9)]))\n  ()\n"
+                r#"fn main() : Unit =
+  let x = input(map_from_list([("neo", 3), ("trinity", 7), ("morpheus", 5), ("cypher", 2), ("tank", 9)]))
+  ()
+"#
             }
             Self::NestedCallsNoStaircase => {
-                "fn f() =\n  process_frame(update_positions(apply_forces(compute_neighbors(w, r, n), g, d), dt), fi)\n"
+                r"fn f() =
+  process_frame(update_positions(apply_forces(compute_neighbors(w, r, n), g, d), dt), fi)
+"
             }
             Self::ListLiteral => {
-                "fn main() : List(Int) =\n  [alpha_one, bravo_two, charlie_three, delta_four, echo_five, foxtrot_six, golf_seven_x]\n"
+                r"fn main() : List(Int) =
+  [alpha_one, bravo_two, charlie_three, delta_four, echo_five, foxtrot_six, golf_seven_x]
+"
             }
             Self::TupleLiteral => {
-                "fn f() : Bool =\n  (alpha_one_value, bravo_two_value, charlie_three_value, delta_four_value, echo_five_value)\n"
+                r"fn f() : Bool =
+  (alpha_one_value, bravo_two_value, charlie_three_value, delta_four_value, echo_five_value)
+"
             }
             Self::OperatorChain => {
-                "fn f() : Int =\n  base_score(player) + bonus_for_streak(streak, multiplier) + penalty_for_time(elapsed_ms)\n"
+                r"fn f() : Int =
+  base_score(player) + bonus_for_streak(streak, multiplier) + penalty_for_time(elapsed_ms)
+"
             }
             Self::PipelineColumn => {
-                "fn f() : World =\n  world |> compute_neighbors(radius) |> apply_forces(gravity, damping) |> integrate(delta_t)\n"
+                r"fn f() : World =
+  world |> compute_neighbors(radius) |> apply_forces(gravity, damping) |> integrate(delta_t)
+"
             }
             Self::LowestPrecedenceChain => {
-                "fn f() : Bool =\n  length(xs) == length(ys) && length(ys) == length(zs) && length(zs) == length(final_ws)\n"
+                r"fn f() : Bool =
+  length(xs) == length(ys) && length(ys) == length(zs) && length(zs) == length(final_ws)
+"
             }
             Self::FittingCall => "fn f() : Int = process(a, b, c)\n",
         }
@@ -55,25 +70,70 @@ impl BreakCase {
     const fn want(self) -> &'static str {
         match self {
             Self::AggregateHug => {
-                "fn main() : Unit =\n  let x = input(map_from_list([\n      (\"neo\", 3),\n      (\"trinity\", 7),\n      (\"morpheus\", 5),\n      (\"cypher\", 2),\n      (\"tank\", 9),\n    ]))\n  ()\n"
+                r#"fn main() : Unit =
+  let x = input(map_from_list([
+      ("neo", 3),
+      ("trinity", 7),
+      ("morpheus", 5),
+      ("cypher", 2),
+      ("tank", 9),
+    ]))
+  ()
+"#
             }
             Self::NestedCallsNoStaircase => {
-                "fn f() =\n  process_frame(\n      update_positions(apply_forces(compute_neighbors(w, r, n), g, d), dt),\n      fi,\n    )\n"
+                r"fn f() =
+  process_frame(
+      update_positions(apply_forces(compute_neighbors(w, r, n), g, d), dt),
+      fi,
+    )
+"
             }
             Self::ListLiteral => {
-                "fn main() : List(Int) =\n  [\n      alpha_one,\n      bravo_two,\n      charlie_three,\n      delta_four,\n      echo_five,\n      foxtrot_six,\n      golf_seven_x,\n    ]\n"
+                r"fn main() : List(Int) =
+  [
+      alpha_one,
+      bravo_two,
+      charlie_three,
+      delta_four,
+      echo_five,
+      foxtrot_six,
+      golf_seven_x,
+    ]
+"
             }
             Self::TupleLiteral => {
-                "fn f() : Bool =\n  (\n      alpha_one_value,\n      bravo_two_value,\n      charlie_three_value,\n      delta_four_value,\n      echo_five_value,\n    )\n"
+                r"fn f() : Bool =
+  (
+      alpha_one_value,
+      bravo_two_value,
+      charlie_three_value,
+      delta_four_value,
+      echo_five_value,
+    )
+"
             }
             Self::OperatorChain => {
-                "fn f() : Int =\n  base_score(player)\n    + bonus_for_streak(streak, multiplier)\n    + penalty_for_time(elapsed_ms)\n"
+                r"fn f() : Int =
+  base_score(player)
+    + bonus_for_streak(streak, multiplier)
+    + penalty_for_time(elapsed_ms)
+"
             }
             Self::PipelineColumn => {
-                "fn f() : World =\n  world\n    |> compute_neighbors(radius)\n    |> apply_forces(gravity, damping)\n    |> integrate(delta_t)\n"
+                r"fn f() : World =
+  world
+    |> compute_neighbors(radius)
+    |> apply_forces(gravity, damping)
+    |> integrate(delta_t)
+"
             }
             Self::LowestPrecedenceChain => {
-                "fn f() : Bool =\n  length(xs) == length(ys)\n    && length(ys) == length(zs)\n    && length(zs) == length(final_ws)\n"
+                r"fn f() : Bool =
+  length(xs) == length(ys)
+    && length(ys) == length(zs)
+    && length(zs) == length(final_ws)
+"
             }
             Self::FittingCall => "fn f() : Int = process(a, b, c)\n",
         }
@@ -99,13 +159,35 @@ fn expression_breaking_matches_pinned_layout(
 
 #[test]
 fn partial_handler_keeps_braces_and_roundtrips() {
-    let source = "effect E\n  one() : Int\n  two() : Int\n\nfn run() : Int ! {E} =\n  handle one() + two() with partial {\n    one() resume k => k(1),\n    return r => r\n  }\n";
+    let source = r"effect E
+  one() : Int
+  two() : Int
+
+fn run() : Int ! {E} =
+  handle one() + two() with partial {
+    one() resume k => k(1),
+    return r => r
+  }
+";
     assert_format_semantics(source, source);
 }
 
 #[test]
 fn transact_uses_layout_when_bound() {
-    let src = "fn main() =\n  let r = transact let _ = balance -= 40 in let _ = stock -= 1 in let _ = guard(balance >= 0) in 1 else 0\n  r\n";
-    let want = "fn main() =\n  let r =\n    transact\n      balance -= 40\n      stock -= 1\n      guard(balance >= 0)\n      1\n    else\n      0\n  r\n";
+    let src = r"fn main() =
+  let r = transact let _ = balance -= 40 in let _ = stock -= 1 in let _ = guard(balance >= 0) in 1 else 0
+  r
+";
+    let want = r"fn main() =
+  let r =
+    transact
+      balance -= 40
+      stock -= 1
+      guard(balance >= 0)
+      1
+    else
+      0
+  r
+";
     assert_format_semantics(src, want);
 }

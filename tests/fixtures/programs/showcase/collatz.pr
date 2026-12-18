@@ -1,0 +1,25 @@
+fn collatz_step(n) =
+  if even(n) then
+    n / 2
+  else
+    3 * n + 1
+
+fn collatz_len(start : Int) : Int =
+  var n := start
+  var acc := 0
+  while n /= 1 do
+    n := collatz_step(n)
+    acc += 1
+  acc + 1
+
+fn collatz_max(start : Int) : Int =
+  var n := start
+  var peak := start
+  while n /= 1 do
+    peak := max(n, peak)
+    n := collatz_step(n)
+  peak
+
+fn main() =
+  println(collatz_len(27))
+  println(collatz_max(27))

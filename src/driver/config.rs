@@ -14,7 +14,9 @@ use crate::core::opt::{
     CorePass, OptLevel, OptimizationPlan, OptimizerOptions, PassSet, PipelineError,
 };
 use crate::flags::{DynFlags, EffectLowerOptions};
+use crate::names::ENTRY_POINT;
 use crate::store::disk::{resolve_store_path, Store};
+use crate::sym::Sym;
 
 use super::{ArtifactBackend, ArtifactIdentity, CompilerSession, TimingSink};
 
@@ -55,6 +57,7 @@ pub struct Config {
     /// The explicit production/test compilation mode (default production;
     /// only `prism test` selects [`BuildMode::Test`]).
     mode: BuildMode,
+    test_entry: Option<Sym>,
     /// The one stored optimizer policy: a level with its disabled passes, or an
     /// explicit ordered pipeline (the CLI `--passes` flag). The sole authority
     /// for pass selection and artifact identity; the legacy `opt_level`/`no_*`
@@ -83,6 +86,16 @@ pub struct Config {
 }
 
 impl Config {
+    pub(super) fn execution_entry(&self) -> Sym {
+        self.test_entry.unwrap_or_else(|| Sym::new(ENTRY_POINT))
+    }
+
+    pub(super) const fn with_test_entry(mut self, entry: Sym) -> Self {
+        self.mode = BuildMode::Test;
+        self.test_entry = Some(entry);
+        self
+    }
+
     /// The checked production/test mode selected at the driver edge.
     #[must_use]
     pub const fn mode(&self) -> BuildMode {
@@ -205,6 +218,7 @@ impl Config {
         Self {
             // The mode is a CLI decision (`prism test`), never an env knob.
             mode: BuildMode::Production,
+            test_entry: None,
             plan: level_plan_from_flags(&flags),
             flags,
             session: None,

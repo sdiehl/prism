@@ -1,0 +1,28 @@
+fn early(n : Int) =
+  var k := 0
+  while k < n do
+    if k == 3 then
+      return k
+    k += 1
+  k
+
+fn stop(n : Int) =
+  var k := 0
+  while k < n do
+    if k == 4 then
+      break
+    k += 1
+  k
+
+fn nested(n : Int) =
+  var u := tbuf_new(1, 0.0)
+  for i in srange(0, n) do
+    var best := i
+    for j in srange(0, n) do
+      best := j
+      u := tbuf_set(u, 0, tbuf_get(u, 0) + 1.0)
+  tbuf_get(u, 0)
+
+fn main() =
+  println(early(10) + stop(10))
+  println(nested(4))

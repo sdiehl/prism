@@ -1,0 +1,15 @@
+import Config (..)
+import Test (..)
+import Quickcheck (..)
+
+type Tile = Tile { threshold: Int, tiles: List(String) } deriving (Arbitrary)
+
+type Three = Three(Tile) deriving (Arbitrary)
+
+fn law(inputs) =
+  match inputs of
+    Three(x) =>
+      field_evidence(setting("x", x.tiles))
+        == field_evidence(setting("x", x.tiles))
+
+fn main() = println(show(passed(quickcheck(arb_gen(), law))))

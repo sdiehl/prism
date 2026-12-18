@@ -1,0 +1,10 @@
+
+import Json (..)
+
+fn enc(s) =
+  match decode(s) of
+    Ok(j) => encode(j)
+    Err(e) => "err"
+
+fn main() =
+  println(if str_eq(enc("\{\"z\":1,\"m\":2,\"a\":3}"), enc("\{\"a\":3,\"z\":1,\"m\":2}")) then "same" else "different")

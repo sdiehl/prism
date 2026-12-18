@@ -1,0 +1,51 @@
+error Singular(Int)
+
+type Lu = Lu { l: Array(Array(Float)), u: Array(Array(Float)), p: Array(Int) }
+
+fn matrix(n, f) =
+  var m := array_empty()
+  for i in srange(0, n) do
+    var row := array_empty()
+    for j in srange(0, n) do
+      row := array_push(row, f(i, j))
+    m := array_push(m, row)
+  m
+
+fn lu(a : Array(Array(Float)), n : Int) =
+  var u := a
+  var l := matrix(n, \(_i, _j) -> 0.0)
+  var p := array_of_list([i for i in srange(0, n)])
+  for j in srange(0, n) do
+    var best := j
+    for i in srange(j + 1, n) do
+      if abs_float(u[i][j]) > abs_float(u[best][j]) then
+        best := i
+    if u[best][j] == 0.0 then
+      throw Singular(j)
+    let row = u[j]
+    u[j] := u[best]
+    u[best] := row
+    let pj = p[j]
+    p[j] := p[best]
+    p[best] := pj
+    for k in srange(0, j) do
+      let t = l[j][k]
+      l[j][k] := l[best][k]
+      l[best][k] := t
+    l[j][j] := 1.0
+    for i in srange(j + 1, n) do
+      let f = u[i][j] / u[j][j]
+      l[i][j] := f
+      for k in srange(j, n) do
+        u[i][k] -= f * u[j][k]
+  Lu { l = l, u = u, p = p }
+
+fn main() =
+  let n = 40
+  let a = matrix(
+      n,
+      \(i, j) -> to_float(if i == j then n * 7 else (i * n + j) * 13 % 7),
+    )
+  let r = lu(a, n)
+  let u = r.u
+  println(u[n - 1][n - 1])

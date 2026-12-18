@@ -85,8 +85,7 @@ fn later() : List(Int) = [1, 2]
 -- keep its written name and two alpha-variants would compare unequal.
 fn nested(g : forall a. (a) -> a) : Int = 1
 
--- An applied lower-case head is a higher-kinded variable, which the T1 value
--- representation cannot encode without silently treating `f` as a constructor.
+-- The applied head is a quantified variable shared by the argument and result.
 fn higher_kinded(x : f(Int)) : f(Int) = x
 
 -- Rank-n types are refused at every annotation site, not only in a declaration

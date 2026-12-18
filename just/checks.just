@@ -56,8 +56,9 @@ clippy:
 # Check native, wasm, MLIR, and mimalloc configurations.
 [group('quality')]
 feature-matrix:
-    cargo check --all-targets
-    cargo clippy --no-default-features --features wasm --target wasm32-unknown-unknown --lib -- -D warnings
+    cargo check --all-targets -p prism -p prism-compiler -p prism-cli
+    cargo clippy --no-default-features --features project -p prism -p prism-compiler -p prism-cli --lib -- -D warnings
+    cargo clippy --no-default-features --features wasm -p prism -p prism-compiler --target wasm32-unknown-unknown --lib -- -D warnings
     # cargo check omits cfg(test), so compile the wasm lib test harness too.
     cargo test --no-default-features --features wasm --target wasm32-unknown-unknown --lib --no-run
     cargo check --features mlir
@@ -126,7 +127,13 @@ lint: build-release
 
 # Mirror the complete CI check set locally.
 [group('gates')]
-ci: fmt-check clippy stub-check doc-check feature-matrix test fmt-examples package-world lint artifacts-check
+ci: fmt-check clippy stub-check test-programs doc-check feature-matrix test fmt-examples package-world lint artifacts-check
+
+# Check embedded Prism inputs and the scanner's regression cases.
+[group('quality')]
+test-programs:
+    python3 scripts/test_check_test_programs.py
+    python3 scripts/check_test_programs.py
 
 # Reject placeholder markers in production sources.
 [group('quality')]

@@ -1,0 +1,9 @@
+effect Tick
+  tick() : Int
+fn apply(f : (Int) -> Int, x : Int) : Int = f(x)
+fn work() : Int ! {Tick} = tick()
+fn run() : Int =
+  handle work() with
+    tick() resume k => k(41)
+    return r => r
+fn main() : Unit = println(run() + apply(\(x) -> x + 1, 0))

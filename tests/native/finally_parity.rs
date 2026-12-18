@@ -75,6 +75,8 @@ fn cleanup_programs_agree_with_the_interpreter_on_every_floor() {
 // order independently of the compiler and interpreter, including when a
 // cleanup itself pauses or a second catcher abandons the first.
 const ABANDONMENT: &[(&str, &[&str])] = &[
+    ("buffer_write", &["cleanup 3", "caught 3", "after 3"]),
+    ("buffer_local", &["cleanup 3", "caught 3", "after 3"]),
     (
         "delayed",
         &[

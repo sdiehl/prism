@@ -1,0 +1,5 @@
+
+fn scan(n : Int, x : Int) : Int =
+  if n == 0 || x == 32 then n else scan(n - 1, x)
+
+fn main() = println(scan(__N__, 4611686018427387904))

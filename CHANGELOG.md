@@ -1,18 +1,32 @@
 # Changelog
 
+## 0.30.0 - Juniper
+
+- Index and update typed buffers with `b[i]` and dense `Data.Matrix` values with `m[i, j]`.
+- Nested `srange` loops run in bounded stack space and keep private variables in registers.
+- The native LU update loop allocates no cells per iteration. LLVM instructions per update fell from 1,913 to 265 on Apple M5.
+- The playground has an LU decomposition example with partial pivoting.
+- The bootstrap checker compares resolved references and class evidence across 95 declarations in seven modules.
+- Writes in `for` loops and loops with `throw` avoid copying owned buffers. On Apple M5, 300,000 writes took 17 ms at both 100 and 10,000 elements.
+- Reading a mutable local while catching an error no longer runs a pending `finally` twice.
+- Fixed incorrect optimization of shadowed bindings and effect inference for recursive callbacks.
+- Split `prism-compiler` from `prism-cli` so library users avoid command-line dependencies.
+- All 365 existing parity programs kept their output and exit status. Native cell allocations fell on 22 and rose on none. Core and store identities changed with the prelude, recursive effect inference and loop lowering.
+- Refreshed the LU and pipeline LLVM snapshots, allocation diagnostics, prelude checks, exports, shape digests, resolved syntax, book examples and Lean fixtures.
+
 ## 0.29.0 - Mulberry
 
 - Common subexpression elimination rechecks only the functions it rewrites.
 - Faster programs pass the corpus cost checks without resetting regression limits.
-- Allocation checks and `dump fbip` use the same reference-counting and reuse passes as native compilation.
+- Allocation checks and `dump fbip` use the same reuse passes as native compilation.
 - Compiler dumps use stable names for implicit type parameters across requests.
-- `prism patch serve` exits after a complete response once the session adds one million symbol identities.
-- The optimizer skips unchanged functions during repeated simplification and inlining. On the bootstrap checker, verification time fell from 723 to 555 ms.
-- `buf_load_u32_le` reads an unsigned little-endian word at any byte offset with one bounds check.
-- Native code borrows inputs for read-only operations and avoids heap cells for eligible nested loops with multiple local variables and conditional updates.
-- `prism bootstrap check` covers Data.List and Data.Map, numbers scheme variables by first use and supports native batches with `--native`.
-- Native code skips reference counting for proven immediates and specializes integer comparisons and literal offsets.
-- All 365 parity programs retained their v0.28.0 Core hashes and store bytes. Native code changed across the corpus. We refreshed 35 pipeline snapshots and the typed-hole diagnostic for the new builtin.
+- `prism patch serve` exits cleanly once a session adds one million symbol identities.
+- The optimizer skips unchanged functions during repeated simplification and inlining.
+- `buf_load_u32_le` reads a little-endian word at any byte offset with one bounds check.
+- Native code borrows inputs for read-only operations and keeps more loop locals off the heap.
+- `prism bootstrap check` covers Data.List and Data.Map and runs native batches with `--native`.
+- Native code skips reference counting for immediates and specializes integer comparisons.
+- All 365 parity programs kept their v0.28.0 Core hashes and store bytes.
 
 ## 0.28.0 - Orchid
 

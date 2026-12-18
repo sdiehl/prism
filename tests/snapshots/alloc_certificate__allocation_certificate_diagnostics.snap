@@ -6,6 +6,10 @@ expression: out
 allocation certificate `@ noalloc` failed for function `grab`: in `grab`, `alloc` carves a fresh cell from an arena, which is cheaper but not free
 === boxed word ===
 allocation certificate `@ noalloc` failed for function `word`: in `word`, primitive `to_u64` is not on the allocation-free allow-list
+=== buffer fip ===
+usage check `fip` failed for function `upd`: in `upd`, primitive `tbuf_set` is not on the allocation-free allow-list
+=== buffer noalloc ===
+allocation certificate `@ noalloc` failed for function `upd`: in `upd`, primitive `tbuf_set` is not on the allocation-free allow-list
 === closure value ===
 allocation certificate `@ noalloc` failed for function `make`: in `make`, a lambda is materialized as a fresh closure cell
 === composed row fresh ===

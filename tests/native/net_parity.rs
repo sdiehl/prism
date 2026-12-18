@@ -118,15 +118,14 @@ fn a_run_does_not_inherit_the_last_ones_sockets() {
 /// perform new operations on a socket owned by a different process.
 #[test]
 fn a_replayable_function_may_not_touch_the_network() {
-    let src = "\
-import Net (Net, receive, with_tcp_connection)
+    let src = r#"import Net (Net, receive, with_tcp_connection)
 
 replayable fn fetch() : Unit ! {Net} =
-  let _r = with_tcp_connection(\"127.0.0.1:9\", \\(s) -> receive(s, 8))
+  let _r = with_tcp_connection("127.0.0.1:9", \(s) -> receive(s, 8))
   ()
 
-fn main() : Unit ! {IO} = println(\"unreached\")
-";
+fn main() : Unit ! {IO} = println("unreached")
+"#;
     let e =
         prism::interpret(&prism::with_prelude(src)).expect_err("replayable Net must be rejected");
     let text = e.to_string();

@@ -52,21 +52,8 @@ fn main() =
 // scratch-only). Prints `get(extra) + get(base)` = 100 + 11 = 111.
 fn adversarial_program(snap: &str) -> String {
     format!(
-        r#"import Incr (..)
-
-fn main() =
-  let r = run_incr_durable("{snap}", "adv") fn
-    let a = input(1)
-    let base = memo(\() -> get(a) + 10)
-    let hot = get(base)
-    let extra =
-      if hot > 5 then
-        memo(\() -> get(a) * 100)
-      else
-        memo(\() -> get(a) * 7)
-    show_int(get(extra) + hot)
-  println(r)
-"#
+        include_str!("../fixtures/programs/unformatted/templates/incremental_snapshot.pr.in"),
+        snap = snap
     )
 }
 
@@ -333,21 +320,8 @@ fn durable_input_dependent_creation_warm_matches_cold() {
 // splice (a child's output rides its parent's trace in call order).
 fn trace_program(snap: &str) -> String {
     format!(
-        r#"import Incr (..)
-
-fn main() =
-  run_incr_durable_replay("{snap}", "tr") fn
-    let a = input(2)
-    let base = memo() fn
-      println("FIRE")
-      get(a) + 40
-    let nested = memo() fn
-      println("NEST before")
-      let b = get(base)
-      println("NEST after")
-      b * 2
-    println(show_int(get(nested)))
-"#
+        include_str!("../fixtures/programs/unformatted/templates/incremental_trace.pr.in"),
+        snap = snap
     )
 }
 

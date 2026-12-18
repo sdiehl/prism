@@ -1,0 +1,9 @@
+fn count_to(n : Int) : Int =
+  var i := 0
+  while true do
+    if i >= n then
+      break
+    i := i + 1
+  i
+
+fn main() : Int = count_to(5)

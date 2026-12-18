@@ -5,7 +5,8 @@ use crate::core::typed::specialize::ho_specialize as ho_specialize_typed;
 use crate::core::typed::specialize::specialize as specialize_typed;
 use crate::core::typed::{
     cse_checked, erase_newtypes as erase_newtypes_typed, exact_size as exact_size_typed,
-    fuse as fuse_typed, inline as inline_typed, simplify as simplify_typed, VerifiedStage,
+    fuse as fuse_typed, inline as inline_typed, simplify as simplify_typed, uniquify,
+    VerifiedStage,
 };
 use crate::core::{
     lint_core, typed_verification_error, Core, CorePass, PassStage, PassStats, TypedCore,
@@ -47,8 +48,8 @@ fn run_typed_stage_plain<P: TypedCorePhase>(
     passes: &[CorePass],
     diagnostics: &OptimizerDiagnostics,
 ) -> Result<TypedCore<P>, Error> {
-    let mut current =
-        VerifiedStage::check(typed.into_unchecked(), env).map_err(typed_verification_error)?;
+    let mut current = VerifiedStage::check(uniquify(typed.into_unchecked()), env)
+        .map_err(typed_verification_error)?;
     let lint = |core: &Core, after: &str| {
         if diagnostics.core_lint {
             if let Err(errs) = lint_core(core, stage) {

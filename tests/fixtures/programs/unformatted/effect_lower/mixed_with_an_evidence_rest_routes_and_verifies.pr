@@ -1,0 +1,25 @@
+effect Log
+  log(Int) : Int
+
+effect Ask
+  ask() : Int
+
+fn run_all(fs, acc) =
+  match fs of
+    Nil => acc
+    Cons(f, rest) => run_all(rest, acc + f())
+
+fn logged() =
+  let fs = [\() -> log(1), \() -> log(2)]
+  handle run_all(fs, 0) with
+    log(n) resume k => k(n)
+    return r => r
+
+fn request() : Int ! {Ask} = ask()
+
+fn answered() =
+  handle request() with
+    ask() resume k => k(40)
+    return r => r
+
+fn main() = println(logged() + answered())

@@ -1,0 +1,20 @@
+effect Ask
+  ask() : Int
+
+effect Peek
+  peek(Int) : Int
+
+fn once() : Int ! {Ask} = ask() + 1
+
+fn twice() : Int ! {Peek} = peek(3) * 10
+
+fn main() =
+  let a =
+    handle once() with
+      ask() resume k => k(1)
+      return r => r
+  let b =
+    handle twice() with
+      peek(n) resume k => k(n) + k(n + 1)
+      return r => r
+  println(a + b)

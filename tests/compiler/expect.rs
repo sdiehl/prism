@@ -24,28 +24,10 @@ fn write_and_accept(path: &PathBuf, source: &str) -> prism::ExpectReport {
     accept(&files, &default_roots(base), base, true)
 }
 
-const STALE: &str = r"-- | Doc.
---
--- ```prism
--- 1 + 1
--- ```
--- ```output
--- 999
--- ```
-pub fn noop(x) = x
-";
+const STALE: &str = include_str!("../fixtures/programs/expect/stale.pr");
 
 // The same file with the one stale expectation line corrected to the real value.
-const BLESSED: &str = r"-- | Doc.
---
--- ```prism
--- 1 + 1
--- ```
--- ```output
--- 2
--- ```
-pub fn noop(x) = x
-";
+const BLESSED: &str = include_str!("../fixtures/programs/expect/blessed.pr");
 
 #[test]
 fn accept_rewrites_stale_exactly_and_idempotently() {

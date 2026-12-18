@@ -1,0 +1,3 @@
+fip fn move_buffer(b : FloatBuf) : FloatBuf = b
+
+fn forward(b : FloatBuf) : FloatBuf @ noalloc = move_buffer(b)

@@ -33,23 +33,9 @@ fn check_err(src: &str) -> String {
 // and must flow back to `f`, whose own body (`f(x) = g(x)`) constrains nothing.
 // On a structure-free mutual stub `f` would infer as `(a) -> b`; against shared
 // monomorphic variables it infers the precise `(List(a)) -> Int`.
-const FLOW_FWD: &str = "\
-fn f(x) = g(x)
+const FLOW_FWD: &str = include_str!("../fixtures/programs/unformatted/decl_order/flow_fwd.pr");
 
-fn g(y) =
-  match y of
-    Nil => 0
-    Cons(_, rest) => f(rest)
-";
-
-const FLOW_REV: &str = "\
-fn g(y) =
-  match y of
-    Nil => 0
-    Cons(_, rest) => f(rest)
-
-fn f(x) = g(x)
-";
+const FLOW_REV: &str = include_str!("../fixtures/programs/unformatted/decl_order/flow_rev.pr");
 
 #[test]
 fn mutual_recursion_structure_flows_through_the_cycle() {
@@ -69,8 +55,7 @@ fn mutual_recursion_is_declaration_order_independent() {
 // the contract the recursive call checks against, so this is accepted.
 #[test]
 fn annotated_polymorphic_recursion_is_accepted() {
-    let src = "\
-fn poly(n : Int, x : a) : Int =
+    let src = r"fn poly(n : Int, x : a) : Int =
   if n == 0 then 0 else poly(n - 1, [x])
 ";
     assert_eq!(sig(src, "poly"), "forall a. (Int, a) -> Int");
@@ -80,8 +65,7 @@ fn poly(n : Int, x : a) : Int =
 // must name the remedy.
 #[test]
 fn unannotated_polymorphic_recursion_is_rejected_with_remedy() {
-    let src = "\
-fn poly(n, x) =
+    let src = r"fn poly(n, x) =
   if n == 0 then 0 else poly(n - 1, [x])
 ";
     let err = check_err(src);
@@ -93,8 +77,7 @@ fn poly(n, x) =
 
 #[test]
 fn unannotated_mutual_polymorphic_recursion_is_rejected_with_remedy() {
-    let src = "\
-fn pa(n, x) =
+    let src = r"fn pa(n, x) =
   if n == 0 then 0 else pb(n - 1, [x])
 
 fn pb(n, x) =
@@ -112,8 +95,7 @@ fn pb(n, x) =
 // inferred, and generalized by value restriction.
 #[test]
 fn constant_in_a_cycle_with_a_function() {
-    let src = "\
-let k = f(0)
+    let src = r"let k = f(0)
 
 fn f(n : Int) : Int =
   if n == 0 then 0 else k
@@ -128,11 +110,10 @@ fn f(n : Int) : Int =
 // `dup : (Int) -> Int`.
 #[test]
 fn shadowing_local_sharing_a_top_level_name_is_sound() {
-    let src = "\
-fn dup(n) = n + n
+    let src = r"fn dup(n) = n + n
 
 fn caller(z) =
-  let dup = \\(w) -> w
+  let dup = \(w) -> w
   dup(z)
 ";
     assert_eq!(sig(src, "dup"), "(Int) -> Int");

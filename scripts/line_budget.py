@@ -28,12 +28,18 @@ def groups(path):
         yield "tests"
     elif parts[0] in ("crates", "tools"):
         yield "/".join(parts[:2])
+        if parts[:3] == ("crates", "prism-cli", "src"):
+            yield "/".join(parts[:4]).removesuffix(".rs")
         if path.is_relative_to(LOWERING) or path == Path(LOWERING + ".rs"):
             yield LOWERING
+    elif parts[0] == "src":
+        # prism-compiler's library root is src/lib.rs. The public facade
+        # and browser bindings remain in the root package.
+        module = parts[1].removesuffix(".rs")
+        yield "prism" if module in ("facade", "wasm") else "crates/prism-compiler"
+        yield "src/" + module
     else:
         yield "prism"
-        if parts[0] == "src":
-            yield "src/" + parts[1].removesuffix(".rs")
 
 
 def counts(root, paths):

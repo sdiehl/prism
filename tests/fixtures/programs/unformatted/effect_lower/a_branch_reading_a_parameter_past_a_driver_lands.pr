@@ -1,0 +1,13 @@
+effect Tick
+  tick() : Int
+
+fn run_either(c : Bool, a : () -> Int ! {| e}, b : () -> Int ! {| e}) : Int ! {| e} =
+  if c then
+    handle a() with
+      tick() resume k => k(1) + k(2)
+      return r => r
+  else
+    b()
+
+fn main() =
+  println(run_either(false, \() -> tick() * 100, \() -> 5) + run_either(true, \() -> tick() * 100, \() -> 5))

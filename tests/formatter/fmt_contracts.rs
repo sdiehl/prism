@@ -6,8 +6,7 @@ use crate::support::idempotent_format as fmt;
 
 #[test]
 fn logic_fn_and_inline_body_contract() {
-    let src = "\
-logic fn nonneg(x : Int) : Bool = x >= 0
+    let src = r"logic fn nonneg(x : Int) : Bool = x >= 0
 
 fn inc(x : Int) : Int
   requires x >= 0
@@ -19,8 +18,7 @@ fn inc(x : Int) : Int
 
 #[test]
 fn requires_only_contract() {
-    let src = "\
-fn diff(a : Int, b : Int) : Int
+    let src = r"fn diff(a : Int, b : Int) : Int
   requires a <= b
   = b - a
 ";
@@ -29,8 +27,7 @@ fn diff(a : Int, b : Int) : Int
 
 #[test]
 fn block_body_contract() {
-    let src = "\
-fn clamp(x : Int, lo : Int, hi : Int) : Int
+    let src = r"fn clamp(x : Int, lo : Int, hi : Int) : Int
   requires lo <= hi
   ensures |r| lo <= r && r <= hi
   =

@@ -3,28 +3,7 @@ use prism::DumpPhase;
 // checked for the trivial-acyclic and direct-structural fragments, erased before
 // executable Core. `total`/`assume` stay ordinary identifiers.
 
-const CLAIMS: &str = "\
-type Nat = Z | S(Nat)
-
-total fn double(x: Int): Int = x + x
-
-total fn quad(x: Int): Int = double(double(x))
-
-total fn depth(n: Nat): Int =
-  match n of
-    Z => 0
-    S(m) => 1 + depth(m)
-
-assume total fn ext(x: Int): Int = x
-
-total fn needs_helper(x: Int): Int = helper(x)
-
-fn helper(x: Int): Int = x + 1
-
-total fn divides(x: Int): Int = x / 2
-
-total fn bad_rec(n: Nat): Int = bad_rec(n)
-";
+const CLAIMS: &str = include_str!("../fixtures/programs/unformatted/totality/claims.pr");
 
 #[test]
 fn totality_classifies_every_claim_honestly() {
@@ -50,8 +29,12 @@ fn totality_classifies_every_claim_honestly() {
 
 #[test]
 fn totality_claim_is_erased_from_core() {
-    let with = "total fn double(x: Int): Int = x + x\nfn use_it(): Int = double(21)\n";
-    let without = "fn double(x: Int): Int = x + x\nfn use_it(): Int = double(21)\n";
+    let with = r"total fn double(x: Int): Int = x + x
+fn use_it(): Int = double(21)
+";
+    let without = r"fn double(x: Int): Int = x + x
+fn use_it(): Int = double(21)
+";
     assert_eq!(
         prism::dump(DumpPhase::CoreHash, with).unwrap(),
         prism::dump(DumpPhase::CoreHash, without).unwrap(),
@@ -63,8 +46,7 @@ fn totality_claim_is_erased_from_core() {
 fn total_and_assume_remain_identifiers() {
     // `total` as a function name and a local; `assume` as a value. All still
     // compile, because the keywords are contextual to the modifier position.
-    let src = "\
-fn total(xs: Int): Int = xs
+    let src = r"fn total(xs: Int): Int = xs
 
 fn f(): Int =
   let assume = 3
@@ -78,8 +60,7 @@ fn f(): Int =
 
 #[test]
 fn total_claim_formats_and_round_trips() {
-    let src = "\
-total fn double(x : Int) : Int = x + x
+    let src = r"total fn double(x : Int) : Int = x + x
 
 assume total fn ext(x : Int) : Int = x
 ";
@@ -94,12 +75,7 @@ assume total fn ext(x : Int) : Int = x
 
 // -- `decreases` ranking measure -----------------------------------------------
 
-const RANKED: &str = "\
-total fn count(n: Int): Int
-  requires n >= 0
-  decreases n
-  = if n == 0 then 0 else count(n - 1)
-";
+const RANKED: &str = include_str!("../fixtures/programs/unformatted/verify/countdown.pr");
 
 #[test]
 fn decreases_measure_reports_ranking_obligations() {
@@ -129,12 +105,7 @@ fn dump_smt_emits_termination_obligations() {
 fn decreases_measure_is_erased_from_core() {
     // Adding `requires`/`decreases` to a recursive function must not move its
     // executable Core: the measure is surface-only proof data.
-    let with = "\
-total fn count(n: Int): Int
-  requires n >= 0
-  decreases n
-  = if n == 0 then 0 else count(n - 1)
-";
+    let with = include_str!("../fixtures/programs/unformatted/verify/countdown.pr");
     let without = "fn count(n: Int): Int = if n == 0 then 0 else count(n - 1)\n";
     assert_eq!(
         prism::dump(DumpPhase::CoreHash, with).unwrap(),
@@ -155,8 +126,7 @@ fn decreases_clause_formats_and_round_trips() {
 fn decreases_stays_an_identifier() {
     // `decreases` is contextual to the clause position, so it remains a legal
     // function name and value binder everywhere else.
-    let src = "\
-fn decreases(x: Int): Int = x
+    let src = r"fn decreases(x: Int): Int = x
 
 fn f(): Int = decreases(3)
 ";

@@ -300,8 +300,8 @@ pub enum CertStatus {
 ///
 /// A decode failure, a subject that does not match, or a foreign scheme is a named
 /// [`CertStatus::Failed`]. An absent certificate is [`CertStatus::Absent`]. A
-/// reserved claim is [`CertStatus::Unverifiable`]. The one live claim under the
-/// current scheme is [`CertStatus::Verified`].
+/// well-formed parity claim is [`CertStatus::Unverifiable`]: this envelope
+/// contains neither an authenticated attestation nor replayable evidence.
 #[must_use]
 pub fn check_cert(store: &Store, subject: &str) -> CertStatus {
     let bytes = match store.get_cert(subject) {
@@ -345,7 +345,7 @@ pub fn check_cert(store: &Store, subject: &str) -> CertStatus {
     if cert.claim != Claim::ParityPassed {
         return CertStatus::Failed("certificate header and body disagree on the claim".to_string());
     }
-    CertStatus::Verified(format!(
+    CertStatus::Unverifiable(format!(
         "{CLAIM_PARITY_PASSED_NAME}@{} by {}",
         cert.scheme, cert.compiler
     ))

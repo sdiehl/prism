@@ -22,94 +22,15 @@ fn diff(old: &str, new: &str) -> String {
 }
 
 // The corpus `collatz` program: two `var`/`while` loops over a shared step.
-const COLLATZ: &str = indoc! {"
-    fn collatz_step(n) =
-      if even(n) then
-        n / 2
-      else
-        3 * n + 1
-
-    fn collatz_len(start : Int) : Int =
-      var n := start
-      var acc := 0
-      while n /= 1 do
-        n := collatz_step(n)
-        acc += 1
-      acc + 1
-
-    fn collatz_max(start : Int) : Int =
-      var n := start
-      var peak := start
-      while n /= 1 do
-        peak := max(n, peak)
-        n := collatz_step(n)
-      peak
-
-    fn main() =
-      println(collatz_len(27))
-      println(collatz_max(27))
-"};
+const COLLATZ: &str = include_str!("../fixtures/programs/showcase/collatz.pr");
 
 // A mechanical refactor of COLLATZ: functions reordered (both `var` loops swapped
 // relative to each other), every local and parameter renamed, comments rewritten,
 // whitespace changed. Nothing about behavior moves.
-const COLLATZ_REFACTOR: &str = indoc! {"
-    -- reordered, renamed, reformatted; same behavior
-    fn main() =
-      println(collatz_len(27))
-      println(collatz_max(27))
-
-    fn collatz_max(origin : Int) : Int =
-      var cur := origin
-      var peak := origin
-      while cur /= 1 do
-        peak := max(cur, peak)
-        cur := collatz_step(cur)
-      peak
-
-    fn collatz_len(origin : Int) : Int =
-      var cur := origin
-      var count := 0
-      while cur /= 1 do
-        cur := collatz_step(cur)
-        count += 1
-      count + 1
-
-    fn collatz_step(m) =
-      if even(m) then
-        m / 2
-      else
-        3 * m + 1
-"};
+const COLLATZ_REFACTOR: &str = include_str!("../fixtures/programs/showcase/collatz_refactor.pr");
 
 // A real logic edit: the odd-case constant in the shared `collatz_step` moves.
-const COLLATZ_EDIT: &str = indoc! {"
-    fn collatz_step(n) =
-      if even(n) then
-        n / 2
-      else
-        3 * n + 7
-
-    fn collatz_len(start : Int) : Int =
-      var n := start
-      var acc := 0
-      while n /= 1 do
-        n := collatz_step(n)
-        acc += 1
-      acc + 1
-
-    fn collatz_max(start : Int) : Int =
-      var n := start
-      var peak := start
-      while n /= 1 do
-        peak := max(n, peak)
-        n := collatz_step(n)
-      peak
-
-    fn main() =
-      println(collatz_len(27))
-      println(collatz_max(27))
-"};
+const COLLATZ_EDIT: &str = include_str!("../fixtures/programs/showcase/collatz_edit.pr");
 
 #[test]
 fn pure_refactor_diffs_to_zero() {
@@ -208,13 +129,7 @@ fn logic_edit_reports_the_changed_def_and_its_exact_cone() {
 
 // Record a program against a fixed input, then replay it with no input, asserting
 // the transcript is reproduced byte for byte.
-const GREET: &str = indoc! {r#"
-    fn main() =
-      println("name?")
-      let who = read_line()
-      println("hi {who}")
-      println("n={mod(rand(), 100)}")
-"#};
+const GREET: &str = include_str!("../fixtures/programs/showcase/greet.pr");
 
 #[test]
 fn replay_reproduces_the_recorded_run_byte_for_byte() {
@@ -289,30 +204,10 @@ fn debugger_steps_forward_and_back_over_the_trace() {
 // shape mirrors `examples/durable.pr`.
 fn durable_program(log: &str, cfg_path: &str, stop: i64) -> String {
     format!(
-        "import Replay (..)\n\
-         fn draw(total, stop, done, acc) =\n\
-        \x20 if done > total then\n\
-        \x20   acc\n\
-        \x20 else\n\
-        \x20   let r = rng_rand()\n\
-        \x20   let acc2 = acc + r\n\
-        \x20   if stop >= 0 && done >= stop then\n\
-        \x20     error(2)\n\
-        \x20   println(\"step {{done}}\")\n\
-        \x20   draw(total, stop, done + 1, acc2)\n\
-         fn flow(total, stop, u) =\n\
-        \x20 let c = read_file(\"{cfg_path}\")\n\
-        \x20 println(\"cfg {{str_len(c)}}\")\n\
-        \x20 draw(total, stop, 1, 0)\n\
-         fn main() =\n\
-        \x20 write_file(\"{cfg_path}\", \"abc\")\n\
-        \x20 let resuming = prim_file_exists(\"{log}\") && str_len(prim_read_file(\"{log}\")) > 0\n\
-        \x20 if resuming then\n\
-        \x20   durable(\"{log}\", \\(u) -> flow(3, 0 - 1, u))\n\
-        \x20   ()\n\
-        \x20 else\n\
-        \x20   durable(\"{log}\", \\(u) -> flow(3, {stop}, u))\n\
-        \x20   ()\n"
+        include_str!("../fixtures/programs/unformatted/templates/replay_draw.pr.in"),
+        cfg_path = cfg_path,
+        log = log,
+        stop = stop
     )
 }
 
@@ -374,19 +269,7 @@ fn durable_resume_is_exactly_once_across_a_crash() {
 
 // A deterministic program (no input) that exercises `var`/`while` so the native
 // backend and the interpreter both have real work to agree on.
-const ATTEST_PROG: &str = indoc! {r#"
-    fn collatz_len(start : Int) : Int =
-      var n := start
-      var acc := 0
-      while n /= 1 do
-        n := if even(n) then n / 2 else 3 * n + 1
-        acc += 1
-      acc + 1
-
-    fn main() =
-      println("attest me")
-      println(collatz_len(27))
-"#};
+const ATTEST_PROG: &str = include_str!("../fixtures/programs/showcase/attest_prog.pr");
 
 #[test]
 fn attest_emits_the_green_identical_line() {
@@ -440,8 +323,18 @@ fn diff_text_edit_golden() {
 
 #[test]
 fn diff_text_add_remove_golden() {
-    let old = "fn keep(x : Int) : Int = x + 1\n\nfn gone(x : Int) : Int = x * 2\n\nfn main() : Int = keep(1) + gone(2)\n";
-    let new = "fn keep(x : Int) : Int = x + 1\n\nfn fresh(x : Int) : Int = x * 3\n\nfn main() : Int = keep(1) + fresh(2)\n";
+    let old = r"fn keep(x : Int) : Int = x + 1
+
+fn gone(x : Int) : Int = x * 2
+
+fn main() : Int = keep(1) + gone(2)
+";
+    let new = r"fn keep(x : Int) : Int = x + 1
+
+fn fresh(x : Int) : Int = x * 3
+
+fn main() : Int = keep(1) + fresh(2)
+";
     assert_showcase_snapshot("diff_text_add_remove", diff(old, new));
 }
 

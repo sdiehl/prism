@@ -1,0 +1,14 @@
+effect Chime
+  ring() : Unit
+
+class Bell(a)
+  peal : (a) -> Unit ! {Chime}
+
+class Hush(a)
+  still : (a) -> Unit ! {Chime}
+
+instance noisyInt : Bell(Int)
+  fn peal(x) = ring()
+
+instance quietInt : Hush(Int)
+  fn still(x) = ()

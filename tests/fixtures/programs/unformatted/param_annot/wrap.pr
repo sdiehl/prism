@@ -1,0 +1,5 @@
+type Wrap(s) = MkWrap((s) -> Int)
+
+fn wrap(g) = MkWrap(g)
+
+type Pt = Pt { x : Int, y : Int }

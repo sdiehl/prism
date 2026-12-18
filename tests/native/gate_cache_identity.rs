@@ -73,7 +73,7 @@ fn feature_identity_names_every_feature_state() {
 
 #[test]
 fn gate_cache_key_names_backend_tag() {
-    let full = "fn main() = 1\n";
+    let full = include_str!("../fixtures/programs/shared/main_one.pr");
     let identity = GateCacheIdentity::for_test("same-compiler");
     assert_ne!(
         cache_key_with_identity(full, "llvm", &identity),
@@ -83,7 +83,7 @@ fn gate_cache_key_names_backend_tag() {
 
 #[test]
 fn gate_cache_key_names_artifact_identity_context() {
-    let full = "fn main() = 1\n";
+    let full = include_str!("../fixtures/programs/shared/main_one.pr");
     assert_ne!(
         cache_key_with_identity(
             full,

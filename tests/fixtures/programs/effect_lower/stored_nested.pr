@@ -1,0 +1,21 @@
+effect Gen
+  gen() : Int
+
+type Inner = Inner(() -> Int ! {Gen})
+
+type Outer = Outer(Inner, Int)
+
+fn build() : Outer = Outer(Inner(\() -> gen() + 1), 10)
+
+fn run_outer(o : Outer) : Int ! {Gen} =
+  match o of
+    Outer(i, n) =>
+      match i of
+        Inner(f) => f() + n
+
+fn main() =
+  let total =
+    handle run_outer(build()) with
+      gen() resume k => k(3)
+      return r => r
+  println(total)

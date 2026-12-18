@@ -43,6 +43,10 @@ regen_diff() {
     diff -ru "$saved" "$path"
 }
 
+compiler_dependencies() {
+    cargo tree --locked -p prism-compiler --edges normal,build --prefix none |
+        awk '$1 ~ /^(prism-cli|clap|rustyline|glob)$/ { print; bad=1 } END { exit bad }'
+}
 quiet() { "$@" >/dev/null; }
 gen_fixtures() { (cd models && ./gen_fixtures.sh); }
 gen_figures() { PRISM_BIN="$PRISM" bash docs/scripts/gen-core.sh; }
@@ -60,6 +64,8 @@ cargo build || exit 1
 
 tmp="$(mktemp -d)"
 trap 'rm -rf "$tmp"' EXIT
+
+check "compiler dependencies" "keep command dependencies in prism-cli" compiler_dependencies
 
 check "stdlib reference (docs/src/stdlib)" \
     "run 'just docs-gen', or 'just hash' if digests moved" \

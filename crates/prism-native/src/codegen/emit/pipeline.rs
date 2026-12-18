@@ -402,8 +402,9 @@ fn finish_module<I: Isa>(isa: &I, cg: &Cg<'_, I>, fn_bodies: &str, dispatch: &st
     // Runtime declares beyond the static prelude are per-use, so modules that
     // never leave the immediate fast path stay byte-stable. `declare` dedups
     // against the prelude, since some runtime symbols appear in both.
-    for (sym, arity) in &cg.used_rt {
-        isa.declare(&mut out, &mut seen, sym, *arity);
+    for sym in &cg.used_rt {
+        let arity = super::rt::SIGNATURES[sym].params.len();
+        isa.declare(&mut out, &mut seen, sym, arity);
     }
     // The owned-libm transcendentals, declared with their `f64 -> f64` signature.
     for sym in &cg.used_fcall {

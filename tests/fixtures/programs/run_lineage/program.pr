@@ -1,0 +1,4 @@
+fn main() : Unit ! {IO} =
+  let cfg = read_file("input.json")
+  let who = getenv("PRISM_RUN_USER")
+  println("cfg={cfg} who={who} argc={args_count()}")

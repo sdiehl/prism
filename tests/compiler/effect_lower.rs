@@ -264,7 +264,13 @@ fn effectful_program_routes_to_the_state_lowering() {
 fn direct_io_survives_state_lowering_reification() {
     let flags = DynFlags::default();
     let compiled = typed_from_source(
-        "effect Ask\n  ask() : Int\n\nfn main() =\n  let answer = ask()\n  println(answer)\n",
+        r"effect Ask
+  ask() : Int
+
+fn main() =
+  let answer = ask()
+  println(answer)
+",
     );
     let (typed, env, ctors, grades) = compiled;
     let out = assert_typed_lowering(typed, &env, &ctors, &flags, &grades);
@@ -275,7 +281,7 @@ fn direct_io_survives_state_lowering_reification() {
 fn an_open_callback_row_coalesces_into_the_monadic_ambient() {
     let flags = DynFlags::default();
     let (typed, env, ctors, grades) = typed_from_source(
-            "effect Ask\n  ask() : Int\n\nfn apply(f : (Int) -> Int ! {| e}, x : Int) = f(x)\n\nfn use(f : (Int) -> Int ! {IO}) : Int ! {Ask, IO} =\n  let answer = ask()\n  apply(f, answer)\n\nfn main() = use(\\(n) -> let _ = println(n) in n)\n",
+            include_str!("../fixtures/programs/unformatted/effect_lower/an_open_callback_row_coalesces_into_the_monadic_ambient.pr"),
         );
     let out = assert_typed_lowering(typed, &env, &ctors, &flags, &grades);
     assert_eq!(out.strategy(), StateFusion);
@@ -363,7 +369,7 @@ fn main() =
 #[test]
 fn var_block_erases_to_a_cell() {
     let out = assert_source_lowering(
-        "fn main() : Int ! {} =
+        r"fn main() : Int ! {} =
   var x := 1
   x := 2
   x
@@ -376,7 +382,7 @@ fn var_block_erases_to_a_cell() {
 #[test]
 fn nested_var_blocks_erase_to_two_cells() {
     let out = assert_source_lowering(
-        "fn main() : Int ! {} =
+        r"fn main() : Int ! {} =
   var x := 1
   var y := 10
   x := y + 1
@@ -392,8 +398,14 @@ fn nested_var_blocks_erase_to_two_cells() {
 #[test]
 fn guard_return_erases_to_step_threading() {
     let out = assert_source_lowering(
-            "fn classify(n : Int) : Int =\n  if n < 0 then\n    return 0 - 1\n  1\n\nfn main() : Int = classify(0 - 8)\n",
-        );
+        r"fn classify(n : Int) : Int =
+  if n < 0 then
+    return 0 - 1
+  1
+
+fn main() : Int = classify(0 - 8)
+",
+    );
     assert_eq!(out.strategy(), EffectStrategy::Pure);
 }
 
@@ -401,31 +413,36 @@ fn guard_return_erases_to_step_threading() {
 #[test]
 fn return_in_match_arm_erases() {
     let out = assert_source_lowering(
-            "fn describe(n : Int) : Int =\n  match n of\n    0 => return 100\n    _ => n * 2\n\nfn main() : Int = describe(0)\n",
-        );
+        r"fn describe(n : Int) : Int =
+  match n of
+    0 => return 100
+    _ => n * 2
+
+fn main() : Int = describe(0)
+",
+    );
     assert_eq!(out.strategy(), EffectStrategy::Pure);
 }
 
-// A `while` loop with a `break`: the loop erases to a generated
-// tail-recursive `{n}@loopdrv` whose parameters are the captured cells.
+// Promotion passes the bound and initial counter directly to the loop driver.
 #[test]
 fn break_loop_erases_to_a_driver() {
-    let out = assert_program_lowering(
-            "fn count_to(n : Int) : Int =\n  var i := 0\n  while true do\n    if i >= n then\n      break\n    i := i + 1\n  i\n\nfn main() : Int = count_to(5)\n",
-        );
+    let out = assert_program_lowering(include_str!(
+        "../fixtures/programs/effect_lower/break_loop_erases_to_a_driver.pr"
+    ));
     assert_eq!(out.strategy(), EffectStrategy::Pure);
-    assert!(
-        out.core()
-            .functions()
-            .iter()
-            .any(|f| f.name().as_str().ends_with("@loopdrv")),
-        "a driver is generated: {:?}",
-        out.core()
-            .functions()
-            .iter()
-            .map(|f| f.name().as_str())
-            .collect::<Vec<_>>()
-    );
+    let functions = out.core().functions();
+    let lookup = |name| functions.iter().find(|f| f.name() == name).unwrap();
+    let mut tail = lookup(sym("count_to")).body();
+    while let TypedCompKind::Bind(init, _, rest) = tail.kind() {
+        assert_eq!(init.sig().result(), &int());
+        tail = rest;
+    }
+    let TypedCompKind::Call { callee, args, .. } = tail.kind() else {
+        panic!("expected a tail call with the promoted counter: {tail:?}");
+    };
+    assert!(matches!(args.as_slice(), [bound, _] if *bound == var("n", int())));
+    assert!(lookup(*callee).params().iter().all(|p| p.ty() == &int()));
 }
 
 // A tail-resumptive reader: the clause answers its operation and resumes in
@@ -433,9 +450,9 @@ fn break_loop_erases_to_a_driver() {
 // route takes the whole program.
 #[test]
 fn the_default_route_is_the_consolidated_state_route() {
-    let (typed, env, ctors, grades) = typed_from_program(
-        "effect Ask\n  ask() : Int\n\nfn reader() : Int ! {Ask} = ask() + 1\n\nfn main() : Int =\n  handle reader() with {\n    ask() resume k => k(41),\n    return x => x\n  }\n",
-    );
+    let (typed, env, ctors, grades) = typed_from_program(include_str!(
+        "../fixtures/programs/unformatted/effect_lower/ask_reader.pr"
+    ));
     let out = assert_typed_lowering(typed, &env, &ctors, &DynFlags::default(), &grades);
     assert_eq!(out.strategy(), EffectStrategy::StateFusion);
 }
@@ -509,14 +526,18 @@ fn returned_stream_thunks_thread_by_value() {
 // by the operations it carries rather than by a counter.
 #[test]
 fn arena_program_lowers_exactly() {
-    let (typed, env, ctors, grades) = typed_from_program("import Arena (..)\n\nfn build(n : Int, acc : List(Int)) : List(Int) =\n  if n == 0 then\n    acc\n  else\n    build(n - 1, Cons(n, acc))\n\nfn total(xs : List(Int)) : Int =\n  match xs of\n    Nil => 0\n    Cons(h, t) => h + total(t)\n\nfn scratch() : Int = total(build(3, Nil))\n\nfn main() : Int = with_arena(scratch)\n");
+    let (typed, env, ctors, grades) = typed_from_program(include_str!(
+        "../fixtures/programs/unformatted/effect_lower/arena_program_lowers_exactly.pr"
+    ));
     let out = assert_typed_lowering(typed, &env, &ctors, &DynFlags::default(), &grades);
     assert_eq!(out.strategy(), EffectStrategy::StateFusion);
 }
 
 #[test]
 fn arena_preparation_rewrites_constructors_and_verifies() {
-    let src = "import Arena (..)\n\nfn build(n : Int, acc : List(Int)) : List(Int) =\n  if n == 0 then\n    acc\n  else\n    build(n - 1, Cons(n, acc))\n\nfn total(xs : List(Int)) : Int =\n  match xs of\n    Nil => 0\n    Cons(h, t) => h + total(t)\n\nfn scratch() : Int = total(build(3, Nil))\n\nfn main() : Int = with_arena(scratch)\n";
+    let src = include_str!(
+        "../fixtures/programs/unformatted/effect_lower/arena_program_lowers_exactly.pr"
+    );
     let (typed, mut env, _, _) = typed_from_program(src);
     // The production seam (`prepare` in this module) seeds the region-hook
     // signatures before invoking the pass; a direct invocation must too.
@@ -560,7 +581,9 @@ fn assert_state_fusion_routes(src: &str) {
 // a verified effect-free tree.
 #[test]
 fn threading_eff_state_verifies_and_eliminates_effects() {
-    let src = "effect State\n  get() : Int\n  put(Int) : Unit\n\nfn tick() : Int ! {State} =\n  let n = get()\n  put(n + 1)\n  n\n\nfn counter() : Int ! {State} =\n  tick()\n  tick()\n  tick()\n  get()\n\nfn run_counter(init) =\n  let f =\n    handle counter() with\n      get() resume k => \\(s) -> k(s)(s)\n      put(s2) resume k => \\(_s) -> k(())(s2)\n      return r => \\(_s) -> r\n  f(init)\n\nfn main() = println(run_counter(0))\n";
+    let src = include_str!(
+        "../fixtures/programs/effect_lower/threading_eff_state_verifies_and_eliminates_effects.pr"
+    );
     let (typed, env, ctors, grades) = typed_from_program(src);
     let flags = DynFlags::default();
     let (threaded, threaded_env) = threaded_state_typed(typed, &env, &ctors, &flags, &grades)
@@ -576,9 +599,9 @@ fn threading_eff_state_verifies_and_eliminates_effects() {
 // threading may assume the shape `eff_state` happens to have.
 #[test]
 fn threading_a_writer_verifies() {
-    assert_threading_verifies(
-            "effect Writer\n  tell(Int) : Unit\n\nfn trace() : Unit ! {Writer} =\n  tell(1)\n  tell(2)\n  tell(3)\n\nfn run_writer() =\n  let f =\n    handle trace() with\n      tell(m) resume k => \\(log) -> k(())(Cons(m, log))\n      return r => \\(log) -> log\n  f(Nil)\n\nfn main() = println(sum(run_writer()))\n",
-        );
+    assert_threading_verifies(include_str!(
+        "../fixtures/programs/effect_lower/threading_a_writer_verifies.pr"
+    ));
 }
 
 // A stream chain: `srange` returns an escaping producer thunk (a lambda that
@@ -597,7 +620,10 @@ fn threading_a_stream_chain_verifies() {
 #[test]
 fn threading_a_mapped_stream_verifies() {
     assert_threading_verifies(
-        "fn dbl(n) = n * 2\n\nfn main() = println(srange(1, 5).smap(dbl).ssum())\n",
+        r"fn dbl(n) = n * 2
+
+fn main() = println(srange(1, 5).smap(dbl).ssum())
+",
     );
 }
 
@@ -618,9 +644,9 @@ fn threading_a_take_verifies() {
 //
 #[test]
 fn threading_the_take_corpus_program_verifies() {
-    assert_threading_verifies(
-            "fn dbl(n) = n * 2\n\nfn main() =\n  println(srange(1, 100).stake(0).ssum())\n  println(srange(1, 3).stake(10).ssum())\n  println(srange(1, 100).smap(dbl).skeep(\\(x) -> x > 2).stake(3).ssum())\n  println(length(srange(1, 100).stake(4).scollect()))\n  println(sum(srange(1, 100).skeep(even).stake(3).scollect()))\n  println(sfold(srange(1, 100).stake(4), 1, \\(acc, x) -> acc * x))\n  for x in srange(10, 100).stake(2) do\n    println(x)\n",
-        );
+    assert_threading_verifies(include_str!(
+        "../fixtures/programs/effect_lower/threading_the_take_corpus_program_verifies.pr"
+    ));
 }
 
 // Every public corpus program routed through state threading, plus the two
@@ -732,14 +758,16 @@ fn assert_threading_verifies(src: &str) {
 // the producer value rather than the accumulator.
 #[test]
 fn parameter_passing_state_handler_routes() {
-    assert_state_fusion_routes(
-            "effect State\n  get() : Int\n  put(Int) : Unit\n\nfn tick() : Int ! {State} =\n  let n = get()\n  put(n + 1)\n  n\n\nfn counter() : Int ! {State} =\n  tick()\n  tick()\n  get()\n\nfn run_counter(init) =\n  let f =\n    handle counter() with\n      get() resume k => \\(s) -> k(s)(s)\n      put(s2) resume k => \\(_s) -> k(())(s2)\n      return r => \\(_s) -> r\n  f(init)\n\nfn main() = run_counter(0)\n",
-        );
+    assert_state_fusion_routes(include_str!(
+        "../fixtures/programs/effect_lower/parameter_passing_state_handler_routes.pr"
+    ));
 }
 
 #[test]
 fn native_function_answer_region_matches_the_typed_production_route() {
-    let src = "effect State\n  get() : Int\n  put(Int) : Unit\n\nfn tick() : Int ! {State} =\n  let n = get()\n  put(n + 1)\n  n\n\nfn counter() : Int ! {State} =\n  tick()\n  tick()\n  tick()\n  get()\n\nfn run_counter(init) =\n  let f =\n    handle counter() with\n      get() resume k => \\(s) -> k(s)(s)\n      put(s2) resume k => \\(_s) -> k(())(s2)\n      return r => \\(_s) -> r\n  f(init)\n\nfn main() = println(run_counter(0))\n";
+    let src = include_str!(
+        "../fixtures/programs/effect_lower/threading_eff_state_verifies_and_eliminates_effects.pr"
+    );
     assert_program_lowering(src);
 }
 
@@ -771,16 +799,27 @@ fn returned_thunk_preserves_its_own_io_row() {
 
 #[test]
 fn one_producer_answer_chain_sets_the_convention_for_the_whole_program() {
-    let writer = "effect Writer\n  tell(Int) : Unit\n\nfn trace() : Unit ! {Writer} =\n  tell(1)\n  tell(2)\n\nfn run_writer() =\n  let f =\n    handle trace() with\n      tell(m) resume k => \\(log) -> k(())(Cons(m, log))\n      return r => \\(log) -> log\n  f(Nil)\n";
-    let state = "effect State\n  get() : Int\n  put(Int) : Unit\n\nfn tick() : Int ! {State} =\n  let n = get()\n  put(n + 1)\n  n\n\nfn counter() : Int ! {State} =\n  tick()\n  get()\n\nfn run_counter(init) =\n  let f =\n    handle counter() with\n      get() resume k => \\(s) -> k(s)(s)\n      put(s2) resume k => \\(_s) -> k(())(s2)\n      return r => \\(_s) -> r\n  f(init)\n";
+    let writer = include_str!("../fixtures/programs/effect_lower/writer.pr");
+    let state = include_str!("../fixtures/programs/effect_lower/state.pr");
 
     assert_state_fusion_routes(&format!(
-        "{writer}\nfn main() = println(sum(run_writer()))\n"
+        r"{writer}
+fn main() = println(sum(run_writer()))
+"
     ));
-    assert_state_fusion_routes(&format!("{state}\nfn main() = println(run_counter(0))\n"));
+    assert_state_fusion_routes(&format!(
+        r"{state}
+fn main() = println(run_counter(0))
+"
+    ));
 
     let (typed, env, ctors, grades) = typed_from_program(&format!(
-        "{writer}\n{state}\nfn main() =\n  println(sum(run_writer()))\n  println(run_counter(0))\n"
+        r"{writer}
+{state}
+fn main() =
+  println(sum(run_writer()))
+  println(run_counter(0))
+"
     ));
     let flags = DynFlags::default();
     let out = assert_typed_lowering(typed, &env, &ctors, &flags, &grades);
@@ -794,7 +833,10 @@ fn a_read_whose_value_is_computed_with_threads() {
     // them. A bare read is coincident (a read returns the state); binding that
     // read and computing with it is not.
     let program = |tail: &str| {
-        format!("effect State\n  get() : Int\n  put(Int) : Unit\n\nfn tick() : Int ! {{State}} =\n  let n = get()\n  put(n + 1)\n  n\n\nfn counter() : Int ! {{State}} =\n  tick()\n  tick()\n  {tail}\n\nfn run_counter(init) =\n  let f =\n    handle counter() with\n      get() resume k => \\(s) -> k(s)(s)\n      put(s2) resume k => \\(_s) -> k(())(s2)\n      return r => \\(_s) -> r\n  f(init)\n\nfn main() = println(run_counter(0))\n")
+        format!(
+            include_str!("../fixtures/programs/unformatted/templates/state_tail.pr.in"),
+            tail = tail
+        )
     };
     assert_state_fusion_routes(&program("get()"));
 
@@ -813,9 +855,9 @@ fn a_read_whose_value_is_computed_with_threads() {
 // type incorrectly declines this fusible program.
 #[test]
 fn two_chains_fold_at_their_own_accumulator_types() {
-    assert_state_fusion_routes(
-            "effect S1\n  get1() : Int\n\neffect S2\n  get2() : Bool\n\nfn p1() : Int ! {S1} = get1()\n\nfn p2() : Bool ! {S2} = get2()\n\nfn run1() =\n  let f =\n    handle p1() with\n      get1() resume k => \\(s) -> k(s)(s)\n      return r => \\(_s) -> r\n  f(0)\n\nfn run2() =\n  let g =\n    handle p2() with\n      get2() resume k => \\(s) -> k(s)(s)\n      return r => \\(_s) -> r\n  g(true)\n\nfn main() =\n  println(show_int(run1()))\n  println(show_bool(run2()))\n",
-        );
+    assert_state_fusion_routes(include_str!(
+        "../fixtures/programs/effect_lower/two_chains_fold_at_their_own_accumulator_types.pr"
+    ));
 }
 
 // The same independent-operation boundary through escaping producer thunks.
@@ -824,9 +866,9 @@ fn two_chains_fold_at_their_own_accumulator_types() {
 // part of the widened thunk signature.
 #[test]
 fn two_escaping_chains_pass_only_their_carried_evidence() {
-    assert_state_fusion_routes(
-            "effect E1\n  emit1(Int) : Unit\n\neffect E2\n  emit2(Int) : Unit\n\nfn p1() = \\(_u) -> emit1(1)\n\nfn p2() = \\(_u) -> emit2(2)\n\nfn run1(source : (Unit) -> Unit ! {E1}) =\n  let f =\n    handle source(()) with\n      emit1(x) resume k => \\(acc) -> k(())(acc + x)\n      return _r => \\(acc) -> acc\n  f(0)\n\nfn run2(source : (Unit) -> Unit ! {E2}) =\n  let g =\n    handle source(()) with\n      emit2(x) resume k => \\(acc) -> k(())(acc + x)\n      return _r => \\(acc) -> acc\n  g(0)\n\nfn main() =\n  println(run1(p1()))\n  println(run2(p2()))\n",
-        );
+    assert_state_fusion_routes(include_str!(
+        "../fixtures/programs/effect_lower/two_escaping_chains_pass_only_their_carried_evidence.pr"
+    ));
 }
 
 // A writer, the other answer convention: the return clause `\(log) -> log` is
@@ -835,32 +877,18 @@ fn two_escaping_chains_pass_only_their_carried_evidence() {
 // `Int` all ride the same gate.
 #[test]
 fn writer_handler_routes() {
-    assert_state_fusion_routes(
-            "effect Writer\n  tell(Int) : Unit\n\nfn trace() : Unit ! {Writer} =\n  tell(1)\n  tell(2)\n  tell(3)\n\nfn run_writer() =\n  let f =\n    handle trace() with\n      tell(m) resume k => \\(log) -> k(())(Cons(m, log))\n      return r => \\(log) -> log\n  f(Nil)\n\nfn main() = sum(run_writer())\n",
-        );
+    assert_state_fusion_routes(include_str!(
+        "../fixtures/programs/effect_lower/writer_handler_routes.pr"
+    ));
 }
 
 // A var in scope of a genuinely multishot handler must NOT erase (a cell
 // would share state across resumptions that must remain independent).
 #[test]
 fn multishot_scope_blocks_var_erasure() {
-    let src = "effect Choice
-  flip() : Bool
-
-fn choose() : Int ! {Choice} =
-  var x := 0
-  if flip() then
-    x := 1
-  else
-    x := 2
-  x
-
-fn main() : Int ! {} =
-  handle choose() with {
-    flip() resume k => k(true) + k(false),
-    return x => x
-  }
-";
+    let src = include_str!(
+        "../fixtures/programs/unformatted/effect_lower/multishot_scope_blocks_var_erasure.pr"
+    );
     let (typed, env, ctors, grades) = typed_from_source(src);
     if let Err(violations) = audit_typed_core(&typed, &env) {
         panic!("compiled fixture is invalid: {violations:#?}");
@@ -877,23 +905,9 @@ fn main() : Int ! {} =
 // release builds if the disagreement were guarded by a debug assertion.
 #[test]
 fn a_multishot_clause_outranks_a_stale_once_grade() {
-    let src = "effect Choice
-  flip() : Bool
-
-fn choose() : Int ! {Choice} =
-  var x := 0
-  if flip() then
-    x := 1
-  else
-    x := 2
-  x
-
-fn main() : Int ! {} =
-  handle choose() with {
-    flip() resume k => k(true) + k(false),
-    return x => x
-  }
-";
+    let src = include_str!(
+        "../fixtures/programs/unformatted/effect_lower/multishot_scope_blocks_var_erasure.pr"
+    );
     let (typed, env, ctors, mut grades) = typed_from_source(src);
     grades.insert(sym("flip"), Grade::Once);
     let flags = DynFlags::default();
@@ -946,40 +960,9 @@ fn lowering_supports_a_closure_hidden_behind_boundary_variables() {
 
 fn dynamic_application_program(value: &str, consumer: &str) -> String {
     format!(
-        "effect Log
-  log(Int) : Int
-
-effect Ask
-  ask() : Int
-
-fn identity(x) = x
-fn invoke(f) = f()
-fn make_through(m) = m()
-
-fn run_all(fs, acc) =
-  match fs of
-    Nil => acc
-    Cons(f, rest) => run_all(rest, acc + f())
-
-fn logged(value) =
-  let fs = [\\() -> log(1), \\() -> log(2)]
-  let n =
-    handle run_all(fs, 0) with
-      log(item) resume k => k(item)
-      return result => result
-  n + {consumer}(value)
-
-fn request() : Int ! {{Ask}} = ask()
-
-fn answered() =
-  handle request() with
-    ask() resume k => k(40)
-    return result => result
-
-fn main() =
-  let value = {value}
-  logged(value) + answered()
-"
+        include_str!("../fixtures/programs/unformatted/templates/log_consumer.pr.in"),
+        consumer = consumer,
+        value = value
     )
 }
 
@@ -1021,32 +1004,7 @@ fn state_backed_mixed_routes_and_is_exact() {
 
 #[test]
 fn mixed_with_an_evidence_rest_routes_and_verifies() {
-    let src = r"effect Log
-  log(Int) : Int
-
-effect Ask
-  ask() : Int
-
-fn run_all(fs, acc) =
-  match fs of
-    Nil => acc
-    Cons(f, rest) => run_all(rest, acc + f())
-
-fn logged() =
-  let fs = [\() -> log(1), \() -> log(2)]
-  handle run_all(fs, 0) with
-    log(n) resume k => k(n)
-    return r => r
-
-fn request() : Int ! {Ask} = ask()
-
-fn answered() =
-  handle request() with
-    ask() resume k => k(40)
-    return r => r
-
-fn main() = println(logged() + answered())
-";
+    let src = include_str!("../fixtures/programs/unformatted/effect_lower/mixed_with_an_evidence_rest_routes_and_verifies.pr");
     let (typed, env, ctors, grades) = typed_from_program(src);
     let out = assert_typed_lowering(typed, &env, &ctors, &DynFlags::default(), &grades);
     assert_eq!(out.strategy(), StateFusion);
@@ -1061,8 +1019,12 @@ fn mixed_retags_direct_and_tuple_carried_closures_exactly() {
 
 #[test]
 fn mixed_region_retains_its_direct_io_row_exactly() {
-    let src = include_str!("../cases/run/local_mono_combined.pr")
-        .replace("fn logged() =\n", "fn logged() =\n  println(\"inside\")\n");
+    let src = include_str!("../cases/run/local_mono_combined.pr").replace(
+        "fn logged() =\n",
+        r#"fn logged() =
+  println("inside")
+"#,
+    );
     let out = assert_program_lowering(&src);
     let logged = out
         .core()
@@ -1096,31 +1058,15 @@ fn assert_reified_landing(src: &str) -> TypedLowering {
 #[test]
 fn a_pure_cleanup_can_be_drained_by_a_catcher_that_performs_io() {
     assert_reified_landing(
-        r#"effect Quit
-  never quit(Unit) : Int
-
-fn guarded() : Int ! {Quit} =
-  handle quit(()) with
-    return r => r
-    finally => ()
-
-fn attempt() : Int ! {IO} =
-  handle guarded() with
-    never quit(u) =>
-      println("caught")
-      7
-    return r => r
-
-fn main() : Unit ! {IO} = println(attempt())
-"#,
+        include_str!("../fixtures/programs/effect_lower/a_pure_cleanup_can_be_drained_by_a_catcher_that_performs_io.pr"),
     );
 }
 
 #[test]
 fn multishot_clause_reifies_on_the_state_route() {
-    assert_reified_landing(
-        "effect Peek\n  peek(Int) : Int\n\nfn ask() : Int ! {Peek} = peek(4) + peek(7)\n\nfn peeked() =\n  handle ask() with\n    peek(n) resume k => k(n) + k(n * 2)\n    return r => r\n\nfn main() = println(peeked())\n",
-    );
+    assert_reified_landing(include_str!(
+        "../fixtures/programs/effect_lower/multishot_clause_reifies_on_the_state_route.pr"
+    ));
 }
 
 #[test]
@@ -1153,15 +1099,15 @@ fn an_escaping_abort_discards_the_pending_count() {
 
 #[test]
 fn threaded_operation_beside_a_reified_one_lands() {
-    assert_reified_landing(
-        "effect Ask\n  ask() : Int\n\neffect Peek\n  peek(Int) : Int\n\nfn once() : Int ! {Ask} = ask() + 1\n\nfn twice() : Int ! {Peek} = peek(3) * 10\n\nfn main() =\n  let a =\n    handle once() with\n      ask() resume k => k(1)\n      return r => r\n  let b =\n    handle twice() with\n      peek(n) resume k => k(n) + k(n + 1)\n      return r => r\n  println(a + b)\n",
-    );
+    assert_reified_landing(include_str!(
+        "../fixtures/programs/effect_lower/threaded_operation_beside_a_reified_one_lands.pr"
+    ));
 }
 
 #[test]
 fn thunk_valued_performer_reifies_at_its_declared_type() {
     assert_reified_landing(
-        "effect Peek\n  peek(Int) : Int\n\nfn run_thunks(fs, acc) =\n  match fs of\n    Nil => acc\n    Cons(f, rest) => run_thunks(rest, acc + f())\n\nfn peeked() =\n  let fs = [\\() -> peek(4), \\() -> peek(7)]\n  handle run_thunks(fs, 0) with\n    peek(n) resume k => k(n) + k(n * 2)\n    return r => r\n\nfn main() = println(peeked())\n",
+        include_str!("../fixtures/programs/unformatted/effect_lower/thunk_valued_performer_reifies_at_its_declared_type.pr"),
     );
 }
 
@@ -1172,16 +1118,7 @@ fn thunk_valued_performer_reifies_at_its_declared_type() {
 #[test]
 fn a_memo_thunk_that_may_fail_lands_on_the_state_route() {
     assert_reified_landing(
-        r"import Incr (..)
-
-fn main() =
-  let r =
-    run_incr() fn
-      let a = input(10)
-      let b = memo(\() -> get(a) * 2)
-      get(b)
-  println(r)
-",
+        include_str!("../fixtures/programs/unformatted/effect_lower/a_memo_thunk_that_may_fail_lands_on_the_state_route.pr"),
     );
 }
 
@@ -1189,18 +1126,9 @@ fn main() =
 // ambient row while threading, which leaves its bridge an identity.
 #[test]
 fn a_memo_thunk_that_prints_lands_on_the_state_route() {
-    assert_reified_landing(
-        r#"import Incr (..)
-
-fn twice(a) = get(a) * 2
-
-fn main() =
-  run_incr() fn
-    let a = input(10)
-    let b = memo(\() -> let _ = println("forcing b") in twice(a))
-    println(get(b))
-"#,
-    );
+    assert_reified_landing(include_str!(
+        "../fixtures/programs/effect_lower/a_memo_thunk_that_prints_lands_on_the_state_route.pr"
+    ));
 }
 
 // A handler over a thunk parameter typed over a bare row variable, whose
@@ -1210,7 +1138,7 @@ fn main() =
 #[test]
 fn row_polymorphic_handle_site_reifies_with_a_quantified_driver() {
     assert_reified_landing(
-        "effect Gen\n  yield(Int) : Unit\n\ntype Step(e : Row) = Done | More(Int, () -> Step(e) ! {e})\n\nfn count(n) : Unit ! {Gen} =\n  if n > 0 then\n    yield(n)\n    count(n - 1)\n  else\n    ()\n\nfn to_stream(thunk : () -> a ! {| e}) : Step(e) =\n  handle thunk() with\n    yield(v) resume k => More(v, \\() -> k(()))\n    return r => Done\n\nfn total(s) =\n  match s of\n    Done => 0\n    More(x, k) => x + total(k())\n\nfn main() = println(total(to_stream(\\() -> count(4))))\n",
+        include_str!("../fixtures/programs/unformatted/effect_lower/row_polymorphic_handle_site_reifies_with_a_quantified_driver.pr"),
     );
 }
 
@@ -1221,7 +1149,7 @@ fn row_polymorphic_handle_site_reifies_with_a_quantified_driver() {
 #[test]
 fn state_handle_nested_under_a_multishot_operation_reifies() {
     assert_reified_landing(
-        "effect Amb\n  choose(Int) : Int\n\nfn worker(k) : Int =\n  var s := 0\n  k()\n  s := s + 1\n  s\n\nfn main() =\n  println(handle worker(\\() -> choose(2)) with {\n    choose(m) resume k => flatten(map(\\(i) -> k(i), range(0, m))),\n    return r => Cons(r, Nil)\n  })\n",
+        include_str!("../fixtures/programs/effect_lower/state_handle_nested_under_a_multishot_operation_reifies.pr"),
     );
 }
 
@@ -1233,7 +1161,7 @@ fn state_handle_nested_under_a_multishot_operation_reifies() {
 #[test]
 fn row_tailed_scheduler_host_reifies_over_a_phantom_row_carrier() {
     assert_reified_landing(
-        "effect Async\n  yield() : Unit\n\ntype Cmd(a, e : Row) = Done(a) | Yielded(() -> Cmd(a, e) ! {e})\n\ntype Sched(a, e : Row) = Sched(List(() -> Cmd(a, e) ! {e}))\n\nfn step(t : () -> a ! {Async, IO | e}) : Cmd(a, {IO | e}) ! {IO | e} =\n  handle t() with\n    yield() resume k => Yielded(\\() -> k(()))\n    return r => Done(r)\n\nfn run_next(s : Sched(Int, {IO})) : Unit ! {IO} =\n  match s of\n    Sched(Nil) => ()\n    Sched(Cons(k, rest)) =>\n      match k() of\n        Done(r) =>\n          println(r)\n          run_next(Sched(rest))\n        Yielded(k2) => run_next(Sched(append(rest, [k2])))\n\nfn tick(name : String, n : Int) : Int ! {Async, IO} =\n  if n > 0 then\n    println(name)\n    yield()\n    tick(name, n - 1)\n  else\n    n\n\nfn main() =\n  run_next(Sched([\n      \\() -> step(\\() -> tick(\"a\", 2)),\n      \\() -> step(\\() -> tick(\"b\", 1)),\n    ]))\n",
+        include_str!("../fixtures/programs/unformatted/effect_lower/row_tailed_scheduler_host_reifies_over_a_phantom_row_carrier.pr"),
     );
 }
 
@@ -1244,7 +1172,7 @@ fn row_tailed_scheduler_host_reifies_over_a_phantom_row_carrier() {
 // are read at the wider row through a representation conversion.
 #[test]
 fn entry_fault_handle_reads_island_cells_at_the_site_row() {
-    assert_reified_landing("effect Async\n  yield() : Unit\n\ntype Cmd(a, e : Row) = Done(a) | Yielded(() -> Cmd(a, e) ! {e})\n\nfn step(t : () -> a ! {Async}) : Cmd(a, {}) =\n  handle t() with\n    yield() resume k => Yielded(\\() -> k(()))\n    return r => Done(r)\n\nfn run_all(ks : List(() -> Cmd(Int, {}))) : Int =\n  match ks of\n    Nil => 0\n    Cons(k, rest) =>\n      match k() of\n        Done(r) => r + run_all(rest)\n        Yielded(k2) => run_all(append(rest, [k2]))\n\nfn tick(n : Int) : Int ! {Async} =\n  if n > 0 then\n    yield()\n    n + tick(n - 1)\n  else\n    0\n\nfn main() =\n  let total = run_all([\\() -> step(\\() -> tick(2)), \\() -> step(\\() -> tick(1))])\n  println(total)\n  if total < 0 then fail()\n");
+    assert_reified_landing(include_str!("../fixtures/programs/unformatted/effect_lower/entry_fault_handle_reads_island_cells_at_the_site_row.pr"));
 }
 
 // Every capability operation is reified by the replay handlers, so no named
@@ -1254,7 +1182,7 @@ fn entry_fault_handle_reads_island_cells_at_the_site_row() {
 // the island's row names what its body keeps.
 #[test]
 fn a_handed_thunk_literal_contributes_its_row_to_the_island() {
-    assert_reified_landing("import Replay (..)\n\nfn main() =\n  let (r, t) = record(\\(_u) -> rng_rand() + env_argc())\n  let r2 = replay(t, \\(_u) -> rng_rand() + env_argc())\n  if r == r2 then\n    println(\"same\")\n  else\n    println(\"different\")\n");
+    assert_reified_landing(include_str!("../fixtures/programs/effect_lower/a_handed_thunk_literal_contributes_its_row_to_the_island.pr"));
 }
 
 // A forwarding wrapper around a reified body: its resuming arms re-perform the
@@ -1265,7 +1193,7 @@ fn a_handed_thunk_literal_contributes_its_row_to_the_island() {
 // reaches it, so its force is direct code.
 #[test]
 fn a_forwarding_wrapper_with_a_never_arm_and_a_direct_cleanup_reifies() {
-    assert_reified_landing("effect Async\n  yield() : Unit\n  never stop() : b\n\ntype Cmd(a, e : Row) = Done(a) | Stopped | Yielded(() -> Cmd(a, e) ! {e})\n\nfn step(t : () -> a ! {Async, IO}) : Cmd(a, {IO}) ! {IO} =\n  handle t() with\n    yield() resume k => Yielded(\\() -> k(()))\n    never stop() => Stopped\n    return r => Done(r)\n\nfn on_stop(cleanup : () -> Unit ! {| e}, body : () -> a ! {Async | e}) : a ! {Async | e} =\n  handle body() with\n    yield() resume k => k(yield())\n    never stop() =>\n      cleanup()\n      stop()\n    return r => r\n\nfn run_all(ks : List(() -> Cmd(Int, {IO}) ! {IO})) : Int ! {IO} =\n  match ks of\n    Nil => 0\n    Cons(k, rest) =>\n      match k() of\n        Done(r) => r + run_all(rest)\n        Stopped => run_all(rest)\n        Yielded(k2) => run_all(append(rest, [k2]))\n\nfn tick(n : Int) : Int ! {Async, IO} =\n  if n > 0 then\n    println(n)\n    yield()\n    n + tick(n - 1)\n  else\n    stop()\n\nfn main() =\n  let total = run_all([\\() -> step(\\() -> on_stop(\\() -> println(\"cleanup\"), \\() -> tick(2)))])\n  println(total)\n");
+    assert_reified_landing(include_str!("../fixtures/programs/unformatted/effect_lower/a_forwarding_wrapper_with_a_never_arm_and_a_direct_cleanup_reifies.pr"));
 }
 
 // A reified island resumes by applying its queue and re-entering its driver,
@@ -1273,7 +1201,9 @@ fn a_forwarding_wrapper_with_a_never_arm_and_a_direct_cleanup_reifies() {
 // trampoline a long forwarding chain runs the stack out.
 #[test]
 fn a_reified_island_installs_the_trampoline() {
-    let src = "effect Tick\n  tick() : Int\n\neffect Note\n  note() : Int\n\nfn spin(n : Int) : Int ! {Tick, Note} =\n  if n == 0 then\n    note()\n  else\n    tick()\n    spin(n - 1)\n\nfn forwarded(n : Int) : Int ! {Note} =\n  handle spin(n) with\n    tick() resume k => k(1)\n    return x => x\n\nfn main() =\n  let total =\n    handle forwarded(1000) with\n      note() resume k => k(7) + k(8)\n      return x => x\n  println(show(total))\n";
+    let src = include_str!(
+        "../fixtures/programs/effect_lower/a_reified_island_installs_the_trampoline.pr"
+    );
     let landed = assert_reified_landing(src);
     assert!(
         landed
@@ -1293,7 +1223,7 @@ fn a_reified_island_installs_the_trampoline() {
 #[test]
 fn an_independent_multishot_handler_reifies_a_direct_loop_over_the_same_operation() {
     let landed = assert_reified_landing(
-        "effect Peek\n  peek(Int) : Int\n\nfn ask() : Int ! {Peek} = peek(4) + peek(7)\n\nfn peeked() =\n  handle ask() with\n    peek(n) resume k => k(n) + k(n * 2)\n    return r => r\n\nfn count(n : Int, acc : Int) : Int ! {Peek} =\n  if n == 0 then acc else count(n - 1, acc + peek(n))\n\nfn counted() =\n  handle count(3, 0) with\n    peek(n) resume k => k(n + 1)\n    return r => r\n\nfn main() = println(peeked() + counted())\n",
+        include_str!("../fixtures/programs/unformatted/effect_lower/an_independent_multishot_handler_reifies_a_direct_loop_over_the_same_operation.pr"),
     );
     let count = landed
         .core()
@@ -1321,7 +1251,7 @@ fn an_independent_multishot_handler_reifies_a_direct_loop_over_the_same_operatio
 #[test]
 fn a_handler_answering_over_its_quantifier_and_its_consumer_are_members() {
     let out = assert_reified_landing(
-        "effect Gen\n  yield(Int) : Unit\n\ntype Tree = Leaf(Int) | Node(Tree, Tree)\n\ntype Step(e : Row) = Done | More(Int, () -> Step(e) ! {e})\n\nfn leaves(t) : Unit ! {Gen} =\n  match t of\n    Leaf(n) => yield(n)\n    Node(l, r) =>\n      leaves(l)\n      leaves(r)\n\nfn to_stream(thunk : () -> a ! {| e}) : Step(e) =\n  handle thunk() with\n    yield(v) resume k => More(v, \\() -> k(()))\n    return r => Done\n\nfn same(s1, s2) =\n  match (s1, s2) of\n    (Done, Done) => true\n    (More(a, k1), More(b, k2)) => a == b && same(k1(), k2())\n    _ => false\n\nfn main() =\n  let t1 = Node(Leaf(1), Node(Leaf(2), Leaf(3)))\n  let t2 = Node(Node(Leaf(1), Leaf(2)), Leaf(3))\n  let t3 = Node(Leaf(1), Leaf(3))\n  println(same(to_stream(\\() -> leaves(t1)), to_stream(\\() -> leaves(t2))))\n  println(same(to_stream(\\() -> leaves(t1)), to_stream(\\() -> leaves(t3))))\n",
+        include_str!("../fixtures/programs/effect_lower/a_handler_answering_over_its_quantifier_and_its_consumer_are_members.pr"),
     );
     let answers_cells: BTreeMap<&str, bool> = out
         .core()
@@ -1362,7 +1292,8 @@ fn answers_cells_by_name(out: &TypedLowering) -> BTreeMap<&str, bool> {
 }
 
 const FIRST_INSTANCE: usize = 1;
-const STREAM_HOST: &str = "effect Gen\n  yield(Int) : Unit\n\ntype Step(e : Row) = Done | More(Int, () -> Step(e) ! {e})\n\nfn count(n) : Unit ! {Gen} =\n  if n > 0 then\n    yield(n)\n    count(n - 1)\n  else\n    ()\n\nfn to_stream(thunk : () -> a ! {| e}) : Step(e) =\n  handle thunk() with\n    yield(v) resume k => More(v, \\() -> k(()))\n    return r => Done\n\nfn total(s) =\n  match s of\n    Done => 0\n    More(x, k) => x + total(k())\n";
+const STREAM_HOST: &str =
+    include_str!("../fixtures/programs/unformatted/effect_lower/stream_host.pr");
 
 // A mutually recursive pair of direct functions with different arities,
 // reached only from an unexecuted branch under a multishot handler: the pair
@@ -1372,7 +1303,7 @@ const STREAM_HOST: &str = "effect Gen\n  yield(Int) : Unit\n\ntype Step(e : Row)
 #[test]
 fn a_direct_cycle_behind_an_unexecuted_multishot_branch_is_not_bounced() {
     let out = assert_reified_landing(
-        "effect Peek\n  peek() : Int\n\nfn direct_a() : Int = direct_b(1)\n\nfn direct_b(n) : Int = direct_a()\n\nfn probe_it() : Int ! {Peek} =\n  if peek() == 0 then\n    direct_a()\n  else\n    7\n\nfn main() =\n  println(handle probe_it() with {\n    peek() resume k => k(1) + k(2),\n    return r => r\n  })\n",
+        include_str!("../fixtures/programs/effect_lower/a_direct_cycle_behind_an_unexecuted_multishot_branch_is_not_bounced.pr"),
     );
     let answers_cells = answers_cells_by_name(&out);
     assert_eq!(answers_cells.get("probe_it"), Some(&true));
@@ -1391,9 +1322,9 @@ fn a_direct_cycle_behind_an_unexecuted_multishot_branch_is_not_bounced() {
 // involved, and the outer driver resumes it twice.
 #[test]
 fn a_forwarder_over_a_closed_row_lands() {
-    let out = assert_reified_landing(
-        "effect Gen\n  yield(Int) : Unit\n\neffect Peek\n  peek() : Int\n\nfn work() : Int ! {Gen, Peek} =\n  yield(1)\n  yield(2)\n  peek()\n\nfn count_yields(body : () -> Int ! {Gen, Peek}) : Int ! {Peek} =\n  handle body() with\n    yield(v) resume k => k(()) + 1\n    return r => r\n\nfn main() =\n  println(handle count_yields(\\() -> work()) with {\n    peek() resume k => k(10) + k(20),\n    return r => r\n  })\n",
-    );
+    let out = assert_reified_landing(include_str!(
+        "../fixtures/programs/effect_lower/a_forwarder_over_a_closed_row_lands.pr"
+    ));
     let answers_cells = answers_cells_by_name(&out);
     assert_eq!(answers_cells.get("work"), Some(&true));
     assert_eq!(answers_cells.get("count_yields"), Some(&true));
@@ -1407,8 +1338,14 @@ fn a_forwarder_over_a_closed_row_lands() {
 #[test]
 fn a_reifying_and_a_pure_instantiation_of_one_host_land_in_either_order() {
     for tail in [
-        "fn main() =\n  println(total(to_stream(\\() -> count(3))))\n  println(total(to_stream(\\() -> ())))\n",
-        "fn main() =\n  println(total(to_stream(\\() -> ())))\n  println(total(to_stream(\\() -> count(3))))\n",
+        r"fn main() =
+  println(total(to_stream(\() -> count(3))))
+  println(total(to_stream(\() -> ())))
+",
+        r"fn main() =
+  println(total(to_stream(\() -> ())))
+  println(total(to_stream(\() -> count(3))))
+",
     ] {
         let out = assert_reified_landing(&format!("{STREAM_HOST}\n{tail}"));
         let answers_cells = answers_cells_by_name(&out);
@@ -1430,7 +1367,13 @@ fn a_reifying_and_a_pure_instantiation_of_one_host_land_in_either_order() {
 #[test]
 fn a_cells_answering_host_passed_as_a_value_calls_it_by_name() {
     let out = assert_reified_landing(&format!(
-        "{STREAM_HOST}\nfn apply(f, t) = f(t)\n\nfn main() =\n  println(total(to_stream(\\() -> count(3))))\n  println(total(apply(to_stream, \\() -> count(2))))\n"
+        r"{STREAM_HOST}
+fn apply(f, t) = f(t)
+
+fn main() =
+  println(total(to_stream(\() -> count(3))))
+  println(total(apply(to_stream, \() -> count(2))))
+"
     ));
     let answers_cells = answers_cells_by_name(&out);
     assert_eq!(answers_cells.get("to_stream"), Some(&true));
@@ -1456,7 +1399,7 @@ fn contains_bind_of(comp: &TypedComp, name: &str) -> bool {
 #[test]
 fn a_direct_parameter_applied_through_an_alias_lands() {
     let out = assert_reified_landing(
-        "effect Gen\n  yield(Int) : Unit\n\nfn count(n) : Unit ! {Gen} =\n  if n > 0 then\n    yield(n)\n    count(n - 1)\n  else\n    ()\n\nfn with_cleanup(body : () -> Unit ! {Gen | e}, cleanup : () -> Int ! {| e}) : Int ! {| e} =\n  let c = cleanup\n  handle body() with\n    yield(v) resume k => k(()) + k(()) + v\n    return r => c()\n\nfn main() = println(with_cleanup(\\() -> count(2), \\() -> 100))\n",
+        include_str!("../fixtures/programs/unformatted/effect_lower/a_direct_parameter_applied_through_an_alias_lands.pr"),
     );
     let with_cleanup = out
         .core()
@@ -1498,7 +1441,7 @@ fn assert_answers_cells(out: &TypedLowering, name: &str) {
 #[test]
 fn an_alias_of_a_parameter_over_an_instantiated_quantifier_lands() {
     let out = assert_reified_landing(
-        "effect Gen\n  yield(Int) : Unit\n\neffect Tick\n  tick() : Int\n\nfn down(n) : Unit ! {Gen} =\n  if n > 0 then\n    yield(n)\n    down(n - 1)\n  else\n    ()\n\nfn with_cleanup(body : () -> Unit ! {Gen | e}, cleanup : () -> Int ! {| e}) : Int ! {| e} =\n  let c = cleanup\n  handle body() with\n    yield(v) resume k => k(()) + k(()) + v\n    return r => c()\n\nfn main() =\n  let r =\n    handle with_cleanup(\\() -> down(tick()), \\() -> 100) with\n      tick() resume k => k(1) + k(2)\n      return r => r\n  println(r)\n",
+        include_str!("../fixtures/programs/unformatted/effect_lower/an_alias_of_a_parameter_over_an_instantiated_quantifier_lands.pr"),
     );
     assert_answers_cells(&out, "with_cleanup");
 }
@@ -1527,7 +1470,7 @@ fn the_replay_recorder_consumes_on_its_driven_quantifier() {
 #[test]
 fn a_parameter_read_past_a_driver_on_its_own_quantifier_lands() {
     let out = assert_reified_landing(
-        "effect Tick\n  tick() : Int\n\nfn run_both(a : () -> Int ! {| e}, b : () -> Int ! {| e}) : Int ! {| e} =\n  let x =\n    handle a() with\n      tick() resume k => k(1) + k(2)\n      return r => r\n  x + b()\n\nfn main() =\n  println(run_both(\\() -> tick() * 100, \\() -> 5))\n",
+        include_str!("../fixtures/programs/unformatted/effect_lower/a_parameter_read_past_a_driver_on_its_own_quantifier_lands.pr"),
     );
     assert_answers_cells(&out, "run_both");
 }
@@ -1537,7 +1480,7 @@ fn a_parameter_read_past_a_driver_on_its_own_quantifier_lands() {
 #[test]
 fn a_parameter_read_beside_a_driver_on_its_own_quantifier_lands() {
     assert_reified_landing(
-        "effect Tick\n  tick() : Int\n\nfn run_both(a : () -> Int ! {| e}, b : () -> Int ! {| e}) : Int ! {| e} =\n  handle a() + b() with\n    tick() resume k => k(1) + k(2)\n    return r => r\n\nfn main() =\n  println(run_both(\\() -> tick() * 100, \\() -> 5))\n",
+        include_str!("../fixtures/programs/unformatted/effect_lower/a_parameter_read_beside_a_driver_on_its_own_quantifier_lands.pr"),
     );
 }
 
@@ -1546,38 +1489,14 @@ fn a_parameter_read_beside_a_driver_on_its_own_quantifier_lands() {
 #[test]
 fn a_driver_instantiated_at_two_rows_lands_at_each() {
     assert_reified_landing(
-        "effect Tick\n  tick() : Int\n\nfn run_both(a : () -> Int ! {| e}, b : () -> Int ! {| e}) : Int ! {| e} =\n  let x =\n    handle a() with\n      tick() resume k => k(1) + k(2)\n      return r => r\n  x + b()\n\nfn main() =\n  println(run_both(\\() -> tick() * 100, \\() -> 5) + run_both(\\() -> 7, \\() -> 5))\n",
+        include_str!("../fixtures/programs/unformatted/effect_lower/a_driver_instantiated_at_two_rows_lands_at_each.pr"),
     );
 }
 
 // The parameter read on the branch the driver does not take.
 #[test]
 fn two_drivers_forcing_different_parameters_over_one_quantifier_land() {
-    let src = r"
-effect Tick
-  tick() : Int
-
-effect Tock
-  tock() : Int
-
-fn run_two(a : () -> Int ! {| e}, b : () -> Int ! {| e}) : Int ! {| e} =
-  let x =
-    handle a() with
-      tick() resume k => k(1) + k(2)
-      return r => r
-  let y =
-    handle b() with
-      tock() resume k => k(10)
-      return r => r
-  x + y
-
-fn main() =
-  let r =
-    handle run_two(\() -> tick() * 100 + tock(), \() -> tock() + 1) with
-      tock() resume k => k(3)
-      return r => r
-  println(r)
-";
+    let src = include_str!("../fixtures/programs/unformatted/effect_lower/two_drivers_forcing_different_parameters_over_one_quantifier_land.pr");
     let out = assert_reified_landing(src);
     assert_answers_cells(&out, "run_two");
 }
@@ -1585,7 +1504,7 @@ fn main() =
 #[test]
 fn a_branch_reading_a_parameter_past_a_driver_lands() {
     assert_reified_landing(
-        "effect Tick\n  tick() : Int\n\nfn run_either(c : Bool, a : () -> Int ! {| e}, b : () -> Int ! {| e}) : Int ! {| e} =\n  if c then\n    handle a() with\n      tick() resume k => k(1) + k(2)\n      return r => r\n  else\n    b()\n\nfn main() =\n  println(run_either(false, \\() -> tick() * 100, \\() -> 5) + run_either(true, \\() -> tick() * 100, \\() -> 5))\n",
+        include_str!("../fixtures/programs/unformatted/effect_lower/a_branch_reading_a_parameter_past_a_driver_lands.pr"),
     );
 }
 
@@ -1606,9 +1525,9 @@ fn a_foreign_effect_beside_a_driver_verifies() {
 // the single-resume driver threads as plain state.
 #[test]
 fn branches_threaded_at_distinct_tails_land() {
-    let (source, env, ctors, grades) = typed_from_program(
-        "effect Tick\n  tick() : Int\n\neffect Peek\n  peek(Int) : Int\n\nfn run_either(c : Bool, a : () -> Int ! {| e}, b : () -> Int ! {| e}) : Int ! {| e} =\n  if c then\n    handle a() with\n      tick() resume k => k(1)\n      return r => r\n  else\n    b()\n\nfn main() =\n  let total =\n    handle run_either(false, \\() -> tick() * 100, \\() -> peek(2)) + run_either(true, \\() -> tick() * 100, \\() -> peek(2)) with\n      peek(n) resume k => k(n) * 10\n      return r => r\n  println(total)\n",
-    );
+    let (source, env, ctors, grades) = typed_from_program(include_str!(
+        "../fixtures/programs/unformatted/effect_lower/branches_threaded_at_distinct_tails_land.pr"
+    ));
     let out = assert_typed_lowering(source, &env, &ctors, &reify_flags(), &grades);
     assert_eq!(out.strategy(), StateFusion);
 }
@@ -1618,9 +1537,9 @@ fn branches_threaded_at_distinct_tails_land() {
 // it is threaded in runs at the receiver's row, which the residual joins.
 #[test]
 fn a_handle_at_a_row_its_scope_joins_lands() {
-    let (source, env, ctors, grades) = typed_from_program(
-        "effect Tick\n  tick() : Int\n\neffect Peek\n  peek(Int) : Int\n\nfn both(a : () -> Int ! {| e}, b : () -> Int ! {| e}) : Int ! {| e} =\n  let x =\n    handle a() with\n      tick() resume k => k(1)\n      return r => r\n  x + b()\n\nfn main() =\n  let total =\n    handle both(\\() -> tick() * 100, \\() -> peek(2)) with\n      peek(n) resume k => k(n) * 10\n      return r => r\n  println(total)\n",
-    );
+    let (source, env, ctors, grades) = typed_from_program(include_str!(
+        "../fixtures/programs/unformatted/effect_lower/a_handle_at_a_row_its_scope_joins_lands.pr"
+    ));
     let out = assert_typed_lowering(source, &env, &ctors, &reify_flags(), &grades);
     assert_eq!(out.strategy(), StateFusion);
 }
@@ -1660,7 +1579,7 @@ fn stored_callable_arities(out: &TypedLowering, ctor: &str) -> Vec<usize> {
     arities
 }
 
-const GEN: &str = "effect Gen\n  gen() : Int\n\n";
+const GEN: &str = include_str!("../fixtures/programs/unformatted/effect_lower/gen.pr");
 
 // A callable stored in a constructor cell and forced after projection takes
 // exactly one evidence parameter beyond its source arity, whether the cell
@@ -1671,12 +1590,12 @@ const GEN: &str = "effect Gen\n  gen() : Int\n\n";
 fn stored_callables_take_one_evidence_parameter_at_landing() {
     for (src, ctor, arity) in [
         (
-            format!("{GEN}newtype Act = Act(() -> Int ! {{Gen}})\n\nfn make() : Act = Act(\\() -> gen() * 2)\n\nfn run(a : Act) : Int ! {{Gen}} =\n  match a of\n    Act(f) => f()\n\nfn main() =\n  let total =\n    handle run(make()) with\n      gen() resume k => k(3)\n      return r => r\n  println(total)\n"),
+            include_str!("../fixtures/programs/effect_lower/stored_newtype.pr"),
             "Act",
             1,
         ),
         (
-            format!("{GEN}type Inner = Inner(() -> Int ! {{Gen}})\n\ntype Outer = Outer(Inner, Int)\n\nfn build() : Outer = Outer(Inner(\\() -> gen() + 1), 10)\n\nfn run_outer(o : Outer) : Int ! {{Gen}} =\n  match o of\n    Outer(i, n) =>\n      match i of\n        Inner(f) => f() + n\n\nfn main() =\n  let total =\n    handle run_outer(build()) with\n      gen() resume k => k(3)\n      return r => r\n  println(total)\n"),
+            include_str!("../fixtures/programs/effect_lower/stored_nested.pr"),
             "Inner",
             1,
         ),
@@ -1684,14 +1603,14 @@ fn stored_callables_take_one_evidence_parameter_at_landing() {
         // the constructor's scheme at that argument, so the store widens it
         // exactly as a field the constructor spells itself.
         (
-            format!("{GEN}type Box(a) = Box(a)\n\nfn stored() : Box(() -> Int ! {{Gen}}) = Box(\\() -> gen() + gen())\n\nfn force(b : Box(() -> Int ! {{Gen}})) : Int ! {{Gen}} =\n  match b of\n    Box(f) => f()\n\nfn main() =\n  let total =\n    handle force(stored()) with\n      gen() resume k => k(3)\n      return r => r\n  println(total)\n"),
+            include_str!("../fixtures/programs/effect_lower/stored_generic.pr"),
             "Box",
             1,
         ),
         // The same beside a second operation on the accumulator channel: the
         // stored carrier takes both operations' evidence and the accumulator.
         (
-            format!("{GEN}effect Tick\n  tick() : Int\n\ntype Box(a) = Box(a)\n\nfn stored() : Box(() -> Int ! {{Gen, Tick}}) = Box(\\() -> gen() + tick())\n\nfn force(b : Box(() -> Int ! {{Gen, Tick}})) : Int ! {{Gen, Tick}} =\n  match b of\n    Box(f) => f()\n\nfn inner() : Int ! {{Gen}} =\n  handle force(stored()) with\n    tick() resume k => k(1) + 1\n    return r => r\n\nfn main() =\n  let total =\n    handle inner() with\n      gen() resume k => k(3)\n      return r => r\n  println(total)\n"),
+            include_str!("../fixtures/programs/effect_lower/stored_accumulator.pr"),
             "Box",
             3,
         ),
@@ -1700,18 +1619,14 @@ fn stored_callables_take_one_evidence_parameter_at_landing() {
         // site hands what the carrier's own type declares, not what the
         // scope around it threads.
         (
-            format!("{GEN}effect Tick\n  tick() : Int\n\ntype Box(a) = Box(a)\n\nfn stored() : Box(() -> Int ! {{Gen}}) = Box(\\() -> gen() + gen())\n\nfn force(b : Box(() -> Int ! {{Gen}})) : Int ! {{Gen, Tick}} =\n  match b of\n    Box(f) => f() + tick()\n\nfn inner() : Int ! {{Gen}} =\n  handle force(stored()) with\n    tick() resume k => k(1) + 1\n    return r => r\n\nfn main() =\n  let total =\n    handle inner() with\n      gen() resume k => k(3)\n      return r => r\n  println(total)\n"),
+            include_str!("../fixtures/programs/effect_lower/stored_value_in_accumulator.pr"),
             "Box",
             1,
         ),
     ] {
-        let (source, env, ctors, grades) = typed_from_program(&src);
+        let (source, env, ctors, grades) = typed_from_program(src);
         let out = assert_typed_lowering(source, &env, &ctors, &reify_flags(), &grades);
-        assert_eq!(
-            out.strategy(),
-            StateFusion,
-            "{ctor}",
-        );
+        assert_eq!(out.strategy(), StateFusion, "{ctor}");
         assert_eq!(stored_callable_arities(&out, ctor), vec![arity], "{ctor}");
     }
 }
@@ -1730,7 +1645,7 @@ fn stored_callables_take_one_evidence_parameter_at_landing() {
 #[test]
 fn a_carrier_payload_over_the_operation_own_effect_reifies() {
     assert_reified_landing(
-        "effect Reg\n  reg_memo(() -> Int ! {Reg | e}) : Int\n  reg_get(Int) : Int\n\ntype Node(e : Row) = MemoN(() -> Int ! {Reg | e}, Int)\n\nfn run_thunk(s : Option(Node(e)), action : () -> a ! {Reg | e}) : (Option(Node(e)), a) =\n  let f =\n    handle action() with\n      reg_memo(th) resume k => \\(st) -> k(1)(Some(MemoN(th, 0)))\n      reg_get(n) resume k => \\(st) -> k(n + 1)(st)\n      return x => \\(st) -> (st, x)\n  f(s)\n\nfn main() =\n  let r = run_thunk(None, \\() -> reg_get(reg_memo(\\() -> reg_get(4))))\n  println(snd(r))\n",
+        include_str!("../fixtures/programs/unformatted/effect_lower/a_carrier_payload_over_the_operation_own_effect_reifies.pr"),
     );
 }
 
@@ -1746,19 +1661,31 @@ fn a_carrier_payload_over_another_fused_effect_verifies() {
 
 #[test]
 fn value_channel_heads_inside_a_state_scope_take_their_evidence() {
-    const TICK: &str = "effect Tick\n  tick() : Int\n\nfn inner() : Int ! {Gen} =\n  handle force() with\n    tick() resume k => k(1) + 1\n    return r => r\n\nfn main() =\n  let total =\n    handle inner() with\n      gen() resume k => k(3)\n      return r => r\n  println(total)\n";
+    const TICK: &str = include_str!("../fixtures/programs/effect_lower/tick.pr");
     for (name, body) in [
         (
             "named head",
-            "fn g() : Int ! {Gen} = gen() + gen()\n\nfn force() : Int ! {Gen, Tick} =\n  let a = g()\n  a + tick()\n\n",
+            r"fn g() : Int ! {Gen} = gen() + gen()
+
+fn force() : Int ! {Gen, Tick} =
+  let a = g()
+  a + tick()
+
+",
         ),
         (
             "named tail",
-            "fn g() : Int ! {Gen} = gen() + gen()\n\nfn force() : Int ! {Gen, Tick} =\n  let t = tick()\n  g() + t\n\n",
+            r"fn g() : Int ! {Gen} = gen() + gen()
+
+fn force() : Int ! {Gen, Tick} =
+  let t = tick()
+  g() + t
+
+",
         ),
         (
             "carrier tail",
-            "type Box(a) = Box(a)\n\nfn stored() : Box(() -> Int ! {Gen}) = Box(\\() -> gen() + gen())\n\nfn force() : Int ! {Gen, Tick} =\n  let t = tick()\n  match stored() of\n    Box(f) => f()\n\n",
+            include_str!("../fixtures/programs/unformatted/effect_lower/value_channel_heads_inside_a_state_scope_take_their_evidence.pr"),
         ),
     ] {
         let src = format!("{GEN}{body}{TICK}");
@@ -1784,7 +1711,7 @@ fn stores_without_one_convention_verify() {
 // program still reaches threaded state.
 #[test]
 fn two_aborts_in_one_producer_land_on_the_reified_route() {
-    let src = "error NotFound(String)\n\nerror Malformed(String)\n\nfn lookup(k) =\n  if k == \"x\" then\n    7\n  else\n    throw NotFound(k)\n\nfn parse_num(s) =\n  if s == \"1\" then\n    1\n  else\n    throw Malformed(s)\n\nfn both(k, s) : Int ! {NotFound, Malformed} =\n  lookup(k) + parse_num(s)\n\nfn main() =\n  let c =\n    try\n      both(\"y\", \"1\")\n    catch\n      NotFound(k) => 100\n      Malformed(m) => 200\n  println(c)\n";
+    let src = include_str!("../fixtures/programs/unformatted/effect_lower/two_aborts_in_one_producer_land_on_the_reified_route.pr");
     assert_reified_landing(src);
 }
 
@@ -1793,7 +1720,7 @@ fn two_aborts_in_one_producer_land_on_the_reified_route() {
 // they are reified together.
 #[test]
 fn two_aborts_joined_at_one_handle_land_on_the_reified_route() {
-    let src = "error A(Int)\n\nerror B(Int)\n\nfn g(n) : Int ! {A} =\n  if n == 0 then\n    throw A(1)\n  else\n    n\n\nfn h(n) : Int ! {B} =\n  if n == 1 then\n    throw B(2)\n  else\n    n\n\nfn main() =\n  let r =\n    try\n      g(0) + h(1)\n    catch\n      A(x) => x + 10\n      B(y) => y + 20\n  println(r)\n";
+    let src = include_str!("../fixtures/programs/unformatted/effect_lower/two_aborts_joined_at_one_handle_land_on_the_reified_route.pr");
     assert_reified_landing(src);
 }
 
@@ -1804,7 +1731,7 @@ fn two_aborts_joined_at_one_handle_land_on_the_reified_route() {
 // the cells.
 #[test]
 fn an_abort_discharged_inside_a_state_producer_lands_on_the_reified_route() {
-    let src = "effect Raise\n  raise(Int) : Int\n\neffect Tick\n  tick(Unit) : Int\n\nfn total(n) : Int ! {Raise, Tick} =\n  let a = tick(())\n  let b =\n    if n == 0 then\n      raise(a)\n    else\n      n * tick(())\n  a + b\n\nfn recover(n) : Int ! {Tick} =\n  handle total(n) with\n    never raise(c) => 0 - c\n    return r => r\n\nfn run_one(n) =\n  let f =\n    handle recover(n) with\n      tick(u) resume k => \\(s) -> k(s)(s + 1)\n      return r => \\(_s) -> r\n  f(1)\n\nfn main() =\n  println(run_one(0))\n  println(run_one(3))\n";
+    let src = include_str!("../fixtures/programs/effect_lower/an_abort_discharged_inside_a_state_producer_lands_on_the_reified_route.pr");
     assert_reified_landing(src);
 }
 
@@ -1814,7 +1741,7 @@ fn an_abort_discharged_inside_a_state_producer_lands_on_the_reified_route() {
 // answers its own performs from the queue.
 #[test]
 fn a_consumer_of_an_operation_pinned_elsewhere_lands_on_the_reified_route() {
-    let src = "effect Counter\n  get() : Int\n  bump() : Unit\n\nfn twice() : Int ! {Counter} =\n  bump()\n  get() * 2\n\nfn counted() : Int =\n  let run =\n    handle twice() with\n      get() resume k => \\(s) -> k(s)(s)\n      bump() resume k => \\(s) -> k(())(s + 1)\n      return r => \\(_s) -> r\n  run(0)\n\nfn add_get(total) : Int ! {Counter} =\n  bump()\n  total + get()\n\nfn main() =\n  let total = counted()\n  let more =\n    handle add_get(total) with\n      get() resume k => k(7)\n      bump() resume k => k(())\n  println(more)\n";
+    let src = include_str!("../fixtures/programs/effect_lower/a_consumer_of_an_operation_pinned_elsewhere_lands_on_the_reified_route.pr");
     assert_reified_landing(src);
 }
 
@@ -1824,7 +1751,8 @@ fn a_consumer_of_an_operation_pinned_elsewhere_lands_on_the_reified_route() {
 // which needs no reified continuation.
 #[test]
 fn a_while_head_over_state_threads_a_pair() {
-    let src = "effect Counter\n  get() : Int\n  bump() : Unit\n\nfn count_up() : Unit ! {Counter, IO} =\n  while get() < 4 do\n    println(get() * 10)\n    bump()\n\nfn main() =\n  let f =\n    handle count_up() with\n      get() resume k => \\(s) -> k(s)(s)\n      bump() resume k => \\(s) -> k(())(s + 1)\n      return r => \\(s) -> s\n  println(f(0))\n";
+    let src =
+        include_str!("../fixtures/programs/effect_lower/a_while_head_over_state_threads_a_pair.pr");
     let (source, env, ctors, grades) = typed_from_program(src);
     for erasures in [false, true] {
         let flags = DynFlags {
@@ -1843,7 +1771,9 @@ fn a_while_head_over_state_threads_a_pair() {
 // the ambient at its row less what the producer already spells.
 #[test]
 fn a_state_producer_keeps_its_declared_residual_labels() {
-    let src = "effect Counter\n  get() : Int\n  bump() : Unit\n\nfn count_up() : Unit ! {Counter, IO} =\n  println(get() * 10)\n  bump()\n  println(get())\n\nfn main() =\n  let f =\n    handle count_up() with\n      get() resume k => \\(s) -> k(s)(s)\n      bump() resume k => \\(s) -> k(())(s + 1)\n      return r => \\(s) -> s\n  println(f(0))\n";
+    let src = include_str!(
+        "../fixtures/programs/effect_lower/a_state_producer_keeps_its_declared_residual_labels.pr"
+    );
     let (source, env, ctors, grades) = typed_from_program(src);
     for erasures in [false, true] {
         let flags = DynFlags {
@@ -1862,7 +1792,7 @@ fn a_state_producer_keeps_its_declared_residual_labels() {
 // traffic.
 #[test]
 fn a_var_cell_read_in_a_direct_scope_lands_on_the_reified_route() {
-    let src = "effect Counter\n  get() : Int\n  bump() : Unit\n\nfn counted() : Int =\n  let run =\n    with handler\n      get() resume k => \\(s) -> k(s)(s)\n      bump() resume k => \\(s) -> k(())(s + 1)\n      return r => \\(_s) -> r\n    bump()\n    get() * 2\n  run(0)\n\nfn main() =\n  var total := counted()\n  with handler\n    get() resume k => k(7)\n    bump() resume k => k(())\n  bump()\n  total := total + get()\n  println(total)\n";
+    let src = include_str!("../fixtures/programs/effect_lower/a_var_cell_read_in_a_direct_scope_lands_on_the_reified_route.pr");
     assert_reified_landing(src);
 }
 
@@ -1873,14 +1803,28 @@ fn a_var_cell_read_in_a_direct_scope_lands_on_the_reified_route() {
 // twin's clause has no result to keep generic.
 #[test]
 fn a_bare_row_carrier_with_an_unfixed_effect_parameter_lands() {
-    let run_cell = "effect Cell(s)\n  cget() : s\n  cput(s) : Unit\n\nfn run_cell(init : s, action : () -> a ! {Cell(s) | e}) : (a, s) ! {| e} =\n  var cell := init\n  let r =\n    handle action() with\n      cget() resume k => k(cell)\n      cput(s2) resume k =>\n        cell := s2\n        k(())\n      return r => r\n  (r, cell)\n\nfn apply(combine : (Int, Int) -> Int ! {| e}, a : Int, b : Int) : Int ! {| e} =\n  combine(a, b)\n\n";
+    let run_cell = include_str!("../fixtures/programs/unformatted/effect_lower/run_cell.pr");
     for tick in [
-        "fn tick(v : Int) : Int ! {Cell(Int)} =\n  cput(cget() + 1)\n  v\n\n",
-        "fn tick(v : Int) : Int ! {Cell(Int)} =\n  cput(v)\n  v\n\n",
-        "fn tick(v : Int) : Int ! {Cell(Int)} =\n  v + cget()\n\n",
+        r"fn tick(v : Int) : Int ! {Cell(Int)} =
+  cput(cget() + 1)
+  v
+
+",
+        r"fn tick(v : Int) : Int ! {Cell(Int)} =
+  cput(v)
+  v
+
+",
+        r"fn tick(v : Int) : Int ! {Cell(Int)} =
+  v + cget()
+
+",
     ] {
         let src = format!(
-            "{run_cell}{tick}fn main() =\n  let r = run_cell(0, \\() -> apply(\\(a, b) -> tick(a + b), 1, 2))\n  println(r)\n"
+            r"{run_cell}{tick}fn main() =
+  let r = run_cell(0, \() -> apply(\(a, b) -> tick(a + b), 1, 2))
+  println(r)
+"
         );
         let (source, env, ctors, grades) = typed_from_program(&src);
         for erasures in [false, true] {
@@ -1903,7 +1847,7 @@ fn a_bare_row_carrier_with_an_unfixed_effect_parameter_lands() {
 // performs, and the forwarder reads it through its gained ambient.
 #[test]
 fn an_operation_own_row_quantifier_in_a_parameter_reifies() {
-    assert_reified_landing("effect Out\n  out(Int) : Unit\n\neffect Wrap\n  wrap(() -> Int ! {Wrap | e}) : Int\n\nfn run_wrap(action : () -> a ! {Wrap | e}) : a =\n  handle action() with\n    wrap(th) resume k => k(run_wrap(th))\n    return x => x\n\nfn inner() : Int ! {Out} =\n  out(7)\n  3\n\nfn driver() : Int ! {Wrap, Out} = wrap(inner)\n\nfn main() =\n  println(handle run_wrap(driver) with {\n    out(n) resume k => let _ = println(n) in k(()),\n    return r => r\n  })\n");
+    assert_reified_landing(include_str!("../fixtures/programs/effect_lower/an_operation_own_row_quantifier_in_a_parameter_reifies.pr"));
 }
 
 // The same forwarder with a generic clause row: the forwarder's own handle
@@ -1912,7 +1856,7 @@ fn an_operation_own_row_quantifier_in_a_parameter_reifies() {
 // built there that performs nothing threaded runs at the island's row.
 #[test]
 fn a_payload_forwarder_with_a_generic_clause_row_reifies() {
-    assert_reified_landing("effect Out\n  out(Int) : Unit\n\neffect Wrap\n  wrap(() -> Int ! {Wrap | e}) : Int\n\nfn run_wrap(action : () -> a ! {Wrap | e}) : a ! {| e} =\n  handle action() with\n    wrap(th) resume k => k(run_wrap(th))\n    return x => x\n\nfn inner() : Int ! {Out} =\n  out(7)\n  3\n\nfn driver() : Int ! {Wrap, Out} = wrap(inner)\n\nfn main() =\n  println(handle run_wrap(driver) with {\n    out(n) resume k => let _ = println(n) in k(()),\n    return r => r\n  })\n");
+    assert_reified_landing(include_str!("../fixtures/programs/unformatted/effect_lower/a_payload_forwarder_with_a_generic_clause_row_reifies.pr"));
 }
 
 // A mask resolves statically on the state route: its body threads under the
@@ -1920,23 +1864,7 @@ fn a_payload_forwarder_with_a_generic_clause_row_reifies() {
 // to `inner` reaches `main`'s handler and the mask lowers to nothing.
 #[test]
 fn a_masked_effect_threads_the_skipped_handlers_evidence() {
-    let src = r"effect Tick
-  tick() : Int
-
-fn inner() : Int ! {Tick} = tick()
-
-fn outer() : Int ! {Tick} =
-  handle mask<Tick>(inner()) with
-    tick() resume k => k(100)
-    return r => r
-
-fn main() =
-  let r =
-    handle outer() with
-      tick() resume k => k(1)
-      return r => r
-  println(r)
-";
+    let src = include_str!("../fixtures/programs/effect_lower/a_masked_effect_threads_the_skipped_handlers_evidence.pr");
     let (source, env, ctors, grades) = typed_from_program(src);
     let out = assert_typed_lowering(source, &env, &ctors, &reify_flags(), &grades);
     assert_eq!(out.strategy(), StateFusion);
@@ -1947,21 +1875,7 @@ fn main() =
 // its innermost evidence hides, so the caller hands both handlers in.
 #[test]
 fn a_mask_past_the_functions_own_handlers_takes_both_evidences() {
-    let src = r"effect Tick
-  tick() : Int
-
-fn twice() : Int ! {Tick, Tick} = tick() + mask<Tick>(tick())
-
-fn main() =
-  let r =
-    handle (handle twice() with {
-        tick() resume k => k(10),
-        return r => r
-      }) with
-      tick() resume k => k(1)
-      return r => r
-  println(r)
-";
+    let src = include_str!("../fixtures/programs/effect_lower/a_mask_past_the_functions_own_handlers_takes_both_evidences.pr");
     let (source, env, ctors, grades) = typed_from_program(src);
     let out = assert_typed_lowering(source, &env, &ctors, &reify_flags(), &grades);
     assert_eq!(out.strategy(), StateFusion);
@@ -1970,22 +1884,7 @@ fn main() =
 // A recursive masking function hands its own two evidences to itself.
 #[test]
 fn a_recursive_mask_hands_both_evidences_down() {
-    let src = r"effect Ask
-  ask() : Int
-
-fn walk(n : Int) : Int ! {Ask, Ask} =
-  if n == 0 then 0 else ask() + 10 * mask<Ask>(ask()) + walk(n - 1)
-
-fn main() =
-  let r =
-    handle (handle walk(3) with {
-        ask() resume k => k(1),
-        return r => r
-      }) with
-      ask() resume k => k(2)
-      return r => r
-  println(r)
-";
+    let src = include_str!("../fixtures/programs/unformatted/effect_lower/a_recursive_mask_hands_both_evidences_down.pr");
     let (source, env, ctors, grades) = typed_from_program(src);
     let out = assert_typed_lowering(source, &env, &ctors, &reify_flags(), &grades);
     assert_eq!(out.strategy(), StateFusion);
@@ -1995,22 +1894,9 @@ fn main() =
 // parameter carries one evidence slot per occurrence of the label.
 #[test]
 fn a_masking_thunk_crosses_a_doubled_row_parameter() {
-    let src = r"effect Ask
-  ask() : Int
-
-fn run_both(g : () -> Int ! {Ask, Ask}) : Int ! {Ask, Ask} = g() + g()
-
-fn main() =
-  let g = \() -> ask() + 100 * mask<Ask>(ask())
-  let r =
-    handle (handle run_both(g) with {
-        ask() resume k => k(3),
-        return r => r
-      }) with
-      ask() resume k => k(4)
-      return r => r
-  println(r)
-";
+    let src = include_str!(
+        "../fixtures/programs/effect_lower/a_masking_thunk_crosses_a_doubled_row_parameter.pr"
+    );
     let (source, env, ctors, grades) = typed_from_program(src);
     let out = assert_typed_lowering(source, &env, &ctors, &reify_flags(), &grades);
     assert_eq!(out.strategy(), StateFusion);
@@ -2020,34 +1906,7 @@ fn main() =
 // effect passes through to its handler further out.
 #[test]
 fn a_mask_under_an_open_tail_reaches_the_outer_handler() {
-    let src = r"effect Ask
-  ask() : Int
-
-effect Log
-  log(Int) : Unit
-
-fn pair_up(action : () -> Int ! {Ask | e}) : Int ! {Ask, Ask | e} =
-  action() + 10 * mask<Ask>(ask())
-
-fn act() : Int ! {Ask, Log} =
-  log(7)
-  ask()
-
-fn main() =
-  let r =
-    handle (handle (handle pair_up(act) with {
-        ask() resume k => k(1),
-        return r => r
-      }) with {
-        ask() resume k => k(2),
-        return r => r
-      }) with
-      log(n) resume k =>
-        println(n)
-        k(())
-      return r => r
-  println(r)
-";
+    let src = include_str!("../fixtures/programs/unformatted/effect_lower/a_mask_under_an_open_tail_reaches_the_outer_handler.pr");
     let (source, env, ctors, grades) = typed_from_program(src);
     let out = assert_typed_lowering(source, &env, &ctors, &reify_flags(), &grades);
     assert_eq!(out.strategy(), StateFusion);
@@ -2067,7 +1926,7 @@ fn masks_cross_state_handlers_via_reified_continuations() {
 // consumer it calls returns at that ambient rather than a second open tail.
 #[test]
 fn a_state_producer_with_an_open_row_calls_a_consumer_at_its_ambient() {
-    let src = "effect Warn\n  warn(String) : Unit\n\nfn capture(action : () -> a ! {Warn | r}) : (a, Int) =\n  let f =\n    handle action() with\n      warn(_m) resume k => \\(n) -> k(())(n + 1)\n      return v => \\(n) -> (v, n)\n  f(0)\n\nfn tolerate(action : () -> a ! {Warn | r}) : a ! {Warn | r} =\n  match capture(action) of\n    (v, n) =>\n      warn(\"captured\")\n      v\n\nfn branch() : Int ! {Warn} =\n  let x = tolerate(\\() -> warn(\"inner\"))\n  warn(\"after\")\n  7\n\nfn count(action : () -> a ! {Warn}) : Int =\n  let f =\n    handle action() with\n      warn(_m) resume k => \\(n) -> k(())(n + 1)\n      return v => \\(n) -> n\n  f(0)\n\nfn main() = println(count(branch))\n";
+    let src = include_str!("../fixtures/programs/effect_lower/a_state_producer_with_an_open_row_calls_a_consumer_at_its_ambient.pr");
     let (source, env, ctors, grades) = typed_from_program(src);
     let out = assert_typed_lowering(source, &env, &ctors, &reify_flags(), &grades);
     assert_eq!(out.strategy(), StateFusion);
@@ -2079,7 +1938,9 @@ fn a_state_producer_with_an_open_row_calls_a_consumer_at_its_ambient() {
 // state handler its clause performs into.
 #[test]
 fn an_open_row_adapter_over_a_state_consumer() {
-    let src = "effect Ask\n  ask() : Int\n\neffect Tell\n  tell() : Int\n\nfn adapt(action : () -> a ! {Ask | e}) =\n  handle action() with\n    ask() resume k => k(tell() + 1)\n    return r => r\n\nfn serve(action) =\n  let f =\n    handle action() with\n      tell() resume k => \\(n) -> k(n)(n + 1)\n      return r => \\(_n) -> r\n  f(10)\n\nfn client() : Int ! {Ask} = ask() + ask()\n\nfn main() = println(serve(\\() -> adapt(client)))\n";
+    let src = include_str!(
+        "../fixtures/programs/effect_lower/an_open_row_adapter_over_a_state_consumer.pr"
+    );
     assert_reified_landing(src);
 }
 
@@ -2089,7 +1950,7 @@ fn an_open_row_adapter_over_a_state_consumer() {
 #[test]
 fn a_thunk_resuming_adapter_over_a_state_consumer() {
     assert_reified_landing(
-        "effect Ask\n  ask() : Int\n\neffect Tell\n  tell() : Int\n\nfn adapt(action : () -> a ! {Ask | e}) =\n  handle action() with\n    ask() resume k => let th = \\() -> k(tell() + 1) in th()\n    return r => r\n\nfn serve(action) =\n  let f =\n    handle action() with\n      tell() resume k => \\(n) -> k(n)(n + 1)\n      return r => \\(_n) -> r\n  f(10)\n\nfn client() : Int ! {Ask} = ask() + ask()\n\nfn main() = println(serve(\\() -> adapt(client)))\n",
+        include_str!("../fixtures/programs/unformatted/effect_lower/a_thunk_resuming_adapter_over_a_state_consumer.pr"),
     );
 }
 
@@ -2101,7 +1962,7 @@ fn resuming_into_a_state_body_does_not_make_a_direct_clause_an_island() {
     // here `tick`, which the outer handler folds. Resuming is not the clause
     // performing `tick`: the inner handle stays threaded, and nothing is
     // reified.
-    let src = "effect Ask\n  ask() : Int\n\neffect Tick\n  tick(Unit) : Unit\n\nfn inner() : Int =\n  var c := 0\n  tick(())\n  c := c + ask()\n  tick(())\n  c := c * 2\n  c + ask()\n\nfn middle() : Int =\n  handle inner() with\n    ask() resume k => k(5)\n    return x => x\n\nfn main() =\n  let r =\n    handle middle() with\n      tick(u) resume k => k(()) + 100\n      return x => x\n  println(r)\n";
+    let src = include_str!("../fixtures/programs/effect_lower/resuming_into_a_state_body_does_not_make_a_direct_clause_an_island.pr");
     let (source, env, ctors, grades) = typed_from_program(src);
     {
         let flags = reify_flags();
@@ -2116,9 +1977,9 @@ fn resuming_into_a_state_body_does_not_make_a_direct_clause_an_island() {
 
 #[test]
 fn a_multishot_adapter_over_a_state_consumer() {
-    assert_reified_landing(
-        "effect Ask\n  ask() : Int\n\neffect Tell\n  tell() : Int\n\nfn adapt(action : () -> Int ! {Ask | e}) : Int =\n  handle action() with\n    ask() resume k => k(tell() + 1) + k(0)\n    return r => r\n\nfn serve(action) =\n  let f =\n    handle action() with\n      tell() resume k => \\(n) -> k(n)(n + 1)\n      return r => \\(_n) -> r\n  f(10)\n\nfn client() : Int ! {Ask} = ask() + ask()\n\nfn main() = println(serve(\\() -> adapt(client)))\n",
-    );
+    assert_reified_landing(include_str!(
+        "../fixtures/programs/effect_lower/a_multishot_adapter_over_a_state_consumer.pr"
+    ));
 }
 
 const SETTLED_READ: &str = "an operation cell reached a site whose row admits none";

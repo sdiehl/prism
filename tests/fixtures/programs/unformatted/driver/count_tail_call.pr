@@ -1,0 +1,3 @@
+fn count(i, last) = if i > last then i else count(i + 1, last)
+
+fn main() = count(1, 2)

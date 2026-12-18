@@ -1,0 +1,2 @@
+fn count(xs) = 0
+fn main() = println(count([1, 2]))

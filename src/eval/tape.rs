@@ -3,16 +3,21 @@
 //! The observation kinds, the tape modes that govern one run's capability I/O,
 //! and the frame/event codecs the machine's observe sites share.
 
+use std::fs;
 use std::rc::Rc;
+use std::slice;
 
 use crate::core::builtins::Builtin;
 use crate::debug::durable::DurableLog;
+use crate::debug::trace;
 use crate::lineage::provenance::{
-    CapOp, EventValue, OP_CLOCK_MONO_NOW, OP_CLOCK_WALL_NOW, OP_ENTROPY_READ, OP_ENV_ARG,
-    OP_ENV_ARGS_COUNT, OP_ENV_GETENV, OP_FS_APPEND_FILE, OP_FS_FILE_EXISTS, OP_FS_READ_FILE,
-    OP_FS_READ_FILE_BYTES, OP_FS_REMOVE_FILE, OP_FS_WRITE_BYTES, OP_FS_WRITE_FILE, OP_NET_ACCEPT,
-    OP_NET_CLOSE, OP_NET_CONNECT, OP_NET_LISTEN, OP_NET_LOCAL_ADDR, OP_NET_PEER_ADDR, OP_NET_POLL,
-    OP_NET_RECV, OP_NET_SEND, OP_PROCESS_SYSTEM,
+    sha256_hex, CapEvent, CapOp, EventValue, OP_CLOCK_MONO_NOW, OP_CLOCK_WALL_NOW, OP_ENTROPY_READ,
+    OP_ENV_ARG, OP_ENV_ARGS_COUNT, OP_ENV_GETENV, OP_ENV_PROBE_ENABLED, OP_FS_APPEND_FILE,
+    OP_FS_FILE_EXISTS, OP_FS_READ_FILE, OP_FS_READ_FILE_BYTES, OP_FS_REMOVE_FILE,
+    OP_FS_WRITE_BYTES, OP_FS_WRITE_FILE, OP_NET_ACCEPT, OP_NET_CLOSE, OP_NET_CONNECT,
+    OP_NET_LISTEN, OP_NET_LOCAL_ADDR, OP_NET_PEER_ADDR, OP_NET_POLL, OP_NET_RECV, OP_NET_SEND,
+    OP_PROCESS_SYSTEM, OP_PROC_COLLECT, OP_PROC_COLLECT_PIPELINE, OP_STORE_GET, OP_STORE_HAS,
+    OP_STORE_PUT,
 };
 
 use super::Rv;
@@ -31,6 +36,8 @@ pub enum Obs {
     Bool(bool),
     Out,
     Net(String),
+    /// Request digest followed by a self-delimiting result frame.
+    Capability(String),
 }
 
 /// How the interpreter's capability I/O is governed for one run.
@@ -85,6 +92,8 @@ pub(super) enum ObsKind {
     // frame format (and the `Replay.pr` agreement) unchanged while still
     // round-tripping arbitrary bytes.
     Bytes,
+    Unit,
+    FileResult,
 }
 
 // Lowercase hex, one frame's worth of bytes. Must stay byte-identical to
@@ -120,6 +129,12 @@ fn hex_decode_bytes(s: &str) -> Result<Vec<u8>, String> {
 // Log a real read's result as the matching observation frame.
 pub(super) fn obs_of_rv(kind: ObsKind, v: &Rv) -> Result<Obs, String> {
     match (kind, v) {
+        (ObsKind::Unit, Rv::Unit) => Ok(Obs::Out),
+        (ObsKind::FileResult, Rv::Data(ctor, fields)) => match (ctor.as_str(), &fields[..]) {
+            ("Ok", [Rv::Unit]) => Ok(Obs::Out),
+            ("Err", [Rv::Str(error)]) => Ok(Obs::Str(error.clone())),
+            _ => Err("invalid file operation result".into()),
+        },
         (ObsKind::Int, Rv::Int(n)) => Ok(Obs::Int(*n)),
         (ObsKind::Str, Rv::Str(s)) => Ok(Obs::Str(s.clone())),
         (ObsKind::Bool, Rv::Bool(b)) => Ok(Obs::Bool(*b)),
@@ -162,6 +177,7 @@ pub(super) const fn obs_label(frame: &Obs) -> &'static str {
         Obs::Str(_) => "a string read",
         Obs::Bool(_) => "a boolean read",
         Obs::Out => "an output",
+        Obs::Capability(_) => "a capability observation",
         Obs::Net(_) => "a network observation",
     }
 }
@@ -170,6 +186,11 @@ pub(super) const fn obs_label(frame: &Obs) -> &'static str {
 // for at this point in the trace.
 pub(super) fn rv_of_obs(kind: ObsKind, frame: &Obs) -> Result<Rv, FrameError> {
     match (kind, frame) {
+        (ObsKind::Unit, Obs::Out) => Ok(Rv::Unit),
+        (ObsKind::FileResult, Obs::Out) => Ok(Rv::Data("Ok".into(), vec![Rv::Unit].into())),
+        (ObsKind::FileResult, Obs::Str(error)) => {
+            Ok(Rv::Data("Err".into(), vec![Rv::Str(error.clone())].into()))
+        }
         (ObsKind::Int, Obs::Int(n)) => Ok(Rv::Int(*n)),
         (ObsKind::Str, Obs::Str(s)) => Ok(Rv::Str(s.clone())),
         (ObsKind::Bool, Obs::Bool(b)) => Ok(Rv::Bool(*b)),
@@ -186,6 +207,10 @@ pub(super) fn rv_of_obs(kind: ObsKind, frame: &Obs) -> Result<Rv, FrameError> {
 // site records the frame and the provenance event from one lookup.
 pub(super) const fn capability_obs(b: Builtin) -> Option<(ObsKind, CapOp)> {
     match b {
+        Builtin::WriteFile => Some((ObsKind::FileResult, OP_FS_WRITE_FILE)),
+        Builtin::WriteBytesFile => Some((ObsKind::FileResult, OP_FS_WRITE_BYTES)),
+        Builtin::AppendFile => Some((ObsKind::FileResult, OP_FS_APPEND_FILE)),
+        Builtin::RemoveFile => Some((ObsKind::Unit, OP_FS_REMOVE_FILE)),
         Builtin::ReadFile => Some((ObsKind::Str, OP_FS_READ_FILE)),
         Builtin::Getenv => Some((ObsKind::Str, OP_ENV_GETENV)),
         Builtin::Arg => Some((ObsKind::Str, OP_ENV_ARG)),
@@ -196,7 +221,10 @@ pub(super) const fn capability_obs(b: Builtin) -> Option<(ObsKind, CapOp)> {
         // that the program branches on, so it takes a tape frame like any other:
         // an unrecorded read would make a replayed run depend on the environment
         // it replays in rather than on the trace.
-        Builtin::ProbeEnabled => Some((ObsKind::Bool, OP_ENV_GETENV)),
+        Builtin::ProbeEnabled => Some((ObsKind::Bool, OP_ENV_PROBE_ENABLED)),
+        Builtin::StoreGet => Some((ObsKind::Str, OP_STORE_GET)),
+        Builtin::StoreHas => Some((ObsKind::Bool, OP_STORE_HAS)),
+        Builtin::StorePut => Some((ObsKind::Unit, OP_STORE_PUT)),
         Builtin::WallNow => Some((ObsKind::Int, OP_CLOCK_WALL_NOW)),
         Builtin::MonoNow => Some((ObsKind::Int, OP_CLOCK_MONO_NOW)),
         Builtin::Entropy => Some((ObsKind::Int, OP_ENTROPY_READ)),
@@ -205,22 +233,6 @@ pub(super) const fn capability_obs(b: Builtin) -> Option<(ObsKind, CapOp)> {
     }
 }
 
-// The provenance operation label a file-mutating `StrBuiltin` emits, or `None` for
-// a builtin that mutates nothing. A write is an output observation, not a world
-// read: it performs its effect and, when event capture is armed, records the path
-// and content it committed. It is never a `.replay` tape frame, so the trace format
-// and replay semantics are untouched.
-pub(super) const fn write_obs(b: Builtin) -> Option<CapOp> {
-    match b {
-        Builtin::WriteFile => Some(OP_FS_WRITE_FILE),
-        Builtin::WriteBytesFile => Some(OP_FS_WRITE_BYTES),
-        Builtin::AppendFile => Some(OP_FS_APPEND_FILE),
-        Builtin::RemoveFile => Some(OP_FS_REMOVE_FILE),
-        _ => None,
-    }
-}
-
-// Network frames use the same operation identities as provenance.
 pub(super) const fn net_obs(b: Builtin) -> Option<CapOp> {
     match b {
         Builtin::NetListen => Some(OP_NET_LISTEN),
@@ -269,4 +281,95 @@ pub(super) fn event_value_of_rv(v: &Rv) -> EventValue {
 // The protocol values for a capability's argument list.
 pub(super) fn event_args(vals: &[Rv]) -> Vec<EventValue> {
     vals.iter().map(event_value_of_rv).collect()
+}
+
+// Reuse the canonical typed argument encoding. The result stays separate
+// so replay can check the request before consuming its recorded answer.
+pub(super) fn request_key(op: CapOp, args: &[EventValue]) -> String {
+    CapEvent {
+        op,
+        args: args.to_vec(),
+        result: EventValue::Unit,
+    }
+    .event_hash()
+}
+
+pub(super) fn bind_request(key: &str, result: &Obs) -> Obs {
+    Obs::Capability(format!("{key}\n{}", trace::encode(slice::from_ref(result))))
+}
+
+impl Obs {
+    pub(crate) fn bound_result(&self) -> Option<(&str, Self)> {
+        let Self::Capability(payload) = self else {
+            return None;
+        };
+        let (key, encoded) = payload.split_once('\n')?;
+        let mut frames = trace::decode(encoded).ok()?;
+        let result = frames.pop()?;
+        if !frames.is_empty() || matches!(result, Self::Capability(_) | Self::Net(_)) {
+            return None;
+        }
+        Some((key, result))
+    }
+}
+
+pub(super) fn command_mismatch(index: usize) -> String {
+    format!("replay: trace does not match program at event {index}: expected a different command")
+}
+
+pub(super) fn answer(index: usize, op: CapOp, key: &str, frame: &Obs) -> Result<Obs, String> {
+    let mismatch = |got: &Obs| FrameError::Kind.explain(index, op.label(), got);
+    let (recorded, result) = frame.bound_result().ok_or_else(|| mismatch(frame))?;
+    if recorded != key {
+        if matches!(op, OP_PROC_COLLECT | OP_PROC_COLLECT_PIPELINE) {
+            return Err(command_mismatch(index));
+        }
+        return Err(format!("{} with a different request", mismatch(&result)));
+    }
+    Ok(result)
+}
+
+// Successful writes carry the committed file digest. Errors carry the
+// language-level error text and do not assert that any file was committed.
+pub(super) fn pack_write(
+    op: CapOp,
+    args: &[EventValue],
+    result: Obs,
+) -> Result<(Obs, Option<String>), String> {
+    if !matches!(op, OP_FS_WRITE_FILE | OP_FS_WRITE_BYTES | OP_FS_APPEND_FILE) {
+        return Ok((result, None));
+    }
+    let outcome = match result {
+        Obs::Out => {
+            let [EventValue::Str(path), content] = args else {
+                return Err("invalid file write arguments".into());
+            };
+            Ok(if op == OP_FS_APPEND_FILE {
+                sha256_hex(
+                    &fs::read(path).map_err(|e| format!("observe committed file {path:?}: {e}"))?,
+                )
+            } else {
+                content.content_digest()
+            })
+        }
+        Obs::Str(error) => Err(error),
+        _ => return Err("invalid file write result".into()),
+    };
+    let payload = serde_json::to_string(&outcome).map_err(|e| e.to_string())?;
+    Ok((Obs::Str(payload), outcome.ok()))
+}
+
+pub(super) fn unpack_write(op: CapOp, result: Obs) -> Result<(Obs, Option<String>), String> {
+    if !matches!(op, OP_FS_WRITE_FILE | OP_FS_WRITE_BYTES | OP_FS_APPEND_FILE) {
+        return Ok((result, None));
+    }
+    let Obs::Str(payload) = result else {
+        return Err("invalid file write frame".into());
+    };
+    let outcome: Result<String, String> =
+        serde_json::from_str(&payload).map_err(|e| e.to_string())?;
+    Ok(match outcome {
+        Ok(digest) => (Obs::Out, Some(digest)),
+        Err(error) => (Obs::Str(error), None),
+    })
 }

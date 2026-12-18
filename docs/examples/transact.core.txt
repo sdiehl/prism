@@ -23,24 +23,24 @@ fn attempt(spend) =
       return r@ =>
         return r@
   with
-    get@balance@0(u@, k@) =>
-      thunk { \s@.
-        return s@ to t@53
-        return s@ to t@54
-        return k@ to t@55
+    get@balance@0(%local1, %local2) =>
+      thunk { \%local3.
+        return %local3 to t@53
+        return %local3 to t@54
+        return %local2 to t@55
         (force t@55)(t@54) to t@56
         (force t@56)(t@53)
       }
-    set@balance@0(v@, k@) =>
-      thunk { \s@.
+    set@balance@0(v@, %local4) =>
+      thunk { \%local5.
         return v@ to t@57
         return () to t@58
-        return k@ to t@59
+        return %local4 to t@59
         (force t@59)(t@58) to t@60
         (force t@60)(t@57)
       }
-    return r@ =>
-      return thunk { \s@. return r@ }
+    return %local0 =>
+      return thunk { \s@. return %local0 }
   to run@0
   return 100 to t@61
   return run@0 to t@62

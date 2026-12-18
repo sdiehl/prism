@@ -1,0 +1,16 @@
+effect Tick
+  tick() : Int
+
+fn inner() : Int ! {Tick} = tick()
+
+fn outer() : Int ! {Tick} =
+  handle mask<Tick>(inner()) with
+    tick() resume k => k(100)
+    return r => r
+
+fn main() =
+  let r =
+    handle outer() with
+      tick() resume k => k(1)
+      return r => r
+  println(r)

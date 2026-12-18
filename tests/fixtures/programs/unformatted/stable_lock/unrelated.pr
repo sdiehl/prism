@@ -1,0 +1,15 @@
+
+import Wire (..)
+
+stable Save {
+  V1 = { hero: String, depth: Int },
+  V2 = { ..V1, fog: Int = 30 },
+  V3 = { ..V2, mist: Int = 7 },
+  migrations {
+    V1 -> V2 = auto
+    V2 -> V3 = auto
+    V1 -> V3 = auto
+  }
+}
+
+fn main() = println("ok")

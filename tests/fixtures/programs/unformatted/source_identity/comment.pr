@@ -1,0 +1,5 @@
+-- base program
+-- an extra explanatory comment
+fn double(x : Int) : Int = x * 2
+fn triple(x : Int) : Int =   x * 3
+fn main() : Int = double(10) + triple(10)

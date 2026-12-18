@@ -1,0 +1,5 @@
+fn main() =
+  println("name?")
+  let who = read_line()
+  println("hi {who}")
+  println("n={mod(rand(), 100)}")

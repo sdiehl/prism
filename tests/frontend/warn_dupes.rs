@@ -8,7 +8,6 @@
 
 use std::path::Path;
 
-use indoc::indoc;
 use prism::{check_validated_on_in, default_roots, with_prelude, Config, Error, WarnDupes};
 
 // Type-check `src` under the two independent severities, returning its warning
@@ -42,14 +41,11 @@ fn check_default(src: &str) -> Result<Vec<String>, Error> {
 }
 
 // Two structurally identical user functions share one behavior hash.
-const CLONES: &str = indoc! {"
-    fn dupeAlpha(x: Int) = x + 1
-    fn dupeBeta(x: Int) = x + 1
-    fn main() = dupeAlpha(0) + dupeBeta(0)
-"};
+const CLONES: &str = include_str!("../fixtures/programs/unformatted/warn_dupes/clones.pr");
 
 // A verbatim reimplementation of the prelude's `id`.
-const STDLIB_DUPE: &str = "fn myIdentity(x) = x\nfn main() = myIdentity(0)\n";
+const STDLIB_DUPE: &str =
+    include_str!("../fixtures/programs/unformatted/warn_dupes/stdlib_dupe.pr");
 
 #[test]
 fn clone_group_is_reported_with_all_names() {

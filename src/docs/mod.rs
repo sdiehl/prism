@@ -331,7 +331,7 @@ pub fn stdlib_pages() -> Result<Generated, Error> {
 // General projects.
 // ---------------------------------------------------------------------------
 
-pub(crate) const PROJECT_BLURB: &str =
+pub const PROJECT_BLURB: &str =
     "API documentation generated from the project's source by `prism docs`. \
 Function and value signatures are the typechecker's inferred types; prose comes from `-- |` doc comments.";
 
@@ -377,7 +377,7 @@ pub fn project_pages(
 ///
 /// # Errors
 /// Fails if a module does not parse or type-check.
-pub(crate) fn project_pages_with_description(
+pub fn project_pages_with_description(
     modules: Vec<ModuleSource>,
     roots: &[Root],
     index_title: &str,

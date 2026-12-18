@@ -1,0 +1,27 @@
+effect S1
+  get1() : Int
+
+effect S2
+  get2() : Bool
+
+fn p1() : Int ! {S1} = get1()
+
+fn p2() : Bool ! {S2} = get2()
+
+fn run1() =
+  let f =
+    handle p1() with
+      get1() resume k => \(s) -> k(s)(s)
+      return r => \(_s) -> r
+  f(0)
+
+fn run2() =
+  let g =
+    handle p2() with
+      get2() resume k => \(s) -> k(s)(s)
+      return r => \(_s) -> r
+  g(true)
+
+fn main() =
+  println(show_int(run1()))
+  println(show_bool(run2()))

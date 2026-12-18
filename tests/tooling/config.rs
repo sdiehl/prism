@@ -111,8 +111,12 @@ fn config_rejects_bad_entries_before_execution_and_keeps_wire_independent() {
         "fn config() = 1",
         "fn config() = \\x -> x",
         "fn config() = []",
-        "import Wire (..)\ntype C = C(Int) deriving (Serialize)\nfn config() = C(1)",
-        "import Wire (..)\ntype C = C(Int) deriving (Stable)\nfn config() = C(1)",
+        r"import Wire (..)
+type C = C(Int) deriving (Serialize)
+fn config() = C(1)",
+        r"import Wire (..)
+type C = C(Int) deriving (Stable)
+fn config() = C(1)",
     ] {
         fs::write(&path, format!("{src}\n")).unwrap();
         rejected(path.to_str().unwrap(), &[], "ConfigProfileError");
@@ -131,10 +135,24 @@ fn config_project_identity_follows_semantics_and_checks_lock() {
     let entry = dir.join("src/main.pr");
     let helper = dir.join("src/Defaults.pr");
     let path = entry.to_str().unwrap();
-    fs::write(&entry,"import Wire (..)\nimport Defaults\ntype C = C(Int) deriving (Serialize, Stable)\nfn config() = C(Defaults.port())\n").unwrap();
+    fs::write(
+        &entry,
+        r"import Wire (..)
+import Defaults
+type C = C(Int) deriving (Serialize, Stable)
+fn config() = C(Defaults.port())
+",
+    )
+    .unwrap();
     fs::write(&helper, "pub fn port() = 42\n").unwrap();
     let (frame, one) = eval(path, &[]);
-    fs::write(&helper, "-- same value\npub fn port() =   42\n").unwrap();
+    fs::write(
+        &helper,
+        r"-- same value
+pub fn port() =   42
+",
+    )
+    .unwrap();
     let (same, two) = eval(dir.path().to_str().unwrap(), &[]);
     assert_eq!(same, frame);
     assert_eq!(one["recipe"], two["recipe"]);
@@ -151,7 +169,10 @@ fn config_totality_is_advisory_and_shape_is_part_of_the_frame() {
     let dir = TempDir::new("config", "identity");
     let path = dir.join("service.pr");
     let file = path.to_str().unwrap();
-    let source = "import Wire (..)\ntype C = C { a: Int } deriving (Serialize, Stable)\nfn config() = C { a = 1 }\n";
+    let source = r"import Wire (..)
+type C = C { a: Int } deriving (Serialize, Stable)
+fn config() = C { a = 1 }
+";
     fs::write(&path, source).unwrap();
     let (original, one) = eval(file, &[]);
     fs::write(&path, source.replace("fn config", "total fn config")).unwrap();
@@ -170,7 +191,15 @@ fn config_totality_is_advisory_and_shape_is_part_of_the_frame() {
 fn config_rejects_a_forwarded_open_row() {
     let dir = TempDir::new("config", "open");
     let path = dir.join("open.pr");
-    fs::write(&path, "fn forward(f : () -> Int ! {| e}) : () -> Int ! {| e} =\n  let _ = f()\n  f\nfn config() = forward(\\() -> 42)\n").unwrap();
+    fs::write(
+        &path,
+        r"fn forward(f : () -> Int ! {| e}) : () -> Int ! {| e} =
+  let _ = f()
+  f
+fn config() = forward(\() -> 42)
+",
+    )
+    .unwrap();
     let failure = rejected(path.to_str().unwrap(), &[], "ConfigProfileError");
     assert!(failure["message"]
         .as_str()

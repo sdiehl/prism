@@ -1,0 +1,9 @@
+import Replay (..)
+
+fn main() =
+  let (r, t) = record(\(_u) -> rng_rand() + env_argc())
+  let r2 = replay(t, \(_u) -> rng_rand() + env_argc())
+  if r == r2 then
+    println("same")
+  else
+    println("different")

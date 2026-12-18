@@ -1,0 +1,9 @@
+effect Boom
+  boom(Int) : Int
+fn apply(f : (Int) -> Int ! {Boom}, x : Int) : Int ! {Boom} = f(x)
+fn risky(x) =
+  if x == 0 then boom(1) else x
+fn main() =
+  handle apply(risky, 0) with
+    boom(v) resume k => 0 - v
+    return r => r

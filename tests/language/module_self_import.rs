@@ -31,7 +31,9 @@ fn self_named_file_falls_through_to_the_stdlib_module() {
     write(
         &dir,
         "Quickcheck.pr",
-        "import Quickcheck\npub fn fixture_only() : Int = 1\n",
+        r"import Quickcheck
+pub fn fixture_only() : Int = 1
+",
     );
     let e = check_err(
         &dir,
@@ -46,7 +48,13 @@ fn genuine_self_import_names_the_collision() {
     // directly rather than loading the self-copy and emitting a cascade of
     // unknown-type / unbound-value errors pointing at <prelude>.
     let dir = TempDir::new("self-import", "genuine");
-    write(&dir, "Widget.pr", "import Widget\nfn helper() : Int = 0\n");
+    write(
+        &dir,
+        "Widget.pr",
+        r"import Widget
+fn helper() : Int = 0
+",
+    );
     let e = check_err(&dir, "import Widget\nfn main() = print(0)");
     assert!(e.contains("imports itself"), "{e}");
     assert!(e.contains("Widget"), "{e}");

@@ -55,58 +55,13 @@ const OWN: Rel = &[("c", &["D"]), ("f", &["A"]), ("g", &["B"]), ("h", &["C"])];
 
 // The document the worked consumer runs over: mutual recursion, a shared leaf,
 // and a component no entry point reaches.
-const FLOW_SOURCE: &str = r"fn main() = println(show(flow_entry(3)))
-
-fn flow_entry(n : Int) : Int = flow_even(n) + flow_shared(n)
-
-fn flow_even(n : Int) : Int = if n <= 0 then 0 else flow_odd(n - 1)
-
-fn flow_odd(n : Int) : Int = if n <= 0 then 1 else flow_even(n - 1) + flow_shared(n)
-
-fn flow_shared(n : Int) : Int = n * 2
-
-fn flow_orphan(n : Int) : Int = flow_shared(n) + flow_lonely(n)
-
-fn flow_lonely(n : Int) : Int = n + 1
-";
+const FLOW_SOURCE: &str = include_str!("../fixtures/programs/unformatted/fixpoint/flow_source.pr");
 
 // Decode the document, then print the call graph, the transitive reach, the
 // live set from `main`, the dead set, and the recursive functions: one line per
 // answer, each a tag then ascending names.
-const FLOW_HARNESS: &str = r#"import Data.List (map)
-
-import Data.Map (map_to_list)
-
-import Data.Set (set_to_list)
-
-import Syntax.Codec (..)
-
-import Syntax.Flow (..)
-
-import Syntax.Resolved (..)
-
-fn main() =
-  match decode_resolved(read_file(arg(0))) of
-    Err(e) => println("decode error: {codec_error_message(e)}")
-    Ok(d) => default(\() -> print_flow(d), ())
-
-fn print_rows(tag : String, rows : List((String, List(String)))) : Unit ! {IO} =
-  match rows of
-    Nil => ()
-    Cons(p, rest) =>
-      println(str_join(" ", Cons(tag, Cons(fst(p), snd(p)))))
-      print_rows(tag, rest)
-
-fn print_flow(d : ResolvedDoc) =
-  print_rows("calls", map_to_list(fl_calls(d)))
-  print_rows(
-      "reaches",
-      map(\(p) -> (fst(p), set_to_list(snd(p))), map_to_list(fl_transitive(d))),
-    )
-  println(str_join(" ", Cons("live", set_to_list(fl_live(d, ["main"])))))
-  println(str_join(" ", Cons("dead", fl_dead(d, ["main"]))))
-  println(str_join(" ", Cons("recursive", fl_recursive(d))))
-"#;
+const FLOW_HARNESS: &str =
+    include_str!("../fixtures/programs/unformatted/fixpoint/flow_harness.pr");
 
 const ARTIFACT: DumpPhase = DumpPhase::ResolvedSyntax;
 // The tag the harness prints the transitive reach under.
@@ -203,22 +158,7 @@ fn prism_lists(rel: Rel) -> String {
 // worklist, printed in the shared line format.
 fn prism_solution(own: Rel, calls: Rel) -> String {
     let src = format!(
-        r#"import Data.Fixpoint (..)
-
-fn own() = map_from_list([{own}])
-
-fn calls() = map_from_list([{calls}])
-
-fn print_rows(rows) =
-  match rows of
-    Nil => ()
-    Cons(p, rest) =>
-      println(str_join(" ", Cons(fst(p), set_to_list(snd(p)))))
-      print_rows(rest)
-
-fn main() =
-  default(\() -> print_rows(map_to_list(fix_propagate(own(), calls()))), ())
-"#,
+        include_str!("../fixtures/programs/unformatted/templates/fixpoint_solution.pr.in"),
         own = prism_sets(own),
         calls = prism_lists(calls),
     );
@@ -254,38 +194,9 @@ fn fixpoint_solution_is_independent_of_input_order() {
 // each instance, up to the equivalence the order induces.
 #[test]
 fn semilattice_laws_hold_on_every_instance() {
-    let src = r#"import Data.Fixpoint (..)
-
-import Data.Lattice (..)
-
-fn holds(x : a, y : a, z : a) : Bool given Semilattice(a) =
-  lat_equiv(lat_join(x, lat_join(y, z)), lat_join(lat_join(x, y), z))
-    && lat_equiv(lat_join(x, y), lat_join(y, x))
-    && lat_equiv(lat_join(x, x), x)
-    && lat_equiv(lat_join(lat_bottom(), x), x)
-    && (lat_leq(x, y) == lat_equiv(lat_join(x, y), y))
-
-fn laws(xs : List(a)) : Bool given Semilattice(a) =
-  all(\(x) -> all(\(y) -> all(\(z) -> holds(x, y, z), xs), xs), xs)
-
-fn sets() =
-  [map_empty, set_from_list([1]), set_from_list([2]), set_from_list([1, 2])]
-
-fn nested() =
-  [
-      map_empty,
-      map_from_list([("a", set_from_list([1]))]),
-      map_from_list([("a", set_from_list([2])), ("b", map_empty)]),
-    ]
-
-fn main() =
-  println("unit {show(laws([()]))}")
-  println("bool {show(laws([false, true]))}")
-  println("option {show(laws([None, Some(false), Some(true)]))}")
-  println("pair {show(laws([(false, false), (false, true), (true, true)]))}")
-  println("map {show(laws(sets()))}")
-  println("nested {show(laws(nested()))}")
-"#;
+    let src = include_str!(
+        "../fixtures/programs/unformatted/fixpoint/semilattice_laws_hold_on_every_instance.pr"
+    );
     assert_eq!(
         out(src),
         "unit true\nbool true\noption true\npair true\nmap true\nnested true\n"
@@ -297,16 +208,7 @@ fn main() =
 // ascending chain. It fails rather than returning the assignment it had reached.
 #[test]
 fn fixpoint_budget_refuses_an_unbounded_transfer() {
-    let src = r#"import Data.Fixpoint (..)
-
-fn grow(key : String, cur : Map(String, Map(Int, Unit))) : Map(Int, Unit) =
-  map_insert(map_size(fix_at(cur, key)), (), fix_at(cur, key))
-
-fn main() =
-  let seed = map_from_list([("x", map_empty)])
-  let uses = map_from_list([("x", ["x"])])
-  println(show(optional(\() -> map_size(fix_at(fix_least(seed, uses, grow), "x")))))
-"#;
+    let src = include_str!("../fixtures/programs/unformatted/fixpoint/fixpoint_budget_refuses_an_unbounded_transfer.pr");
     assert_eq!(out(src), "None\n");
 }
 

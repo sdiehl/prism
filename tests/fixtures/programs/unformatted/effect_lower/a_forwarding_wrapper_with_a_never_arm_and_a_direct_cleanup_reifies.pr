@@ -1,0 +1,40 @@
+effect Async
+  yield() : Unit
+  never stop() : b
+
+type Cmd(a, e : Row) = Done(a) | Stopped | Yielded(() -> Cmd(a, e) ! {e})
+
+fn step(t : () -> a ! {Async, IO}) : Cmd(a, {IO}) ! {IO} =
+  handle t() with
+    yield() resume k => Yielded(\() -> k(()))
+    never stop() => Stopped
+    return r => Done(r)
+
+fn on_stop(cleanup : () -> Unit ! {| e}, body : () -> a ! {Async | e}) : a ! {Async | e} =
+  handle body() with
+    yield() resume k => k(yield())
+    never stop() =>
+      cleanup()
+      stop()
+    return r => r
+
+fn run_all(ks : List(() -> Cmd(Int, {IO}) ! {IO})) : Int ! {IO} =
+  match ks of
+    Nil => 0
+    Cons(k, rest) =>
+      match k() of
+        Done(r) => r + run_all(rest)
+        Stopped => run_all(rest)
+        Yielded(k2) => run_all(append(rest, [k2]))
+
+fn tick(n : Int) : Int ! {Async, IO} =
+  if n > 0 then
+    println(n)
+    yield()
+    n + tick(n - 1)
+  else
+    stop()
+
+fn main() =
+  let total = run_all([\() -> step(\() -> on_stop(\() -> println("cleanup"), \() -> tick(2)))])
+  println(total)

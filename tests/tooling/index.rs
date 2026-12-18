@@ -22,33 +22,20 @@ license = "MIT"
 [bin]
 entry = "src/main.pr"
 "#;
-const MAIN: &str = "\
-import Parser
+const MAIN: &str = r#"import Parser
 
-fn main() = println(show(Parser.parse(\"7\")))
-";
-const PARSER: &str = "\
--- | Parsing helpers.
-
--- | Not exported: only `parse` and the inline test reach it.
-fn normalize(n : Int) : Int = n + 1
-
--- | The module's one public entry point.
-pub fn parse(s : String) : Int = normalize(1)
-
-test fn parse_normalizes() =
-  if parse(\"x\") == 2 then () else fail()
-";
+fn main() = println(show(Parser.parse("7")))
+"#;
+const PARSER: &str = include_str!("../fixtures/programs/unformatted/index/parser.pr");
 // A module nothing in the entry's import closure reaches: the shape of a library
 // package's own surface, which is most of what a reviewer reads.
-const LIBRARY: &str = "\
-pub type Doc = Empty | Text(String)
+const LIBRARY: &str = r#"pub type Doc = Empty | Text(String)
 
 pub fn render(d : Doc) : String =
   match d of
-    Empty => \"\"
+    Empty => ""
     Text(s) => s
-";
+"#;
 
 fn run(args: &[&str]) -> Output {
     prism().args(args).output().unwrap()
@@ -314,7 +301,14 @@ fn stdlib_index_addresses_match_the_committed_reference_badges() {
 fn one_analysis_matches_the_three_passes() {
     use prism::{analyze, check_validated_on_in, dump_on, Config, DumpPhase, TypeSpans};
     let src = prism::with_prelude(
-        "import Data.List (map)\n\nfn twice(x : Int) : Int =\n  let unused = 1\n  x * 2\n\nfn main() : Unit = println(show_int(length(map(twice, [1, 2]))))\n",
+        r"import Data.List (map)
+
+fn twice(x : Int) : Int =
+  let unused = 1
+  x * 2
+
+fn main() : Unit = println(show_int(length(map(twice, [1, 2]))))
+",
     );
     let roots = prism::default_roots(Path::new("."));
     let cfg = Config::default();

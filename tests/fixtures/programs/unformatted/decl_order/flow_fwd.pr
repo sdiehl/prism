@@ -1,0 +1,6 @@
+fn f(x) = g(x)
+
+fn g(y) =
+  match y of
+    Nil => 0
+    Cons(_, rest) => f(rest)

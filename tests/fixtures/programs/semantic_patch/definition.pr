@@ -1,0 +1,3 @@
+fn patch_leaf(x : Int) : Int = x + 1
+
+fn main() = println(patch_leaf(4))

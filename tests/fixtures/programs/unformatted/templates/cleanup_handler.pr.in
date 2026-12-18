@@ -1,0 +1,12 @@
+  let last = {op}({arg})
+  println(last)
+  {sum}
+
+fn main() =
+  let result =
+    handle work() with
+      prompt(i) resume k => k(i + {SHIFT})
+      stop(i) resume _k => i
+      return r => r * {RETURN_FACTOR}
+      finally => println({CLEANUP})
+  println(result)

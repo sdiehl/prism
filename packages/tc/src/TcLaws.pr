@@ -42,19 +42,24 @@ fn gen_vty_at(depth : Int) : Gen(VTy) =
   if depth <= 0 then
     gen_leaf()
   else
+    -- Share the generator, never its draws. Every arm uses the same depth.
+    let child = gen_vty_at(depth - 1)
     gen_choose(gen_leaf(), [
-        gen_map(\(t) -> VCon("T", [t]), gen_vty_at(depth - 1)),
-        gen_map2(
-            \(a, b) -> VTuple([a, b]),
-            gen_vty_at(depth - 1),
-            gen_vty_at(depth - 1),
-          ),
-        gen_map2(
-            \(t, r) -> v_fun([t], c_ret(t, r)),
-            gen_vty_at(depth - 1),
-            gen_row_shallow(),
-          ),
+        gen_map(\(t) -> VCon("T", [t]), child),
+        gen_map2(\(a, b) -> VTuple([a, b]), child, child),
+        gen_map2(\(t, r) -> v_fun([t], c_ret(t, r)), child, gen_row_shallow()),
       ])
+
+test fn application_solves_the_head_and_argument() =
+  match run_tc(\() -> solve_application()) of
+    Ok(pair) => expect_equal((VCon("List", []), VInt), pair)
+    Err(_) => fail()
+
+fn solve_application() : (VTy, VTy) ! {Solve(Sol), TcFail} =
+  let h = fresh_ty_meta()
+  let t = fresh_ty_meta()
+  unify_v(VApp(h, [t]), VCon("List", [VInt]))
+  (zonk_v(h), zonk_v(t))
 
 fn gen_leaf() : Gen(VTy) =
   match ty_names() of

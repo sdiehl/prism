@@ -1,0 +1,2 @@
+fn myIdentity(x) = x
+fn main() = myIdentity(0)

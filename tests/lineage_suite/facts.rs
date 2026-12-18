@@ -168,7 +168,14 @@ fn module_cutoff_is_explained_from_previous_and_current_graphs() {
     let store_path = tmp.join("store");
     let main = tmp.join("main.pr");
     let greet = tmp.join("Greet.pr");
-    fs::write(&main, "import Greet\n\nfn main() : Int = Greet.greet(41)\n").unwrap();
+    fs::write(
+        &main,
+        r"import Greet
+
+fn main() : Int = Greet.greet(41)
+",
+    )
+    .unwrap();
     fs::write(&greet, "pub fn greet(x : Int) : Int = x + 1\n").unwrap();
 
     let first = success_stdout(&why_recompiled(&main, &store_path));
@@ -216,7 +223,11 @@ fn offline_explanation_survives_source_deletion() {
     let tmp = TempDir::new("facts", "offline");
     let store_path = tmp.join("store");
     let main = tmp.join("main.pr");
-    fs::write(&main, "fn main() : Int = 42\n").unwrap();
+    fs::write(
+        &main,
+        include_str!("../fixtures/programs/shared/main_answer.pr"),
+    )
+    .unwrap();
 
     success_stdout(&why_recompiled(&main, &store_path));
     let warm = success_stdout(&why_recompiled(&main, &store_path));
@@ -235,7 +246,11 @@ fn malformed_and_version_mismatched_ledgers_are_rejected() {
     let tmp = TempDir::new("facts", "malformed");
     let store_path = tmp.join("store");
     let main = tmp.join("main.pr");
-    fs::write(&main, "fn main() : Int = 42\n").unwrap();
+    fs::write(
+        &main,
+        include_str!("../fixtures/programs/shared/main_answer.pr"),
+    )
+    .unwrap();
     success_stdout(&why_recompiled(&main, &store_path));
 
     let store = Store::open_or_create(&store_path).unwrap();

@@ -125,8 +125,9 @@ fn path_update_modify_restores_tilde() {
 fn path_update_prism_restores() {
     // The `?Ctor` prism step survives formatting, with its field tail and mixed
     // with `each`, and the form is idempotent.
-    let src =
-        "fn f(s, xs) =\n  ({ s | ?Circle.radius ~ double }, { xs | each.?Square.side = 0 })\n";
+    let src = r"fn f(s, xs) =
+  ({ s | ?Circle.radius ~ double }, { xs | each.?Square.side = 0 })
+";
     let out = prism::format(src).expect("input must parse");
     assert!(out.contains("?Circle.radius"), "prism step lost: {out:?}");
     assert!(
@@ -140,7 +141,9 @@ fn path_update_prism_restores() {
 fn read_path_restores() {
     // The `s.[ path ]` read form survives formatting across the step vocabulary,
     // and the form is idempotent.
-    let src = "fn f(ps, s) =\n  (ps.[(each where alive).hp], s.[each.?Circle.radius])\n";
+    let src = r"fn f(ps, s) =
+  (ps.[(each where alive).hp], s.[each.?Circle.radius])
+";
     let out = prism::format(src).expect("input must parse");
     assert!(
         out.contains(".[(each where alive).hp]"),
@@ -157,7 +160,9 @@ fn read_path_restores() {
 fn path_update_where_restores() {
     // The `(each where p)` filter survives formatting, on its own and composed
     // deep in a path, and the form is idempotent.
-    let src = "fn f(ps, w) =\n  ({ ps | (each where alive).hp ~ heal }, { w | party.(each where alive).bag.each.count = 0 })\n";
+    let src = r"fn f(ps, w) =
+  ({ ps | (each where alive).hp ~ heal }, { w | party.(each where alive).bag.each.count = 0 })
+";
     let out = prism::format(src).expect("input must parse");
     assert!(
         out.contains("(each where alive)"),
@@ -174,7 +179,9 @@ fn path_update_where_restores() {
 fn path_update_index_restores() {
     // The `[i]` index step survives formatting: postfix with no dot, leading, and
     // composed with field and `each` steps, and the form is idempotent.
-    let src = "fn f(xs, w) =\n  ({ xs | [0].x = 1, [i].y ~ g }, { w | party[0].each.hp = 0 })\n";
+    let src = r"fn f(xs, w) =
+  ({ xs | [0].x = 1, [i].y ~ g }, { w | party[0].each.hp = 0 })
+";
     let out = prism::format(src).expect("input must parse");
     assert!(out.contains("[0].x"), "index step lost: {out:?}");
     assert!(out.contains("party[0].each.hp"), "index+each lost: {out:?}");

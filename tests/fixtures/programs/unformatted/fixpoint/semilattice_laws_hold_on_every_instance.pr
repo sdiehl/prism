@@ -1,0 +1,31 @@
+import Data.Fixpoint (..)
+
+import Data.Lattice (..)
+
+fn holds(x : a, y : a, z : a) : Bool given Semilattice(a) =
+  lat_equiv(lat_join(x, lat_join(y, z)), lat_join(lat_join(x, y), z))
+    && lat_equiv(lat_join(x, y), lat_join(y, x))
+    && lat_equiv(lat_join(x, x), x)
+    && lat_equiv(lat_join(lat_bottom(), x), x)
+    && (lat_leq(x, y) == lat_equiv(lat_join(x, y), y))
+
+fn laws(xs : List(a)) : Bool given Semilattice(a) =
+  all(\(x) -> all(\(y) -> all(\(z) -> holds(x, y, z), xs), xs), xs)
+
+fn sets() =
+  [map_empty, set_from_list([1]), set_from_list([2]), set_from_list([1, 2])]
+
+fn nested() =
+  [
+      map_empty,
+      map_from_list([("a", set_from_list([1]))]),
+      map_from_list([("a", set_from_list([2])), ("b", map_empty)]),
+    ]
+
+fn main() =
+  println("unit {show(laws([()]))}")
+  println("bool {show(laws([false, true]))}")
+  println("option {show(laws([None, Some(false), Some(true)]))}")
+  println("pair {show(laws([(false, false), (false, true), (true, true)]))}")
+  println("map {show(laws(sets()))}")
+  println("nested {show(laws(nested()))}")

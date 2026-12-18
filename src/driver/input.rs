@@ -131,7 +131,9 @@ mod tests {
     #[test]
     fn source_identity_is_worker_count_independent() {
         let roots = [Root::Embedded(crate::stdlib::STDLIB)];
-        let src = "import Data.List\nimport Data.Map\n";
+        let src = r"import Data.List
+import Data.Map
+";
         let sequential = source_inputs_digest(src, &roots, SEQUENTIAL_QUERY_THREADS).unwrap();
         let parallel = source_inputs_digest(src, &roots, PARALLEL_QUERY_THREADS).unwrap();
         assert_eq!(parallel, sequential);
@@ -141,7 +143,10 @@ mod tests {
     fn semantic_identity_ignores_trivia_but_not_tokens() {
         let roots = [Root::Embedded(crate::stdlib::STDLIB)];
         let base = "fn answer() : Int = 42\n";
-        let trivia = "\n-- comment\nfn answer () : Int = 42\n";
+        let trivia = r"
+-- comment
+fn answer () : Int = 42
+";
         let changed = "fn answer() : Int = 43\n";
         let digest = semantic_inputs_digest(base, &roots, SEQUENTIAL_QUERY_THREADS).unwrap();
         assert_eq!(
@@ -157,8 +162,14 @@ mod tests {
     #[test]
     fn a_quotation_puts_its_own_comments_in_the_identity() {
         let roots = [Root::Embedded(crate::stdlib::STDLIB)];
-        let base = "-- one\nfn answer() : Int = 42\nfn q() : String = reflect fn answer\n";
-        let recommented = "-- two\nfn answer() : Int = 42\nfn q() : String = reflect fn answer\n";
+        let base = r"-- one
+fn answer() : Int = 42
+fn q() : String = reflect fn answer
+";
+        let recommented = r"-- two
+fn answer() : Int = 42
+fn q() : String = reflect fn answer
+";
         assert_ne!(
             semantic_inputs_digest(recommented, &roots, SEQUENTIAL_QUERY_THREADS).unwrap(),
             semantic_inputs_digest(base, &roots, SEQUENTIAL_QUERY_THREADS).unwrap()

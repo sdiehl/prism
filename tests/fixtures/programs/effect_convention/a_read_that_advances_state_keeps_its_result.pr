@@ -1,0 +1,11 @@
+effect Tick
+  tick() : Int
+
+fn read() : Int ! {Tick} = tick()
+
+fn main() =
+  let f =
+    handle read() with
+      tick() resume k => \(s) -> k(s)(s + 1)
+      return r => \(_s) -> r
+  println(f(10))

@@ -1,0 +1,24 @@
+error A(Int)
+
+error B(Int)
+
+fn g(n) : Int ! {A} =
+  if n == 0 then
+    throw A(1)
+  else
+    n
+
+fn h(n) : Int ! {B} =
+  if n == 1 then
+    throw B(2)
+  else
+    n
+
+fn main() =
+  let r =
+    try
+      g(0) + h(1)
+    catch
+      A(x) => x + 10
+      B(y) => y + 20
+  println(r)

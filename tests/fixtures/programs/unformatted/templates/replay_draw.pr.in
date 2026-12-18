@@ -1,0 +1,24 @@
+import Replay (..)
+fn draw(total, stop, done, acc) =
+  if done > total then
+    acc
+  else
+    let r = rng_rand()
+    let acc2 = acc + r
+    if stop >= 0 && done >= stop then
+      error(2)
+    println("step {{done}}")
+    draw(total, stop, done + 1, acc2)
+fn flow(total, stop, u) =
+  let c = read_file("{cfg_path}")
+  println("cfg {{str_len(c)}}")
+  draw(total, stop, 1, 0)
+fn main() =
+  write_file("{cfg_path}", "abc")
+  let resuming = prim_file_exists("{log}") && str_len(prim_read_file("{log}")) > 0
+  if resuming then
+    durable("{log}", \(u) -> flow(3, 0 - 1, u))
+    ()
+  else
+    durable("{log}", \(u) -> flow(3, {stop}, u))
+    ()

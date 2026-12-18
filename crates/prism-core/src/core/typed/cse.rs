@@ -170,16 +170,15 @@ impl Cse {
 impl Rewrite for Cse {
     type Ctx = Avail;
 
-    fn scoped_comp<'a>(
+    fn scope_context<'a>(
         &mut self,
-        body: &TypedComp,
         avail: &Avail,
         binders: impl Iterator<Item = &'a TypedBinder>,
-    ) -> TypedComp {
-        self.comp(
-            body,
-            &narrow(avail, &binders.map(TypedBinder::name).collect::<Vec<_>>()),
-        )
+    ) -> Option<Self::Ctx> {
+        Some(narrow(
+            avail,
+            &binders.map(TypedBinder::name).collect::<Vec<_>>(),
+        ))
     }
 
     fn comp(&mut self, comp: &TypedComp, avail: &Avail) -> TypedComp {
@@ -199,7 +198,8 @@ impl Rewrite for Cse {
                             instantiation: Vec::new(),
                         },
                     ));
-                } else {
+                } else if !key_vars(&key).contains(&binder.name()) {
+                    // The key must denote the same operands in the body.
                     inner.insert(key, binder.name());
                 }
             }

@@ -33,7 +33,7 @@ struct DeclSeed {
     mu: u32,
     expected_row: EffRow,
     self_ty: Type,
-    signature_rows: BTreeSet<u32>,
+    signature_rows: BTreeMap<String, u32>,
 }
 
 // The scheme a sibling or self reference sees during SCC body inference: the
@@ -45,12 +45,19 @@ struct DeclSeed {
 // call is inferred pure and its declared row is lost between checking and typed
 // Core, producing a false "never performed" warning followed by E9996. Type
 // recursion stays polymorphic: the quantified type variables refresh per
-// instantiation; only the effect row is shared across the group.
-fn with_latent_row(scheme: Type, mu: u32) -> Type {
+// instantiation; the effect rows are shared across the group.
+fn recursive_scheme(scheme: Type, seed: &DeclSeed) -> Type {
     match scheme {
-        Type::Forall(v, b) => Type::Forall(v, Box::new(with_latent_row(*b, mu))),
-        Type::RowForall(v, b) => Type::RowForall(v, Box::new(with_latent_row(*b, mu))),
-        Type::Fun(ps, _, r) => Type::Fun(ps, EffRow::Exist(mu), r),
+        Type::Forall(v, b) => Type::Forall(v, Box::new(recursive_scheme(*b, seed))),
+        Type::RowForall(v, b) => {
+            // A signature row is flexible in the body. Recursive calls
+            // must see its solution, including any purity constraint.
+            let Some(id) = seed.signature_rows.get(v.as_str()) else {
+                return Type::RowForall(v, Box::new(recursive_scheme(*b, seed)));
+            };
+            recursive_scheme(b.subst_row_var(v, &EffRow::Exist(*id)), seed)
+        }
+        Type::Fun(ps, _, r) => Type::Fun(ps, EffRow::Exist(seed.mu), r),
         other => other,
     }
 }
@@ -322,7 +329,7 @@ impl Tc<'_> {
             // fully annotated function exposes its generalized annotation scheme
             // (a sibling call checks against it, supporting polymorphic recursion).
             let visible = annotation_scheme(d, self.data)
-                .map_or_else(|| seed.self_ty.clone(), |s| with_latent_row(s, seed.mu));
+                .map_or_else(|| seed.self_ty.clone(), |s| recursive_scheme(s, &seed));
             env.insert(Sym::from(&d.name), visible);
             seeds.push(seed);
         }
@@ -462,7 +469,7 @@ impl Tc<'_> {
             mu,
             expected_row,
             self_ty,
-            signature_rows: row_ex.into_values().collect(),
+            signature_rows: row_ex,
         })
     }
 
@@ -489,7 +496,7 @@ impl Tc<'_> {
             mu,
             expected_row: EffRow::Empty,
             self_ty: val,
-            signature_rows: BTreeSet::new(),
+            signature_rows: BTreeMap::new(),
         })
     }
 
@@ -535,7 +542,7 @@ impl Tc<'_> {
         }
         let self_entry = if d.constraints.is_empty() {
             annotation_scheme(d, self.data)
-                .map_or_else(|| seed.self_ty.clone(), |s| with_latent_row(s, seed.mu))
+                .map_or_else(|| seed.self_ty.clone(), |s| recursive_scheme(s, seed))
         } else {
             seed.self_ty.clone()
         };
@@ -551,7 +558,7 @@ impl Tc<'_> {
                 d.name.clone(),
                 seed.self_ty.clone(),
                 seed.cur.clone(),
-                seed.signature_rows.clone(),
+                seed.signature_rows.values().copied().collect(),
                 |tc| {
                     tc.check(&env2, &d.body, &seed.ret)?;
                     tc.settle_residuals()?;

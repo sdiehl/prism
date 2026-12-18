@@ -1,0 +1,6 @@
+fn oc_leaf(n : Int) : Int = n + 1
+fn oc_mid(n : Int) : Int = oc_leaf(n) * 2
+fn oc_top(n : Int) : Int =
+  let doubled = oc_mid(n)
+  doubled + oc_leaf(n)
+fn main() = println(oc_top(3))

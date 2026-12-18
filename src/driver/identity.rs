@@ -727,7 +727,8 @@ impl BuildIdentity {
 // (`Concurrent.Outcome` vs `Quickcheck.Outcome`); a bare import still
 // resolves and elaborates the module, and is harmless beside the prelude's
 // own glob imports.
-pub(crate) fn stdlib_driver_src() -> String {
+#[must_use]
+pub fn stdlib_driver_src() -> String {
     let imports = STDLIB.iter().fold(String::new(), |mut imports, (name, _)| {
         writeln!(imports, "import {name}").unwrap();
         imports
@@ -1092,9 +1093,10 @@ pub(crate) fn stdlib_typecheck_seed() -> Result<TypecheckSeed, Error> {
 ///
 /// Search consumes this interface view rather than the foundation environment,
 /// which also contains private helpers needed only while checking Std itself.
-/// Native-only: the CLI type-query commands are its only consumers.
+/// # Errors
+/// Returns the standard library's resolution or type error.
 #[cfg(feature = "native")]
-pub(crate) fn stdlib_value_schemes() -> Result<Vec<(String, String, Type)>, Error> {
+pub fn stdlib_value_schemes() -> Result<Vec<(String, String, Type)>, Error> {
     static CACHE: OnceLock<Vec<(String, String, Type)>> = OnceLock::new();
     if let Some(rows) = CACHE.get() {
         return Ok(rows.clone());

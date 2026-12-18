@@ -91,21 +91,15 @@ fn the_expected_domain_is_held_to_the_annotation_not_the_reverse() {
 
 // A wrapper whose type argument appears only under a function, so the argument
 // lambda's parameter type is reachable from the result and from nowhere else.
-const WRAP: &str = indoc! {"
-    type Wrap(s) = MkWrap((s) -> Int)
-
-    fn wrap(g) = MkWrap(g)
-
-    type Pt = Pt { x : Int, y : Int }
-"};
+const WRAP: &str = include_str!("../fixtures/programs/unformatted/param_annot/wrap.pr");
 
 // With the result declared, `s` is fixed before the lambda is looked at, and the
 // field access inside it has a record to resolve against.
 #[test]
 fn a_declared_result_solves_the_callee_before_its_arguments() {
     let src = format!(
-        "{WRAP}
-fn get_x() : Wrap(Pt) = wrap(\\(p) -> p.x)
+        r"{WRAP}
+fn get_x() : Wrap(Pt) = wrap(\(p) -> p.x)
 
 fn main() =
   match get_x() of
@@ -123,8 +117,8 @@ fn main() =
 #[test]
 fn with_no_expectation_the_argument_is_inferred_alone() {
     let err = check_err(&format!(
-        "{WRAP}
-fn get_x() = wrap(\\(p) -> p.x)
+        r"{WRAP}
+fn get_x() = wrap(\(p) -> p.x)
 
 fn main() = println(1)
 "

@@ -70,6 +70,7 @@ examples/leaderboard.pr	199103	4492
 examples/lens_derive.pr	121	2
 examples/lexer.pr	7548	42
 examples/life.pr	204330	3860
+examples/lu.pr	21315	143
 examples/map.pr	8273	127
 examples/mask.pr	150	6
 examples/max_segment_sum.pr	29295	369

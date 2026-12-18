@@ -1,0 +1,7 @@
+fn fill_for(size : Int, iters : Int) : Float =
+  var b := tbuf_new(size, 0.0)
+  for i in srange(0, iters) do
+    b := tbuf_set(b, i % size, tbuf_get(b, (i + 1) % size) + 1.0)
+  tbuf_get(b, 0)
+
+fn main() = println(fill_for(__N__, 300))

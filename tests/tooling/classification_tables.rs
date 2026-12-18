@@ -150,7 +150,12 @@ fn the_readers_find_a_table_and_stop_at_its_edge() {
         rust_table(rust),
         Table::from([("a".into(), 0), ("b".into(), 1)])
     );
-    let prism = "let c_a : Int = 0\n\nlet c_b : Int = 1\n\nlet elsewhere : Int = 9\n";
+    let prism = r"let c_a : Int = 0
+
+let c_b : Int = 1
+
+let elsewhere : Int = 9
+";
     assert_eq!(
         prism_table(prism, "c_"),
         Table::from([("a".into(), 0), ("b".into(), 1)])

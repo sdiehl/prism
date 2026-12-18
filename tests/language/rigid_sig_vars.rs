@@ -31,7 +31,7 @@ fn rejection(src: &str) -> String {
 // `Int`) is a type error naming the variable and the type the body forced.
 #[test]
 fn body_may_not_narrow_a_signature_variable() {
-    let msg = rejection("fn f(x : a) : a = x + 1\n");
+    let msg = rejection(include_str!("../fixtures/programs/shared/rigid_add.pr"));
     assert!(
         msg.contains("type mismatch") && msg.contains("Int") && msg.contains('a'),
         "the rejection must name the rigid variable and the demanded type, got: {msg}"
@@ -95,5 +95,20 @@ fn higher_rank_binder_does_not_capture_outer_scheme_variable() {
     assert_eq!(
         scheme_of("fn leak(body : forall a. (a) -> r) : r = body(0)\n", "leak"),
         "forall a. (forall b. (b) -> a) -> a"
+    );
+}
+
+#[test]
+fn recursive_calls_cannot_reopen_a_constrained_signature_row() {
+    let message = rejection(
+        r"fn only_pure(g : () -> Unit ! {}) : Unit = g()
+fn recurse(g : () -> Unit ! {| e}, n : Int) : Unit =
+  only_pure(g)
+  if n > 0 then recurse(\() -> println(1), n - 1) else ()
+",
+    );
+    assert!(
+        message.contains("IO") && !message.contains("E9996"),
+        "{message}"
     );
 }

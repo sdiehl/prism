@@ -1,0 +1,18 @@
+effect Mix
+  ask() : Int
+  double(Int) : Int
+  quit(Int) : Int
+fn mixed(n) : Int ! {Mix} =
+  let a = ask()
+  let b = double(a + n)
+  if b > 50 then quit(b) else 0
+  a + b
+fn run_mixed(n) =
+  handle mixed(n) with
+    once ask() => 10
+    double(x) resume k => k(x * 2)
+    never quit(code) => 0 - code
+    return r => r
+fn main() =
+  println(run_mixed(20))
+  println(run_mixed(1))

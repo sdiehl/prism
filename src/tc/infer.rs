@@ -1533,8 +1533,8 @@ impl Tc<'_> {
         }
     }
 
-    // `recv[key] := val`: a total in-place write returning the container. Same
-    // eager/deferred split as `synth_index`; only `Array`/`HashMap` are writable.
+    // `recv[key] := val`: a total write returning the updated container. Same
+    // eager/deferred split as `synth_index`. The receiver determines writability.
     fn synth_index_set(
         &mut self,
         env: &Env,

@@ -1,0 +1,59 @@
+type Lu = Lu { l: Array(Array(Float)), u: Array(Array(Float)), p: Array(Int) }
+
+fn matrix(n, f) =
+  var m := array_empty()
+  var i := 0
+  while i < n do
+    var row := array_empty()
+    var j := 0
+    while j < n do
+      row := array_push(row, f(i, j))
+      j += 1
+    m := array_push(m, row)
+    i += 1
+  m
+
+fn lu(a : Array(Array(Float))) : Lu ! {Fail} =
+  let n = array_len(a)
+  var u := a
+  var l := matrix(n, \(_, _) -> 0.0)
+  var p := array_of_list([i for i in srange(0, n)])
+  var j := 0
+  while j < n do
+    var max := j
+    var i := j + 1
+    while i < n do
+      if abs_float(u[i][j]) > abs_float(u[max][j]) then
+        max := i
+      i += 1
+    let uj = u[j]
+    u[j] := u[max]
+    u[max] := uj
+    let pj = p[j]
+    p[j] := p[max]
+    p[max] := pj
+    var k := 0
+    while k < j do
+      let t = l[j][k]
+      l[j][k] := l[max][k]
+      l[max][k] := t
+      k += 1
+    l[j][j] := 1.0
+    i := j + 1
+    while i < n do
+      let f = u[i][j] / u[j][j]
+      l[i][j] := f
+      k := j
+      while k < n do
+        u[i][k] -= f * u[j][k]
+        k += 1
+      i += 1
+    j += 1
+  Lu { l = l, u = u, p = p }
+
+fn main() =
+  let n = 4
+  let a = matrix(n, \(i, j) -> to_float((i * 7 + j * 3) % 5 + 1))
+  let r = lu(a)
+  let u = r.u
+  println(u[n - 1][n - 1])

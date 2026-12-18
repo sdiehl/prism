@@ -58,13 +58,8 @@ const DISPATCHER: &str = "prismap_1";
 // `g(g(19))`, and `g` adds one, so every case prints 21.
 fn program(name: &str) -> String {
     prism::with_prelude(&format!(
-        "fn {name}(n : Int) : Int =\n  if n <= 0 then 0 else 1 + {name}(n - 1)\n\n\
-         fn twice(f : Int -> Int, x : Int) : Int = f(f(x))\n\n\
-         fn main() =\n  \
-         let g = \\(k : Int) -> {name}(k) + 1\n  \
-         let far = \\(k : Int) -> {name}(k) + 2\n  \
-         let arr = array_of_list(Cons(g, Cons(far, Nil)))\n  \
-         println(twice(array_get(arr, {name}(0)), 19))\n"
+        include_str!("../fixtures/programs/unformatted/templates/recursive_symbol.pr.in"),
+        name = name
     ))
 }
 

@@ -1,0 +1,4 @@
+-- the base program
+fn double(x : Int) : Int = x * 2
+
+fn main() : Int = double(10)

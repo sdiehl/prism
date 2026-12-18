@@ -1,0 +1,3 @@
+fn f() =
+  let a = #path pos.x
+  a

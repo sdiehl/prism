@@ -1,0 +1,11 @@
+effect Out
+  out() : Int
+
+effect Wrap
+  wrap(() -> Int ! {Wrap | e}) : Int
+
+fn run() : Int ! {Out, Wrap} =
+  handle wrap(\() -> out()) with partial {
+    wrap(th) resume k => k(0),
+    return r => r
+  }

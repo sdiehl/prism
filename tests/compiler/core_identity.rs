@@ -36,16 +36,14 @@ struct Case {
 }
 
 // Straight-line arithmetic and a call: `Bind`, `Prim`, `Call`, `Return`.
-const ARITH: &str = "\
-fn twice(n : Int) : Int = n + n
+const ARITH: &str = r"fn twice(n : Int) : Int = n + n
 
 fn main() : Unit ! {IO} = println(show(twice(21)))
 ";
 
 // Self recursion, so a group of one is genuinely cyclic and its own reference
 // resolves to an intra-component index rather than to a dependency hash.
-const RECURSION: &str = "\
-fn down(n : Int) : Int =
+const RECURSION: &str = r"fn down(n : Int) : Int =
   if n <= 0 then
     0
   else
@@ -56,45 +54,19 @@ fn main() : Unit ! {IO} = println(show(down(5)))
 
 // Mutual recursion: one component with two members, whose canonical order is
 // decided by the encoding, not by the source order or the names.
-const MUTUAL: &str = "\
-fn ping(n : Int) : Int =
-  if n <= 0 then
-    1
-  else
-    pong(n - 1)
-
-fn pong(n : Int) : Int =
-  if n <= 0 then
-    2
-  else
-    ping(n - 1)
-
-fn main() : Unit ! {IO} = println(show(ping(4) + pong(3)))
-";
+const MUTUAL: &str = include_str!("../fixtures/programs/core_identity/mutual.pr");
 
 // A datatype, constructor values, and constructor/wildcard patterns with their
 // binder lists.
-const DATA: &str = "\
-type Shape = Circle(Int) | Rect(Int, Int) | Dot
-
-fn area(s : Shape) : Int =
-  match s of
-    Circle(r) => r * r * 3
-    Rect(w, h) => w * h
-    Dot => 0
-
-fn main() : Unit ! {IO} =
-  println(show(area(Circle(2)) + area(Rect(3, 4)) + area(Dot)))
-";
+const DATA: &str = include_str!("../fixtures/programs/core_identity/data.pr");
 
 // Lambdas and thunks under a higher-order call, plus a tuple value.
-const LAMBDA: &str = "\
-fn apply_twice(f : (Int) -> Int, x : Int) : Int = f(f(x))
+const LAMBDA: &str = r"fn apply_twice(f : (Int) -> Int, x : Int) : Int = f(f(x))
 
 fn pair_up(n : Int) : (Int, Int) = (n, n + 1)
 
 fn main() : Unit ! {IO} =
-  let p = pair_up(apply_twice(\\(y) -> y * 3, 2))
+  let p = pair_up(apply_twice(\(y) -> y * 3, 2))
   println(show(fst(p) + snd(p)))
 ";
 
@@ -103,48 +75,21 @@ fn main() : Unit ! {IO} =
 // declaration names are deliberately unlike anything the prelude declares:
 // operations share one flat namespace with it, so a plausible name such as
 // `ask` or `tell` would rebind a standard effect's operation program-wide.
-const HANDLER: &str = "\
-effect Oracle
-  oracle_read() : Int
-  oracle_note(Int) : Unit
-
-fn consult() : Int ! {Oracle} =
-  let a = oracle_read()
-  oracle_note(a)
-  a + oracle_read()
-
-fn main() : Unit ! {IO} =
-  let r = handle consult() with
-    oracle_read() resume k => k(7)
-    oracle_note(v) resume k => k(())
-    return x => x
-  println(show(r))
-";
+const HANDLER: &str = include_str!("../fixtures/programs/unformatted/core_identity/handler.pr");
 
 // Mutable variables, which elaborate to generated `get`/`set` operations. The
 // hasher renumbers those by first occurrence so a rename cannot move a hash, and
 // the reader has to perform the same renumbering from the exported verb and slot.
-const MUTABLE: &str = "\
-fn accumulate(n : Int) : Int =
-  var acc := 0
-  var i := 0
-  while i < n do
-    acc := acc + i
-    i := i + 1
-  acc
-
-fn main() : Unit ! {IO} = println(show(accumulate(5)))
-";
+const MUTABLE: &str = include_str!("../fixtures/programs/core_identity/mutable.pr");
 
 // Strings and floats: the token length prefix, and the bit pattern a float is
 // committed by.
-const SCALARS: &str = "\
-fn label(x : Float) : String = concat(\"v=\", show(x))
+const SCALARS: &str = r#"fn label(x : Float) : String = concat("v=", show(x))
 
 fn main() : Unit ! {IO} =
   println(label(1.5))
   println(label(0.0 - 0.25))
-";
+"#;
 
 const CORPUS: [Case; 8] = [
     Case {

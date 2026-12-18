@@ -205,18 +205,9 @@ fn a_read_that_advances_state_keeps_its_result() {
     let path = temp.join("advancing_read.pr");
     fs::write(
         &path,
-        r"effect Tick
-  tick() : Int
-
-fn read() : Int ! {Tick} = tick()
-
-fn main() =
-  let f =
-    handle read() with
-      tick() resume k => \(s) -> k(s)(s + 1)
-      return r => \(_s) -> r
-  println(f(10))
-",
+        include_str!(
+            "../fixtures/programs/effect_convention/a_read_that_advances_state_keeps_its_result.pr"
+        ),
     )
     .unwrap();
     check_state_result(&path, "10\n");

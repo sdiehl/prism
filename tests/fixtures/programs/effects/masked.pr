@@ -1,0 +1,13 @@
+effect Tick
+  tick() : Int
+
+effect Fork
+  fork() : Int
+
+fn reads() =
+  let base = tick()
+  println(base)
+  let branch = fork()
+  println(branch)
+  let first = mask<Tick>(tick())
+  println(first)

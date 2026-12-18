@@ -1,0 +1,14 @@
+import Incr (..)
+
+fn main() =
+  run_incr_durable_replay("{snap}", "tr") fn
+    let a = input(2)
+    let base = memo() fn
+      println("FIRE")
+      get(a) + 40
+    let nested = memo() fn
+      println("NEST before")
+      let b = get(base)
+      println("NEST after")
+      b * 2
+    println(show_int(get(nested)))

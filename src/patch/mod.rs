@@ -645,7 +645,7 @@ fn line_start(source: &str, offset: usize) -> usize {
 mod tests {
     use super::*;
 
-    const ORIGINAL: &str = "-- | Increment a number.\npub fn inc(x : Int) : Int = x + 1\n";
+    const ORIGINAL: &str = include_str!("../../tests/fixtures/programs/patch/original.pr");
 
     #[test]
     fn term_round_trip_is_canonical_and_addressed() {
@@ -693,15 +693,26 @@ mod tests {
 
     #[test]
     fn extract_and_replace_preserve_the_other_definitions() {
-        let source = "fn before() = 0\n\n-- | Increment.\npub fn inc(x : Int) : Int = x + 1\n\nfn after() = 9\n";
+        let source = r"fn before() = 0
+
+-- | Increment.
+pub fn inc(x : Int) : Int = x + 1
+
+fn after() = 9
+";
         let current = extract_term(source, "inc").unwrap();
         assert_eq!(
             current.render().unwrap(),
-            "-- | Increment.\npub fn inc(x : Int) : Int = x + 1\n"
+            r"-- | Increment.
+pub fn inc(x : Int) : Int = x + 1
+"
         );
-        let replacement =
-            SurfaceTerm::from_source("-- | Increment twice.\npub fn inc(x : Int) : Int = x + 2\n")
-                .unwrap();
+        let replacement = SurfaceTerm::from_source(
+            r"-- | Increment twice.
+pub fn inc(x : Int) : Int = x + 2
+",
+        )
+        .unwrap();
         let changed = replace_term(source, "inc", &replacement).unwrap();
         assert!(changed.contains("fn before() = 0"));
         assert!(changed.contains("Increment twice"));
