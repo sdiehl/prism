@@ -1,0 +1,79 @@
+-- Shadow syntax worker. Only source identity and text cross the input
+-- boundary. All token streams, trivia and syntax items are recomputed.
+import Syntax.Lex (..)
+import Syntax.Layout (..)
+import Syntax.Source (..)
+import Syntax.Parse (..)
+import Syntax.Codec (..)
+import Syntax.Token (..)
+import Syntax.Parse.Support (surface_float)
+
+-- Token exports use the same canonical float spelling as surface expressions.
+fn exported(t : Token) : Token =
+  match (t.kind, t.value) of
+    (TFloat, Some(s)) =>
+      Token { kind = t.kind, span = t.span, value = Some(surface_float(s)) }
+    _ => t
+
+fn tokens(d : TokensDoc) : Result(String, String) =
+  match lex_raw(d.source.text) of
+    Err(e) => Err(lex_code(e))
+    Ok(r) =>
+      match layout(d.source.text) of
+        Err(e) => Err(lex_code(e))
+        Ok(ts) =>
+          Ok(
+              encode_tokens(
+                  TokensDoc {
+                    schema = tokens_schema(),
+                    compiler = d.compiler,
+                    source = d.source,
+                    raw = map(exported, r.tokens),
+                    parse = map(exported, ts),
+                    trivia = r.trivia
+                  },
+                ),
+            )
+
+fn surface(d : TokensDoc) : Result(String, String) =
+  match parse_source(d.source.text) of
+    Err(ParseLex(e)) => Err(lex_code(e))
+    Err(ParseSyntax(e)) => Err(e.code)
+    Ok(items) =>
+      Ok(
+          encode_surface(
+              SurfaceDoc {
+                schema = surface_schema(),
+                compiler = d.compiler,
+                source = d.source,
+                items = items
+              },
+            ),
+        )
+
+fn request(mode : String, path : String) =
+  match decode_tokens(read_file(path)) of
+    Err(e) => Err(codec_error_message(e))
+    Ok(d) =>
+      if mode == tokens_schema() then
+        tokens(d)
+      elif mode == surface_schema() then
+        surface(d)
+      else
+        Err("unknown schema")
+
+fn serve(input : String, output : String) : Unit ! {IO, FileSystem, Console} =
+  let mode = read_line()
+  if mode == "" then
+    ()
+  else
+    match request(mode, input) of
+      Err(e) => println("error {e}")
+      Ok(text) =>
+        write_file(output, text)
+        println("ok")
+    serve(input, output)
+
+fn main() =
+  println("{tokens_schema()} {surface_schema()}")
+  serve(arg(0), arg(1))

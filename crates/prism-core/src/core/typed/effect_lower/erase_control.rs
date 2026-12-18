@@ -19,6 +19,8 @@
 //! function-level threading yields `Step(R, R)` which `seed_unwrap` collapses
 //! back to `R`.
 
+mod local;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::iter;
 
@@ -376,6 +378,31 @@ struct Eraser<'a> {
 }
 
 impl Eraser<'_> {
+    fn driver_params(&self, set: BTreeSet<Sym>, env: &TypeEnv) -> Option<Vec<TypedBinder>> {
+        // Deterministic parameter order by name keeps the generated signature
+        // byte-stable.
+        let mut names: Vec<Sym> = set.into_iter().collect();
+        names.sort_by(|a, b| a.as_str().cmp(b.as_str()));
+        // A name with no type here is a top-level function reference, not a
+        // captured local; those are called, never passed.
+        let params: Vec<TypedBinder> = names
+            .iter()
+            .filter_map(|n| env.get(n).map(|t| TypedBinder::new(*n, t.clone())))
+            .collect();
+        if params.len() != names.len() {
+            let bound: BTreeSet<Sym> = params.iter().map(TypedBinder::name).collect();
+            // Only a global (a name this program defines at the top level) may
+            // be free without a local type; anything else is unaccounted for.
+            if names
+                .iter()
+                .any(|n| !bound.contains(n) && !self.globals.contains(n))
+            {
+                return None;
+            }
+        }
+        Some(params)
+    }
+
     // Whether `c` can perform an effect other than loop control in its
     // enclosing context, which is the plan's escape set for it. Outside any
     // function there is no owner to measure against, so the answer is the one
@@ -492,6 +519,11 @@ impl Eraser<'_> {
                 let shadowed = env.insert(x2.name(), x2.ty().clone());
                 let n2 = self.erase(n, env);
                 restore(env, x2.name(), shadowed);
+                if let TypedCompKind::RefNew(initial) = m2.kind() {
+                    if let Some(promoted) = self.promote(initial, x2.name(), &n2, env) {
+                        return promoted;
+                    }
+                }
                 if m_changed || n2.sig() != n.sig() {
                     bind(m2, x2, n2)
                 } else {
@@ -1778,28 +1810,10 @@ impl Eraser<'_> {
         if let Some(c) = &condition {
             set.extend(free_comp_vars(c));
         }
-        // Deterministic parameter order by name keeps the generated signature
-        // byte-stable.
-        let mut names: Vec<Sym> = set.into_iter().collect();
-        names.sort_by(|a, b| a.as_str().cmp(b.as_str()));
-        // A name with no type here is a top-level function reference, not a
-        // captured local; those are called, never passed.
-        let params: Vec<TypedBinder> = names
-            .iter()
-            .filter_map(|n| env.get(n).map(|t| TypedBinder::new(*n, t.clone())))
-            .collect();
-        if params.len() != names.len() {
-            let bound: BTreeSet<Sym> = params.iter().map(TypedBinder::name).collect();
-            // Only a global (a name this program defines at the top level) may
-            // be free without a local type; anything else is unaccounted for.
-            if names
-                .iter()
-                .any(|n| !bound.contains(n) && !self.globals.contains(n))
-            {
-                self.generated.truncate(mark);
-                return None;
-            }
-        }
+        let Some(params) = self.driver_params(set, env) else {
+            self.generated.truncate(mark);
+            return None;
+        };
         // The generated driver mints no quantifiers of its own
         // (`CoreFnSig::new(Vec::new(), ...)` below), so every captured type and
         // effect row must already be closed. Return-aware drivers additionally

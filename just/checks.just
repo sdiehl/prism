@@ -100,10 +100,10 @@ gate-dev:
 gate-dev-native: gate-dev
     python3 scripts/gate.py native-slice
 
-# Choose gates from changed paths; unknown paths use the full gate.
+# Choose gates from changed paths and report each one run or skipped; `--full` runs the cold gate.
 [group('gates')]
-gate-routed REF="HEAD":
-    ./scripts/gate-route.sh --diff "{{ REF }}"
+gate-routed REF="HEAD" *FLAGS:
+    ./scripts/gate-route.sh {{ FLAGS }} --diff "{{ REF }}"
 
 # Check formatting of every Prism example.
 [group('quality')]
@@ -142,3 +142,13 @@ doc-check:
 [group('tests')]
 verify-opt: build-release
     python3 scripts/verify-opt.py
+
+# Check tracked Rust sources against the reviewed line budgets.
+[group('quality')]
+budget:
+    python3 scripts/line_budget.py
+
+# Lower Rust line budgets to match the current tree.
+[group('quality')]
+budget-ratchet:
+    python3 scripts/line_budget.py --ratchet

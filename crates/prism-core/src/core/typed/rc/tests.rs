@@ -11,8 +11,8 @@ use super::super::specialize_support::{binder_occurrence, count_free_comp_var_vi
 use super::super::verify::{OperationSig, VerifyEnv};
 use super::super::{
     verify, CompSig, CoreFnSig, CoreInstantiation, CoreQuantifier, CoreType, LoweredType,
-    TypedComp, TypedCompKind, TypedCoreFn, TypedHandler, TypedValue, TypedValueKind,
-    UncheckedTypedCore,
+    TypedBinder, TypedComp, TypedCompKind, TypedCoreFn, TypedHandler, TypedPattern, TypedValue,
+    TypedValueKind, UncheckedTypedCore,
 };
 use super::*;
 

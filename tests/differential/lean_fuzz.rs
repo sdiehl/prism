@@ -18,7 +18,7 @@ use num_bigint::BigInt;
 use prism::eval::Rv;
 
 use crate::support::fuzzgen::{generate, shrink, Program, ProgramFamily};
-use crate::support::{in_shard, parallel_each, TempDir};
+use crate::support::{in_shard, parallel_each, prism, TempDir};
 
 // The generated-program corpus size. Overridable via PRISM_LEAN_FUZZ_CASES so CI
 // sweeps a large deterministic corpus while a quick local run can ask for fewer;
@@ -165,7 +165,7 @@ fn command_failure(label: &str, output: &std::process::Output) -> String {
 }
 
 fn dump_core_json(source_path: &Path) -> Result<String, String> {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_prism"));
+    let mut command = prism();
     // Every generated program is fresh source, so the cache only shares the
     // prelude and stdlib work that all cases repeat byte for byte.
     command

@@ -2,12 +2,12 @@
 //! cross-module addressing a single-file library test cannot reach.
 
 use std::fs;
-use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::path::Path;
+use std::process::Output;
 
 use prism::index::{EdgeKind, Index, Kind, TestLayer, Vis};
+
+use crate::support::{prism, TempDir};
 
 // A project laid out the way `prism index` will meet one in the wild: an entry
 // module, an imported module with both an exported and a private definition, and
@@ -50,47 +50,8 @@ pub fn render(d : Doc) : String =
     Text(s) => s
 ";
 
-struct TempDir {
-    path: PathBuf,
-}
-
-impl TempDir {
-    fn new(tag: &str) -> Self {
-        static COUNTER: AtomicU64 = AtomicU64::new(0);
-        let count = COUNTER.fetch_add(1, Ordering::Relaxed);
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_or(0, |duration| duration.as_nanos());
-        let path = std::env::temp_dir().join(format!(
-            "prism-index-{tag}-{}-{nanos}-{count}",
-            std::process::id()
-        ));
-        fs::create_dir_all(path.join("src")).unwrap();
-        Self { path }
-    }
-
-    // Write the fixture project and return its root.
-    fn project(tag: &str) -> Self {
-        let dir = Self::new(tag);
-        fs::write(dir.path.join("prism.toml"), MANIFEST).unwrap();
-        fs::write(dir.path.join("src/main.pr"), MAIN).unwrap();
-        fs::write(dir.path.join("src/Parser.pr"), PARSER).unwrap();
-        fs::write(dir.path.join("src/Library.pr"), LIBRARY).unwrap();
-        dir
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.path);
-    }
-}
-
 fn run(args: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_prism"))
-        .args(args)
-        .output()
-        .unwrap()
+    prism().args(args).output().unwrap()
 }
 
 fn succeed(output: &Output) {
@@ -138,10 +99,21 @@ fn targets<'a>(index: &'a Index, kind: EdgeKind, from: &str) -> Vec<&'a str> {
 // definitions are named by module, and whether the name joins with `.` or `@`
 // follows the `pub` marker, exactly as Core names them. Getting this wrong would
 // leave a definition unaddressed, so it is pinned per visibility.
+// Write the fixture project and return its root.
+fn project(tag: &str) -> TempDir {
+    let dir = TempDir::new("index", tag);
+    fs::create_dir_all(dir.join("src")).unwrap();
+    fs::write(dir.join("prism.toml"), MANIFEST).unwrap();
+    fs::write(dir.join("src/main.pr"), MAIN).unwrap();
+    fs::write(dir.join("src/Parser.pr"), PARSER).unwrap();
+    fs::write(dir.join("src/Library.pr"), LIBRARY).unwrap();
+    dir
+}
+
 #[test]
 fn imported_module_definitions_are_addressed_by_visibility() {
-    let dir = TempDir::project("addressing");
-    let index = index_project(&dir.path, &[]);
+    let dir = project("addressing");
+    let index = index_project(dir.path(), &[]);
 
     let exported = def(&index, "Parser.parse");
     assert_eq!(exported.vis, Vis::Public);
@@ -164,8 +136,8 @@ fn imported_module_definitions_are_addressed_by_visibility() {
 // Modules outside the entry's import closure must still receive addresses.
 #[test]
 fn a_module_the_entry_never_imports_is_still_addressed() {
-    let dir = TempDir::project("library");
-    let index = index_project(&dir.path, &[]);
+    let dir = project("library");
+    let index = index_project(dir.path(), &[]);
 
     for id in ["Library.Doc", "Library.render"] {
         let def = def(&index, id);
@@ -189,8 +161,8 @@ fn a_module_the_entry_never_imports_is_still_addressed() {
 // reach a private helper the test only touches transitively.
 #[test]
 fn tests_reach_what_they_exercise_transitively() {
-    let dir = TempDir::project("tests");
-    let index = index_project(&dir.path, &[]);
+    let dir = project("tests");
+    let index = index_project(dir.path(), &[]);
     assert_eq!(index.envelope.tests, TestLayer::Included);
 
     let test = def(&index, "Parser@parse_normalizes");
@@ -208,9 +180,9 @@ fn tests_reach_what_they_exercise_transitively() {
 // Either way `span` must still index the module source.
 #[test]
 fn module_source_is_embedded_by_default_and_droppable() {
-    let dir = TempDir::project("source");
+    let dir = project("source");
 
-    let full = index_project(&dir.path, &[]);
+    let full = index_project(dir.path(), &[]);
     let parser = full
         .modules
         .iter()
@@ -226,7 +198,7 @@ fn module_source_is_embedded_by_default_and_droppable() {
     );
     assert_eq!(parser.doc.as_deref(), Some("Parsing helpers."));
 
-    let lean = index_project(&dir.path, &["--no-source"]);
+    let lean = index_project(dir.path(), &["--no-source"]);
     assert!(lean.modules.iter().all(|m| m.source.is_none()));
     // Dropping the module text changes nothing else: the definitions and their
     // own slices are unaffected.
@@ -237,9 +209,9 @@ fn module_source_is_embedded_by_default_and_droppable() {
 // stale one, and write nothing either way.
 #[test]
 fn check_gates_a_committed_artifact_without_writing() {
-    let dir = TempDir::project("check");
-    let out = dir.path.join("index.json");
-    let path = dir.path.to_str().unwrap();
+    let dir = project("check");
+    let out = dir.join("index.json");
+    let path = dir.path().to_str().unwrap();
     let out_arg = out.to_str().unwrap();
 
     succeed(&run(&["index", path, "--out", out_arg]));
@@ -247,11 +219,7 @@ fn check_gates_a_committed_artifact_without_writing() {
     succeed(&run(&["index", path, "--out", out_arg, "--check"]));
 
     // Editing a body moves its hash, so the committed artifact goes stale.
-    fs::write(
-        dir.path.join("src/Parser.pr"),
-        PARSER.replace("n + 1", "n + 2"),
-    )
-    .unwrap();
+    fs::write(dir.join("src/Parser.pr"), PARSER.replace("n + 1", "n + 2")).unwrap();
     let stale = run(&["index", path, "--out", out_arg, "--check"]);
     assert!(!stale.status.success());
     assert!(
@@ -271,8 +239,8 @@ fn check_gates_a_committed_artifact_without_writing() {
 // code paths, so a disagreement between them is exactly the drift worth pinning.
 #[test]
 fn stdlib_index_addresses_match_the_committed_reference_badges() {
-    let dir = TempDir::new("stdlib");
-    let out = dir.path.join("index.json");
+    let dir = TempDir::new("index", "stdlib");
+    let out = dir.join("index.json");
     succeed(&run(&[
         "index",
         "--stdlib",

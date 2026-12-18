@@ -2,21 +2,21 @@
 
 use std::fs;
 use std::path::Path;
-use std::process::{Command, Output};
+use std::process::Output;
 
 use prism::cli::test::TestOptions;
 use prism::testing::{run_results, TestStatus};
 use prism::Config;
 use serde_json::{json, Value};
 
-use crate::support::TempDir;
+use crate::support::{assert_success, prism, TempDir};
 
 const SERVICE: &str = "tests/fixtures/config/service.pr";
 const LAYERS: &str = "tests/fixtures/config/layers.pr";
 const LIMITS: &str = "tests/fixtures/config/limits.pr";
 
 fn invoke(action: &str, selector: &str, options: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_prism"))
+    prism()
         .args(["config", action, selector, "--json"])
         .args(options)
         .output()
@@ -32,11 +32,7 @@ fn record(bytes: &[u8]) -> Value {
 
 fn eval(selector: &str, options: &[&str]) -> (Vec<u8>, Value) {
     let output = invoke("eval", selector, options);
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
+    assert_success(&output);
     let status = record(&output.stderr);
     assert_eq!(status["kind"], "ConfigEval");
     (output.stdout, status)
@@ -55,11 +51,7 @@ fn rejected(selector: &str, options: &[&str], code: &str) -> Value {
 #[test]
 fn config_identity_is_independent_of_projection_and_unused_budget() {
     let check = invoke("check", SERVICE, &[]);
-    assert!(
-        check.status.success(),
-        "{}",
-        String::from_utf8_lossy(&check.stderr)
-    );
+    assert_success(&check);
     let profile = record(&check.stdout);
     assert!(profile.get("value").is_none());
     let (frame, wire) = eval(SERVICE, &[]);
@@ -87,7 +79,7 @@ fn config_identity_is_independent_of_projection_and_unused_budget() {
 fn config_budget_is_exact_and_check_never_evaluates() {
     let diverges = format!("{SERVICE}:forever");
     let check = invoke("check", &diverges, &[]);
-    assert!(check.status.success());
+    assert_success(&check);
     let recipe = record(&check.stdout)["recipe"].clone();
     let error = "ConfigBudgetExceeded";
     let a = rejected(&diverges, &["--max-steps", "100"], error);

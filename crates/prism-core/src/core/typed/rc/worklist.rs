@@ -10,21 +10,19 @@ use prism_common::fresh::Fresh;
 use prism_common::sym::Sym;
 use prism_syntax::names;
 
+use super::super::ownership::HandlerFrame;
 use super::super::specialize_support::{binder_occurrence, free_comp_vars};
-use super::super::traverse::discard_reference;
+use super::super::traverse::{discard_reference, pattern_binders};
 use super::super::verify::{clone_comp_sig, clone_core_type};
 use super::super::{
-    CompSig, CoreInstantiation, EffectLowered, LoweredReprProof, Owned, TypedBinder, TypedComp,
-    TypedCompKind, TypedCore, TypedCoreFn, TypedPattern, TypedValue, TypedValueKind,
-    UncheckedTypedCore,
+    CompSig, CoreInstantiation, LoweredReprProof, TypedBinder, TypedComp, TypedCompKind, TypedCore,
+    TypedCoreFn, TypedPattern, TypedValue, TypedValueKind, UncheckedTypedCore,
 };
 use super::census::{borrowed_call_vars, leaf_census, Census};
 use super::ops::{defer_call_drops, drop_, dup, dup_each, seq};
 use super::scope::{bind_scope, operand, unbind_scope, Scope, ScopeUndo};
 use super::spine::{alias_source, SpineLevel, SpineState, SpineStep};
-use super::{
-    anchored_borrow_arg, borrowed_at, by_name, pattern_binders, referenced_binding, rename, Set,
-};
+use super::{anchored_borrow_arg, borrowed_at, by_name, referenced_binding, rename, Set};
 
 struct CaseState {
     sig: CompSig,
@@ -70,6 +68,9 @@ enum Task {
     FinishIfYes(CompSig, TypedValue, TypedComp, Set, Set),
     FinishIfNo(CompSig, TypedValue, TypedComp),
     FinishLam(CompSig, Vec<TypedBinder>, ScopeUndo),
+    Clause(TypedComp, Set, Vec<TypedBinder>),
+    LeaveClause(ScopeUndo),
+    FinishHandle(Box<HandlerFrame>),
     FinishMask(CompSig, Vec<Sym>),
     CaseNext(CaseState),
     FinishCaseArm(CaseState, TypedPattern, Vec<Sym>, Vec<Sym>, ScopeUndo),
@@ -154,6 +155,13 @@ impl<'a> Inserter<'a> {
                     TypedCompKind::Lam(params, Box::new(body)),
                 ));
             }
+            Task::Clause(body, owned, binders) => {
+                let undo = bind_scope(&mut self.scope, &binders);
+                self.tasks.push(Task::LeaveClause(undo));
+                self.tasks.push(Task::RcComp(body, owned, Set::new()));
+            }
+            Task::LeaveClause(undo) => unbind_scope(&mut self.scope, undo),
+            Task::FinishHandle(frame) => frame.finish(&mut self.comps),
             Task::FinishMask(sig, effects) => {
                 let body = self.pop_comp();
                 self.comps.push(TypedComp::new(
@@ -287,8 +295,27 @@ impl<'a> Inserter<'a> {
                 self.tasks.push(Task::FinishMask(comp.sig, effects));
                 self.tasks.push(Task::RcComp(*body, owned, borrowed));
             }
-            TypedCompKind::Handle { .. } => {
-                unreachable!("effect lowering removes every Handle before reference counting")
+            TypedCompKind::Handle {
+                body,
+                return_binder,
+                return_body,
+                finally_body,
+                ops,
+            } => {
+                let (frame, tasks) = HandlerFrame::split(
+                    comp.sig,
+                    *body,
+                    return_binder,
+                    return_body,
+                    finally_body,
+                    ops,
+                    |body, params, resume| {
+                        let owned = params.iter().map(|p| p.name).collect();
+                        Task::Clause(body, owned, params.iter().chain(resume).cloned().collect())
+                    },
+                );
+                self.tasks.push(Task::FinishHandle(frame));
+                self.tasks.extend(tasks.into_iter().rev());
             }
             kind => {
                 let comp = TypedComp::new(comp.sig, kind);
@@ -323,7 +350,7 @@ impl<'a> Inserter<'a> {
             rename::comp(&mut body, renames);
         }
         let body_free = free_comp_vars(&body);
-        let binders = pattern_binders(&pattern);
+        let binders: Vec<_> = pattern_binders(&pattern).collect();
         let fields: Set = binders.iter().map(|binder| binder.name).collect();
         let live = by_name(fields.intersection(&body_free).copied());
         let dead = by_name(
@@ -780,7 +807,7 @@ fn rebind_borrowed_temporaries(comp: TypedComp, sigs: &Sigs, fresh: &mut Fresh) 
     Rebind::Anchored(out)
 }
 
-pub(super) fn insert(core: TypedCore<EffectLowered>, sigs: &Sigs) -> UncheckedTypedCore<Owned> {
+pub(super) fn insert<P, Q>(core: TypedCore<P>, sigs: &Sigs) -> UncheckedTypedCore<Q> {
     let mut inserter = Inserter::new(sigs);
     let mut functions = Vec::new();
     for function in core.into_unchecked().into_functions() {

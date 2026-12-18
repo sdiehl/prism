@@ -30,21 +30,12 @@ use std::process::{Command, Stdio};
 use prism::codegen::rt::{write_libm_archive, write_runtime_for, RuntimeProfile};
 use prism::codegen::MAIN_SYMBOL;
 
+use crate::support::{cc, have};
+
 // Pseudo-random bit patterns swept through both formatters. The default keeps
 // the gate quick in the normal suite; PRISM_FLOAT_SWEEP scales it to millions
 // for a nightly or local deep run (validated to 5,000,000 during development).
 const SWEEP: u64 = 300_000;
-
-fn cc() -> String {
-    std::env::var("PRISM_CC").unwrap_or_else(|_| "clang".into())
-}
-
-fn have_cc() -> bool {
-    Command::new(cc())
-        .arg("--version")
-        .output()
-        .is_ok_and(|o| o.status.success())
-}
 
 // A splitmix64 step: a well-mixed deterministic sequence so the sweep is the
 // same set of doubles on every machine and every run.
@@ -184,7 +175,7 @@ return 1;
 
 #[test]
 fn native_float_format_matches_interpreter() {
-    if !have_cc() {
+    if !have(&cc()) {
         eprintln!(
             "skipping float_fmt: C compiler `{}` not found (set PRISM_CC)",
             cc()

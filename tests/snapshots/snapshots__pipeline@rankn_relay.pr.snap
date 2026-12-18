@@ -286,6 +286,7 @@ fn main() =
 ; ModuleID = 'prism'
 source_filename = "prism"
 
+@prism_rc_stats = external global i64
 @prism_native_kont_table = constant [801 x i8] c"scheme  prism-core-hash-v2\0Abundle  78c900b0d896c2528f1515904e350c0889120817f023f0ef42418ed6184fcdbd\0Acompiler  <version>\0Atarget  <target>\0Abackend  llvm\0Aflag  source-root  prism-core-hash-v2:78c900b0d896c2528f1515904e350c0889120817f023f0ef42418ed6184fcdbd\0Aflag  stdlib-root  <stdlib-root>\0Aflag  opt  O1\0Aflag  passes  level-default\0Aflag  disabled  none\0Aflag  backend-opt  2\0Aflag  scheduler  cooperative\0Aflag  erasures  true\0Aflag  fuse  false\0Aflag  borrow-infer  true\0Aflag  rt-checks  false\0Aflag  native-kont-frames  false\0Afn      prismfn_main  2eda6e4a7d662346c36b6c4262ba5ce21b7c47f1b0b02a577b10861907cc0b48  main\0Afn      prismfn_pick  fbb7da799ec12b795ed34fa492bc26c8e63e7a66689a5a0da67dfd5acee76887  pick\0Afn      prismfn_relay  3626d8f2d03294538282f24a96e5809d7a46bb5a5fdf39983a83305fa6d855ce  relay\0A\00", section ",.prism_kont", align 1
 @prism_native_kont_state_map = constant [939 x i8] c"state-map 1\0Ascheme  prism-core-hash-v2\0Abundle  78c900b0d896c2528f1515904e350c0889120817f023f0ef42418ed6184fcdbd\0Acompiler  <version>\0Atarget  <target>\0Abackend  llvm\0Aflag  source-root  prism-core-hash-v2:78c900b0d896c2528f1515904e350c0889120817f023f0ef42418ed6184fcdbd\0Aflag  stdlib-root  <stdlib-root>\0Aflag  opt  O1\0Aflag  passes  level-default\0Aflag  disabled  none\0Aflag  backend-opt  2\0Aflag  scheduler  cooperative\0Aflag  erasures  true\0Aflag  fuse  false\0Aflag  borrow-infer  true\0Aflag  rt-checks  false\0Aflag  native-kont-frames  false\0Aslot-format prism-native-abi-word-v1\0Astate prismfn_main 2eda6e4a7d662346c36b6c4262ba5ce21b7c47f1b0b02a577b10861907cc0b48 main arity 0 slots abi-word[]\0Astate prismfn_pick fbb7da799ec12b795ed34fa492bc26c8e63e7a66689a5a0da67dfd5acee76887 pick arity 1 slots abi-word[arg0=%a0:word]\0Astate prismfn_relay 3626d8f2d03294538282f24a96e5809d7a46bb5a5fdf39983a83305fa6d855ce relay arity 1 slots abi-word[arg0=%a0:word]\0A\00", section ",.prism_kont", align 1
 @.kont_symbol0 = private constant [13 x i8] c"prismfn_main\00"
@@ -302,29 +303,28 @@ entry:
   %t2 = getelementptr inbounds i8, ptr %t1, i64 8
   store i64 4180332117194187166, ptr %t2, align 8
   %t4 = ptrtoint ptr %t1 to i64
-  call void @prism_rc_inc(i64 %t4)
+  call void @prism_rc_inc.word(i64 %t4)
   %t7 = call i64 @prismap_1(i64 %t4, i64 3)
-  call void @prism_rc_dec(i64 %t4)
+  call void @prism_rc_dec.word(i64 %t4)
   %t9 = icmp ne i64 %t7, 1
   br i1 %t9, label %b0, label %b1
 
 b0:                                               ; preds = %entry
-  call void @prism_rc_dec(i64 %t7)
+  call void @prism_rc_dec.word(i64 %t7)
   %t12 = call i64 @prismap_1(i64 %t4, i64 21)
-  call void @prism_rc_dec(i64 %t4)
+  call void @prism_rc_dec.word(i64 %t4)
   br label %b2
 
 b1:                                               ; preds = %entry
-  call void @prism_rc_dec(i64 %t7)
+  call void @prism_rc_dec.word(i64 %t7)
   %t15 = call i64 @prismap_1(i64 %t4, i64 41)
-  call void @prism_rc_dec(i64 %t4)
+  call void @prism_rc_dec.word(i64 %t4)
   br label %b2
 
 b2:                                               ; preds = %b1, %b0
   %t16 = phi i64 [ %t12, %b0 ], [ %t15, %b1 ]
   call void @prism_print_int(i64 %t16)
-  call void @prism_rc_dec(i64 %t16)
-  call void @prism_rc_dec(i64 0)
+  call void @prism_rc_dec.word(i64 %t16)
   call void @prism_print_nl()
   ret i64 0
 }
@@ -334,6 +334,40 @@ declare ptr @prism_alloc(i64) #0
 
 ; Function Attrs: nounwind
 declare void @prism_rc_inc(i64) #0
+
+; Function Attrs: alwaysinline nounwind
+define internal void @prism_rc_inc.word(i64 %0) #1 {
+entry:
+  %1 = and i64 %0, 1
+  %2 = icmp eq i64 %1, 0
+  %3 = icmp ne i64 %0, 0
+  %4 = and i1 %2, %3
+  br i1 %4, label %cell, label %done
+
+cell:                                             ; preds = %entry
+  %5 = inttoptr i64 %0 to ptr
+  %6 = load i64, ptr %5, align 8
+  %7 = sub i64 %6, 1
+  %8 = icmp ult i64 %7, 576460752303423487
+  br i1 %8, label %plain, label %runtime
+
+plain:                                            ; preds = %cell
+  %9 = load i64, ptr @prism_rc_stats, align 8
+  %10 = icmp eq i64 %9, 0
+  br i1 %10, label %bump, label %runtime
+
+bump:                                             ; preds = %plain
+  %11 = add i64 %6, 1
+  store i64 %11, ptr %5, align 8
+  br label %done
+
+runtime:                                          ; preds = %plain, %cell
+  call void @prism_rc_inc(i64 %0)
+  br label %done
+
+done:                                             ; preds = %runtime, %bump, %entry
+  ret void
+}
 
 ; Function Attrs: nounwind
 define i64 @prismap_1(i64 %_clos, i64 %_a0) #0 {
@@ -361,6 +395,40 @@ _merge:                                           ; preds = %_lam418033211719418
 ; Function Attrs: nounwind
 declare void @prism_rc_dec(i64) #0
 
+; Function Attrs: alwaysinline nounwind
+define internal void @prism_rc_dec.word(i64 %0) #1 {
+entry:
+  %1 = and i64 %0, 1
+  %2 = icmp eq i64 %1, 0
+  %3 = icmp ne i64 %0, 0
+  %4 = and i1 %2, %3
+  br i1 %4, label %cell, label %done
+
+cell:                                             ; preds = %entry
+  %5 = inttoptr i64 %0 to ptr
+  %6 = load i64, ptr %5, align 8
+  %7 = sub i64 %6, 2
+  %8 = icmp ult i64 %7, 576460752303423486
+  br i1 %8, label %plain, label %runtime
+
+plain:                                            ; preds = %cell
+  %9 = load i64, ptr @prism_rc_stats, align 8
+  %10 = icmp eq i64 %9, 0
+  br i1 %10, label %bump, label %runtime
+
+bump:                                             ; preds = %plain
+  %11 = sub i64 %6, 1
+  store i64 %11, ptr %5, align 8
+  br label %done
+
+runtime:                                          ; preds = %plain, %cell
+  call void @prism_rc_dec(i64 %0)
+  br label %done
+
+done:                                             ; preds = %runtime, %bump, %entry
+  ret void
+}
+
 ; Function Attrs: nounwind
 declare void @prism_print_int(i64) #0
 
@@ -377,6 +445,7 @@ entry:
 declare void @prism_apply_error() #0
 
 attributes #0 = { nounwind }
+attributes #1 = { alwaysinline nounwind }
 
 == run ==
 output: [10]

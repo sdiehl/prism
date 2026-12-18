@@ -610,6 +610,11 @@ impl Walk<'_> {
                         }
                     }
                 }
+                Comp::StrBuiltin(op, args) if op.reads_arguments() => {
+                    for arg in args {
+                        read_value(arg, &loans, &mut self.poisoned);
+                    }
+                }
                 Comp::Io(_, args) | Comp::Do(_, args) | Comp::StrBuiltin(_, args) => {
                     for arg in args {
                         poison_value(arg, &loans, &mut self.poisoned);
@@ -737,6 +742,7 @@ mod tests {
     use std::{mem, thread};
 
     use super::*;
+    use crate::core::builtins::Builtin;
     use crate::core::cbpv::{CoreFn, CorePat};
 
     const DEEP_WALK_DEPTH: usize = 20_000;
@@ -833,6 +839,34 @@ mod tests {
             .expect("spawn deep borrow-rebinding test")
             .join()
             .expect("deep borrow-rebinding test panicked");
+    }
+
+    #[test]
+    fn scalar_observers_borrow_through_aliases_but_updates_keep_ownership() {
+        let read = f(
+            "read",
+            &["s"],
+            Comp::Bind(
+                Box::new(Comp::Return(Value::Var(s("s")))),
+                s("alias"),
+                Box::new(Comp::StrBuiltin(
+                    Builtin::ByteAt,
+                    vec![Value::Var(s("alias")), Value::Int(0)],
+                )),
+            ),
+        );
+        let update = f(
+            "update",
+            &["xs"],
+            Comp::StrBuiltin(Builtin::ArrayPop, vec![Value::Var(s("xs"))]),
+        );
+        let sigs = infer_borrow_sigs(
+            &core(vec![read, update]),
+            &pure_set(&["read", "update"]),
+            &Sigs::new(),
+        );
+        assert_eq!(mask(&sigs, "read"), Some(&vec![true]));
+        assert_eq!(mask(&sigs, "update"), None);
     }
 
     #[test]

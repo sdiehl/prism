@@ -8,10 +8,11 @@
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 use indoc::indoc;
 use prism::{check_modules_on, check_validated_on_in, default_roots, with_prelude, Config, Root};
+
+use crate::support::prism;
 
 // The code the collision carries wherever it is found.
 const DUPLICATE_OP: &str = "E6007";
@@ -90,7 +91,7 @@ fn the_diagnostic_names_both_effects() {
 
 #[test]
 fn checking_the_project_on_disk_reports_the_same_code() {
-    let output = Command::new(env!("CARGO_BIN_EXE_prism"))
+    let output = prism()
         .arg("check")
         .arg(dup_effect_op_project())
         .output()

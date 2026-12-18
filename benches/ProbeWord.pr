@@ -1,0 +1,2 @@
+-- Native word load for checked Core frames.
+pub fn read_word(b : Buf, i : Int) : Int = buf_load_u32_le(b, i)

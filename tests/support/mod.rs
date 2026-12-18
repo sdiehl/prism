@@ -16,18 +16,57 @@ use std::io::Write;
 use std::mem::size_of;
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Output};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 use std::{env, fs, thread};
 
+#[cfg(feature = "native")]
+use prism::build_on;
 use prism::error::Error;
 use prism::eval::Run;
+use prism::store::disk::Store;
+use prism::{commit_to_store, default_roots, with_prelude};
+use serde_json::Value;
+
+/// Scratch directories and the compiler binary under test.
+mod scratch;
+pub use scratch::*;
 
 /// Type-directed generator of small well-typed programs for the differential
 /// determinism gate; shared so every fuzz harness diffs the same fragment.
 pub mod fuzzgen;
+
+/// Invoke the CLI against the fixture's isolated store.
+pub fn run_with_store(store: &Path, args: &[&str]) -> Output {
+    prism()
+        .args(args)
+        .env("PRISM_STORE_PATH", store)
+        .output()
+        .unwrap()
+}
+
+/// Report both streams if the command failed before decoding the response.
+#[track_caller]
+pub fn success_json(output: &Output) -> Value {
+    assert_success(output);
+    serde_json::from_slice(&output.stdout).unwrap()
+}
+
+/// Commit the fixture with the default prelude and return the resulting store.
+pub fn commit_program(prog: &str, root: &Path) -> Store {
+    let cfg = store_cfg(root.to_path_buf());
+    commit_to_store(&with_prelude(prog), &default_roots(Path::new(".")), &cfg)
+        .expect("commit_to_store");
+    Store::open_or_create(root).expect("open store")
+}
+
+/// Compile one parity case using the same roots and cache policy as the interpreter.
+#[cfg(feature = "native")]
+pub fn build_quiet(src: &str, out: &Path) -> Result<(), Error> {
+    build_on(src, &default_roots(Path::new(".")), out, &quiet_cfg())
+}
 
 /// The env var that turns on the runtime's live-cell balance report.
 pub const CHECK_LEAKS: &str = "PRISM_CHECK_LEAKS";
@@ -111,8 +150,7 @@ const REPORT_FORMAT_CLOSE: &str = "\\n";
 /// parity case against an interpreter that never printed it), and a registered
 /// suffix the runtime no longer emits is a stale strip rule that would hide a
 /// future line of real program output.
-#[test]
-fn counter_reports_are_registered() {
+pub fn counter_reports_are_registered() {
     let mut emitted = Vec::new();
     let entries =
         fs::read_dir(RUNTIME_DIR).unwrap_or_else(|e| panic!("cannot read {RUNTIME_DIR}: {e}"));
@@ -158,11 +196,9 @@ fn counter_reports_are_registered() {
 /// terminal output with blank lines and no final newline, and a refusal has to
 /// stay a refusal: a decode that dropped either would quietly change the
 /// reference every native oracle diffs against.
-#[test]
-fn interpreter_memo_round_trips() {
-    let dir = env::temp_dir().join(format!("prism-reference-memo-{}", std::process::id()));
-    let _ = fs::remove_dir_all(&dir);
-    fs::create_dir_all(&dir).expect("memo directory");
+pub fn interpreter_memo_round_trips() {
+    let tmp = TempDir::new("reference", "memo");
+    let dir = tmp.path();
     let identity = GateCacheIdentity::new("memo-test".to_string());
     let runs = r#"fn main() =
   println("a")
@@ -173,18 +209,17 @@ fn interpreter_memo_round_trips() {
   println(undefined_name)
 ";
 
-    let (first, served) = reference_in(Some(&dir), &identity, runs, true).expect("runs");
+    let (first, served) = reference_in(Some(dir), &identity, runs, true).expect("runs");
     assert_eq!(served, Served::Interpreted);
     assert_eq!(first.term, "a\n\nb");
-    let (second, served) = reference_in(Some(&dir), &identity, runs, true).expect("memo");
+    let (second, served) = reference_in(Some(dir), &identity, runs, true).expect("memo");
     assert_eq!((second, served), (first, Served::Memo));
 
-    let cold = reference_in(Some(&dir), &identity, refused, true).expect_err("refused");
+    let cold = reference_in(Some(dir), &identity, refused, true).expect_err("refused");
     let before = INTERPRETATIONS.load(Ordering::Relaxed);
-    let warm = reference_in(Some(&dir), &identity, refused, true).expect_err("memo refusal");
+    let warm = reference_in(Some(dir), &identity, refused, true).expect_err("memo refusal");
     assert_eq!(warm, cold);
     assert_eq!(INTERPRETATIONS.load(Ordering::Relaxed), before);
-    let _ = fs::remove_dir_all(&dir);
 }
 
 /// The value the runtime reported for the counter named by `suffix`, or `None`
@@ -317,45 +352,6 @@ const BEHAVIOR_ENV: &[&str] = &[
     "PRISM_THREAD_NONTAIL",
     "PRISM_CC_FLAGS",
 ];
-
-#[derive(Debug)]
-pub struct TempDir {
-    path: PathBuf,
-}
-
-impl TempDir {
-    pub fn new(scope: &str, tag: &str) -> Self {
-        static COUNTER: AtomicUsize = AtomicUsize::new(0);
-        let n = COUNTER.fetch_add(1, Ordering::Relaxed);
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_or(0, |d| d.as_nanos());
-        let path = env::temp_dir().join(format!(
-            "prism-{scope}-{tag}-{}-{nanos}-{n}",
-            std::process::id()
-        ));
-        fs::create_dir_all(&path).unwrap();
-        Self { path }
-    }
-
-    pub fn path(&self) -> &Path {
-        &self.path
-    }
-
-    pub fn join(&self, path: impl AsRef<Path>) -> PathBuf {
-        self.path.join(path)
-    }
-
-    pub fn store_root(&self) -> PathBuf {
-        self.path.join("store")
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.path);
-    }
-}
 
 pub fn cc() -> String {
     env::var("PRISM_CC").unwrap_or_else(|_| "clang".into())

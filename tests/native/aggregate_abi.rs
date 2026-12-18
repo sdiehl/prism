@@ -90,6 +90,15 @@ fn main() =
   println(succeeds(\() -> fa_fload(fa_new(0, 1.0), 0)))
   println(succeeds(\() -> fa_istore_unaligned(xs, 3, v)))
 ";
+const OOB: &str = "buffer index out of bounds";
+const PACKED_BYTES: &str = r#"
+fn main() =
+  let b = buf_of_string("xABCD")
+  println(buf_load_u32_le(b, 1))
+  println(buf_load_u32_le(buf_new(4, 255), 0))
+  println(buf_load_u32_le(buf_new(4, 0), 0))
+  println(buf_get(b, 0))
+"#;
 const SAMPLES: &str = include_str!("../../docs/examples/packed.pr");
 
 type Build = fn(&str, &[Root], &Path, &Config) -> Result<(), Error>;
@@ -99,6 +108,18 @@ fn check(phase: DumpPhase, build: Build) {
     let scratch = TempDir::new("aggregate", phase.as_str());
     let bin = scratch.join("run");
     let roots = default_roots(Path::new("."));
+    for (len, offset) in [(3, "0"), (4, "-1"), (4, "1"), (4, "18446744073709551616")] {
+        let full = prism::with_prelude(&format!(
+            "fn main() = println(buf_load_u32_le(buf_new({len}, 0), {offset}))\n"
+        ));
+        let err = prism::interpret(&full).expect_err("invalid packed load");
+        assert!(err.to_string().contains(OOB), "{err}");
+        build(&full, &roots, &bin, &crate::configured(OptLevel::O2, true)).unwrap();
+        let out = Command::new(&bin).output().unwrap();
+        assert!(!out.status.success());
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(stderr.contains(OOB), "{phase:?}: {stderr}");
+    }
     for (opt, backend) in [
         (OptLevel::O0, BackendOpt::O0),
         (OptLevel::O2, BackendOpt::O2),
@@ -106,6 +127,7 @@ fn check(phase: DumpPhase, build: Build) {
         let mut cfg = crate::configured(opt, true);
         cfg.update_flags(|f| f.backend_opt = backend);
         for (src, expected) in [
+            (PACKED_BYTES, "1145258561\n4294967295\n0\n120\n"),
             (SAMPLES, "3.5\n0\n7\n"),
             (
                 CHECKED,

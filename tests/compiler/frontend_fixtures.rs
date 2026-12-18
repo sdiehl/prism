@@ -16,12 +16,13 @@
 // 5. Malformed input. A parse error and a type error are refused by every phase
 //    rather than yielding a partial fixture.
 
+use crate::fixtures::{fixture_dir, read};
 use prism::DumpPhase;
 use std::env;
-use std::fs;
-use std::path::{Path, PathBuf};
 
 use serde_json::Value;
+
+use crate::scratch::write_golden;
 
 const FIXTURE_DIR: &str = "tests/fixtures/frontend";
 const ACCEPT: &str = "PRISM_ACCEPT_FRONTEND_FIXTURES";
@@ -38,27 +39,11 @@ const PHASES: [(DumpPhase, &str); 3] = [
 // Sources every seam must refuse.
 const MALFORMED: [&str; 2] = ["malformed_parse", "malformed_type"];
 
-fn fixture_dir() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join(FIXTURE_DIR)
-}
-
 // The committed golden: the dump's bytes with the build stamp punched out, plus
 // one terminating newline for the end-of-file hook. The stamp is still checked
 // live below, against the dump rather than the golden.
 fn golden_document(dump: &str) -> String {
     format!("{}\n", super::seam::json(dump))
-}
-
-// Write a golden atomically (temp then rename) so an interrupted acceptance never
-// leaves a truncated golden behind.
-fn write_golden(path: &Path, bytes: &str) {
-    let tmp = path.with_extension("tmp");
-    fs::write(&tmp, bytes).unwrap_or_else(|e| panic!("write {}: {e}", tmp.display()));
-    fs::rename(&tmp, path).unwrap_or_else(|e| panic!("rename to {}: {e}", path.display()));
-}
-
-fn read(path: &Path) -> String {
-    fs::read_to_string(path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()))
 }
 
 // The golden gate: the positive source dumps deterministically through every seam,
@@ -67,7 +52,7 @@ fn read(path: &Path) -> String {
 #[test]
 fn frontend_seam_goldens_hold() {
     let accepting = env::var_os(ACCEPT).is_some();
-    let dir = fixture_dir();
+    let dir = fixture_dir(FIXTURE_DIR);
     let src = read(&dir.join(format!("{POSITIVE_STEM}.pr")));
     for (phase, schema) in PHASES {
         let out = prism::dump(phase, &src).unwrap_or_else(|e| panic!("{phase}: dump: {e}"));
@@ -216,7 +201,7 @@ fn assert_tc_facts(doc: &Value) {
 // Every seam refuses malformed source rather than emitting a partial fixture.
 #[test]
 fn frontend_seam_refuses_malformed() {
-    let dir = fixture_dir();
+    let dir = fixture_dir(FIXTURE_DIR);
     for stem in MALFORMED {
         let src = read(&dir.join(format!("{stem}.pr")));
         for (phase, _) in PHASES {
@@ -233,7 +218,7 @@ fn frontend_seam_refuses_malformed() {
 // while still recognizing it as a (wrongly versioned) export.
 #[test]
 fn frontend_seam_rejects_version_mismatch() {
-    let dir = fixture_dir();
+    let dir = fixture_dir(FIXTURE_DIR);
     for (phase, schema) in PHASES {
         let path = dir.join(format!("{POSITIVE_STEM}.{phase}.mismatch.json"));
         let doc: Value = serde_json::from_str(&read(&path))

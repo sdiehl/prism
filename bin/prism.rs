@@ -479,6 +479,9 @@ enum BootstrapCmd {
         /// One or more `.pr` files or projects to shadow-check
         #[arg(required = true)]
         files: Vec<PathBuf>,
+        /// Compile the Prism checker once and run it natively on each target
+        #[arg(long)]
+        native: bool,
         /// Emit the parity and coverage report as JSON
         #[arg(long)]
         json: bool,
@@ -1182,9 +1185,11 @@ fn dispatch(cmd: Cmd, cfg: &prism::Config) -> CmdResult {
             limit,
             json,
         } => cli::type_query::synth_cmd(file.as_deref(), &at_hole, depth, limit, json, cfg),
-        Cmd::Bootstrap(BootstrapCmd::Check { files, json }) => {
-            cli::bootstrap::check_cmd(&files, json, cfg)
-        }
+        Cmd::Bootstrap(BootstrapCmd::Check {
+            files,
+            json,
+            native,
+        }) => cli::bootstrap::check_cmd(&files, json, native, cfg),
         Cmd::Explain { code } => cli::explain::explain_cmd(&code),
         cmd @ Cmd::Test { .. } => test_dispatch(cmd, cfg),
         Cmd::Verify {

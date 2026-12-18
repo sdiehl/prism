@@ -1,3 +1,4 @@
+use crate::support::idempotent_format as fmt;
 // Snapshot tests for the multi-line layout of record constructors and nested
 // optic updates. A record stacks one field per line once it has more than four
 // fields or nests another constructor; a nested optic update (`{ base | .. }`)
@@ -7,13 +8,6 @@
 //
 // Each case also asserts idempotence: formatting the formatter's own output must
 // reproduce it, so a snapshot can never lock in an unstable layout.
-
-fn fmt(src: &str) -> String {
-    let once = prism::format(src).expect("case must parse");
-    let twice = prism::format(&once).expect("formatted output must parse");
-    assert_eq!(once, twice, "formatter is not idempotent on this case");
-    once
-}
 
 macro_rules! case {
     ($name:ident, $src:expr) => {

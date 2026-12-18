@@ -30,8 +30,8 @@ pub use effect_check::residual_effects;
 pub use effects::{EffectStrategy, OpGrades};
 pub use fbip::{
     balanced, bounded_stack_annots, callable_requirements, check_alloc, check_bounded_stack,
-    check_callable_flow, check_linear, fip_annots, insert_rc, linear_annots, replayable_annots,
-    reuse, CallableRequirements, ClaimError, ClaimErrorKind, ClaimOrigin, Fips,
+    check_callable_flow, check_linear, fip_annots, linear_annots, replayable_annots,
+    CallableRequirements, ClaimError, ClaimErrorKind, ClaimOrigin, Fips,
 };
 pub use graph::DepGraph;
 pub use hash::hex as hash_str;

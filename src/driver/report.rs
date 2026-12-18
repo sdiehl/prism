@@ -8,7 +8,8 @@
 
 use std::{collections::BTreeMap, fmt::Write as _, path::Path};
 
-use crate::core::{elaborate_typed, insert_rc, pp_core_pretty, reuse, Digest};
+use crate::core::typed::source_ownership;
+use crate::core::{elaborate_typed, pp_core_pretty, typed_verification_error, Digest};
 use crate::error::Error;
 use crate::eval::{run, Rv};
 use crate::lex::lex;
@@ -108,7 +109,7 @@ pub fn report_on(src: &str, roots: &[Root], cfg: &Config) -> String {
     let (core, typed, verify_env) = elaboration.into_parts();
     section(&mut out, "core (cbpv)", pp_core_pretty(&core).trim_end());
 
-    if let Err(e) = fip_check(&program, &checked, &core, &typed) {
+    if let Err(e) = fip_check(&program, &checked, &core, &typed, &verify_env) {
         section(&mut out, "fip", &render(e));
         return out;
     }
@@ -125,15 +126,20 @@ pub fn report_on(src: &str, roots: &[Root], cfg: &Config) -> String {
             return out;
         }
     };
-    section(
-        &mut out,
-        "fbip (rc)",
-        pp_core_pretty(&reuse(&insert_rc(&core, &sigs))).trim_end(),
-    );
+    #[cfg(feature = "native")]
+    let for_lowering = typed.clone();
+    match source_ownership(typed, &sigs, &verify_env) {
+        Ok(fbip) => section(&mut out, "fbip (rc)", pp_core_pretty(&fbip).trim_end()),
+        Err(errors) => {
+            let error = typed_verification_error(errors);
+            section(&mut out, "fbip (rc)", &render(error));
+            return out;
+        }
+    }
 
     #[cfg(feature = "native")]
     match lower_opt(
-        typed,
+        for_lowering,
         &verify_env,
         &checked.defs.ctors,
         &checked.op_grades(),

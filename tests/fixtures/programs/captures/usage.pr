@@ -1,0 +1,25 @@
+fn len(borrow xs : List(Int)) : Int =
+  match xs of
+    [] => 0
+    h :: t => 1 + len(t)
+
+fbip fn keep_int(x : Int) : Int = x
+
+fn rev_go(xs : List(Int), acc : List(Int)) : List(Int) =
+  match xs of
+    [] => acc
+    h :: t => rev_go(t, Cons(h, acc))
+
+fn first_or_zero(xs : List(Int)) : Int @ noalloc =
+  match xs of
+    [] => 0
+    h :: _ => h
+
+fn shout(s : String) : Int =
+  println(s)
+  0
+
+fn main() =
+  println(len([1, 2, 3]))
+  println(keep_int(first_or_zero(rev_go([1, 2, 3], Nil))))
+  shout("hi")

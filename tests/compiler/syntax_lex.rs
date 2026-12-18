@@ -12,14 +12,11 @@
 // expressions re-lexed at their absolute source offsets, and each segment and
 // hole token must match the compiler's raw stream.
 
-use std::fs;
-use std::path::{Path, PathBuf};
-
-use prism::{default_roots, interpret_io_on_with_args, with_prelude, Config};
+use crate::fixtures::{fixture_dir, syntax_verdict, SYNTAX_DIR};
+use prism::DumpPhase;
 
 use super::fixture_stems;
 
-const FIXTURE_DIR: &str = "tests/fixtures/syntax";
 const HARNESS: &str = "consumers/lex_check.pr";
 
 // Stems whose raw stream is interpolation-free.
@@ -37,38 +34,8 @@ const CLEAN_STEMS: [&str; 7] = [
 // reproduces the split, so these lex clean as well.
 const INTERP_STEMS: [&str; 3] = ["exprs", "interp", "roundtrip"];
 
-fn fixture_dir() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join(FIXTURE_DIR)
-}
-
-// Run the differential harness over one artifact and capture its single verdict
-// line.
-fn lex_verdict(stem: &str) -> String {
-    let dir = fixture_dir();
-    let src = fs::read_to_string(dir.join(HARNESS)).expect("harness source");
-    let full = with_prelude(&src);
-    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let artifact = dir.join(format!("{stem}.syntax-tokens.json"));
-    let mut sink = Vec::new();
-    let cfg = Config::from_env();
-    let args = vec![artifact.display().to_string()];
-    interpret_io_on_with_args(
-        &full,
-        &default_roots(root),
-        &mut sink,
-        &mut &b""[..],
-        &cfg,
-        args,
-    )
-    .unwrap_or_else(|e| panic!("{stem}: harness run: {e}"));
-    String::from_utf8(sink)
-        .expect("utf8 harness output")
-        .trim()
-        .to_string()
-}
-
 fn assert_clean(stem: &str) {
-    let out = lex_verdict(stem);
+    let out = syntax_verdict(stem, HARNESS, DumpPhase::SyntaxTokens);
     assert!(
         out.starts_with("ok "),
         "{stem}: Prism lexer diverged from the compiler's raw stream: {out}"
@@ -101,7 +68,7 @@ lex_gate! {
 // in a stem list, so a new corpus file cannot slip past the differential gate.
 #[test]
 fn lex_covers_every_stem() {
-    let found = fixture_stems(&fixture_dir(), ".syntax-tokens.json", "mismatch");
+    let found = fixture_stems(&fixture_dir(SYNTAX_DIR), ".syntax-tokens.json", "mismatch");
 
     let mut expected: Vec<String> = CLEAN_STEMS
         .iter()

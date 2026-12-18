@@ -38,6 +38,7 @@
 // and the node numbering punched out, since neither belongs to the document.
 // Reseat with `PRISM_ACCEPT_RESOLVED_FIXTURES=1`.
 
+use crate::fixtures::fixture_dir;
 use prism::DumpPhase;
 use std::collections::HashSet;
 use std::env;
@@ -64,13 +65,9 @@ const ACCEPT: &str = "PRISM_ACCEPT_RESOLVED_FIXTURES";
 // functions, so the join against the live fact table is over just those nodes.
 const STEMS: [&str; 5] = ["classes", "contracts", "decls", "patterns", "stable"];
 
-fn fixture_dir() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join(FIXTURE_DIR)
-}
-
 // Run the harness program over one artifact file in one mode, capturing stdout.
 fn harness(artifact: &Path, mode: &str) -> String {
-    let dir = fixture_dir();
+    let dir = fixture_dir(FIXTURE_DIR);
     let src = fs::read_to_string(dir.join(HARNESS)).expect("harness source");
     let full = with_prelude(&src);
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
@@ -90,7 +87,7 @@ fn harness(artifact: &Path, mode: &str) -> String {
 }
 
 fn golden_path(stem: &str) -> PathBuf {
-    fixture_dir().join(format!("{stem}.{ARTIFACT}.json"))
+    fixture_dir(FIXTURE_DIR).join(format!("{stem}.{ARTIFACT}.json"))
 }
 
 fn read_golden(stem: &str) -> String {
@@ -163,9 +160,9 @@ fn leaf_ids(node: &Value, out: &mut Vec<i64>) {
 // produced this way, from the same source through the same roots, so the two
 // seams' NodeId identities are comparable by construction.
 fn dump_stem(stem: &str, phase: DumpPhase) -> String {
-    let src = fs::read_to_string(fixture_dir().join(format!("{stem}.pr")))
+    let src = fs::read_to_string(fixture_dir(FIXTURE_DIR).join(format!("{stem}.pr")))
         .unwrap_or_else(|e| panic!("{stem}: source: {e}"));
-    dump_at(phase, &with_prelude(&src), &fixture_dir())
+    dump_at(phase, &with_prelude(&src), &fixture_dir(FIXTURE_DIR))
         .unwrap_or_else(|e| panic!("{stem}.{phase}: dump: {e}"))
 }
 
@@ -271,7 +268,7 @@ fn comparable(doc: &str) -> String {
 #[test]
 fn resolved_covers_every_stem() {
     let suffix = format!(".{ARTIFACT}.json");
-    let found = fixture_stems(&fixture_dir(), &suffix, "mismatch");
+    let found = fixture_stems(&fixture_dir(FIXTURE_DIR), &suffix, "mismatch");
     assert_eq!(
         found, STEMS,
         "resolved-syntax fixture stems and the static list have drifted apart"
@@ -283,7 +280,7 @@ fn resolved_covers_every_stem() {
 #[test]
 fn resolved_rejects_wrong_schema() {
     let out = harness(
-        &fixture_dir().join(format!("mismatch.{ARTIFACT}.json")),
+        &fixture_dir(FIXTURE_DIR).join(format!("mismatch.{ARTIFACT}.json")),
         "resolved",
     );
     assert!(
@@ -323,7 +320,7 @@ fn resolved_fails_closed_on_inconsistent_document() {
         ("mismatch_oob_span", "past source length"),
     ] {
         let out = harness(
-            &fixture_dir().join(format!("{fixture}.{ARTIFACT}.json")),
+            &fixture_dir(FIXTURE_DIR).join(format!("{fixture}.{ARTIFACT}.json")),
             "resolved",
         );
         assert!(

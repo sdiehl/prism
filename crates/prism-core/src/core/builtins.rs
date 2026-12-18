@@ -661,6 +661,8 @@ builtins! {
     TbufStore2 "tbuf_store2" "TbufStore2" 155 IDX1 surface 3 Str "(FloatBuf, Int, F64x2) -> FloatBuf";
     IbufLoad2 "ibuf_load2" "IbufLoad2" 156 IDX1 surface 2 Str "(IntBuf, Int) -> I64x2";
     IbufStore2 "ibuf_store2" "IbufStore2" 157 IDX1 surface 3 Str "(IntBuf, Int, I64x2) -> IntBuf";
+    // Four bytes at an arbitrary byte offset, zero-extended into a small Int.
+    BufLoadU32Le "buf_load_u32_le" "BufLoadU32Le" 158 IDX1_RETAG surface 2 Str "(Buf, Int) -> Int";
     ]
 }
 
@@ -688,6 +690,32 @@ const BUILTINS_BY_WIRE_ARR: [Builtin; Builtin::ALL.len()] = {
 pub const BUILTINS_BY_WIRE: &[Builtin] = &BUILTINS_BY_WIRE_ARR;
 
 impl Builtin {
+    /// Scalar observations that neither capture nor update their operands.
+    /// Keep uniqueness-sensitive updates and arena teardown out of this set.
+    #[must_use]
+    pub const fn reads_arguments(self) -> bool {
+        matches!(
+            self,
+            Self::StrLen
+                | Self::StrEq
+                | Self::StrCmp
+                | Self::CharAt
+                | Self::ByteAt
+                | Self::ByteLen
+                | Self::ArrayLen
+                | Self::BufLen
+                | Self::BufGet
+                | Self::BufLoadU32Le
+                | Self::BufEq
+                | Self::BufCmp
+                | Self::BufUtf8Valid
+                | Self::TbufLen
+                | Self::IbufLen
+                | Self::I64Cmp
+                | Self::U64Cmp
+        )
+    }
+
     /// Runtime C symbol. `concat` maps to `prism_str_concat`; the rest are
     /// `prism_<name>`.
     #[must_use]
@@ -971,6 +999,7 @@ mod tag_tests {
                 (Builtin::TbufStore2, "TbufStore2"),
                 (Builtin::IbufLoad2, "IbufLoad2"),
                 (Builtin::IbufStore2, "IbufStore2"),
+                (Builtin::BufLoadU32Le, "BufLoadU32Le"),
             ],
             Builtin::hash_tag,
         );

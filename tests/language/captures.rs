@@ -20,35 +20,7 @@ fn usage(src: &str) -> String {
 // cell (nonportable), one that reaches a named handler instance (nonportable),
 // one that captures a plain value parameter (portable), and one that calls a
 // top-level definition (a portable code reference).
-const CAPTURES_SRC: &str = "
-effect Signal
-  ask(Int) : Int
-
-fn helper(x : Int) : Int = x + 1
-
-fn use_cell(n : Int) : Int =
-  var total := 0
-  for i in srange(1, n) do
-    let f = \\() -> total + helper(i)
-    total := f()
-  total
-
-fn plain(x : Int) : Int =
-  let g = \\() -> x + 1
-  g()
-
-fn named(x : Int) : Int =
-  with acc <- handler
-    ask(v) resume k => k(v + x)
-    return r => r
-  let f = \\() -> acc.ask(x)
-  f()
-
-fn main() =
-  println(use_cell(5))
-  println(plain(3))
-  println(named(4))
-";
+const CAPTURES_SRC: &str = include_str!("../fixtures/programs/captures/captures.pr");
 
 // A `var` cell is nonportable and a plainly-typed value parameter is portable,
 // each named in the closure that captures it.
@@ -91,33 +63,7 @@ fn captures_is_deterministic() {
 // A program mixing an owned/borrowed function, an `fbip` accumulator, a `@
 // noalloc` certificate, and an effectful definition, so every usage column has a
 // distinguishing value to distinguish.
-const USAGE_SRC: &str = "
-fn len(borrow xs : List(Int)) : Int =
-  match xs of
-    Nil => 0
-    Cons(h, t) => 1 + len(t)
-
-fbip fn keep_int(x : Int) : Int = x
-
-fn rev_go(xs : List(Int), acc : List(Int)) : List(Int) =
-  match xs of
-    Nil => acc
-    Cons(h, t) => rev_go(t, Cons(h, acc))
-
-fn first_or_zero(xs : List(Int)) : Int @ noalloc =
-  match xs of
-    Nil => 0
-    Cons(h, _) => h
-
-fn shout(s : String) : Int =
-  println(s)
-  0
-
-fn main() =
-  println(len([1, 2, 3]))
-  println(keep_int(first_or_zero(rev_go([1, 2, 3], Nil))))
-  shout(\"hi\")
-";
+const USAGE_SRC: &str = include_str!("../fixtures/programs/captures/usage.pr");
 
 // Each usage column carries the fact from its canonical source: the `@ noalloc`
 // certificate, the `fbip` discipline, the borrow mask, and the effect row. The

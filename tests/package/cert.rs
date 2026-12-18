@@ -5,11 +5,6 @@
 //! `Lean-checked` decode as recognized-but-unverifiable rather than as corruption.
 //! Every decode is total.
 
-use std::fs;
-use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
-
 use prism::core::Digest;
 use prism::core::HASH_SCHEME;
 use prism::pkg::trust::{AuditReport, IndexRow, RootAudit, Verdict, INDEX_KIND_NAMESPACE};
@@ -21,38 +16,9 @@ use prism::store::disk::{Store, Written};
 use prism::store::CodecError;
 use rstest::rstest;
 
+use crate::support::TempDir;
+
 // A unique scratch directory removed on drop, mirroring the store test harnesses.
-struct TempDir {
-    path: PathBuf,
-}
-
-impl TempDir {
-    fn new(tag: &str) -> Self {
-        static COUNTER: AtomicU64 = AtomicU64::new(0);
-        let n = COUNTER.fetch_add(1, Ordering::Relaxed);
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_or(0, |d| d.as_nanos());
-        let mut path = std::env::temp_dir();
-        path.push(format!(
-            "prism-cert-{tag}-{}-{nanos}-{n}",
-            std::process::id()
-        ));
-        fs::create_dir_all(&path).unwrap();
-        Self { path }
-    }
-
-    fn store(&self) -> Store {
-        Store::open_or_create(self.path.join("store")).unwrap()
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.path);
-    }
-}
-
 // A syntactically valid content-hash stand-in: hex, wider than the shard prefix.
 const SUBJECT: &str = "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08";
 const OTHER_SUBJECT: &str = "60303ae22b998861bce3b28f33eec1be758a213c86c93c076dbe9f558c11c752";
@@ -84,6 +50,10 @@ const fn report(rows: Vec<RootAudit>) -> AuditReport {
         repoints: Vec::new(),
         log_head: None,
     }
+}
+
+fn store_in(tmp: &TempDir) -> Store {
+    Store::open_or_create(tmp.store_root()).unwrap()
 }
 
 #[test]
@@ -159,8 +129,8 @@ fn hostile_bytes_never_panic() {
 
 #[test]
 fn the_gate_emits_exactly_one_cert_and_reruns_are_idempotent() {
-    let tmp = TempDir::new("emit");
-    let store = tmp.store();
+    let tmp = TempDir::new("cert", "emit");
+    let store = store_in(&tmp);
     let cert = parity_cert(&digest(SUBJECT), (BACKEND_INTERP, BACKEND_LLVM));
 
     assert_eq!(emit(&store, &cert).unwrap(), Written::New);
@@ -174,8 +144,8 @@ fn the_gate_emits_exactly_one_cert_and_reruns_are_idempotent() {
 
 #[test]
 fn a_conflicting_certificate_for_a_subject_is_refused() {
-    let tmp = TempDir::new("immutable");
-    let store = tmp.store();
+    let tmp = TempDir::new("cert", "immutable");
+    let store = store_in(&tmp);
     emit(
         &store,
         &parity_cert(&digest(SUBJECT), (BACKEND_INTERP, BACKEND_LLVM)),
@@ -187,8 +157,8 @@ fn a_conflicting_certificate_for_a_subject_is_refused() {
 
 #[test]
 fn attest_emits_then_reuses() {
-    let tmp = TempDir::new("attest");
-    let store = tmp.store();
+    let tmp = TempDir::new("cert", "attest");
+    let store = store_in(&tmp);
     // The attest path's second backend is native LLVM against the interpreter.
     let cert = parity_cert(&digest(SUBJECT), (BACKEND_LLVM, "interpreter"));
     assert_eq!(emit(&store, &cert).unwrap(), Written::New);
@@ -197,8 +167,8 @@ fn attest_emits_then_reuses() {
 
 #[test]
 fn audit_verifies_and_prints_the_certificate() {
-    let tmp = TempDir::new("audit-ok");
-    let store = tmp.store();
+    let tmp = TempDir::new("cert", "audit-ok");
+    let store = store_in(&tmp);
     emit(
         &store,
         &parity_cert(&digest(SUBJECT), (BACKEND_INTERP, BACKEND_LLVM)),
@@ -222,8 +192,8 @@ fn audit_verifies_and_prints_the_certificate() {
 
 #[test]
 fn an_absent_certificate_is_not_a_failure() {
-    let tmp = TempDir::new("absent");
-    let store = tmp.store();
+    let tmp = TempDir::new("cert", "absent");
+    let store = store_in(&tmp);
     assert_eq!(check_cert(&store, SUBJECT), CertStatus::Absent);
     let rep = report(vec![green_row(SUBJECT, CertStatus::Absent)]);
     assert!(rep.ok());
@@ -287,8 +257,8 @@ fn audit_rejects_bad_certificates(
     )]
     case: AuditFailure,
 ) {
-    let tmp = TempDir::new(case.tag());
-    let store = tmp.store();
+    let tmp = TempDir::new("cert", case.tag());
+    let store = store_in(&tmp);
     case.write(&store);
 
     let status = check_cert(&store, SUBJECT);
@@ -313,8 +283,8 @@ fn a_reserved_claim_decodes_as_recognized_but_unverifiable() {
     let decoded = decode_cert(&encode_cert(&reserved)).expect("reserved decodes");
     assert_eq!(decoded.claim, Claim::Reserved(CLAIM_LEAN_CHECKED));
 
-    let tmp = TempDir::new("reserved");
-    let store = tmp.store();
+    let tmp = TempDir::new("cert", "reserved");
+    let store = store_in(&tmp);
     store.put_cert(SUBJECT, &encode_cert(&reserved)).unwrap();
     let status = check_cert(&store, SUBJECT);
     let CertStatus::Unverifiable(desc) = &status else {

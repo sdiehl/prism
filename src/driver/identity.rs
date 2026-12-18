@@ -1272,11 +1272,8 @@ pub(super) fn stdlib_layers(cfg: &Config) -> Result<StdlibHash, Error> {
 // trailing whitespace, so the text survives a whitespace-normalizing hook when
 // it is committed as the prepared prelude.
 //
-// The encoding is content-addressed, so it must be a function of the layers
-// alone. The definition table is keyed by `Sym`, whose order is the interner's
-// allocation order and so differs between processes that interned different
-// names first; emitting it in that order gave one stdlib several encodings and
-// tripped the store's injectivity check. Sort by the spelled name instead.
+// The encoding is content-addressed. Specify spelling order explicitly at
+// the wire boundary, independent of the collection used by the compiler.
 pub(super) fn encode_layers(layers: &StdlibHash) -> String {
     let mut out = String::new();
     for (tag, value) in [
@@ -1404,13 +1401,10 @@ mod stdlib_layer_codec_tests {
 
     #[test]
     fn the_encoding_is_independent_of_interning_order() {
-        // `Sym` orders by interner id, so interning the later name first puts
-        // it first in the definition table. The bytes are a content address
-        // every process sharing a store must agree on, so they follow the
-        // spelled name, not the id.
+        // Intern in reverse spelling order before checking both contracts.
         let later = Sym::new("zz_layer_probe");
         let earlier = Sym::new("aa_layer_probe");
-        assert!(later < earlier, "the probe relies on interning order");
+        assert!(earlier < later, "symbol order must follow spelling");
         let mut layers = sample();
         layers.defs = Hashes::from([
             (later, crate::core::hash_str("d3")),

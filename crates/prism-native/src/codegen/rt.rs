@@ -332,6 +332,8 @@ pub const REUSE_ALLOC: &str = "prism_reuse_alloc";
 pub const REUSE_TOKEN: &str = "prism_reuse_token";
 pub const RC_INC: &str = "prism_rc_inc";
 pub const RC_DEC: &str = "prism_rc_dec";
+/// The runtime word that is non-zero while count statistics are collected.
+pub const RC_STATS: &str = "prism_rc_stats";
 
 // Tagging: box/unbox a 63-bit payload. String literals need no runtime call:
 // codegen bakes each distinct spelling into the image as a static cell and a

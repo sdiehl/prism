@@ -1,0 +1,17 @@
+effect Amb
+  choose(Int) : Int
+
+fn pick() : Int ! {Amb} =
+  let a = choose(2)
+  let b = choose(2)
+  a + b
+
+fn solutions() =
+  handle pick() with
+    choose(m) resume k => flatten(map(\(i) -> k(i), range(0, m)))
+    return r => Cons(r, Nil)
+
+fn main() =
+  let s = solutions()
+  println(length(s))
+  println(sum(s))

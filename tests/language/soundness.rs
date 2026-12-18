@@ -9,11 +9,13 @@
 // proves the coverage rule does not over-reject a fully covered handler.
 
 use std::io::Write;
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 
 use indoc::indoc;
 use prism::error::{ErrKind, Frame, TypeError};
 use prism::Error;
+
+use crate::support::prism;
 
 // Two arms for the same operation `pick`. The second silently shadows the first
 // under one lowering and not another, so it must be a duplicate-arm error.
@@ -1172,7 +1174,7 @@ fn record_pattern_with_spread_is_accepted() {
 /// refusal is reported on the error stream and an accepted line prints its
 /// value on the output stream.
 fn repl_transcript(lines: &str) -> String {
-    let mut child = Command::new(env!("CARGO_BIN_EXE_prism"))
+    let mut child = prism()
         .arg("repl")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())

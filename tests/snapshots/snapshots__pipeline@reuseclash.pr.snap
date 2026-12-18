@@ -345,17 +345,12 @@ source_filename = "prism"
 define i64 @prismfn_main() #0 {
 entry:
   call void @prism_print_int(i64 27)
-  call void @prism_rc_dec(i64 27)
-  call void @prism_rc_dec(i64 0)
   call void @prism_print_nl()
   ret i64 0
 }
 
 ; Function Attrs: nounwind
 declare void @prism_print_int(i64) #0
-
-; Function Attrs: nounwind
-declare void @prism_rc_dec(i64) #0
 
 ; Function Attrs: nounwind
 declare void @prism_print_nl() #0

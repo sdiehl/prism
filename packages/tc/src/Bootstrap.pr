@@ -7,13 +7,13 @@
 
 import Control.Fresh (Fresh, gensym, run_fresh)
 import Control.Solve (Solve)
-import Data.Char (is_upper)
+import Data.Char (is_upper, is_digit)
 import Test (expect_equal)
 import Data.Diff (Divergence, DiffAt, DiffLeftEnd, DiffRightEnd, first_diff)
 import Data.Foldable (length)
 import Data.List (..)
-import Data.Name (Binder, fresh_binder, bound_name, name_id)
-import Data.String (split, starts_with)
+import Data.Name (Name, Binder, fresh_binder, bound_name, name_id)
+import Data.String (split, starts_with, str_slice)
 import Syntax.Ast (..)
 import Syntax.Codec (decode_resolved, decode_surface, decode_tc_input, codec_error_message)
 import Syntax.Resolved (ResolvedDoc, RFunction, rnode_count)
@@ -32,6 +32,8 @@ let arg_resolved : Int = 1
 let arg_surface : Int = 2
 
 let arg_oracle : Int = 3
+
+let arg_prelude : Int = 4
 
 -- The refusals the checker raises as a `Mismatch` whose expected side names a
 -- subset boundary rather than a type. `unsupported_tc_error` reads them back
@@ -122,6 +124,7 @@ type InstanceInfo = InstanceInfo {
 -- while handler frames remain invisible to source lookup.
 type EnvEntry
   = BValue(String, Scheme)
+  | BOrdered(String, Scheme, Name(TyVarSpace))
   | BOperation(String, Scheme)
   | BInstance(String, InstanceInfo)
   | BHandlerFrame(List((String, List(VTy))))
@@ -148,6 +151,7 @@ fn env_get(name : String, env : List(EnvEntry)) : Option(Scheme) =
             None
           else
             env_get(name, rest)
+        BOrdered(_, _, _) => env_get(name, rest)
         BHandlerFrame(_frame) => env_get(name, rest)
 
 fn instance_get(name : String, env : List(EnvEntry)) : Option(InstanceInfo) =
@@ -166,6 +170,7 @@ fn instance_get(name : String, env : List(EnvEntry)) : Option(InstanceInfo) =
             Some(info)
           else
             instance_get(name, rest)
+        BOrdered(_, _, _) => instance_get(name, rest)
         BHandlerFrame(_frame) => instance_get(name, rest)
 
 fn env_put(
@@ -268,12 +273,13 @@ fn input_has(name : String, doc : TcInputDoc) : Bool =
       else
         input_has(name, { doc | functions = rest })
 
-fn item_decls(items : List(Item)) : List(Decl) =
+fn item_decls(items : List(Item)) : List((Decl, Bool)) =
   match items of
     [] => []
     item :: rest =>
       match item of
-        IDecl { decl = decl, .. } => Cons(decl, item_decls(rest))
+        IDecl { decl = decl, declkind = kind, .. } =>
+          Cons((decl, kind == "const"), item_decls(rest))
         _ => item_decls(rest)
 
 fn item_data(items : List(Item)) : List(Item) = filter(is_data_item, items)
@@ -861,20 +867,15 @@ fn unsupported_param_shapes(params : List(Param)) : Option((String, Span, String
   match params of
     [] => None
     p :: rest =>
-      match (p.pat, p.dflt, p.is_borrow) of
-        (Some(pat), _, _) =>
+      -- Borrow changes ownership at the call boundary, not the inferred scheme.
+      match (p.pat, p.dflt) of
+        (Some(pat), _) =>
           Some(("pattern-parameter", pat.span, "pattern parameters are not T1"))
-        (_, Some(value), _) =>
+        (_, Some(value)) =>
           Some((
               "default-parameter",
               value.span,
               "default parameters are not T1",
-            ))
-        (_, _, true) =>
-          Some((
-              "borrow-parameter",
-              Span { lo = 0, hi = 0 },
-              "borrow parameters are not T1",
             ))
         _ => unsupported_param_shapes(rest)
 
@@ -1096,7 +1097,7 @@ fn unsupported_decl(
   match unsupported_param_shapes(decl.params) of
     Some(found) => Some(found)
     None =>
-      if length(decl.constraints) > 0 then
+      if length(decl.constraints) > 0 && ordered_key(decl) == None then
         Some(("constraint", decl.span, "class constraints are not T1"))
       elif length(decl.wheres) > 0 then
         Some(("where", decl.span, "where bindings are not T1"))
@@ -1115,10 +1116,7 @@ fn unsupported_decl(
                 None => None
 
 fn unsupported_modifier(decl : Decl) : Bool =
-  if (decl.is_replayable
-      || decl.is_no_alloc
-      || decl.is_bounded_stack
-      || decl.is_linear) then
+  if decl.is_replayable || decl.is_bounded_stack || decl.is_linear then
     true
   else
     match decl.fip_word of
@@ -1273,6 +1271,7 @@ fn env_metas(env : List(EnvEntry)) : (List(Int), List(Int)) ! {Solve(Sol)} =
                 )
             BInstance(_name, info) =>
               append_metas(vtys_metas(info.args), (rest_ty, rest_row))
+            BOrdered(_, _, _) => (rest_ty, rest_row)
             BHandlerFrame(frame) =>
               append_metas(frame_metas(frame), (rest_ty, rest_row))
 
@@ -1538,6 +1537,9 @@ fn infer_bin(
     VBool
   elif op == "<" || op == "<=" || op == ">" || op == ">=" then
     unify_v(lt, rt)
+    match zonk_v(lt) of
+      VMeta(_) => unify_v(lt, VInt)
+      _ => ()
     VBool
   else
     unify_v(lt, rt)
@@ -1597,7 +1599,7 @@ fn infer_annot_params_go(
     param :: rest =>
       let ty =
         match param.ty of
-          Some(t) => annot_ty_of(t, names, rows)
+          Some(t) => signature_type(t, names, rows)
           None => fresh_ty_meta()
       infer_annot_params_go(
           rest,
@@ -2707,38 +2709,117 @@ fn written_row_residuals_go(
             written_row_residuals_go(rest, Cons(residual, seen))
         _ => written_row_residuals_go(rest, seen)
 
+-- Only a single explicit Ord variable is supported. A constrained binding
+-- stays hidden unless the caller supplies that same ordering assumption.
+let ordering_class = "Ord"
+
+fn ordered_key(decl : Decl) : Option(String) =
+  match decl.constraints of
+    [Constraint { cls = cls, ty = TyVar(key), .. }] =>
+      if (cls == ordering_class
+          && string_member(
+              key,
+              append(
+                  concat_map(param_tyvars, decl.params),
+                  option_tyvars(decl.ret),
+                ),
+            )) then
+        Some(key)
+      else
+        None
+    _ => None
+
+fn ordered_env(env : List(EnvEntry), key : VTy) : List(EnvEntry) =
+  match env of
+    [] => []
+    BOrdered(name, scheme, witness) :: rest =>
+      let vars = filter(\(b) -> not(bound_name(b) == witness), scheme.tyvars)
+      let body = apply_v(subst_ty(subst_empty, witness, key), scheme.body)
+      env_put(
+          name,
+          { scheme | tyvars = vars, body = body },
+          ordered_env(rest, key),
+        )
+    x :: rest => Cons(x, ordered_env(rest, key))
+
+type Inferred = Inferred { scheme: Scheme, ordered: Option(Name(TyVarSpace)) }
+
+fn publish(
+  name : String,
+  info : Inferred,
+  env : List(EnvEntry)
+) : List(EnvEntry) =
+  match info.ordered of
+    None => env_put(name, info.scheme, env)
+    Some(witness) => Cons(BOrdered(name, info.scheme, witness), env)
+
+-- An unwritten ordering brand is fresh at each annotation site. Unification
+-- with the body relates the brands of trees that share a representation.
+fn signature_type(
+  t : Ty,
+  names : List((String, VTy)),
+  rows : List((String, Tail))
+) : VTy ! {Solve(Sol), TcFail} =
+  let ty = annot_ty_of(t, names, rows)
+  match ty of
+    VCon(name, [k, v]) =>
+      if name == "Map" then
+        VCon(name, [k, v, fresh_ty_meta()])
+      else
+        ty
+    _ => ty
+
 fn infer_decl(
   decl : Decl,
+  constant : Bool,
   env : List(EnvEntry),
   ctors : List(CtorInfo)
-) : Result(Scheme, TcError) ! {Fresh} =
-  run_tc(\() -> infer_decl_action(decl, env, ctors))
+) : Result(Inferred, TcError) ! {Fresh} =
+  run_tc(\() -> infer_decl_action(decl, constant, env, ctors))
 
 fn infer_decl_action(
   decl : Decl,
+  constant : Bool,
   env : List(EnvEntry),
   ctors : List(CtorInfo)
-) : Scheme ! {Solve(Sol), TcFail, Fresh} =
+) : Inferred ! {Solve(Sol), TcFail, Fresh} =
   let annotation = annotation_names(decl)
+  let ordered =
+    match ordered_key(decl) of
+      None => None
+      Some(key) =>
+        match tyname_get(key, annotation.tys) of
+          Some(VVar(witness)) => Some(witness)
+          _ => tc_fail(Mismatch("ordering variable", key))
+  let bindings =
+    match ordered of
+      None => env
+      Some(witness) => ordered_env(env, VVar(witness))
   let (params, local) =
-    infer_annot_params(decl.params, env, annotation.tys, annotation.rows)
+    infer_annot_params(decl.params, bindings, annotation.tys, annotation.rows)
   let result =
     match decl.ret of
-      Some(ty) => annot_ty_of(ty, annotation.tys, annotation.rows)
+      Some(ty) => signature_type(ty, annotation.tys, annotation.rows)
       None => fresh_ty_meta()
   let ambient = row_open([], fresh_row_meta())
-  let self_ty = v_fun(params, c_ret(result, ambient))
+  let self_ty =
+    if constant then
+      result
+    else
+      v_fun(params, c_ret(result, ambient))
   let self_env = env_put(decl.name, mono(self_ty), local)
   let body_ty = infer_expr(decl.body, ambient, self_env, ctors, annotation.tys)
   unify_v(body_ty, result)
   check_declared_row(decl, annotation.tys, annotation.rows, ambient)
-  let keep = written_row_residuals(annotation.rows)
+  let written = written_row_residuals(annotation.rows)
+  let callbacks = free_row_metas_v(zonk_v(VTuple(params)))
+  let keep = append(written, callbacks)
   let inferred = generalize([], [], close_rows_v_except(keep, self_ty))
-  -- Quantifier order is part of the spelling, so it is copied rather than
-  -- chosen: what the body forced the checker to invent comes first, and what
-  -- the signature wrote down follows in the order it was written.
-  { inferred
-  | tyvars = append(inferred.tyvars, used_binders(annotation.tyvars, inferred.body))
+  let vars =
+    append(inferred.tyvars, used_binders(annotation.tyvars, inferred.body))
+  Inferred {
+    scheme = { inferred | tyvars = vars },
+    ordered = ordered
   }
 
 -- An effect-row annotation is an upper bound, not the reported row: what a
@@ -2967,7 +3048,7 @@ fn canon_label(
 -- The version of the canonical scheme spelling this checker emits. The Rust
 -- side pins the same identifier and refuses a mismatched header, so a change
 -- to canon_v/canon_scheme output must bump both sides in one commit.
-fn scheme_contract() : String = "prism-scheme-canon-v1"
+fn scheme_contract() : String = "prism-scheme-canon-v2"
 
 fn canon_scheme(scheme : Scheme) : String =
   let phantom = phantom_row_binders(scheme.rowvars, scheme.body)
@@ -2977,7 +3058,34 @@ fn canon_scheme(scheme : Scheme) : String =
   if n == 0 then
     body
   else
-    "forall {canon_binders(n, 0)}. {body}"
+    "forall {canon_binders(n, 0)}. {number_uses(body, 0, 0, [])}"
+
+-- Number references by first use. The leading binder count still includes
+-- unused binders. Read the entire decimal index so $1 cannot capture $10.
+fn binder_end(body : String, i : Int) : Int =
+  if i >= byte_len(body) || not(is_digit(byte_at(body, i))) then
+    i
+  else
+    binder_end(body, i + 1)
+
+fn number_uses(
+  body : String,
+  start : Int,
+  i : Int,
+  seen : List(String)
+) : String =
+  if i >= byte_len(body) then
+    str_slice(body, start, i)
+  elif (byte_at(body, i) == byte_at("$", 0) && binder_end(body, i + 1) > i + 1) then
+    let end = binder_end(body, i + 1)
+    let key = str_slice(body, i, end)
+    let (index, next) =
+      match position(\(x) -> x == key, seen) of
+        Some(j) => (j, seen)
+        None => (length(seen), append(seen, [key]))
+    "{str_slice(body, start, i)}${index}{number_uses(body, end, end, next)}"
+  else
+    number_uses(body, start, i + 1, seen)
 
 fn canon_binders(n : Int, i : Int) : String =
   if i >= n then
@@ -2998,12 +3106,58 @@ fn expected_for(names : List(String), lines : List(String)) : List(String) =
       names,
     )
 
+-- A forward reference may use a later independently inferable definition.
+-- Remove each dependency from the candidate set before descending so mutual
+-- recursion stays uncovered. Never consult the expected scheme.
+fn infer_with_dependencies(
+  entry : (Decl, Bool),
+  candidates : List((Decl, Bool)),
+  env : List(EnvEntry),
+  ctors : List(CtorInfo),
+  row_data : List(String)
+) : Result(Inferred, TcError) ! {Fresh} =
+  let (decl, constant) = entry
+  match infer_decl(decl, constant, env, ctors) of
+    Err(Mismatch(want, name)) =>
+      let missing = Err(Mismatch(want, name))
+      if not(want == want_t1_binding) then
+        missing
+      else
+        match filter(\(pair) -> fst(pair).name == name, candidates) of
+          [(dep, is_const)] =>
+            match (first_some(
+                  unsupported_decl(dep, row_data),
+                  first_unsupported(dep.body, row_data),
+                )) of
+              Some(_) => missing
+              None =>
+                let rest =
+                  filter(\(pair) -> not(fst(pair).name == name), candidates)
+                match (infer_with_dependencies(
+                      (dep, is_const),
+                      rest,
+                      env,
+                      ctors,
+                      row_data,
+                    )) of
+                  Err(_) => missing
+                  Ok(scheme) =>
+                    infer_with_dependencies(
+                        entry,
+                        rest,
+                        publish(name, scheme, env),
+                        ctors,
+                        row_data,
+                      )
+          _ => missing
+    other => other
+
 -- The workbench's whole state travels here: the remaining declarations, the
 -- three artifact views, and the four accumulators the report is built from.
 -- Both fact lists are accumulated in reverse and turned once at the end.
 -- lint: allow(L0103, L0105)
 fn check_decls(
-  decls : List(Decl),
+  decls : List((Decl, Bool)),
   resolved : ResolvedDoc,
   input : TcInputDoc,
   ctors : List(CtorInfo),
@@ -3017,7 +3171,7 @@ fn check_decls(
 ) : (List(ShadowFact), List(Unsupported), Int, Int) ! {Fresh} =
   match decls of
     [] => (reverse(facts), reverse(unsupported), supported_nodes, total_nodes)
-    decl :: rest =>
+    (decl, constant) :: rest =>
       match resolved_get(decl.name, resolved.functions) of
         None =>
           check_decls(
@@ -3085,7 +3239,13 @@ fn check_decls(
                     total_nodes + nodes,
                   )
               None =>
-                match infer_decl(decl, env, ctors) of
+                match (infer_with_dependencies(
+                      (decl, constant),
+                      rest,
+                      env,
+                      ctors,
+                      row_data,
+                    )) of
                   Err(err) =>
                     match unsupported_tc_error(err, ctors, operations) of
                       Some((kind, reason)) =>
@@ -3131,7 +3291,7 @@ fn check_decls(
                   Ok(scheme) =>
                     let fact = ShadowFact {
                       name = decl.name,
-                      scheme = canon_scheme(scheme)
+                      scheme = canon_scheme(scheme.scheme)
                     }
                     check_decls(
                         rest,
@@ -3140,7 +3300,7 @@ fn check_decls(
                         ctors,
                         operations,
                         row_data,
-                        env_put(decl.name, scheme, env),
+                        publish(decl.name, scheme, env),
                         Cons(fact, facts),
                         unsupported,
                         supported_nodes + nodes,
@@ -3151,6 +3311,7 @@ fn check_artifacts(
   tc_input_text : String,
   resolved_text : String,
   surface_text : String,
+  prelude_text : String,
   oracle_text : String
 ) : Result(Workbench, String) =
   match decode_tc_input(tc_input_text) of
@@ -3165,22 +3326,67 @@ fn check_artifacts(
               if not(surface.source.text == resolved.source.text) then
                 Err("artifact source mismatch")
               else
-                Ok(
-                    run_fresh(
-                        \() -> build_workbench(surface.items, resolved, input, oracle_text),
-                      ),
-                  )
+                match decode_surface(prelude_text) of
+                  Err(e) => Err("prelude: {codec_error_message(e)}")
+                  Ok(prelude) =>
+                    Ok(
+                        run_fresh(
+                            \() -> build_workbench(surface.items, prelude.items, resolved, input, oracle_text),
+                          ),
+                      )
+
+-- Read the ordering method from the same declaration as the Rust checker.
+-- Its class parameter stays rigid until a constrained caller supplies a key.
+fn ordering_methods(
+  items : List(Item),
+  base : List(EnvEntry)
+) : List(EnvEntry) ! {Fresh} =
+  match items of
+    [] => base
+    IClass { name = cls, param = param, methods = [method], .. } :: rest =>
+      if cls == ordering_class then
+        let binder = fresh_binder(param)
+        let witness = bound_name(binder)
+        let ty = ty_of(method.ty, [(param, VVar(witness))])
+        Cons(BOrdered(method.name, mono(ty), witness), base)
+      else
+        ordering_methods(rest, base)
+    _ :: rest => ordering_methods(rest, base)
+
+fn support_env(
+  decls : List((Decl, Bool)),
+  ctors : List(CtorInfo),
+  base : List(EnvEntry)
+) : List(EnvEntry) ! {Fresh} =
+  match decls of
+    [] => base
+    (d, constant) :: rest =>
+      let others = support_env(rest, ctors, base)
+      match (first_some(unsupported_decl(d, []), first_unsupported(d.body, []))) of
+        Some(_) => others
+        None =>
+          match infer_decl(d, constant, base, ctors) of
+            Err(_) => others
+            Ok(info) => publish(d.name, info, others)
 
 fn build_workbench(
   items : List(Item),
+  prelude : List(Item),
   resolved : ResolvedDoc,
   input : TcInputDoc,
   oracle_text : String
 ) : Workbench ! {Fresh} =
   let row_data = row_kind_data_names(items)
-  let ctors = ctor_infos(items, row_data)
+  let local = ctor_infos(items, row_data)
   let operations = operation_table(items)
-  let env = op_env(items, row_data, ctor_env(ctors, []))
+  let wired = ctor_infos(prelude, [])
+  let ctors = append(local, wired)
+  let base = support_env(
+      item_decls(prelude),
+      wired,
+      ordering_methods(prelude, ctor_env(wired, [])),
+    )
+  let env = op_env(items, row_data, ctor_env(local, base))
   let (facts, unsupported, supported_nodes, total_nodes) = check_decls(
       item_decls(items),
       resolved,
@@ -3264,14 +3470,23 @@ fn contradictory_named_dispatch() : Unit ! {Solve(Sol), TcFail, Fresh} =
   let _second = infer_directed("write", info, [str_arg], ambient, env, [], [])
   ()
 
--- Artifact bytes are supplied in memory by the Rust CLI. The only output is a
--- compact protocol Rust renders as either text or the stable JSON report.
+-- The interpreter receives artifact text directly. Native processes receive
+-- paths because a syntax tree can exceed the operating system argument limit.
+let artifact_files : String = "--artifact-files"
+
+fn artifact(index : Int) =
+  if arg(arg_tc_input) == artifact_files then
+    read_file(arg(index + 1))
+  else
+    arg(index)
+
 fn main() =
   match (check_artifacts(
-        arg(arg_tc_input),
-        arg(arg_resolved),
-        arg(arg_surface),
-        arg(arg_oracle),
+        artifact(arg_tc_input),
+        artifact(arg_resolved),
+        artifact(arg_surface),
+        artifact(arg_prelude),
+        artifact(arg_oracle),
       )) of
     Err(message) => println("ERROR\t{message}")
     Ok(report) =>

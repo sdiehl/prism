@@ -1698,15 +1698,21 @@ mod tests {
         let group = [&f];
         let deps = Hashes::default();
         let meta: BTreeMap<Sym, String> = BTreeMap::new();
+        let hashes = hash_group(std::slice::from_ref(&f), &deps, &meta);
         let bytes = encode_def(&AnonEntry {
             group: &group,
             target: 0,
-            hash: &crate::core::hash_str("test-hash"),
+            hash: &hashes[&f.name],
             deps: &deps,
             meta: &meta,
         });
         let decoded = decode_def(&bytes).expect("unboxed products decode");
         assert_eq!(decoded.group.len(), 1);
+        assert_ne!(decoded.target_func().name, f.name);
+        assert_eq!(decoded.rehash().as_ref(), Some(&decoded.contract));
+        for end in 0..bytes.len() {
+            assert!(decode_def(&bytes[..end]).is_err());
+        }
         let out = &decoded.group[0].body;
         let Comp::Bind(rhs, _, rest) = out else {
             panic!("bind shape lost: {out:?}");

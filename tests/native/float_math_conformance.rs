@@ -39,6 +39,8 @@ use prism::codegen::rt::{write_libm_archive, write_runtime_for, RuntimeProfile};
 use prism::codegen::MAIN_SYMBOL;
 use prism::eval::owned_math as m;
 
+use crate::support::{cc, have};
+
 // The op table, shared by the C shim's switch and the Rust reference below. Order
 // is the wire tag; keep the two in lockstep.
 const UNARY: &[(&str, fn(f64) -> f64)] = &[
@@ -68,17 +70,6 @@ const BINARY: &[(&str, fn(f64, f64) -> f64)] = &[
 ];
 
 const SWEEP: u64 = 20_000;
-
-fn cc() -> String {
-    std::env::var("PRISM_CC").unwrap_or_else(|_| "clang".into())
-}
-
-fn have_cc() -> bool {
-    Command::new(cc())
-        .arg("--version")
-        .output()
-        .is_ok_and(|o| o.status.success())
-}
 
 fn splitmix64(state: &mut u64) -> u64 {
     *state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
@@ -251,7 +242,7 @@ printf("%016llx\n", (unsigned long long)rb);
 
 #[test]
 fn native_float_math_matches_interpreter() {
-    if !have_cc() {
+    if !have(&cc()) {
         eprintln!("skipping math conformance: C compiler `{}` not found", cc());
         return;
     }

@@ -1,8 +1,9 @@
 use std::fs;
 use std::path::Path;
-use std::process::Command;
 
 use serde_json::Value;
+
+use crate::support::{assert_success, prism};
 
 /// The pure first-order fixture and its pinned fail-closed boundary: a list,
 /// three rank-n paths, and a higher-kinded application stay uncovered.
@@ -50,12 +51,36 @@ const HANDLER_UNCOVERED: &[(&str, &str)] = &[];
 /// A byte copy of the pure fixture, in a directory that also defines the two
 /// modules the shadow itself imports.
 const HOSTILE_FIXTURE: &str = "tests/fixtures/bootstrap/hostile/t1.pr";
+
 /// The report field that legitimately differs between the two copies.
 const SOURCE_FIELD: &str = "source";
 
+const LIST: &str = "lib/std/Data/List.pr";
+const MAP: &str = "lib/std/Data/Map.pr";
+
+#[test]
+fn bootstrap_covers_list_and_map() {
+    let list = check(LIST);
+    assert_parity(&list, 468, 468, &[]);
+    assert_eq!(
+        scheme(&list, "map"),
+        "forall $0 $1 $2. (($0) -> $1 ! {$2}, List($0)) -> List($1) ! {$2}"
+    );
+    let map = check(MAP);
+    assert_parity(&map, 424, 424, &[]);
+    assert_eq!(
+        scheme(&map, "map_insert"),
+        "forall $0 $1 $2. ($0, $1, Map($0, $1, $2)) -> Map($0, $1, $2)"
+    );
+    assert_eq!(
+        scheme(&map, "map_empty"),
+        "forall $0 $1 $2. Map($0, $1, $2)"
+    );
+}
+
 fn check(fixture: &str) -> Value {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let output = Command::new(env!("CARGO_BIN_EXE_prism"))
+    let output = prism()
         .current_dir(root)
         .env_remove("PRISM_TOOL_PACKAGES_ROOT")
         .args(["bootstrap", "check", fixture, "--json"])
@@ -67,6 +92,26 @@ fn check(fixture: &str) -> Value {
         String::from_utf8_lossy(&output.stderr)
     );
     serde_json::from_slice(&output.stdout).expect("bootstrap JSON")
+}
+
+#[test]
+fn native_checker_reproduces_interpreted_batch() {
+    let reports = |native: bool| {
+        let mut cmd = prism();
+        cmd.current_dir(env!("CARGO_MANIFEST_DIR"))
+            .env_remove("PRISM_TOOL_PACKAGES_ROOT")
+            .args(["bootstrap", "check", "--json"]);
+        if native {
+            cmd.arg("--native");
+        }
+        let output = cmd
+            .args([HOSTILE_FIXTURE, ROW_FIXTURE, HANDLER_FIXTURE, LIST, MAP])
+            .output()
+            .expect("run bootstrap batch");
+        assert_success(&output);
+        output.stdout
+    };
+    assert_eq!(reports(true), reports(false));
 }
 
 /// The report's shape, its parity verdict, and the contract it speaks, checked
@@ -124,12 +169,10 @@ fn bootstrap_check_reports_parity_and_coverage() {
         scheme(&report, "use_fn"),
         "forall $0 $1. (($0) -> $1, $0) -> $1"
     );
-    // The order of those quantifiers is itself part of the spelling, and this
-    // is the case that can tell the two orders apart: `y` is inferred and `a`
-    // is written, so the inferred binder is first and the written one second.
+    // The written variable occurs first even though the solver generalizes it last.
     assert_eq!(
         scheme(&report, "mixed_pair"),
-        "forall $0 $1. ($1, $0) -> ($1, $0)"
+        "forall $0 $1. ($0, $1) -> ($0, $1)"
     );
     // `z` is encountered before `a`, despite sorting after it.
     assert_eq!(
@@ -196,11 +239,11 @@ fn bootstrap_check_agrees_on_effect_rows() {
     // and widening can add body effects before that brand becomes rigid.
     assert_eq!(
         scheme(&report, "relay"),
-        "forall $0 $1 $2. (($1) -> $2 ! {Tick, $0}, $1) -> $2 ! {Tick, $0}"
+        "forall $0 $1 $2. (($0) -> $1 ! {Tick, $2}, $0) -> $1 ! {Tick, $2}"
     );
     assert_eq!(
         scheme(&report, "relay2"),
-        "forall $0 $1 $2. ($1, ($1) -> $2 ! {$0}) -> $2 ! {$0}"
+        "forall $0 $1 $2. ($0, ($0) -> $1 ! {$2}) -> $1 ! {$2}"
     );
     assert_eq!(
         scheme(&report, "two_rows"),
@@ -220,7 +263,7 @@ fn bootstrap_check_agrees_on_effect_rows() {
     assert_eq!(scheme(&report, "no_call_effectful"), "() -> Unit ! {Tick}");
     assert_eq!(
         scheme(&report, "shifted"),
-        "forall $0 $1 $2. (() -> Unit, ($1) -> $2 ! {$0}, $1) -> $2 ! {$0}"
+        "forall $0 $1 $2. (() -> Unit, ($0) -> $1 ! {$2}, $0) -> $1 ! {$2}"
     );
 }
 
@@ -229,7 +272,7 @@ fn bootstrap_check_agrees_on_effect_rows() {
 #[test]
 fn bootstrap_open_row_requires_tail_syntax() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let output = Command::new(env!("CARGO_BIN_EXE_prism"))
+    let output = prism()
         .current_dir(root)
         .env_remove("PRISM_TOOL_PACKAGES_ROOT")
         .args(["check", BARE_ROW_LABEL_FIXTURE])

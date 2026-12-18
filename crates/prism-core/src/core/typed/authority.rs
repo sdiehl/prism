@@ -10,14 +10,14 @@ use std::marker::PhantomData;
 use prism_common::sym::Sym;
 
 use super::verify::{check_functions, CoreViolation, TypedCorePhase, VerifyEnv};
-use super::TypedCoreFn;
+use super::{TypedComp, TypedCoreFn};
 use crate::core::Core;
 
 /// Whole-program typed Core awaiting independent verification at phase `P`.
 ///
 /// This is the honest result type for rewrites and partial SCC work: its
 /// functions carry witnesses awaiting the independent whole-program check,
-/// and only [`verify`] can promote them to the authoritative [`TypedCore`]
+/// and only independent verification can promote them to the authoritative [`TypedCore`]
 /// marker the next compiler transition consumes.
 #[derive(Debug, PartialEq)]
 pub struct UncheckedTypedCore<P> {
@@ -58,7 +58,7 @@ impl<P> UncheckedTypedCore<P> {
 /// Independently verified whole-program typed Core at phase `P`.
 ///
 /// There is intentionally no public `new` or `from_functions`: forgeable typed
-/// nodes are valid verifier inputs, but only [`verify`] can mint this marker.
+/// nodes are valid verifier inputs, but only the independent verifier can mint this marker.
 ///
 /// ```compile_fail
 /// use prism_core::core::{TypedCore, TypedCoreFn, TypedElaborated};
@@ -149,7 +149,7 @@ pub fn verify<P: TypedCorePhase>(
     core: UncheckedTypedCore<P>,
     env: &VerifyEnv,
 ) -> Result<TypedCore<P>, Vec<CoreViolation>> {
-    check_functions::<P>(core.functions(), env)?;
+    check_functions::<P>(core.functions(), env, None)?;
     Ok(TypedCore::from_verified(core.into_functions()))
 }
 
@@ -162,5 +162,96 @@ pub fn audit<P: TypedCorePhase>(
     core: &TypedCore<P>,
     env: &VerifyEnv,
 ) -> Result<(), Vec<CoreViolation>> {
-    check_functions::<P>(core.functions(), env)
+    check_functions::<P>(core.functions(), env, None)
+}
+
+/// A verified assembly paired with the exact environment that checked it.
+/// Consuming the stage invalidates any right to skip future checks.
+#[derive(Debug)]
+pub struct VerifiedStage<'a, P> {
+    core: TypedCore<P>,
+    env: &'a VerifyEnv,
+}
+
+/// Pending body replacements. This module owns the change set. Passes have
+/// no mutable access to the original functions, signatures or environment.
+#[derive(Debug)]
+pub struct BodyEdits<'a, P> {
+    draft: UncheckedTypedCore<P>,
+    changed: Vec<bool>,
+    env: &'a VerifyEnv,
+}
+
+impl<'a, P: TypedCorePhase> VerifiedStage<'a, P> {
+    /// Check the entire input, including duplicate globals and references.
+    ///
+    /// # Errors
+    /// Returns all independent verifier findings.
+    pub fn check(
+        draft: UncheckedTypedCore<P>,
+        env: &'a VerifyEnv,
+    ) -> Result<Self, Vec<CoreViolation>> {
+        Ok(Self {
+            core: verify(draft, env)?,
+            env,
+        })
+    }
+
+    #[must_use]
+    pub const fn core(&self) -> &TypedCore<P> {
+        &self.core
+    }
+
+    #[must_use]
+    pub const fn env(&self) -> &'a VerifyEnv {
+        self.env
+    }
+
+    #[must_use]
+    pub fn into_core(self) -> TypedCore<P> {
+        self.core
+    }
+
+    pub(super) fn rewrite(
+        self,
+        mut replace: impl FnMut(&TypedComp) -> Option<TypedComp>,
+    ) -> BodyEdits<'a, P> {
+        let mut draft = self.core.into_unchecked();
+        let changed = draft
+            .fns
+            .iter_mut()
+            .map(|function| {
+                if let Some(body) = replace(&function.body) {
+                    function.body = body;
+                    true
+                } else {
+                    false
+                }
+            })
+            .collect();
+        BodyEdits {
+            draft,
+            changed,
+            env: self.env,
+        }
+    }
+}
+
+impl<'a, P: TypedCorePhase> BodyEdits<'a, P> {
+    #[must_use]
+    pub fn functions(&self) -> &[TypedCoreFn] {
+        self.draft.functions()
+    }
+
+    /// Verify each replaced body in program order against all global signatures.
+    ///
+    /// # Errors
+    /// Returns the same findings as a full check of the resulting assembly.
+    pub fn verify(self) -> Result<VerifiedStage<'a, P>, Vec<CoreViolation>> {
+        check_functions::<P>(self.functions(), self.env, Some(&self.changed))?;
+        Ok(VerifiedStage {
+            core: TypedCore::from_verified(self.draft.into_functions()),
+            env: self.env,
+        })
+    }
 }

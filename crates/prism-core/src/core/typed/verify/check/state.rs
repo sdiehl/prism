@@ -1,5 +1,6 @@
 //! Lexical, diagnostic, and reuse-credit state for the typed Core checker.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::marker::PhantomData;
 
@@ -20,7 +21,7 @@ impl<'a, P: TypedCorePhase> Checker<'a, P> {
     pub(super) fn new(
         function: Sym,
         env: &'a VerifyEnv,
-        globals: &'a BTreeMap<Sym, CoreFnSig>,
+        globals: &'a BTreeMap<Sym, &'a CoreFnSig>,
     ) -> Self {
         Self {
             function,
@@ -47,7 +48,7 @@ impl<'a, P: TypedCorePhase> Checker<'a, P> {
         });
     }
 
-    pub(super) fn at(&mut self, segment: impl Into<String>, f: impl FnOnce(&mut Self)) {
+    pub(super) fn at(&mut self, segment: impl Into<Cow<'static, str>>, f: impl FnOnce(&mut Self)) {
         self.path.push(segment.into());
         f(self);
         self.path.pop();

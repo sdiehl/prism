@@ -31,9 +31,9 @@ use prism::{build_on, default_roots, Config, Root};
 #[cfg(feature = "mlir")]
 use crate::support::have;
 use crate::support::{
-    check_native_parity_costed, cleanup_bin, corpus_candidates, corpus_drops, interpreted,
-    leak_free, parallel_collect, require_cc, shard_by, sharded_corpus, source, temp_bin, CaseCost,
-    CHECK_LEAKS, CORPUS_SKIPS,
+    assert_success, build_quiet, check_native_parity_costed, cleanup_bin, corpus_candidates,
+    corpus_drops, corpus_is_sharded, interpreted, leak_free, parallel_collect, quiet_cfg,
+    require_cc, shard_by, sharded_corpus, source, temp_bin, CaseCost, CHECK_LEAKS, CORPUS_SKIPS,
 };
 #[cfg(feature = "mlir")]
 use prism::build_mlir_on;
@@ -43,21 +43,6 @@ use prism::build_mlir_on;
 // corpus serially in the main job. Unset (a normal local `cargo test`, and the
 // sanitizer re-runs) runs the full corpus.
 const CORPUS_SHARDED_ENV: &str = "PRISM_CORPUS_SHARDED";
-
-// Corpus builds run quiet. The effect-lowering fused-path warnings are
-// diagnostics for an interactive `build`; under `--nocapture` they bury the
-// actual test output. These wrappers are `prism::build`/`build_mlir` with
-// `flags.quiet` set, resolving imports from `.` exactly as those do.
-fn quiet_cfg() -> Config {
-    let mut cfg = Config::from_env();
-    cfg.update_flags(|flags| flags.quiet = true);
-    cfg.update_flags(|flags| flags.compiler_cache = false);
-    cfg
-}
-
-fn build_quiet(src: &str, out: &Path) -> Result<(), Error> {
-    build_on(src, &default_roots(Path::new(".")), out, &quiet_cfg())
-}
 
 #[cfg(feature = "mlir")]
 fn build_mlir_quiet(src: &str, out: &Path) -> Result<(), Error> {
@@ -137,47 +122,11 @@ fn native_matches_interpreter() {
     check_cost_manifest(&run);
 }
 
-// A closure can reach a handler through both a static helper return
-// and an ANF variable. The two-point closure-shape flow must reject that split:
-// monadifying `invoke` while its argument remains a fused bare closure used to
-// compile successfully and then segfault natively.
-#[test]
-fn hidden_local_boundary_closure_matches_interpreter() {
-    require_cc();
-    let full = prism::with_prelude(
-        "effect Log
-  log(Int) : Int
-
-fn weight(x) = x * 3
-fn invoke(f) = f()
-fn make() = \\() -> 7
-
-fn run_all(fs, acc) =
-  match fs of
-    Nil => acc
-    Cons(f, rest) => run_all(rest, acc + f())
-
-fn logged(f) =
-  let fs = [\\() -> log(weight(1)), \\() -> log(weight(2)), \\() -> log(weight(3))]
-  let n =
-    handle run_all(fs, 0) with
-      log(value) resume k => k(value)
-      return result => result
-  n + invoke(f)
-
-fn square(n) = n * n
-
-fn main() =
-  let f = make()
-  println(weight(srange(1, 100).smap(square).ssum()))
-  println(logged(f))
-",
-    );
-    let expected = interpreted(&full);
-    assert_eq!(expected, "985050\n25\n");
-
-    let bin = temp_bin("hidden-local-boundary", "closure");
-    build_quiet(&full, &bin).expect("native build failed");
+// Build `full` natively, run it under the leak check, and require the
+// interpreter's output with every allocation released.
+fn assert_native_leak_free(tag: &str, full: &str, expected: &str) {
+    let bin = temp_bin(tag, "closure");
+    build_quiet(full, &bin).expect("native build failed");
     let output = Command::new(&bin)
         .env("PRISM_CHECK_LEAKS", "1")
         .output()
@@ -190,6 +139,22 @@ fn main() =
     );
     assert_eq!(String::from_utf8_lossy(&output.stdout), expected);
     assert!(leak_free(&String::from_utf8_lossy(&output.stderr)));
+}
+
+// A closure can reach a handler through both a static helper return
+// and an ANF variable. The two-point closure-shape flow must reject that split:
+// monadifying `invoke` while its argument remains a fused bare closure used to
+// compile successfully and then segfault natively.
+#[test]
+fn hidden_local_boundary_closure_matches_interpreter() {
+    require_cc();
+    let full = prism::with_prelude(include_str!(
+        "../fixtures/programs/parity/hidden_local_boundary_closure.pr"
+    ));
+    let expected = interpreted(&full);
+    assert_eq!(expected, "985050\n25\n");
+
+    assert_native_leak_free("hidden-local-boundary", &full, &expected);
 }
 
 // Applying a callback can itself return the closure that crosses the local
@@ -199,52 +164,13 @@ fn main() =
 #[test]
 fn dynamically_returned_local_boundary_closure_matches_interpreter() {
     require_cc();
-    let full = prism::with_prelude(
-        "effect Log
-  log(Int) : Int
-
-fn weight(x) = x * 3
-fn invoke(f) = f()
-fn make_through(m) = m()
-
-fn run_all(fs, acc) =
-  match fs of
-    Nil => acc
-    Cons(f, rest) => run_all(rest, acc + f())
-
-fn logged(f) =
-  let fs = [\\() -> log(weight(1)), \\() -> log(weight(2)), \\() -> log(weight(3))]
-  let n =
-    handle run_all(fs, 0) with
-      log(value) resume k => k(value)
-      return result => result
-  n + invoke(f)
-
-fn square(n) = n * n
-
-fn main() =
-  let f = make_through(\\() -> \\() -> 7)
-  println(weight(srange(1, 100).smap(square).ssum()))
-  println(logged(f))
-",
-    );
+    let full = prism::with_prelude(include_str!(
+        "../fixtures/programs/parity/dynamically_returned_local_boundary_closure.pr"
+    ));
     let expected = interpreted(&full);
     assert_eq!(expected, "985050\n25\n");
 
-    let bin = temp_bin("dynamic-local-boundary", "closure");
-    build_quiet(&full, &bin).expect("native build failed");
-    let output = Command::new(&bin)
-        .env("PRISM_CHECK_LEAKS", "1")
-        .output()
-        .expect("native run failed");
-    cleanup_bin(&bin);
-    assert!(
-        output.status.success(),
-        "native exited {:#?}",
-        output.status
-    );
-    assert_eq!(String::from_utf8_lossy(&output.stdout), expected);
-    assert!(leak_free(&String::from_utf8_lossy(&output.stderr)));
+    assert_native_leak_free("dynamic-local-boundary", &full, &expected);
 }
 
 // A resumption supplies the value seen at the handled operation site. When that
@@ -253,55 +179,13 @@ fn main() =
 #[test]
 fn resumed_local_boundary_closure_matches_interpreter() {
     require_cc();
-    let full = prism::with_prelude(
-        "effect Log
-  log(Int) : Int
-
-effect AskFn
-  ask_fn() : (Unit) -> Int
-
-fn invoke(f) = f(())
-
-fn run_all(fs, acc) =
-  match fs of
-    Nil => acc
-    Cons(f, rest) => run_all(rest, acc + f(()))
-
-fn logged(value) =
-  let fs = [\\(_u) -> log(1), \\(_u) -> log(2)]
-  let n =
-    handle run_all(fs, 0) with
-      log(item) resume k => k(item)
-      return result => result
-  n + invoke(value)
-
-fn request() = ask_fn()
-
-fn answered() =
-  handle request() with
-    ask_fn() resume k => k(\\(_u) -> 40)
-    return result => result
-
-fn main() = println(logged(answered()))
-",
-    );
+    let full = prism::with_prelude(include_str!(
+        "../fixtures/programs/parity/resumed_local_boundary_closure.pr"
+    ));
     let expected = interpreted(&full);
     assert_eq!(expected, "43\n");
 
-    let bin = temp_bin("resumed-local-boundary", "closure");
-    build_quiet(&full, &bin).expect("native build failed");
-    let output = Command::new(&bin)
-        .env("PRISM_CHECK_LEAKS", "1")
-        .output()
-        .expect("native run failed");
-    cleanup_bin(&bin);
-    assert!(
-        output.status.success(),
-        "native exited {:#?}",
-        output.status
-    );
-    assert_eq!(String::from_utf8_lossy(&output.stdout), expected);
-    assert!(leak_free(&String::from_utf8_lossy(&output.stderr)));
+    assert_native_leak_free("resumed-local-boundary", &full, &expected);
 }
 
 // The shards must tile the corpus: disjoint and covering every case exactly once,
@@ -365,6 +249,46 @@ fn native_on_input(tag: &str, full: &str, input: &str) -> std::process::Output {
     }
     let _ = fs::remove_file(&bin);
     out
+}
+
+// Runtime inputs keep the optimizer from folding away the tag and overflow
+// checks. Exercise promotion in both directions, then normalize back to zero.
+#[test]
+fn tagged_literal_operations_match_interpreter() {
+    require_cc();
+    let src = indoc! {"
+        fn exercise(n : Int) =
+          println(show_int(n + 1))
+          println(show_int(1 + n))
+          println(show_int(n - 1))
+          println(show_int(n + 4611686018427387903))
+          println(show_int(n - 4611686018427387903))
+          println(show_int(if n == 0 then 1 else 0))
+          println(show_int(if 0 /= n then 1 else 0))
+          println(show_int(if n + 1 - 1 == n then 1 else 0))
+
+        fn main() =
+          exercise(read_int())
+          exercise(read_int())
+          exercise(read_int())
+          exercise(read_int())
+          exercise(read_int())
+    "};
+    let full = prism::with_prelude(src);
+    let input =
+        "4611686018427387903\n-4611686018427387904\n4611686018427387904\n-4611686018427387905\n0\n";
+    let want = prism::interpret_io_at(
+        &full,
+        Path::new("."),
+        &mut Vec::new(),
+        &mut input.as_bytes(),
+    )
+    .expect("interpreter run failed")
+    .term;
+    let out = native_on_input("tagged_literals", &full, input);
+    assert_success(&out);
+    assert!(leak_free(&String::from_utf8_lossy(&out.stderr)));
+    assert_eq!(out.stdout, want.as_bytes());
 }
 
 // read_int must keep the full i64 range: a value in (2^62, 2^63) fits an i64
@@ -964,26 +888,25 @@ fn systemf_dk_witnesses_pinned() {
 // Record interpreter transitions and native heap allocations alongside output
 // parity. Each counter is compared only with its own recorded baseline.
 //
-// The allowed band combines `COST_DRIFT_FACTOR` with `COST_DRIFT_SLACK`, avoiding
-// churn on small counts while retaining a bound for every program.
-//
-// Increases are regressions; decreases indicate a stale baseline.
-
+// Each baseline limits increases. A cheaper implementation always passes.
 const COST_MANIFEST: &str = "tests/cost_manifest.txt";
 const COST_MANIFEST_ACCEPT: &str = "PRISM_ACCEPT_COST_MANIFEST";
-/// How far a count may move from its baseline, either way, before it is reported:
+/// Update just the program set on a general acceptance run.
+const REFRESH_MEMBERSHIP: &str = "membership";
+const REPLACE_BUDGETS: &str = "1";
+/// How far a count may increase from its baseline before it is reported:
 /// this factor plus [`COST_DRIFT_SLACK`].
 const COST_DRIFT_FACTOR: i64 = 2;
-/// The flat term of the band, in the counter's own units. It keeps the bound
+/// The flat term of the ceiling, in the counter's own units. It keeps the bound
 /// meaningful on programs whose counts are small enough that a ratio alone is
 /// noise.
 const COST_DRIFT_SLACK: i64 = 64;
 const COST_MANIFEST_HEADER: &str = r"# Resource-cost baselines for the differential parity corpus. One
 # `<program>\t<interpreter steps>\t<native cells allocated>` line per corpus
-# program, sorted. The golden checked by tests/parity.rs::native_matches_interpreter
-# against a loose band: a count that moves further than that fails, an increase as
-# a cost regression and a decrease as a stale baseline. Regenerate a reviewed
-# change with PRISM_ACCEPT_COST_MANIFEST=1 from a full cold run. Do not hand-edit.
+# program, sorted. Each count has an upper limit of twice the baseline plus 64.
+# Lower counts pass. General acceptance updates membership only. To replace
+# budgets, run cold and unsharded with PRISM_ACCEPT_COST_MANIFEST=1.
+# Do not hand-edit.
 ";
 
 const COST_MANIFEST_FIELDS: usize = 3;
@@ -1021,25 +944,54 @@ fn parse_cost_manifest(text: &str) -> BTreeMap<String, (i64, i64)> {
         .collect()
 }
 
-/// The upper edge of the band around a baseline count.
+/// Saturate instead of wrapping for large counts.
 const fn cost_ceiling(baseline: i64) -> i64 {
     baseline
         .saturating_mul(COST_DRIFT_FACTOR)
         .saturating_add(COST_DRIFT_SLACK)
 }
 
-/// How a measured count left its band, or `None` when it is inside. The band is
-/// symmetric: a measurement is out of band exactly when one of the two counts
-/// exceeds the other's ceiling.
 fn cost_drift(unit: &str, want: i64, got: i64) -> Option<String> {
-    let band = format!("outside {COST_DRIFT_FACTOR}x + {COST_DRIFT_SLACK}");
-    if got > cost_ceiling(want) {
-        return Some(format!("{unit} {want} -> {got}, more ({band})"));
+    let limit = cost_ceiling(want);
+    if got < 0 || want < 0 {
+        return Some(format!("{unit}: invalid negative count ({want} -> {got})"));
     }
-    if want > cost_ceiling(got) {
-        return Some(format!("{unit} {want} -> {got}, less ({band})"));
+    (got > limit).then(|| format!("{unit} {want} -> {got}, limit {limit}"))
+}
+
+fn retain_budgets(measured: &mut [CaseCost], golden: &BTreeMap<String, (i64, i64)>) {
+    for c in measured {
+        if let Some(&(steps, cells)) = golden.get(&c.label) {
+            c.interp_steps = steps;
+            c.native_cells = cells;
+        }
     }
-    None
+}
+
+#[test]
+fn cost_limits_preserve_improvements_and_reject_regressions() {
+    // A real masked handler optimization removed most native allocations.
+    const STEPS: i64 = 150;
+    const ORIGINAL_CELLS: i64 = 138;
+    const REDUCED_CELLS: i64 = 6;
+    let mut rows = [CaseCost {
+        label: "examples/mask.pr".into(),
+        interp_steps: STEPS,
+        native_cells: ORIGINAL_CELLS,
+    }];
+    let original = render_cost_manifest(&rows);
+    let previous = parse_cost_manifest(&original);
+    rows[0].native_cells = REDUCED_CELLS;
+    let limit = cost_ceiling(ORIGINAL_CELLS);
+    for unit in [INTERP_STEPS_UNIT, NATIVE_CELLS_UNIT] {
+        assert!(cost_drift(unit, ORIGINAL_CELLS, REDUCED_CELLS).is_none());
+        assert!(cost_drift(unit, ORIGINAL_CELLS, limit).is_none());
+        assert!(cost_drift(unit, ORIGINAL_CELLS, limit + 1).is_some());
+        assert!(cost_drift(unit, ORIGINAL_CELLS, -1).is_some());
+    }
+    retain_budgets(&mut rows, &previous);
+    assert_eq!(render_cost_manifest(&rows), original);
+    assert_eq!(cost_ceiling(i64::MAX), i64::MAX);
 }
 
 const INTERP_STEPS_UNIT: &str = "interpreter steps";
@@ -1050,7 +1002,13 @@ fn check_cost_manifest(run: &CorpusRun) {
     let mut measured = run.costs.clone();
     measured.sort_by(|a, b| a.label.cmp(&b.label));
 
-    if env::var_os(COST_MANIFEST_ACCEPT).is_some() {
+    let accept = env::var_os(COST_MANIFEST_ACCEPT);
+    let membership = accept.as_deref() == Some(REFRESH_MEMBERSHIP.as_ref());
+    if accept.is_some() {
+        assert!(
+            !corpus_is_sharded(),
+            "refusing to regenerate {COST_MANIFEST} from a shard or sentinel subset"
+        );
         // Only a run that measured every program may rewrite the golden. A
         // sharded or cache-warm run measures a subset, and writing that out would
         // silently drop the rest of the corpus and disarm the gate for it.
@@ -1066,12 +1024,15 @@ fn check_cost_manifest(run: &CorpusRun) {
             !measured.is_empty(),
             "refusing to regenerate {COST_MANIFEST} from an empty corpus: fix the tree, then rerun."
         );
-        fs::write(&path, render_cost_manifest(&measured)).expect("write cost manifest");
-        eprintln!(
-            "cost manifest regenerated: {} programs -> {COST_MANIFEST}",
-            measured.len()
-        );
-        return;
+        if !membership {
+            assert_eq!(
+                accept.as_deref(),
+                Some(REPLACE_BUDGETS.as_ref()),
+                "unexpected value of {COST_MANIFEST_ACCEPT}"
+            );
+            fs::write(&path, render_cost_manifest(&measured)).expect("write cost manifest");
+            return;
+        }
     }
 
     let golden = parse_cost_manifest(&fs::read_to_string(&path).unwrap_or_else(|e| {
@@ -1102,11 +1063,16 @@ fn check_cost_manifest(run: &CorpusRun) {
     }
     assert!(
         drifted.is_empty(),
-        r"resource cost left its band for {} program(s). An increase is a cost regression parity cannot see (find the optimization that stopped firing); a decrease is a win the baseline has not recorded yet. Either way, investigate first, then regenerate with PRISM_ACCEPT_COST_MANIFEST=1:
+        r"resource cost exceeded its limit or was invalid for {} program(s). Investigate before changing the budget with PRISM_ACCEPT_COST_MANIFEST=1:
 {}",
         drifted.len(),
         drifted.join("\n")
     );
+    if membership {
+        retain_budgets(&mut measured, &golden);
+        fs::write(&path, render_cost_manifest(&measured)).expect("write cost manifest");
+        return;
+    }
     assert!(
         missing.is_empty(),
         r"{} corpus program(s) have no cost baseline; regenerate with PRISM_ACCEPT_COST_MANIFEST=1:

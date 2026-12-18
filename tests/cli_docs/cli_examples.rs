@@ -1,6 +1,8 @@
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::{self, Command};
+use std::process::{self};
+
+use crate::support::prism;
 
 const EXAMPLES_DIR: &str = "examples";
 const ALPHA_EXAMPLE: &str = "a.pr";
@@ -29,7 +31,7 @@ fn run_examples_defaults_to_examples_dir_in_sorted_order() {
     write_example(&examples, BETA_INPUT, "2\n");
     write_example(&examples, ALPHA_EXAMPLE, "fn main() = println(1)\n");
 
-    let out = Command::new(env!("CARGO_BIN_EXE_prism"))
+    let out = prism()
         .current_dir(&dir)
         .arg("run")
         .arg("--examples")
@@ -49,7 +51,7 @@ fn run_examples_defaults_to_examples_dir_in_sorted_order() {
         "missing pass summary:\n{stdout}"
     );
 
-    let empty = Command::new(env!("CARGO_BIN_EXE_prism"))
+    let empty = prism()
         .current_dir(&dir)
         .arg("run")
         .arg("--examples")
@@ -73,7 +75,7 @@ fn run_examples_reports_aggregate_failures() {
     write_example(&corpus, GOOD_EXAMPLE, "fn main() = println(1)\n");
     write_example(&corpus, BAD_EXAMPLE, "fn main() = 1 + true\n");
 
-    let out = Command::new(env!("CARGO_BIN_EXE_prism"))
+    let out = prism()
         .arg("run")
         .arg("--examples")
         .arg(&corpus)

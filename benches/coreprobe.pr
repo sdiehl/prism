@@ -1,0 +1,139 @@
+-- One simultaneous dead-let sweep over a typed Core projection. The header
+-- holds the version and binding count, then one RHS tag per binding and
+-- little-endian indices of uses resolved by lexical scope. Rust retains
+-- every untouched witness. The result is a list of Bind -> body edits.
+import ProbeWord (read_word)
+
+let frame_version = 1
+
+let word_bytes = 4
+
+let header_bytes = word_bytes * 2
+
+let returned = 1
+
+fn mark(b : Buf, i : Int, used : Buf) : Option(Buf) =
+  if i == buf_len(b) then
+    Some(used)
+  else
+    let id = read_word(b, i)
+    if id >= buf_len(used) then
+      None
+    else
+      mark(b, i + word_bytes, buf_set(used, id, 1))
+
+fn eliminate(
+  b : Buf,
+  used : Buf,
+  n : Int,
+  edits : List(Int)
+) : Option(List(Int)) =
+  if n == 0 then
+    Some(edits)
+  else
+    let i = n - 1
+    let tag = buf_get(b, header_bytes + i)
+    if tag > returned then
+      None
+    else
+      let out =
+        if tag == returned && buf_get(used, i) == 0 then
+          Cons(i, edits)
+        else
+          edits
+      eliminate(b, used, i, out)
+
+fn sweep(b : Buf, walk : Bool) =
+  if buf_len(b) < header_bytes || read_word(b, 0) /= frame_version then
+    None
+  else
+    let n = read_word(b, word_bytes)
+    let size = buf_len(b) - header_bytes - n
+    if size < 0 || mod(size, word_bytes) /= 0 then
+      None
+    else
+      match mark(b, header_bytes + n, buf_new(n, 0)) of
+        None => None
+        Some(used) =>
+          if walk then
+            Some(Nil)
+          else
+            eliminate(b, used, n, Nil)
+
+fn emit(ids : List(Int)) =
+  match ids of
+    [] => println("ok")
+    i :: rest =>
+      println(i)
+      emit(rest)
+
+fn run_probe(b : Buf, walk : Bool, reps : Int) =
+  match sweep(b, walk) of
+    None => println("invalid")
+    Some(ids) =>
+      if reps > 1 then
+        run_probe(b, walk, reps - 1)
+      else
+        emit(ids)
+
+-- One decision per conditional. Only select an arm whose signature
+-- matches the enclosing computation, so every surrounding witness survives.
+let branch_version = 2
+
+let branch_bytes = 3
+
+let false_tag = 1
+
+let true_tag = 2
+
+fn select_arms(b : Buf, i : Int) : Unit ! {IO} =
+  if i == buf_len(b) then
+    println("ok")
+  else
+    let tag = buf_get(b, i)
+    let yes = buf_get(b, i + 1)
+    let no = buf_get(b, i + 2)
+    if tag > true_tag || yes > 1 || no > 1 then
+      println("invalid")
+    else
+      if tag == true_tag && yes == 1 then
+        println("yes")
+      elif tag == false_tag && no == 1 then
+        println("no")
+      else
+        println("keep")
+      select_arms(b, i + branch_bytes)
+
+fn request(b : Buf, mode : String, repetitions : String) =
+  if mode == "select" then
+    if (buf_len(b) < header_bytes
+        || read_word(b, 0) /= branch_version
+        || read_word(b, word_bytes) * branch_bytes /= buf_len(b) - header_bytes) then
+      println("invalid")
+    else
+      select_arms(b, header_bytes)
+  elif mode == "load" then
+    println(buf_len(b))
+  elif mode == "rewrite" || mode == "walk" then
+    match parse_int(repetitions) of
+      Some(n) => run_probe(b, mode == "walk", n)
+      None => println("invalid")
+  else
+    println("invalid")
+
+-- The host supplies one private frame path and a mode per request.
+-- End of input terminates the session. Invalid frames do not poison it.
+fn serve(path : String) : Unit ! {IO, Console, FileSystem} =
+  let mode = read_line()
+  if mode == "" then
+    ()
+  else
+    request(read_file_bytes(path), mode, "1")
+    serve(path)
+
+fn main() =
+  if arg(1) == "serve" then
+    println("coreprobe {frame_version} {branch_version}")
+    serve(arg(0))
+  else
+    request(read_file_bytes(arg(0)), arg(1), arg(2))

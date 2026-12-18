@@ -12,10 +12,11 @@
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
 
-use prism::error::Error;
-use prism::{build_on, default_roots, record_on, replay_on, with_prelude, Config};
+use prism::{default_roots, record_on, replay_on, with_prelude};
 
-use crate::support::{check_native_parity, interpreted, require_cc, source};
+use crate::support::{
+    build_quiet, check_native_parity, interpreted, quiet_cfg, require_cc, source,
+};
 
 const OUTCOMES: &str = r#"exit Proc.Exited(3) out="hi\n" err=""
 stderr Proc.Exited(0) out="" err="oops\n"
@@ -86,24 +87,13 @@ fn fixture(name: &str) -> PathBuf {
     Path::new("examples/fixtures/proc").join(name)
 }
 
-fn quiet() -> Config {
-    let mut cfg = Config::from_env();
-    cfg.update_flags(|flags| flags.quiet = true);
-    cfg.update_flags(|flags| flags.compiler_cache = false);
-    cfg
-}
-
-fn build(src: &str, out: &Path) -> Result<(), Error> {
-    build_on(src, &default_roots(Path::new(".")), out, &quiet())
-}
-
 #[test]
 fn every_outcome_matches_interpreter() {
     require_cc();
     let case = fixture("outcomes.pr");
     let got = interpreted(&source(&case));
     assert_eq!(got, OUTCOMES, "interpreted output changed");
-    if let Err(e) = check_native_parity(&case, "proc", build) {
+    if let Err(e) = check_native_parity(&case, "proc", build_quiet) {
         panic!("{e}");
     }
 }
@@ -114,7 +104,7 @@ fn shell_vocabulary_matches_interpreter() {
     let case = fixture("shell.pr");
     let got = interpreted(&source(&case));
     assert_eq!(got, SHELL, "interpreted output changed");
-    if let Err(e) = check_native_parity(&case, "shell", build) {
+    if let Err(e) = check_native_parity(&case, "shell", build_quiet) {
         panic!("{e}");
     }
 }
@@ -125,7 +115,7 @@ fn every_pipeline_matches_interpreter() {
     let case = fixture("pipelines.pr");
     let got = interpreted(&source(&case));
     assert_eq!(got, PIPELINES, "interpreted output changed");
-    if let Err(e) = check_native_parity(&case, "pipeline", build) {
+    if let Err(e) = check_native_parity(&case, "pipeline", build_quiet) {
         panic!("{e}");
     }
 }
@@ -174,7 +164,7 @@ fn a_replay_serves_the_outcome_without_running_the_child() {
     let log = scratch_log("replay");
     let src = counting(&log, "a");
     let roots = default_roots(Path::new("."));
-    let cfg = quiet();
+    let cfg = quiet_cfg();
     let mut recorded = Vec::new();
     let (_, trace, _) = record_on(
         &src,
@@ -199,7 +189,7 @@ fn a_replay_serves_a_pipeline_without_running_it() {
     let log = scratch_log("pipeline");
     let src = counting_pipeline(&log);
     let roots = default_roots(Path::new("."));
-    let cfg = quiet();
+    let cfg = quiet_cfg();
     let mut recorded = Vec::new();
     let (_, trace, _) = record_on(
         &src,
@@ -223,7 +213,7 @@ fn a_replay_serves_a_pipeline_without_running_it() {
 fn a_replay_refuses_a_different_command() {
     let log = scratch_log("mismatch");
     let roots = default_roots(Path::new("."));
-    let cfg = quiet();
+    let cfg = quiet_cfg();
     let (_, trace, _) = record_on(
         &counting(&log, "a"),
         &roots,

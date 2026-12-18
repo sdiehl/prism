@@ -23,6 +23,7 @@
 // data, not a gate: it records who wrote the document, and a reader that
 // demanded its own version would make every artifact expire on release day.
 
+use crate::fixtures::{fixture_dir, read};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -234,12 +235,8 @@ static MATRIX: [SchemaRow; 4] = [
     },
 ];
 
-fn fixture_dir() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join(FIXTURE_DIR)
-}
-
 fn released_dir(release: &str) -> PathBuf {
-    fixture_dir().join(RELEASED_DIR).join(release)
+    fixture_dir(FIXTURE_DIR).join(RELEASED_DIR).join(release)
 }
 
 fn artifact(release: &str, stem: &str, row: &SchemaRow) -> PathBuf {
@@ -263,10 +260,6 @@ fn retained_artifacts() -> impl Iterator<Item = (&'static str, &'static str, &'s
             .iter()
             .flat_map(move |release| row.stems.iter().map(move |stem| (*release, *stem, row)))
     })
-}
-
-fn read(path: &Path) -> String {
-    fs::read_to_string(path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()))
 }
 
 fn json(path: &Path) -> Value {
@@ -311,7 +304,7 @@ fn emitted_tag(phase: DumpPhase, src: &str) -> String {
 // Run the committed round-trip harness over one artifact and capture its
 // output: the re-encoded bytes, or a structured refusal.
 fn roundtrip(artifact: &Path, mode: &str) -> String {
-    let src = read(&fixture_dir().join(HARNESS));
+    let src = read(&fixture_dir(FIXTURE_DIR).join(HARNESS));
     let full = with_prelude(&src);
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
     let args = vec![artifact.display().to_string(), mode.to_string()];
@@ -473,7 +466,7 @@ fn other_schema_versions_are_refused() {
 // corpus in each release from the one it names onward.
 #[test]
 fn compatibility_matrix_matches_the_corpus() {
-    let src = read(&fixture_dir().join(format!("{}.pr", STEMS[0])));
+    let src = read(&fixture_dir(FIXTURE_DIR).join(format!("{}.pr", STEMS[0])));
     for row in &MATRIX {
         assert_eq!(
             emitted_tag(row.phase, &src),

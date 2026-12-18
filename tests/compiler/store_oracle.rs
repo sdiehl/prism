@@ -15,15 +15,15 @@
 use prism::DumpPhase;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::path::Path;
 
 use prism::core::DepGraph;
 #[cfg(feature = "native")]
 use prism::emit_ir;
 use prism::store::disk::{CommitStats, Store};
 use prism::{commit_to_store, default_roots, dump, store_def_inputs, with_prelude, Config};
+
+use crate::scratch::{store_cfg, TempDir};
 
 // A multi-definition program with a deliberate dependency chain. `main` calls
 // `oc_top`, which calls `oc_mid` and `oc_leaf`; `oc_mid` calls `oc_leaf`. The
@@ -76,37 +76,6 @@ const MID_CLOSURE: [&str; 3] = ["main", "oc_mid", "oc_top"];
 
 // A unique scratch directory removed on drop; a test never touches the real user
 // cache. Mirrors the pattern in `store_layout.rs`.
-struct TempDir {
-    path: PathBuf,
-}
-
-impl TempDir {
-    fn new(tag: &str) -> Self {
-        static COUNTER: AtomicU64 = AtomicU64::new(0);
-        let n = COUNTER.fetch_add(1, Ordering::Relaxed);
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_or(0, |d| d.as_nanos());
-        let mut path = std::env::temp_dir();
-        path.push(format!(
-            "prism-oracle-{tag}-{}-{nanos}-{n}",
-            std::process::id()
-        ));
-        fs::create_dir_all(&path).unwrap();
-        Self { path }
-    }
-
-    fn root(&self) -> PathBuf {
-        self.path.join("store")
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.path);
-    }
-}
-
 // The per-definition content hashes of a full (prelude-included) program, keyed
 // by canonical name: exactly the surface `commit_to_store` keys the store on.
 fn core_hashes(full: &str) -> BTreeMap<String, String> {
@@ -163,16 +132,6 @@ fn expected(names: &[&str]) -> BTreeSet<String> {
     names.iter().map(|s| (*s).to_string()).collect()
 }
 
-// A store-committing config rooted at `root`, quiet so the summary line does not
-// clutter test output.
-fn store_cfg(root: PathBuf) -> Config {
-    let mut cfg = Config::default();
-    cfg.update_flags(|flags| flags.store = true);
-    cfg.update_flags(|flags| flags.store_path = Some(root));
-    cfg.update_flags(|flags| flags.quiet = true);
-    cfg
-}
-
 fn commit(prog: &str, cfg: &Config) -> CommitStats {
     commit_to_store(&with_prelude(prog), &default_roots(Path::new(".")), cfg)
         .expect("commit_to_store")
@@ -217,9 +176,9 @@ fn an_edit_moves_exactly_the_definition_and_its_dependents() {
 fn cold_and_incremental_builds_emit_byte_identical_objects() {
     // Incremental store: commit the base program, then the edited one, reading
     // the store's own name index across the edit.
-    let inc = TempDir::new("inc");
-    let inc_cfg = store_cfg(inc.root());
-    let inc_store = Store::open_or_create(inc.root()).unwrap();
+    let inc = TempDir::new("oracle", "inc");
+    let inc_cfg = store_cfg(inc.store_root());
+    let inc_store = Store::open_or_create(inc.store_root()).unwrap();
     let first = commit(P_BASE, &inc_cfg);
     let before = inc_store.names().unwrap();
     let second = commit(P_EDIT_LEAF, &inc_cfg);
@@ -246,10 +205,10 @@ fn cold_and_incremental_builds_emit_byte_identical_objects() {
     );
 
     // Cold rebuild of the edited program into a fresh store.
-    let cold = TempDir::new("cold");
-    let cold_cfg = store_cfg(cold.root());
+    let cold = TempDir::new("oracle", "cold");
+    let cold_cfg = store_cfg(cold.store_root());
     commit(P_EDIT_LEAF, &cold_cfg);
-    let cold_store = Store::open_or_create(cold.root()).unwrap();
+    let cold_store = Store::open_or_create(cold.store_root()).unwrap();
     let cold_names = cold_store.names().unwrap();
 
     // The edited program resolves to the identical name-to-hash map whichever
@@ -305,8 +264,8 @@ fn reformatting_and_local_rename_move_no_hash_and_write_no_object() {
 
     // Committing either variant to a store already holding the original writes
     // zero new objects: identical hashes are cache hits.
-    let tmp = TempDir::new("reflow");
-    let cfg = store_cfg(tmp.root());
+    let tmp = TempDir::new("oracle", "reflow");
+    let cfg = store_cfg(tmp.store_root());
     let first = commit(P_BASE, &cfg);
     assert!(first.objects_written > 0, "cold commit wrote nothing");
 
@@ -403,8 +362,8 @@ mod cached_parity {
 
     #[test]
     fn a_reformat_reuses_the_verdict_and_a_semantic_edit_reruns() {
-        let tmp = TempDir::new("verify");
-        let store = Store::open_or_create(tmp.root()).unwrap();
+        let tmp = TempDir::new("oracle", "verify");
+        let store = Store::open_or_create(tmp.store_root()).unwrap();
         let builds = Cell::new(0);
 
         // Cold: no record yet, so the native path runs once and records a pass.
@@ -438,8 +397,8 @@ mod cached_parity {
 
     #[test]
     fn a_failure_is_never_cached() {
-        let tmp = TempDir::new("nofailcache");
-        let store = Store::open_or_create(tmp.root()).unwrap();
+        let tmp = TempDir::new("oracle", "nofailcache");
+        let store = Store::open_or_create(tmp.store_root()).unwrap();
         // No record is written without a pass, so a hash that never verified is
         // not treated as verified.
         let hash = main_hash(P_BASE);
@@ -451,8 +410,8 @@ mod cached_parity {
 
     #[test]
     fn a_toolchain_identity_change_retires_the_cached_verdict() {
-        let tmp = TempDir::new("verifyid");
-        let store = Store::open_or_create(tmp.root()).unwrap();
+        let tmp = TempDir::new("oracle", "verifyid");
+        let store = Store::open_or_create(tmp.store_root()).unwrap();
         let hash = main_hash(P_BASE);
         let llvm_artifact =
             Config::default().artifact_identity_for(prism::driver::ArtifactBackend::Llvm);
@@ -468,8 +427,8 @@ mod cached_parity {
 
     #[test]
     fn a_source_root_identity_change_retires_the_cached_verdict() {
-        let tmp = TempDir::new("verifyroot");
-        let store = Store::open_or_create(tmp.root()).unwrap();
+        let tmp = TempDir::new("oracle", "verifyroot");
+        let store = Store::open_or_create(tmp.store_root()).unwrap();
         let hash = main_hash(P_BASE);
         let first_artifact = Config::default()
             .artifact_identity_for(prism::driver::ArtifactBackend::Llvm)
@@ -519,10 +478,10 @@ fn store_commit_and_rehash_agree_for_optimizer_touched_programs() {
             "the fixture produced no definitions"
         );
 
-        let tmp = TempDir::new("regime");
-        let cfg = store_cfg(tmp.root());
+        let tmp = TempDir::new("oracle", "regime");
+        let cfg = store_cfg(tmp.store_root());
         commit_to_store(&full, &default_roots(Path::new(".")), &cfg).expect("commit_to_store");
-        let store = Store::open_or_create(tmp.root()).unwrap();
+        let store = Store::open_or_create(tmp.store_root()).unwrap();
 
         for (sym, hash) in &recomputed {
             assert!(

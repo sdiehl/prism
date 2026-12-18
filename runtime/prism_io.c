@@ -87,6 +87,9 @@ long prism_prim_read_int(void) {
 }
 
 long prism_prim_read_line(void) {
+    /* A pipe is block buffered. Publish the preceding response before
+       waiting for the next line, as a terminal already does. */
+    fflush(stdout);
     char *buf = 0;
     size_t cap = 0;
     long n = getline(&buf, &cap, stdin);

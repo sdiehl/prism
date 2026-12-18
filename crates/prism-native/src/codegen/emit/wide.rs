@@ -406,12 +406,12 @@ impl<I: Isa> Cg<'_, I> {
     ) -> Result<Vec<String>, String> {
         for step in plan.steps {
             match step {
-                Step::Literal(v) => regs.push(self.value(&Regs::new(), v)?),
+                Step::Literal(v) => regs.push(self.value(&Regs::default(), v)?),
                 Step::Scalar(c, inputs) => {
-                    let env = inputs
-                        .into_iter()
-                        .map(|(n, i)| (n, regs[i].clone()))
-                        .collect();
+                    let mut env = Regs::default();
+                    for (n, i) in inputs {
+                        env.insert(n, regs[i].clone());
+                    }
                     regs.push(self.lower(&env, c)?);
                 }
                 Step::Count(dup, words) => {

@@ -9,9 +9,11 @@
 // file's semantic digest, is checked where the digest is computed.
 
 use std::io::Write;
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 
 use indoc::indoc;
+
+use crate::support::prism;
 
 // What a program prints, which for these is the splice's output as the rest of
 // the language sees it: an ordinary string.
@@ -123,7 +125,7 @@ fn a_prompt_expression_quotes_the_session() {
     )
     .expect("write session file");
 
-    let mut child = Command::new(env!("CARGO_BIN_EXE_prism"))
+    let mut child = prism()
         .arg("repl")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())

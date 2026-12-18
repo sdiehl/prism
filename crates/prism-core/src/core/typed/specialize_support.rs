@@ -20,6 +20,7 @@ use super::{
     TypedValueKind,
 };
 
+use super::traverse::pattern_binders;
 pub(crate) use super::traverse::Rewrite;
 
 /// Substitute any supplied prefix of a quantifier list through every typed-Core
@@ -228,7 +229,9 @@ impl TermSubstitution<'_> {
         substitution: &TermContext,
         pattern: &TypedPattern,
     ) -> (TypedPattern, TermContext) {
-        let binders = pattern_typed_binders(pattern);
+        let binders: Vec<_> = pattern_binders(pattern)
+            .map(|binder| (binder.name, binder.ty.clone()))
+            .collect();
         let (renames, next) = self.enter(substitution, &binders);
         let pattern = match pattern {
             TypedPattern::Wild => TypedPattern::Wild,
@@ -411,18 +414,6 @@ pub(crate) use super::traverse::count_free_comp_var_visits;
 pub(crate) use super::traverse::{
     binder_occurrence, free_comp_var_witnesses, free_comp_vars, free_value_vars,
 };
-
-fn pattern_typed_binders(pattern: &TypedPattern) -> Vec<(Sym, CoreType)> {
-    match pattern {
-        TypedPattern::Wild => Vec::new(),
-        TypedPattern::Var(binder) => vec![(binder.name, binder.ty.clone())],
-        TypedPattern::Ctor { fields, .. } | TypedPattern::Tuple(fields) => fields
-            .iter()
-            .flatten()
-            .map(|binder| (binder.name, binder.ty.clone()))
-            .collect(),
-    }
-}
 
 /// Freshen every typed binder in legacy traversal order.
 pub(crate) fn freshen(comp: &TypedComp, counter: &mut u32, prefix: &'static str) -> TypedComp {

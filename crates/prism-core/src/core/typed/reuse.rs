@@ -2,25 +2,34 @@
 //!
 //! A constructor-pattern arm may release its consumed scrutinee and spend that
 //! shell on the first fitting constructor allocation reached on every path.
-//! The rewrite mirrors [`super::super::fbip::reuse`] exactly while retaining the
-//! freed value type, the rebuilt value type, and a linear token between them.
+//! The rewrite retains the freed and rebuilt value types and a linear token
+//! between them.
 
 use crate::types::Type;
 use prism_common::sym::Sym;
 use prism_syntax::kw;
 use prism_syntax::names::reuse_token;
 
+use super::ownership::{HandlerFrame, SourceOwned, SourceReused};
+use super::traverse::{pattern_binders, rebuild_bind};
 use super::verify::clone_core_type;
 use super::{
-    CompSig, CoreInstantiation, CoreType, Owned, ReuseLowered, TypedBinder, TypedComp,
-    TypedCompKind, TypedCore, TypedCoreFn, TypedForward, TypedHandleOp, TypedHandler, TypedPattern,
-    TypedValue, TypedValueKind, UncheckedTypedCore,
+    CompSig, CoreType, Owned, ReuseLowered, TypedBinder, TypedComp, TypedCompKind, TypedCore,
+    TypedCoreFn, TypedPattern, TypedValue, TypedValueKind, UncheckedTypedCore,
 };
 
 /// Pair released constructor shells with fitting allocations without erasing
 /// any type witnesses.
 #[must_use]
 pub fn reuse(core: TypedCore<Owned>) -> UncheckedTypedCore<ReuseLowered> {
+    reuse_functions(core)
+}
+
+pub(super) fn reuse_source(core: TypedCore<SourceOwned>) -> UncheckedTypedCore<SourceReused> {
+    reuse_functions(core)
+}
+
+fn reuse_functions<P, Q>(core: TypedCore<P>) -> UncheckedTypedCore<Q> {
     UncheckedTypedCore::new(
         core.into_unchecked()
             .into_functions()
@@ -81,36 +90,17 @@ fn reuse_comp(comp: TypedComp) -> TypedComp {
                         finally_body,
                         ops,
                     } => {
-                        let TypedHandler { arms, forwarded } = ops;
-                        let mut metadata = Vec::with_capacity(arms.len());
-                        let mut bodies = Vec::with_capacity(arms.len());
-                        for arm in arms {
-                            metadata.push(HandleMetadata {
-                                name: arm.name,
-                                instantiation: arm.instantiation,
-                                params: arm.params,
-                                resume: arm.resume,
-                            });
-                            bodies.push(arm.body);
-                        }
-                        let has_return = return_body.is_some();
-                        let has_finally = finally_body.is_some();
-                        work.push(ReuseFrame::FinishHandle {
+                        let (frame, tasks) = HandlerFrame::split(
                             sig,
+                            *body,
                             return_binder,
-                            has_return,
-                            has_finally,
-                            metadata,
-                            forwarded,
-                        });
-                        work.extend(bodies.into_iter().rev().map(ReuseFrame::Comp));
-                        if let Some(finally_body) = finally_body {
-                            work.push(ReuseFrame::Comp(*finally_body));
-                        }
-                        if let Some(return_body) = return_body {
-                            work.push(ReuseFrame::Comp(*return_body));
-                        }
-                        work.push(ReuseFrame::Comp(*body));
+                            return_body,
+                            finally_body,
+                            ops,
+                            |body, _, _| ReuseFrame::Comp(body),
+                        );
+                        work.push(ReuseFrame::FinishHandle(frame));
+                        work.extend(tasks.into_iter().rev());
                     }
                     other => results.push(TypedComp::new(sig, other)),
                 }
@@ -118,10 +108,7 @@ fn reuse_comp(comp: TypedComp) -> TypedComp {
             ReuseFrame::FinishBind { sig, binder } => {
                 let rest = pop_comp(&mut results);
                 let first = pop_comp(&mut results);
-                results.push(TypedComp::new(
-                    sig,
-                    TypedCompKind::Bind(Box::new(first), binder, Box::new(rest)),
-                ));
+                results.push(rebuild_bind(sig, first, binder, rest));
             }
             ReuseFrame::FinishIf { sig, condition } => {
                 let no = pop_comp(&mut results);
@@ -158,52 +145,7 @@ fn reuse_comp(comp: TypedComp) -> TypedComp {
                     .collect();
                 results.push(TypedComp::new(sig, TypedCompKind::Case(scrutinee, arms)));
             }
-            ReuseFrame::FinishHandle {
-                sig,
-                return_binder,
-                has_return,
-                has_finally,
-                metadata,
-                forwarded,
-            } => {
-                let body_count =
-                    1 + usize::from(has_return) + usize::from(has_finally) + metadata.len();
-                let start = results
-                    .len()
-                    .checked_sub(body_count)
-                    .expect("each handler clause has a rewritten body");
-                let (body, return_body, finally_body, arms) = {
-                    let mut bodies = results.drain(start..);
-                    let body = Box::new(bodies.next().expect("a handled body exists"));
-                    let return_body = has_return
-                        .then(|| Box::new(bodies.next().expect("a return-clause body exists")));
-                    let finally_body = has_finally
-                        .then(|| Box::new(bodies.next().expect("a cleanup-clause body exists")));
-                    let arms = metadata
-                        .into_iter()
-                        .map(|arm| TypedHandleOp {
-                            name: arm.name,
-                            instantiation: arm.instantiation,
-                            params: arm.params,
-                            resume: arm.resume,
-                            body: bodies.next().expect("an operation-clause body exists"),
-                        })
-                        .collect();
-                    let extra_body = bodies.next();
-                    debug_assert!(extra_body.is_none());
-                    (body, return_body, finally_body, arms)
-                };
-                results.push(TypedComp::new(
-                    sig,
-                    TypedCompKind::Handle {
-                        body,
-                        return_binder,
-                        return_body,
-                        finally_body,
-                        ops: TypedHandler { arms, forwarded },
-                    },
-                ));
-            }
+            ReuseFrame::FinishHandle(frame) => frame.finish(&mut results),
         }
     }
     let result = pop_comp(&mut results);
@@ -230,21 +172,7 @@ enum ReuseFrame {
         scrutinee: TypedValue,
         patterns: Vec<TypedPattern>,
     },
-    FinishHandle {
-        sig: CompSig,
-        return_binder: Option<TypedBinder>,
-        has_return: bool,
-        has_finally: bool,
-        metadata: Vec<HandleMetadata>,
-        forwarded: Vec<TypedForward>,
-    },
-}
-
-struct HandleMetadata {
-    name: Sym,
-    instantiation: Vec<CoreInstantiation>,
-    params: Vec<TypedBinder>,
-    resume: TypedBinder,
+    FinishHandle(Box<HandlerFrame>),
 }
 
 fn pop_comp(results: &mut Vec<TypedComp>) -> TypedComp {
@@ -676,17 +604,11 @@ fn apply_plan(comp: TypedComp, root: PlanId, plans: &[Plan], token: &TypedBinder
             }
             ApplyFrame::FinishBindFirst { sig, binder, rest } => {
                 let first = pop_comp(&mut results);
-                results.push(TypedComp::new(
-                    sig,
-                    TypedCompKind::Bind(Box::new(first), binder, rest),
-                ));
+                results.push(rebuild_bind(sig, first, binder, rest));
             }
             ApplyFrame::FinishBindRest { sig, first, binder } => {
                 let rest = pop_comp(&mut results);
-                results.push(TypedComp::new(
-                    sig,
-                    TypedCompKind::Bind(first, binder, Box::new(rest)),
-                ));
+                results.push(rebuild_bind(sig, first, binder, rest));
             }
             ApplyFrame::FinishIfYes { sig, condition, no } => {
                 let yes = pop_comp(&mut results);
@@ -850,13 +772,7 @@ enum ApplyFrame {
 }
 
 fn pattern_binds(pattern: &TypedPattern, name: Sym) -> bool {
-    match pattern {
-        TypedPattern::Wild => false,
-        TypedPattern::Var(binder) => binder.name == name,
-        TypedPattern::Ctor { fields, .. } | TypedPattern::Tuple(fields) => {
-            fields.iter().flatten().any(|binder| binder.name == name)
-        }
-    }
+    pattern_binders(pattern).any(|binder| binder.name == name)
 }
 
 /// Capacity of the boxed cell a constructor-pattern arm releases, or `None`
@@ -909,8 +825,8 @@ pub(crate) fn rebuild_arity(value: &TypedValue) -> Option<usize> {
 mod tests {
     use std::{mem, thread};
 
-    use crate::core::fbip::{balanced, reuse as legacy_reuse, Sigs};
-    use crate::core::{Comp, Core, CoreFn, Value};
+    use crate::core::fbip::{balanced, Sigs};
+    use crate::core::{Comp, Core, Value};
     use crate::types::ty::EffRow;
 
     use super::super::verify::{ConstructorSig, VerifyEnv};
@@ -1050,19 +966,16 @@ mod tests {
         (env, shape)
     }
 
-    fn assert_differential(
+    fn verified_reuse(
         input: UncheckedTypedCore<Owned>,
         env: &VerifyEnv,
         balance: bool,
     ) -> TypedCore<ReuseLowered> {
         let input = verify(input, env)
             .unwrap_or_else(|violations| panic!("owned fixture is invalid: {violations:#?}"));
-        let legacy_input = input.clone().erase();
-        let expected = legacy_reuse(&legacy_input);
         let actual = verify(reuse(input), env).unwrap_or_else(|violations| {
             panic!("reuse-lowered fixture is invalid: {violations:#?}")
         });
-        assert_eq!(actual.clone().erase(), expected);
         if balance {
             if let Err(error) = balanced(&actual.clone().erase(), &Sigs::new()) {
                 panic!("reuse-lowered balance oracle rejected the fixture: {error}");
@@ -1076,7 +989,7 @@ mod tests {
     }
 
     #[test]
-    fn basic_reuse_matches_the_legacy_tree() {
+    fn reuse_pairs_a_freed_cell_with_its_rebuild() {
         let (env, shape) = shape_env();
         let scrutinee = TypedBinder::new(sym("cell"), shape.clone());
         let rebuild = ctor("Narrow", 1, shape.clone(), vec![int(7)]);
@@ -1086,7 +999,7 @@ mod tests {
             after_drop("cell", shape, ret(rebuild)),
         );
         let input = UncheckedTypedCore::new(vec![function("main", vec![scrutinee], body)]);
-        let actual = assert_differential(input, &env, true).erase();
+        let actual = verified_reuse(input, &env, true).erase();
 
         let Comp::Case(_, arms) = single_body(&actual) else {
             panic!("expected a case");
@@ -1113,7 +1026,7 @@ mod tests {
             ret(ctor("Narrow", 1, shape, vec![int(7)])),
         );
         let input = UncheckedTypedCore::new(vec![function("main", vec![scrutinee], body)]);
-        let actual = assert_differential(input, &env, false).erase();
+        let actual = verified_reuse(input, &env, false).erase();
         assert!(!format!("{:?}", single_body(&actual)).contains("WithReuse"));
     }
 
@@ -1128,7 +1041,7 @@ mod tests {
             after_drop("cell", shape, ret(rebuild)),
         );
         let input = UncheckedTypedCore::new(vec![function("main", vec![scrutinee], body)]);
-        let actual = assert_differential(input, &env, true).erase();
+        let actual = verified_reuse(input, &env, true).erase();
         assert!(!format!("{:?}", single_body(&actual)).contains("WithReuse"));
     }
 
@@ -1150,7 +1063,7 @@ mod tests {
             after_drop("cell", shape, branches),
         );
         let input = UncheckedTypedCore::new(vec![function("main", vec![scrutinee], body)]);
-        let actual = assert_differential(input, &env, true).erase();
+        let actual = verified_reuse(input, &env, true).erase();
         let Comp::Case(_, arms) = single_body(&actual) else {
             panic!("expected a case");
         };
@@ -1192,7 +1105,7 @@ mod tests {
         );
         let main = function("main", vec![scrutinee], body);
         let input = UncheckedTypedCore::new(vec![main, factory]);
-        let actual = assert_differential(input, &env, true).erase();
+        let actual = verified_reuse(input, &env, true).erase();
         assert!(!format!("{:?}", single_body(&actual)).contains("WithReuse"));
     }
 
@@ -1283,7 +1196,7 @@ mod tests {
         let inner_case = case(var("inner", shape.clone()), pattern("Wide", 2), inner_body);
         let outer_case = case(var("outer", shape), pattern("Wide", 2), inner_case);
         let input = UncheckedTypedCore::new(vec![function("main", vec![outer, inner], outer_case)]);
-        let actual = assert_differential(input, &env, true).erase();
+        let actual = verified_reuse(input, &env, true).erase();
         let rendered = format!("{:?}", single_body(&actual));
         assert_eq!(rendered.matches("WithReuse").count(), 2);
         assert!(rendered.contains("reuse#outer"));
@@ -1317,7 +1230,7 @@ mod tests {
             after_drop("old", old_ty, ret(rebuild)),
         );
         let input = UncheckedTypedCore::new(vec![function("main", vec![old], body)]);
-        let actual = assert_differential(input, &env, true).erase();
+        let actual = verified_reuse(input, &env, true).erase();
         assert!(format!("{:?}", single_body(&actual)).contains("WithReuse"));
     }
 
@@ -1474,40 +1387,6 @@ mod tests {
         let violations = verify(forged, &env).expect_err("one shell cannot be freed twice");
         assert!(violations.iter().any(
             |violation| violation.kind() == &Violation::Reuse(ReuseFault::ScrutineeFreedTwice)
-        ));
-    }
-
-    #[test]
-    fn legacy_oracle_really_uses_capacity_instead_of_type_equality() {
-        let old = sym("old");
-        let old_ctor = sym("OldShell");
-        let new_ctor = sym("NewShell");
-        let raw = Core {
-            fns: vec![CoreFn {
-                name: sym("main"),
-                params: vec![old],
-                dict_arity: 0,
-                body: Comp::Case(
-                    Value::Var(old),
-                    vec![(
-                        crate::core::CorePat::Ctor(old_ctor, vec![None, None]),
-                        Comp::Bind(
-                            Box::new(Comp::Drop(Value::Var(old))),
-                            sym("_"),
-                            Box::new(Comp::Return(Value::Ctor(
-                                new_ctor,
-                                0,
-                                vec![Value::Int(1), Value::Int(2)],
-                            ))),
-                        ),
-                    )],
-                ),
-            }],
-        };
-        let lowered = legacy_reuse(&raw);
-        assert!(matches!(
-            &lowered.fns[0].body,
-            Comp::Case(_, arms) if matches!(&arms[0].1, Comp::WithReuse { .. })
         ));
     }
 

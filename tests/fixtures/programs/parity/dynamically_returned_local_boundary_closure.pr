@@ -1,0 +1,28 @@
+effect Log
+  log(Int) : Int
+
+fn weight(x) = x * 3
+
+fn invoke(f) = f()
+
+fn make_through(m) = m()
+
+fn run_all(fs, acc) =
+  match fs of
+    [] => acc
+    f :: rest => run_all(rest, acc + f())
+
+fn logged(f) =
+  let fs = [\() -> log(weight(1)), \() -> log(weight(2)), \() -> log(weight(3))]
+  let n =
+    handle run_all(fs, 0) with
+      log(value) resume k => k(value)
+      return result => result
+  n + invoke(f)
+
+fn square(n) = n * n
+
+fn main() =
+  let f = make_through(\() -> \() -> 7)
+  println(weight(srange(1, 100).smap(square).ssum()))
+  println(logged(f))

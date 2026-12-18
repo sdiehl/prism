@@ -106,6 +106,12 @@ pub fn compile_bitcode_to_object(
         .map_err(|error| format!("write native object {}: {error}", object.display()))
 }
 
+// Every count-word marker the runtime sets (static, arena-owned, forwarded,
+// promotion-visited) is at or above this bit, so a count word below it is an
+// ordinary count the inline path may adjust.
+const RC_MARKER_FLOOR: u64 = 1 << 59;
+const _: () = assert!(STATIC_CELL as u64 >= RC_MARKER_FLOOR);
+
 #[derive(Clone)]
 struct NativeKontFunction {
     symbol: String,
@@ -285,6 +291,99 @@ impl<'ctx> Inkwell<'ctx> {
         }
         let f = self.module.add_function(name, ty, None);
         self.set_nounwind(f);
+        f
+    }
+
+    // The module-local fast path for a count routine, always inlined at its
+    // call sites. A word that is an immediate (low bit set) or unit (zero)
+    // costs one test and no call, and the optimizer deletes the test outright
+    // when the word is a known constant. A cell whose count word is an
+    // ordinary count is adjusted in place. Everything else reaches the runtime
+    // routine, which repeats the classification: a count word carrying a
+    // marker bit (static, arena-owned, mid-promotion), a release that would
+    // free the cell, and every count while statistics are being collected.
+    // Observable behavior is that of calling the runtime routine directly.
+    fn rc_guard(&self, runtime: &str, ty: FunctionType<'ctx>) -> FunctionValue<'ctx> {
+        let name = format!("{runtime}.word");
+        if let Some(f) = self.module.get_function(&name) {
+            return f;
+        }
+        let slow = self.decl(runtime, ty);
+        let word = self.i64t();
+        let stats = self.module.get_global(rt::RC_STATS).unwrap_or_else(|| {
+            let g = self.module.add_global(word, None, rt::RC_STATS);
+            g.set_linkage(Linkage::External);
+            g
+        });
+        let f = self.module.add_function(&name, ty, Some(Linkage::Internal));
+        self.set_nounwind(f);
+        f.add_attribute(
+            AttributeLoc::Function,
+            self.ctx
+                .create_enum_attribute(Attribute::get_named_enum_kind_id("alwaysinline"), 0),
+        );
+        let block = |label| self.ctx.append_basic_block(f, label);
+        let (entry, cell, plain, bump, runtime_call, done) = (
+            block("entry"),
+            block("cell"),
+            block("plain"),
+            block("bump"),
+            block("runtime"),
+            block("done"),
+        );
+        let b = self.ctx.create_builder();
+        let release = runtime == rt::RC_DEC;
+        let built = (|| -> Result<(), BuilderError> {
+            let Some(v) = f.get_nth_param(0).map(BasicValueEnum::into_int_value) else {
+                return Ok(());
+            };
+            let zero = word.const_zero();
+            let int = |n: u64| word.const_int(n, false);
+            b.position_at_end(entry);
+            let low = b.build_and(v, int(1), "")?;
+            let is_ptr = b.build_int_compare(IntPredicate::EQ, low, zero, "")?;
+            let nonzero = b.build_int_compare(IntPredicate::NE, v, zero, "")?;
+            let is_cell = b.build_and(is_ptr, nonzero, "")?;
+            b.build_conditional_branch(is_cell, cell, done)?;
+
+            // The count word is the cell's first word. A retain may adjust any
+            // count below the marker bits; a release only one that stays
+            // positive afterwards, so the freeing walk stays in the runtime.
+            b.position_at_end(cell);
+            let p = b.build_int_to_ptr(v, self.ptr_t(), "")?;
+            let rc = b.build_load(word, p, "")?.into_int_value();
+            let floor = u64::from(release) + 1;
+            let shifted = b.build_int_sub(rc, int(floor), "")?;
+            let ordinary =
+                b.build_int_compare(IntPredicate::ULT, shifted, int(RC_MARKER_FLOOR - floor), "")?;
+            b.build_conditional_branch(ordinary, plain, runtime_call)?;
+
+            b.position_at_end(plain);
+            let counting = b.build_load(word, stats.as_pointer_value(), "")?;
+            let quiet =
+                b.build_int_compare(IntPredicate::EQ, counting.into_int_value(), zero, "")?;
+            b.build_conditional_branch(quiet, bump, runtime_call)?;
+
+            b.position_at_end(bump);
+            let next = if release {
+                b.build_int_sub(rc, int(1), "")?
+            } else {
+                b.build_int_add(rc, int(1), "")?
+            };
+            b.build_store(p, next)?;
+            b.build_unconditional_branch(done)?;
+
+            b.position_at_end(runtime_call);
+            b.build_call(slow, &[v.into()], "")?;
+            b.build_unconditional_branch(done)?;
+
+            b.position_at_end(done);
+            b.build_return(None)?;
+            Ok(())
+        })();
+        if let Err(e) = built {
+            self.ice(&format!("count fast path: {e}"));
+        }
         f
     }
 
@@ -860,6 +959,12 @@ impl Isa for Inkwell<'_> {
             .ctx
             .void_type()
             .fn_type(&vec![self.i64t().into(); args.len()], false);
+        if f == rt::RC_INC || f == rt::RC_DEC {
+            let guard = self.rc_guard(f, ty);
+            let margs: Vec<_> = args.iter().map(|a| self.get(a).into()).collect();
+            let _ = self.call_direct(guard, &margs, "");
+            return;
+        }
         self.call_named(f, ty, args, "");
     }
 

@@ -1,3 +1,4 @@
+use crate::support::idempotent_format as fmt;
 // Declaration-modifier round-trip coverage. Every declaration modifier, alone
 // and in every legal stack, must format to a canonical form that round-trips
 // exactly and stays idempotent, so a dropped or reordered modifier cannot slip
@@ -8,13 +9,6 @@
 // usage-claim row (`@ noalloc` / `@ bounded_stack` / `@ linear`) carried on the
 // return type. `test`, `total`, and `assume` are contextual: modifiers only in
 // the leading run before `fn`, ordinary identifiers everywhere else.
-
-fn fmt(src: &str) -> String {
-    let once = prism::format(src).expect("case must parse");
-    let twice = prism::format(&once).expect("formatted output must parse");
-    assert_eq!(once, twice, "formatter is not idempotent on this case");
-    once
-}
 
 #[test]
 fn each_modifier_alone_round_trips() {

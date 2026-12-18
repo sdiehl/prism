@@ -13,7 +13,7 @@ use crate::cli::{file_name, resolve_input, user_entry_path, user_source, CmdErro
 use crate::error::{Error, SourceMap};
 use crate::patch::{PatchArtifact, PatchTarget, SurfaceTerm};
 use crate::store::disk::{resolve_store_path, Store};
-use crate::{BehaviorCase, BehaviorCorpus, PatchRefusal, StagedPatch};
+use crate::{BehaviorCase, BehaviorCorpus, PatchRefusal, StagedPatch, Sym};
 
 pub const PATCH_PROTOCOL_FORMAT: FormatTag = FormatTag::new("prism-patch-protocol-v1");
 const PATCH_COMMIT_FORMAT: FormatTag = FormatTag::new("prism-patch-commit-v1");
@@ -21,6 +21,10 @@ const PATCH_DISCARD_FORMAT: FormatTag = FormatTag::new("prism-patch-discard-v1")
 const SOURCE_ADDRESS_DOMAIN: &[u8] = b"prism-patch-source-v1";
 const STAGE_REF_DOMAIN: &[u8] = b"prism-patch-stage-ref-v1";
 const TEMP_PREFIX: &str = ".prism-patch.";
+
+// Restart between complete requests, never half way through a staged change.
+// The interner retains spellings and fresh identities for the process lifetime.
+const SESSION_SYMBOL_BUDGET: usize = 1_000_000;
 
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -112,6 +116,7 @@ pub fn discard(file: &Path, cfg: &crate::Config) -> CmdResult {
 
 /// Serve the CLI-equivalent payloads as one JSON response per input line.
 pub fn serve(file: &Path, cfg: &crate::Config) -> CmdResult {
+    let start = Sym::interned_count();
     let stdin = io::stdin();
     let mut stdout = io::stdout().lock();
     for line in stdin.lock().lines() {
@@ -138,6 +143,10 @@ pub fn serve(file: &Path, cfg: &crate::Config) -> CmdResult {
             .write_all(b"\n")
             .and_then(|()| stdout.flush())
             .map_err(|error| cli_error(Error::Io(error), file))?;
+        if Sym::interned_count().saturating_sub(start) >= SESSION_SYMBOL_BUDGET {
+            eprintln!("patch serve reached its symbol budget after a complete response, restart the session");
+            break;
+        }
     }
     Ok(())
 }

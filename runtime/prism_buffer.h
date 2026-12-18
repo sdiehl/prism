@@ -16,6 +16,7 @@ long prism_buf_empty(void);
 long prism_buf_new(long n, long init);
 long prism_buf_len(long b);
 long prism_buf_get(long b, long i);
+long prism_buf_load_u32_le(long b, long i);
 long prism_buf_set(long b, long i, long x);
 long prism_buf_push(long b, long x);
 long prism_buf_append_str(long b, long s);

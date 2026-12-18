@@ -13,6 +13,23 @@ mod typed_post_route_tests {
     }
 
     #[test]
+    fn source_ownership_releases_clause_arguments_but_leaves_resumptions_alone() {
+        let source = "effect Pick
+  pick(Int) : Int
+
+fn main() =
+  handle pick(1) with
+    pick(x) resume k => 2
+    return y => 3
+";
+        let core = fbip_core(source, &[], &Config::default()).expect("verified handler");
+        let dump = pp_core_pretty(&core);
+        assert!(dump.contains("drop x"));
+        assert!(dump.contains("drop y"));
+        assert!(!dump.contains("drop k"));
+    }
+
+    #[test]
     fn production_route_finishes_a_pure_program() {
         assert_route("fn main() : Int = 42\n", &Config::default());
     }
@@ -482,3 +499,6 @@ mod source_map_tests {
         assert_eq!(map.at(map.prelude_len()), "line 1:1");
     }
 }
+
+#[cfg(feature = "native")]
+mod core_probe;

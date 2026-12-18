@@ -15,7 +15,7 @@ b2:                                               ; preds = %entry
 b3:                                               ; preds = %entry
   %t4 = getelementptr inbounds i8, ptr %t0, i64 24
   %t5 = load i64, ptr %t4, align 8
-  call void @prism_rc_inc(i64 %t5)
+  call void @prism_rc_inc.word(i64 %t5)
   ret i64 %t5
 
 b1:                                               ; preds = %entry

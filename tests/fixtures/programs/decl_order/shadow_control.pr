@@ -1,0 +1,11 @@
+effect E
+  op(Unit) : Unit
+
+fn visit(fs) =
+  match fs of
+    [] => ()
+    f :: rest =>
+      f()
+      visit(rest)
+
+fn runner() : Unit ! {E} = visit([\() -> op(())])

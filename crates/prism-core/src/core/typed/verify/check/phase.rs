@@ -7,6 +7,7 @@ use prism_common::sym::Sym;
 use crate::types::ty::EffRow;
 use crate::types::Type;
 
+use super::super::super::ownership::{SourceOwned, SourceReused};
 use super::super::super::violation::{QuantifierKind, Site, Violation};
 use super::super::super::{
     ArenaPrepared, CompSig, CoreFnSig, CoreInstantiation, CoreQuantifier, CoreType, EffectLowered,
@@ -80,6 +81,26 @@ phase!(
     false,
     false,
     true
+);
+phase!(
+    SourceOwned,
+    "source-owned",
+    true,
+    false,
+    false,
+    true,
+    false,
+    false
+);
+phase!(
+    SourceReused,
+    "source-reused",
+    true,
+    false,
+    false,
+    true,
+    true,
+    false
 );
 phase!(Owned, "owned", false, true, true, true, false, true);
 phase!(

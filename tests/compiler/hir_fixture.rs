@@ -20,14 +20,16 @@
 //    resolution), so
 //    an accepted-but-hollow golden cannot silently drop a fact family.
 
+use crate::fixtures::fixture_dir;
 use prism::DumpPhase;
 use std::collections::BTreeSet;
 use std::env;
 use std::fs;
-use std::path::{Path, PathBuf};
 
 use indoc::indoc;
 use serde_json::Value;
+
+use crate::scratch::write_golden;
 
 // The directory of paired source/golden fixtures, relative to the crate root.
 const FIXTURE_DIR: &str = "tests/fixtures/hir";
@@ -50,15 +52,11 @@ const SRC: &str = indoc! {"
     fn main() : Unit = println(show(get_x(Point { x = 1, y = 2 })))
 "};
 
-fn fixture_dir() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join(FIXTURE_DIR)
-}
-
 // The fixture stems, sorted. Rejects a source without a golden and a golden
 // without a source: an orphan on either side means a rename or deletion left
 // the committed boundary and its input out of sync.
 fn fixture_stems(accepting: bool) -> Vec<String> {
-    let dir = fixture_dir();
+    let dir = fixture_dir(FIXTURE_DIR);
     let mut sources = BTreeSet::new();
     let mut goldens = BTreeSet::new();
     for entry in fs::read_dir(&dir).unwrap_or_else(|e| panic!("read {}: {e}", dir.display())) {
@@ -96,14 +94,6 @@ fn fixture_stems(accepting: bool) -> Vec<String> {
 // the comparison is still exact bytes with no other normalization.
 fn golden_document(dump: &str) -> String {
     format!("{dump}\n")
-}
-
-// Write a golden atomically: through a temporary sibling, then rename, so an
-// interrupted acceptance never leaves a truncated golden behind.
-fn write_golden(path: &Path, bytes: &str) {
-    let tmp = path.with_extension("tmp");
-    fs::write(&tmp, bytes).unwrap_or_else(|e| panic!("write {}: {e}", tmp.display()));
-    fs::rename(&tmp, path).unwrap_or_else(|e| panic!("rename to {}: {e}", path.display()));
 }
 
 // Every node object in the fixture, in the document's own (NodeId) order.
@@ -298,7 +288,7 @@ fn assert_fixture_facts(stem: &str, doc: &Value) {
 #[test]
 fn hir_fixture_goldens_hold() {
     let accepting = env::var_os(HIR_FIXTURE_ACCEPT).is_some();
-    let dir = fixture_dir();
+    let dir = fixture_dir(FIXTURE_DIR);
     for stem in fixture_stems(accepting) {
         let src_path = dir.join(format!("{stem}.{SOURCE_EXT}"));
         let golden_path = dir.join(format!("{stem}{GOLDEN_SUFFIX}"));

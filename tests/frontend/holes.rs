@@ -7,9 +7,9 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::process::Output;
 
-use crate::support::TempDir;
+use crate::support::{prism, success_stdout, TempDir};
 use serde_json::Value;
 
 // Exactly one binding of the expected type (`w`) and nothing else that fits:
@@ -54,26 +54,12 @@ fn write_case(dir: &TempDir, name: &str, source: &str) -> PathBuf {
 }
 
 fn run(path: &Path, args: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_prism"))
-        .arg("check")
-        .arg(path)
-        .args(args)
-        .output()
-        .unwrap()
-}
-
-fn stdout_of(output: &Output) -> String {
-    assert!(
-        output.status.success(),
-        "stderr:\n{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    String::from_utf8_lossy(&output.stdout).into_owned()
+    prism().arg("check").arg(path).args(args).output().unwrap()
 }
 
 fn holes_json(path: &Path, args: &[&str]) -> Vec<Value> {
     let output = run(path, args);
-    let text = stdout_of(&output);
+    let text = success_stdout(&output);
     let first = text.lines().next().unwrap_or_default();
     serde_json::from_str(first).unwrap()
 }
@@ -83,7 +69,7 @@ fn one_exact_candidate_is_filled_in_place() {
     let dir = TempDir::new("holes", "fill-one");
     let path = write_case(&dir, "one.pr", ONE_EXACT);
     let out = run(&path, &["--at-hole", "--fill"]);
-    let text = stdout_of(&out);
+    let text = success_stdout(&out);
     assert!(text.contains("filled ?answer -> w"), "{text}");
     let filled = fs::read_to_string(&path).unwrap();
     assert_eq!(filled, ONE_EXACT.replace("?answer", "w"));
@@ -94,7 +80,7 @@ fn two_exact_candidates_leave_the_file_untouched() {
     let dir = TempDir::new("holes", "fill-ambiguous");
     let path = write_case(&dir, "two.pr", TWO_EXACT);
     let out = run(&path, &["--at-hole", "--fill"]);
-    let text = stdout_of(&out);
+    let text = success_stdout(&out);
     assert!(text.contains("left ?answer: ambiguous: a, b"), "{text}");
     assert_eq!(fs::read_to_string(&path).unwrap(), TWO_EXACT);
 }
@@ -116,7 +102,7 @@ fn a_merely_compatible_candidate_is_never_synthesized() {
         "the fixture must offer no exact fit: {json:?}"
     );
     let out = run(&path, &["--at-hole", "--fill"]);
-    let text = stdout_of(&out);
+    let text = success_stdout(&out);
     assert!(text.contains("left ?answer: no exact candidate"), "{text}");
     assert_eq!(fs::read_to_string(&path).unwrap(), INEXACT_ONLY);
 }
@@ -138,7 +124,7 @@ fn positions_are_relative_to_the_user_file_not_the_prelude() {
     assert_eq!(hole["effects"], "{}");
 
     // The plain report names the same position.
-    let text = stdout_of(&run(&path, &["--at-hole"]));
+    let text = success_stdout(&run(&path, &["--at-hole"]));
     assert!(text.contains(":3:39"), "{text}");
     assert!(text.contains("?answer"), "{text}");
 }
@@ -147,7 +133,7 @@ fn positions_are_relative_to_the_user_file_not_the_prelude() {
 fn an_unconstrained_hole_truncates_its_candidate_list() {
     let dir = TempDir::new("holes", "cap");
     let path = write_case(&dir, "open.pr", UNCONSTRAINED);
-    let text = stdout_of(&run(&path, &["--at-hole"]));
+    let text = success_stdout(&run(&path, &["--at-hole"]));
 
     let shown = text
         .lines()
@@ -175,7 +161,7 @@ fn a_hole_free_file_reports_nothing() {
     let dir = TempDir::new("holes", "empty");
     let path = write_case(&dir, "plain.pr", "fn main() = println(1)\n");
     let out = run(&path, &["--at-hole"]);
-    assert_eq!(stdout_of(&out), "");
+    assert_eq!(success_stdout(&out), "");
 }
 
 #[test]

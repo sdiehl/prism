@@ -28,10 +28,10 @@ use super::specialize_support::{
     free_comp_vars, freshen_with, next_fresh, substitute_witnesses, Rewrite,
 };
 use super::summary::{summarize, AllocBound, CaptureState, FunctionSummary, ResultShape};
-use super::traverse::Visit;
+use super::traverse::{bind_value, Visit};
 use super::verify::{representation_preserving_stable, substitute_core_type};
 use super::{
-    on_core_stack, CompSig, CoreInstantiation, TypedBinder, TypedComp, TypedCompKind, TypedCore,
+    on_core_stack, CoreInstantiation, TypedBinder, TypedComp, TypedCompKind, TypedCore,
     TypedCoreFn, TypedValue, TypedValueKind, UncheckedTypedCore,
 };
 
@@ -71,10 +71,13 @@ fn inline_on_core_stack<P>(core: TypedCore<P>) -> (UncheckedTypedCore<P>, Inline
     // first-class (as a value), across all bodies.
     let mut call_count: BTreeMap<Sym, usize> = BTreeMap::new();
     let mut first_class: BTreeSet<Sym> = BTreeSet::new();
+    let mut calls = Vec::with_capacity(core.functions().len());
     for function in core.functions() {
-        for head in calls_in(&function.body) {
+        let heads = calls_in(&function.body);
+        for &head in &heads {
             *call_count.entry(head).or_default() += 1;
         }
+        calls.push(heads);
         for v in free_comp_vars(&function.body) {
             if names.contains(&v) {
                 first_class.insert(v);
@@ -82,7 +85,7 @@ fn inline_on_core_stack<P>(core: TypedCore<P>) -> (UncheckedTypedCore<P>, Inline
         }
     }
 
-    let recursive = recursive_set(&core, &names);
+    let recursive = recursive_set(&core, &names, &calls);
     let summaries = summarize(core.functions());
     let entry = Sym::new(ENTRY_POINT);
     let mut inlinable: BTreeSet<Sym> = BTreeSet::new();
@@ -105,35 +108,32 @@ fn inline_on_core_stack<P>(core: TypedCore<P>) -> (UncheckedTypedCore<P>, Inline
         return (core.into_unchecked(), InlineStats::default());
     }
 
-    let source_functions = core.into_unchecked().into_functions();
+    let mut fns = core.into_unchecked().into_functions();
     let mut inliner = Inliner {
-        fns: source_functions
+        fns: fns
             .iter()
-            .map(|function| (function.name, function.clone()))
+            .filter(|f| inlinable.contains(&f.name))
+            .map(|f| (f.name, f))
             .collect(),
-        inlinable,
         multi_site,
         ticks: 0,
         counter: 0,
     };
-    let fns = source_functions
-        .iter()
-        .map(|function| {
-            TypedCoreFn::new(
-                function.name,
-                function.params.clone(),
-                inliner.comp(&function.body, &()),
-                function.sig.clone(),
-                function.dict_arity,
-            )
-        })
-        .collect();
-    (
-        UncheckedTypedCore::new(fns),
-        InlineStats {
-            ticks: inliner.ticks,
-        },
-    )
+    // Every splice must see the original callee, even when that definition
+    // itself contains an inline site. Install replacements after the sweep.
+    let mut replacements = Vec::new();
+    for (i, heads) in calls.iter().enumerate() {
+        if heads.iter().any(|head| inlinable.contains(head)) {
+            replacements.push((i, inliner.comp(&fns[i].body, &())));
+        }
+    }
+    let stats = InlineStats {
+        ticks: inliner.ticks,
+    };
+    for (i, body) in replacements {
+        fns[i].body = body;
+    }
+    (UncheckedTypedCore::new(fns), stats)
 }
 
 // Whether every call site profits from splicing this body even without a
@@ -185,17 +185,21 @@ fn body_size(comp: &TypedComp) -> usize {
 // not terminate and would reshape the spines native codegen expects. A name is
 // recursive when the call graph induced on `names` puts it in a multi-member
 // strongly connected component or gives it a self-edge.
-fn recursive_set<P>(core: &TypedCore<P>, names: &BTreeSet<Sym>) -> BTreeSet<Sym> {
+fn recursive_set<P>(
+    core: &TypedCore<P>,
+    names: &BTreeSet<Sym>,
+    calls: &[Vec<Sym>],
+) -> BTreeSet<Sym> {
     let order: Vec<Sym> = names.iter().copied().collect();
     let index: BTreeMap<Sym, usize> = order.iter().enumerate().map(|(i, &n)| (n, i)).collect();
     let mut adj: Vec<Vec<usize>> = vec![Vec::new(); order.len()];
-    for function in core.functions() {
+    for (function, heads) in core.functions().iter().zip(calls) {
         let Some(&v) = index.get(&function.name) else {
             continue;
         };
-        let mut heads: Vec<usize> = calls_in(&function.body)
-            .into_iter()
-            .filter_map(|head| index.get(&head).copied())
+        let mut heads: Vec<usize> = heads
+            .iter()
+            .filter_map(|head| index.get(head).copied())
             .collect();
         heads.sort_unstable();
         heads.dedup();
@@ -232,9 +236,8 @@ impl Visit for CallCollector {
     }
 }
 
-struct Inliner {
-    fns: BTreeMap<Sym, TypedCoreFn>,
-    inlinable: BTreeSet<Sym>,
+struct Inliner<'a> {
+    fns: BTreeMap<Sym, &'a TypedCoreFn>,
     // Summary-admitted names with more than one call site. Their splice must
     // be row-neutral: the callee's row is empty, so it only replaces a call
     // node stamped with that same empty row. A site the lowering stamped
@@ -248,7 +251,7 @@ struct Inliner {
     counter: u32,
 }
 
-impl Rewrite for Inliner {
+impl Rewrite for Inliner<'_> {
     type Ctx = ();
 
     fn comp(&mut self, comp: &TypedComp, cx: &()) -> TypedComp {
@@ -261,16 +264,15 @@ impl Rewrite for Inliner {
                 args,
             } = &comp.kind
             {
-                if self.inlinable.contains(callee) {
-                    let function = self.fns[callee].clone();
+                if let Some(&function) = self.fns.get(callee) {
                     let row_neutral =
                         !self.multi_site.contains(callee) || comp.sig.effects() == &EffRow::Empty;
                     if function.params.len() == args.len() {
                         let args: Vec<TypedValue> =
                             args.iter().map(|arg| self.value(arg, cx)).collect();
-                        if row_neutral && arguments_admissible(&function, instantiation, &args) {
+                        if row_neutral && arguments_admissible(function, instantiation, &args) {
                             if let Some(spliced) =
-                                inline_call(&function, instantiation, &args, &mut self.counter)
+                                inline_call(function, instantiation, &args, &mut self.counter)
                             {
                                 self.ticks += 1;
                                 // Recurse into the spliced body: a single-call-site
@@ -388,23 +390,14 @@ fn inline_call(
             argument = TypedValue::new(declared, TypedValueKind::Reinterpret(Box::new(argument)));
         }
         let binder = TypedBinder::new(fresh, argument.ty.clone());
-        out = TypedComp::new(
-            out.sig.clone(),
-            TypedCompKind::Bind(
-                Box::new(TypedComp::new(
-                    CompSig::new(argument.ty.clone(), EffRow::Empty),
-                    TypedCompKind::Return(argument),
-                )),
-                binder,
-                Box::new(out),
-            ),
-        );
+        out = bind_value(binder, argument, out);
     }
     Some(out)
 }
 
 #[cfg(test)]
 mod tests {
+    use super::super::CompSig;
     use std::{collections::BTreeMap, mem, thread};
 
     use crate::core::{CoreOp, EffectStrategy, OpGrades};

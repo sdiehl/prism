@@ -22,6 +22,7 @@
 // own `dump syntax-tokens`, and the Prism consumer is compared and reported,
 // never substituted for a compiler stage.
 
+use crate::fixtures::fixture_dir;
 use prism::DumpPhase;
 use std::collections::BTreeMap;
 use std::fs;
@@ -60,10 +61,6 @@ fn double(x : Int) : Int = x * 2
 fn triple(x : Int) : Int = x * 4
 fn main() : Int = double(10) + triple(10)
 ";
-
-fn fixture_dir() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join(FIXTURE_DIR)
-}
 
 fn roots() -> Vec<prism::Root> {
     default_roots(Path::new(env!("CARGO_MANIFEST_DIR")))
@@ -104,7 +101,8 @@ fn query_report_on(src: &str, label: &str, cfg: &Config) -> String {
         std::env::temp_dir().join(format!("prism_source_identity_{label}.syntax-tokens.json"));
     fs::write(&tmp, &artifact).expect("write artifact");
 
-    let harness = fs::read_to_string(fixture_dir().join(HARNESS)).expect("harness source");
+    let harness =
+        fs::read_to_string(fixture_dir(FIXTURE_DIR).join(HARNESS)).expect("harness source");
     let full = with_prelude(&harness);
     let args = vec![tmp.display().to_string()];
     let mut sink = Vec::new();

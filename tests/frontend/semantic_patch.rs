@@ -1,68 +1,24 @@
 use std::fs;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::process::Stdio;
 
 use prism::patch::SurfaceTerm;
 use prism::{BehaviorCase, BehaviorCorpus};
 use serde_json::Value;
 
+use crate::support::{assert_success, prism, run_with_store as run, success_json, TempDir};
+
 const SOURCE: &str = "fn patch_leaf(x : Int) : Int = x + 1\n\nfn main() = println(patch_leaf(4))\n";
 const REPLACEMENT: &str = "fn patch_leaf(x : Int) : Int = x + 2\n";
 
-struct TempDir {
-    path: PathBuf,
-}
-
-impl TempDir {
-    fn new(tag: &str) -> Self {
-        static COUNTER: AtomicU64 = AtomicU64::new(0);
-        let count = COUNTER.fetch_add(1, Ordering::Relaxed);
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_or(0, |duration| duration.as_nanos());
-        let path = std::env::temp_dir().join(format!(
-            "prism-patch-{tag}-{}-{nanos}-{count}",
-            std::process::id()
-        ));
-        fs::create_dir_all(&path).unwrap();
-        Self { path }
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.path);
-    }
-}
-
-fn run(store: &Path, args: &[&str]) -> std::process::Output {
-    Command::new(env!("CARGO_BIN_EXE_prism"))
-        .args(args)
-        .env("PRISM_STORE_PATH", store)
-        .output()
-        .unwrap()
-}
-
-fn success_json(output: &std::process::Output) -> Value {
-    assert!(
-        output.status.success(),
-        "stderr:\n{}\nstdout:\n{}",
-        String::from_utf8_lossy(&output.stderr),
-        String::from_utf8_lossy(&output.stdout)
-    );
-    serde_json::from_slice(&output.stdout).unwrap()
-}
-
 #[test]
 fn cli_fetch_apply_commit_is_atomic_and_reproducible() {
-    let temp = TempDir::new("cli");
-    let source = temp.path.join("main.pr");
-    let replacement = temp.path.join("replacement.pr");
-    let artifact = temp.path.join("patch.json");
-    let store = temp.path.join("store");
+    let temp = TempDir::new("patch", "cli");
+    let source = temp.join("main.pr");
+    let replacement = temp.join("replacement.pr");
+    let artifact = temp.join("patch.json");
+    let store = temp.join("store");
     fs::write(&source, SOURCE).unwrap();
     fs::write(&replacement, REPLACEMENT).unwrap();
 
@@ -83,7 +39,7 @@ fn cli_fetch_apply_commit_is_atomic_and_reproducible() {
             replacement.to_str().unwrap(),
         ],
     );
-    assert!(created.status.success());
+    assert_success(&created);
     fs::write(&artifact, &created.stdout).unwrap();
 
     let first = run(
@@ -104,7 +60,7 @@ fn cli_fetch_apply_commit_is_atomic_and_reproducible() {
             artifact.to_str().unwrap(),
         ],
     );
-    assert!(first.status.success());
+    assert_success(&first);
     assert_eq!(
         first.stdout, second.stdout,
         "judgment bytes are deterministic"
@@ -140,12 +96,12 @@ fn cli_fetch_apply_commit_is_atomic_and_reproducible() {
 
 #[test]
 fn behavior_receipt_names_worlds_and_first_divergence() {
-    let temp = TempDir::new("behavior");
-    let source = temp.path.join("main.pr");
-    let replacement = temp.path.join("replacement.pr");
-    let artifact = temp.path.join("patch.json");
-    let corpus = temp.path.join("corpus.json");
-    let store = temp.path.join("store");
+    let temp = TempDir::new("patch", "behavior");
+    let source = temp.join("main.pr");
+    let replacement = temp.join("replacement.pr");
+    let artifact = temp.join("patch.json");
+    let corpus = temp.join("corpus.json");
+    let store = temp.join("store");
     fs::write(&source, SOURCE).unwrap();
     fs::write(&replacement, REPLACEMENT).unwrap();
     fs::write(
@@ -196,12 +152,12 @@ fn behavior_receipt_names_worlds_and_first_divergence() {
 
 #[test]
 fn behavior_receipt_accepts_equivalence_and_refuses_ambient_host_inputs() {
-    let temp = TempDir::new("behavior-boundaries");
-    let source = temp.path.join("main.pr");
-    let replacement = temp.path.join("replacement.pr");
-    let artifact = temp.path.join("patch.json");
-    let corpus = temp.path.join("corpus.json");
-    let store = temp.path.join("store");
+    let temp = TempDir::new("patch", "behavior-boundaries");
+    let source = temp.join("main.pr");
+    let replacement = temp.join("replacement.pr");
+    let artifact = temp.join("patch.json");
+    let corpus = temp.join("corpus.json");
+    let store = temp.join("store");
     fs::write(&source, SOURCE).unwrap();
     fs::write(&replacement, "fn patch_leaf(y : Int) : Int = y + 1\n").unwrap();
     fs::write(
@@ -237,7 +193,7 @@ fn behavior_receipt_accepts_equivalence_and_refuses_ambient_host_inputs() {
     assert_eq!(receipt["relation"], "equivalent-on-corpus");
     assert!(receipt["first_divergence"].is_null());
 
-    let output_path = temp.path.join("must-not-exist.txt");
+    let output_path = temp.join("must-not-exist.txt");
     let ambient_source = format!(
         "fn patch_leaf(x : Int) : Int = x + 1\n\nfn main() =\n  write_file(\"{}\", \"bad\")\n  println(patch_leaf(4))\n",
         output_path.display()
@@ -272,11 +228,11 @@ fn behavior_receipt_accepts_equivalence_and_refuses_ambient_host_inputs() {
 
 #[test]
 fn unrelated_world_move_refuses_a_definition_fresh_patch() {
-    let temp = TempDir::new("world-stale");
-    let source = temp.path.join("main.pr");
-    let replacement = temp.path.join("replacement.pr");
-    let artifact = temp.path.join("patch.json");
-    let store = temp.path.join("store");
+    let temp = TempDir::new("patch", "world-stale");
+    let source = temp.join("main.pr");
+    let replacement = temp.join("replacement.pr");
+    let artifact = temp.join("patch.json");
+    let store = temp.join("store");
     fs::write(&source, SOURCE).unwrap();
     fs::write(&replacement, REPLACEMENT).unwrap();
     let created = success_json(&run(
@@ -311,12 +267,12 @@ fn unrelated_world_move_refuses_a_definition_fresh_patch() {
 
 #[test]
 fn stdio_payloads_equal_cli_payloads() {
-    let temp = TempDir::new("stdio");
-    let source = temp.path.join("main.pr");
-    let replacement = temp.path.join("replacement.pr");
-    let artifact_file = temp.path.join("patch.json");
-    let corpus_file = temp.path.join("corpus.json");
-    let store = temp.path.join("store");
+    let temp = TempDir::new("patch", "stdio");
+    let source = temp.join("main.pr");
+    let replacement = temp.join("replacement.pr");
+    let artifact_file = temp.join("patch.json");
+    let corpus_file = temp.join("corpus.json");
+    let store = temp.join("store");
     fs::write(&source, SOURCE).unwrap();
     fs::write(&replacement, REPLACEMENT).unwrap();
     let corpus = BehaviorCorpus::new(vec![BehaviorCase {
@@ -382,7 +338,7 @@ fn stdio_payloads_equal_cli_payloads() {
     let cli_commit = success_json(&run(&store, &["patch", "commit", source.to_str().unwrap()]));
     fs::write(&source, SOURCE).unwrap();
 
-    let mut child = Command::new(env!("CARGO_BIN_EXE_prism"))
+    let mut child = prism()
         .args(["patch", "serve", source.to_str().unwrap()])
         .env("PRISM_STORE_PATH", &store)
         .stdin(Stdio::piped())
@@ -446,7 +402,7 @@ fn stdio_payloads_equal_cli_payloads() {
     }
     drop(child.stdin.take());
     let output = child.wait_with_output().unwrap();
-    assert!(output.status.success());
+    assert_success(&output);
     let responses = String::from_utf8(output.stdout)
         .unwrap()
         .lines()

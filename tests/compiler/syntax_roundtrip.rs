@@ -12,8 +12,9 @@
 // list against the fixture directory so a new corpus file cannot silently
 // skip the gate.
 
+use crate::fixtures::fixture_dir;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use prism::{default_roots, interpret_io_on_with_args, with_prelude, Config};
 
@@ -35,13 +36,9 @@ const STEMS: [&str; 10] = [
     "types",
 ];
 
-fn fixture_dir() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join(FIXTURE_DIR)
-}
-
 // Run the harness program over one artifact file and capture its stdout.
 fn roundtrip(artifact: &Path, mode: &str) -> String {
-    let dir = fixture_dir();
+    let dir = fixture_dir(FIXTURE_DIR);
     let src = fs::read_to_string(dir.join("roundtrip.pr")).expect("harness source");
     let full = with_prelude(&src);
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
@@ -63,7 +60,7 @@ fn roundtrip(artifact: &Path, mode: &str) -> String {
 // Decode then re-encode reproduces the exact golden bytes for one stem's two
 // artifact families.
 fn assert_stem_roundtrips(stem: &str) {
-    let dir = fixture_dir();
+    let dir = fixture_dir(FIXTURE_DIR);
     for (family, mode) in [
         ("syntax-tokens", "tokens"),
         ("surface-syntax", "surface"),
@@ -106,7 +103,11 @@ stem_roundtrip! {
 // corpus file without extending the gate is a test failure, not a silent skip.
 #[test]
 fn roundtrip_covers_every_stem() {
-    let found = fixture_stems(&fixture_dir(), ".surface-syntax.json", "mismatch");
+    let found = fixture_stems(
+        &fixture_dir(FIXTURE_DIR),
+        ".surface-syntax.json",
+        "mismatch",
+    );
     assert_eq!(
         found, STEMS,
         "fixture stems and the static round-trip list have drifted apart"
@@ -117,7 +118,7 @@ fn roundtrip_covers_every_stem() {
 // with the structured schema error.
 #[test]
 fn syntax_roundtrip_rejects_wrong_schema() {
-    let dir = fixture_dir();
+    let dir = fixture_dir(FIXTURE_DIR);
     for (fixture, mode) in [
         ("mismatch.syntax-tokens.json", "tokens"),
         ("mismatch.surface-syntax.json", "surface"),

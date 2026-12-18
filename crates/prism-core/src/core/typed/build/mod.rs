@@ -19,7 +19,7 @@ use crate::core::Core;
 use crate::types::Type;
 
 pub use env::{build_verify_env, core_fn_sig, dict_type};
-pub(crate) use env::{lower_value_type, source_type};
+pub(crate) use env::{lower_owned_value_type, lower_value_type, source_type};
 
 use env::{core_row_vars, row_vars};
 use solve::{free_core_vars, free_row_vars};

@@ -21,9 +21,9 @@ use crate::core::traverse::Visit;
 use crate::core::typed::summary::encode_summaries;
 use crate::core::typed::summary::{summarize_counted, FunctionSummary};
 use crate::core::{
-    captures, core_identity_json, core_to_json, fip_annots, hash_program, insert_rc,
-    pp_core_pretty, reuse, scc_groups, shape_digests, Comp, Core, CoreFn, DepGraph, Digest, Hashes,
-    Value, HASH_PREFIX_HEX, HASH_SCHEME,
+    captures, core_identity_json, core_to_json, fip_annots, hash_program, pp_core_pretty,
+    scc_groups, shape_digests, Comp, Core, CoreFn, DepGraph, Digest, Hashes, Value,
+    HASH_PREFIX_HEX, HASH_SCHEME,
 };
 use crate::docs::extract_typespans;
 use crate::error::{Error, SourceMap};
@@ -58,8 +58,8 @@ use super::module_graph::module_graph;
 use super::prepared::encode_prepared;
 use super::report::types_section;
 use super::{
-    check_on, elaborated, front_verdict_on, frontend, hash_meta, lowered_core, prelude_fn_names,
-    rc_borrow_sigs, stdlib_hash, strip_prelude, tooltip_checked_on, typed_effect_facts,
+    check_on, elaborated, fbip_core, front_verdict_on, frontend, hash_meta, lowered_core,
+    prelude_fn_names, stdlib_hash, strip_prelude, tooltip_checked_on, typed_effect_facts,
     typed_effect_plan, typed_tier_explain, Config, WireKind, NAMESPACE_FORMAT,
 };
 
@@ -679,11 +679,7 @@ pub fn dump_on(phase: DumpPhase, src: &str, roots: &[Root], cfg: &Config) -> Res
             }
             Ok(out)
         }
-        DumpPhase::Fbip => {
-            let (program, checked, core) = frontend(src, roots, cfg)?;
-            let sigs = rc_borrow_sigs(&program, &checked, &core, cfg)?;
-            Ok(pp_core_pretty(&reuse(&insert_rc(&core, &sigs))))
-        }
+        DumpPhase::Fbip => Ok(pp_core_pretty(&fbip_core(src, roots, cfg)?)),
         DumpPhase::Lowered => {
             let (_, lowered, _, _) = lowered_core(src, roots, cfg)?;
             Ok(pp_core_pretty(&lowered))
@@ -1366,10 +1362,7 @@ fn hir_decls(checked: &Checked) -> Vec<HirDecl> {
         .map(|d| HirDecl {
             name: d.name.clone(),
             scheme: d.ty.show(),
-            // Canonicalize by name: the principal row iterates in intern order,
-            // which is not stable across processes, so an unsorted list makes the
-            // fixture non-deterministic. The residual lists below are already
-            // ordered at their source.
+            // Pin spelling order at the fixture boundary.
             effects: {
                 let mut effects: Vec<String> =
                     d.effects.iter().map(|s| s.as_str().to_string()).collect();
@@ -1706,7 +1699,7 @@ fn user_imports(src: &str) -> Vec<TcImport> {
 // operation signatures, class-method and instance head types) come from the
 // checked tables, rendered with the same deterministic `Type::show` the HIR
 // fixture uses. Iteration follows the program's source order, so nothing depends
-// on a `Sym`-keyed map's intern order; the checked tables are only ever indexed by
+// on a `Sym`-keyed map's iteration order; the checked tables are only ever indexed by
 // name.
 fn tc_input_body(program: &Program<CorePhase>, checked: &Checked, src: &str) -> TcInputBody {
     let user_start = SourceMap::new(src).prelude_len();

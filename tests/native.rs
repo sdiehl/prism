@@ -30,6 +30,17 @@ fn configured(opt: OptLevel, erasures: bool) -> Config {
 
 mod support;
 
+// Register these shared harness checks once, in the suite that consumes both.
+#[test]
+fn counter_reports_are_registered() {
+    support::counter_reports_are_registered();
+}
+
+#[test]
+fn interpreter_memo_round_trips() {
+    support::interpreter_memo_round_trips();
+}
+
 #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
 #[path = "native/aggregate_abi.rs"]
 mod aggregate_abi;

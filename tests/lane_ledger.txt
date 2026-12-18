@@ -24,7 +24,7 @@
 # figure can be audited rather than believed. They are the last green run of
 # each workflow, read from the forge:
 #
-#   ci.yml        run 31940291956  2026-08-16  68a299af
+#   ci.yml        run 49912593065  2026-12-16  4a59fd57
 #   identity.yml  run 31940291812  2026-08-16  68a299af
 #   pages.yml     run 31940291864  2026-08-16  68a299af
 #   release.yml   run 31934782654  2026-08-16  9971e978
@@ -52,38 +52,32 @@
 #   identity from each stage. Nightly, for the same reason and against the same
 #   key.
 #
-# Recorded over the cap:
-#
-#   ci.yml test - 3040s. The four shards are partitioned by test-name hash and
-#   run 1380s, 1755s, 1485s, and 3040s, so one cell carries twice its share and
-#   alone sets the latency of every change. The repair is a balanced partition,
-#   not a move to the nightly arm: the whole-workspace suite is what a change is
-#   gated on, and a gauntlet that runs tomorrow does not gate today.
-#
-# Not yet observed:
-#
-#   ci.yml lean-fuzz - split out of `lean` into two shards. Until a run of the
-#   split job is read, its figure is the pre-split `lean` cell, which ran the
-#   whole fuzz in one cell and so bounds either shard from above.
+# The split compiler checks and sanitizer cells carry their parent job's
+# last observed time until the first green run of the split workflow.
+# The new bootstrap compatibility row uses a local Apple silicon measurement
+# of scripts/bootstrap_check.py on 2026-12-18, pending a hosted measurement.
+# Test times precede the weighted partition and optimized Cargo test profile.
 
-ci.yml	checks	per-change	1	1010	within
-ci.yml	corpus-oracles	per-change	16	2451	within
-ci.yml	doc-links	per-change	1	6	within
-ci.yml	feature-matrix	per-change	4	111	within
-ci.yml	lean	per-change	1	2557	within
-ci.yml	lean-fuzz	per-change	2	2557	within
-ci.yml	lint	per-change	1	62	within
-ci.yml	mimalloc	per-change	1	275	within
-ci.yml	mlir	per-change	1	1242	within
-ci.yml	nix	per-change	1	45	within
-ci.yml	parity	per-change	4	294	within
-ci.yml	prismup	per-change	1	64	within
-ci.yml	readme-version	per-change	1	5	within
-ci.yml	sanitizers	per-change	1	2387	within
-ci.yml	scoreboard	per-change	1	6	within
-ci.yml	test	per-change	4	3040	over-budget
-ci.yml	test-complete	per-change	1	4	within
-ci.yml	web	per-change	1	171	within
+ci.yml	bootstrap-compatibility	per-change	1	926	within
+ci.yml	checks	per-change	1	1396	within
+ci.yml	compiler-checks	per-change	5	1396	within
+ci.yml	corpus-oracles	per-change	24	764	within
+ci.yml	doc-links	per-change	1	5	within
+ci.yml	feature-matrix	per-change	5	148	within
+ci.yml	lean	per-change	1	226	within
+ci.yml	lean-fuzz	per-change	2	191	within
+ci.yml	lint	per-change	1	55	within
+ci.yml	mimalloc	per-change	1	232	within
+ci.yml	mlir	per-change	1	529	within
+ci.yml	nix	per-change	1	52	within
+ci.yml	parity	per-change	4	233	within
+ci.yml	prismup	per-change	1	44	within
+ci.yml	readme-version	per-change	1	7	within
+ci.yml	sanitizers	per-change	2	1117	within
+ci.yml	scoreboard	per-change	1	5	within
+ci.yml	test	per-change	4	2623	within
+ci.yml	test-complete	per-change	1	5	within
+ci.yml	web	per-change	1	349	within
 identity.yml	compare	post-merge	1	3	unbudgeted
 identity.yml	manifest	post-merge	3	339	unbudgeted
 install.yml	install	path-gated	3	43	unbudgeted

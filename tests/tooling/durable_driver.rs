@@ -19,43 +19,16 @@
 
 use std::fs;
 use std::io::Cursor;
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::path::Path;
 
 use prism::debug::durable::committed_frames;
 use prism::debug::trace;
 use prism::eval::Obs;
 use prism::{default_roots, durable_run_on, record_on_with_args, with_prelude, Config};
 
+use crate::support::TempDir;
+
 // A private temp directory per test, cleaned on drop.
-struct TempDir {
-    path: PathBuf,
-}
-
-impl TempDir {
-    fn new(tag: &str) -> Self {
-        static COUNTER: AtomicU64 = AtomicU64::new(0);
-        let n = COUNTER.fetch_add(1, Ordering::Relaxed);
-        let path = std::env::temp_dir().join(format!(
-            "prism_durable_drv_{}_{tag}_{n}",
-            std::process::id()
-        ));
-        let _ = fs::remove_dir_all(&path);
-        fs::create_dir_all(&path).expect("temp dir");
-        Self { path }
-    }
-
-    fn join(&self, name: &str) -> PathBuf {
-        self.path.join(name)
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.path);
-    }
-}
-
 // A program that reads a fixed file three times and prints its contents each time,
 // then returns the total length. Each read yields the same bytes, so the observed
 // trace is identical whether the run is uninterrupted or crashed-then-resumed. The
@@ -94,14 +67,14 @@ fn reference(src: &str, roots: &[prism::resolve::Root], cfg: &Config) -> (Vec<Ob
 
 #[test]
 fn durable_resume_is_byte_identical_to_uninterrupted() {
-    let dir = TempDir::new("resume");
+    let dir = TempDir::new("durable-drv", "resume");
     let data = dir.join("input.txt");
     // A payload with a ':' and a newline, so the persisted string frames exercise
     // the length-prefixed codec on a payload that contains the delimiter.
     fs::write(&data, "alpha:1\nbeta:22\n").expect("seed input file");
 
     let src = program(&data);
-    let roots = default_roots(&dir.path);
+    let roots = default_roots(dir.path());
     let cfg = Config::default();
 
     let (ref_frames, ref_out) = reference(&src, &roots, &cfg);
@@ -144,7 +117,7 @@ fn durable_resume_is_byte_identical_to_uninterrupted() {
     // Crash after every possible observation count, then resume, and prove the
     // resumed committed trace and the exactly-once output both equal the reference.
     for crash_at in 0..=n {
-        let log = dir.join(&format!("crash_{crash_at}.replay"));
+        let log = dir.join(format!("crash_{crash_at}.replay"));
 
         // Run 1 stops after `crash_at` observations, committing exactly that prefix.
         let mut crashed_out = Vec::new();
@@ -225,11 +198,11 @@ fn durable_resume_is_byte_identical_to_uninterrupted() {
 // a missing log yields an empty committed prefix.
 #[test]
 fn durable_run_creates_a_fresh_log() {
-    let dir = TempDir::new("fresh");
+    let dir = TempDir::new("durable-drv", "fresh");
     let data = dir.join("input.txt");
     fs::write(&data, "payload").expect("seed input");
     let src = program(&data);
-    let roots = default_roots(&dir.path);
+    let roots = default_roots(dir.path());
     let cfg = Config::default();
 
     let log = dir.join("new.replay");
