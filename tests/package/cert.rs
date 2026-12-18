@@ -188,17 +188,15 @@ fn audit_labels_the_unauthenticated_claim() {
 
     let status = check_cert(&store, SUBJECT);
     let CertStatus::Unverifiable(desc) = &status else {
-        panic!("expected an unauthenticated claim, got {status:?}");
+        panic!("expected an unauthenticated claim");
     };
-    assert!(desc.contains("parity-passed"), "description: {desc}");
+    assert!(desc.contains("parity-passed"));
 
     let rep = report(vec![green_row(SUBJECT, status)]);
     assert!(rep.ok());
     let rendered = rep.render();
-    assert!(
-        rendered.contains("cert: parity-passed") && rendered.contains("[unverifiable]"),
-        "render:\n{rendered}"
-    );
+    assert!(rendered.contains("cert: parity-passed"));
+    assert!(rendered.contains("[unverifiable]"));
 }
 
 #[test]
