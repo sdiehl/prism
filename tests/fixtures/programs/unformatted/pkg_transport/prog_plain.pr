@@ -1,0 +1,2 @@
+fn double(x) = x + x
+fn quad(x) = double(double(x))

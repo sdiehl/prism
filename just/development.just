@@ -100,7 +100,7 @@ bench *ARGS:
 [group('benchmarks')]
 coreprobe: build-release
     PRISM_COMPILER_CACHE=0 target/release/prism benches/coreprobe.pr -o target/coreprobe
-    cargo test --release --lib native_core_probe -- --ignored --nocapture
+    cargo test --release -p prism-compiler --lib native_core_probe -- --ignored --nocapture
 
 # Measure Prism lexer throughput and peak memory.
 [group('benchmarks')]

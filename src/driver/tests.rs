@@ -14,7 +14,7 @@ mod typed_post_route_tests {
 
     #[test]
     fn source_ownership_releases_clause_arguments_but_leaves_resumptions_alone() {
-        let source = "effect Pick
+        let source = r"effect Pick
   pick(Int) : Int
 
 fn main() =
@@ -31,13 +31,16 @@ fn main() =
 
     #[test]
     fn production_route_finishes_a_pure_program() {
-        assert_route("fn main() : Int = 42\n", &Config::default());
+        assert_route(
+            include_str!("../../tests/fixtures/programs/shared/main_answer.pr"),
+            &Config::default(),
+        );
     }
 
     #[test]
     fn production_route_finishes_an_evidence_handler() {
         assert_route(
-            "effect Ask\n  ask() : Int\n\nfn reader() : Int ! {Ask} = ask() + 1\n\nfn main() : Int =\n  handle reader() with {\n    ask() resume k => k(41),\n    return x => x\n  }\n",
+            include_str!("../../tests/fixtures/programs/unformatted/effect_lower/ask_reader.pr"),
             &Config::default(),
         );
     }
@@ -47,7 +50,15 @@ fn main() =
         let mut cfg = Config::default();
         cfg.update_flags(|flags| flags.quiet = true);
         assert_route(
-            "effect Ask\n  ask() : Int\n\nfn make() = \\() -> let answer = ask() in answer\n\nfn main() =\n  let _unused = make()\n  0\n",
+            r"effect Ask
+  ask() : Int
+
+fn make() = \() -> let answer = ask() in answer
+
+fn main() =
+  let _unused = make()
+  0
+",
             &cfg,
         );
     }
@@ -115,7 +126,7 @@ fn main() =
         // through optimization, so the borrowed position is covered by a named
         // token at the call site (a literal constructor argument would force
         // the parameter back to owned).
-        let src = "type Row = Tip | Node(Int, Row)\n\nfn build(n : Int) : Row =\n  if n == 0 then Tip else Node(n, build(n - 1))\n\nfn len(r : Row) : Int =\n  match r of\n    Tip => 0\n    Node(_, rest) => 1 + len(rest)\n\nfn main() : Int =\n  len(build(2))\n";
+        let src = include_str!("../../tests/fixtures/programs/unformatted/driver/production_route_finishes_with_inferred_borrows.pr");
         let (_, core, _, sigs) = reuse_lowered_core(src, &[], &cfg).expect("typed route");
         balanced(&core, &sigs).expect("balanced with inferred borrows");
         residual_effects(&core).expect("no residual effect nodes");
@@ -131,7 +142,15 @@ fn main() =
     #[test]
     fn interpreter_preparation_returns_the_unlowered_core() {
         let src = with_prelude(
-            "effect Ask\n  ask() : Int\n\nfn main() : Int =\n  handle ask() with {\n    ask() resume k => k(42),\n    return x => x\n  }\n",
+            r"effect Ask
+  ask() : Int
+
+fn main() : Int =
+  handle ask() with {
+    ask() resume k => k(42),
+    return x => x
+  }
+",
         );
         let roots = default_roots(Path::new("."));
         let mut cfg = Config::default();
@@ -155,7 +174,11 @@ fn main() =
     #[cfg(feature = "native")]
     #[test]
     fn report_uses_the_same_verified_final_core() {
-        let output = report::report_on("fn main() : Int = 42\n", &[], &Config::default());
+        let output = report::report_on(
+            include_str!("../../tests/fixtures/programs/shared/main_answer.pr"),
+            &[],
+            &Config::default(),
+        );
         assert!(output.contains("== llvm =="));
         assert!(!output.contains("(skipped:"), "{output}");
     }
@@ -185,15 +208,23 @@ mod envelope_tests {
 
     const STORE_PKG_NAME: &str = "StorePkg";
     #[cfg(feature = "native")]
-    const STORE_PKG_SOURCE: &str = "pub fn answer() : Int = 41\n";
+    const STORE_PKG_SOURCE: &str =
+        include_str!("../../tests/fixtures/programs/shared/answer_41.pr");
     #[cfg(feature = "native")]
     const STORE_PKG_ROOT: &str = "abc123";
 
     #[test]
     fn example_program_keeps_leading_imports_outside_main() {
-        let source = "import Data.Tensor (..)\n\nstrides(new([2, 3], 0.0))\n";
+        let source = r"import Data.Tensor (..)
+
+strides(new([2, 3], 0.0))
+";
         let program = example_program(source);
-        assert!(program.starts_with("import Data.Tensor (..)\nfn main() =\n"));
+        assert!(program.starts_with(
+            r"import Data.Tensor (..)
+fn main() =
+"
+        ));
         assert!(program.contains("  strides(new([2, 3], 0.0))"));
         assert_eq!(example_program(&program), program, "wrapping is idempotent");
     }
@@ -260,7 +291,11 @@ mod envelope_tests {
     #[cfg(feature = "native")]
     #[test]
     fn native_kont_table_names_native_symbols_by_hash() {
-        let out = dump(DumpPhase::NativeKontTable, "fn main() = 1\n").expect("native kont table");
+        let out = dump(
+            DumpPhase::NativeKontTable,
+            include_str!("../../tests/fixtures/programs/shared/main_one.pr"),
+        )
+        .expect("native kont table");
         assert!(out.starts_with(&format!("scheme  {HASH_SCHEME}\nbundle  ")));
         assert!(
             out.contains(&format!("compiler  {}\n", env!("CARGO_PKG_VERSION")))
@@ -308,7 +343,9 @@ mod envelope_tests {
             Root::Embedded(STDLIB),
         ];
         let out = native_kont_table_for(
-            "import StorePkg (answer)\nfn main() : Int = answer() + 1\n",
+            r"import StorePkg (answer)
+fn main() : Int = answer() + 1
+",
             &roots,
             &Config::default(),
         )
@@ -330,7 +367,7 @@ mod envelope_tests {
     fn native_kont_state_map_names_entry_abi_words() {
         let out = dump(
             DumpPhase::NativeKontStateMap,
-            "fn count(i, last) = if i > last then i else count(i + 1, last)\n\nfn main() = count(1, 2)\n",
+            include_str!("../../tests/fixtures/programs/unformatted/driver/count_tail_call.pr"),
         )
         .expect("native kont state map");
         assert!(out.starts_with(&format!("state-map 1\nscheme  {HASH_SCHEME}\nbundle  ")));
@@ -351,7 +388,11 @@ mod envelope_tests {
     #[cfg(feature = "native")]
     #[test]
     fn llvm_dump_default_has_table_without_frame_instrumentation() {
-        let out = dump(DumpPhase::Llvm, "fn main() = 1\n").expect("llvm dump");
+        let out = dump(
+            DumpPhase::Llvm,
+            include_str!("../../tests/fixtures/programs/shared/main_one.pr"),
+        )
+        .expect("llvm dump");
         assert!(
             out.contains("@prism_native_kont_table = constant"),
             "default LLVM IR embeds the native kont table global:\n{out}"
@@ -374,7 +415,9 @@ mod envelope_tests {
         let roots = default_roots(Path::new("."));
         let llvm = |src: &str| dump_on(DumpPhase::Llvm, src, &roots, &cfg).expect("llvm dump");
 
-        let out = llvm("fn main() = 1\n");
+        let out = llvm(include_str!(
+            "../../tests/fixtures/programs/shared/main_one.pr"
+        ));
         assert!(
             out.contains("@prism_native_kont_table = constant"),
             "LLVM IR embeds the native kont table global:\n{out}"
@@ -386,9 +429,9 @@ mod envelope_tests {
                 && out.contains("slots abi-word[]"),
             "LLVM IR embeds the native kont state-map:\n{out}"
         );
-        let out = llvm(
-            "fn count(i, last) = if i > last then i else count(i + 1, last)\n\nfn main() = count(1, 2)\n",
-        );
+        let out = llvm(include_str!(
+            "../../tests/fixtures/programs/unformatted/driver/count_tail_call.pr"
+        ));
         assert!(
             out.contains(&format!("state {} ", prism_native::native_symbol("count")))
                 && out.contains(" count arity 2 slots abi-word[arg0=%a0:word,arg1=%a1:word]"),
@@ -480,7 +523,9 @@ mod source_map_tests {
     // custom prelude) before the mark existed.
     #[test]
     fn custom_prelude_positions_are_user_relative() {
-        let user_src = "fn main() =\n  oops()\n";
+        let user_src = r"fn main() =
+  oops()
+";
         let full = with_custom_prelude("fn helper() = 1\nfn helper2() = 2", user_src);
         let map = SourceMap::new(&full);
         assert_eq!(map.user(), user_src);
@@ -492,7 +537,7 @@ mod source_map_tests {
     // boundary mark involved.
     #[test]
     fn builtin_prelude_positions_are_user_relative() {
-        let user_src = "fn main() = 1\n";
+        let user_src = include_str!("../../tests/fixtures/programs/shared/main_one.pr");
         let full = with_prelude(user_src);
         let map = SourceMap::new(&full);
         assert_eq!(map.user(), user_src);

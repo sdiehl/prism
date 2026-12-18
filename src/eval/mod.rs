@@ -9,13 +9,13 @@ use num_bigint::BigInt;
 
 use crate::core::builtins::Builtin;
 use crate::core::{Comp, Core, CoreFn, CorePat};
-use crate::lineage::provenance::sha256_hex;
 use crate::lineage::provenance::{
     CapEvent, CapOp, EventValue, Observation, OP_CONSOLE_EPRINT, OP_CONSOLE_NEWLINE,
-    OP_CONSOLE_PRINT, OP_CONSOLE_READ_INT, OP_CONSOLE_READ_LINE, OP_FS_WRITE_BYTES,
-    OP_FS_WRITE_FILE, OP_PROC_COLLECT, OP_PROC_COLLECT_PIPELINE, OP_RANDOM_RAND,
+    OP_CONSOLE_PRINT, OP_CONSOLE_READ_INT, OP_CONSOLE_READ_LINE, OP_FS_APPEND_FILE,
+    OP_FS_REMOVE_FILE, OP_FS_WRITE_BYTES, OP_FS_WRITE_FILE, OP_PROC_COLLECT,
+    OP_PROC_COLLECT_PIPELINE, OP_RANDOM_RAND,
 };
-use crate::names::ENTRY_POINT;
+use crate::names::{is_var_op, ENTRY_POINT};
 use crate::sym::Sym;
 use crate::types::{CONS, FLOAT_BUF, NIL};
 
@@ -42,8 +42,8 @@ pub use tape::{Obs, Tape};
 use builtin::{float_builtin, neg_rv, prim, str_builtin};
 use node::{lower, lower_runtime};
 use tape::{
-    capability_obs, event_args, event_value_of_rv, net_obs, net_outcome, obs_label, obs_of_rv,
-    rv_of_obs, write_obs, ObsKind,
+    capability_obs, event_args, event_value_of_rv, net_obs, net_outcome, obs_of_rv, rv_of_obs,
+    ObsKind,
 };
 
 // How values that have no surface syntax render in `show`/`repr`. `print` goes
@@ -879,50 +879,29 @@ impl<'a> Machine<'a> {
         }
     }
 
-    // Append one file-write output event to the provenance stream, when armed. The
-    // path is the first argument; the committed content (a string or byte buffer, or
-    // nothing for a removal) is the result. Recorded in both record and replay, so a
-    // run that writes files reproduces the identical events on replay. A whole-file
-    // write that succeeded committed exactly the bytes it was given, so those are
-    // digested; an append (whose committed file is more than its argument) or a
-    // failed write is digested from what is on disk.
-    fn record_write_event(&mut self, op: CapOp, vals: &[Rv], written: &Rv) -> Result<(), String> {
-        let args = vals.first().map(event_value_of_rv).into_iter().collect();
-        let result = vals.get(1).map_or(EventValue::Unit, event_value_of_rv);
+    // Keep the original provenance shape for writes. The recorded digest
+    // includes the old prefix on append, which replay must never read back.
+    fn write_observation(&mut self, op: CapOp, mut args: Vec<EventValue>, digest: Option<String>) {
+        let result = if args.len() > 1 {
+            args.pop().unwrap_or(EventValue::Unit)
+        } else {
+            EventValue::Unit
+        };
         let event = CapEvent { op, args, result };
         if let Some(events) = &mut self.events {
             events.push(event.clone());
-        } else {
-            return Ok(());
         }
-        let path = vals.first().and_then(|value| match value {
-            Rv::Str(path) => Some(path.as_str()),
-            _ => None,
-        });
-        if let (Some(path), Some(observations)) = (path, self.observations.as_mut()) {
-            if op == crate::lineage::provenance::OP_FS_REMOVE_FILE {
-                observations.push(Observation::Capability(event));
-            } else {
-                let succeeded = matches!(written, Rv::Data(ctor, _) if ctor.as_str() == "Ok");
-                let digest = match vals.get(1) {
-                    Some(Rv::Str(text)) if succeeded && op == OP_FS_WRITE_FILE => {
-                        sha256_hex(text.as_bytes())
-                    }
-                    Some(Rv::Buf(bytes)) if succeeded && op == OP_FS_WRITE_BYTES => {
-                        sha256_hex(bytes)
-                    }
-                    _ => sha256_hex(
-                        &std::fs::read(path)
-                            .map_err(|error| format!("observe committed file {path:?}: {error}"))?,
-                    ),
-                };
-                observations.push(Observation::FileCommit {
-                    path: path.to_string(),
-                    digest,
-                });
-            }
+        if let Some(observations) = &mut self.observations {
+            observations.push(
+                match (event.args.first().and_then(EventValue::as_str), digest) {
+                    (Some(path), Some(digest)) => Observation::FileCommit {
+                        path: path.to_owned(),
+                        digest,
+                    },
+                    _ => Observation::Capability(event),
+                },
+            );
         }
-        Ok(())
     }
 
     // A replay consumes the complete operation before control can reach the
@@ -1064,40 +1043,36 @@ impl<'a> Machine<'a> {
             self.halted = true;
             return Ok(Rv::Unit);
         }
-        if matches!(self.tape, Tape::Replay { .. }) {
-            let (index, frame) = self.next_frame()?;
-            let v = rv_of_obs(kind, &frame).map_err(|e| e.explain(index, op.label(), &frame))?;
-            self.record_event(op, args, &v);
-            self.observed += 1;
-            self.mark(op.label(), || v.show());
-            return Ok(v);
-        }
-        if matches!(self.tape, Tape::Durable { .. }) {
-            // Replay the committed prefix with no real read; once it is exhausted,
-            // perform the real read and commit it durably before serving it.
-            if let Some((index, frame)) = self.durable_next_committed() {
-                let v =
-                    rv_of_obs(kind, &frame).map_err(|e| e.explain(index, op.label(), &frame))?;
-                self.record_event(op, args, &v);
-                self.observed += 1;
-                self.mark(op.label(), || v.show());
-                return Ok(v);
-            }
+        let key = tape::request_key(op, &args);
+        let committed = if matches!(self.tape, Tape::Replay { .. }) {
+            Some(self.next_frame()?)
+        } else {
+            self.durable_next_committed()
+        };
+        let (v, digest) = if let Some((index, frame)) = committed {
+            let result = tape::answer(index, op, &key, &frame)?;
+            let (result, digest) = tape::unpack_write(op, result)?;
+            let v = rv_of_obs(kind, &result).map_err(|e| e.explain(index, op.label(), &result))?;
+            (v, digest)
+        } else {
             let v = real(self)?;
-            let obs = obs_of_rv(kind, &v)?;
-            self.durable_commit(&obs)?;
+            let result = obs_of_rv(kind, &v)?;
+            let (result, digest) = tape::pack_write(op, &args, result)?;
+            let frame = tape::bind_request(&key, &result);
+            self.durable_commit(&frame)?;
+            if let Tape::Record(frames) = &mut self.tape {
+                frames.push(frame);
+            }
+            (v, digest)
+        };
+        if matches!(
+            op,
+            OP_FS_WRITE_FILE | OP_FS_WRITE_BYTES | OP_FS_APPEND_FILE | OP_FS_REMOVE_FILE
+        ) {
+            self.write_observation(op, args, digest);
+        } else {
             self.record_event(op, args, &v);
-            self.observed += 1;
-            self.mark(op.label(), || v.show());
-            return Ok(v);
         }
-        // Record: perform for real, then log the observation.
-        let v = real(self)?;
-        let obs = obs_of_rv(kind, &v)?;
-        if let Tape::Record(frames) = &mut self.tape {
-            frames.push(obs);
-        }
-        self.record_event(op, args, &v);
         self.observed += 1;
         self.mark(op.label(), || v.show());
         Ok(v)
@@ -1140,11 +1115,7 @@ impl<'a> Machine<'a> {
             Rv::Buf(b) if b.get(..digest.len()) == Some(&digest[..]) => {
                 Ok(Rv::Buf(Rc::new(b[digest.len()..].to_vec())))
             }
-            Rv::Buf(_) => Err(format!(
-                "replay: trace does not match program at event {}: the recorded \
-                 child process ran a different command",
-                self.observed.saturating_sub(1)
-            )),
+            Rv::Buf(_) => Err(tape::command_mismatch(self.observed.saturating_sub(1))),
             halted => Ok(halted),
         }
     }
@@ -1168,55 +1139,29 @@ impl<'a> Machine<'a> {
             self.halted = true;
             return Ok(());
         }
-        if matches!(self.tape, Tape::Replay { .. }) {
-            let (index, frame) = self.next_frame()?;
-            if frame != Obs::Out {
-                return Err(format!(
-                    "replay: trace does not match program at event {index}: \
-                     expected an output, but the recorded frame is {}",
-                    obs_label(&frame)
-                ));
-            }
-            emit(self)?;
-            let output = preview();
-            self.record_output(op, output.clone());
-            self.observed += 1;
-            self.mark(op.label(), || output);
-            return Ok(());
-        }
-        if matches!(self.tape, Tape::Durable { .. }) {
-            // A committed output already ran in the crashed process: replay it by
-            // dropping the boundary (no re-emit), so a resume never double-prints.
-            if let Some((index, frame)) = self.durable_next_committed() {
-                if frame != Obs::Out {
-                    return Err(format!(
-                        "replay: trace does not match program at event {index}: \
-                         expected an output, but the recorded frame is {}",
-                        obs_label(&frame)
-                    ));
-                }
-                let output = preview();
-                self.record_output(op, output.clone());
-                self.observed += 1;
-                self.mark(op.label(), || output);
-                return Ok(());
-            }
-            // Live: commit the boundary durably before emitting, so a crash after
-            // the commit drops the output on resume (at most once) rather than
-            // re-performing it (never twice).
-            self.durable_commit(&Obs::Out)?;
-            emit(self)?;
-            let output = preview();
-            self.record_output(op, output.clone());
-            self.observed += 1;
-            self.mark(op.label(), || output);
-            return Ok(());
-        }
-        emit(self)?;
-        if let Tape::Record(frames) = &mut self.tape {
-            frames.push(Obs::Out);
-        }
         let output = preview();
+        let key = tape::request_key(op, &[EventValue::Str(output.clone())]);
+        let boundary = tape::bind_request(&key, &Obs::Out);
+        let replay = matches!(self.tape, Tape::Replay { .. });
+        let committed = if replay {
+            Some(self.next_frame()?)
+        } else {
+            self.durable_next_committed()
+        };
+        if let Some((index, frame)) = committed {
+            if frame != boundary {
+                return Err(format!("replay: trace does not match program at event {index}: expected an output for {}", op.label()));
+            }
+            if replay {
+                emit(self)?;
+            }
+        } else {
+            self.durable_commit(&boundary)?;
+            emit(self)?;
+            if let Tape::Record(frames) = &mut self.tape {
+                frames.push(boundary);
+            }
+        }
         self.record_output(op, output.clone());
         self.observed += 1;
         self.mark(op.label(), || output);
@@ -1479,14 +1424,6 @@ impl<'a> Machine<'a> {
                     let ev_args = event_args(&vals);
                     let v =
                         self.observe(op, ev_args, kind, move |m| str_builtin(nm, &vals, &m.args))?;
-                    State::Ret(v)
-                } else if let Some(op) = write_obs(*name) {
-                    // A world write: perform the mutation, then log the provenance
-                    // output event. Unlike a read it takes no tape frame and does not
-                    // advance the observation count; the write re-runs on replay, so
-                    // the event recurs and the trace digest is unchanged.
-                    let v = str_builtin(*name, &vals, &self.args)?;
-                    self.record_write_event(op, &vals, &v)?;
                     State::Ret(v)
                 } else if let Some(op) = net_obs(*name) {
                     State::Ret(self.observe_net(*name, op, &vals)?)
@@ -1797,7 +1734,11 @@ impl<'a> Machine<'a> {
                         captured.reverse();
                         // The clause body runs above a trigger holding the
                         // cleanups it owes; taking the continuation disarms it.
-                        let armed = (!pending.is_empty()).then(|| Rc::new(Cell::new(true)));
+                        // A local read/write returns a state transformer that
+                        // always resumes. Its intermediate return does not
+                        // abandon the cleanups in the captured segment.
+                        let armed = (!pending.is_empty() && !is_var_op(op.as_str()))
+                            .then(|| Rc::new(Cell::new(true)));
                         if let Some(armed) = &armed {
                             stack.push(Frame::Trigger(Rc::clone(armed), pending));
                         }
@@ -1987,7 +1928,15 @@ pub fn run_io_with_args<'a>(
     args: Vec<String>,
     identity: Option<Identity<'a>>,
 ) -> Result<Run, String> {
-    run_io_limited(core, out_sink, input, args, identity, None)
+    run_io_limited(
+        core,
+        out_sink,
+        input,
+        args,
+        identity,
+        None,
+        Sym::new(ENTRY_POINT),
+    )
 }
 
 pub(crate) fn run_io_limited<'a>(
@@ -1997,9 +1946,10 @@ pub(crate) fn run_io_limited<'a>(
     args: Vec<String>,
     identity: Option<Identity<'a>>,
     budget: Option<usize>,
+    entry: Sym,
 ) -> Result<Run, String> {
     let g = globals(core);
-    let main = g.get(&Sym::new(ENTRY_POINT)).ok_or(NO_MAIN_FUNCTION)?;
+    let main = g.get(&entry).ok_or(NO_MAIN_FUNCTION)?;
     let mut m = Machine::new_with_args(&g, out_sink, input, args);
     if let Some(identity) = identity {
         m.arm_mobility(identity);
@@ -2372,7 +2322,7 @@ fn op_label_of(node: &Node) -> Option<&'static str> {
         Node::StrBuiltin(Builtin::Eprint, _) => OP_CONSOLE_EPRINT,
         Node::StrBuiltin(name, _) => match capability_obs(*name) {
             Some((_, op)) => op,
-            None => write_obs(*name).or_else(|| net_obs(*name))?,
+            None => net_obs(*name)?,
         },
         _ => return None,
     };
@@ -2593,6 +2543,8 @@ mod tests {
     use crate::lineage::provenance::{EventValue, Observation, OP_PROCESS_SYSTEM};
 
     use super::builtin::big_of_str;
+    use super::tape::{bind_request, request_key};
+    use super::OP_CONSOLE_EPRINT;
     use super::{
         fmt_g, run_observed_lowered_with_args, run_observed_with_args, run_traced,
         runtime_oracle::rt_oracle, splitmix64, Builtin, Obs, Sym, Tape, TracedRun, DEFAULT_SEED,
@@ -2823,7 +2775,10 @@ mod tests {
             &mut out,
             &mut input,
             Tape::Replay {
-                frames: vec![Obs::Int(7)],
+                frames: vec![bind_request(
+                    &request_key(OP_PROCESS_SYSTEM, &[EventValue::Str("exit 99".into())]),
+                    &Obs::Int(7),
+                )],
                 cursor: 0,
                 budget: None,
             },
@@ -2851,7 +2806,13 @@ mod tests {
             &mut out,
             &mut input,
             Tape::Replay {
-                frames: vec![Obs::Out],
+                frames: vec![bind_request(
+                    &request_key(
+                        OP_CONSOLE_EPRINT,
+                        &[EventValue::Str("replayed stderr\n".into())],
+                    ),
+                    &Obs::Out,
+                )],
                 cursor: 0,
                 budget: None,
             },

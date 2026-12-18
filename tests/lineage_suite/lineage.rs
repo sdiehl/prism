@@ -21,7 +21,7 @@ use prism::{Config, Root};
 
 use crate::support::{assert_success, copy_dir, prism, TempDir, PRISM};
 
-const TRIVIAL_SOURCE: &str = "fn main() = ()\n";
+const TRIVIAL_SOURCE: &str = include_str!("../fixtures/programs/shared/unit_main.pr");
 
 fn fixture(name: &str) -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))

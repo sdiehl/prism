@@ -1,0 +1,14 @@
+effect Store
+  get(Unit) : Int
+  put(Int) : Unit
+fn prog() : Int ! {Store} =
+  let a = get(())
+  put(a + 1)
+  let b = get(())
+  a + b
+fn main() =
+  println(handle prog() with {
+    get(u) resume k => k(7),
+    put(v) resume k => k(()),
+    return r => r
+  })

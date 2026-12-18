@@ -1,0 +1,16 @@
+effect Ask
+  once ask(Unit) : Int
+
+fn f() : Unit ! {IO} = println("f")
+
+fn g() : Int ! {Ask} = ask(())
+
+fn foo() : Int ! {IO, Ask} =
+  f()
+  g()
+
+fn bar() : Int ! {IO} =
+  handle foo() with
+    once ask(u) => 7
+
+fn main() = println(bar())

@@ -140,10 +140,10 @@ pub fn source_diff_on(
     source_diff_on_roots(old_src, new_src, roots, roots, cfg)
 }
 
-/// Like [`source_diff_on`], but resolves each revision against its own module
-/// roots. Project revisions can move imported modules, so resolving both sides
-/// through one tree would compare the same imports twice.
-pub(crate) fn source_diff_on_roots(
+/// Resolve each revision against its own module roots.
+/// # Errors
+/// Returns the first compilation failure from either revision.
+pub fn source_diff_on_roots(
     old_src: &str,
     new_src: &str,
     old_roots: &[Root],
@@ -273,7 +273,9 @@ pub fn diff_on(
 }
 
 /// Like [`diff_on`], but resolves each revision against its own module roots.
-pub(crate) fn diff_on_roots(
+/// # Errors
+/// Returns the first compilation failure from either revision.
+pub fn diff_on_roots(
     old_src: &str,
     new_src: &str,
     old_roots: &[Root],
@@ -286,7 +288,7 @@ pub(crate) fn diff_on_roots(
 
 /// Render the human summary for a structured source diff.
 #[must_use]
-pub(crate) fn render_source_diff(d: &SourceDiff) -> String {
+pub fn render_source_diff(d: &SourceDiff) -> String {
     let short = |h: &str| h[..crate::core::HASH_PREFIX_HEX].to_string();
     let mut out = String::new();
     writeln!(

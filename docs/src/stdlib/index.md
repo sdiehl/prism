@@ -5,8 +5,8 @@ Prism's standard library is ordinary Prism source, not compiler built-ins. A sma
 ## Merkle root
 
 - **Scheme**: `prism-core-hash-v2`
-- **Hash**: `848451c9f4e3220e75be63a1e8feaba86552bf7cc5590b57a1d038af3e199acf`
-- **Compiler version**: Prism v0.29.0
+- **Hash**: `3299ef28ea78fb670d5b3b29d5ae98321bea0b684fa8aa183e8a9654bf9f6797`
+- **Compiler version**: Prism v0.30.0
 
 ## Modules
 
@@ -38,6 +38,7 @@ Prism's standard library is ordinary Prism source, not compiler built-ins. A sma
 - [Data.Lattice](./data-lattice.md) - Join-semilattices: carriers ordered by a least upper bound.
 - [Data.List](./data-list.md) - Singly-linked list operations.
 - [Data.Map](./data-map.md) - Persistent ordered map: an AVL-balanced binary search tree over keys.
+- [Data.Matrix](./data-matrix.md) - Dense rectangular matrices of Float values in row-major order.
 - [Data.Maybe](./data-maybe.md) - Operations over `Option`.
 - [Data.Monad](./data-monad.md) - Generic operations derived from the `Applicative` and `Monad` classes.
 - [Data.Monoid](./data-monoid.md) - Semigroups and monoids: associative combination, with and without an identity.

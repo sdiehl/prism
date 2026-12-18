@@ -1,0 +1,64 @@
+[package]
+name = "prism-compiler"
+version.workspace = true
+authors.workspace = true
+categories = ["compilers"]
+edition.workspace = true
+keywords = ["compiler", "cbpv", "effects", "llvm", "mlir"]
+license.workspace = true
+readme = "../../README.md"
+repository.workspace = true
+description = "Prism compiler pipeline, interpreter and native driver"
+
+[lints]
+workspace = true
+
+[lib]
+path = "../../src/lib.rs"
+
+[dependencies]
+blake3 = "1"
+imbl = "7"
+libmimalloc-sys = { version = "0.1", optional = true }
+marginalia = "0.4.0"
+num-bigint = "0.5.0"
+prism-common = { path = "../prism-common" }
+prism-core = { path = "../prism-core" }
+prism-lineage = { path = "../prism-lineage" }
+prism-native = { path = "../prism-native", optional = true }
+prism-store = { path = "../prism-store" }
+prism-syntax = { path = "../prism-syntax" }
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["unbounded_depth"] }
+stacker = "0.1"
+tempfile = { version = "3", optional = true }
+thiserror = "2.0"
+
+# Unix advisory file locking (`flock`) for the on-disk store index. Only pulled
+# for unix targets; the wasm build has no filesystem and uses a no-op fallback.
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1", features = ["fs", "event"] }
+
+# The wasm interpreter cannot FFI into the vendored C libm (no C toolchain in that
+# build), so it falls back to the pure-Rust `libm` crate for transcendentals. This
+# differs from the vendored copy by about 1 ULP on a few functions: a documented,
+# ungated, browser-only boundary (there is no native backend in the browser). On
+# native, the interpreter FFIs the vendored `prism_m_*` symbols instead, so this
+# dependency is never pulled for a native build.
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+libm = "0.2.16"
+
+[build-dependencies]
+blake3 = "1"
+
+[dev-dependencies]
+indoc = "2"
+prism-core = { path = "../prism-core", features = ["test-hooks"] }
+
+[features]
+test-hooks = []
+default = ["native"]
+native = ["dep:tempfile", "dep:prism-native", "prism-core/native"]
+mlir = ["native", "prism-native/mlir"]
+mimalloc = ["dep:libmimalloc-sys"]
+wasm = ["prism-syntax/wasm"]

@@ -4,6 +4,14 @@ Prism's test suite (or what I lovingly call "The Gauntlet") is intentionally qui
 
 The suite compiles as six binaries ([`compiler`](compiler.rs), [`differential`](differential.rs), [`frontend`](frontend.rs), [`native`](native.rs), [`snapshots`](snapshots.rs), [`tooling`](tooling.rs)), each pulling in modules from the directories below; the entries here link to the module that owns the gate, not to the binary that runs it. What each of those binaries costs to run, and on which arm, is declared in [the cost ledger](lane_ledger.txt).
 
+## Writing Prism test inputs
+
+Use a raw multiline string for a short program. Keep formatter input and expected output together so whitespace changes are visible in review. For programs of about ten lines or more, or programs shared across tests, use `include_str!` with a file under [fixtures](fixtures/).
+
+Run `prism fmt` on new programs. Keep byte-sensitive inputs, including deliberately invalid syntax, in [unformatted](fixtures/programs/unformatted/). The `.pr.in` files there are Rust format templates whose placeholders are supplied by the test. Run `just test-programs` to check for escaped multiline programs.
+
+## Test suites
+
 - **[Native parity](native/parity.rs): Matches interpreter and native behavior byte for byte across the corpus.**
 - **[Native parity across configurations](native/tier_parity.rs) checks erasures against the interpreter. [Cross-checks](native/tier_cross.rs) compare distinct lowered programs directly.**
 - **[Typed Core spine](differential/typed_spine.rs): Demands exact Core identity across typed erasure boundaries.**

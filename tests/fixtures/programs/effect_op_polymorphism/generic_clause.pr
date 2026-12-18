@@ -1,0 +1,11 @@
+effect Id
+  id(a) : a
+
+fn go() : Int ! {Id} = id(41) + 1
+
+fn main() =
+  handle go() with
+    id(x) resume k =>
+      let y = x
+      k(y)
+    return r => println("{r}")

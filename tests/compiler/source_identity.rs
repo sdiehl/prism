@@ -36,31 +36,15 @@ const HARNESS: &str = "consumers/query_report.pr";
 const WARM_STORE_PREFIX: &str = "prism_source_identity_store_";
 
 // The base program: two independent definitions and a `main` that calls both.
-const BASE: &str = "\
--- base program
-fn double(x : Int) : Int = x * 2
-fn triple(x : Int) : Int = x * 3
-fn main() : Int = double(10) + triple(10)
-";
+const BASE: &str = include_str!("../fixtures/programs/unformatted/source_identity/base.pr");
 
 // Same program, differing only in an added comment and reflowed whitespace: the
 // same Core, a different source surface.
-const COMMENT: &str = "\
--- base program
--- an extra explanatory comment
-fn double(x : Int) : Int = x * 2
-fn triple(x : Int) : Int =   x * 3
-fn main() : Int = double(10) + triple(10)
-";
+const COMMENT: &str = include_str!("../fixtures/programs/unformatted/source_identity/comment.pr");
 
 // One semantic edit: `triple`'s body 3 -> 4. `double` is untouched and
 // independent of `triple`; `main` calls `triple`.
-const SEM: &str = "\
--- base program
-fn double(x : Int) : Int = x * 2
-fn triple(x : Int) : Int = x * 4
-fn main() : Int = double(10) + triple(10)
-";
+const SEM: &str = include_str!("../fixtures/programs/unformatted/source_identity/sem.pr");
 
 fn roots() -> Vec<prism::Root> {
     default_roots(Path::new(env!("CARGO_MANIFEST_DIR")))

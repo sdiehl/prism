@@ -1,0 +1,10 @@
+-- | Parsing helpers.
+
+-- | Not exported: only `parse` and the inline test reach it.
+fn normalize(n : Int) : Int = n + 1
+
+-- | The module's one public entry point.
+pub fn parse(s : String) : Int = normalize(1)
+
+test fn parse_normalizes() =
+  if parse("x") == 2 then () else fail()

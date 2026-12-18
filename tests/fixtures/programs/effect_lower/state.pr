@@ -1,0 +1,20 @@
+effect State
+  get() : Int
+  put(Int) : Unit
+
+fn tick() : Int ! {State} =
+  let n = get()
+  put(n + 1)
+  n
+
+fn counter() : Int ! {State} =
+  tick()
+  get()
+
+fn run_counter(init) =
+  let f =
+    handle counter() with
+      get() resume k => \(s) -> k(s)(s)
+      put(s2) resume k => \(_s) -> k(())(s2)
+      return r => \(_s) -> r
+  f(init)

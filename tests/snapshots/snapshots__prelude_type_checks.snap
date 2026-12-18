@@ -158,7 +158,9 @@ assoc_get : forall a. (List((String, a)), String) -> Option(a)
 assoc_put : forall a. (List((String, a)), String, a) -> (List((String, a)), Int)
 at_array : forall a. (Array(a), Int) -> a ! {Fail} ! {Fail}
 at_byte : (String, Int) -> Int ! {Fail} ! {Fail}
+at_float_buf : (FloatBuf, Int) -> Float ! {Fail} ! {Fail}
 at_hashmap : forall a. (HashMap(a), String) -> a ! {Fail} ! {Fail}
+at_int_buf : (IntBuf, Int) -> I64 ! {Fail} ! {Fail}
 at_list : forall a. (List(a), Int) -> a ! {Fail} ! {Fail}
 at_map : forall a b c. (Map(b, c, a), b) -> c ! {Fail} ! {Fail}
 between : (Int, Int, Int) -> Bool
@@ -225,6 +227,8 @@ pair_map : forall e0 a b c d. ((b) -> a ! {e0}, (d) -> c ! {e0}, (b, d)) -> (a, 
 pair_values : forall a b. (List((a, b))) -> List(b)
 pi : Float
 push_all : forall a. (Array(a), List(a)) -> Array(a)
+put_float_buf : (FloatBuf, Int, Float) -> FloatBuf
+put_int_buf : (IntBuf, Int, I64) -> IntBuf
 rand : () -> Int ! {Random} ! {Random}
 rand_below : (Int) -> Int ! {Random} ! {Random}
 rand_bool : () -> Bool ! {Random} ! {Random}

@@ -1,0 +1,6 @@
+type Tree(a) = Leaf | Node(Tree(a), a, Tree(a))
+fn sz(t : Tree(a)) : Int =
+  match t of
+    Leaf => 0
+    Node(l, _, r) => sz(l) + 1 + sz(r)
+fn main() : Int = sz(Node(Leaf, 7, Node(Leaf, 8, Leaf)))

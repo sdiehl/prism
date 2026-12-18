@@ -480,7 +480,13 @@ mod tests {
 
     #[test]
     fn flags_unused_param_let_and_shadow() {
-        let ws = lints("fn f(x : Int, y : Int) : Int =\n  let z = 10\n  let x = 5\n  x + 1\n");
+        let ws = lints(
+            r"fn f(x : Int, y : Int) : Int =
+  let z = 10
+  let x = 5
+  x + 1
+",
+        );
         assert!(
             ws.iter().any(|w| w.contains("unused binding `y`")),
             "{ws:?}"
@@ -496,13 +502,23 @@ mod tests {
     fn quiet_on_rebind_and_underscore() {
         // `let s = s + 1` consumes the shadowed `s` (a rebind, not a fresh
         // shadow), and `_x` is the intentionally-unused marker.
-        let ws = lints("fn g(s : Int, _x : Int) : Int =\n  let s = s + 1\n  s\n");
+        let ws = lints(
+            r"fn g(s : Int, _x : Int) : Int =
+  let s = s + 1
+  s
+",
+        );
         assert!(ws.is_empty(), "{ws:?}");
     }
 
     #[test]
     fn flags_unused_pattern_binding() {
-        let ws = lints("fn h(p : (Int, Int)) : Int =\n  match p of\n    (a, b) => a\n");
+        let ws = lints(
+            r"fn h(p : (Int, Int)) : Int =
+  match p of
+    (a, b) => a
+",
+        );
         assert!(
             ws.iter().any(|w| w.contains("unused binding `b`")),
             "{ws:?}"

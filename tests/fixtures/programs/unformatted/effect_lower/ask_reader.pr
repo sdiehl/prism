@@ -1,0 +1,10 @@
+effect Ask
+  ask() : Int
+
+fn reader() : Int ! {Ask} = ask() + 1
+
+fn main() : Int =
+  handle reader() with {
+    ask() resume k => k(41),
+    return x => x
+  }

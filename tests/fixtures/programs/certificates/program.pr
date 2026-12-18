@@ -1,0 +1,3 @@
+fn main() : Unit ! {IO} =
+  let cfg = read_file("input.json")
+  println("cfg={cfg}")

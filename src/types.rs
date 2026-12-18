@@ -15,3 +15,6 @@ pub use crate::tc::{
     HoleCandidate, HoleReport, InstInfo, InstKeys, InterfaceFacts, MethodRef, NominalRepr, PathRes,
     Reports, TypeParameter, TypecheckSeed, TypecheckSeedError, Warning,
 };
+
+#[cfg(feature = "native")]
+pub use crate::tc::{application_params, type_subsumes};

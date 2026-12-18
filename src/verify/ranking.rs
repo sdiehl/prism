@@ -25,12 +25,14 @@
 //! certificate family distinct from partial correctness: the two only combine into
 //! total correctness when both close.
 
+use super::locals::{self, ProofProgram};
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::syntax::ast::{Decl, Expr, Program, Total, S};
 use crate::verify::check::{self, Checker};
 use crate::verify::logic::{LogicExpr, LogicSort, Obligation};
 use crate::verify::query::SmtQuery;
+use crate::verify::totality::{self, Status};
 use crate::verify::wf;
 use prism_common::scc::tarjan_scc;
 
@@ -86,6 +88,18 @@ pub(crate) enum RankStatus {
 /// Solver-free: a function never becomes a source error here, only obligations or a
 /// pending reason.
 pub(crate) fn generate(prog: &Program) -> Vec<FnRanking> {
+    if !prog.fns.iter().any(measured) {
+        return Vec::new();
+    }
+    let proof = locals::resolve(prog);
+    generate_with(&proof, &totality::static_verdicts(&proof))
+}
+
+pub(super) fn generate_with(
+    proof: &ProofProgram,
+    verdicts: &BTreeMap<String, Status>,
+) -> Vec<FnRanking> {
+    let prog = &proof.program;
     // A malformed logical declaration is reported by the contract checker; here it
     // just means ranking cannot run, so every measured function is pending.
     let Ok(checker) = Checker::build(prog) else {
@@ -129,12 +143,14 @@ pub(crate) fn generate(prog: &Program) -> Vec<FnRanking> {
         .map(|(i, d)| {
             let status = if mutual.contains(&i) {
                 RankStatus::Pending("mutual recursion is not supported yet".to_string())
+            } else if let Some(reason) = proof.indirect_call(i) {
+                RankStatus::Pending(reason)
             } else {
                 let measure = d
                     .decreases
                     .as_ref()
                     .expect("measured filter guarantees a measure");
-                analyze(&checker, &by_name, d, measure)
+                analyze(&checker, &by_name, d, measure, verdicts)
             };
             FnRanking {
                 name: d.name.clone(),
@@ -168,12 +184,13 @@ fn analyze(
     by_name: &BTreeMap<&str, &Decl>,
     d: &Decl,
     measure_expr: &S<Expr>,
+    verdicts: &BTreeMap<String, Status>,
 ) -> RankStatus {
     // A lambda, an indirect call, or a call to a higher-order parameter could hide a
     // recursive call from the direct-call model, so a function whose recursion runs
     // through a closure would show zero edges and be unsoundly "verified". Reject
     // such a body as pending before generating any obligation.
-    if let Err(reason) = first_order_body(d) {
+    if let Err(reason) = first_order_body(&d.body) {
         return RankStatus::Pending(reason);
     }
     let Some(params) = check::logical_param_sorts(d) else {
@@ -208,10 +225,25 @@ fn analyze(
     for site in &sites {
         let self_call = site.callee == d.name;
         let callee = by_name.get(site.callee.as_str());
-        // A non-recursive callee only matters when it carries a precondition to
-        // discharge; a constructor, effect op, or contract-free helper is skipped.
-        if !self_call && callee.is_none_or(|c| c.requires.is_empty()) {
-            continue;
+        if !self_call {
+            let Some(decl) = callee else {
+                return RankStatus::Pending(format!(
+                    "call to `{}` has no termination proof",
+                    site.callee
+                ));
+            };
+            if !matches!(
+                verdicts.get(&site.callee),
+                Some(Status::Assumed | Status::Trivial | Status::Structural(_))
+            ) {
+                return RankStatus::Pending(format!(
+                    "calls `{}`, which is not certified total",
+                    site.callee
+                ));
+            }
+            if decl.requires.is_empty() {
+                continue;
+            }
         }
         let path = match elab_path(checker, d, &params, &site.conds) {
             Ok(p) => p,
@@ -292,40 +324,27 @@ fn analyze(
     }
 }
 
-/// Reject a body that could hide a recursive call from the direct-call model: a
-/// lambda, an indirect (non-named) call, or a call to a higher-order parameter.
-/// This keeps the direct-call edge count a sound over-approximation of "no
-/// recursion", so a function with zero recursive edges really is non-recursive.
-fn first_order_body(d: &Decl) -> Result<(), String> {
-    let params: BTreeSet<&str> = d.params.iter().map(|p| p.name.as_str()).collect();
-    walk_first_order(&d.body, &params)
-}
-
-fn walk_first_order(e: &S<Expr>, params: &BTreeSet<&str>) -> Result<(), String> {
+/// Lexical resolution already identified named local calls. Also reject
+/// dynamic callees and unsupported constructs that can hide recursion.
+fn first_order_body(e: &S<Expr>) -> Result<(), String> {
     match &e.node {
+        Expr::Sugar(_) | Expr::Handle(..) => {
+            return Err("the body contains unsupported binding or control flow".into());
+        }
         Expr::Lam(..) => {
             return Err("the body contains a lambda; hidden recursion is not supported".to_string())
         }
-        Expr::Call(f, _) => match &f.node {
-            Expr::Var(name) if params.contains(name.as_str()) => {
-                return Err(
-                    "the body calls a higher-order parameter; hidden recursion is not supported"
-                        .to_string(),
-                )
-            }
-            Expr::Var(_) => {}
-            _ => {
-                return Err(
-                    "the body has an indirect call; hidden recursion is not supported".to_string(),
-                )
-            }
-        },
+        Expr::Call(f, _) if !matches!(f.node, Expr::Var(_)) => {
+            return Err(
+                "the body has an indirect call; hidden recursion is not supported".to_string(),
+            );
+        }
         _ => {}
     }
     let mut result = Ok(());
     e.node.each_child(&mut |c| {
         if result.is_ok() {
-            result = walk_first_order(c, params);
+            result = first_order_body(c);
         }
     });
     result

@@ -1,0 +1,3 @@
+import Dep (f)
+
+fn main() = println("{f(1)}")

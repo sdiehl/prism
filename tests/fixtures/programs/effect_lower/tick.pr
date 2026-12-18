@@ -1,0 +1,14 @@
+effect Tick
+  tick() : Int
+
+fn inner() : Int ! {Gen} =
+  handle force() with
+    tick() resume k => k(1) + 1
+    return r => r
+
+fn main() =
+  let total =
+    handle inner() with
+      gen() resume k => k(3)
+      return r => r
+  println(total)

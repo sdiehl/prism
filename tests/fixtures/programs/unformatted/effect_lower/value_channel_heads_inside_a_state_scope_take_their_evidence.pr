@@ -1,0 +1,9 @@
+type Box(a) = Box(a)
+
+fn stored() : Box(() -> Int ! {Gen}) = Box(\() -> gen() + gen())
+
+fn force() : Int ! {Gen, Tick} =
+  let t = tick()
+  match stored() of
+    Box(f) => f()
+

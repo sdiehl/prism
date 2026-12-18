@@ -1,0 +1,9 @@
+fn base(n: Int): Int = n + 1
+
+fn mid(n: Int): Int = base(n) * 2
+
+fn top(n: Int): Int = mid(n) + mid(n)
+
+fn spare(n: Int): Int = n
+
+fn main(): Unit ! {IO} = print(show(top(1)))

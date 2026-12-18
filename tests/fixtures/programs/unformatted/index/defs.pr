@@ -1,0 +1,13 @@
+type Shape = Circle(Int) | Square(Int)
+
+effect Ask
+  ask() : Int
+
+class Area(a)
+  area : (a) -> Int
+
+fn side(s : Shape) : Int = match s of
+  Circle(r) => r
+  Square(w) => w
+
+fn main() : Unit = println(show_int(abs(length(map(side, [Square(2)])))))

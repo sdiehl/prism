@@ -1,0 +1,15 @@
+import Data.Fixpoint (..)
+
+fn own() = map_from_list([{own}])
+
+fn calls() = map_from_list([{calls}])
+
+fn print_rows(rows) =
+  match rows of
+    Nil => ()
+    Cons(p, rest) =>
+      println(str_join(" ", Cons(fst(p), set_to_list(snd(p)))))
+      print_rows(rest)
+
+fn main() =
+  default(\() -> print_rows(map_to_list(fix_propagate(own(), calls()))), ())

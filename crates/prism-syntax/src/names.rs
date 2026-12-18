@@ -8,6 +8,40 @@
 // not on `@` being unlexable, and the identifier rule above must never admit
 // `@`. A mangled name like `op@f@n` remains unspellable as a source name.
 
+use std::collections::BTreeSet;
+
+use prism_common::fresh::Fresh;
+use prism_common::sym::Sym;
+
+const FRESH_LOCAL: &str = "%local";
+
+/// Deterministic, function-local lexical identities.
+///
+/// Keep unambiguous spellings. Allocate a private symbol only to avoid an
+/// earlier binder or a global. Allocation order never depends on interning.
+#[derive(Debug, Default)]
+pub struct LocalIds {
+    claimed: BTreeSet<Sym>,
+    next: Fresh,
+}
+
+impl LocalIds {
+    /// Reserve an existing identity, returning whether it was unused.
+    pub fn reserve(&mut self, name: Sym) -> bool {
+        name.as_str() == WILD || self.claimed.insert(name)
+    }
+
+    /// Allocate a new identity without colliding with previously lowered code.
+    pub fn fresh(&mut self) -> Sym {
+        loop {
+            let name = Sym::from(&fresh_binder(FRESH_LOCAL, self.next.bump()));
+            if self.reserve(name) {
+                return name;
+            }
+        }
+    }
+}
+
 pub const ENTRY_POINT: &str = "main";
 
 // The wildcard, which lexes as an ordinary identifier and so can be written
@@ -158,6 +192,7 @@ pub const LENS_FN: &str = "lens";
 // `erase_control` recognizes calls to them by name to lower a recognized loop to
 // direct control flow, so a prelude rename without a matching edit here would
 // silently disable loop erasure. The drift test below guards that link.
+pub const SRANGE: &str = "srange";
 pub const REPEAT_WHILE: &str = "repeat_while";
 pub const FOREVER: &str = "forever";
 
@@ -992,6 +1027,15 @@ pub const PATH_FOCUS: &str = "focus@";
 #[must_use]
 pub fn pat_param(i: usize) -> String {
     format!("arg@{i}")
+}
+
+// Binder for a wildcard parameter. Core identifies a binder by its name, so
+// two parameters spelled `_` would be one binder bound twice, and `_` itself is
+// the sequencing binder that owns nothing. The name comes from the position and
+// the `@` sigil keeps it unspellable.
+#[must_use]
+pub fn wild_param(i: usize) -> String {
+    format!("_@{i}")
 }
 
 // Binders of a partial-application closure stub: the captured given arguments

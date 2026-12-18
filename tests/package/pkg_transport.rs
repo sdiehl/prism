@@ -30,7 +30,8 @@ use prism::{default_roots, namespace_identity, with_prelude, DynFlags};
 use crate::support::{commit_program as commit, have, store_cfg, TempDir};
 
 // Two functions with an internal edge, using no stdlib beyond primitive `+`.
-const PROG_PLAIN: &str = "fn double(x) = x + x\nfn quad(x) = double(double(x))\n";
+const PROG_PLAIN: &str =
+    include_str!("../fixtures/programs/unformatted/pkg_transport/prog_plain.pr");
 
 // A function that calls a stdlib definition (`map`), so its closure reaches the
 // shared baseline.

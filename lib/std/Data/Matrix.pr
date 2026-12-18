@@ -1,0 +1,115 @@
+-- | Dense rectangular matrices of Float values in row-major order.
+
+-- | A matrix owns one flat buffer. Its shape is fixed at construction.
+opaque type Matrix = Mat { data: FloatBuf, height: Int, width: Int }
+
+-- | Construct a zero matrix with the given row and column counts.
+pub fn zeros(h : Int, w : Int) : Matrix =
+  if h < 0 || w < 0 || h > 0 && h * w / h < w then
+    fail()
+  else
+    Mat { data = tbuf_new(h * w, 0.0), height = h, width = w }
+
+-- | View a flat row-major buffer as a matrix. Fail on a shape mismatch.
+pub fn from_buffer(h : Int, w : Int, data : FloatBuf) : Matrix =
+  let n = tbuf_len(data)
+  guard(h >= 0 && w >= 0 && h * w == n && (h == 0 || n / h == w))
+  Mat { data = data, height = h, width = w }
+
+-- | Number of rows.
+pub fn rows(borrow m : Matrix) : Int = m.height
+
+-- | Number of columns.
+pub fn cols(borrow m : Matrix) : Int = m.width
+
+fn inside(m : Matrix, i : Int, j : Int) =
+  i >= 0 && i < m.height && j >= 0 && j < m.width
+
+-- | Read one element. Either coordinate outside the shape performs Fail.
+pub fn entry(m : Matrix, i : Int, j : Int) : Float =
+  if inside(m, i, j) then
+    tbuf_get(m.data, i * m.width + j)
+  else
+    fail()
+
+-- | Replace one element. An invalid coordinate leaves the matrix unchanged.
+pub fn put_entry(m : Matrix, i : Int, j : Int, x : Float) : Matrix =
+  if inside(m, i, j) then
+    Mat { ..m, data = tbuf_set(m.data, i * m.width + j, x) }
+  else
+    m
+
+-- | Read by a pair of coordinates supplied as a list.
+pub fn at_matrix(m : Matrix, ij : List(Int)) : Float =
+  match ij of
+    [i, j] => entry(m, i, j)
+    _ => fail()
+
+-- | Write by a pair of coordinates supplied as a list.
+pub fn matrix_set(m : Matrix, ij : List(Int), x : Float) : Matrix =
+  match ij of
+    [i, j] => put_entry(m, i, j, x)
+    _ => m
+
+-- | Swap the first count entries of two rows.
+pub fn swap_rows_upto(a : Matrix, i : Int, j : Int, count : Int) : Matrix =
+  guard(
+      i >= 0
+        && i < rows(a)
+        && j >= 0
+        && j < rows(a)
+        && count >= 0
+        && count <= cols(a),
+    )
+  var m := a
+  for k in srange(0, count) do
+    let t = entry(m, i, k)
+    m := put_entry(m, i, k, entry(m, j, k))
+    m := put_entry(m, j, k, t)
+  m
+
+-- | Swap two complete rows.
+pub fn swap_rows(a : Matrix, i : Int, j : Int) : Matrix =
+  swap_rows_upto(a, i, j, cols(a))
+
+-- | The row indices in their original order.
+pub fn identity_perm(n : Int) : IntBuf =
+  guard(n >= 0)
+  var p := ibuf_new(n, to_i64(0))
+  for i in srange(0, n) do
+    p[i] := to_i64(i)
+  p
+
+-- | Exchange two indices in a permutation.
+pub fn swap_perm(p : IntBuf, i : Int, j : Int) : IntBuf =
+  var q := p
+  let t = q[i]
+  q[i] := q[j]
+  q[j] := t
+  q
+
+-- | Subtract factor times the source row from the target, starting at column start.
+pub fn subtract_scaled_row(
+  a : Matrix,
+  target : Int,
+  source : Int,
+  factor : Float,
+  start : Int
+) : Matrix =
+  let w = a.width
+  let h = a.height
+  if (target < 0
+      || target >= h
+      || source < 0
+      || source >= h
+      || start < 0
+      || start > w) then
+    fail()
+  else
+    var b := a.data
+    let dst = target * w
+    let src = source * w
+    for k in srange(start, w) do
+      let pos = dst + k
+      b := tbuf_set(b, pos, tbuf_get(b, pos) - factor * tbuf_get(b, src + k))
+    Mat { data = b, height = h, width = w }

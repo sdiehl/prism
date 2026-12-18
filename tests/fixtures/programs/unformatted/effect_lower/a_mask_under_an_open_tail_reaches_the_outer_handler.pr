@@ -1,0 +1,27 @@
+effect Ask
+  ask() : Int
+
+effect Log
+  log(Int) : Unit
+
+fn pair_up(action : () -> Int ! {Ask | e}) : Int ! {Ask, Ask | e} =
+  action() + 10 * mask<Ask>(ask())
+
+fn act() : Int ! {Ask, Log} =
+  log(7)
+  ask()
+
+fn main() =
+  let r =
+    handle (handle (handle pair_up(act) with {
+        ask() resume k => k(1),
+        return r => r
+      }) with {
+        ask() resume k => k(2),
+        return r => r
+      }) with
+      log(n) resume k =>
+        println(n)
+        k(())
+      return r => r
+  println(r)

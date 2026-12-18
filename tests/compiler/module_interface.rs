@@ -21,7 +21,9 @@ fn interface(src: &str) -> ModuleInterface {
 
 #[test]
 fn implementation_edit_preserves_checked_interface() {
-    let before = interface("pub fn answer(x : Int) : Int = x + 1\n");
+    let before = interface(include_str!(
+        "../fixtures/programs/shared/answer_increment.pr"
+    ));
     let after = interface("pub fn answer(x : Int) : Int = x + 2\n");
     assert_eq!(before.digest, after.digest);
     assert_eq!(before.entries, after.entries);
@@ -53,7 +55,7 @@ fn implementation_edit_preserves_checked_interface() {
 
 #[test]
 fn interface_projection_is_versioned_and_self_verifying() {
-    let mut interface = interface("pub fn answer() : Int = 42\n");
+    let mut interface = interface(include_str!("../fixtures/programs/shared/answer_42.pr"));
     assert_eq!(interface.format, MODULE_INTERFACE_FORMAT);
     let json = interface.to_json().unwrap();
     assert_eq!(ModuleInterface::from_json(&json).unwrap(), interface);
@@ -120,7 +122,9 @@ fn callable_noalloc_demand_survives_the_interface() {
 
 #[test]
 fn exported_value_schemes_rehydrate_without_bodies() {
-    let interface = interface("pub fn answer(x : Int) : Int = x + 1\n");
+    let interface = interface(include_str!(
+        "../fixtures/programs/shared/answer_increment.pr"
+    ));
     let env = interface.exported_value_env().unwrap();
     let answer = env.get(&Sym::from("answer")).expect("exported answer");
     assert_eq!(answer.show(), "(Int) -> Int");
@@ -129,11 +133,12 @@ fn exported_value_schemes_rehydrate_without_bodies() {
 
 #[test]
 fn effectful_exported_value_scheme_rehydrates_once() {
-    let interface = interface(concat!(
-        "effect Pulse\n",
-        "  pulse(Int) : Unit\n",
-        "pub fn emit(x : Int) : Unit ! {Pulse} = pulse(x)\n",
-    ));
+    let interface = interface(
+        r"effect Pulse
+  pulse(Int) : Unit
+pub fn emit(x : Int) : Unit ! {Pulse} = pulse(x)
+",
+    );
     let entry = interface
         .entries
         .iter()
@@ -290,8 +295,15 @@ fn reexports_survive_module_interfaces() {
     use std::collections::BTreeMap;
     use std::sync::Arc;
 
-    let sub = "pub type Shade = Bright | Dim deriving (Eq, Show)\nopaque type Wrapper(a) = Concealed(a) deriving (Portable)\n";
-    let module = "import Sub (..)\n\npub import Sub (..)\n\npub fn shade_word(s : Shade) : String = show(s)\n";
+    let sub = r"pub type Shade = Bright | Dim deriving (Eq, Show)
+opaque type Wrapper(a) = Concealed(a) deriving (Portable)
+";
+    let module = r"import Sub (..)
+
+pub import Sub (..)
+
+pub fn shade_word(s : Shade) : String = show(s)
+";
     let modules: BTreeMap<String, String> = [("Sub".to_string(), sub.to_string())].into();
     let roots = vec![
         Root::SourceBundle {
@@ -325,7 +337,12 @@ fn opaque_capture_requires_checked_evidence() {
         fn send(x : Ticket) = ship(\() -> read(x))
     "};
     let module = |derive: &str| {
-        interface(&format!("opaque newtype Ticket = Secret(Int) {derive}\npub fn read(x : Ticket) : Int = match x of\n  Secret(i) => i\n"))
+        interface(&format!(
+            r"opaque newtype Ticket = Secret(Int) {derive}
+pub fn read(x : Ticket) : Int = match x of
+  Secret(i) => i
+"
+        ))
     };
     let hidden = module("");
     let certified = module("deriving (Portable)");
@@ -337,7 +354,9 @@ fn opaque_capture_requires_checked_evidence() {
         "{err}"
     );
     check_with_seed(client, &certified.rehydrate().unwrap().typecheck_seed()).unwrap();
-    let invalid="type Nested = Nested(() -> Int)\nopaque newtype Ticket = Secret(Nested) deriving (Portable)\n";
+    let invalid = r"type Nested = Nested(() -> Int)
+opaque newtype Ticket = Secret(Nested) deriving (Portable)
+";
     assert!(module_interface(invalid, &with_prelude(invalid), &[]).is_err());
 }
 

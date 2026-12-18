@@ -1,0 +1,12 @@
+fn main() : Unit ! {{IO}} =
+  let path = "{path}"
+  write_file(path, "hello, os surface")
+  println(if file_exists(path) then 1 else 0)
+  let a = read_file(path)
+  println(str_len(a))
+  println(a)
+  append_file(path, "!!")
+  println(str_len(read_file(path)))
+  remove_file(path)
+  println(if file_exists(path) then 1 else 0)
+  println(str_len(getenv("PRISM_IO_PARITY_UNSET")))

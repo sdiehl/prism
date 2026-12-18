@@ -15,6 +15,7 @@
 //! constructor subterm of one matched parameter. Mutual recursion, higher-order
 //! calls, effects, mutation, division, and holes stay pending.
 
+use super::locals::{self, ProofProgram};
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::syntax::ast::{BinOp, Expr, Pattern, Program, Total, S};
@@ -79,22 +80,43 @@ pub(crate) fn render(prog: &Program) -> String {
 
 /// Check every `total`/`assume total` function in `prog`, in callee-first order.
 pub(crate) fn check(prog: &Program) -> Vec<FnTotality> {
+    if !prog.fns.iter().any(|d| d.total != Total::No) {
+        return Vec::new();
+    }
+    let proof = locals::resolve(prog);
+    let mut verdicts = static_verdicts(&proof);
+    for result in ranking::generate_with(&proof, &verdicts) {
+        verdicts.insert(result.name, ranking_status(result.status));
+    }
+    prog.fns
+        .iter()
+        .zip(&proof.program.fns)
+        .filter_map(|(d, resolved)| {
+            let mut status = verdicts.remove(&d.name)?;
+            if let Status::Structural(name) = &mut status {
+                if let Some(index) = resolved.params.iter().position(|p| &p.name == name) {
+                    name.clone_from(&d.params[index].name);
+                }
+            }
+            Some(FnTotality {
+                name: d.name.clone(),
+                status,
+            })
+        })
+        .collect()
+}
+
+// Only solver-independent proofs and explicit assumptions can justify a
+// call from a ranking proof. Generated obligations alone certify nothing.
+pub(super) fn static_verdicts(proof: &ProofProgram) -> BTreeMap<String, Status> {
+    let prog = &proof.program;
     let ctx = Ctx::new(prog);
     let sccs = tarjan_scc(&ctx.adj);
-
-    // Ranking analyses for every `total fn` carrying a `decreases` measure, by name.
-    // Solver-free here: a well-formed measure yields obligations awaiting discharge,
-    // never a proof, so a measured function never joins the `certified` set below.
-    let rankings: BTreeMap<String, RankStatus> = ranking::generate(prog)
-        .into_iter()
-        .map(|f| (f.name, f.status))
-        .collect();
-
     // Certified-total function indices, filled callee-first so a caller sees its
     // callees' verdicts. A constructor is total by construction and lives outside
     // this set (handled in the body walk).
     let mut certified: BTreeSet<usize> = BTreeSet::new();
-    let mut verdicts: BTreeMap<usize, Status> = BTreeMap::new();
+    let mut verdicts = BTreeMap::new();
 
     for scc in &sccs {
         let mutual = scc.len() > 1;
@@ -106,7 +128,7 @@ pub(crate) fn check(prog: &Program) -> Vec<FnTotality> {
             }
             if claim == Total::Assume {
                 certified.insert(i);
-                verdicts.insert(i, Status::Assumed);
+                verdicts.insert(d.name.clone(), Status::Assumed);
                 continue;
             }
             let self_rec = ctx.adj[i].contains(&i);
@@ -115,7 +137,9 @@ pub(crate) fn check(prog: &Program) -> Vec<FnTotality> {
                 // would be unsound, so it stays pending even with a `decreases`.
                 Status::Pending("mutual recursion is not supported yet".into())
             } else if d.decreases.is_some() {
-                ranking_status(&rankings, &d.name)
+                continue;
+            } else if let Some(reason) = proof.indirect_call(i) {
+                Status::Pending(reason)
             } else if self_rec {
                 ctx.structural(prog, i, &certified)
             } else {
@@ -124,34 +148,20 @@ pub(crate) fn check(prog: &Program) -> Vec<FnTotality> {
             if matches!(status, Status::Trivial | Status::Structural(_)) {
                 certified.insert(i);
             }
-            verdicts.insert(i, status);
+            verdicts.insert(d.name.clone(), status);
         }
     }
 
-    // Report in source order for a stable, readable dump.
-    prog.fns
-        .iter()
-        .enumerate()
-        .filter_map(|(i, d)| {
-            verdicts.remove(&i).map(|status| FnTotality {
-                name: d.name.clone(),
-                status,
-            })
-        })
-        .collect()
+    verdicts
 }
 
-/// Map a function's ranking analysis onto its (solver-free) totality badge.
-fn ranking_status(rankings: &BTreeMap<String, RankStatus>, name: &str) -> Status {
-    match rankings.get(name) {
-        Some(RankStatus::Obligations { edges, obligations }) => Status::Ranking {
-            edges: *edges,
+fn ranking_status(status: RankStatus) -> Status {
+    match status {
+        RankStatus::Obligations { edges, obligations } => Status::Ranking {
+            edges,
             obligations: obligations.len(),
         },
-        Some(RankStatus::Pending(reason)) => Status::Pending(reason.clone()),
-        // Every `total fn` with a `decreases` measure is analyzed, so a miss can
-        // only be an internal desync; report it honestly rather than certifying.
-        None => Status::Pending("the ranking measure was not analyzed".into()),
+        RankStatus::Pending(reason) => Status::Pending(reason),
     }
 }
 
@@ -408,17 +418,6 @@ fn check_descent(
             }
             check_descent(f, name, p, param, subterms, ok, saw_recursive);
         }
-        Expr::Let(binder, value, body) => {
-            // The bound value is evaluated in the enclosing scope.
-            check_descent(value, name, p, param, subterms, ok, saw_recursive);
-            // The binder shadows any same-named strict subterm inside the body, and
-            // the let-bound value is not itself tracked as a strict subterm, so drop
-            // the name before descending. Without this, `let m = param in name(m)`
-            // recurs on the whole parameter yet would pass as if `m` were a subterm.
-            let mut inner = subterms.clone();
-            inner.remove(binder);
-            check_descent(body, name, p, param, &inner, ok, saw_recursive);
-        }
         Expr::Match(scrut, arms) => {
             check_descent(scrut, name, p, param, subterms, ok, saw_recursive);
             // Matching the parameter (or a known subterm of it) binds the matched
@@ -426,14 +425,7 @@ fn check_descent(
             let on_param =
                 matches!(&scrut.node, Expr::Var(v) if v == param || subterms.contains(v));
             for arm in arms {
-                // A pattern binder shadows any same-named outer strict subterm, so
-                // drop every name the pattern rebinds first. Only then, and only when
-                // matching on the tracked parameter, are the constructor fields
-                // re-added as fresh strict subterms. A binder that shadows a subterm
-                // without descending under a constructor (a bare `Var` pattern, or a
-                // field of an unrelated scrutinee) is thereby no longer trusted.
                 let mut inner = subterms.clone();
-                remove_pattern_binders(&arm.pat, &mut inner);
                 if on_param {
                     add_pattern_subterms(&arm.pat, &mut inner);
                 }
@@ -489,35 +481,6 @@ fn add_pattern_subterms(pat: &S<Pattern>, out: &mut BTreeSet<String>) {
     }
 }
 
-/// Remove every name a pattern binds from the strict-subterm set, at any depth.
-/// A rebind shadows the outer name, so a same-named subterm must stop being
-/// trusted for the arm's scope before the constructor fields (if any) are re-added.
-fn remove_pattern_binders(pat: &S<Pattern>, out: &mut BTreeSet<String>) {
-    match &pat.node {
-        Pattern::Var(v) => {
-            out.remove(v);
-        }
-        Pattern::Ctor(_, fields) | Pattern::Tuple(fields) => {
-            for f in fields {
-                remove_pattern_binders(f, out);
-            }
-        }
-        Pattern::Record(_, fields, _) => {
-            for (_, f) in fields {
-                remove_pattern_binders(f, out);
-            }
-        }
-        // Untrusting is the conservative direction, so take every alternative's
-        // binders.
-        Pattern::Or(alts) => {
-            for alt in alts {
-                remove_pattern_binders(alt, out);
-            }
-        }
-        _ => {}
-    }
-}
-
 /// Every `Var` binder anywhere within `pat` (already known to sit under a
 /// constructor), so nested destructuring still yields strict subterms.
 fn add_binders(pat: &S<Pattern>, out: &mut BTreeSet<String>) {
@@ -538,8 +501,8 @@ fn add_binders(pat: &S<Pattern>, out: &mut BTreeSet<String>) {
         // Already under a constructor, so every alternative's binders are strict
         // subterms; the alternatives bind the same names, so the first suffices.
         Pattern::Or(alts) => {
-            if let Some(first) = alts.first() {
-                add_binders(first, out);
+            for alt in alts {
+                add_binders(alt, out);
             }
         }
         _ => {}
@@ -560,17 +523,7 @@ mod tests {
         // `S(m)` binds `m` as a strict subterm of `n`; the inner match rebinds `m`
         // to `n` itself (the field of `S(n)`), so `loops(m)` recurs on the whole
         // parameter.
-        let src = "\
-type Nat = Z | S(Nat)
-
-total fn loops(n: Nat): Int =
-  match n of
-    Z => 0
-    S(m) =>
-      match S(n) of
-        Z => 0
-        S(m) => loops(m)
-";
+        let src = include_str!("../../tests/fixtures/programs/unformatted/totality/shadowed_match_binder_is_not_structural.pr");
         let out = dump(DumpPhase::Totality, src).expect("dump totality");
         assert!(
             out.contains("loops: pending:"),
@@ -585,9 +538,37 @@ total fn loops(n: Nat): Int =
     // The same hazard through a `let` binder: `let m = n` shadows the subterm `m`
     // and rebinds it to the whole parameter.
     #[test]
+    fn a_local_function_value_cannot_borrow_a_globals_proof() {
+        let src = r"total fn helper(n: Int): Int = n
+fn spin(n: Int): Int = spin(n)
+total fn bad(n: Int): Int =
+  let helper = spin
+  helper(n)
+";
+        let out = dump(DumpPhase::Totality, src).expect("dump totality");
+        assert!(
+            out.contains("bad: pending:") && out.contains("local `helper`"),
+            "{out}"
+        );
+    }
+
+    #[test]
+    fn shadowed_parameter_is_not_a_descent_root() {
+        let src = r"type Nat = Z | S(Nat)
+
+total fn loops(n: Nat): Int =
+  let n = S(n)
+  match n of
+    Z => 0
+    S(m) => loops(m)
+";
+        let out = dump(DumpPhase::Totality, src).expect("dump totality");
+        assert!(out.contains("loops: pending:"), "{out}");
+    }
+
+    #[test]
     fn shadowed_let_binder_is_not_structural() {
-        let src = "\
-type Nat = Z | S(Nat)
+        let src = r"type Nat = Z | S(Nat)
 
 total fn loops(n: Nat): Int =
   match n of
@@ -613,8 +594,7 @@ total fn loops(n: Nat): Int =
     // arm body recurs on a strict subterm.
     #[test]
     fn non_descending_call_in_a_guard_is_not_structural() {
-        let src = "\
-type Nat = Z | S(Nat)
+        let src = r"type Nat = Z | S(Nat)
 
 total fn loops(n: Nat): Int =
   match n of
@@ -637,8 +617,7 @@ total fn loops(n: Nat): Int =
     // from a guard is as disqualifying as one from an arm body.
     #[test]
     fn uncertified_call_in_a_guard_is_not_trivial() {
-        let src = "\
-fn helper(x: Int): Int = x + 1
+        let src = r"fn helper(x: Int): Int = x + 1
 
 total fn pick(n: Int): Int =
   match n of
@@ -657,8 +636,7 @@ total fn pick(n: Int): Int =
     // rather than rejecting them.
     #[test]
     fn descending_call_in_a_guard_still_certifies() {
-        let src = "\
-type Nat = Z | S(Nat)
+        let src = r"type Nat = Z | S(Nat)
 
 total fn depth(n: Nat): Int =
   match n of
@@ -677,8 +655,7 @@ total fn depth(n: Nat): Int =
     // shadowing guard did not over-restrict the checker.
     #[test]
     fn genuine_structural_recursion_still_certifies() {
-        let src = "\
-type Nat = Z | S(Nat)
+        let src = r"type Nat = Z | S(Nat)
 
 total fn depth(n: Nat): Int =
   match n of

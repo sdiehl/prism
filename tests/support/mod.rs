@@ -1180,7 +1180,7 @@ pub fn artifact_identity_context() -> String {
     out.push_str(prism::core::HASH_SCHEME);
     out.push('\0');
     out.push_str("target=");
-    out.push_str(env!("PRISM_TARGET"));
+    out.push_str(prism::TARGET);
     out.push('\0');
     out.push_str("features=");
     out.push_str(&compiled_features());

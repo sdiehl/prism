@@ -117,15 +117,7 @@ fn merging_rebases_interned_span_indexes() {
     assert_eq!(shared, ["keyword", "type"]);
 }
 
-const SIMPLE: &str = indoc! {"
-    -- | Double a number.
-    fn double(x: Int): Int = x * 2
-
-    -- | Quadruple via double.
-    pub fn quad(x: Int): Int = double(double(x))
-
-    fn main(): Unit ! {IO} = print(show(quad(3)))
-"};
+const SIMPLE: &str = include_str!("../../tests/fixtures/programs/unformatted/index/simple.pr");
 
 // The index must not be a second, parallel notion of identity. A definition's
 // address has to be the very digest the namespace layers assign it, or a
@@ -218,28 +210,7 @@ fn source_slices_and_doc_comments_are_exact() {
     assert_eq!(def(&index, "main").doc, None);
 }
 
-const KINDS: &str = indoc! {r#"
-    type Color = Red | Green
-
-    alias Ints = List(Int)
-
-    effect Ask
-      ask() : Int
-
-    class Pretty(a)
-      pretty : (a) -> String
-
-    instance prettyColor : Pretty(Color)
-      fn pretty(c) = "c"
-
-    pub let origin : Int = 0
-
-    total fn ident(x: Int): Int = x
-
-    fbip fn drop_it(c: Color): Unit = ()
-
-    fn ask_twice(): Int ! {Ask} = ask() + ask()
-"#};
+const KINDS: &str = include_str!("../../tests/fixtures/programs/unformatted/index/kinds.pr");
 
 // Every surface declaration kind uses its owning namespace layer.
 #[test]
@@ -404,21 +375,7 @@ fn occurrences_carry_their_owner_and_target() {
     assert_eq!(users_of_quad, vec!["main"]);
 }
 
-const DEFS: &str = indoc! {"
-    type Shape = Circle(Int) | Square(Int)
-
-    effect Ask
-      ask() : Int
-
-    class Area(a)
-      area : (a) -> Int
-
-    fn side(s : Shape) : Int = match s of
-      Circle(r) => r
-      Square(w) => w
-
-    fn main() : Unit = println(show_int(abs(length(map(side, [Square(2)])))))
-"};
+const DEFS: &str = include_str!("../../tests/fixtures/programs/unformatted/index/defs.pr");
 
 // Each reference's target is found in the definition table by name, at the
 // range where the definition writes it, whether it sits in the user's file, the
@@ -453,15 +410,7 @@ fn every_reference_finds_its_definition_by_name() {
     assert_eq!(&full[abs.start..abs.end], "abs");
 }
 
-const MEMBER_NAMES: &str = indoc! {"
-    effect Cell(s)
-      s() : s
-
-    class Size(size)
-      size : (size) -> Int
-
-    fn main() : Unit = println(\"ok\")
-"};
+const MEMBER_NAMES: &str = include_str!("../../tests/fixtures/programs/index/member_names.pr");
 
 // A member's definition is the name the parser read, not the first matching
 // word in its declaration: here each member is spelled like a type parameter
@@ -558,18 +507,7 @@ fn in_body_refs_agree_with_the_calls_edges() {
     assert_eq!(refs, edges);
 }
 
-const MEMBERS: &str = indoc! {r#"
-    type Tree = Leaf | Node(Tree, Tree)
-
-    effect Chime
-      ring() : Unit
-
-    fn build(): Tree = Node(Leaf, Leaf)
-
-    fn ding(): Unit ! {Chime} = ring()
-
-    fn main(): Unit ! {IO} = print(show(str_len("x")))
-"#};
+const MEMBERS: &str = include_str!("../../tests/fixtures/programs/unformatted/index/members.pr");
 
 // Constructor and operation references resolve to their owning declarations.
 #[test]
@@ -668,19 +606,8 @@ fn no_reference_in_a_whole_program_index_is_left_unexplained() {
     );
 }
 
-const EFFECT_REFS: &str = indoc! {"
-    effect Ask
-      ask() : Int
-
-    effect Chirp(a)
-      chirp(a) : Unit
-
-    fn one(): Int ! {Ask} = ask()
-
-    fn two(): Unit ! {Ask, Chirp(Int)} = chirp(ask())
-
-    fn main(): Unit = ()
-"};
+const EFFECT_REFS: &str =
+    include_str!("../../tests/fixtures/programs/unformatted/index/effect_refs.pr");
 
 // An effect-row reference covers the label without its argument list.
 #[test]
@@ -741,23 +668,8 @@ fn effect_row_labels_are_occurrences_over_the_label_name_alone() {
     );
 }
 
-const TYPE_REFS: &str = indoc! {r#"
-    type Doc = Empty | Text(String) | Nest(Doc, Doc)
-
-    type Wrap = Wrap(Doc)
-
-    alias Docs = List(Doc)
-
-    effect Render
-      emit_doc(Doc) : Unit
-
-    class Pretty(a)
-      pretty : (a) -> Doc
-
-    fn render(d: Doc): String = ""
-
-    fn main(): Unit = ()
-"#};
+const TYPE_REFS: &str =
+    include_str!("../../tests/fixtures/programs/unformatted/index/type_refs.pr");
 
 // A type is used by more than the functions over it. Without the types that embed
 // it, the classes whose methods mention it, and the effects whose operations carry
@@ -931,17 +843,7 @@ fn a_row_alias_links_to_the_aliases_it_mentions() {
 }
 
 // A leaf edit, and the tower of definitions above it.
-const REV_OLD: &str = indoc! {"
-    fn base(n: Int): Int = n + 1
-
-    fn mid(n: Int): Int = base(n) * 2
-
-    fn top(n: Int): Int = mid(n) + mid(n)
-
-    fn spare(n: Int): Int = n
-
-    fn main(): Unit ! {IO} = print(show(top(1)))
-"};
+const REV_OLD: &str = include_str!("../../tests/fixtures/programs/unformatted/index/rev_old.pr");
 
 fn status_of(diff: &super::IndexDiff, id: &str) -> Option<super::Status> {
     diff.entries.iter().find(|e| e.id == id).map(|e| e.status)
@@ -1020,7 +922,12 @@ fn a_reformat_is_cosmetic_and_causes_no_cone() {
 fn additions_and_removals_carry_only_the_revision_they_have() {
     use super::Status;
     let old = index_of(REV_OLD);
-    let new = index_of(&REV_OLD.replace("fn spare(n: Int): Int = n\n\n", ""));
+    let new = index_of(&REV_OLD.replace(
+        r"fn spare(n: Int): Int = n
+
+",
+        "",
+    ));
     let d = super::diff(&old, &new).expect("comparable schemes");
 
     let gone = d
@@ -1399,22 +1306,8 @@ fn an_instance_performs_what_its_methods_perform() {
         .any(|e| e.kind == EdgeKind::Performs && e.from == "quietInt"),);
 }
 
-const EFFECTFUL_INSTANCE: &str = indoc! {"
-    effect Chime
-      ring() : Unit
-
-    class Bell(a)
-      peal : (a) -> Unit ! {Chime}
-
-    class Hush(a)
-      still : (a) -> Unit ! {Chime}
-
-    instance noisyInt : Bell(Int)
-      fn peal(x) = ring()
-
-    instance quietInt : Hush(Int)
-      fn still(x) = ()
-"};
+const EFFECTFUL_INSTANCE: &str =
+    include_str!("../../tests/fixtures/programs/index/effectful_instance.pr");
 
 // The signature answers "what does this take" and stops there; a reader in the
 // body wants to know what a name *is* where it is used. The checker stamps every
@@ -1492,34 +1385,7 @@ const BINDERS: &str = indoc! {"
       match xs of { Nil => 0, Cons(y, rest) => y + sum_from(rest) }
 "};
 
-const LOCALS: &str = indoc! {r"
-    effect Ask
-      ask() : Int
-
-    fn shadow(x : Int) : Int =
-      let x = x + 1
-      x * 2
-
-    fn arms(xs : List(Int)) : Int =
-      match xs of
-        [] => 0
-        x :: rest => x + arms(rest)
-
-    fn asking(n : Int) : Int =
-      handle ask() + n with
-        ask() resume k => k(n)
-        return v => v * 2
-
-    fn counting(limit : Int) : Int =
-      var total := 0
-      for i in srange(0, limit) do
-        total += i
-      total
-
-    fn main() =
-      let f = \(y) -> y + shadow(1)
-      println(f(asking(arms([1, 2]) + counting(3))))
-"};
+const LOCALS: &str = include_str!("../../tests/fixtures/programs/index/locals.pr");
 
 // Each local use names its binder by offset, the binder is a row of its own, and
 // the innermost binding wins: `let x = x + 1` reads the parameter on its right
@@ -1576,14 +1442,14 @@ fn a_local_use_names_the_binder_in_scope() {
 #[test]
 fn every_row_in_the_examples_spells_its_name() {
     let mut checked = 0;
-    for entry in std::fs::read_dir("examples").expect("examples") {
+    let examples = Path::new("../../examples");
+    for entry in std::fs::read_dir(examples).expect("examples") {
         let path = entry.expect("entry").path();
         if path.extension().is_none_or(|e| e != "pr") {
             continue;
         }
         let full = with_prelude(&std::fs::read_to_string(&path).expect("read"));
-        let Ok(doc) = super::occurrences::extract(&full, &default_roots(Path::new("examples")))
-        else {
+        let Ok(doc) = super::occurrences::extract(&full, &default_roots(examples)) else {
             continue;
         };
         let defined: BTreeSet<&str> = doc.defs.iter().map(|d| d.name.as_str()).collect();

@@ -1,0 +1,9 @@
+import Incr (..)
+
+fn twice(a) = get(a) * 2
+
+fn main() =
+  run_incr() fn
+    let a = input(10)
+    let b = memo(\() -> let _ = println("forcing b") in twice(a))
+    println(get(b))

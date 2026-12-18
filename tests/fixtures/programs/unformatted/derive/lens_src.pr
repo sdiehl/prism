@@ -1,0 +1,16 @@
+
+import Data.Optic (..)
+
+type Point = Point { x: Int, y: Int } deriving (Lens, Show)
+
+type Metric = Metric
+
+type Tagged(brand) = Tagged { count: Int } deriving (Lens, Show)
+
+fn hits() : Tagged(Metric) = Tagged { count = 1 }
+
+fn main() =
+  let p = Point { x = 1, y = 2 }
+  println(show(view(point_x, p)))
+  println(show(lens_set(point_y, p, 9)))
+  println(show(over(tagged_count, \(n) -> n + 1, hits())))

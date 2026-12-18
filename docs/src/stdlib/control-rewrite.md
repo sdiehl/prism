@@ -262,7 +262,7 @@ Lift a total node function into a rewrite that accepts only where it changed som
 
 ### `rw_steps`
 
-```prism,sig,h-18c0c58bb12f924ad44834a8242ba5b02ec2d8715ff1b16debf57b9923905db4
+```prism,sig,h-8766a63ac2dc9f7c2d6dd959e47850db72bd974b00f73deb91cbf3f171dc8bc2
 rw_steps : forall e0 a. (Control.Layer.Layer(a), (a) -> Option(a) ! {e0}, a) -> List(a) ! {e0}
 ```
 

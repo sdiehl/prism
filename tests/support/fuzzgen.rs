@@ -396,12 +396,28 @@ struct ArenaProgram {
 
 impl ArenaProgram {
     fn render(&self, main: &str) -> String {
-        let mut src = String::from("import Arena (..)\n\n");
+        let mut src = String::from(
+            r"import Arena (..)
+
+",
+        );
         if self.shared {
-            src.push_str("type Pair = Pair(Int, Int)\n\n");
-            src.push_str("fn mk(a : Int, b : Int) : Pair = Pair(a, b)\n\n");
             src.push_str(
-                "fn pair_sum(p : Pair) : Int =\n  match p of\n    Pair(x, y) => (x + y)\n\n",
+                r"type Pair = Pair(Int, Int)
+
+",
+            );
+            src.push_str(
+                r"fn mk(a : Int, b : Int) : Pair = Pair(a, b)
+
+",
+            );
+            src.push_str(
+                r"fn pair_sum(p : Pair) : Int =
+  match p of
+    Pair(x, y) => (x + y)
+
+",
             );
         }
         let mut list = String::from("Nil");
@@ -410,26 +426,66 @@ impl ArenaProgram {
         }
         let _ = writeln!(src, "fn build() : List(Int) = {list}\n");
         src.push_str(
-            "fn peek(xs : List(Int)) : Int =\n  match xs of\n    Nil => 0\n    Cons(h, t) =>\n      match t of\n        Nil => h\n        Cons(h2, rest) => (h + h2)\n\n",
+            r"fn peek(xs : List(Int)) : Int =
+  match xs of
+    Nil => 0
+    Cons(h, t) =>
+      match t of
+        Nil => h
+        Cons(h2, rest) => (h + h2)
+
+",
         );
         // `grow` is the entry thunk handed to `with_arena`; the reachability
         // pass resolves it and reifies what only it can reach.
         match (self.escape, self.shared) {
             (true, false) => {
-                src.push_str("fn grow() : List(Int) = build()\n\n");
-                src.push_str("fn run() : Int = peek(with_arena(grow))\n\n");
+                src.push_str(
+                    r"fn grow() : List(Int) = build()
+
+",
+                );
+                src.push_str(
+                    r"fn run() : Int = peek(with_arena(grow))
+
+",
+                );
             }
             (true, true) => {
-                src.push_str("fn grow() : List(Int) = Cons(pair_sum(mk(3, 4)), build())\n\n");
-                src.push_str("fn run() : Int = (peek(with_arena(grow)) + pair_sum(mk(1, 2)))\n\n");
+                src.push_str(
+                    r"fn grow() : List(Int) = Cons(pair_sum(mk(3, 4)), build())
+
+",
+                );
+                src.push_str(
+                    r"fn run() : Int = (peek(with_arena(grow)) + pair_sum(mk(1, 2)))
+
+",
+                );
             }
             (false, false) => {
-                src.push_str("fn grow() : Int = peek(build())\n\n");
-                src.push_str("fn run() : Int = with_arena(grow)\n\n");
+                src.push_str(
+                    r"fn grow() : Int = peek(build())
+
+",
+                );
+                src.push_str(
+                    r"fn run() : Int = with_arena(grow)
+
+",
+                );
             }
             (false, true) => {
-                src.push_str("fn grow() : Int = (peek(build()) + pair_sum(mk(3, 4)))\n\n");
-                src.push_str("fn run() : Int = (with_arena(grow) + pair_sum(mk(1, 2)))\n\n");
+                src.push_str(
+                    r"fn grow() : Int = (peek(build()) + pair_sum(mk(3, 4)))
+
+",
+                );
+                src.push_str(
+                    r"fn run() : Int = (with_arena(grow) + pair_sum(mk(1, 2)))
+
+",
+                );
             }
         }
         let delta = self.delta;
@@ -504,7 +560,13 @@ impl EffProgram {
     }
 
     fn render_with_main(&self, main: &str) -> String {
-        let mut src = String::from("effect Probe\n  a(Int) : Int\n  b(Int) : Int\n\n");
+        let mut src = String::from(
+            r"effect Probe
+  a(Int) : Int
+  b(Int) : Int
+
+",
+        );
         src.push_str("fn work() : Int ! {Probe} =\n");
         for (i, &is_a) in self.calls.iter().enumerate() {
             let op = if is_a { "a" } else { "b" };
@@ -522,7 +584,13 @@ impl EffProgram {
         }
         let _ = writeln!(src, "{},", self.outer_a.render("a"));
         let _ = writeln!(src, "{},", self.outer_b.render("b"));
-        let _ = writeln!(src, "    return r => (r + {})\n  }}\n", self.return_delta);
+        let _ = writeln!(
+            src,
+            r"    return r => (r + {})
+  }}
+",
+            self.return_delta
+        );
         let _ = writeln!(src, "fn main() = {main}");
         src
     }

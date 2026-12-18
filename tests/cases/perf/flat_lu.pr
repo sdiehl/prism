@@ -1,0 +1,73 @@
+error Singular(Int)
+
+type Lu = Lu { l: FloatBuf, u: FloatBuf, p: IntBuf }
+
+fn matrix(n : Int) =
+  var a := tbuf_new(n * n, 0.0)
+  var i := 0
+  while i < n * n do
+    let v =
+      if i % (n + 1) == 0 then
+        n * 7
+      else
+        i * 13 % 7
+    a := tbuf_set(a, i, to_float(v))
+    i += 1
+  a
+
+fn identity_perm(n : Int) =
+  var p := ibuf_new(n, to_i64(0))
+  var i := 0
+  while i < n do
+    p := ibuf_set(p, i, to_i64(i))
+    i += 1
+  p
+
+fn lu(a : FloatBuf, n : Int) =
+  var u := a
+  var l := tbuf_new(n * n, 0.0)
+  var p := identity_perm(n)
+  var j := 0
+  while j < n do
+    var best := j
+    var i := j + 1
+    while i < n do
+      if (abs_float(tbuf_get(u, i * n + j)) > abs_float(tbuf_get(u, best * n + j))) then
+        best := i
+      i += 1
+    if tbuf_get(u, best * n + j) == 0.0 then
+      throw Singular(j)
+    let pj = ibuf_get(p, j)
+    p := ibuf_set(p, j, ibuf_get(p, best))
+    p := ibuf_set(p, best, pj)
+    var k := 0
+    while k < n do
+      let t = tbuf_get(u, j * n + k)
+      u := tbuf_set(u, j * n + k, tbuf_get(u, best * n + k))
+      u := tbuf_set(u, best * n + k, t)
+      k += 1
+    k := 0
+    while k < j do
+      let t = tbuf_get(l, j * n + k)
+      l := tbuf_set(l, j * n + k, tbuf_get(l, best * n + k))
+      l := tbuf_set(l, best * n + k, t)
+      k += 1
+    l := tbuf_set(l, j * n + j, 1.0)
+    i := j + 1
+    while i < n do
+      let f = tbuf_get(u, i * n + j) / tbuf_get(u, j * n + j)
+      l := tbuf_set(l, i * n + j, f)
+      k := j
+      while k < n do
+        let pos = i * n + k
+        u := tbuf_set(u, pos, tbuf_get(u, pos) - f * tbuf_get(u, j * n + k))
+        k += 1
+      i += 1
+    j += 1
+  Lu { l = l, u = u, p = p }
+
+fn main() =
+  let n = 100
+  let a = matrix(n)
+  let r = lu(a, n)
+  println(tbuf_get(r.u, n * n - 1))

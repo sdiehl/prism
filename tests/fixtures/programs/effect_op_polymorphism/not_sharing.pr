@@ -1,0 +1,9 @@
+class C(a)
+  c : (a) -> Int
+
+effect Ask
+  ask(zz) : Int
+
+fn needs(x : a) : Int given C(a) = c(x)
+
+fn main() = 1

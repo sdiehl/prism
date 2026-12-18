@@ -25,13 +25,30 @@ fn short_try_stays_inline() {
 // A `try` whose tried expression is itself a `try` breaks vertically; the inner,
 // control-free `try` still prints inline.
 #[case::nested_body(
-    "fn f() : Int =\n  let p = try try g(a) catch { Bad(e) => 0 } catch { Worse(e) => 1 }\n  p\n",
-    "fn f() : Int =\n  let p =\n    try\n      try g(a) catch { Bad(e) => 0 }\n    catch\n      Worse(e) => 1\n  p\n"
+    r"fn f() : Int =
+  let p = try try g(a) catch { Bad(e) => 0 } catch { Worse(e) => 1 }
+  p
+",
+    r"fn f() : Int =
+  let p =
+    try
+      try g(a) catch { Bad(e) => 0 }
+    catch
+      Worse(e) => 1
+  p
+"
 )]
 // A `try` whose catch arm nests another `try` breaks vertically too.
 #[case::nested_arm(
-    "fn f() : Int =\n  try compute(x) catch { Bad(e) => try recover(e) catch { Fatal(z) => 0 } }\n",
-    "fn f() : Int =\n  try\n    compute(x)\n  catch\n    Bad(e) => try recover(e) catch { Fatal(z) => 0 }\n"
+    r"fn f() : Int =
+  try compute(x) catch { Bad(e) => try recover(e) catch { Fatal(z) => 0 } }
+",
+    r"fn f() : Int =
+  try
+    compute(x)
+  catch
+    Bad(e) => try recover(e) catch { Fatal(z) => 0 }
+"
 )]
 fn nested_control_breaks_vertically(#[case] src: &str, #[case] want: &str) {
     assert_format_semantics(src, want);
@@ -39,8 +56,7 @@ fn nested_control_breaks_vertically(#[case] src: &str, #[case] want: &str) {
 
 #[test]
 fn statement_try_restores_full_let_patterns() {
-    let src = "\
-fn tuple_try(r) =
+    let src = r"fn tuple_try(r) =
   let (name, c1) = r?
   (name, c1)
 
@@ -112,8 +128,7 @@ fn ctor_record_try(r) =
 fn statement_try_does_not_broaden_let_pattern_syntax() {
     // `LetPat` deliberately requires an outer constructor or tuple. A record
     // remains legal nested inside a constructor, but not as the outer binder.
-    let src = "\
-fn bad(r) =
+    let src = r"fn bad(r) =
   let User { name } = r?
   name
 ";

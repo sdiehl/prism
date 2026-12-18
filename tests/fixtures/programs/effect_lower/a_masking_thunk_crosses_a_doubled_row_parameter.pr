@@ -1,0 +1,15 @@
+effect Ask
+  ask() : Int
+
+fn run_both(g : () -> Int ! {Ask, Ask}) : Int ! {Ask, Ask} = g() + g()
+
+fn main() =
+  let g = \() -> ask() + 100 * mask<Ask>(ask())
+  let r =
+    handle (handle run_both(g) with {
+        ask() resume k => k(3),
+        return r => r
+      }) with
+      ask() resume k => k(4)
+      return r => r
+  println(r)

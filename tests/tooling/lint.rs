@@ -23,7 +23,9 @@ const MESSY_SCAN: &str = indoc! {r#"
         fn sum_codes(s:String,i:Int):Int=if i==str_len(s) then 0 else char_at(s,i)+sum_codes(s,i+1)
         fn main()=println(sum_codes("HI",0))
     "#};
-const MESSY_MAGIC: &str = "fn area(r:Int):Int=r*r*3\nfn main()=println(area(4))\n";
+const MESSY_MAGIC: &str = r"fn area(r:Int):Int=r*r*3
+fn main()=println(area(4))
+";
 const CORPUS: &[(&str, &str)] = &[("scan.pr", MESSY_SCAN), ("magic.pr", MESSY_MAGIC)];
 
 fn temp_dir(name: &str) -> PathBuf {

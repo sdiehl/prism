@@ -80,10 +80,14 @@ fn main() =
             Self::DottedModulePath => "import Geo.Util\nfn main() = print(Util.one())",
             Self::FullPathQualifier => "import Geo.Util\nfn main() = print(Geo.Util.one())",
             Self::SharedNamesQualified => {
-                "import Apple\nimport Banana\nfn main() = print(Apple.dup() + Banana.dup())"
+                r"import Apple
+import Banana
+fn main() = print(Apple.dup() + Banana.dup())"
             }
             Self::RootDefinitionShadowsImport => {
-                "import Math\nfn square(x : Int) : Int = x\nfn main() = print(square(5))"
+                r"import Math
+fn square(x : Int) : Int = x
+fn main() = print(square(5))"
             }
             Self::PubImportReexportsQualified => {
                 "import Facade\nfn main() = print(Facade.square(5))"
@@ -110,7 +114,9 @@ fn main() = print(Walk.children(1) + Rename.children(1) + rename(0) + fresh(1))"
             }
             // The overlap alone is not an error: nothing refers to `children` bare.
             Self::SiblingsShareShortNameUnusedOk => {
-                "import Walk (..)\nimport Rename (..)\nfn main() = print(rename(fresh(0)))"
+                r"import Walk (..)
+import Rename (..)
+fn main() = print(rename(fresh(0)))"
             }
         }
     }
@@ -191,11 +197,17 @@ impl RejectCase {
                 r"import Stack
 fn main() = match Stack.empty() of { Stack.Empty => print(0), _ => print(1) }"
             }
-            Self::SharedNameUnqualified => "import Apple\nimport Banana\nfn main() = print(dup())",
+            Self::SharedNameUnqualified => {
+                r"import Apple
+import Banana
+fn main() = print(dup())"
+            }
             Self::SelectiveImportIsolation => "import Math (square)\nfn main() = print(bump(1))",
             Self::QualifiedPrivateName => "import Math\nfn main() = print(Math.helper(1))",
             Self::UnqualifiedAmbiguity => {
-                "import LibA (map)\nimport LibB (map)\nfn main() = print(map(1))"
+                r"import LibA (map)
+import LibB (map)
+fn main() = print(map(1))"
             }
             Self::PlainImportDoesNotReexport => {
                 "import PlainFacade\nfn main() = print(PlainFacade.square(5))"
@@ -206,7 +218,9 @@ fn main() = match Stack.empty() of { Stack.Empty => print(0), _ => print(1) }"
             // The overlap is only an error where it is used bare, and the report
             // names the modules offering it.
             Self::SiblingAmbiguityNamesOwners => {
-                "import Walk (..)\nimport Rename (..)\nfn main() = print(children(1))"
+                r"import Walk (..)
+import Rename (..)
+fn main() = print(children(1))"
             }
         }
     }
@@ -284,7 +298,9 @@ fn overlap_across_modules_is_coherence_error() {
     // Two independently-authored Eq(Widget) instances assembled into one program:
     // coherence forbids silent ambiguity, so it is a definition-site error unless
     // the importer designates a canonical one (the open-world "importer decides").
-    let e = err("import Orphan\nimport OrphanB\nfn main() = print(0)");
+    let e = err(r"import Orphan
+import OrphanB
+fn main() = print(0)");
     assert!(
         e.contains("instances for") && e.contains("canonical"),
         "{e}"
@@ -320,7 +336,11 @@ fn an_unshadowed_prelude_name_is_reachable_unqualified() {
 fn canonical_designation_resolves_cross_module_overlap() {
     // The importer breaks the tie with a canonical binding; the program checks.
     let ws = warnings(
-        "import Typ (Widget)\nimport Orphan\nimport OrphanB\ncanonical Eq(Widget) = weq\nfn main() = print(0)",
+        r"import Typ (Widget)
+import Orphan
+import OrphanB
+canonical Eq(Widget) = weq
+fn main() = print(0)",
     );
     assert!(!ws.iter().any(|w| w.contains("instances for")), "{ws:?}");
 }

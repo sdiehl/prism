@@ -1,0 +1,21 @@
+effect Gen
+  yield(Int) : Unit
+
+effect Peek
+  peek() : Int
+
+fn work() : Int ! {Gen, Peek} =
+  yield(1)
+  yield(2)
+  peek()
+
+fn count_yields(body : () -> Int ! {Gen, Peek}) : Int ! {Peek} =
+  handle body() with
+    yield(v) resume k => k(()) + 1
+    return r => r
+
+fn main() =
+  println(handle count_yields(\() -> work()) with {
+    peek() resume k => k(10) + k(20),
+    return r => r
+  })

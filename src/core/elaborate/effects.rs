@@ -62,7 +62,8 @@ impl Elab<'_> {
                     return_body = Some(Box::new(self.elab_clause(clause, locals, &[], name)?));
                 }
                 HandlerArm::Op(name, params, resume, clause) => {
-                    let body = self.elab_clause(clause, locals, params, resume)?;
+                    let params = super::binder_names(params);
+                    let body = self.elab_clause(clause, locals, &params, resume)?;
                     ops.push(HandleOp {
                         name: Sym::from(name),
                         params: params.iter().map(Sym::from).collect(),

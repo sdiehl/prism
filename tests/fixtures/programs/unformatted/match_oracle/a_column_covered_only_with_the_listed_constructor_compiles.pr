@@ -1,0 +1,11 @@
+
+type P = P(Bool, Int)
+
+fn pick(p : P, q : P) : Int =
+  match (p, q) of
+    (_, P(true, n)) => n
+    (P(_, m), P(false, _)) => m
+
+fn main() =
+  println(pick(P(true, 1), P(false, 2)))
+  println(pick(P(false, 3), P(true, 4)))

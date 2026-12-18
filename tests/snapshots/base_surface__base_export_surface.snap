@@ -213,7 +213,9 @@ value assoc_get
 value assoc_put
 value at_array
 value at_byte
+value at_float_buf
 value at_hashmap
+value at_int_buf
 value at_list
 value at_map
 value between
@@ -280,6 +282,8 @@ value pair_map
 value pair_values
 value pi
 value push_all
+value put_float_buf
+value put_int_buf
 value rand
 value rand_below
 value rand_bool

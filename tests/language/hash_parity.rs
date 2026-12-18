@@ -79,13 +79,19 @@ fn emission_is_deterministic_and_reformatting_is_invisible() {
 fn renaming_a_local_preserves_hash_and_artifact() {
     let pairs = [
         (
-            "fn k(n) =\n  let x = n + 1\n  x * x\nfn main() = println(k(3))",
-            "fn k(n) =\n  let y = n + 1\n  y * y\nfn main() = println(k(3))",
+            include_str!("../fixtures/programs/unformatted/core_hash/local_names_are_erased.pr"),
+            include_str!("../fixtures/programs/unformatted/core_hash/renamed_locals.pr"),
             "k",
         ),
         (
-            "fn g(a, b) =\n  let s = a + b\n  s * s\nfn main() = println(g(2, 3))",
-            "fn g(a, b) =\n  let total = a + b\n  total * total\nfn main() = println(g(2, 3))",
+            r"fn g(a, b) =
+  let s = a + b
+  s * s
+fn main() = println(g(2, 3))",
+            r"fn g(a, b) =
+  let total = a + b
+  total * total
+fn main() = println(g(2, 3))",
             "g",
         ),
     ];

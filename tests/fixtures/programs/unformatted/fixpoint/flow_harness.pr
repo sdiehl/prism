@@ -1,0 +1,33 @@
+import Data.List (map)
+
+import Data.Map (map_to_list)
+
+import Data.Set (set_to_list)
+
+import Syntax.Codec (..)
+
+import Syntax.Flow (..)
+
+import Syntax.Resolved (..)
+
+fn main() =
+  match decode_resolved(read_file(arg(0))) of
+    Err(e) => println("decode error: {codec_error_message(e)}")
+    Ok(d) => default(\() -> print_flow(d), ())
+
+fn print_rows(tag : String, rows : List((String, List(String)))) : Unit ! {IO} =
+  match rows of
+    Nil => ()
+    Cons(p, rest) =>
+      println(str_join(" ", Cons(tag, Cons(fst(p), snd(p)))))
+      print_rows(tag, rest)
+
+fn print_flow(d : ResolvedDoc) =
+  print_rows("calls", map_to_list(fl_calls(d)))
+  print_rows(
+      "reaches",
+      map(\(p) -> (fst(p), set_to_list(snd(p))), map_to_list(fl_transitive(d))),
+    )
+  println(str_join(" ", Cons("live", set_to_list(fl_live(d, ["main"])))))
+  println(str_join(" ", Cons("dead", fl_dead(d, ["main"]))))
+  println(str_join(" ", Cons("recursive", fl_recursive(d))))

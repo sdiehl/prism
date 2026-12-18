@@ -1,0 +1,23 @@
+effect Gen
+  yield(Int) : Unit
+
+type Step(e : Row) = Done | More(Int, () -> Step(e) ! {e})
+
+fn count(n) : Unit ! {Gen} =
+  if n > 0 then
+    yield(n)
+    count(n - 1)
+  else
+    ()
+
+fn to_stream(thunk : () -> a ! {| e}) : Step(e) =
+  handle thunk() with
+    yield(v) resume k => More(v, \() -> k(()))
+    return r => Done
+
+fn total(s) =
+  match s of
+    Done => 0
+    More(x, k) => x + total(k())
+
+fn main() = println(total(to_stream(\() -> count(4))))

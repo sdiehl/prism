@@ -391,6 +391,11 @@ title = "Conway's Game of Life"
 category = "Algorithms"
 
 [[example]]
+path = "lu.pr"
+title = "LU decomposition with partial pivoting"
+category = "Numerics"
+
+[[example]]
 path = "map.pr"
 title = "List mapping"
 category = "Collections"

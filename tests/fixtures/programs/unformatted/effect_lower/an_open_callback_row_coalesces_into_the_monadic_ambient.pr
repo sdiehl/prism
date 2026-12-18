@@ -1,0 +1,10 @@
+effect Ask
+  ask() : Int
+
+fn apply(f : (Int) -> Int ! {| e}, x : Int) = f(x)
+
+fn use(f : (Int) -> Int ! {IO}) : Int ! {Ask, IO} =
+  let answer = ask()
+  apply(f, answer)
+
+fn main() = use(\(n) -> let _ = println(n) in n)

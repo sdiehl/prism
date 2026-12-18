@@ -1,0 +1,19 @@
+effect Peek
+  peek(Int) : Int
+
+fn ask() : Int ! {Peek} = peek(4) + peek(7)
+
+fn peeked() =
+  handle ask() with
+    peek(n) resume k => k(n) + k(n * 2)
+    return r => r
+
+fn count(n : Int, acc : Int) : Int ! {Peek} =
+  if n == 0 then acc else count(n - 1, acc + peek(n))
+
+fn counted() =
+  handle count(3, 0) with
+    peek(n) resume k => k(n + 1)
+    return r => r
+
+fn main() = println(peeked() + counted())

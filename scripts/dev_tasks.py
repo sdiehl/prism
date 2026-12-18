@@ -19,6 +19,7 @@ from typing import Sequence
 
 
 ROOT = Path(__file__).resolve().parent.parent
+COMPILER_PACKAGES = ("-p", "prism", "-p", "prism-compiler", "-p", "prism-cli")
 JUSTFILES = (ROOT / "justfile", *sorted((ROOT / "just").glob("*.just")))
 DIAGNOSTICS = re.compile(r"error|warning")
 TEST_RESULTS = re.compile(r"test result:|FAILED|error\[|error:|panicked")
@@ -68,6 +69,8 @@ def cargo_filtered(arguments: list[str], clean: str) -> int:
 
 def filtered_test(filter_text: str) -> int:
     arguments = shlex.split(filter_text)
+    if not any(arg in ("--workspace", "--all", "--package", "-p") for arg in arguments):
+        arguments[:0] = COMPILER_PACKAGES
     return run_filtered(
         ["cargo", "test", *arguments], TEST_RESULTS, env=cache_disabled()
     )
@@ -169,7 +172,7 @@ def main() -> int:
         return cargo_filtered(["build"], "build clean")
     if arguments.task == "check":
         scopes = {
-            "all": ["check", "--all-targets"],
+            "all": ["check", "--all-targets", *COMPILER_PACKAGES],
             "core": ["check", "-p", "prism-core"],
             "syntax": ["check", "-p", "prism-syntax"],
         }

@@ -15,20 +15,35 @@ fn help_for(src: &str) -> String {
 
 #[test]
 fn unbound_variable_names_the_nearest_binding() {
-    let out = help_for("fn main() : Int =\n  let counter = 1\n  countr\n");
+    let out = help_for(
+        r"fn main() : Int =
+  let counter = 1
+  countr
+",
+    );
     assert!(out.contains("did you mean `counter`?"), "{out}");
 }
 
 #[test]
 fn a_name_nothing_is_close_to_gets_no_guess() {
-    let out = help_for("fn main() : Int =\n  let counter = 1\n  zzzzzz\n");
+    let out = help_for(
+        r"fn main() : Int =
+  let counter = 1
+  zzzzzz
+",
+    );
     assert!(out.is_empty(), "{out}");
 }
 
 #[test]
 fn unknown_field_names_the_nearest_field() {
     let out = help_for(
-        "type Shape = Circle { radius: Int }\n\nfn main() : Int =\n  let c = Circle { radiuss = 3 }\n  0\n",
+        r"type Shape = Circle { radius: Int }
+
+fn main() : Int =
+  let c = Circle { radiuss = 3 }
+  0
+",
     );
     assert!(out.contains("did you mean `radius`?"), "{out}");
 }
@@ -36,7 +51,12 @@ fn unknown_field_names_the_nearest_field() {
 #[test]
 fn unknown_constructor_names_the_nearest_constructor() {
     let out = help_for(
-        "type Shape = Circle { radius: Int }\n\nfn main() : Int =\n  let c = Circel { radius = 3 }\n  0\n",
+        r"type Shape = Circle { radius: Int }
+
+fn main() : Int =
+  let c = Circel { radius = 3 }
+  0
+",
     );
     assert!(out.contains("did you mean `Circle`?"), "{out}");
 }
@@ -44,7 +64,12 @@ fn unknown_constructor_names_the_nearest_constructor() {
 #[test]
 fn unknown_type_names_the_nearest_type() {
     let out = help_for(
-        "type Shape = Circle { radius: Int }\n\nfn area(s : Shpe) : Int = 0\n\nfn main() : Int = 0\n",
+        r"type Shape = Circle { radius: Int }
+
+fn area(s : Shpe) : Int = 0
+
+fn main() : Int = 0
+",
     );
     assert!(out.contains("did you mean `Shape`?"), "{out}");
 }
@@ -52,13 +77,18 @@ fn unknown_type_names_the_nearest_type() {
 #[test]
 fn unknown_handler_operation_names_the_nearest_operation() {
     let out = help_for(
-        "effect Counter\n  tick() : Int\n\nfn go() : Int ! {Counter} = tick()\n\nfn main() : Int =\n  handle go() with {\n    tck() resume k => k(1),\n    return r => r\n  }\n",
+        include_str!("../fixtures/programs/unformatted/suggestions/unknown_handler_operation_names_the_nearest_operation.pr"),
     );
     assert!(out.contains("did you mean `tick`?"), "{out}");
 }
 
 #[test]
 fn unresolved_import_names_the_nearest_module() {
-    let out = help_for("import Data.Lst\n\nfn main() : Int = 0\n");
+    let out = help_for(
+        r"import Data.Lst
+
+fn main() : Int = 0
+",
+    );
     assert!(out.contains("did you mean `Data.List`"), "{out}");
 }

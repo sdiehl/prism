@@ -1,0 +1,18 @@
+-- Keep the original buffer live across a cell update and a promoted update.
+fn direct(original : FloatBuf) =
+  var b := original
+  var i := 0
+  while i < 2 do
+    b := tbuf_set(b, i, tbuf_get(b, 0) + 1.0)
+    i += 1
+  b
+
+fn main() =
+  let original = tbuf_new(2, 3.0)
+  var a := original
+  for i in srange(0, 2) do
+    a := tbuf_set(a, i, tbuf_get(a, 0) + 1.0)
+  let b = direct(original)
+  println(tbuf_get(original, 0))
+  println(tbuf_get(a, 1))
+  println(tbuf_get(b, 1))

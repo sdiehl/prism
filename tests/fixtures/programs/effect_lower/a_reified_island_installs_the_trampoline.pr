@@ -1,0 +1,24 @@
+effect Tick
+  tick() : Int
+
+effect Note
+  note() : Int
+
+fn spin(n : Int) : Int ! {Tick, Note} =
+  if n == 0 then
+    note()
+  else
+    tick()
+    spin(n - 1)
+
+fn forwarded(n : Int) : Int ! {Note} =
+  handle spin(n) with
+    tick() resume k => k(1)
+    return x => x
+
+fn main() =
+  let total =
+    handle forwarded(1000) with
+      note() resume k => k(7) + k(8)
+      return x => x
+  println(show(total))

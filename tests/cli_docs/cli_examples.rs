@@ -29,7 +29,11 @@ fn run_examples_defaults_to_examples_dir_in_sorted_order() {
     fs::create_dir_all(&examples).unwrap();
     write_example(&examples, BETA_EXAMPLE, "fn main() = println(read_int())\n");
     write_example(&examples, BETA_INPUT, "2\n");
-    write_example(&examples, ALPHA_EXAMPLE, "fn main() = println(1)\n");
+    write_example(
+        &examples,
+        ALPHA_EXAMPLE,
+        include_str!("../fixtures/programs/shared/println_one.pr"),
+    );
 
     let out = prism()
         .current_dir(&dir)
@@ -72,7 +76,11 @@ fn run_examples_reports_aggregate_failures() {
     let dir = temp_dir("examples_failures");
     let corpus = dir.join("corpus");
     fs::create_dir_all(&corpus).unwrap();
-    write_example(&corpus, GOOD_EXAMPLE, "fn main() = println(1)\n");
+    write_example(
+        &corpus,
+        GOOD_EXAMPLE,
+        include_str!("../fixtures/programs/shared/println_one.pr"),
+    );
     write_example(&corpus, BAD_EXAMPLE, "fn main() = 1 + true\n");
 
     let out = prism()

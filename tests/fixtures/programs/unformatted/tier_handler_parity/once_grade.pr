@@ -1,0 +1,11 @@
+effect Ask
+  once ask(Unit) : Int
+fn asker() : Int ! {Ask} =
+  let a = ask(())
+  let b = ask(())
+  a + b
+fn main() =
+  println(handle asker() with {
+    once ask(u) => 21,
+    return r => r
+  })

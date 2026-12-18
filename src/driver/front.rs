@@ -12,17 +12,15 @@
 
 use crate::core::opt::PassStage;
 use crate::core::{
-    elaborate_typed, newtype_ctors, reachable_fns, Core, ElaboratedCore, Hashes, TypedCore,
+    elaborate_typed, newtype_ctors, reachable_from, Core, ElaboratedCore, Hashes, TypedCore,
     TypedElaborated, VerifyEnv,
 };
 use crate::error::Error;
 use crate::flags::WarnDupes;
-use crate::names::ENTRY_POINT;
 use crate::resolve::{
     lint_prelude_captures, prelude_capture, resolve_loaded_modules, resolve_modules_in,
     resolve_modules_seeing, Module, Root, Seen,
 };
-use crate::sym::Sym;
 use crate::syntax::ast::{self, Core as CorePhase, Program};
 use crate::syntax::desugar::{desugar, retarget_cooperative};
 use crate::syntax::reflect::parse_unit;
@@ -551,6 +549,7 @@ fn front_key_for(schema: &[u8], input: &str, cfg: &Config, opts: FrontOpts) -> S
     let mut h = blake3::Hasher::new();
     field(&mut h, schema);
     field(&mut h, input.as_bytes());
+    field(&mut h, cfg.execution_entry().as_str().as_bytes());
     field(
         &mut h,
         cfg.artifact_identity_for(crate::driver::ArtifactBackend::Frontend)
@@ -815,7 +814,7 @@ fn finish_front(
     // narrow to the entry point's closure so elaboration and everything after
     // it pay only for definitions that can run.
     let program = if opts.entry_closure {
-        entry_closure(program, &checked)
+        entry_closure(program, &checked, cfg.execution_entry().as_str())
     } else {
         program
     };
@@ -875,8 +874,9 @@ fn finish_front(
                 // on unoptimized Core, so anything downstream can reach was
                 // optimized. A program with no entry point (a bare library
                 // dump) defines no root and keeps every definition.
-                let typed = if core.fns.iter().any(|f| f.name == Sym::new(ENTRY_POINT)) {
-                    typed.retain_reachable(&reachable_fns(&core))
+                let entry = cfg.execution_entry();
+                let typed = if core.fns.iter().any(|f| f.name == entry) {
+                    typed.retain_reachable(&reachable_from(&core, entry))
                 } else {
                     typed
                 };
@@ -979,11 +979,10 @@ mod typed_pass_route_tests {
         let cfg = Config::default()
             .with_session(session.clone())
             .with_opt(OptLevel::O2);
-        let source = concat!(
-            "newtype Wrap = Wrap(Int)\n",
-            "fn unwrap(w : Wrap) : Int = match w of { Wrap(n) => n }\n",
-            "fn main() : Int = unwrap(Wrap(42))\n",
-        );
+        let source = r"newtype Wrap = Wrap(Int)
+fn unwrap(w : Wrap) : Int = match w of { Wrap(n) => n }
+fn main() : Int = unwrap(Wrap(42))
+";
 
         let cold = run_front(source, &[], &cfg, FrontRequest::Full)
             .expect("cold front with retained typed pre result")
@@ -1018,12 +1017,11 @@ mod typed_pass_route_tests {
             flags.compiler_cache = true;
             flags.store_path = Some(store.clone());
         });
-        let source = concat!(
-            "newtype Wrap = Wrap(Int)\n",
-            "fn unwrap(w : Wrap) : Int = match w of { Wrap(n) => n }\n",
-            "fn untouched(x : Int) : Int = x\n",
-            "fn main() : Int = untouched(unwrap(Wrap(42)))\n",
-        );
+        let source = r"newtype Wrap = Wrap(Int)
+fn unwrap(w : Wrap) : Int = match w of { Wrap(n) => n }
+fn untouched(x : Int) : Int = x
+fn main() : Int = untouched(unwrap(Wrap(42)))
+";
 
         run_front(source, &[], &cfg, FrontRequest::Full).expect("cold typed frontend");
         assert!(

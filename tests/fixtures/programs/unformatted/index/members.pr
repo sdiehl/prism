@@ -1,0 +1,10 @@
+type Tree = Leaf | Node(Tree, Tree)
+
+effect Chime
+  ring() : Unit
+
+fn build(): Tree = Node(Leaf, Leaf)
+
+fn ding(): Unit ! {Chime} = ring()
+
+fn main(): Unit ! {IO} = print(show(str_len("x")))

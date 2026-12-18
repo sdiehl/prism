@@ -1,0 +1,13 @@
+import Syntax.Parse (..)
+
+fn subject() : String = "{literal}"
+
+fn declared(items, n) =
+  match items of
+    Nil => n
+    Cons(_, rest) => declared(rest, n + 1)
+
+fn main() =
+  match parse_source(subject()) of
+    Ok(items) => println("parsed {{declared(items, 0)}}")
+    Err(_) => println("refused")

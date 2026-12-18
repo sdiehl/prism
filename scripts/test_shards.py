@@ -38,6 +38,7 @@ HEADER = (
 # Tests faster than this are left out of the file and weighed at the default.
 FLOOR_MS = 1000
 DEFAULT_MS = 50
+NATIVE_BINARY = "prism::native"
 
 Test = tuple[str, str]
 
@@ -62,20 +63,26 @@ def listed_tests(document: dict) -> list[Test]:
 
 
 def assign(tests: list[Test], weights: dict[Test, int], total: int) -> list[list[Test]]:
-    """Place binaries with expensive individual tests first.
+    """Balance the longest serial group before packing the other binaries.
 
-    A long test cannot be split. Leave smaller binaries available to fill
-    the gaps, charging both overall work and the serial load of this binary.
+    Native tests run one at a time on each hosted shard. Charging them
+    for work already assigned to concurrent groups skews their finish times.
+    Place the remaining binaries by longest test to leave room for backfill.
     """
     by_binary: dict[str, list[tuple[int, str]]] = defaultdict(list)
     for binary, name in tests:
         by_binary[binary].append((weights.get((binary, name), DEFAULT_MS), name))
     shards: list[list[Test]] = [[] for _ in range(total)]
     overall = [0] * total
-    heaviest_first = sorted(
-        by_binary, key=lambda binary: (-max(w for w, _ in by_binary[binary]), binary)
+    binary_order = sorted(
+        by_binary,
+        key=lambda binary: (
+            binary != NATIVE_BINARY,
+            -max(w for w, _ in by_binary[binary]),
+            binary,
+        ),
     )
-    for binary in heaviest_first:
+    for binary in binary_order:
         load = [0] * total
         for weight, name in sorted(by_binary[binary], key=lambda t: (-t[0], t[1])):
             shard = min(range(total), key=lambda s: (load[s] + overall[s], overall[s], s))

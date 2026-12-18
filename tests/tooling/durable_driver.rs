@@ -37,14 +37,15 @@ use crate::support::TempDir;
 fn program(data_path: &Path) -> String {
     let p = data_path.display();
     with_prelude(&format!(
-        "fn main() =\n  \
-           let a = read_file(\"{p}\")\n  \
-           print(a)\n  \
-           let b = read_file(\"{p}\")\n  \
-           print(b)\n  \
-           let c = read_file(\"{p}\")\n  \
-           print(c)\n  \
-           str_len(a) + str_len(b) + str_len(c)\n"
+        r#"fn main() =
+  let a = read_file("{p}")
+  print(a)
+  let b = read_file("{p}")
+  print(b)
+  let c = read_file("{p}")
+  print(c)
+  str_len(a) + str_len(b) + str_len(c)
+"#
     ))
 }
 

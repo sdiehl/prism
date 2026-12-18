@@ -42,9 +42,17 @@ entry = "src/dep_main.pr"
 "#,
     )
     .unwrap();
-    fs::write(app.join("src/main.pr"), "fn main() = ()\n").unwrap();
+    fs::write(
+        app.join("src/main.pr"),
+        include_str!("../fixtures/programs/shared/unit_main.pr"),
+    )
+    .unwrap();
     fs::write(app.join("src/Own.pr"), "pub fn own(x) = x\n").unwrap();
-    fs::write(dep.join("src/dep_main.pr"), "fn main() = ()\n").unwrap();
+    fs::write(
+        dep.join("src/dep_main.pr"),
+        include_str!("../fixtures/programs/shared/unit_main.pr"),
+    )
+    .unwrap();
     fs::write(
         dep.join("src/Package.pr"),
         "pub fn package(n : Int) : Int = n\n",
@@ -90,7 +98,12 @@ fn synth_is_depth_bounded_deterministic_and_rechecked() {
     let file = dir.join("hole.pr");
     fs::write(
         &file,
-        "type Widget = Widget(Int)\n\nfn make(n : Int) : Widget = Widget(n)\n\nfn choose(n : Int) : Widget = ?answer\n",
+        r"type Widget = Widget(Int)
+
+fn make(n : Int) : Widget = Widget(n)
+
+fn choose(n : Int) : Widget = ?answer
+",
     )
     .unwrap();
 

@@ -1,0 +1,48 @@
+import Data.List (foldl)
+import Left as L
+import Right as R
+
+class Measure(a)
+  measure : (a) -> Int
+
+instance measureInt : Measure(Int)
+  fn measure(x) = x
+
+instance measureOption : Measure(Option(a)) given Measure(a)
+  fn measure(x) = measure_option(x)
+
+fn measure_option(x : Option(a)) : Int given Measure(a) =
+  match x of
+    None => 0
+    Some(y) => measure(y)
+
+fn concrete(x : Option(Int)) : Int = measure(x)
+
+fn combined(x : a, y : b) : Int given Measure(a), Measure(b) =
+  measure(y) + measure(x)
+
+fn shadow(x : Int) : Int =
+  let x = measure(x)
+  let foldl = x + 1
+  foldl + x
+
+fn sum_measures(xs : List(a)) : Int given Measure(a) =
+  foldl(\(acc, x) -> acc + measure(x), 0, xs)
+
+class Precise(a) given Measure(a)
+  precision : (a) -> Int
+
+fn superclass(x : a) : Int given Precise(a) = measure(x)
+
+instance secondMeasure : Measure(Int)
+  fn measure(x) = x + 1
+
+canonical Measure(Int) = measureInt
+
+fn separate(x : Int, y : Bool) = (L.keep(x), R.keep(y))
+
+fn same(x : a, y : a) : Bool given Eq(a) = x == y
+
+fn scaled(x : a, y : a) : a given Num(a) = x * y
+
+fn render_pair(x : (Int, Bool)) : String = show(x)

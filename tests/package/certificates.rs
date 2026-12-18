@@ -26,9 +26,7 @@ use crate::support::{prism, TempDir};
 // A program that observes one file input, so a recorded run has an input-file node
 // to rehash for the lineage-verified certificate and a trace to replay for the
 // replay-verified one.
-const PROGRAM: &str = "fn main() : Unit ! {IO} =\n  \
-    let cfg = read_file(\"input.json\")\n  \
-    println(\"cfg={cfg}\")\n";
+const PROGRAM: &str = include_str!("../fixtures/programs/certificates/program.pr");
 
 // The sidecar digest a certificate vouches for, computed exactly as the compiler
 // does so the tests speak the same subject spelling as the tool.

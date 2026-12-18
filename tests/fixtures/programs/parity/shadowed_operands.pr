@@ -1,0 +1,14 @@
+fn cons_len(xs : List(Int)) : Int =
+  let xs = Cons(7, xs)
+  match xs of
+    a :: t => a * 1000 + length(t)
+    [] => 0
+
+fn next(a : Int) : Int =
+  let a = a + 1
+  let q = a + 1
+  a * 100 + q
+
+fn main() =
+  println(cons_len([2, 3]))
+  println(next(8))

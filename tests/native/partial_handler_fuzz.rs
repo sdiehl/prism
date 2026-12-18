@@ -100,7 +100,13 @@ impl Candidate {
             self.outer_right_delta
         )
         .unwrap();
-        source.push_str("    return r => r\n  }\n\nfn main() = println(run())\n");
+        source.push_str(
+            r"    return r => r
+  }
+
+fn main() = println(run())
+",
+        );
         source
     }
 

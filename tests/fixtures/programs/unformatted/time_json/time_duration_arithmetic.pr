@@ -1,0 +1,9 @@
+
+import Time (..)
+
+fn main() =
+  println(show_int(dur_nanos(dur_add(seconds(1), millis(500)))))
+  println(show_int(dur_nanos(dur_sub(seconds(2), millis(250)))))
+  println(show_int(dur_nanos(dur_scale(millis(3), 4))))
+  println(show_int(dur_cmp(seconds(2), seconds(3))))
+  println(show_int(dur_as_secs(dur_add(seconds(90), Duration(0)))))

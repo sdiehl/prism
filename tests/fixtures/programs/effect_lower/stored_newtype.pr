@@ -1,0 +1,17 @@
+effect Gen
+  gen() : Int
+
+newtype Act = Act(() -> Int ! {Gen})
+
+fn make() : Act = Act(\() -> gen() * 2)
+
+fn run(a : Act) : Int ! {Gen} =
+  match a of
+    Act(f) => f()
+
+fn main() =
+  let total =
+    handle run(make()) with
+      gen() resume k => k(3)
+      return r => r
+  println(total)

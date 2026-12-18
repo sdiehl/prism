@@ -132,7 +132,7 @@ fn every_catalogued_code_is_explained() {
         missing.is_empty(),
         "{} diagnostic code(s) have no `prism explain` entry:\n{}\n\nEvery code a user can see \
          needs a title, prose, an example, and a fix in the matching band shard under \
-         src/cli/explain/.",
+         crates/prism-cli/src/cli/explain/.",
         missing.len(),
         columns(&missing)
     );

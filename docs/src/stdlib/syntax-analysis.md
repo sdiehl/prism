@@ -122,7 +122,7 @@ The span of every typed hole, in source order: what a completion tool asks for f
 
 ### `an_any`
 
-```prism,sig,h-eec95d35961458dce985ccec4d93ef06fa038d3fcdec75b06589804746e8a547
+```prism,sig,h-45a917742f94c501de310d231cebe601695d25150f7345aeb4b01b38758e14a2
 an_any : forall e0. ((Syntax.Ast.Sp(Syntax.Ast.Expr)) -> Bool ! {e0}, Syntax.Ast.Sp(Syntax.Ast.Expr)) -> Bool ! {e0}
 ```
 

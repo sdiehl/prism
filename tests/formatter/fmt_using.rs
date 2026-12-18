@@ -41,26 +41,33 @@ enum UsingCase {
 impl UsingCase {
     fn src(self) -> String {
         match self {
-            Self::InlineValueArg => {
-                "fn f(x : Int) : Int given Ord(Int) = x\nfn g() : Int = f(1, using ordInt)\n"
-                    .to_string()
-            }
+            Self::InlineValueArg => r"fn f(x : Int) : Int given Ord(Int) = x
+fn g() : Int = f(1, using ordInt)
+"
+            .to_string(),
             Self::BreakValueArg => {
                 format!(
-                    "fn f(x : Int) : Int given Ord(Int) = x\nfn g() : Int = f({WIDE}, using ordInt)\n"
+                    r"fn f(x : Int) : Int given Ord(Int) = x
+fn g() : Int = f({WIDE}, using ordInt)
+"
                 )
             }
-            Self::InlineZeroArg => {
-                "fn f() : Int given Ord(Int) = 0\nfn g() : Int = f(using ordInt)\n".to_string()
-            }
+            Self::InlineZeroArg => r"fn f() : Int given Ord(Int) = 0
+fn g() : Int = f(using ordInt)
+"
+            .to_string(),
             Self::BreakZeroArg => {
                 format!(
-                    "fn {WIDE}() : Int given Ord(Int) = 0\nfn g() : Int = {WIDE}(using ordInt)\n"
+                    r"fn {WIDE}() : Int given Ord(Int) = 0
+fn g() : Int = {WIDE}(using ordInt)
+"
                 )
             }
             Self::SeveralArgs => {
                 format!(
-                    "fn f(x : Int, y : Int) : Int given Ord(Int) = x\nfn g() : Int = f({WIDE}, 2, using ordInt)\n"
+                    r"fn f(x : Int, y : Int) : Int given Ord(Int) = x
+fn g() : Int = f({WIDE}, 2, using ordInt)
+"
                 )
             }
         }
@@ -83,8 +90,11 @@ fn using_calls_preserve_meaning(
 
 #[test]
 fn using_call_break_path_keeps_value_arg_before_using_clause() {
-    let src =
-        format!("fn f(x : Int) : Int given Ord(Int) = x\nfn g() : Int = f({WIDE}, using ordInt)\n");
+    let src = format!(
+        r"fn f(x : Int) : Int given Ord(Int) = x
+fn g() : Int = f({WIDE}, using ordInt)
+"
+    );
     let out = prism::format(&src).unwrap();
     let arg = out.find(WIDE).expect("value arg kept");
     let using = out.find("using").expect("using clause kept");

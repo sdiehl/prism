@@ -1,0 +1,17 @@
+error Stop
+
+fn interrupted(b : FloatBuf) =
+  handle throw Stop with
+    return x => x
+    finally => println("cleanup {tbuf_get(b, 0)}")
+
+fn main() =
+  var b := tbuf_new(2, 3.0)
+  let v =
+    try
+      b := tbuf_set(b, 0, interrupted(b))
+      0.0
+    catch
+      Stop => tbuf_get(b, 0)
+  println("caught {v}")
+  println("after {tbuf_get(b, 0)}")

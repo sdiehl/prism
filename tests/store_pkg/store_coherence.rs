@@ -185,16 +185,7 @@ fn explicit_dictionary_escape_hatch_still_typechecks() {
     // A second instance stays legal when one is designated canonical; the other
     // is reachable only through an explicit `using` override. This is the escape
     // hatch the store's coherence must not break.
-    let src = r"class Ord(a)
-  cmp : (a, a) -> Int
-instance ordA : Ord(Int)
-  fn cmp(x, y) = 0
-instance ordB : Ord(Int)
-  fn cmp(x, y) = 1
-canonical Ord(Int) = ordA
-fn pick(x : a, y : a) : Int given Ord(a) = cmp(x, y)
-fn main() : Int = pick(1, 2, using ordB)
-";
+    let src = include_str!("../fixtures/programs/unformatted/store_coherence/explicit_dictionary_escape_hatch_still_typechecks.pr");
     let out = report(src);
     assert!(
         !out.contains("Type Error"),

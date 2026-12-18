@@ -26,8 +26,8 @@ Allocate (`sv_fresh`), look up (`sv_find`), solve (`sv_assign`), and join (`sv_u
 
 ### `run_solve`
 
-```prism,sig,h-7bf3ade6be22a9f200f32cae184d638a821a2403e43b6b8f91301e19167844a6
-run_solve : forall e0 a b. ((a, a) -> a, () -> b ! {Control.Solve.Solve(a), Var@forest@48, Var@next@49, e0}) -> (b, Data.UnionFind.Payload.UnionFind(Int, a)) ! {e0}
+```prism,sig,h-3e2abcef38d56d09d3b199c54ee4dad526a4f706ecce522e106df62b8dc98743
+run_solve : forall e0 a b. ((a, a) -> a, () -> b ! {Control.Solve.Solve(a), Var@forest@61, Var@next@62, e0}) -> (b, Data.UnionFind.Payload.UnionFind(Int, a)) ! {e0}
 ```
 
 Run `action` against a fresh solver, discharging `Solve(d)`; returns the result paired with the final forest. `combine` is the join policy: on `sv_union` it receives the kept root's descriptor first and the absorbed root's second, exactly once per join that changes the partition.
@@ -45,8 +45,8 @@ ufp_roots(forest)
 
 ### `eval_solve`
 
-```prism,sig,h-e8593af4e9c86aed26bfe5f977764acee4ae9321d64d028cdf17a1074ebf0f02
-eval_solve : forall e0 a b. ((a, a) -> a, () -> b ! {Control.Solve.Solve(a), Var@forest@48, Var@next@49, e0}) -> b ! {e0}
+```prism,sig,h-42046eca5ffc06cb095056cdb80eb373d6b0922b382dfa26de194a3d60613425
+eval_solve : forall e0 a b. ((a, a) -> a, () -> b ! {Control.Solve.Solve(a), Var@forest@61, Var@next@62, e0}) -> b ! {e0}
 ```
 
 Run `action` for its result only, discarding the final forest.

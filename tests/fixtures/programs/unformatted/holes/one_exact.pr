@@ -1,0 +1,5 @@
+type Widget = Widget { size : Int }
+
+fn resize(w : Widget) : Widget ! {} = ?answer
+
+fn main() = println(resize(Widget { size = 1 }).size)

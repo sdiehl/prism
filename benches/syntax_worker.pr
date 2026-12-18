@@ -51,16 +51,32 @@ fn surface(d : TokensDoc) : Result(String, String) =
             ),
         )
 
+-- Bound the serialized request before JSON decoding. Keep replies independent
+-- of frame contents, including newlines and long strings in a bad schema.
+fn max_frame_bytes() : Int = 4 * 1024 * 1024
+
 fn request(mode : String, path : String) =
-  match decode_tokens(read_file(path)) of
-    Err(e) => Err(codec_error_message(e))
-    Ok(d) =>
-      if mode == tokens_schema() then
-        tokens(d)
-      elif mode == surface_schema() then
-        surface(d)
-      else
-        Err("unknown schema")
+  if mode /= tokens_schema() && mode /= surface_schema() then
+    Err("unknown schema")
+  else
+    let frame = read_file_bytes(path)
+    if buf_len(frame) > max_frame_bytes() then
+      Err("frame too large")
+    elif not(buf_utf8_valid(frame)) then
+      Err("invalid UTF-8")
+    else
+      match decode_tokens(string_of_buf(frame)) of
+        Err(_) => Err("invalid token frame")
+        Ok(d) =>
+          match (d.raw, d.parse, d.trivia) of
+            ([], [], []) =>
+              if d.source.digest /= blake3(d.source.text) then
+                Err("source digest mismatch")
+              elif mode == tokens_schema() then
+                tokens(d)
+              else
+                surface(d)
+            _ => Err("expected source only")
 
 fn serve(input : String, output : String) : Unit ! {IO, FileSystem, Console} =
   let mode = read_line()

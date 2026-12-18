@@ -1,0 +1,14 @@
+
+effect Log
+  emit(Int) : Unit
+
+fn shout(x : Int) : Int ! {Log} =
+  let _u = emit(x)
+  x * 2
+
+fn main() =
+  let _handled =
+    handle map(shout, [1]) with
+      emit(_n) resume k => k(())
+      return r => r
+  print("ok")

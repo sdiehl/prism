@@ -1,0 +1,13 @@
+effect Id
+  id(a) : a
+
+fn go() : Int ! {Id} =
+  let s = id("hello")
+  str_len(s) + 0
+
+fn run(y : a) : Unit =
+  handle go() with
+    id(x) resume k => k(y)
+    return r => println("{r}")
+
+fn main() = run(42)

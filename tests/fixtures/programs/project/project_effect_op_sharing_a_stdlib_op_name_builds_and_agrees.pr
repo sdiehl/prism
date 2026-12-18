@@ -1,0 +1,13 @@
+effect Timer
+  sleep(Int) : Unit
+
+fn nap(d : Int) : Int ! {Timer} =
+  sleep(d)
+  d * 2
+
+fn main() =
+  let r =
+    handle nap(21) with
+      sleep(_d) resume k => k(())
+      return r => r
+  println(r)

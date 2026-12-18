@@ -1,0 +1,2 @@
+import StoreOnly (answer)
+fn main() = answer()

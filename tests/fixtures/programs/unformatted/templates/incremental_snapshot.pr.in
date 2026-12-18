@@ -1,0 +1,14 @@
+import Incr (..)
+
+fn main() =
+  let r = run_incr_durable("{snap}", "adv") fn
+    let a = input(1)
+    let base = memo(\() -> get(a) + 10)
+    let hot = get(base)
+    let extra =
+      if hot > 5 then
+        memo(\() -> get(a) * 100)
+      else
+        memo(\() -> get(a) * 7)
+    show_int(get(extra) + hot)
+  println(r)

@@ -1,0 +1,8 @@
+
+type Color = Red | Green | Blue deriving (Eq, Hash)
+type Point = P { x: Int, y: Int } deriving (Eq, Hash)
+fn main() =
+  println(hash(P { x = 1, y = 2 }))
+  println(hash(P { x = 1, y = 2 }))
+  println(hash(P { x = 1, y = 3 }))
+  println(hash(Green))

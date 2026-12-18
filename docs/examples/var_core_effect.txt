@@ -19,18 +19,18 @@ fn fib_iter(n) =
       do get@a@0(t@62)
     with
       get@b@1(u@, k@) =>
-        thunk { \s@.
-          return s@ to t@63
-          return s@ to t@64
+        thunk { \%local0.
+          return %local0 to t@63
+          return %local0 to t@64
           return k@ to t@65
           (force t@65)(t@64) to t@66
           (force t@66)(t@63)
         }
-      set@b@1(v@, k@) =>
-        thunk { \s@.
+      set@b@1(v@, %local1) =>
+        thunk { \%local2.
           return v@ to t@67
           return () to t@68
-          return k@ to t@69
+          return %local1 to t@69
           (force t@69)(t@68) to t@70
           (force t@70)(t@67)
         }
@@ -41,24 +41,24 @@ fn fib_iter(n) =
     return run@1 to t@72
     (force t@72)(t@71)
   with
-    get@a@0(u@, k@) =>
-      thunk { \s@.
-        return s@ to t@73
-        return s@ to t@74
-        return k@ to t@75
+    get@a@0(%local5, %local6) =>
+      thunk { \%local7.
+        return %local7 to t@73
+        return %local7 to t@74
+        return %local6 to t@75
         (force t@75)(t@74) to t@76
         (force t@76)(t@73)
       }
-    set@a@0(v@, k@) =>
-      thunk { \s@.
-        return v@ to t@77
+    set@a@0(%local8, %local9) =>
+      thunk { \%local10.
+        return %local8 to t@77
         return () to t@78
-        return k@ to t@79
+        return %local9 to t@79
         (force t@79)(t@78) to t@80
         (force t@80)(t@77)
       }
-    return r@ =>
-      return thunk { \s@. return r@ }
+    return %local3 =>
+      return thunk { \%local4. return %local3 }
   to run@0
   return 0 to t@81
   return run@0 to t@82

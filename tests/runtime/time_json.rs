@@ -44,17 +44,9 @@ fn json_canonical_encoding_is_deterministic() {
 fn json_key_order_is_irrelevant_to_bytes() {
     // Two objects differing only in key order encode to identical bytes, so a JSON
     // value has a well-defined content hash.
-    let src = r#"
-import Json (..)
-
-fn enc(s) =
-  match decode(s) of
-    Ok(j) => encode(j)
-    Err(e) => "err"
-
-fn main() =
-  println(if str_eq(enc("\{\"z\":1,\"m\":2,\"a\":3}"), enc("\{\"a\":3,\"z\":1,\"m\":2}")) then "same" else "different")
-"#;
+    let src = include_str!(
+        "../fixtures/programs/unformatted/time_json/json_key_order_is_irrelevant_to_bytes.pr"
+    );
     assert_eq!(run(src), "same\n");
 }
 
@@ -120,34 +112,16 @@ fn time_rfc3339_formats_and_parses() {
 
 #[test]
 fn time_duration_arithmetic() {
-    let src = r"
-import Time (..)
-
-fn main() =
-  println(show_int(dur_nanos(dur_add(seconds(1), millis(500)))))
-  println(show_int(dur_nanos(dur_sub(seconds(2), millis(250)))))
-  println(show_int(dur_nanos(dur_scale(millis(3), 4))))
-  println(show_int(dur_cmp(seconds(2), seconds(3))))
-  println(show_int(dur_as_secs(dur_add(seconds(90), Duration(0)))))
-";
+    let src =
+        include_str!("../fixtures/programs/unformatted/time_json/time_duration_arithmetic.pr");
     assert_eq!(run(src), "1500000000\n1750000000\n12000000\n-1\n90\n");
 }
 
 // The important Time property: a program that reads the real wall clock records
 // each read, and replaying the trace reproduces the run byte-for-byte, times and
 // all, with no real clock consulted.
-const CLOCK_PROGRAM: &str = r"
-import Time (..)
-
-fn body() =
-  let a = wall_clock()
-  let b = mono_clock()
-  println(format_rfc3339(a))
-  println(show_int(instant_nanos(b)))
-
-fn main() =
-  run_clock_real(body)
-";
+const CLOCK_PROGRAM: &str =
+    include_str!("../fixtures/programs/unformatted/time_json/clock_program.pr");
 
 #[test]
 fn time_reads_replay_byte_for_byte() {

@@ -1,0 +1,3 @@
+fn plus_one(o : Option(Int)) : Int =
+  let Some(x) = o else 0
+  x + 1

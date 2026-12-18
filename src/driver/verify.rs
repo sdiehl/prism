@@ -1,13 +1,4 @@
-//! Correctness checks and attestation: the driver's judgments about a program
-//! beyond "it compiles".
-//!
-//! Two kinds of check live here. The usage/allocation/replayability gates
-//! (`fip_check`, `replayable_check`, `reconcile_effects`) run on every
-//! check/build/interpret through the shared front end, rejecting a program whose
-//! annotations its compiled form cannot honor. Attestation (`attest_on`) is the
-//! diverse-double-compilation gate: it runs a program through two independent
-//! backends and confirms their output is byte-identical, named by the shared
-//! content hash and cross-checked against any signed package index.
+//! Check source claims against Core and compare native execution with the interpreter.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -29,59 +20,20 @@ use crate::syntax::ast::{Core as CorePhase, Fip, Program};
 use crate::types::coeffect::CoeffectFact;
 use crate::types::{Checked, Effects};
 
-#[cfg(feature = "native")]
-use std::fmt::Write as _;
-#[cfg(feature = "native")]
-use std::fs;
-#[cfg(feature = "native")]
-use std::path::Path;
 #[cfg(feature = "mlir")]
 use std::process::Command;
+#[cfg(feature = "native")]
+use std::{fs, path::Path};
 
 #[cfg(feature = "native")]
-use crate::pkg::transport::{DiskTransport, Transport};
-#[cfg(feature = "native")]
-use crate::pkg::trust::{parse_index, private_temp_dir, verify_signature, Verdict};
-#[cfg(feature = "native")]
-use crate::resolve::Root;
-#[cfg(feature = "native")]
-use crate::store::cert::{emit, parity_cert, BACKEND_LLVM, CLAIM_PARITY_PASSED_NAME};
-#[cfg(feature = "native")]
-use crate::store::disk::{self as store};
+use crate::{core::Digest, resolve::Root};
 
 #[cfg(feature = "mlir")]
 use super::build_mlir_on;
 #[cfg(feature = "native")]
-use super::execution::interp_transcript;
-#[cfg(feature = "native")]
-use super::native::run_native;
-#[cfg(feature = "native")]
-use super::{build_on, namespace_identity, Config};
-
-// The signed-index cross-check line for a root, or empty when no store, index, or
-// matching pointer is present. Read-only against the package index.
-#[cfg(feature = "native")]
-fn attest_index_line(root: &str, cfg: &Config) -> String {
-    let store_root = store::resolve_store_path(cfg.flags().store_path.as_deref());
-    let Ok(dst) = DiskTransport::open(&store_root) else {
-        return String::new();
-    };
-    let Ok(Some(artifact)) = dst.index_artifact() else {
-        return String::new();
-    };
-    let rows = parse_index(&artifact.body);
-    let Some(row) = rows.iter().find(|r| r.root.as_str() == root) else {
-        return String::new();
-    };
-    let sig = match verify_signature(&artifact, cfg.flags()) {
-        Verdict::Valid { identity: Some(id) } => format!("valid ({id})"),
-        Verdict::Valid { identity: None } => "valid".to_string(),
-        Verdict::Unsigned => "unsigned (dev mode)".to_string(),
-        Verdict::Invalid(m) => format!("INVALID: {m}"),
-        Verdict::Unavailable(m) => format!("unverifiable: {m}"),
-    };
-    format!("  index: {}@{} signature {sig}\n", row.name, row.tag)
-}
+use super::{
+    build_on, execution::interp_transcript, namespace_identity, native::run_native, Config,
+};
 
 // The second, independent backend for attestation: MLIR native when the feature
 // and toolchain are present, otherwise the interpreter as the second oracle with
@@ -125,33 +77,26 @@ fn attest_second(
     ))
 }
 
-/// Diverse double compilation: compile and run `src` through two independent
-/// backends and confirm their output is byte-identical, attested by the shared
-/// content hash (the whole-program namespace root).
-///
-/// This is Thompson's "Trusting Trust" defeated by construction and Wheeler's
-/// diverse double compilation, made a standing check rather than a heroic
-/// one-off: the same source, compiled two independent ways, must observably agree
-/// to the byte, and the content hash names the identity both compiled. When the
-/// MLIR toolchain is present the two backends are LLVM and MLIR; otherwise the
-/// interpreter is the independent second oracle and the limitation is printed. If
-/// a signed-index pointer exists for the root, its name, tag, and signature
-/// verdict are cross-checked and reported.
-///
-/// # Errors
-/// A front-end error, a codegen or link failure, or a divergence between the
-/// backends (the attestation's whole point is that this never happens).
 #[cfg(feature = "native")]
-pub fn attest_on(src: &str, roots: &[Root], cfg: &Config) -> Result<String, Error> {
-    let identity = namespace_identity(src, roots)?;
-    let root = identity.root;
-    let interp = interp_transcript(src, roots, cfg)?;
+#[derive(Debug)]
+pub struct BackendAgreement {
+    pub root: Digest,
+    pub second_name: &'static str,
+    pub limitation: Option<String>,
+}
 
-    // Stage the compiled binaries in a freshly created private directory rather
-    // than at a predictable shared-temp path: a fixed `temp_dir()/name` an
-    // attacker can guess is a symlink-follow / name-prediction race on a binary
-    // about to be executed.
-    let tmp = private_temp_dir("attest")?;
+/// Compare LLVM, the interpreter and (when available) MLIR in a private scratch directory.
+/// # Errors
+/// Returns compilation, execution or backend disagreement errors.
+#[cfg(feature = "native")]
+pub fn compare_backends(
+    src: &str,
+    roots: &[Root],
+    cfg: &Config,
+    tmp: &Path,
+) -> Result<BackendAgreement, Error> {
+    let root = namespace_identity(src, roots)?.root;
+    let interp = interp_transcript(src, roots, cfg)?;
     let stem = format!("prism_attest_{}", std::process::id());
     let llvm_bin = tmp.join(format!("{stem}_llvm"));
     build_on(src, roots, &llvm_bin, cfg)?;
@@ -159,11 +104,7 @@ pub fn attest_on(src: &str, roots: &[Root], cfg: &Config) -> Result<String, Erro
     let _ = fs::remove_file(&llvm_bin);
 
     let (second_name, second_out, limitation) =
-        attest_second(src, roots, cfg, &tmp, &stem, &interp)?;
-    // The staged binaries were removed as they ran, so this clears the now-empty
-    // private directory itself.
-    let _ = fs::remove_dir_all(&tmp);
-
+        attest_second(src, roots, cfg, tmp, &stem, &interp)?;
     // The two backends must agree byte for byte; the interpreter oracle backstops
     // both, so a three-way agreement is what the green line asserts.
     if llvm_out != second_out || llvm_out != interp {
@@ -173,41 +114,11 @@ pub fn attest_on(src: &str, roots: &[Root], cfg: &Config) -> Result<String, Erro
         )));
     }
 
-    let mut out = format!("attested: {root} identical across LLVM, {second_name}\n");
-    if let Some(l) = limitation {
-        let _ = writeln!(out, "  note: {l}");
-    }
-    out.push_str(&attest_index_line(&root, cfg));
-    out.push_str(&attest_cert_line(&root, second_name, cfg));
-    Ok(out)
-}
-
-// Emit (or find) the parity certificate for a successfully attested root, and
-// report which. Never required for correctness: a store that cannot be opened or written
-// simply yields no line, so a certificate failure never fails the attestation the
-// byte-identity check already established.
-#[cfg(feature = "native")]
-fn attest_cert_line(root: &crate::core::Digest, second_name: &str, cfg: &Config) -> String {
-    let store_root = store::resolve_store_path(cfg.flags().store_path.as_deref());
-    let Ok(store) = store::Store::open_or_create(&store_root) else {
-        return String::new();
-    };
-    let cert = parity_cert(root, (BACKEND_LLVM, second_name));
-    match emit(&store, &cert) {
-        Ok(store::Written::New) => {
-            format!(
-                "  cert: emitted {CLAIM_PARITY_PASSED_NAME}@{}\n",
-                cert.scheme
-            )
-        }
-        Ok(store::Written::Hit) => {
-            format!(
-                "  cert: reused existing {CLAIM_PARITY_PASSED_NAME}@{}\n",
-                cert.scheme
-            )
-        }
-        Err(_) => String::new(),
-    }
+    Ok(BackendAgreement {
+        root,
+        second_name,
+        limitation,
+    })
 }
 
 // Cross-check the two effect engines as a real assertion (not a debug_assert):

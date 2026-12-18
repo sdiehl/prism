@@ -21,8 +21,8 @@ Append one item of type `w` to the accumulated log.
 
 ### `run_writer`
 
-```prism,sig,h-2e1bbae915f4aece2ac6aae43b0955d8c140b6353e2eb1b65d3426c36d5dbd2a
-run_writer : forall e0 a b. (() -> a ! {Control.Writer.Writer(b), Var@log@4, e0}) -> (a, List(b)) ! {e0}
+```prism,sig,h-dd1aab0c42e2f9df9fbc9756dec6706650dc9c8961c0c595156f26f0aad91fb3
+run_writer : forall e0 a b. (() -> a ! {Control.Writer.Writer(b), Var@log@17, e0}) -> (a, List(b)) ! {e0}
 ```
 
 Run `action`, collecting every `tell` into a log, and return the computation's result paired with that log in emission order.
@@ -37,32 +37,32 @@ run_writer(\() -> tells(["started", "finished"]))
 
 ### `eval_writer`
 
-```prism,sig,h-c241e52ec7e29daeb743b629c00d8f3103c8893e86740f0d024a2ee0978021cd
-eval_writer : forall e0 a b. (() -> a ! {Control.Writer.Writer(b), Var@log@4, e0}) -> a ! {e0}
+```prism,sig,h-997f9139bbb5ade6b32c28b22cd147c66b5575df9fb3f4eb2620f5db128c03be
+eval_writer : forall e0 a b. (() -> a ! {Control.Writer.Writer(b), Var@log@17, e0}) -> a ! {e0}
 ```
 
 Run `action` and keep only its result, discarding the log.
 
 ### `exec_writer`
 
-```prism,sig,h-08ca06f3e8ab840c9e4c1cb9f525f28fb03b631a31daadd986e3af71f987e21e
-exec_writer : forall e0 a b. (() -> a ! {Control.Writer.Writer(b), Var@log@4, e0}) -> List(b) ! {e0}
+```prism,sig,h-ce42e57b661656b22df411b8291f2fa85dec09c0190f0b49b904466662cf75ed
+exec_writer : forall e0 a b. (() -> a ! {Control.Writer.Writer(b), Var@log@17, e0}) -> List(b) ! {e0}
 ```
 
 Run `action` and keep only the log, discarding the result.
 
 ### `listen`
 
-```prism,sig,h-4990cce864c81bdf3e616f490b1de3988a715ef6badfabf6aabf76661b0324d4
-listen : forall e0 a b. (() -> a ! {Control.Writer.Writer(b), Control.Writer.Writer(b), Var@log@4, e0}) -> (a, List(b)) ! {Control.Writer.Writer(b), e0}
+```prism,sig,h-29e26763f4d12456d359b720661a314e614f0f8e7c02ab6d3b8350c4ae462ef3
+listen : forall e0 a b. (() -> a ! {Control.Writer.Writer(b), Control.Writer.Writer(b), Var@log@17, e0}) -> (a, List(b)) ! {Control.Writer.Writer(b), e0}
 ```
 
 Run `action`, re-emit its log unchanged, and return the result paired with that log, so an outer writer both observes and keeps the inner output.
 
 ### `censor`
 
-```prism,sig,h-04cdf6df351efca7adf3f67ec7e3a9a06c205ed7105d06e2362eb61cdecbf37c
-censor : forall e0 a b. ((List(a)) -> List(a), () -> b ! {Control.Writer.Writer(a), Control.Writer.Writer(a), Var@log@4, e0}) -> b ! {Control.Writer.Writer(a), e0}
+```prism,sig,h-c100ac7f5ccd4df069cd9eb47f966e067f582cf4f911dd91e73a2bcd124665ab
+censor : forall e0 a b. ((List(a)) -> List(a), () -> b ! {Control.Writer.Writer(a), Control.Writer.Writer(a), Var@log@17, e0}) -> b ! {Control.Writer.Writer(a), e0}
 ```
 
 Run `action`, rewrite its whole log with `f`, and re-emit the rewritten log, returning the result. The rewrite sees the log in emission order.

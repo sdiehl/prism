@@ -21,6 +21,14 @@ The deterministic core gives programs a stable identity: a definition is named b
 
 This specification proceeds in dependency order: notation, lexical structure, grammar, types, then the constructs the grammar describes.
 
+### 1.1 Limits of determinism {#limits-of-determinism}
+
+Every observable behavior is a pure function of the source and the pinned input trace. Host failures fall outside this guarantee. They include out-of-memory failure, process termination by the host, stack exhaustion, a full disk and external timeouts.
+
+The compiler must still preserve stack safety. If one lowering runs within the available stack, switching [tiers](https://github.com/sdiehl/prism/blob/main/tests/native/tier_cross.rs) or optimization levels must not cause stack exhaustion.
+
+The interpreter cannot predict native resource use. Use [bounded-stack tests and native counters](https://github.com/sdiehl/prism/blob/main/tests/native/perf_gate.rs) for allocations (`PRISM_ALLOC_STATS`), reference counts (`PRISM_RC_STATS`) and reuse (`PRISM_REUSE_STATS`). [`PRISM_CHECK_LEAKS`](https://github.com/sdiehl/prism/blob/main/tests/support/mod.rs#L1456) reports live cells at exit. See the [threat model](compiler.md#threat-model) for execution boundaries.
+
 ## 2. Notation {#notation}
 
 Grammar is given in the following **EBNF**. A **terminal** is a literal token written in double quotes; a **nonterminal** is a lower-case name. The character classes are the ASCII letters (`letter`), the two cases (`lower`, `upper`), the decimal digits (`digit`), any printable character (`graphic`), and any character other than `"`, `\`, or a newline (`strchar`). These are primitives, not grammar nonterminals.
@@ -1790,6 +1798,8 @@ A reuse token can be empty when its input cell is shared, so the certificate cha
 
 Boxed scalar literals count as allocations. Arithmetic on arbitrary-precision `Int` may allocate after overflow, and fixed-width and floating-point results can require fresh boxes. A runtime operation without a proven bound cannot satisfy `noalloc` or a finite `fip(n)`/`fbip(n)` budget, even if a particular input happens not to allocate.
 
+For example, `tbuf_set(b, i, v)` can copy a shared buffer. Even if the function uses `b` once, its caller may hold another reference. Both `@ noalloc` and `fip` reject this write to a buffer parameter. A function that simply returns the buffer can satisfy both claims. This distinction matters because an `@ noalloc` caller can rely on a `fip` callee's allocation guarantee.
+
 A body that allocates is rejected with the first witness sites named in evaluation order (E6076):
 
 ```prism,compile_fail
@@ -2079,9 +2089,43 @@ An `Int` exponent may be negative: `a ^ b` with `b < 0` is defined as `1 / a ^ (
 
 ### 10.6 Indexing {#indexing}
 
-`a[i]` reads, `a[i] := v` writes, and `a[i] += e` updates an indexed container. The form is dispatched on the receiver's type (not a class, so no inference change): `Array` is indexed by `Int`, `HashMap` by `String`, `String` by `Int` (yielding the byte), `List` by `Int`, and `Tensor` by a `List(Int)` of per-axis indices (yielding a `Float`). `Array`, `HashMap`, `List`, and `Tensor` are writable; `String` is read-only. `Array` and `HashMap` rewrite the cell in place (FBIP); a `List` write is the functional `list_set`, rebuilding the spine, and a `Tensor` write delegates to `tensor_set`.
+`a[i]` reads an element, `a[i] := v` replaces it, and `a[i] += e` reads, adds and writes back. The receiver's type selects the operation.
 
-A read is **failable**: a missing index or key performs the `Fail` effect ([errors and failure](#errors-and-failure)), so `a[i]` has type `Elem ! {Fail}` and the partiality surfaces in the row rather than in an `Option` wrapper. It therefore composes with `??`, `?.`, `default`, and the rest of the failure axis: `a[i] ?? d` supplies a default, and the counter idiom is `m[k] := (m[k] ?? 0) + 1`, honest that an absent key starts at zero. A plain write `a[i] := v` is total; `a[i] += e` reads first, so it is `! {Fail}`. Writes rebind the underlying `var` and rewrite the cell in place when it is uniquely owned (FBIP, [declarations and programs](#declarations-and-programs)); nested `grid[i][j] := v` composes the same way. `a[i] := v` requires `a` to be an assignable `var`.
+| Receiver              | Index                            | Element      | Writable |
+| --------------------- | -------------------------------- | ------------ | -------- |
+| `Array(a)`, `List(a)` | `Int`                            | `a`          | Yes      |
+| `HashMap(a)`          | `String`                         | `a`          | Yes      |
+| `String`              | `Int`                            | `Int` (byte) | No       |
+| `FloatBuf`            | `Int`                            | `Float`      | Yes      |
+| `IntBuf`              | `Int`                            | `I64`        | Yes      |
+| `Data.Matrix.Matrix`  | two `Int` coordinates, row first | `Float`      | Yes      |
+| `Data.Tensor.Tensor`  | one `Int` per axis               | `Float`      | Yes      |
+
+A read has type `Elem ! {Fail}`. An absent key or out-of-bounds index performs [`Fail`](#errors-and-failure), so `a[i] ?? d` supplies a default. A write rebinds an assignable `var`. A plain write adds no effect of its own. Compound assignment includes the read, so it can fail. For example, `m[i, j] -= x` expands to `m[i, j] := m[i, j] - x`. An index expression occurs twice in this expansion. Bind it to a `let` first to evaluate it once.
+
+Buffer and matrix indices start at zero. `b[i]` calls `at_float_buf` or `at_int_buf`, and `b[i] := v` rebinds `b` to the result of `put_float_buf` or `put_int_buf`. An out-of-range plain write leaves the buffer or matrix unchanged. The lower-level `tbuf_get`, `tbuf_set`, `ibuf_get` and `ibuf_set` require an in-range index.
+
+For a matrix, `m[i, j]` calls `entry(m, i, j)` and `m[i, j] := x` means `m := put_entry(m, i, j, x)`. Row and column are checked separately. In a matrix with three columns, `m[0, 3]` fails even when row 1 exists. The equivalent list key `m[indices]` uses `at_matrix` or `matrix_set` and requires exactly two entries. A wrong-length key behaves like an out-of-bounds index. Nested `grid[i][j]` instead indexes the result of the first read.
+
+```prism
+import Data.Matrix (..)
+
+fn main() =
+  var weights := tbuf_new(2, 1.0)
+  weights[1] += 0.5
+  var order := ibuf_new(2, to_i64(0))
+  order[0] := to_i64(1)
+  var m := zeros(2, 3)
+  m[0, 2] := 4.0
+  let original = m
+  m[0, 2] -= weights[1]
+  println(original[0, 2])
+  println(m[0, 2])
+  println(int_of_i64(order[0]))
+  println(m[0, 3] ?? -1.0)
+```
+
+This prints `4`, `2.5`, `1` and `-1` on successive lines. The earlier binding still sees `4`. A uniquely owned buffer can be updated in place, while a shared buffer is copied on write. Arrays and hash maps also support in-place reuse. A list write rebuilds the spine with `list_set`, and a tensor write delegates to `tensor_set`.
 
 ### 10.7 Typed Buffers and Tensors {#buffers-and-tensors}
 

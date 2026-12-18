@@ -1,0 +1,2 @@
+fn upd(b : FloatBuf, i : Int, v : Float) : FloatBuf @ noalloc =
+  tbuf_set(b, i, v)

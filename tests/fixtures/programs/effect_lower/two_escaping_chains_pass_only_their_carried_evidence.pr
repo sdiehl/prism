@@ -1,0 +1,27 @@
+effect E1
+  emit1(Int) : Unit
+
+effect E2
+  emit2(Int) : Unit
+
+fn p1() = \(_u) -> emit1(1)
+
+fn p2() = \(_u) -> emit2(2)
+
+fn run1(source : (Unit) -> Unit ! {E1}) =
+  let f =
+    handle source(()) with
+      emit1(x) resume k => \(acc) -> k(())(acc + x)
+      return _r => \(acc) -> acc
+  f(0)
+
+fn run2(source : (Unit) -> Unit ! {E2}) =
+  let g =
+    handle source(()) with
+      emit2(x) resume k => \(acc) -> k(())(acc + x)
+      return _r => \(acc) -> acc
+  g(0)
+
+fn main() =
+  println(run1(p1()))
+  println(run2(p2()))

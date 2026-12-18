@@ -565,17 +565,42 @@ b2:                                               ; preds = %entry
   %t11 = getelementptr inbounds i8, ptr %t8, i64 24
   store i64 %t4, ptr %t11, align 8
   %t12 = ptrtoint ptr %t8 to i64
-  %t14 = call ptr @prism_reuse_alloc(i64 %t6, i64 1)
-  %t15 = getelementptr inbounds i8, ptr %t14, i64 8
-  store i64 0, ptr %t15, align 8
-  %t17 = getelementptr inbounds i8, ptr %t14, i64 24
-  store i64 %t12, ptr %t17, align 8
-  %t18 = ptrtoint ptr %t14 to i64
-  ret i64 %t18
+  %t15 = icmp ne i64 %t6, 0
+  br i1 %t15, label %b3, label %b4
 
 b1:                                               ; preds = %entry
   call void @prism_match_error()
   unreachable
+
+b3:                                               ; preds = %b2
+  %t16 = inttoptr i64 %t6 to ptr
+  %t17 = getelementptr inbounds i8, ptr %t16, i64 16
+  %t18 = load i64, ptr %t17, align 8
+  %t19 = icmp eq i64 %t18, 1
+  br i1 %t19, label %b6, label %b5
+
+b4:                                               ; preds = %b2
+  %t22 = call ptr @prism_alloc(i64 1)
+  %t23 = ptrtoint ptr %t22 to i64
+  br label %b7
+
+b6:                                               ; preds = %b3
+  br label %b7
+
+b5:                                               ; preds = %b3
+  %t20 = call ptr @prism_reuse_alloc(i64 %t6, i64 1)
+  %t21 = ptrtoint ptr %t20 to i64
+  br label %b7
+
+b7:                                               ; preds = %b4, %b5, %b6
+  %t24 = phi i64 [ %t6, %b6 ], [ %t21, %b5 ], [ %t23, %b4 ]
+  %t25 = inttoptr i64 %t24 to ptr
+  %t26 = getelementptr inbounds i8, ptr %t25, i64 8
+  store i64 0, ptr %t26, align 8
+  %t28 = getelementptr inbounds i8, ptr %t25, i64 24
+  store i64 %t12, ptr %t28, align 8
+  %t29 = ptrtoint ptr %t25 to i64
+  ret i64 %t29
 }
 
 ; Function Attrs: nounwind

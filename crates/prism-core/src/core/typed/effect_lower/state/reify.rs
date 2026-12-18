@@ -2110,7 +2110,12 @@ fn driver(
             return reifier.refuse("a clause for an operation without an id");
         };
         let mut handled = clause_body(arm, nested || reifying, &clause_row, &answered, reifier)?;
-        if let Some(pending) = &pending {
+        // A local operation returns a state transformer that resumes when
+        // applied. Draining here would also run its cleanup on that return.
+        if let Some(pending) = pending
+            .as_ref()
+            .filter(|_| !names::is_var_op(arm.name().as_str()))
+        {
             handled = pending.wrap(&mut reifier.exits_at(&clause_row), handled)?;
         }
         if cells_resume.is_some() {

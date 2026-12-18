@@ -25,7 +25,9 @@ use std::time::Duration;
 use crate::error::TypeError;
 use crate::store::disk::Store;
 use crate::syntax::ast::Program;
-use crate::verify::certificate::{CertObligation, CertTrust, Completeness, SmtCertificate};
+use crate::verify::certificate::{
+    CertObligation, CertTrust, ClosureStatus, Completeness, SmtCertificate,
+};
 use crate::verify::logic::Obligation;
 use crate::verify::query::SmtQuery;
 use crate::verify::ranking::{self, RankObligation, RankStatus};
@@ -35,14 +37,15 @@ use crate::verify::store as verify_store;
 use crate::verify::vc::{self, VcStatus};
 
 /// How the verifier consults solvers.
-pub(crate) struct VerifyOptions {
+#[derive(Debug)]
+pub struct VerifyOptions {
     /// Solver executables in pinned order. Without `require_agreement`, only the
     /// first is consulted; with it, every one must agree.
-    pub(crate) solvers: Vec<String>,
+    pub solvers: Vec<String>,
     /// Every selected solver must report `unsat`; any split fails closed.
-    pub(crate) require_agreement: bool,
+    pub require_agreement: bool,
     /// The per-discharge wall-clock budget, or the adapter default when `None`.
-    pub(crate) timeout: Option<Duration>,
+    pub timeout: Option<Duration>,
 }
 
 impl VerifyOptions {
@@ -58,6 +61,7 @@ impl VerifyOptions {
 }
 
 /// The partial-correctness verdict for one contracted function.
+#[derive(Debug)]
 pub(crate) enum Verdict {
     /// Every obligation returned `unsat` (solver-oracle). Carries the count.
     Verified(usize),
@@ -83,6 +87,7 @@ impl Verdict {
 }
 
 /// The termination verdict for one `total fn` with a `decreases` measure.
+#[derive(Debug)]
 pub(crate) enum TermVerdict {
     /// Every ranking obligation returned `unsat` (solver-oracle). Carries the count.
     Verified(usize),
@@ -110,13 +115,15 @@ impl TermVerdict {
 
 /// One contracted function's verdict and, when the store minted one, its
 /// certificate digest.
+#[derive(Debug)]
 struct FunctionReport {
     name: String,
     verdict: Verdict,
     certificate: Option<String>,
 }
 
-pub(crate) struct VerifyReport {
+#[derive(Debug)]
+pub struct VerifyReport {
     solvers: Vec<String>,
     require_agreement: bool,
     functions: Vec<FunctionReport>,
@@ -137,7 +144,7 @@ pub(crate) fn run(prog: &Program, solver_exe: &str) -> Result<VerifyReport, Type
 ///
 /// # Errors
 /// A malformed logical declaration or contract (a source error).
-pub(crate) fn run_with(
+pub fn run_with(
     prog: &Program,
     opts: &VerifyOptions,
     store: Option<&Store>,
@@ -248,7 +255,18 @@ fn discharge_function(
             ObVerdict::Undecided => return (Verdict::Unknown(i), None),
         }
     }
-    let certificate = store.and_then(|s| mint_certificate(s, subject, &results).ok());
+    let certificate = match store
+        .map(|s| mint_certificate(s, subject, &results))
+        .transpose()
+    {
+        Ok(digest) => digest,
+        Err(error) => {
+            return (
+                Verdict::Pending(format!("certificate unavailable: {error}")),
+                None,
+            )
+        }
+    };
     (Verdict::Verified(obligations.len()), certificate)
 }
 
@@ -368,7 +386,12 @@ fn mint_certificate(store: &Store, subject: &str, results: &[ObResult]) -> io::R
         completeness: Completeness::Complete,
         trust: CertTrust::SolverOracle,
     };
-    verify_store::put_certificate(store, &cert)
+    match verify_store::verify_closure(store, &cert) {
+        ClosureStatus::Verified => verify_store::put_certificate(store, &cert),
+        ClosureStatus::FailedClosed(reason) | ClosureStatus::Incomplete(reason) => {
+            Err(io::Error::other(reason))
+        }
+    }
 }
 
 impl VerifyReport {
@@ -376,7 +399,8 @@ impl VerifyReport {
     /// discharged (`unsat`-proved). Pending is unproven and does not clear, so a CI
     /// check keyed on exit 0 never passes a contract that proved nothing; the
     /// pending items are still named in [`Self::render`] for the human reader.
-    pub(crate) fn all_clear(&self) -> bool {
+    #[must_use]
+    pub fn all_clear(&self) -> bool {
         self.functions.iter().all(|f| f.verdict.is_clear())
             && self.terminations.iter().all(|(_, v)| v.is_clear())
     }
@@ -393,7 +417,8 @@ impl VerifyReport {
     /// A one-line failure summary for the command's exit path. Counts every item
     /// that did not clear the gate, so a pending (unproven) item is reported as not
     /// verified, matching the honest exit code.
-    pub(crate) fn summary(&self) -> String {
+    #[must_use]
+    pub fn summary(&self) -> String {
         let contracts = self
             .functions
             .iter()
@@ -418,7 +443,8 @@ impl VerifyReport {
     /// correctness and termination are separate sections, with a derived
     /// total-correctness note for the functions whose contract and ranking both
     /// close.
-    pub(crate) fn render(&self) -> String {
+    #[must_use]
+    pub fn render(&self) -> String {
         let agreement = if self.require_agreement {
             " (agreement required)"
         } else {

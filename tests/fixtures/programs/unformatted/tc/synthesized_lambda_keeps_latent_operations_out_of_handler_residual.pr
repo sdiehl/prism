@@ -1,0 +1,9 @@
+effect E
+  one() : Int
+  two() : Int
+
+fn make() : (() -> Int ! {E}) =
+  handle (\() -> two()) with partial {
+    one() resume k => k(1),
+    return f => f
+  }

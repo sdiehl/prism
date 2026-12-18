@@ -1,0 +1,9 @@
+effect E
+  one() : Int
+  two() : Int
+
+fn run() : Int ! {E} =
+  handle one() with partial {
+    one() resume k => two(),
+    return r => r
+  }

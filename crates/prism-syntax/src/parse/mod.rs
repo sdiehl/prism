@@ -378,7 +378,13 @@ mod keyword_tests {
     // problem instead.
     #[test]
     fn a_keyword_in_a_binding_position_names_itself() {
-        let err = parse("fn main() =\n  let stable = 1\n  stable\n").unwrap_err();
+        let err = parse(
+            r"fn main() =
+  let stable = 1
+  stable
+",
+        )
+        .unwrap_err();
         let msg = err.to_string();
         assert!(msg.contains("'stable' is a keyword"), "message was: {msg}");
         assert!(

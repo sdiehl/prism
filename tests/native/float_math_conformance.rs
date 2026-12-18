@@ -31,15 +31,16 @@
 )]
 
 use std::fmt::Write as _;
+use std::fs;
 use std::io::{Read, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use prism::codegen::rt::{write_libm_archive, write_runtime_for, RuntimeProfile};
 use prism::codegen::MAIN_SYMBOL;
 use prism::eval::owned_math as m;
 
-use crate::support::{cc, have};
+use crate::support::{cc, check_native_parity, have, require_cc, temp_bin};
 
 // The op table, shared by the C shim's switch and the Rust reference below. Order
 // is the wire tag; keep the two in lockstep.
@@ -314,4 +315,39 @@ fn native_float_math_matches_interpreter() {
         recs.len(),
         first.unwrap_or_default()
     );
+}
+
+// Use the gallery program directly so the interactive example exercises
+// the same pivot swaps and packed updates as the native conformance test.
+// Shortest-round-trip printing preserves signed zero and all finite bits.
+#[test]
+fn lu_factors_match_on_hard_inputs() {
+    require_cc();
+    let (defs, _) = include_str!("../../examples/lu.pr")
+        .split_once("fn main()")
+        .unwrap();
+    let mut program = format!(
+        "{defs}{}",
+        include_str!("../fixtures/programs/unformatted/float_math_conformance/lu_driver.pr")
+    );
+    for bits in hard_cases() {
+        writeln!(
+            program,
+            "  factor(parse_float(\"{:?}\"))",
+            f64::from_bits(bits)
+        )
+        .unwrap();
+    }
+    let path = temp_bin("lu", "hard_inputs").with_extension("pr");
+    fs::write(&path, program).unwrap();
+    let result = check_native_parity(&path, "lu-hard", |full, bin| {
+        prism::build_on(
+            full,
+            &prism::default_roots(Path::new(".")),
+            bin,
+            &crate::configured(prism::OptLevel::O2, true),
+        )
+    });
+    fs::remove_file(path).unwrap();
+    result.unwrap();
 }

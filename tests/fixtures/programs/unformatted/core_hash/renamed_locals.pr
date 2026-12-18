@@ -1,0 +1,4 @@
+fn k(n) =
+  let y = n + 1
+  y * y
+fn main() = println(k(3))

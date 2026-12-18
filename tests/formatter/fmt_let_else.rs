@@ -15,9 +15,18 @@ use prism::DumpPhase;
 
 use super::assert_format_semantics;
 
-const INLINE: &str = "fn f(o : Option(Int)) : Int =\n  let Some(x) = o else 0\n  x + 1\n";
+const INLINE: &str = r"fn f(o : Option(Int)) : Int =
+  let Some(x) = o else 0
+  x + 1
+";
 
-const OFFSIDE: &str = "fn f(o : Option(Int)) : Int =\n  let Some(x) = o\n  else\n    let d = 100\n    d * 2\n  x + 1\n";
+const OFFSIDE: &str = r"fn f(o : Option(Int)) : Int =
+  let Some(x) = o
+  else
+    let d = 100
+    d * 2
+  x + 1
+";
 
 // A short fallback stays on the binding's line whichever way it was written.
 #[test]
@@ -28,7 +37,12 @@ fn short_fallback_stays_inline() {
 #[test]
 fn offside_short_fallback_collapses() {
     assert_format_semantics(
-        "fn f(o : Option(Int)) : Int =\n  let Some(x) = o\n  else\n    0\n  x + 1\n",
+        r"fn f(o : Option(Int)) : Int =
+  let Some(x) = o
+  else
+    0
+  x + 1
+",
         INLINE,
     );
 }
@@ -43,7 +57,12 @@ fn block_fallback_lays_out_offside() {
 #[test]
 fn trailing_else_block_is_reseated() {
     assert_format_semantics(
-        "fn f(o : Option(Int)) : Int =\n  let Some(x) = o else\n    let d = 100\n    d * 2\n  x + 1\n",
+        r"fn f(o : Option(Int)) : Int =
+  let Some(x) = o else
+    let d = 100
+    d * 2
+  x + 1
+",
         OFFSIDE,
     );
 }
@@ -53,7 +72,13 @@ fn trailing_else_block_is_reseated() {
 // comment keeps the fallback offside rather than relocating the comment.
 #[test]
 fn a_comment_in_the_fallback_keeps_it_offside() {
-    let src = "fn f(o : Option(Int)) : Int =\n  let Some(x) = o\n  else\n    -- the pattern did not match\n    0\n  x + 1\n";
+    let src = r"fn f(o : Option(Int)) : Int =
+  let Some(x) = o
+  else
+    -- the pattern did not match
+    0
+  x + 1
+";
     assert_format_semantics(src, src);
 }
 

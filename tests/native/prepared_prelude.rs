@@ -18,7 +18,7 @@ const CORPUS_SLICE: &[&str] = &[
     "tests/cases/run/wire_laws.pr",
 ];
 
-const HELLO: &str = "fn main() = println(\"hello\")\n";
+const HELLO: &str = include_str!("../fixtures/programs/shared/print_hello.pr");
 
 const STALE_TABLE: &str =
     "the committed prepared prelude is stale for this tree; run `just prelude`";

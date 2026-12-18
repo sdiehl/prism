@@ -32,14 +32,34 @@ impl Fmt<'_> {
                 s
             }
         };
+        // These declarations have no member-level trivia slots. Preserve
+        // their source when reflow would discard an interior comment.
+        let declaration = |start, end, formatted| {
+            if self.has_comments(start, end) {
+                self.source[start..end].trim_end().to_owned()
+            } else {
+                formatted
+            }
+        };
         for i in &prog.imports {
             items.push((i.span.start, i.span.end, fmt_import(i)));
         }
         for d in &prog.types {
-            items.push((d.span.start, d.span.end, pubd(&d.name, fmt_data(d))));
+            items.push((
+                d.span.start,
+                d.span.end,
+                pubd(&d.name, declaration(d.span.start, d.span.end, fmt_data(d))),
+            ));
         }
         for e in &prog.effects {
-            items.push((e.span.start, e.span.end, pubd(&e.name, fmt_effect(e))));
+            items.push((
+                e.span.start,
+                e.span.end,
+                pubd(
+                    &e.name,
+                    declaration(e.span.start, e.span.end, fmt_effect(e)),
+                ),
+            ));
         }
         for e in &prog.errors {
             let line = if e.params.is_empty() {
@@ -64,10 +84,18 @@ impl Fmt<'_> {
             items.push((s.span.start, s.span.end, pubd(&s.name, line)));
         }
         for c in &prog.classes {
-            items.push((c.span.start, c.span.end, pubd(&c.name, fmt_class(c))));
+            items.push((
+                c.span.start,
+                c.span.end,
+                pubd(&c.name, declaration(c.span.start, c.span.end, fmt_class(c))),
+            ));
         }
         for sd in &prog.stable {
-            items.push((sd.span.start, sd.span.end, self.fmt_stable(sd)));
+            items.push((
+                sd.span.start,
+                sd.span.end,
+                pubd(&sd.name, self.fmt_stable(sd)),
+            ));
         }
         for i in &prog.instances {
             items.push((i.span.start, i.span.end, self.fmt_instance(i)));

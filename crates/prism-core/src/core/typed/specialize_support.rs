@@ -16,11 +16,9 @@ use super::verify::{
 };
 use super::{
     CompSig, CoreFnSig, CoreInstantiation, CoreQuantifier, CoreType, TypedBinder, TypedComp,
-    TypedCompKind, TypedForward, TypedHandleOp, TypedHandler, TypedPattern, TypedValue,
-    TypedValueKind,
+    TypedCompKind, TypedForward, TypedValue, TypedValueKind,
 };
 
-use super::traverse::pattern_binders;
 pub(crate) use super::traverse::Rewrite;
 
 /// Substitute any supplied prefix of a quantifier list through every typed-Core
@@ -175,237 +173,41 @@ struct TermContext {
     renames: BTreeMap<Sym, Sym>,
 }
 
-impl TermSubstitution<'_> {
-    fn enter(
+impl Rewrite for TermSubstitution<'_> {
+    type Ctx = TermContext;
+
+    fn scope_context<'a>(
         &mut self,
-        substitution: &TermContext,
-        bound: &[(Sym, CoreType)],
-    ) -> (BTreeMap<Sym, Sym>, TermContext) {
-        let mut next = substitution.clone();
-        for (binder, _) in bound {
+        cx: &TermContext,
+        binders: impl Iterator<Item = &'a TypedBinder>,
+    ) -> Option<TermContext> {
+        let bound: Vec<_> = binders.map(TypedBinder::name).collect();
+        let mut next = cx.clone();
+        for binder in &bound {
             next.values.remove(binder);
             next.renames.remove(binder);
         }
         let danger: BTreeSet<_> = next.values.values().flat_map(free_value_vars).collect();
-        let mut renames = BTreeMap::new();
-        for (binder, _) in bound {
-            if danger.contains(binder) {
-                let fresh = next_fresh(self.counter, self.prefix);
-                next.renames.insert(*binder, fresh);
-                renames.insert(*binder, fresh);
+        for binder in bound {
+            if danger.contains(&binder) {
+                next.renames
+                    .insert(binder, next_fresh(self.counter, self.prefix));
             }
         }
-        (renames, next)
+        Some(next)
     }
 
-    fn renamed_binder(binder: &TypedBinder, renames: &BTreeMap<Sym, Sym>) -> TypedBinder {
-        TypedBinder::new(
-            renames.get(&binder.name).copied().unwrap_or(binder.name),
-            binder.ty.clone(),
-        )
+    fn local_name(&mut self, name: Sym, cx: &Self::Ctx) -> Sym {
+        cx.renames.get(&name).copied().unwrap_or(name)
     }
 
-    fn enter_binders(
-        &mut self,
-        substitution: &TermContext,
-        binders: &[TypedBinder],
-    ) -> (Vec<TypedBinder>, TermContext) {
-        let binders_with_types: Vec<_> = binders
-            .iter()
-            .map(|binder| (binder.name, binder.ty.clone()))
-            .collect();
-        let (renames, next) = self.enter(substitution, &binders_with_types);
-        (
-            binders
-                .iter()
-                .map(|binder| Self::renamed_binder(binder, &renames))
-                .collect(),
-            next,
-        )
-    }
-
-    fn enter_pattern(
-        &mut self,
-        substitution: &TermContext,
-        pattern: &TypedPattern,
-    ) -> (TypedPattern, TermContext) {
-        let binders: Vec<_> = pattern_binders(pattern)
-            .map(|binder| (binder.name, binder.ty.clone()))
-            .collect();
-        let (renames, next) = self.enter(substitution, &binders);
-        let pattern = match pattern {
-            TypedPattern::Wild => TypedPattern::Wild,
-            TypedPattern::Var(binder) => TypedPattern::Var(Self::renamed_binder(binder, &renames)),
-            TypedPattern::Ctor {
-                name,
-                instantiation,
-                fields,
-            } => TypedPattern::Ctor {
-                name: *name,
-                instantiation: instantiation.clone(),
-                fields: fields
-                    .iter()
-                    .map(|binder| {
-                        binder
-                            .as_ref()
-                            .map(|binder| Self::renamed_binder(binder, &renames))
-                    })
-                    .collect(),
-            },
-            TypedPattern::Tuple(fields) => TypedPattern::Tuple(
-                fields
-                    .iter()
-                    .map(|binder| {
-                        binder
-                            .as_ref()
-                            .map(|binder| Self::renamed_binder(binder, &renames))
-                    })
-                    .collect(),
-            ),
-        };
-        (pattern, next)
-    }
-}
-
-impl Rewrite for TermSubstitution<'_> {
-    type Ctx = TermContext;
-
-    fn value(&mut self, value: &TypedValue, substitution: &Self::Ctx) -> TypedValue {
-        if let TypedValueKind::Var {
-            name,
-            instantiation,
-        } = &value.kind
-        {
-            if let Some(replacement) = substitution.values.get(name) {
+    fn value(&mut self, value: &TypedValue, cx: &Self::Ctx) -> TypedValue {
+        if let TypedValueKind::Var { name, .. } = &value.kind {
+            if let Some(replacement) = cx.values.get(name) {
                 return replacement.clone();
             }
-            if let Some(fresh) = substitution.renames.get(name) {
-                return TypedValue::new(
-                    value.ty.clone(),
-                    TypedValueKind::Var {
-                        name: *fresh,
-                        instantiation: instantiation.clone(),
-                    },
-                );
-            }
         }
-        self.descend_value(value, substitution)
-    }
-
-    fn comp(&mut self, comp: &TypedComp, substitution: &Self::Ctx) -> TypedComp {
-        match &comp.kind {
-            TypedCompKind::Bind(first, binder, rest) => {
-                let first = self.comp(first, substitution);
-                let (renames, next) = self.enter(substitution, &[(binder.name, binder.ty.clone())]);
-                TypedComp::new(
-                    comp.sig.clone(),
-                    TypedCompKind::Bind(
-                        Box::new(first),
-                        Self::renamed_binder(binder, &renames),
-                        Box::new(self.comp(rest, &next)),
-                    ),
-                )
-            }
-            TypedCompKind::Lam(params, body) => {
-                let (params, next) = self.enter_binders(substitution, params);
-                TypedComp::new(
-                    comp.sig.clone(),
-                    TypedCompKind::Lam(params, Box::new(self.comp(body, &next))),
-                )
-            }
-            TypedCompKind::Case(scrutinee, arms) => TypedComp::new(
-                comp.sig.clone(),
-                TypedCompKind::Case(
-                    self.value(scrutinee, substitution),
-                    arms.iter()
-                        .map(|(pattern, body)| {
-                            let (pattern, next) = self.enter_pattern(substitution, pattern);
-                            (pattern, self.comp(body, &next))
-                        })
-                        .collect(),
-                ),
-            ),
-            TypedCompKind::Handle {
-                body,
-                return_binder,
-                return_body,
-                finally_body,
-                ops,
-            } => {
-                let body = Box::new(self.comp(body, substitution));
-                let finally_body = finally_body
-                    .as_ref()
-                    .map(|body| Box::new(self.comp(body, substitution)));
-                let (return_binder, return_body) = match return_binder {
-                    Some(binder) => {
-                        let (renames, next) =
-                            self.enter(substitution, &[(binder.name, binder.ty.clone())]);
-                        (
-                            Some(Self::renamed_binder(binder, &renames)),
-                            return_body
-                                .as_ref()
-                                .map(|body| Box::new(self.comp(body, &next))),
-                        )
-                    }
-                    None => (
-                        None,
-                        return_body
-                            .as_ref()
-                            .map(|body| Box::new(self.comp(body, substitution))),
-                    ),
-                };
-                let arms = ops
-                    .arms
-                    .iter()
-                    .map(|arm| {
-                        let mut bound: Vec<_> = arm
-                            .params
-                            .iter()
-                            .map(|binder| (binder.name, binder.ty.clone()))
-                            .collect();
-                        bound.push((arm.resume.name, arm.resume.ty.clone()));
-                        let (renames, next) = self.enter(substitution, &bound);
-                        TypedHandleOp {
-                            name: arm.name,
-                            instantiation: arm.instantiation.clone(),
-                            params: arm
-                                .params
-                                .iter()
-                                .map(|binder| Self::renamed_binder(binder, &renames))
-                                .collect(),
-                            resume: Self::renamed_binder(&arm.resume, &renames),
-                            body: self.comp(&arm.body, &next),
-                        }
-                    })
-                    .collect();
-                TypedComp::new(
-                    comp.sig.clone(),
-                    TypedCompKind::Handle {
-                        body,
-                        return_binder,
-                        return_body,
-                        finally_body,
-                        ops: TypedHandler {
-                            arms,
-                            forwarded: ops.forwarded.clone(),
-                        },
-                    },
-                )
-            }
-            TypedCompKind::WithReuse { token, freed, body } => {
-                let freed = self.value(freed, substitution);
-                let (renames, next) = self.enter(substitution, &[(token.name, token.ty.clone())]);
-                TypedComp::new(
-                    comp.sig.clone(),
-                    TypedCompKind::WithReuse {
-                        token: Self::renamed_binder(token, &renames),
-                        freed,
-                        body: Box::new(self.comp(body, &next)),
-                    },
-                )
-            }
-            _ => self.descend_comp(comp, substitution),
-        }
+        self.descend_value(value, cx)
     }
 }
 
@@ -441,199 +243,23 @@ struct Freshen<'a> {
     prefix: &'static str,
 }
 
-impl Freshen<'_> {
-    fn next(&mut self) -> Sym {
-        next_fresh(self.counter, self.prefix)
-    }
-
-    fn fresh_binder(
-        &mut self,
-        binder: &TypedBinder,
-        renames: &mut BTreeMap<Sym, Sym>,
-    ) -> TypedBinder {
-        let name = self.next();
-        renames.insert(binder.name, name);
-        TypedBinder::new(name, binder.ty.clone())
-    }
-
-    fn rename_ref(binder: &TypedBinder, renames: &BTreeMap<Sym, Sym>) -> TypedBinder {
-        TypedBinder::new(
-            renames.get(&binder.name).copied().unwrap_or(binder.name),
-            binder.ty.clone(),
-        )
-    }
-
-    fn fresh_pattern(
-        &mut self,
-        pattern: &TypedPattern,
-        renames: &mut BTreeMap<Sym, Sym>,
-    ) -> TypedPattern {
-        match pattern {
-            TypedPattern::Wild => TypedPattern::Wild,
-            TypedPattern::Var(binder) => TypedPattern::Var(self.fresh_binder(binder, renames)),
-            TypedPattern::Ctor {
-                name,
-                instantiation,
-                fields,
-            } => TypedPattern::Ctor {
-                name: *name,
-                instantiation: instantiation.clone(),
-                fields: fields
-                    .iter()
-                    .map(|binder| {
-                        binder
-                            .as_ref()
-                            .map(|binder| self.fresh_binder(binder, renames))
-                    })
-                    .collect(),
-            },
-            TypedPattern::Tuple(fields) => TypedPattern::Tuple(
-                fields
-                    .iter()
-                    .map(|binder| {
-                        binder
-                            .as_ref()
-                            .map(|binder| self.fresh_binder(binder, renames))
-                    })
-                    .collect(),
-            ),
-        }
-    }
-}
-
 impl Rewrite for Freshen<'_> {
     type Ctx = BTreeMap<Sym, Sym>;
 
-    fn value(&mut self, value: &TypedValue, renames: &Self::Ctx) -> TypedValue {
-        if let TypedValueKind::Var {
-            name,
-            instantiation,
-        } = &value.kind
-        {
-            if let Some(name) = renames.get(name) {
-                return TypedValue::new(
-                    value.ty.clone(),
-                    TypedValueKind::Var {
-                        name: *name,
-                        instantiation: instantiation.clone(),
-                    },
-                );
-            }
+    fn scope_context<'a>(
+        &mut self,
+        cx: &Self::Ctx,
+        binders: impl Iterator<Item = &'a TypedBinder>,
+    ) -> Option<Self::Ctx> {
+        let mut next = cx.clone();
+        for binder in binders {
+            next.insert(binder.name, next_fresh(self.counter, self.prefix));
         }
-        self.descend_value(value, renames)
+        Some(next)
     }
 
-    fn comp(&mut self, comp: &TypedComp, renames: &Self::Ctx) -> TypedComp {
-        match &comp.kind {
-            TypedCompKind::Bind(first, binder, rest) => {
-                let first = self.comp(first, renames);
-                let mut next = renames.clone();
-                let binder = self.fresh_binder(binder, &mut next);
-                TypedComp::new(
-                    comp.sig.clone(),
-                    TypedCompKind::Bind(Box::new(first), binder, Box::new(self.comp(rest, &next))),
-                )
-            }
-            TypedCompKind::Lam(params, body) => {
-                let mut next = renames.clone();
-                let params = params
-                    .iter()
-                    .map(|binder| self.fresh_binder(binder, &mut next))
-                    .collect();
-                TypedComp::new(
-                    comp.sig.clone(),
-                    TypedCompKind::Lam(params, Box::new(self.comp(body, &next))),
-                )
-            }
-            TypedCompKind::Case(scrutinee, arms) => {
-                let scrutinee = self.value(scrutinee, renames);
-                let mut next_arms = Vec::with_capacity(arms.len());
-                for (pattern, body) in arms {
-                    let mut next = renames.clone();
-                    let pattern = self.fresh_pattern(pattern, &mut next);
-                    next_arms.push((pattern, self.comp(body, &next)));
-                }
-                TypedComp::new(comp.sig.clone(), TypedCompKind::Case(scrutinee, next_arms))
-            }
-            TypedCompKind::Handle {
-                body,
-                return_binder,
-                return_body,
-                finally_body,
-                ops,
-            } => {
-                let body = Box::new(self.comp(body, renames));
-                let finally_body = finally_body
-                    .as_ref()
-                    .map(|body| Box::new(self.comp(body, renames)));
-                let (return_binder, return_body) = match return_binder {
-                    Some(binder) => {
-                        let mut next = renames.clone();
-                        let binder = self.fresh_binder(binder, &mut next);
-                        (
-                            Some(binder),
-                            return_body
-                                .as_ref()
-                                .map(|body| Box::new(self.comp(body, &next))),
-                        )
-                    }
-                    None => (
-                        None,
-                        return_body
-                            .as_ref()
-                            .map(|body| Box::new(self.comp(body, renames))),
-                    ),
-                };
-                let mut arms = Vec::with_capacity(ops.arms.len());
-                for arm in &ops.arms {
-                    let mut next = renames.clone();
-                    let params = arm
-                        .params
-                        .iter()
-                        .map(|binder| self.fresh_binder(binder, &mut next))
-                        .collect();
-                    let resume = self.fresh_binder(&arm.resume, &mut next);
-                    arms.push(TypedHandleOp {
-                        name: arm.name,
-                        instantiation: arm.instantiation.clone(),
-                        params,
-                        resume,
-                        body: self.comp(&arm.body, &next),
-                    });
-                }
-                TypedComp::new(
-                    comp.sig.clone(),
-                    TypedCompKind::Handle {
-                        body,
-                        return_binder,
-                        return_body,
-                        finally_body,
-                        ops: TypedHandler {
-                            arms,
-                            forwarded: ops.forwarded.clone(),
-                        },
-                    },
-                )
-            }
-            TypedCompKind::WithReuse { token, freed, body } => {
-                let freed = self.value(freed, renames);
-                let mut next = renames.clone();
-                let token = self.fresh_binder(token, &mut next);
-                TypedComp::new(
-                    comp.sig.clone(),
-                    TypedCompKind::WithReuse {
-                        token,
-                        freed,
-                        body: Box::new(self.comp(body, &next)),
-                    },
-                )
-            }
-            TypedCompKind::Reuse(token, value) => TypedComp::new(
-                comp.sig.clone(),
-                TypedCompKind::Reuse(Self::rename_ref(token, renames), self.value(value, renames)),
-            ),
-            _ => self.descend_comp(comp, renames),
-        }
+    fn local_name(&mut self, name: Sym, cx: &Self::Ctx) -> Sym {
+        cx.get(&name).copied().unwrap_or(name)
     }
 }
 
@@ -642,7 +268,10 @@ mod tests {
     use std::{collections::BTreeMap, iter, mem, thread};
 
     use crate::core::fv;
-    use crate::core::typed::TypedCoreFn;
+    use crate::core::typed::{
+        uniquify, Elaborated, TypedCoreFn, TypedHandleOp, TypedHandler, TypedPattern,
+        UncheckedTypedCore,
+    };
     use crate::types::ty::{EffRow, Label};
     use crate::types::Type;
     use prism_syntax::names::FRESH_SPECIALIZE;
@@ -684,6 +313,48 @@ mod tests {
 
     fn ret(value: TypedValue) -> TypedComp {
         TypedComp::new(sig(value.ty.clone()), TypedCompKind::Return(value))
+    }
+
+    #[test]
+    fn lexical_ids_keep_rhs_and_sibling_arms_distinct_and_are_idempotent() {
+        let arm = || (TypedPattern::Var(binder("x")), ret(var("x")));
+        let body = TypedComp::new(
+            sig(int_type()),
+            TypedCompKind::Bind(
+                Box::new(ret(var("x"))),
+                binder("x"),
+                Box::new(TypedComp::new(
+                    sig(int_type()),
+                    TypedCompKind::Case(var("x"), vec![arm(), arm()]),
+                )),
+            ),
+        );
+        let f = TypedCoreFn::new(
+            sym("f"),
+            vec![binder("x")],
+            body,
+            CoreFnSig::new(vec![], vec![int_type()], sig(int_type())),
+            0,
+        );
+        let core = uniquify(UncheckedTypedCore::<Elaborated>::new(vec![f]));
+        let TypedCompKind::Bind(rhs, bound, body) = &core.functions()[0].body.kind else {
+            panic!("bind")
+        };
+        assert_eq!(**rhs, ret(var("x")));
+        let TypedCompKind::Case(receiver, arms) = &body.kind else {
+            panic!("case")
+        };
+        assert_eq!(*receiver, binder_occurrence(bound));
+        let mut ids = BTreeSet::from([sym("x")]);
+        assert!(ids.insert(bound.name()));
+        for (pattern, body) in arms {
+            let TypedPattern::Var(field) = pattern else {
+                panic!("pattern")
+            };
+            assert!(ids.insert(field.name()));
+            assert_eq!(*body, ret(binder_occurrence(field)));
+        }
+        assert_eq!(uniquify(core.clone()).functions(), core.functions());
     }
 
     fn traversal_fixture() -> TypedComp {

@@ -1,0 +1,26 @@
+-- reordered, renamed, reformatted; same behavior
+fn main() =
+  println(collatz_len(27))
+  println(collatz_max(27))
+
+fn collatz_max(origin : Int) : Int =
+  var cur := origin
+  var peak := origin
+  while cur /= 1 do
+    peak := max(cur, peak)
+    cur := collatz_step(cur)
+  peak
+
+fn collatz_len(origin : Int) : Int =
+  var cur := origin
+  var count := 0
+  while cur /= 1 do
+    cur := collatz_step(cur)
+    count += 1
+  count + 1
+
+fn collatz_step(m) =
+  if even(m) then
+    m / 2
+  else
+    3 * m + 1

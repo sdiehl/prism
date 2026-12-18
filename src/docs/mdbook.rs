@@ -943,8 +943,16 @@ mod tests {
     #[test]
     fn comments_are_classed_in_both_bake_paths() {
         for markdown in [
-            "```prism\n-- a comment\nfn add(x : Int) : Int = x + 2\n```\n",
-            "```prism,compile_fail\n-- a comment\nfn bad() : Int = true\n```\n",
+            r"```prism
+-- a comment
+fn add(x : Int) : Int = x + 2
+```
+",
+            r"```prism,compile_fail
+-- a comment
+fn bad() : Int = true
+```
+",
         ] {
             let (rendered, warnings) = annotate_markdown(markdown, Path::new("."), &[]);
             assert!(warnings.is_empty(), "{warnings:?}");
@@ -957,7 +965,10 @@ mod tests {
 
     #[test]
     fn compiling_block_bakes_theme_classes_and_nested_types_idempotently() {
-        let markdown = "```prism\nfn add(x : Int) : Int = x + 2\n```\n";
+        let markdown = r"```prism
+fn add(x : Int) : Int = x + 2
+```
+";
         let (once, warnings) = annotate_markdown(markdown, Path::new("."), &[]);
         assert!(warnings.is_empty(), "{warnings:?}");
         assert!(once.contains("<pre class=\"prism-typed-block\">"));
@@ -982,14 +993,20 @@ mod tests {
         assert!(warnings.is_empty(), "{warnings:?}");
         assert!(rendered.contains("class=\"language-prism hljs prism-typed run ok\""));
         assert!(rendered.contains(
-            "data-prism-source=\"import Data.Tensor (..)\n\nstrides(new([2, 3], 0.0))\n\""
+            r#"data-prism-source="import Data.Tensor (..)
+
+strides(new([2, 3], 0.0))
+""#
         ));
         assert!(rendered.contains(">strides</span>"));
     }
 
     #[test]
     fn compile_fail_blocks_are_never_analyzed_for_tooltips() {
-        let markdown = "```prism,compile_fail\nfn bad() : Int = true\n```\n";
+        let markdown = r"```prism,compile_fail
+fn bad() : Int = true
+```
+";
         let (rendered, warnings) = annotate_markdown(markdown, Path::new("."), &[]);
         assert!(warnings.is_empty(), "{warnings:?}");
         // Plain lexer highlighting is baked (every prism snippet is colored),

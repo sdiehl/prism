@@ -209,7 +209,7 @@ impl PatchRefusal {
         serde_json::to_string(self)
     }
 
-    pub(crate) fn new(code: &str, judgment: &str, message: impl Into<String>) -> Self {
+    pub fn new(code: &str, judgment: &str, message: impl Into<String>) -> Self {
         let mut refusal = Self {
             format: PATCH_REFUSAL_FORMAT,
             digest: String::new(),
@@ -1306,7 +1306,7 @@ mod tests {
     use crate::{default_roots, with_prelude};
     use std::path::Path;
 
-    const SOURCE: &str = "pub fn inc(x : Int) : Int = x + 1\n\nfn caller() : Int = inc(4)\n";
+    const SOURCE: &str = include_str!("../../tests/fixtures/programs/semantic_patch/increment.pr");
 
     fn roots() -> Vec<Root> {
         default_roots(Path::new("."))
@@ -1347,7 +1347,9 @@ mod tests {
         let (report, _) = apply_semantic_patch(SOURCE, &full, &roots(), &renamed).unwrap();
         assert_eq!(report.tier.level, 1);
 
-        let changed = artifact("pub fn inc(x : Int) : Int = x + 2\n");
+        let changed = artifact(include_str!(
+            "../../tests/fixtures/programs/shared/changed_increment.pr"
+        ));
         let (report, result) = apply_semantic_patch(SOURCE, &full, &roots(), &changed).unwrap();
         assert_eq!(report.tier.level, 2);
         assert!(result.contains("x + 2"));
@@ -1357,7 +1359,9 @@ mod tests {
     #[test]
     fn stale_and_interface_moving_patches_are_structured_refusals() {
         let full = with_prelude(SOURCE);
-        let mut stale = artifact("pub fn inc(x : Int) : Int = x + 2\n");
+        let mut stale = artifact(include_str!(
+            "../../tests/fixtures/programs/shared/changed_increment.pr"
+        ));
         stale.target.digest = "0".repeat(64);
         stale.digest = PatchArtifact::new(
             stale.base_namespace.clone(),

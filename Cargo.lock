@@ -1114,20 +1114,64 @@ dependencies = [
 
 [[package]]
 name = "prism"
-version = "0.29.0"
+version = "0.30.0"
 dependencies = [
- "anstyle",
- "ariadne",
  "blake3",
- "clap",
  "criterion",
- "glob",
- "imbl",
  "indoc",
  "insta",
+ "marginalia",
+ "num-bigint",
+ "prism-cli",
+ "prism-common",
+ "prism-compiler",
+ "prism-core",
+ "prism-syntax",
+ "rstest",
+ "serde",
+ "serde_json",
+ "wasm-bindgen",
+ "wasm-bindgen-test",
+]
+
+[[package]]
+name = "prism-cli"
+version = "0.30.0"
+dependencies = [
+ "anstyle",
+ "blake3",
+ "clap",
+ "glob",
+ "indoc",
+ "marginalia",
+ "prism-common",
+ "prism-compiler",
+ "prism-core",
+ "rustix",
+ "rustyline",
+ "serde",
+ "serde_json",
+ "toml",
+]
+
+[[package]]
+name = "prism-common"
+version = "0.30.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "thiserror",
+]
+
+[[package]]
+name = "prism-compiler"
+version = "0.30.0"
+dependencies = [
+ "blake3",
+ "imbl",
+ "indoc",
  "libm",
  "libmimalloc-sys",
- "logos",
  "marginalia",
  "num-bigint",
  "prism-common",
@@ -1136,31 +1180,17 @@ dependencies = [
  "prism-native",
  "prism-store",
  "prism-syntax",
- "rstest",
  "rustix",
- "rustyline",
  "serde",
  "serde_json",
- "sha2",
  "stacker",
- "thiserror",
- "toml",
- "wasm-bindgen",
- "wasm-bindgen-test",
-]
-
-[[package]]
-name = "prism-common"
-version = "0.29.0"
-dependencies = [
- "serde",
- "serde_json",
+ "tempfile",
  "thiserror",
 ]
 
 [[package]]
 name = "prism-core"
-version = "0.29.0"
+version = "0.30.0"
 dependencies = [
  "blake3",
  "imbl",
@@ -1176,7 +1206,7 @@ dependencies = [
 
 [[package]]
 name = "prism-lineage"
-version = "0.29.0"
+version = "0.30.0"
 dependencies = [
  "blake3",
  "prism-common",
@@ -1189,7 +1219,7 @@ dependencies = [
 
 [[package]]
 name = "prism-native"
-version = "0.29.0"
+version = "0.30.0"
 dependencies = [
  "blake3",
  "cc",
@@ -1203,7 +1233,7 @@ dependencies = [
 
 [[package]]
 name = "prism-store"
-version = "0.29.0"
+version = "0.30.0"
 dependencies = [
  "blake3",
  "prism-common",
@@ -1214,7 +1244,7 @@ dependencies = [
 
 [[package]]
 name = "prism-syntax"
-version = "0.29.0"
+version = "0.30.0"
 dependencies = [
  "ariadne",
  "lalrpop",

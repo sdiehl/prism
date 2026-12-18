@@ -1,0 +1,16 @@
+fn exercise(n : Int) =
+  println(show_int(n + 1))
+  println(show_int(1 + n))
+  println(show_int(n - 1))
+  println(show_int(n + 4611686018427387903))
+  println(show_int(n - 4611686018427387903))
+  println(show_int(if n == 0 then 1 else 0))
+  println(show_int(if 0 /= n then 1 else 0))
+  println(show_int(if n + 1 - 1 == n then 1 else 0))
+
+fn main() =
+  exercise(read_int())
+  exercise(read_int())
+  exercise(read_int())
+  exercise(read_int())
+  exercise(read_int())

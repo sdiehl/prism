@@ -22,6 +22,7 @@
 pub(crate) mod certificate;
 pub(crate) mod check;
 pub(crate) mod interface;
+mod locals;
 pub(crate) mod logic;
 pub(crate) mod normalize;
 pub(crate) mod query;

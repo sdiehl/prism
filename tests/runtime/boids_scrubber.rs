@@ -22,7 +22,12 @@ fn kernel() -> String {
 // Interpret the kernel under `main` and return its exact printed transcript,
 // the same bytes `resident_run("boids", ...)` hands the browser.
 fn run(main: &str) -> String {
-    let full = prism::with_prelude(&format!("{}\n{main}\n", kernel()));
+    let full = prism::with_prelude(&format!(
+        r"{}
+{main}
+",
+        kernel()
+    ));
     prism::interpret(&full)
         .expect("boids interprets cleanly")
         .term

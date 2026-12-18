@@ -1,0 +1,10 @@
+fn {name}(n : Int) : Int =
+  if n <= 0 then 0 else 1 + {name}(n - 1)
+
+fn twice(f : Int -> Int, x : Int) : Int = f(f(x))
+
+fn main() =
+  let g = \(k : Int) -> {name}(k) + 1
+  let far = \(k : Int) -> {name}(k) + 2
+  let arr = array_of_list(Cons(g, Cons(far, Nil)))
+  println(twice(array_get(arr, {name}(0)), 19))

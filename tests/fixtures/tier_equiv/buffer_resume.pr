@@ -1,0 +1,16 @@
+effect Choose
+  choose() : Float
+
+fn branch() =
+  var b := tbuf_new(2, 3.0)
+  let before = b
+  b := tbuf_set(b, 0, choose() + tbuf_get(b, 0))
+  b := tbuf_set(b, 1, tbuf_get(b, 0) + tbuf_get(before, 0))
+  tbuf_get(b, 1)
+
+fn main() =
+  let both =
+    handle branch() with
+      choose() resume k => k(1.0) + k(2.0)
+      return x => x
+  println(both)

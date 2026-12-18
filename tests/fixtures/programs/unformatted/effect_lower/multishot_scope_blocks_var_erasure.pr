@@ -1,0 +1,16 @@
+effect Choice
+  flip() : Bool
+
+fn choose() : Int ! {Choice} =
+  var x := 0
+  if flip() then
+    x := 1
+  else
+    x := 2
+  x
+
+fn main() : Int ! {} =
+  handle choose() with {
+    flip() resume k => k(true) + k(false),
+    return x => x
+  }

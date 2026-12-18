@@ -26,6 +26,7 @@
 #include "prism_string.h"
 
 #include <errno.h>
+#include <fcntl.h>
 #include <limits.h>
 #include <poll.h>
 #include <time.h>
@@ -119,6 +120,12 @@ static long prism_net_errno(void) {
 /* Take a slot for `fd` and return its handle, or -1 with the descriptor closed
  * if the table is full: a caller that cannot name a socket must not leak it. */
 static long prism_net_intern(int fd, int kind) {
+    /* All creation and child spawning runs on the same capability thread.
+     * Set the flag before publishing any socket, including accepted peers. */
+    if (fcntl(fd, F_SETFD, FD_CLOEXEC) < 0) {
+        close(fd);
+        return -1;
+    }
     for (long i = 0; i < PRISM_NET_SLOTS; i++) {
         if (prism_net_ids[i] != 0) continue;
         prism_net_ids[i] = prism_net_next_id++;

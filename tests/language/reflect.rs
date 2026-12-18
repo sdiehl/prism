@@ -54,8 +54,12 @@ fn a_quotation_renders_a_type_declaration_too() {
 // what the program prints.
 #[test]
 fn two_spellings_of_one_declaration_quote_identically() {
-    let tidy = run("fn double(x : Int) : Int = x * 2\nfn main() = print(reflect fn double)\n");
-    let messy = run("fn double(x:Int):Int   =    x*2\nfn main() = print(reflect fn double)\n");
+    let tidy = run(r"fn double(x : Int) : Int = x * 2
+fn main() = print(reflect fn double)
+");
+    let messy = run(r"fn double(x:Int):Int   =    x*2
+fn main() = print(reflect fn double)
+");
     assert_eq!(messy, tidy);
 }
 
@@ -69,7 +73,11 @@ fn a_quotation_of_a_declaration_the_file_lacks_is_refused() {
 // `type` quotation.
 #[test]
 fn a_quotation_looks_only_in_the_form_it_names() {
-    let msg = refused("fn double(x : Int) : Int = x * 2\nfn main() = print(reflect type double)\n");
+    let msg = refused(
+        r"fn double(x : Int) : Int = x * 2
+fn main() = print(reflect type double)
+",
+    );
     assert!(msg.contains("cannot reflect `type double`"), "{msg}");
 }
 
@@ -121,7 +129,9 @@ fn a_prompt_expression_quotes_the_session() {
     let file = dir.join("Twice.pr");
     std::fs::write(
         &file,
-        "-- Twice its argument.\npub fn double(x : Int) : Int = x * 2\n",
+        r"-- Twice its argument.
+pub fn double(x : Int) : Int = x * 2
+",
     )
     .expect("write session file");
 
@@ -134,7 +144,9 @@ fn a_prompt_expression_quotes_the_session() {
         .expect("spawn repl");
     write!(
         child.stdin.as_mut().expect("repl stdin"),
-        ":load {}\nreflect fn double\n",
+        r":load {}
+reflect fn double
+",
         file.display()
     )
     .expect("drive repl");

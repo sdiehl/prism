@@ -14,28 +14,10 @@ use crate::core::typed::{
 use crate::driver::{lowered_front, with_prelude, Config};
 use crate::resolve::default_roots;
 
-const WORKER: &str = "target/coreprobe";
+const WORKER: &str = "../../target/coreprobe";
 const REPS: usize = 500;
 const SAMPLES: usize = 5;
-const FIXTURE: &str = r"effect Ask
-  ask() : Int
-
-fn down(x : Int) =
-  if x < 1 then
-    0
-  else
-    down(x - 1)
-
-fn main() =
-  let _dead = 17
-  let x = 4
-  let answer =
-    handle ask() with
-      ask() resume k => k(down(x))
-      return r => r
-  let x = answer + 1
-  println(x)
-";
+const FIXTURE: &str = include_str!("../../../tests/fixtures/programs/core_probe/fixture.pr");
 
 fn input(src: &str) -> TypedLowering {
     let mut cfg = Config::default().with_opt(OptLevel::O2);
@@ -45,7 +27,7 @@ fn input(src: &str) -> TypedLowering {
         .passes(PassStage::PreLowering, cfg.optimizer_options());
     let plan = PassPipeline::try_new(pre, Vec::new()).unwrap();
     let cfg = cfg.with_optimization_plan(OptimizationPlan::explicit(plan));
-    let roots = default_roots(Path::new("packages/tc/src"));
+    let roots = default_roots(Path::new("../../packages/tc/src"));
     let (_, _, lowered) = lowered_front(&with_prelude(src), &roots, &cfg).unwrap();
     lowered
 }
@@ -89,7 +71,7 @@ fn check(label: &str, src: &str) {
     let stage = VerifiedStage::check(core.into_unchecked(), env).unwrap();
     let (capture, probe) = timed(|| Probe::capture(stage));
     let (encode, bytes) = timed(|| probe.frame());
-    let path = Path::new("target").join(format!("coreprobe-{label}.bin"));
+    let path = Path::new("../../target").join(format!("coreprobe-{label}.bin"));
     fs::write(&path, &bytes).unwrap();
     let expected = probe.oracle();
     assert_eq!(Some(&expected), Probe::edits(&bytes).as_ref());
@@ -167,23 +149,16 @@ fn dead_let_projection_matches_scoped_oracle() {
 fn native_core_probe() {
     check("fixture", FIXTURE);
     for (label, path) in [
-        ("list", "lib/std/Data/List.pr"),
-        ("tc", "packages/tc/src/Tc.pr"),
-        ("bootstrap", "packages/tc/src/Bootstrap.pr"),
+        ("list", "../../lib/std/Data/List.pr"),
+        ("tc", "../../packages/tc/src/Tc.pr"),
+        ("bootstrap", "../../packages/tc/src/Bootstrap.pr"),
     ] {
         check(label, &fs::read_to_string(path).unwrap());
     }
 }
 
-const BRANCHES: &str = r"
-fn choose(x : Bool) =
-  if x then
-    if true then 7 else 9
-  else
-    if false then 11 else 13
-
-fn main() = println(choose(true) + choose(false))
-";
+const BRANCHES: &str =
+    include_str!("../../../tests/fixtures/programs/unformatted/core_probe/branches.pr");
 
 #[test]
 fn branch_worker_cannot_select_a_wrong_arm() {
@@ -196,7 +171,7 @@ fn branch_worker_cannot_select_a_wrong_arm() {
 #[test]
 #[ignore = "run with just coreprobe to build the native worker"]
 fn native_core_probe_branches() {
-    let path = Path::new("target/coreprobe-branches.bin");
+    let path = Path::new("../../target/coreprobe-branches.bin");
     let lowered = input(BRANCHES);
     let (out, selected) = branch_probe::replay(lowered.core().clone(), |frame| {
         fs::write(path, frame).unwrap();

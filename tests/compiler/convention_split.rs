@@ -99,21 +99,7 @@ fn pure_and_unrolled_controls_pin_the_expected_tiers_and_outputs() {
 
 #[test]
 fn a_single_effectful_map_demand_keeps_the_original_symbol() {
-    let source = r#"
-effect Log
-  emit(Int) : Unit
-
-fn shout(x : Int) : Int ! {Log} =
-  let _u = emit(x)
-  x * 2
-
-fn main() =
-  let _handled =
-    handle map(shout, [1]) with
-      emit(_n) resume k => k(())
-      return r => r
-  print("ok")
-"#;
+    let source = include_str!("../fixtures/programs/unformatted/convention_split/a_single_effectful_map_demand_keeps_the_original_symbol.pr");
     let (typed, env, ctors, grades) = typed_from_program(source);
     let prepared = prepare(typed, &env, &ctors, &DynFlags::default(), &grades)
         .expect("single-convention preparation succeeds");

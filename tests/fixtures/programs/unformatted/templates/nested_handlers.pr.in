@@ -1,0 +1,14 @@
+  {sum}
+
+fn main() =
+  let f =
+    handle (handle handle reads() with {{
+        fork() resume k => k({inner}) + k({inner} + {SHIFT}),
+        return r => r
+      }} with {{
+        tick() resume k => k({inner}),
+        return r => r
+      }}) with
+      tick() resume k => \(n) -> k(n)(n + {SHIFT})
+      return r => \(n) -> r + n
+  println(f({outer}))

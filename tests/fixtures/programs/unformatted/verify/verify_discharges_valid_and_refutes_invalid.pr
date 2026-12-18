@@ -1,0 +1,10 @@
+fn inc(x: Int): Int
+  requires x >= 0
+  ensures |r| r > x
+  ensures |r| r >= 0
+  = x + 1
+
+fn bad(x: Int): Int
+  requires x >= 0
+  ensures |r| r > 100
+  = x + 1

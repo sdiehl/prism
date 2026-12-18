@@ -1,0 +1,21 @@
+effect Ask
+  ask() : Int
+
+effect Tell
+  tell() : Int
+
+fn adapt(action : () -> a ! {Ask | e}) =
+  handle action() with
+    ask() resume k => let th = \() -> k(tell() + 1) in th()
+    return r => r
+
+fn serve(action) =
+  let f =
+    handle action() with
+      tell() resume k => \(n) -> k(n)(n + 1)
+      return r => \(_n) -> r
+  f(10)
+
+fn client() : Int ! {Ask} = ask() + ask()
+
+fn main() = println(serve(\() -> adapt(client)))

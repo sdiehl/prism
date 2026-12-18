@@ -1,0 +1,10 @@
+type Shape = Circle(Int) | Rect(Int, Int) | Dot
+
+fn area(s : Shape) : Int =
+  match s of
+    Circle(r) => r * r * 3
+    Rect(w, h) => w * h
+    Dot => 0
+
+fn main() : Unit ! {IO} =
+  println(show(area(Circle(2)) + area(Rect(3, 4)) + area(Dot)))

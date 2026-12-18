@@ -1,0 +1,11 @@
+type Color = Red | Green | Blue deriving (Show)
+fn shout(x : a) : Unit ! {IO} given Show(a) =
+  print("[")
+  print(x)
+  println("]")
+fn main() : Unit ! {IO} =
+  shout(42)
+  shout(true)
+  shout(false)
+  shout(Green)
+  shout([1, 2, 3])

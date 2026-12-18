@@ -14,21 +14,9 @@ fn symbol_order_preserves_spelling_and_binder_identity() {
     assert_eq!(names, ["a", "a", "z"]);
 }
 
-const P: &str = "\
-fn compose(f : (b) -> c, g : (a) -> b, x : a) : c = f(g(x))
-fn inc(n : Int) : Int = n + 1
-fn dbl(n : Int) : Int = n + n
-fn main() : Int = compose(inc, dbl, 20)
-";
+const P: &str = include_str!("../fixtures/programs/unformatted/determinism/compose.pr");
 
-const UNRELATED: &str = "\
-type Tree(a) = Leaf | Node(Tree(a), a, Tree(a))
-fn sz(t : Tree(a)) : Int =
-  match t of
-    Leaf => 0
-    Node(l, _, r) => sz(l) + 1 + sz(r)
-fn main() : Int = sz(Node(Leaf, 7, Node(Leaf, 8, Leaf)))
-";
+const UNRELATED: &str = include_str!("../fixtures/programs/unformatted/determinism/unrelated.pr");
 
 fn core_hash(src: &str) -> String {
     prism::dump(DumpPhase::CoreHash, src).expect("program compiles")

@@ -1,0 +1,10 @@
+fn update(n : Int, i : Int, j : Int, f : Float, init : Float) =
+  var u := tbuf_new(n * 2, init)
+  var k := 0
+  while k < n do
+    let pos = i * n + k
+    u := tbuf_set(u, pos, tbuf_get(u, pos) - f * tbuf_get(u, j * n + k))
+    k += 1
+  tbuf_get(u, n * 2 - 1)
+
+fn main() = println(update(__N__, 1, 0, 0.25, 2.0))

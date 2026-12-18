@@ -241,6 +241,23 @@ fn wrap_binds(binds: Vec<(Comp, String)>, body: Comp) -> Comp {
     acc
 }
 
+// Core binder names for one parameter list. Core identifies a binder by its
+// name and reserves `_` for a sequencing bind that owns nothing, so a wildcard
+// parameter, which does own its argument, takes a positional name instead.
+fn binder_names<'a>(params: impl IntoIterator<Item = &'a String>) -> Vec<String> {
+    params
+        .into_iter()
+        .enumerate()
+        .map(|(i, name)| {
+            if name == names::WILD {
+                names::wild_param(i)
+            } else {
+                name.clone()
+            }
+        })
+        .collect()
+}
+
 fn param_locals(checked: &Checked, name: &str, params: &[String]) -> Locals {
     let arrow = checked.defs.decls.iter().find(|d| d.name == name).map(|d| {
         let mut t = &d.ty;
@@ -413,7 +430,7 @@ pub fn elaborate_typed(
         if d.konst {
             continue;
         }
-        let names: Vec<String> = d.params.iter().map(|p| p.name.clone()).collect();
+        let names = binder_names(d.params.iter().map(|p| &p.name));
         let mut locals = param_locals(checked, &d.name, &names);
         let mut params = names;
         if !d.constraints.is_empty() {
@@ -489,17 +506,17 @@ pub fn elaborate_typed(
                 Type::Fun(d, _, _) => d.clone(),
                 _ => vec![],
             };
-            let mut locals: Locals = m
-                .params
+            let method_params = binder_names(m.params.iter().map(|p| &p.name));
+            let mut locals: Locals = method_params
                 .iter()
                 .zip(&doms)
-                .map(|(p, t)| (p.name.clone(), Some(t.clone())))
+                .map(|(p, t)| (p.clone(), Some(t.clone())))
                 .collect();
             for dp in &dps {
                 locals.insert(dp.clone(), None);
             }
             let mut params = dps.clone();
-            params.extend(m.params.iter().map(|p| p.name.clone()));
+            params.extend(method_params);
             let method_name = Sym::from(&instance_method(&inst.name, &m.name));
             let dict_params: Vec<Type> = info
                 .context

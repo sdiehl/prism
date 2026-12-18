@@ -17,27 +17,20 @@ use prism::eval::Rv;
 use prism::DumpPhase;
 use prism::{check, dump, interpret, with_prelude, Error};
 
-const SUGARED: &str = "\
-fn plus_one(o : Option(Int)) : Int =
-  let Some(x) = o else 0
-  x + 1
-";
+const SUGARED: &str = include_str!("../fixtures/programs/let_else/sugared.pr");
 
-const EXPANDED: &str = "\
-fn plus_one(o : Option(Int)) : Int =
+const EXPANDED: &str = r"fn plus_one(o : Option(Int)) : Int =
   match o of
     Some(x) => x + 1
     _ => 0
 ";
 
-const IRREFUTABLE: &str = "\
-fn add(p : (Int, Int)) : Int =
+const IRREFUTABLE: &str = r"fn add(p : (Int, Int)) : Int =
   let (a, b) = p else 0
   a + b
 ";
 
-const WITH_TRY: &str = "\
-fn use_it(r : Result(Option(Int), Str)) : Result(Int, Str) =
+const WITH_TRY: &str = r"fn use_it(r : Result(Option(Int), Str)) : Result(Int, Str) =
   let Some(x) = r? else 0
   Ok(x + 1)
 ";
@@ -57,7 +50,7 @@ fn desugars_to_the_hand_written_match() {
 #[test]
 fn both_paths_run() {
     let src = with_prelude(&format!(
-        "{SUGARED}
+        r"{SUGARED}
 fn main() =
   println(plus_one(Some(41)))
   println(plus_one(None))

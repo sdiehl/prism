@@ -205,11 +205,10 @@ ROWS = [
         prism=["packages/tc/src/Tc.pr", "packages/tc/src/Bootstrap.pr"],
         threshold=f"ratio {CHECKER_RATIO:.2f} or lower at full coverage",
         verdict=lambda ratio: (
-            f"recorded at {ratio:.2f} for the supported subset. Prism infers all"
-            " 38 declarations in Data.List and all 24 in Data.Map. This includes"
-            " a single explicit Ord assumption. General instance resolution and"
-            " rejection parity remain open. The Prism count includes types and"
-            " artifact decoding. The Rust count covers the inference engine."
+            f"recorded at {ratio:.2f} across 95 functions and constants in seven"
+            " standard library modules. The parity tests compare bindings, schemes,"
+            " constraints and 55 dictionary arguments. The Prism count includes"
+            " types and artifact decoding. The Rust count covers inference"
         ),
         cost="on 2026-12-17, a release build on Apple silicon ran the three"
         " bootstrap fixtures t1, t2 and t3 followed by Data.List and Data.Map."
@@ -226,8 +225,8 @@ ROWS = [
 # Cost readings, transcribed by hand from one `just lexperf` run. Machine
 # dependent, hence the provenance line and hence CI leaving this half alone.
 COST_PROVENANCE = (
-    "Measured 2026-12-17, all three layers in one `just lexperf` run, on an Apple"
-    " M5 running macOS 26.3, release profile, the Prism side compiled to a native"
+    "Measured 2026-12-18, all three layers in one `just lexperf` run, on an Apple"
+    " M5 running macOS 26.3.1, release profile, the Prism side compiled to a native"
     " binary. The absolute rates belong to that machine and to whatever else it"
     " was doing; the wall-clock ratio carries across hosts only roughly. The two"
     " instruction columns are billions of instructions retired by one whole run"
@@ -246,41 +245,81 @@ COST_PROVENANCE = (
 # workload, layer, size reached, Rust MB/s, Prism MB/s, ratio, the two peaks,
 # the two instruction counts in billions, and their ratio.
 COST_ROWS = [
-    ("stdlib", "raw", "4096", "185.6", "22.486", "8x", "132.7M", "164.4M", "0.437", "4.384", "10.0x"),
-    ("example", "raw", "4095", "150.5", "14.005", "11x", "135.6M", "233.2M", "0.584", "7.307", "12.5x"),
-    ("flat", "raw", "4096", "125.7", "12.654", "10x", "184.8M", "328.1M", "0.803", "8.524", "10.6x"),
-    ("comments", "raw", "4096", "1010.5", "212.724", "5x", "30.0M", "15.5M", "0.143", "0.529", "3.7x"),
-    ("nesting", "raw", "4096", "59.0", "6.442", "9x", "476.8M", "871.8M", "1.140", "17.341", "15.2x"),
-    ("interp", "raw", "4096", "53.4", "2.406", "22x", "173.4M", "308.0M", "2.064", "45.372", "22.0x"),
-    ("corpus", "raw", "1408", "190.9", "23.984", "8x", "38.2M", "56.5M", "0.163", "1.534", "9.4x"),
-    ("stdlib", "layout", "4096", "64.2", "11.419", "6x", "214.5M", "242.9M", "1.091", "9.150", "8.4x"),
-    ("example", "layout", "4095", "48.6", "7.496", "6x", "201.4M", "355.8M", "1.535", "14.295", "9.3x"),
-    ("flat", "layout", "4096", "42.0", "5.773", "7x", "274.7M", "493.9M", "2.136", "19.053", "8.9x"),
-    ("comments", "layout", "4096", "804.2", "235.857", "3x", "30.1M", "15.6M", "0.170", "0.529", "3.1x"),
-    ("nesting", "layout", "4096", "21.3", "2.812", "8x", "709.2M", "1272.5M", "4.221", "42.221", "10.0x"),
-    ("interp", "layout", "4096", "31.0", "2.009", "15x", "254.7M", "456.3M", "3.295", "54.787", "16.6x"),
-    ("corpus", "layout", "1408", "72.8", "11.988", "6x", "66.2M", "82.6M", "0.375", "3.129", "8.3x"),
-    ("stdlib", "parse", "4109", "26.9", "5.471", "5x", "299.0M", "278.0M", "2.832", "19.260", "6.8x"),
-    ("example", "parse", "4102", "20.1", "3.824", "5x", "324.2M", "415.6M", "4.131", "29.601", "7.2x"),
-    ("flat", "parse", "4096", "16.2", "2.988", "5x", "578.0M", "624.6M", "5.388", "39.403", "7.3x"),
-    ("comments", "parse", "4096", "760.6", "168.754", "5x", "30.8M", "16.0M", "0.179", "0.749", "4.2x"),
-    ("nesting", "parse", "2048", "5.4", "0.967", "6x", "359.8M", "669.2M", "8.213", "61.985", "7.5x"),
-    ("interp", "parse", "4096", "12.3", "0.827", "15x", "504.6M", "577.7M", "7.170", "76.876", "10.7x"),
-    ("corpus", "parse", "1408", "27.2", "5.646", "5x", "94.8M", "92.7M", "0.958", "6.423", "6.7x"),
+    ("stdlib", "raw", "4096", "164.0", "14.937", "11x", "132.8M", "164.3M", "0.438", "4.101", "9.4x"),
+    ("example", "raw", "4095", "122.5", "11.399", "11x", "135.6M", "233.2M", "0.578", "6.552", "11.3x"),
+    ("flat", "raw", "4096", "61.4", "7.209", "9x", "186.6M", "328.1M", "0.810", "8.049", "9.9x"),
+    ("comments", "raw", "4096", "400.2", "102.514", "4x", "30.0M", "15.5M", "0.145", "0.510", "3.5x"),
+    ("nesting", "raw", "4096", "48.0", "5.491", "9x", "476.8M", "871.8M", "1.117", "16.239", "14.5x"),
+    ("interp", "raw", "4096", "39.7", "1.969", "20x", "173.3M", "307.9M", "2.067", "34.047", "16.5x"),
+    ("corpus", "raw", "1419", "85.5", "11.533", "7x", "39.5M", "56.9M", "0.162", "1.439", "8.9x"),
+    ("stdlib", "layout", "4096", "30.5", "9.041", "3x", "214.5M", "254.7M", "1.096", "7.851", "7.2x"),
+    ("example", "layout", "4095", "34.9", "5.976", "6x", "201.5M", "373.6M", "1.528", "12.004", "7.9x"),
+    ("flat", "layout", "4096", "29.1", "4.690", "6x", "276.5M", "519.2M", "2.146", "16.217", "7.6x"),
+    ("comments", "layout", "4096", "348.9", "95.640", "4x", "30.2M", "15.6M", "0.170", "0.508", "3.0x"),
+    ("nesting", "layout", "4096", "12.7", "2.090", "6x", "711.0M", "1338.9M", "4.272", "35.841", "8.4x"),
+    ("interp", "layout", "2048", "18.6", "0.629", "30x", "131.4M", "241.1M", "1.678", "20.805", "12.4x"),
+    ("corpus", "layout", "1419", "28.6", "4.474", "6x", "67.3M", "87.3M", "0.383", "2.716", "7.1x"),
+    ("stdlib", "parse", "4109", "6.7", "1.612", "4x", "298.9M", "283.2M", "2.809", "14.484", "5.2x"),
+    ("example", "parse", "2056", "6.6", "1.023", "6x", "167.6M", "213.3M", "2.081", "11.045", "5.3x"),
+    ("flat", "parse", "2048", "4.3", "0.813", "5x", "297.6M", "308.4M", "2.742", "15.011", "5.5x"),
+    ("comments", "parse", "4096", "299.3", "71.978", "4x", "32.4M", "16.0M", "0.182", "0.729", "4.0x"),
+    ("nesting", "parse", "512", "1.0", "0.250", "4x", "95.7M", "178.8M", "2.050", "11.055", "5.4x"),
+    ("interp", "parse", "1024", "4.0", "0.323", "12x", "134.6M", "158.7M", "1.818", "14.197", "7.8x"),
+    ("corpus", "parse", "1419", "8.2", "1.071", "8x", "96.1M", "96.7M", "0.958", "4.886", "5.1x"),
+]
+
+QUALIFICATION_ROWS = [
+    ("stdlib", "raw", "4,194,486", "684,176", "437,678,824", "4,104,672,025", "9.378x", "fail"),
+    ("example", "raw", "4,194,299", "1,004,372", "580,062,613", "6,569,793,457", "11.326x", "fail"),
+    ("flat", "raw", "4,194,335", "1,472,185", "802,814,480", "8,030,979,810", "10.004x", "fail"),
+    ("comments", "raw", "4,194,322", "0", "141,824,953", "507,766,074", "3.580x", "fail"),
+    ("nesting", "raw", "4,195,200", "4,142,880", "1,118,965,817", "16,221,422,241", "14.497x", "fail"),
+    ("interp", "raw", "4,194,309", "1,342,155", "2,062,760,087", "34,017,697,655", "16.491x", "fail"),
+    ("stdlib", "layout", "4,194,486", "772,283", "1,094,044,064", "7,830,974,411", "7.158x", "fail"),
+    ("example", "layout", "4,194,299", "1,142,929", "1,535,060,970", "12,007,672,048", "7.822x", "fail"),
+    ("flat", "layout", "4,194,335", "1,585,431", "2,141,733,824", "16,204,611,457", "7.566x", "fail"),
+    ("comments", "layout", "4,194,322", "0", "169,030,159", "508,181,682", "3.006x", "fail"),
+    ("nesting", "layout", "4,195,200", "4,146,991", "4,208,600,384", "35,793,763,173", "8.505x", "fail"),
+    ("interp", "layout", "4,194,309", "1,431,633", "3,297,527,164", "41,285,972,380", "12.520x", "fail"),
 ]
 
 COST_NOTES = [
-    "The 116 committed modules form the corpus row. Running each module"
-    " in a separate process spent 89% of raw lexer time, 73% of layout time"
-    " and 46% of parse time on startup. Those individual rates are omitted.",
-    "Measured log-log time slopes ranged from 0.94 to 1.08, consistent with"
-    " approximately linear growth over the sampled input sizes.",
-    "On 4 MiB of standard-library input, raw lexing retired 4.384 billion"
-    " instructions, down from 8.540 billion in the previous reading."
-    " The layout scanner now carries its offset, line count and line start"
-    " through a conditional update without allocating local cells."
-    " The layout row includes lexing, and the parse row includes both."
-    " These timings do not measure a full compiler build.",
+    "All twelve counts agreed. All twelve instruction ratios exceeded 3×."
+    " Across the same six inputs, dividing total Prism instructions by total"
+    " Rust instructions gives 13.50× raw and 9.13× through layout. Comments"
+    " through layout missed by less than 1%. Qualification uses the full"
+    " counts before rounding. Interpolation remains the largest gap.",
+    "The corpus row concatenates 117 committed modules. These timings"
+    " overlapped other test runs. Treat wall time as indicative. The"
+    " instruction counts include launch and file I/O. Layout includes"
+    " lexing and parsing includes both. On the same standard-library inputs,"
+    " runtime changes reduced Prism instructions by 5.4% for raw lexing,"
+    " 14.0% through layout and 24.3% through parsing.",
+    "The native runtime still owns the largest measured costs. On complete"
+    " standard-library units, named heap operations took 32.3% of raw samples"
+    " and 27.5% through layout. Reference counting and final release took"
+    " 12.1% and 17.3%. The next runtime work is to reduce materialized cells"
+    " and child releases. The syntax team should measure the token and layout"
+    " representations against those same counters.",
+    "The native syntax worker matched Rust on 118 files in both orders."
+    " Each session returned 75,904,010 bytes of raw tokens, trivia, layout"
+    " and canonical syntax. Peak resident sizes were 415 and 424 MiB."
+    " Both sessions rejected six invalid frames and recovered. Both entry"
+    " points reproduced the five lexical rejection codes. The separate"
+    " diagnostic harness matched caret offsets, messages and incompleteness."
+    " Rebuilding through the verified token streams reproduced all eight"
+    " artifacts for the lexer, layout, parser and worker. Rust still checks"
+    " those streams, supplies trivia to the mixed compiler and parses them.",
+    "The rebuilt worker took 5.8 ms to start. Exporting tokens for"
+    " `Syntax.Lex` took 435 ms on its first request and a median 461 ms"
+    " over the next five. Host file writes and reads took a median 0.51 ms"
+    " for 41,041 request bytes and 1,353,306 reply bytes. The totals also"
+    " include the worker’s JSON codec and file I/O. Peak RSS was 58 MiB.",
+    "For the standard library, nested brackets and interpolation, doubling"
+    " raw and layout inputs from 2 to 4 MiB changed retired instructions"
+    " per byte by at most 1.3%. The input ladder and qualification use"
+    " different processes. The general benchmark can stop at a smaller size"
+    " when it reaches its two-second budget.",
     "On 2026-12-17, `just coreprobe` captured verified Core entering the"
     " first late simplifier. A native Prism worker used binding tags and"
     " lexically resolved use IDs to select dead lets in one sweep. Rust kept"
@@ -334,16 +373,6 @@ COST_NOTES = [
     " unchanged local witnesses reduced aggregate verification from 723 to"
     " 555 ms on Bootstrap, 455 to 361 ms on lexbench and 172 to 161 ms on"
     " Data.List. The three lowered dumps stayed byte-identical.",
-    "In two native worker sessions, `just bootstrap-shadow --corpus` checked"
-    " 117 files in opposite orders. Each session returned 75,074,444 bytes"
-    " of tokens, trivia, layout and surface syntax matching Rust exactly."
-    " Peak resident sizes were 409 and 403 MiB. These include JSON encoding"
-    " and file transport. The measurements do not establish lexer throughput.",
-    "`just bootstrap-perf --qualify` measured 3.73–22.03× Rust instructions"
-    " for raw tokens and 3.11–16.59× for layout across six frozen classes."
-    " The standard library measured 10.16× and 8.29× respectively. All twelve"
-    " exceeded the 3× handover limit. The persistent Core worker handled five"
-    " captures with 1.64 MiB peak RSS and a 7.64 ms launch on this host.",
 ]
 
 # Thresholds that stopped describing their module. Retired in writing, never
@@ -560,6 +589,24 @@ def render():
         *para(COST_PROVENANCE),
         "",
         *cost_table(),
+        "",
+        "### Lexer and layout qualification",
+        "",
+        *para(
+            "The independent `just bootstrap-perf --qualify` run uses every class at"
+            " the largest input size from the frozen corpus at `cd110efef00d`."
+            " Each row must match Rust's count and use at most three times its"
+            " retired instructions. Both single-shot binaries read the file and"
+            " print the count. The host uses rustc 1.100.0 and clang 22.1.8"
+            " on arm64, with release binaries, the default Core optimization"
+            " level and LLVM at `-O2`. Rust remains authoritative."
+        ),
+        "",
+        *table(
+            ["workload", "layer", "bytes", "tokens", "Rust insn", "Prism insn", "ratio", "gate"],
+            "llrrrrrl",
+            QUALIFICATION_ROWS,
+        ),
         "",
     ]
     for note in COST_NOTES:

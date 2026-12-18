@@ -37,6 +37,7 @@ pub const STDLIB: &[(&str, &str)] = &[
     ),
     ("Data.Checked", include_str!("../lib/std/Data/Checked.pr")),
     ("Data.Vec", include_str!("../lib/std/Data/Vec.pr")),
+    ("Data.Matrix", include_str!("../lib/std/Data/Matrix.pr")),
     ("Data.Tensor", include_str!("../lib/std/Data/Tensor.pr")),
     (
         "Data.FlatArray",

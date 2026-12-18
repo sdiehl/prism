@@ -17,11 +17,7 @@ fn line(out: &str, name: &str) -> String {
         .to_string()
 }
 
-const PURE_SRC: &str = "
-fn double(x : Int) : Int = x * 2
-
-fn main() = println(double(21))
-";
+const PURE_SRC: &str = include_str!("../fixtures/programs/unformatted/tier_explain/pure_src.pr");
 
 // State by parameter passing: `tick` and `counter` still perform `get`/`put`,
 // `run_counter` discharges them at its handler.

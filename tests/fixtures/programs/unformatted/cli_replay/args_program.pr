@@ -1,0 +1,9 @@
+
+fn dump(i, n) =
+  if i >= n then
+    ()
+  else
+    println(concat(concat(show_int(i), ": "), arg(i)))
+    dump(i + 1, n)
+
+fn main() = dump(0, args_count())

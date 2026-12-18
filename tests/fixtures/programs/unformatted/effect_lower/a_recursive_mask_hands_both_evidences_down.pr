@@ -1,0 +1,15 @@
+effect Ask
+  ask() : Int
+
+fn walk(n : Int) : Int ! {Ask, Ask} =
+  if n == 0 then 0 else ask() + 10 * mask<Ask>(ask()) + walk(n - 1)
+
+fn main() =
+  let r =
+    handle (handle walk(3) with {
+        ask() resume k => k(1),
+        return r => r
+      }) with
+      ask() resume k => k(2)
+      return r => r
+  println(r)

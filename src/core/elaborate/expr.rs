@@ -609,8 +609,8 @@ impl Elab<'_> {
                 };
                 self.constrained_value(x, e.id)?
             }
-            Expr::Index(recv, key) => self.elab_index(recv, key, locals)?,
-            Expr::IndexSet(recv, key, val) => self.elab_index_set(recv, key, val, locals)?,
+            Expr::Index(recv, key) => self.elab_index(recv, key, None, locals)?,
+            Expr::IndexSet(recv, key, val) => self.elab_index(recv, key, Some(val), locals)?,
             Expr::Ann(inner, _) => self.elab(inner, locals)?,
             Expr::Bin(BinOp::And, a, b) => {
                 let ca = self.elab(a, locals)?;
@@ -693,7 +693,7 @@ impl Elab<'_> {
             }
             Expr::Let(..) => return self.elab_lets(e, locals),
             Expr::Lam(ps, body) => {
-                let names: Vec<String> = ps.iter().map(|p| p.name.clone()).collect();
+                let names = super::binder_names(ps.iter().map(|p| &p.name));
                 let mut l2 = locals.clone();
                 l2.extend(names.iter().map(|n| (n.clone(), None)));
                 let cb = self.shadowing(names.iter().map(String::as_str), |s| s.elab(body, &l2))?;
@@ -967,73 +967,30 @@ impl Elab<'_> {
         Ok(wrap_binds(binds, body))
     }
 
-    // `recv[key]`: dispatch on the receiver's checked head type to the failable
-    // accessor for that container. tc already proved the receiver indexable, so
-    // an unresolved or unexpected type here is a compiler bug.
-    pub(super) fn elab_index(
+    // Evaluate the receiver, key components and optional replacement left to right.
+    fn elab_index(
         &mut self,
         recv: &S<Expr<CorePhase>>,
         key: &S<Expr<CorePhase>>,
+        val: Option<&S<Expr<CorePhase>>>,
         locals: &Locals,
     ) -> Result<Comp, Error> {
-        let accessor = self
+        let (accessor, keys) = self
             .hir
             .node_type(recv.id)
             .and_then(Indexable::classify)
-            .map(Indexable::getter)
+            .and_then(|kind| kind.access(key, val.is_some()))
             .ok_or_else(|| {
-                Error::InternalInvariant(format!(
-                    "indexing receiver is not a known container at {:?}",
-                    recv.span
-                ))
+                Error::InternalInvariant(format!("invalid indexed access at {:?}", recv.span))
             })?;
-        let cr = self.elab(recv, locals)?;
-        let vr = self.fresh();
-        let ck = self.elab(key, locals)?;
-        let vk = self.fresh();
-        let body = Comp::Call(
-            accessor.into(),
-            vec![Value::Var(vr.clone().into()), Value::Var(vk.clone().into())],
-        );
-        Ok(wrap_binds(vec![(cr, vr), (ck, vk)], body))
-    }
-
-    // `recv[key] := val`: dispatch on the receiver's head type to the in-place
-    // (FBIP) setter builtin. tc restricts writes to `Array`/`HashMap`.
-    pub(super) fn elab_index_set(
-        &mut self,
-        recv: &S<Expr<CorePhase>>,
-        key: &S<Expr<CorePhase>>,
-        val: &S<Expr<CorePhase>>,
-        locals: &Locals,
-    ) -> Result<Comp, Error> {
-        let setter = self
-            .hir
-            .node_type(recv.id)
-            .and_then(Indexable::classify)
-            .and_then(Indexable::setter)
-            .ok_or_else(|| {
-                Error::InternalInvariant(format!(
-                    "indexed assignment target is not a writable container at {:?}",
-                    recv.span
-                ))
-            })?;
-        let cr = self.elab(recv, locals)?;
-        let vr = self.fresh();
-        let ck = self.elab(key, locals)?;
-        let vk = self.fresh();
-        let cv = self.elab(val, locals)?;
-        let vv = self.fresh();
-        // `array_set` is a builtin, `hm_insert` a prelude function; `head_call`
-        // emits the right form (StrBuiltin vs Call) for each.
-        let body = Self::head_call(
-            setter,
-            vec![
-                Value::Var(vr.clone().into()),
-                Value::Var(vk.clone().into()),
-                Value::Var(vv.clone().into()),
-            ],
-        )?;
-        Ok(wrap_binds(vec![(cr, vr), (ck, vk), (cv, vv)], body))
+        let mut binds = Vec::new();
+        let mut args = Vec::new();
+        for expr in std::iter::once(recv).chain(keys).chain(val) {
+            let c = self.elab(expr, locals)?;
+            let name = self.fresh();
+            args.push(Value::Var(name.clone().into()));
+            binds.push((c, name));
+        }
+        Ok(wrap_binds(binds, Self::head_call(accessor, args)?))
     }
 }

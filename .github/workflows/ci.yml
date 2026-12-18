@@ -50,8 +50,11 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - run: python3 scripts/scoreboard.py --check
+      - run: python3 scripts/test_shard_assignment.py
       - run: python3 scripts/test_line_budget.py
       - run: python3 scripts/line_budget.py
+      - run: python3 scripts/test_check_test_programs.py
+      - run: python3 scripts/check_test_programs.py
 
   # The toolchain installer is excluded from the workspace (its HTTP/TLS tree
   # must never burden the compiler build), so nothing else in CI compiles it; a
@@ -162,18 +165,18 @@ jobs:
       matrix:
         include:
           - name: default
-            command: cargo check --all-targets
+            command: cargo check --all-targets -p prism -p prism-compiler -p prism-cli
             wasm: false
           # Lint the browser feature on its real target. A native
           # `--all-features` run combines the wasm and MLIR/native backends into
           # a configuration no shipped compiler uses.
           - name: wasm
-            command: cargo clippy --no-default-features --features wasm --target wasm32-unknown-unknown --lib -- -D warnings
+            command: cargo clippy --no-default-features --features wasm -p prism -p prism-compiler --target wasm32-unknown-unknown --lib -- -D warnings
             wasm: true
           # The language server's configuration: manifests and the package
           # layout without the native backend.
           - name: project
-            command: cargo clippy --no-default-features --features project --lib -- -D warnings
+            command: cargo clippy --no-default-features --features project -p prism -p prism-compiler -p prism-cli --lib -- -D warnings
             wasm: false
           - name: mlir
             command: cargo check --features mlir
@@ -338,7 +341,7 @@ jobs:
       # nextest does not run Rust doctests (the `--test` in `-- | ... --test`
       # doc examples and rustdoc code blocks); cover them with a plain run.
       - name: Run doctests
-        run: cargo test --doc
+        run: cargo test --workspace --doc
 
   # The checks that run the release compiler over the tree. They are independent
   # of each other, so each runs on its own machine. All of them restore the same
@@ -359,6 +362,7 @@ jobs:
               ./target/release/prism fmt --check
               python3 scripts/verify-opt.py
               PRISM_CORE_LINT=1 ./target/release/prism run --examples
+              ./target/release/prism lint --advisory examples | tail -n 1
           - name: Effect lowering inventory
             run: python3 scripts/effect_inventory.py
           # The stdlib and the package world are held to the house style rules;
@@ -369,7 +373,6 @@ jobs:
             run: |
               ./target/release/prism pkg check-world packages --strict
               ./target/release/prism lint lib/std packages
-              ./target/release/prism lint --advisory examples | tail -n 1
           # The committed Standard Library Reference is generated from the stdlib
           # sources; fail if it drifts, and run the doctests in its `-- |` comments.
           #
@@ -446,7 +449,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        partition: [1, 2, 3, 4]
+        partition: [1, 2, 3, 4, 5]
     env:
       LLVM_SYS_221_PREFIX: /usr/lib/llvm-22
       PRISM_REAL_CC: /usr/lib/llvm-22/bin/clang
@@ -497,14 +500,14 @@ jobs:
       - name: sccache
         uses: mozilla-actions/sccache-action@v0.0.11
 
-      - name: Run tests (shard ${{ matrix.partition }} of 4)
+      - name: Run tests (shard ${{ matrix.partition }} of ${{ strategy.job-total }})
         env:
           PRISM_CORPUS_SHARDED: "1"
           PRISM_HEAVY_CORPUS_SHARDED: "1"
         shell: bash
         run: |
           cargo nextest list --workspace --message-format json > "$RUNNER_TEMP/tests.json"
-          python3 scripts/test_shards.py select ${{ matrix.partition }} 4 < "$RUNNER_TEMP/tests.json" > "$RUNNER_TEMP/shard.txt"
+          python3 scripts/test_shards.py select ${{ matrix.partition }} ${{ strategy.job-total }} < "$RUNNER_TEMP/tests.json" > "$RUNNER_TEMP/shard.txt"
           mapfile -t shard < "$RUNNER_TEMP/shard.txt"
           cargo nextest run --profile ci --workspace "${shard[@]}"
 

@@ -27,7 +27,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use crate::names::{module_of, ENTRY_POINT, STR_ESCAPE_FN};
+use crate::names::{module_of, STR_ESCAPE_FN};
 use crate::syntax::ast::{Core as CorePhase, Decl, Expr, InstanceDecl, Program, S};
 use crate::types::{Checked, Dict};
 use crate::wired::Indexable;
@@ -43,6 +43,7 @@ const ELABORATOR_ROOTS: &[&str] = &[STR_ESCAPE_FN];
 pub(super) fn entry_closure(
     mut program: Program<CorePhase>,
     checked: &Checked,
+    entry: &str,
 ) -> Program<CorePhase> {
     let prelude_end = program.prelude_end;
     // Root-file definitions keep bare names (the root is the empty-path module)
@@ -51,11 +52,7 @@ pub(super) fn entry_closure(
         |d: &Decl<CorePhase>| module_of(&d.name).is_empty() && d.span.start >= prelude_end;
     let root_instance =
         |i: &InstanceDecl<CorePhase>| i.module.is_empty() && i.span.start >= prelude_end;
-    if !program
-        .fns
-        .iter()
-        .any(|d| d.name == ENTRY_POINT && root_fn(d))
-    {
+    if !program.fns.iter().any(|d| d.name == entry && root_fn(d)) {
         return program;
     }
     let (fns, instances) = {
@@ -165,13 +162,12 @@ impl<'a> Liveness<'a> {
         while let Some(e) = self.work.pop() {
             match &e.node {
                 Expr::Var(name) => self.reach_fn_named(name),
-                Expr::Index(recv, _) => {
-                    if let Some(kind) = self.indexable(recv) {
-                        self.reach_fn_named(kind.getter());
-                    }
-                }
-                Expr::IndexSet(recv, _, _) => {
-                    if let Some(name) = self.indexable(recv).and_then(Indexable::setter) {
+                Expr::Index(recv, key) | Expr::IndexSet(recv, key, _) => {
+                    let write = matches!(e.node, Expr::IndexSet(..));
+                    if let Some((name, _)) = self
+                        .indexable(recv)
+                        .and_then(|kind| kind.access(key, write))
+                    {
                         self.reach_fn_named(name);
                     }
                 }
@@ -227,7 +223,9 @@ mod tests {
 
     #[test]
     fn main_keeps_only_its_closure() {
-        let (program, checked) = full_front("fn main() = println(\"hello\")\n");
+        let (program, checked) = full_front(include_str!(
+            "../../tests/fixtures/programs/shared/print_hello.pr"
+        ));
         let kept = names(&program);
         assert!(kept.contains(ENTRY_POINT));
         assert!(kept.contains(STR_ESCAPE_FN));
@@ -241,31 +239,41 @@ mod tests {
 
     #[test]
     fn root_definitions_survive_unreached() {
-        let (program, _) =
-            full_front("fn unused(x : Int) : Int = x + 1\nfn main() = println(\"hello\")\n");
+        let (program, _) = full_front(
+            r#"fn unused(x : Int) : Int = x + 1
+fn main() = println("hello")
+"#,
+        );
         assert!(names(&program).contains("unused"));
     }
 
     #[test]
     fn index_sugar_keeps_the_receivers_accessor() {
         let (program, _) = full_front(
-            "fn main() : Unit ! {IO} =\n  let xs = [1, 2, 3]\n  println(show(xs[1] ?? 0))\n",
+            r"fn main() : Unit ! {IO} =
+  let xs = [1, 2, 3]
+  println(show(xs[1] ?? 0))
+",
         );
         assert!(names(&program).contains(Indexable::List.getter()));
     }
 
     #[test]
     fn a_program_without_main_is_left_whole() {
-        let (program, checked) = full_front("fn helper(x : Int) : Int = x + 1\n");
+        let (program, checked) = full_front(include_str!(
+            "../../tests/fixtures/programs/shared/helper.pr"
+        ));
         assert_eq!(program.fns.len(), checked.defs.decls.len());
     }
 
     #[test]
     fn dictionary_evidence_keeps_dispatched_instances() {
-        let whole = full_front("fn helper(x : Int) : Int = x + 1\n")
-            .0
-            .instances
-            .len();
+        let whole = full_front(include_str!(
+            "../../tests/fixtures/programs/shared/helper.pr"
+        ))
+        .0
+        .instances
+        .len();
         let (program, _) = full_front("fn main() = println(show([1, 2, 3]))\n");
         assert!(program.instances.iter().any(|i| i.class == SHOW_CLASS));
         assert!(program.instances.len() < whole);

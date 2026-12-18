@@ -457,7 +457,8 @@ fn lowered_core_identity(core: &LoweredCore) -> Result<Vec<u8>, Error> {
 /// prints diagnostics always re-runs, so cold and warm output are identical by
 /// construction, and a failing check is never cached at all.
 #[cfg(feature = "native")]
-pub(crate) struct CheckVerdictCache {
+#[derive(Debug)]
+pub struct CheckVerdictCache {
     store: Store,
     key: String,
 }
@@ -469,7 +470,7 @@ impl CheckVerdictCache {
     ///
     /// # Errors
     /// Fails only on a store-open failure.
-    pub(crate) fn for_check(
+    pub fn for_check(
         src: &str,
         roots: &[Root],
         lock_manifest: Option<&[u8]>,
@@ -518,7 +519,7 @@ impl CheckVerdictCache {
     ///
     /// # Errors
     /// Fails on a store read failure.
-    pub(crate) fn hit(&self) -> Result<bool, Error> {
+    pub fn hit(&self) -> Result<bool, Error> {
         Ok(self
             .store
             .get_query(CHECKED_VERDICT_QUERY, &self.key)?
@@ -530,7 +531,7 @@ impl CheckVerdictCache {
     ///
     /// # Errors
     /// Fails on a store write failure.
-    pub(crate) fn record(&self) -> Result<(), Error> {
+    pub fn record(&self) -> Result<(), Error> {
         let hash = Self::ok_hash();
         self.store.put(&hash, CHECKED_VERDICT_OK_PAYLOAD)?;
         self.store

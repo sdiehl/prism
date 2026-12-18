@@ -1991,7 +1991,10 @@ mod tests {
 
     #[test]
     fn pub_marks_exports_and_resolves() {
-        let src = "pub fn f() = 1\npub type Color = Red | Green\nfn main() = print(f())\n";
+        let src = r"pub fn f() = 1
+pub type Color = Red | Green
+fn main() = print(f())
+";
         let prog = super::resolve(parse(src).unwrap().program).unwrap();
         assert!(prog.exports.contains("f"));
         assert!(prog.exports.contains("Color"));

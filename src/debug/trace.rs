@@ -1,13 +1,13 @@
 //! The `.replay` frame codec: the durable form of an execution's observation
 //! trace.
 //!
-//! A trace is a sequence of self-delimiting frames, one per observation, in the
-//! exact format `lib/std/Replay.pr` writes (so a log produced by the `durable`
-//! handler and a trace produced by `prism run --record` are the same bytes and
-//! either tool reads the other). Each frame is a tag character, the *character*
-//! length of its payload, a `:` delimiter, then the payload:
+//! Each frame has a tag, character count, colon, and payload. Machine
+//! replay requires a request digest for scalar observations so an unrelated
+//! operation cannot consume a result of the same type. The scalar tags remain
+//! decodable for inspection and for the separate Replay.pr handler protocol.
 //!
 //! ```text
+//! C…:       request digest, newline, and a single scalar frame
 //! I3:123    an Int observation (read_int, rand, args_count)
 //! S5:hello  a String observation (read_line, read_file, getenv, arg)
 //! B1:1      a Bool observation (file_exists)
@@ -26,6 +26,7 @@ const TAG_INT: char = 'I';
 const TAG_STR: char = 'S';
 const TAG_BOOL: char = 'B';
 const TAG_OUT: char = 'O';
+const TAG_CAPABILITY: char = 'C';
 const TAG_NET: char = 'N';
 const DELIM: char = ':';
 
@@ -50,6 +51,7 @@ fn tag_payload(o: &Obs) -> (char, String) {
         Obs::Int(n) => (TAG_INT, n.to_string()),
         Obs::Str(s) => (TAG_STR, s.clone()),
         Obs::Bool(b) => (TAG_BOOL, if *b { "1" } else { "0" }.to_string()),
+        Obs::Capability(s) => (TAG_CAPABILITY, s.clone()),
         Obs::Net(s) => (TAG_NET, s.clone()),
         Obs::Out => (TAG_OUT, String::new()),
     }
@@ -105,7 +107,7 @@ pub fn decode(s: &str) -> Result<Vec<Obs>, TraceError> {
             .parse()
             .map_err(|_| TraceError::BadLength(i))?;
         let start = colon + 1;
-        let end = start + len;
+        let end = start.checked_add(len).ok_or(TraceError::PastEnd(start))?;
         if end > chars.len() {
             return Err(TraceError::PastEnd(start));
         }
@@ -124,6 +126,7 @@ fn decode_one(tag: char, payload: &str) -> Result<Obs, TraceError> {
             .map_err(|_| TraceError::BadInt(payload.to_string())),
         TAG_BOOL => Ok(Obs::Bool(payload == "1")),
         TAG_OUT => Ok(Obs::Out),
+        TAG_CAPABILITY => Ok(Obs::Capability(payload.to_string())),
         TAG_NET => Ok(Obs::Net(payload.to_string())),
         TAG_STR => Ok(Obs::Str(payload.to_string())),
         other => Err(TraceError::UnknownTag(other)),

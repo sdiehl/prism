@@ -22,9 +22,10 @@ const RECIPE_DOMAIN: &str = "prism-config-recipe-v1";
 const WIRE: &str = "Wire";
 const JSON: &str = "Json";
 const CODEC: &str = "prism_config_materialize";
-pub(crate) const DEFAULT_STEPS: usize = 1_000_000;
+pub const DEFAULT_STEPS: usize = 1_000_000;
 
-pub(crate) struct Profile {
+#[derive(Debug)]
+pub struct Profile {
     pub entry: String,
     pub recipe: String,
     pub shape: String,
@@ -33,7 +34,8 @@ pub(crate) struct Profile {
     codec: Codec,
 }
 
-pub(crate) struct Output {
+#[derive(Debug)]
+pub struct Output {
     pub frame: Vec<u8>,
     pub projection: String,
     pub steps: usize,
@@ -41,7 +43,7 @@ pub(crate) struct Output {
 }
 
 #[derive(Debug)]
-pub(crate) enum Failure {
+pub enum Failure {
     Front(Error),
     Profile(String),
     Codec(String),
@@ -65,7 +67,9 @@ fn closed(ty: &Type) -> bool {
     ty.is_mono() && vars.is_empty() && holes.is_empty()
 }
 
-pub(crate) fn check(
+/// # Errors
+/// Rejects invalid programs, configuration entries and codecs.
+pub fn check(
     src: &str,
     roots: &[Root],
     cfg: &Config,
@@ -167,6 +171,7 @@ pub(crate) fn check(
     })
 }
 
+#[derive(Debug)]
 struct Codec {
     name: String,
     core: ElaboratedCore,
@@ -274,7 +279,9 @@ fn call(
 }
 
 impl Profile {
-    pub(crate) fn evaluate(&self, budget: usize) -> Result<Output, Failure> {
+    /// # Errors
+    /// Reports execution, encoding and budget failures.
+    pub fn evaluate(&self, budget: usize) -> Result<Output, Failure> {
         let (value, steps) = call(&self.core, &self.entry, None, budget)?;
         let (result, codec_steps) = call(
             &self.codec.core,

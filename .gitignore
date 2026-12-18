@@ -52,3 +52,4 @@ __pycache__
 AGENTS.md
 CLAUDE.md
 HACKING.md
+/docs/internal/NATIVE_WORKLOADS.md

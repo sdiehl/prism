@@ -35,16 +35,10 @@ const HARNESS: &str = "consumers/identity_report.pr";
 // A digest is 32 bytes rendered as lowercase hex.
 const DIGEST_HEX_LEN: usize = 64;
 
-const BASE: &str = "\
--- the base program
-fn double(x : Int) : Int = x * 2
-
-fn main() : Int = double(10)
-";
+const BASE: &str = include_str!("../fixtures/programs/identity/base.pr");
 
 // One comment rewritten: different bytes, same tree, same subject.
-const COMMENT: &str = "\
--- a different comment entirely
+const COMMENT: &str = r"-- a different comment entirely
 fn double(x : Int) : Int = x * 2
 
 fn main() : Int = double(10)
@@ -52,8 +46,7 @@ fn main() : Int = double(10)
 
 // The same tokens over different lines: different bytes and different spans,
 // still the same tree.
-const LAYOUT: &str = "\
--- the base program
+const LAYOUT: &str = r"-- the base program
 fn double(x : Int) : Int =
   x * 2
 
@@ -63,16 +56,14 @@ fn main() : Int =
 
 // `double(10)` written as `10 |> double`: a different surface tree that
 // desugars to the same call.
-const SUGAR: &str = "\
--- the base program
+const SUGAR: &str = r"-- the base program
 fn double(x : Int) : Int = x * 2
 
 fn main() : Int = 10 |> double
 ";
 
 // One literal changed: a different subject.
-const SEMANTIC: &str = "\
--- the base program
+const SEMANTIC: &str = r"-- the base program
 fn double(x : Int) : Int = x * 3
 
 fn main() : Int = double(10)
@@ -223,11 +214,7 @@ fn surface_identity_carries_no_positions() {
 // never evidence of behavior.
 #[test]
 fn identical_syntax_under_different_worlds_is_not_identical_core() {
-    const MAIN: &str = "\
-import Dep (f)
-
-fn main() = println(\"{f(1)}\")
-";
+    const MAIN: &str = include_str!("../fixtures/programs/identity/main.pr");
     const WORLDS: [(&str, &str); 2] = [
         ("increments", "pub fn f(x : Int) : Int = x + 1\n"),
         ("hundreds", "pub fn f(x : Int) : Int = x + 100\n"),

@@ -1,0 +1,11 @@
+import Net (..)
+fn passthrough(x) = x
+fn relay_value(x) = passthrough(x)
+fn discard_value(x) = ()
+fn forget_value(x) = discard_value(x)
+fn pack_value(x) = Some(x)
+fn wrap_value(x) = pack_value(x)
+fn second_value(x, y) = y
+fn select_value(x, y) = second_value(x, y)
+fn read_limit(n, s) = receive(s, n)
+fn repeat_value(n, x) = if n == 0 then x else repeat_value(n - 1, x)

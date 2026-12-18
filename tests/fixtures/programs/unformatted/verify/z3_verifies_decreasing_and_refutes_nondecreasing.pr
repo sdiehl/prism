@@ -1,0 +1,9 @@
+total fn count(n: Int): Int
+  requires n >= 0
+  decreases n
+  = if n == 0 then 0 else count(n - 1)
+
+total fn bad(n: Int): Int
+  requires n >= 0
+  decreases n
+  = if n == 0 then 0 else bad(n + 1)

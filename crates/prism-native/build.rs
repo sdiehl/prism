@@ -178,6 +178,7 @@ fn runtime_abi(manifest_dir: &str) -> String {
     let word_bytes = required_c_define(&header, ABI_WORD_BYTES);
     let static_cell = required_c_define(&header, ABI_STATIC_CELL);
     let tag_offset = tag_word * word_bytes;
+    let arity_offset = arity_word * word_bytes;
     let header_bytes = header_words * word_bytes;
     assert_eq!(
         rc_word, EXPECTED_RC_WORD_INDEX,
@@ -219,6 +220,7 @@ fn runtime_abi(manifest_dir: &str) -> String {
     out.push_str("];\n");
     writeln!(out, "pub(crate) const WORD_BYTES: i64 = {word_bytes};").unwrap();
     writeln!(out, "pub(crate) const TAG_OFF: i64 = {tag_offset};").unwrap();
+    writeln!(out, "pub(crate) const ARITY_OFF: i64 = {arity_offset};").unwrap();
     writeln!(out, "pub(crate) const HDR_BYTES: i64 = {header_bytes};").unwrap();
     writeln!(
         out,

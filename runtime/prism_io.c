@@ -168,20 +168,23 @@ long prism_prim_rand(void) {
 /* Real OS entropy: eight bytes from /dev/urandom, backing the non-replayable
  * `Entropy` capability. Unlike the seeded `prism_prim_rand` stream this is not
  * reproducible from any seed; its reads are recorded so a replay serves the
- * captured value. Best-effort: an unavailable source yields zero rather than
- * aborting. The low bit is dropped so the result is a non-negative 63-bit Int,
- * exactly as `prism_prim_rand` keeps its value non-negative. */
+ * captured value. Failure must never look like sampled zero. */
 long prism_prim_entropy(void) {
     unsigned long v = 0;
     int fd = open("/dev/urandom", O_RDONLY);
+    size_t got = 0;
     if (fd >= 0) {
-        size_t got = 0;
         while (got < sizeof v) {
             ssize_t n = read(fd, (unsigned char *)&v + got, sizeof v - got);
-            if (n <= 0) { break; }
+            if (n < 0 && errno == EINTR) continue;
+            if (n <= 0) break;
             got += (size_t)n;
         }
         (void)close(fd);
+    }
+    if (got != sizeof v) {
+        fputs("fatal: entropy source unavailable\n", stderr);
+        exit(EXIT_FAILURE);
     }
     return (long)(v >> 1);
 }

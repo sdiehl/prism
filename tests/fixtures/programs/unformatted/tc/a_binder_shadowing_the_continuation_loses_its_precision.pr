@@ -1,0 +1,13 @@
+effect E
+  one() : Int
+
+effect F
+  other() : Int
+
+fn helper() : Int ! {F} = other()
+
+fn run() : Int ! {F} =
+  handle one() with partial {
+    one() resume k => (\(k) -> k())(helper),
+    return r => r
+  }

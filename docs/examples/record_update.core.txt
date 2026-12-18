@@ -6,13 +6,13 @@ fn main() =
   case t@43 of
     Vec2(t@44, _) =>
       return t@44
-  to t@44
+  to %local0
   case t@43 of
     Vec2(_, t@45) =>
       return t@45
-  to t@45
+  to %local1
   return 7 to t@46
-  return Vec2(t@46, t@45) to w
+  return Vec2(t@46, %local1) to w
   return w to t@47
   case t@47 of
     Vec2(t@48, _) =>

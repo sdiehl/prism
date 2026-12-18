@@ -46,20 +46,29 @@ class Worker:
         deadline = time.monotonic() + TIMEOUT
         pipe = self.process.stdout
         while b"\n" not in self.pending:
+            room = MAX_RESPONSE - len(self.pending)
+            if not room:
+                raise ValueError("oversized worker response")
             remaining = deadline - time.monotonic()
             if remaining <= 0 or not select.select([pipe], [], [], remaining)[0]:
                 raise TimeoutError("no worker response")
-            chunk = os.read(pipe.fileno(), MAX_RESPONSE)
-            if not chunk or len(self.pending) >= MAX_RESPONSE:
+            chunk = os.read(pipe.fileno(), room)
+            if not chunk:
                 raise ValueError("truncated or oversized worker response")
             self.pending += chunk
         line, self.pending = self.pending.split(b"\n", 1)
-        if len(line) >= MAX_RESPONSE:
-            raise ValueError("oversized worker response")
         return line.decode()
 
     def send(self, mode):
-        self.process.stdin.write((mode + "\n").encode())
+        command = mode.encode()
+        if (
+            not command
+            or len(command) >= MAX_RESPONSE
+            or b"\n" in command
+            or b"\r" in command
+        ):
+            raise ValueError("invalid worker command")
+        self.process.stdin.write(command + b"\n")
         self.process.stdin.flush()
         return self.receive()
 
@@ -141,17 +150,55 @@ def core_session(binary, frames, directory):
     return dict(rows=rows, **client.metrics)
 
 
+def check_invalid_frames(client, source, output, schemas, doc):
+    """Reject malformed frames in the same process as the subsequent valid request."""
+    tokens, surface = schemas
+    wrong_schema = {"schema": "unknown\nok\n" + "x" * MAX_RESPONSE}
+    wrong_digest = dict(doc, source=dict(digest="bad", text=""))
+    invalid = "error invalid token frame"
+    cases = (
+        (tokens, b"{}", invalid),
+        (surface, b"\xff", "error invalid UTF-8"),
+        (tokens, b" " * (MAX_INPUT + 1), "error frame too large"),
+        (surface, json.dumps(wrong_schema).encode(), invalid),
+        (tokens, json.dumps(wrong_digest).encode(), "error source digest mismatch"),
+        ("unknown", b"{}", "error unknown schema"),
+    )
+    output.unlink(missing_ok=True)
+    for mode, frame, expected in cases:
+        source.write_bytes(frame)
+        if client.send(mode) != expected or output.exists():
+            raise ValueError(f"invalid request did not produce {expected!r}")
+    return len(cases)
+
+
+def check_lex_errors(client, source, output, schemas, doc):
+    """Both entry points must preserve the lexical rejection code."""
+    fixtures = lex.ROOT / "tests/fixtures/syntax"
+    checked = []
+    for path in sorted(fixtures.glob("malformed_*.syntax-diagnostics.json")):
+        artifact = json.loads(path.read_bytes())
+        diagnostic = artifact["diagnostics"][0]
+        if diagnostic["phase"] != "lex":
+            continue
+        request = dict(doc, source=artifact["source"])
+        source.write_bytes(json.dumps(request).encode())
+        code = diagnostic["code"]
+        for mode in schemas:
+            if client.send(mode) != f"error {code}" or output.exists():
+                raise ValueError(f"{path} {mode} did not preserve {code}")
+        checked.append(code)
+    if not checked:
+        raise ValueError("no lexical rejection fixtures")
+    return checked
+
+
 def session(binary, identity, paths, schemas, directory, *, streams=None):
     source, output = directory / "source", directory / "output"
     if lex.file_identity(binary) != identity:
         raise ValueError("worker binary changed since build")
     rows = []
     with worker([binary, source, output], " ".join(schemas)) as client:
-        # A malformed request must fail within the same session, and recovery
-        # must leave the following real request independent of that failure.
-        source.write_bytes(b"{}")
-        if not client.send(schemas[0]).startswith("error "):
-            raise ValueError("accepted malformed request")
         for path in paths:
             if Path(path).stat().st_size > MAX_INPUT:
                 raise ValueError(f"oversize source {path}")
@@ -161,6 +208,15 @@ def session(binary, identity, paths, schemas, directory, *, streams=None):
                 raise ValueError(f"source changed for {path}")
             doc.update(raw=[], parse=[], trivia=[])
             request = json.dumps(doc, ensure_ascii=False).encode()
+            if len(request) > MAX_INPUT:
+                raise ValueError(f"oversize syntax frame for {path}")
+            if not rows:
+                client.metrics["rejected_frames"] = check_invalid_frames(
+                    client, source, output, schemas, doc
+                )
+                client.metrics["lex_errors"] = check_lex_errors(
+                    client, source, output, schemas, doc
+                )
             for phase, schema in zip(PHASES, schemas):
                 if phase == SURFACE_PHASE:
                     expected = dump(phase, path)

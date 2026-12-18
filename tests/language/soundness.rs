@@ -517,35 +517,13 @@ const PORTABLE_SCALAR_LET_OK: &str = indoc! {r"
 "};
 
 // No annotation in sight: the judgment reads the type inference gave the `let`.
-const PORTABLE_INFERRED_LET_OK: &str = indoc! {r"
-    type Point = Point(Int, Int)
-    fn run(f : (() -> Int) @ portable) : Int = f()
-    fn fst(p : Point) : Int =
-      match p of
-        Point(x, _) => x
-    fn first(t : (Int, Int)) : Int =
-      match t of
-        (a, _) => a
-    fn mk(x : Int) : Int =
-      let n = x + 1
-      let p = Point(n, x)
-      let pair = (n, x)
-      run(\() -> n + fst(p) + first(pair))
-    fn main() = println(mk(7))
-"};
+const PORTABLE_INFERRED_LET_OK: &str =
+    include_str!("../fixtures/programs/unformatted/soundness/portable_inferred_let_ok.pr");
 
 // The same inferred judgment refuses a `let` whose type carries a closure.
-const PORTABLE_CAPTURE_INFERRED_CLOSURE_LET: &str = indoc! {r"
-    type Box = Box(() -> Int)
-    fn run(f : (() -> Int) @ portable) : Int = f()
-    fn open(b : Box) : Int =
-      match b of
-        Box(g) => g()
-    fn mk(x : Int) : Int =
-      let b = Box(\() -> x)
-      run(\() -> open(b))
-    fn main() = println(mk(7))
-"};
+const PORTABLE_CAPTURE_INFERRED_CLOSURE_LET: &str = include_str!(
+    "../fixtures/programs/unformatted/soundness/portable_capture_inferred_closure_let.pr"
+);
 
 // A `let` that rebinds a portable parameter's name to a closure hides the
 // parameter, so the capture is the closure.
@@ -651,15 +629,8 @@ const PORTABLE_RECURSIVE_DATA_OK: &str = indoc! {r"
     fn main() = println(mk(Cons(1, Nil)))
 "};
 
-const PORTABLE_CAPTURE_WRAPPED_CLOSURE: &str = indoc! {r"
-    type Box = Box(() -> Int)
-    fn run(f : (() -> Int) @ portable) : Int = f()
-    fn open(b : Box) : Int =
-      match b of
-        Box(g) => g()
-    fn mk(b : Box) : Int = run(\() -> open(b))
-    fn main() = println(mk(Box(\() -> 1)))
-"};
+const PORTABLE_CAPTURE_WRAPPED_CLOSURE: &str =
+    include_str!("../fixtures/programs/unformatted/soundness/portable_capture_wrapped_closure.pr");
 
 const PORTABLE_CAPTURE_OPAQUE: &str = indoc! {r"
     opaque newtype Tok = Tok(Int)
@@ -833,7 +804,12 @@ fn attempt(addr) = with_tcp_connection(addr, \(s) -> keep(s))",
         r"fn attempt(addr) =
   with_tcp_connection(addr, \(s) -> let _ = fork(\() -> receive(s, 8)) in ())",
     ] {
-        let src = format!("import Net (..)\nimport Concurrent (..)\n{body}\n");
+        let src = format!(
+            r"import Net (..)
+import Concurrent (..)
+{body}
+"
+        );
         assert_eq!(once_code(&src, body), "E6061", "{body}");
     }
 }
@@ -855,19 +831,7 @@ fn noescape_allows_consumption_and_scoped_forwarding() {
 
 #[test]
 fn noescape_composes_argument_results_through_known_helpers() {
-    let helpers = indoc! {r"
-        import Net (..)
-        fn passthrough(x) = x
-        fn relay_value(x) = passthrough(x)
-        fn discard_value(x) = ()
-        fn forget_value(x) = discard_value(x)
-        fn pack_value(x) = Some(x)
-        fn wrap_value(x) = pack_value(x)
-        fn second_value(x, y) = y
-        fn select_value(x, y) = second_value(x, y)
-        fn read_limit(n, s) = receive(s, n)
-        fn repeat_value(n, x) = if n == 0 then x else repeat_value(n - 1, x)
-    "};
+    let helpers = include_str!("../fixtures/programs/unformatted/soundness/helpers.pr");
     for expr in [
         "receive(relay_value(s), 8)",
         "forget_value(s)",
@@ -878,7 +842,9 @@ fn noescape_composes_argument_results_through_known_helpers() {
         "receive(repeat_value(2, s), 8)",
     ] {
         let src = format!(
-            "{helpers}\nfn use_socket(addr) = with_tcp_connection(addr, \\(s) -> {expr})\n"
+            r"{helpers}
+fn use_socket(addr) = with_tcp_connection(addr, \(s) -> {expr})
+"
         );
         prism::check(&prism::with_prelude(&src)).unwrap_or_else(|e| panic!("{expr}: {e}"));
     }
@@ -892,7 +858,9 @@ fn noescape_composes_argument_results_through_known_helpers() {
         "match wrap_value(s) of { Some(x) => x, None => fail() }",
     ] {
         let src = format!(
-            "{helpers}\nfn use_socket(addr) = with_tcp_connection(addr, \\(s) -> {expr})\n"
+            r"{helpers}
+fn use_socket(addr) = with_tcp_connection(addr, \(s) -> {expr})
+"
         );
         assert_eq!(once_code(&src, expr), "E6061", "{expr}");
     }
@@ -947,11 +915,17 @@ fn noescape_preserves_imported_brackets_across_partial_application() {
         r"with_tcp_connection(addr)(\(s) -> Some(s))",
         r"with_tcp_connection(addr, keep_token(8))",
     ] {
-        let src =
-            format!("import Net (..)\nfn keep_token(n, x) = x\nfn use_socket(addr) = {body}\n");
+        let src = format!(
+            r"import Net (..)
+fn keep_token(n, x) = x
+fn use_socket(addr) = {body}
+"
+        );
         assert_eq!(once_code(&src, body), "E6061", "{body}");
     }
-    let src = "import Net (..)\nfn lend(addr) = with_tcp_connection(addr)\n";
+    let src = r"import Net (..)
+fn lend(addr) = with_tcp_connection(addr)
+";
     assert_eq!(
         once_code(src, "returning an unchecked partial bracket"),
         "E6062"
@@ -976,7 +950,12 @@ fn noescape_contracts_follow_lexical_shadowing() {
             "E6062",
         ),
     ] {
-        let src = noescape_src(&format!("fn with_builder(f : (Builder @ noescape) -> a) = f(MkBuilder(7))\nfn discard_token(x) = ()\n{body}\n"));
+        let src = noescape_src(&format!(
+            r"fn with_builder(f : (Builder @ noescape) -> a) = f(MkBuilder(7))
+fn discard_token(x) = ()
+{body}
+"
+        ));
         assert_eq!(once_code(&src, body), expected, "{body}");
     }
 }
@@ -988,9 +967,17 @@ fn noescape_partial_helpers_preserve_argument_positions() {
         fn add(n, x) = n + finish(x)
         fn keep(n, x) = x
     "});
-    let safe = format!("{defs}\nfn main() = let f = add(2) in scoped(7, f)\n");
+    let safe = format!(
+        r"{defs}
+fn main() = let f = add(2) in scoped(7, f)
+"
+    );
     prism::check(&prism::with_prelude(&safe)).expect("a helper consumes the remaining argument");
-    let bad = format!("{defs}\nfn main() = let f = keep(2) in scoped(7, f)\n");
+    let bad = format!(
+        r"{defs}
+fn main() = let f = keep(2) in scoped(7, f)
+"
+    );
     assert_eq!(once_code(&bad, "aliased partial helper"), "E6061");
 }
 
@@ -1209,10 +1196,10 @@ const AMBIGUOUS_SUM: &str = "type Tagged = A { id: Int } | B { id: Int }\n";
 #[test]
 fn repl_refuses_unrefined_field_projection() {
     let out = repl_transcript(&format!(
-        "{AMBIGUOUS_SUM}\
-         fn tag_id(t : Tagged) : Int = t.id\n\
-         let a = A {{ id = 1 }}\n\
-         a.id\n"
+        r"{AMBIGUOUS_SUM}fn tag_id(t : Tagged) : Int = t.id
+let a = A {{ id = 1 }}
+a.id
+"
     ));
     assert_eq!(
         out.matches("[E1023]").count(),
@@ -1231,10 +1218,10 @@ fn repl_refuses_unrefined_field_projection() {
 #[test]
 fn repl_refuses_multi_constructor_update_path() {
     let out = repl_transcript(&format!(
-        "{AMBIGUOUS_SUM}\
-         fn bump(t : Tagged) : Tagged = {{ t | id = 1 }}\n\
-         let a = A {{ id = 1 }}\n\
-         {{ a | id = 2 }}\n"
+        r"{AMBIGUOUS_SUM}fn bump(t : Tagged) : Tagged = {{ t | id = 1 }}
+let a = A {{ id = 1 }}
+{{ a | id = 2 }}
+"
     ));
     assert_eq!(
         out.matches("[E1013]").count(),
@@ -1412,7 +1399,13 @@ fn scoped_diagnostic(source: &str, code: &str, site: &str, reason: &str) -> Stri
 #[test]
 fn noescape_diagnostics_explain_the_first_losing_use() {
     let src = |expr: &str| {
-        format!("import Net (..)\nimport Concurrent (..)\nfn passthrough(x) = x\nfn demo(addr,g) = with_tcp_connection(addr, \\(s) -> {expr})\n")
+        format!(
+            r"import Net (..)
+import Concurrent (..)
+fn passthrough(x) = x
+fn demo(addr,g) = with_tcp_connection(addr, \(s) -> {expr})
+"
+        )
     };
     let wrapped = "Some(passthrough(s))";
     assert_eq!(
@@ -1457,7 +1450,11 @@ fn noescape_contract_loss_identifies_the_unchecked_expression() {
             "callback body is unavailable",
         ),
     ] {
-        let src = format!("import Net (..)\nfn demo(addr,g) = {body}\n");
+        let src = format!(
+            r"import Net (..)
+fn demo(addr,g) = {body}
+"
+        );
         scoped_diagnostic(&src, "E6062", site, reason);
     }
 }
@@ -1466,7 +1463,10 @@ fn noescape_contract_loss_identifies_the_unchecked_expression() {
 fn reactor_group_cannot_leave_its_owner() {
     for body in ["g", "fork(\\() -> source_address(g, 0))"] {
         let src = prism::with_prelude(&format!(
-            "import Net (..)\nimport Concurrent (..)\nfn escape() = with_sources([], \\(g) -> {body})\n"
+            r"import Net (..)
+import Concurrent (..)
+fn escape() = with_sources([], \(g) -> {body})
+"
         ));
         assert_eq!(once_code(&src, body), "E6061");
     }
@@ -1523,7 +1523,10 @@ fn nominal_variance_agrees_with_typed_core_in_both_directions() {
         for (a, b, ok) in [(many, once, forward), (once, many, reverse)] {
             for decls in [declarations, &reversed] {
                 let program = format!(
-                    "{decls}\nfn convert(x : {name}({a})) : {name}({b}) = x\nfn main() = ()\n"
+                    r"{decls}
+fn convert(x : {name}({a})) : {name}({b}) = x
+fn main() = ()
+"
                 );
                 if ok {
                     prism::core_of(&program).unwrap_or_else(|e| panic!("{program}\n{e}"));
@@ -1542,7 +1545,10 @@ fn nominal_variance_agrees_with_typed_core_in_both_directions() {
 
 #[test]
 fn portable_derivation_cannot_certify_a_scoped_socket() {
-    let program="import Net (Stream)\nopaque type Handle = Wrapped(Stream) deriving (Portable)\nfn main() = ()\n";
+    let program = r"import Net (Stream)
+opaque type Handle = Wrapped(Stream) deriving (Portable)
+fn main() = ()
+";
     let err = prism::check(&prism::with_prelude(program)).unwrap_err();
     assert!(err.to_string().contains("Portable"), "{err}");
 }
@@ -1556,7 +1562,11 @@ fn optimized_bind_preserves_the_widened_callback_contract() {
 #[test]
 fn covariance_cannot_grant_a_stored_callback_portability() {
     for payload in ["a", "(a, Bool)", "() -> a"] {
-        let src=format!("type Vessel(a) = Vessel({payload})\nfn claim(x : Vessel((Int) -> Int)) : Vessel(((Int) -> Int) @ portable) = x\n");
+        let src = format!(
+            r"type Vessel(a) = Vessel({payload})
+fn claim(x : Vessel((Int) -> Int)) : Vessel(((Int) -> Int) @ portable) = x
+"
+        );
         let err = prism::check(&prism::with_prelude(&src)).unwrap_err();
         assert!(
             err.to_string().contains("covariant") && err.to_string().contains("portable"),

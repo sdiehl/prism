@@ -12,6 +12,7 @@ use std::mem::size_of;
 use std::slice;
 
 mod pipeline;
+mod scalar;
 mod wide;
 pub(crate) use pipeline::{
     closure_summary_with_isa, emit_closure_adapters_with_isa, emit_closure_dispatch_with_isa,
@@ -32,7 +33,7 @@ const CLOSURE_TAG_MASK: u64 = i64::MAX.cast_unsigned();
 const TAGGED_INT_VALUE_BITS: u32 = i64::BITS - 2;
 
 use super::abi::{
-    ctor_tag, field_slot_off, idx64, require_scalar_plan, scalar_plan, ScalarPlan, HDR_BYTES,
+    ctor_tag, field_slot_off, idx64, require_scalar_plan, scalar_plan, ScalarPlan, ARITY_OFF,
     NULL_WORD, RESERVED_HEAP_TAGS, TAG_OFF,
 };
 use super::dispatch::partial_app_body;
@@ -41,8 +42,7 @@ use super::rt;
 use prism_common::sym::Sym;
 #[cfg(feature = "mlir")]
 use prism_common::{ASCII_PRINTABLE_HI, ASCII_PRINTABLE_LO};
-#[cfg(feature = "mlir")]
-use prism_core::core::builtins::BUILTINS;
+
 use prism_core::core::builtins::{builtin, AbiArg, AbiResult, Builtin, BuiltinKind, FloatOp};
 use prism_core::core::effect_abi::{is_free_monad_driver, EOP};
 use prism_core::core::tailrec::{
@@ -60,9 +60,37 @@ use prism_syntax::names::generated_param;
 // only suppress machine operations after the ownership check has run.
 #[derive(Clone, Default)]
 struct Regs {
+    floats: BTreeSet<Sym>,
     bindings: BTreeMap<Sym, (String, bool)>,
     // A verified dup immediately spent by one read-only instruction.
     loan: Option<Sym>,
+}
+
+fn first_step(c: &Comp) -> &Comp {
+    match c {
+        Comp::Bind(first, _, _) => first,
+        _ => c,
+    }
+}
+
+// The ownership pass has made every operand live through the builtin.
+// If its result immediately replaces a cell, the cell's old ownership can
+// end before the call. Only cross the retain of the destination itself.
+// Never look through another computation (including a handler or cleanup).
+fn overwrite_cell(result: Sym, rest: &Comp) -> Option<Sym> {
+    let (retain, store) = match (rest, first_step(rest)) {
+        (Comp::Bind(_, binder, tail), Comp::Dup(Value::Var(dst))) => {
+            if binder == dst || *binder == result {
+                return None;
+            }
+            (Some(dst), first_step(tail))
+        }
+        (_, store) => (None, store),
+    };
+    let Comp::RefSet(Value::Var(cell), Value::Var(value)) = store else {
+        return None;
+    };
+    (*value == result && *cell != result && retain.is_none_or(|x| x == cell)).then_some(*cell)
 }
 
 impl Regs {
@@ -71,6 +99,7 @@ impl Regs {
     }
 
     fn insert(&mut self, name: Sym, reg: String) {
+        self.floats.remove(&name);
         self.bindings.insert(name, (reg, false));
     }
 
@@ -134,6 +163,7 @@ impl Regs {
         };
         let mut next = self.clone();
         next.loan = None;
+        next.floats.remove(&name);
         next.bindings.insert(name, (reg, immediate));
         next
     }
@@ -217,7 +247,7 @@ pub(crate) struct Cg<'a, I> {
     // to the same static cell, so sharing is part of the emitted layout, not a
     // size optimization the backend may skip.
     str_index: BTreeMap<String, usize>,
-    used_rt: BTreeMap<String, usize>,
+    used_rt: BTreeSet<String>,
     // Owned-libm transcendentals actually called (the `prism_m_*` symbols). These
     // take and return `f64` rather than the `i64` of `used_rt`, so they carry a
     // distinct declaration (see `declare_f`).
@@ -254,7 +284,7 @@ impl<'a, I: Isa> Cg<'a, I> {
             adapters: BTreeMap::new(),
             strs: Vec::new(),
             str_index: BTreeMap::new(),
-            used_rt: BTreeMap::new(),
+            used_rt: BTreeSet::new(),
             used_fcall: BTreeSet::new(),
             used_apply: BTreeSet::new(),
             current_owner: None,
@@ -319,22 +349,68 @@ impl<'a, I: Isa> Cg<'a, I> {
     }
 
     fn alloc_obj(&mut self, tag: i64, fields: &[String]) -> String {
-        let n = self.isa.const_int(&mut self.b, idx64(fields.len()));
-        let ptr = self.dst(|i, b, d| i.call_ptr(b, d, rt::ALLOC, slice::from_ref(&n)));
+        let ptr = self.alloc_ptr(fields.len(), None);
         self.fill_obj(&ptr, tag, fields)
     }
 
     fn alloc_closure_obj(&mut self, tag: i64, fields: &[String]) -> String {
-        let n = self.isa.const_int(&mut self.b, idx64(fields.len()));
-        let ptr = self.dst(|i, b, d| i.call_ptr(b, d, rt::ALLOC, slice::from_ref(&n)));
+        let ptr = self.alloc_ptr(fields.len(), None);
         self.fill_tagged_obj(&ptr, tag, fields)
     }
 
-    fn reuse_obj(&mut self, token: &str, tag: i64, fields: &[String]) -> String {
-        let n = self.isa.const_int(&mut self.b, idx64(fields.len()));
-        let args = [token.to_string(), n];
-        let ptr = self.dst(|i, b, d| i.call_ptr(b, d, rt::REUSE_ALLOC, &args));
-        self.fill_obj(&ptr, tag, fields)
+    // Ordinary constructors and tail recursion modulo constructors share
+    // the same allocation decision. The caller fills the selected cell once.
+    fn alloc_ptr(&mut self, arity: usize, token: Option<&str>) -> String {
+        let n = self.isa.const_int(&mut self.b, idx64(arity));
+        let fresh =
+            |cg: &mut Self| cg.dst(|i, b, d| i.call_ptr(b, d, rt::ALLOC, slice::from_ref(&n)));
+        let Some(token) = token else {
+            return fresh(self);
+        };
+        let zero = self.isa.const_int(&mut self.b, NULL_WORD);
+        let valid = self.dst(|i, b, d| i.icmp(b, d, Cmp::Ne, token, &zero));
+        let inspect = self.b.label();
+        let allocate = self.b.label();
+        let resize = self.b.label();
+        let reuse = self.b.label();
+        let done = self.b.label();
+        self.isa.cond_br(&mut self.b, &valid, &inspect, &allocate);
+
+        // A nonzero token owns an empty shell with rc == 1. When its
+        // arity already matches, only the tag and fields need writing.
+        self.isa.open_block(&mut self.b, &inspect);
+        let shell = self.dst(|i, b, d| i.inttoptr(b, d, token));
+        let slot = self.dst(|i, b, d| i.gep(b, d, &shell, ARITY_OFF));
+        let capacity = self.dst(|i, b, d| i.load(b, d, &slot));
+        let exact = self.dst(|i, b, d| i.icmp(b, d, Cmp::Eq, &capacity, &n));
+        self.isa.cond_br(&mut self.b, &exact, &reuse, &resize);
+        self.isa.open_block(&mut self.b, &reuse);
+        self.isa.jump_merge(&mut self.b, &done, token);
+
+        // Keep the runtime's shrinking protocol and fatal growth check.
+        self.isa.open_block(&mut self.b, &resize);
+        let args = [token.to_string(), n.clone()];
+        let resized = self.dst(|i, b, d| i.call_ptr(b, d, rt::REUSE_ALLOC, &args));
+        let smaller = self.dst(|i, b, d| i.ptrtoint(b, d, &resized));
+        self.isa.jump_merge(&mut self.b, &done, &smaller);
+
+        self.isa.open_block(&mut self.b, &allocate);
+        let fresh = fresh(self);
+        let allocated = self.dst(|i, b, d| i.ptrtoint(b, d, &fresh));
+        self.isa.jump_merge(&mut self.b, &done, &allocated);
+
+        let word = self.b.tmp();
+        self.isa.open_merge(
+            &mut self.b,
+            &done,
+            &word,
+            &[
+                (token.into(), reuse),
+                (smaller, resize),
+                (allocated, allocate),
+            ],
+        );
+        self.dst(|i, b, d| i.inttoptr(b, d, &word))
     }
 
     fn alloc_closure(
@@ -402,7 +478,7 @@ impl<'a, I: Isa> Cg<'a, I> {
     // cell when it overflows the 63-bit tag). Used by the saturating float->int
     // conversions, whose i64::MIN/MAX results do not fit the immediate range.
     fn int_of_long(&mut self, raw: &str) -> String {
-        self.used_rt.insert(rt::INT_OF_LONG.into(), 1);
+        self.used_rt.insert(rt::INT_OF_LONG.into());
         self.dst(|i, b, d| i.call(b, d, rt::INT_OF_LONG, &[raw.to_string()]))
     }
 
@@ -521,7 +597,7 @@ impl<'a, I: Isa> Cg<'a, I> {
 
     fn lower_io(&mut self, regs: &Regs, op: IoOp, args: &[Value]) -> Result<String, String> {
         match op {
-            IoOp::Print => {
+            IoOp::Print | IoOp::PrintS => {
                 let r = self.value(regs, &args[0])?;
                 self.isa
                     .call_void(&mut self.b, rt::PRINT_INT, slice::from_ref(&r));
@@ -536,13 +612,6 @@ impl<'a, I: Isa> Cg<'a, I> {
                 let bits = self.unbox(&r);
                 self.isa
                     .call_void(&mut self.b, rt::PRINT_FLOAT, slice::from_ref(&bits));
-                self.rc_dec(&r);
-            }
-            IoOp::PrintS => {
-                let r = self.value(regs, &args[0])?;
-                let cp = self.dst(|i, b, d| i.inttoptr(b, d, &r));
-                let bp = self.dst(|i, b, d| i.gep(b, d, &cp, HDR_BYTES));
-                self.isa.printf_str(&mut self.b, &bp);
                 self.rc_dec(&r);
             }
             IoOp::PrintNl => {
@@ -581,10 +650,7 @@ impl<'a, I: Isa> Cg<'a, I> {
         rest: &Comp,
     ) -> Result<Regs, String> {
         if let Comp::Dup(Value::Var(x)) = head {
-            let read = match rest {
-                Comp::Bind(first, _, _) => first.as_ref(),
-                other => other,
-            };
+            let read = first_step(rest);
             let is_x = |v: &Value| matches!(v, Value::Var(y) if x == y);
             let once = match read {
                 Comp::StrBuiltin(op, args) if op.reads_arguments() => {
@@ -600,45 +666,65 @@ impl<'a, I: Isa> Cg<'a, I> {
                 return Ok(next);
             }
         }
-        let r = self.lower(regs, head)?;
+        if let Some(raw) = self.float_binding(regs, head, name, rest)? {
+            let mut next = regs.bind(name, raw, head);
+            next.floats.insert(name);
+            return Ok(next);
+        }
+        let dst = overwrite_cell(name, rest).and_then(|cell| regs.get(&cell));
+        let r = self.lower_into(regs, head, dst.map(String::as_str))?;
         Ok(regs.bind(name, r, head))
     }
 
     fn lower(&mut self, regs: &Regs, c: &Comp) -> Result<String, String> {
+        self.lower_into(regs, c, None)
+    }
+
+    fn lower_prim(
+        &mut self,
+        regs: &Regs,
+        op: CoreOp,
+        a: &Value,
+        b: &Value,
+    ) -> Result<String, String> {
+        if let Some(instr) = scalar::arithmetic(op) {
+            let raw = self.float_math(regs, instr, a, b)?;
+            return Ok(self.f_out(&raw));
+        }
+        let x = self.value(regs, a)?;
+        let y = self.value(regs, b)?;
+        let left = regs.immediate(a);
+        let right = regs.immediate(b);
+        // Int producers normalize every in-range result (prism_int.c).
+        // A heap integer therefore cannot equal a tagged integer.
+        let r = match (op, a, b) {
+            (CoreOp::Eq | CoreOp::Ne, _, _) if left || right => self.tagged_cmp(op, &x, &y),
+            (CoreOp::Lt | CoreOp::Le | CoreOp::Gt | CoreOp::Ge, _, _) if left && right => {
+                self.tagged_cmp(op, &x, &y)
+            }
+            (CoreOp::Add | CoreOp::Sub, _, Value::Int(n)) => self.prim_addsub(op, &x, &y, Some(*n)),
+            (CoreOp::Add, Value::Int(n), _) => self.prim_addsub(op, &y, &x, Some(*n)),
+            _ => self.prim(op, &x, &y),
+        };
+        if !left && !regs.loaned(a) {
+            self.rc_dec(&x);
+        }
+        if !right && !regs.loaned(b) {
+            self.rc_dec(&y);
+        }
+        Ok(r)
+    }
+
+    // Only the tail of the bind spine produces the stored value. Resolve
+    // the destination in the outer scope before visiting any inner binders.
+    fn lower_into(&mut self, regs: &Regs, c: &Comp, dst: Option<&str>) -> Result<String, String> {
         match c {
             Comp::Return(v) | Comp::Force(v) => self.value(regs, v),
             Comp::Bind(m, x, n) => {
                 let r2 = self.lower_binding(regs, m, *x, n)?;
-                self.lower(&r2, n)
+                self.lower_into(&r2, n, dst)
             }
-            Comp::Prim(op, a, b) => {
-                let x = self.value(regs, a)?;
-                let y = self.value(regs, b)?;
-                let left = regs.immediate(a);
-                let right = regs.immediate(b);
-                // Int producers normalize every in-range result (prism_int.c).
-                // A heap integer therefore cannot equal a tagged integer.
-                let r = match (op, a, b) {
-                    (CoreOp::Eq | CoreOp::Ne, _, _) if left || right => {
-                        self.tagged_cmp(*op, &x, &y)
-                    }
-                    (CoreOp::Lt | CoreOp::Le | CoreOp::Gt | CoreOp::Ge, _, _) if left && right => {
-                        self.tagged_cmp(*op, &x, &y)
-                    }
-                    (CoreOp::Add | CoreOp::Sub, _, Value::Int(n)) => {
-                        self.prim_addsub(*op, &x, &y, Some(*n))
-                    }
-                    (CoreOp::Add, Value::Int(n), _) => self.prim_addsub(*op, &y, &x, Some(*n)),
-                    _ => self.prim(*op, &x, &y),
-                };
-                if !left && !regs.loaned(a) {
-                    self.rc_dec(&x);
-                }
-                if !right && !regs.loaned(b) {
-                    self.rc_dec(&y);
-                }
-                Ok(r)
-            }
+            Comp::Prim(op, a, b) => self.lower_prim(regs, *op, a, b),
             Comp::Call(name, args) => {
                 let arity = self.fn_arity(name.as_str())?;
                 let mut avs = Vec::new();
@@ -803,13 +889,26 @@ impl<'a, I: Isa> Cg<'a, I> {
                     ));
                 }
                 let sym = b.sym();
+                if args.len() != b.runtime_arity() {
+                    return Err(format!(
+                        "invalid runtime call to {sym}: expected {} arguments, got {}",
+                        b.runtime_arity(),
+                        args.len()
+                    ));
+                }
                 if !matches!(builtin(b.name()), Some((_, BuiltinKind::Str))) {
-                    self.used_rt.insert(sym.clone(), args.len());
+                    self.used_rt.insert(sym.clone());
                 }
                 let abi = b.abi();
                 let mut avs = Vec::new();
                 let mut owned = Vec::new();
                 for (i, a) in args.iter().enumerate() {
+                    if abi.arg(i) == AbiArg::BoxedFloat {
+                        if let Some(raw) = regs.float(a) {
+                            avs.push(self.dst(|isa, b, d| isa.cast_f2i(b, d, raw)));
+                            continue;
+                        }
+                    }
                     let v = self.value(regs, a)?;
                     avs.push(match abi.arg(i) {
                         AbiArg::Immediate => self.untag(&v),
@@ -820,7 +919,31 @@ impl<'a, I: Isa> Cg<'a, I> {
                         owned.push(v);
                     }
                 }
-                let t = self.dst(|i, b, d| i.call(b, d, &sym, &avs));
+                // All reads and possible exits precede this point. Release
+                // the cell's owner just for a non-reentrant buffer update.
+                // The owned argument survives and real aliases still copy.
+                if let Some(cell) = dst.filter(|_| {
+                    matches!(
+                        b,
+                        Builtin::TbufSet
+                            | Builtin::IbufSet
+                            | Builtin::BufSet
+                            | Builtin::TbufStore2
+                            | Builtin::IbufStore2
+                            | Builtin::TbufBlit
+                            | Builtin::IbufBlit
+                    )
+                }) {
+                    let empty = self.isa.const_int(&mut self.b, NULL_WORD);
+                    self.isa
+                        .call_void(&mut self.b, rt::REF_SET, &[cell.to_owned(), empty]);
+                }
+                let t = match (b, avs.as_slice()) {
+                    (Builtin::TbufSet, [buffer, index, bits]) => {
+                        self.buffer_store(buffer, index, bits, &sym)
+                    }
+                    _ => self.dst(|i, b, d| i.call(b, d, &sym, &avs)),
+                };
                 let out = match abi.result() {
                     AbiResult::Raw => t,
                     AbiResult::RetagImmediate => self.retag(&t),
@@ -866,7 +989,8 @@ impl<'a, I: Isa> Cg<'a, I> {
                     _ => return Err("reuse: non-constructor value".into()),
                 };
                 let fvs = self.values(regs, fields)?;
-                Ok(self.reuse_obj(&t, tag, &fvs))
+                let ptr = self.alloc_ptr(fvs.len(), Some(&t));
+                Ok(self.fill_obj(&ptr, tag, &fvs))
             }
             // Initialize a constructor in place over an allocator-provided cell:
             // the same tag+field store `Reuse` emits, minus the allocation (the
@@ -1029,18 +1153,15 @@ impl<'a, I: Isa> Cg<'a, I> {
                         self.value(regs, fval)?
                     });
                 }
-                let n = self.isa.const_int(&mut self.b, idx64(fields.len()));
-                let ptr = match token {
-                    Some(tok) => {
-                        let tr = regs
-                            .get(tok)
-                            .cloned()
-                            .ok_or_else(|| format!("codegen: unbound {tok}"))?;
-                        let cargs = [tr, n];
-                        self.dst(|i, b, d| i.call_ptr(b, d, rt::REUSE_ALLOC, &cargs))
-                    }
-                    None => self.dst(|i, b, d| i.call_ptr(b, d, rt::ALLOC, slice::from_ref(&n))),
-                };
+                let token = token
+                    .as_ref()
+                    .map(|tok| {
+                        regs.get(tok)
+                            .map(String::as_str)
+                            .ok_or_else(|| format!("codegen: unbound {tok}"))
+                    })
+                    .transpose()?;
+                let ptr = self.alloc_ptr(fields.len(), token);
                 let cell = self.fill_obj(&ptr, *tag, &fvs);
                 let off = field_slot_off(*hole);
                 let hp = self.dst(|i, b, d| i.gep(b, d, &ptr, off));
@@ -1209,16 +1330,7 @@ impl<'a, I: Isa> Cg<'a, I> {
     fn prim(&mut self, op: CoreOp, a: &str, b: &str) -> String {
         match op {
             CoreOp::Addf | CoreOp::Subf | CoreOp::Mulf | CoreOp::Divf => {
-                let fa = self.f_in(a);
-                let fb = self.f_in(b);
-                let instr = match op {
-                    CoreOp::Addf => FloatBinOp::Fadd,
-                    CoreOp::Subf => FloatBinOp::Fsub,
-                    CoreOp::Mulf => FloatBinOp::Fmul,
-                    _ => FloatBinOp::Fdiv,
-                };
-                let rf = self.dst(|i, bf, d| i.fbin(bf, d, instr, &fa, &fb));
-                self.f_out(&rf)
+                unreachable!("float arithmetic uses scalar operands")
             }
             CoreOp::Eqf | CoreOp::Nef | CoreOp::Ltf | CoreOp::Lef | CoreOp::Gtf | CoreOp::Gef => {
                 let fa = self.f_in(a);
@@ -1241,7 +1353,7 @@ impl<'a, I: Isa> Cg<'a, I> {
                     CoreOp::Div => rt::INT_DIV,
                     _ => rt::INT_REM,
                 };
-                self.used_rt.insert(sym.into(), 2);
+                self.used_rt.insert(sym.into());
                 let args = [a.to_string(), b.to_string()];
                 self.dst(|i, bf, d| i.call(bf, d, sym, &args))
             }
@@ -1262,7 +1374,7 @@ impl<'a, I: Isa> Cg<'a, I> {
         } else {
             (IntOp::Sub, rt::INT_SUB)
         };
-        self.used_rt.insert(sym.into(), 2);
+        self.used_rt.insert(sym.into());
         let fastok = self.b.label();
         self.isa.cond_br(&mut self.b, &cond, &fast, &slow);
         self.isa.open_block(&mut self.b, &fast);
@@ -1323,7 +1435,7 @@ impl<'a, I: Isa> Cg<'a, I> {
         let slow = self.b.label();
         let merge = self.b.label();
         // Tagging is order-preserving, so immediates compare as tagged words.
-        self.used_rt.insert(rt::INT_CMP.into(), 2);
+        self.used_rt.insert(rt::INT_CMP.into());
         self.isa.cond_br(&mut self.b, &cond, &fast, &slow);
         self.isa.open_block(&mut self.b, &fast);
         let rf = self.tagged_cmp(op, a, b);
@@ -1514,21 +1626,6 @@ pub(super) fn escape_str(s: &str) -> String {
     escaped
 }
 
-/// Runtime declares for the string builtins, in table order: each is a
-/// `(symbol, arity)` pair taking and returning `i64`.
-#[cfg(feature = "mlir")]
-pub(super) fn str_builtin_decls() -> impl Iterator<Item = (String, usize)> {
-    BUILTINS
-        .iter()
-        .filter(|(_, _, kind)| *kind == BuiltinKind::Str)
-        .map(|(name, arity, _)| {
-            let sym = Builtin::from_name(name)
-                .expect("ICE: str builtin name not in Builtin")
-                .sym();
-            (sym, *arity)
-        })
-}
-
 #[cfg(test)]
 mod tests {
     use prism_core::core::builtins::{Builtin, BuiltinKind, BUILTINS};
@@ -1605,10 +1702,7 @@ mod tests {
         assert_eq!(c_def("PRISM_HDR_WORDS") * abi::WORD_BYTES, abi::HDR_BYTES);
         assert_eq!(c_def("PRISM_RC_W"), 0);
         assert_eq!(c_def("PRISM_WORD_BYTES"), abi::WORD_BYTES);
-        assert_eq!(
-            c_def("PRISM_ARITY_W") * abi::WORD_BYTES + abi::WORD_BYTES,
-            abi::HDR_BYTES
-        );
+        assert_eq!(c_def("PRISM_ARITY_W") * abi::WORD_BYTES, abi::ARITY_OFF);
         // Every stored slot (constructor field, closure capture, TRMC hole) is
         // one runtime word wide, starting right after the header: the fixed
         // stride `field_slot_off` bakes in and the C runtime walks with.

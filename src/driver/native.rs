@@ -425,9 +425,12 @@ pub(super) fn cc_link_many(
     let cc = &toolchain.cc;
     let args = cc_args(cfg);
     let runtime_toolchain = toolchain.object_context(&args);
-    let rt_dir = out.with_extension("prism_rt.d");
-    let sources = write_runtime_for(&rt_dir, runtime_profile)?;
-    let libm_archive = write_libm_archive(&rt_dir)?;
+    // Own only the workspace allocated by this invocation. Drop cleans up
+    // on every error path, including failures before linking.
+    let scratch = tempfile::tempdir()?;
+    let rt_dir = scratch.path();
+    let sources = write_runtime_for(rt_dir, runtime_profile)?;
+    let libm_archive = write_libm_archive(rt_dir)?;
     let mut stats = CcLinkStats::default();
     stats.probe_invocations += toolchain.probes;
     stats.probe_time += toolchain.probe_time;
@@ -501,7 +504,6 @@ pub(super) fn cc_link_many(
     let cc_out = result?;
     stats.link_invocations += 1;
     stats.link_time += link_started.elapsed();
-    let _ = fs::remove_dir_all(&rt_dir);
     if cc_out.status.success() {
         if !cc_out.stderr.is_empty() {
             eprint!("{}", String::from_utf8_lossy(&cc_out.stderr));

@@ -112,8 +112,13 @@ docs-core:
 # Regenerate the prepared prelude, the standard-library fingerprint table the binary embeds.
 [group('generated artifacts')]
 prelude: build-release
-    PRISM_PREPARED_PRELUDE=0 PRISM_COMPILER_CACHE=0 target/release/prism dump prepared-prelude lib/prelude.pr > target/prepared_prelude.tsv
-    mv target/prepared_prelude.tsv src/driver/prepared_prelude.tsv
+    #!/usr/bin/env bash
+    set -euo pipefail
+    tmp=$(mktemp target/prepared_prelude.tsv.XXXXXX)
+    trap 'rm -f "$tmp"' EXIT
+    PRISM_PREPARED_PRELUDE=0 PRISM_COMPILER_CACHE=0 target/release/prism dump prepared-prelude lib/prelude.pr > "$tmp"
+    chmod 644 "$tmp"
+    mv "$tmp" src/driver/prepared_prelude.tsv
 
 # Regenerate every content-addressed standard-library artifact.
 [group('generated artifacts')]

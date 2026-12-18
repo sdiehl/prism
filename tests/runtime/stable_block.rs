@@ -11,13 +11,7 @@ use prism::{format, with_prelude, Error};
 
 // A minimal stable block: `Order` is the current rung, `Order.V1` its frozen
 // predecessor, with one additive field defaulted on upgrade.
-const BLOCK: &str = r"import Wire (..)
-
-stable Order {
-  V1 = { id: Int, qty: Int, sym: String },
-  V2 = { ..V1, tif: Int = 0 }
-}
-";
+const BLOCK: &str = include_str!("../fixtures/programs/stable_block/block.pr");
 
 fn dump_core(src: &str) -> String {
     prism::dump(DumpPhase::Core, &with_prelude(src)).unwrap_or_else(|e| panic!("dump failed: {e}"))

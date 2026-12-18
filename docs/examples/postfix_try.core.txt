@@ -12,6 +12,6 @@ fn quarter(n) =
         Err(e@) =>
           return e@ to t@58
           return Err(t@58)
-    Err(e@) =>
-      return e@ to t@59
+    Err(%local0) =>
+      return %local0 to t@59
       return Err(t@59)

@@ -91,9 +91,11 @@ fn discovers_units_integration_and_unreachable() {
 // leave production Core hashes byte-identical (production neutrality).
 #[test]
 fn production_build_excludes_tests_and_is_neutral() {
-    let base = "fn inc(n) = n + 1\nfn main() = println(inc(3))\n";
-    let with_test =
-        "fn inc(n) = n + 1\ntest fn inc_adds_one() = if inc(3) == 4 then () else fail()\nfn main() = println(inc(3))\n";
+    let base = include_str!("../fixtures/programs/unformatted/prism_test/base.pr");
+    let with_test = r"fn inc(n) = n + 1
+test fn inc_adds_one() = if inc(3) == 4 then () else fail()
+fn main() = println(inc(3))
+";
     let roots = prism::default_roots(Path::new("."));
     let a = prism::namespace_root(&prism::with_prelude(base), &roots).expect("base namespace");
     let b = prism::namespace_root(&prism::with_prelude(with_test), &roots)
@@ -381,7 +383,11 @@ fn manifest_golden_fixture_round_trips() {
 // exactly as if the test did not exist.
 #[test]
 fn production_cannot_call_a_test() {
-    let src = prism::with_prelude("test fn my_test() = ()\nfn main() = my_test()\n");
+    let src = prism::with_prelude(
+        r"test fn my_test() = ()
+fn main() = my_test()
+",
+    );
     let roots = prism::default_roots(Path::new("."));
     let err = prism::check(&src)
         .err()
@@ -399,7 +405,11 @@ fn production_cannot_call_a_test() {
 #[test]
 fn parse_errors_surface_but_type_errors_are_deferred() {
     // A parse error inside a test surfaces in a production check.
-    let bad_syntax = prism::with_prelude("test fn broken() = @#$ nope\nfn main() = ()\n");
+    let bad_syntax = prism::with_prelude(
+        r"test fn broken() = @#$ nope
+fn main() = ()
+",
+    );
     assert!(
         prism::check(&bad_syntax).is_err(),
         "parse error must surface in production"
@@ -407,7 +417,9 @@ fn parse_errors_surface_but_type_errors_are_deferred() {
 
     // A well-formed test with a type error passes production check but is caught
     // by `prism test`.
-    let type_error_src = "test fn type_error() = 1 + \"s\"\nfn main() = ()\n";
+    let type_error_src = r#"test fn type_error() = 1 + "s"
+fn main() = ()
+"#;
     let full = prism::with_prelude(type_error_src);
     assert!(
         prism::check(&full).is_ok(),
@@ -429,8 +441,13 @@ fn parse_errors_surface_but_type_errors_are_deferred() {
 // undisturbed.
 #[test]
 fn project_module_interface_is_test_neutral() {
-    let base = "fn helper(n : Int) : Int = n + 1\npub fn api() : Int = helper(1)\n";
-    let with_test = "fn helper(n : Int) : Int = n + 1\npub fn api() : Int = helper(1)\ntest fn t() = if helper(1) == 2 then () else fail()\n";
+    let base = r"fn helper(n : Int) : Int = n + 1
+pub fn api() : Int = helper(1)
+";
+    let with_test = r"fn helper(n : Int) : Int = n + 1
+pub fn api() : Int = helper(1)
+test fn t() = if helper(1) == 2 then () else fail()
+";
     let roots = prism::default_roots(Path::new("."));
     let a =
         prism::module_interface(base, &prism::with_prelude(base), &roots).expect("interface base");
@@ -448,7 +465,11 @@ fn project_module_interface_is_test_neutral() {
 #[test]
 fn test_is_still_usable_as_an_identifier() {
     let src = prism::with_prelude(
-        "fn test(n : Int) : Int = n + 1\nfn main() =\n  let test = 41\n  println(test + 1)\n",
+        r"fn test(n : Int) : Int = n + 1
+fn main() =
+  let test = 41
+  println(test + 1)
+",
     );
     assert!(
         prism::check(&src).is_ok(),
@@ -473,9 +494,11 @@ fn polymorphic_test_is_rejected() {
 // neutrality, complementing the core-hash and interface checks above.
 #[test]
 fn test_only_edit_leaves_emitted_artifact_identical() {
-    let base = "fn inc(n) = n + 1\nfn main() = println(inc(3))\n";
-    let with_test =
-        "fn inc(n) = n + 1\ntest fn t() = if inc(3) == 4 then () else fail()\nfn main() = println(inc(3))\n";
+    let base = include_str!("../fixtures/programs/unformatted/prism_test/base.pr");
+    let with_test = r"fn inc(n) = n + 1
+test fn t() = if inc(3) == 4 then () else fail()
+fn main() = println(inc(3))
+";
     let roots = prism::default_roots(Path::new("."));
     let cfg = Config::default();
     let lower = |src: &str| {
@@ -499,10 +522,16 @@ fn test_cannot_be_imported_by_another_module() {
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(
         dir.join("Lib.pr"),
-        "pub fn ok() : Int = 1\ntest fn secret() = if ok() == 1 then () else fail()\n",
+        r"pub fn ok() : Int = 1
+test fn secret() = if ok() == 1 then () else fail()
+",
     )
     .unwrap();
-    let main = prism::with_prelude("import Lib\nfn main() = Lib.secret()\n");
+    let main = prism::with_prelude(
+        r"import Lib
+fn main() = Lib.secret()
+",
+    );
     let roots = prism::default_roots(&dir);
     let err = prism::check_validated_on_in(&main, &roots, &Config::default())
         .expect_err("a production import of another module's test must fail");
@@ -598,7 +627,9 @@ fn exit_status_reflects_failures_and_fail_if_no_tests() {
     let failing = write_temp(
         "prism_test_exit_bad",
         "src.pr",
-        "test fn a() = ()\ntest fn b() = fail()\n",
+        r"test fn a() = ()
+test fn b() = fail()
+",
     );
 
     assert!(
@@ -760,7 +791,9 @@ entry = "src/Dep.pr"
     .unwrap();
     std::fs::write(
         dir.join("dep/src/Dep.pr"),
-        "pub fn helper() : Int = 7\ntest fn dep_internal_test() = if helper() == 7 then () else fail()\n",
+        r"pub fn helper() : Int = 7
+test fn dep_internal_test() = if helper() == 7 then () else fail()
+",
     )
     .unwrap();
     std::fs::write(
@@ -782,7 +815,10 @@ dep = { path = "../dep" }
     .unwrap();
     std::fs::write(
         dir.join("app/src/main.pr"),
-        "import Dep\nfn main() = println(Dep.helper())\ntest fn app_test() = if Dep.helper() == 7 then () else fail()\n",
+        r"import Dep
+fn main() = println(Dep.helper())
+test fn app_test() = if Dep.helper() == 7 then () else fail()
+",
     )
     .unwrap();
     dir
@@ -820,17 +856,23 @@ entry = "src/main.pr"
     .unwrap();
     std::fs::write(
         dir.join("src/main.pr"),
-        "import Lib\nfn main() = println(Lib.pub_fn())\n",
+        r"import Lib
+fn main() = println(Lib.pub_fn())
+",
     )
     .unwrap();
     std::fs::write(
         dir.join("src/Lib.pr"),
-        "fn priv_fn() : Int = 1\npub fn pub_fn() : Int = priv_fn()\n",
+        r"fn priv_fn() : Int = 1
+pub fn pub_fn() : Int = priv_fn()
+",
     )
     .unwrap();
     std::fs::write(
         dir.join("tests/reach.pr"),
-        "import Lib\ntest fn touches_private() = if Lib.priv_fn() == 1 then () else fail()\n",
+        r"import Lib
+test fn touches_private() = if Lib.priv_fn() == 1 then () else fail()
+",
     )
     .unwrap();
     dir

@@ -807,12 +807,8 @@ fn alloc_bytes_o2(template: &str, tag: &str, n: i64) -> i64 {
 // A bignum can never equal a tagged integer. Sending this comparison to
 // the general comparator boxes the literal once per iteration. Temporary
 // bignums count towards allocated bytes even when the cell count stays flat.
-const MIXED_INT_EQUALITY: &str = "
-fn scan(n : Int, x : Int) : Int =
-  if n == 0 || x == 32 then n else scan(n - 1, x)
-
-fn main() = println(scan(__N__, 4611686018427387904))
-";
+const MIXED_INT_EQUALITY: &str =
+    include_str!("../fixtures/programs/unformatted/perf_gate/mixed_int_equality.pr");
 
 #[test]
 fn equality_with_a_small_literal_never_boxes_it_per_iteration() {
@@ -1027,10 +1023,77 @@ fn fbip_reuse_fires_at_runtime() {
 }
 
 #[test]
+fn buffer_write_bytes_grow_only_with_initial_capacity() {
+    require_cc();
+    let bytes = |size| {
+        let full = perf_src_n(include_str!("../cases/perf/buffer_write.pr"), size);
+        stat_src_o2(
+            &full,
+            &format!("buffer-write-{size}"),
+            ALLOC_STATS,
+            ALLOCATED_BYTES_SUFFIX,
+        )
+        .unwrap()
+    };
+    let (small, large) = (100, 10_000);
+    assert_eq!(
+        bytes(large) - bytes(small),
+        (large - small) * i64::try_from(size_of::<f64>()).unwrap()
+    );
+}
+
+// A possible singular pivot keeps the loop on cells. Compare allocation
+// traffic to the same loop with the exit removed, independent of CPU load.
+#[test]
+fn buffer_write_with_inline_throw_stays_within_twice_promoted_lu_bytes() {
+    require_cc();
+    let checked = include_str!("../cases/perf/flat_lu.pr");
+    let direct = checked.replace("throw Singular(j)", "()");
+    assert_ne!(checked, direct);
+    let bytes = |src: &str, tag| {
+        stat_src_o2(
+            &prism::with_prelude(src),
+            tag,
+            ALLOC_STATS,
+            ALLOCATED_BYTES_SUFFIX,
+        )
+        .unwrap()
+    };
+    assert!(bytes(checked, "lu-checked") <= 2 * bytes(&direct, "lu-direct"));
+}
+
+#[test]
+fn float_updates_allocate_only_setup_and_result_cells() {
+    require_cc();
+    let template = include_str!("../cases/perf/lu_update.pr");
+    let cells =
+        |n, tag| stat_src_o2(&perf_src_n(template, n), tag, ALLOC_STATS, ALLOCATED_SUFFIX).unwrap();
+    assert_eq!(cells(10, "short-update"), cells(10_000, "long-update"));
+}
+
+#[test]
+fn matrix_row_update_has_constant_cell_cost() {
+    require_cc();
+    let template = r"import Data.Matrix (..)
+
+fn main() =
+  let m = zeros(2, __N__)
+  let result = subtract_scaled_row(m, 1, 0, 0.5, 0)
+  println(result[1, 0])
+";
+    let cells =
+        |n, tag| stat_src_o2(&perf_src_n(template, n), tag, ALLOC_STATS, ALLOCATED_SUFFIX).unwrap();
+    assert_eq!(cells(10, "short-row"), cells(10_000, "long-row"));
+}
+
+#[test]
 fn promoted_loop_allocates_no_cells() {
     require_cc();
     for (name, template) in [
         ("local_scalar", PERF_STACK_LOCAL),
+        ("counted", PERF_FLAT_VAR_FOR),
+        ("return", PERF_FLAT_EARLY_RETURN),
+        ("break", PERF_STACK_BREAK_WHILE),
         ("local_pair", PERF_STACK_VAR_WHILE),
         ("local_nested", PERF_NESTED_LOCAL),
     ] {
@@ -1087,6 +1150,9 @@ fn runs_in_bounded_stack(full: &str, tag: &str, stack_kb: u32) -> Result<(), Str
 #[test]
 fn loops_run_in_constant_stack() {
     require_cc();
+    let nested =
+        include_str!("../fixtures/tier_equiv/counted_exit.pr").replace("nested(4)", "nested(700)");
+    runs_in_bounded_stack(&prism::with_prelude(&nested), "nested ranges", 2048).unwrap();
     let n = 1_000_000;
     let cases: &[(&str, &str)] = &[
         ("pure tail recursion", PERF_STACK_TAIL_RECURSION),
@@ -1230,7 +1296,12 @@ fn scheduler_yield_loop_runs_in_constant_stack() {
 // Prelude-free (`println` is a builtin, the type is inline) so the check is a
 // pure function of the match compiler, independent of stdlib state.
 fn guarded_match(n: usize) -> String {
-    let mut s = String::from("type T = A | B(Int)\nfn test(p : (T, Int)) : Int =\n  match p of\n");
+    let mut s = String::from(
+        r"type T = A | B(Int)
+fn test(p : (T, Int)) : Int =
+  match p of
+",
+    );
     for i in 0..n {
         // A refutable head (`B(x)`) on each arm keeps the wildcard fallthrough
         // arm alive through match compilation, which is what triggers the
@@ -1239,7 +1310,11 @@ fn guarded_match(n: usize) -> String {
     }
     // A distinctive default whose occurrence count is the fallthrough copy count.
     s.push_str("    _ => 31337\n");
-    s.push_str("fn main() : Unit ! {IO} =\n  println(test((B(2), 3)))\n");
+    s.push_str(
+        r"fn main() : Unit ! {IO} =
+  println(test((B(2), 3)))
+",
+    );
     s
 }
 

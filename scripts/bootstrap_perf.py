@@ -10,6 +10,8 @@ import tempfile
 import time
 from pathlib import Path
 
+import bootstrap_loops as loops
+import bootstrap_sample
 import lexperf as lex
 from bootstrap_shadow import core_session
 
@@ -38,22 +40,27 @@ def measure(cmd, reps, normalize=lambda data: data):
         if normalize(output) != expected:
             raise ValueError(f"unstable result for {cmd}")
     rss, insns = lex.process_cost(cmd)
-    counted = run(cmd, PRISM_ALLOC_STATS="1", PRISM_CHECK_LEAKS="1")
+    counted = run(cmd, PRISM_ALLOC_STATS="1", PRISM_CHECK_LEAKS="1", PRISM_RC_STATS="1")
     if normalize(counted.stdout) != expected:
         raise ValueError(f"instrumentation changed result for {cmd}")
     stats = counted.stderr.decode()
 
     def counter(label):
-        found = re.search(r"prism: (\d+) " + label, stats)
+        found = re.search(r"^prism: (\d+) " + label + "$", stats, re.M)
         return int(found[1]) if found else None
 
-    if counter("cells leaked"):
+    native = counter("cells allocated") is not None
+    if native and counter("cells leaked") != 0:
         raise ValueError(f"worker leaked for {cmd}")
     return dict(
         seconds=samples,
         median_seconds=statistics.median(samples),
         max_rss_bytes=rss,
         instructions=insns,
+        increments=counter("rc increments"),
+        decrements=counter("rc decrements"),
+        cell_increments=counter("rc increments on cells"),
+        cell_decrements=counter("rc decrements on cells"),
         cells=counter("cells allocated"),
         cell_bytes=counter("cell bytes allocated"),
         result=lex.bytes_identity(expected, "normalized stdout"),
@@ -176,12 +183,140 @@ def core(reps):
     )
 
 
+def native_row(cmd, reps, units, unit, check=None):
+    def validate(output):
+        if check and not check(output):
+            raise ValueError(f"unexpected worker output for {cmd}: {output[:120]}")
+        return output
+
+    row = measure(cmd, reps, validate)
+    metrics = (
+        "cells",
+        "cell_bytes",
+        "increments",
+        "decrements",
+        "cell_increments",
+        "cell_decrements",
+    )
+    if any(row[key] is None for key in metrics):
+        raise ValueError(f"missing native counters for {cmd}")
+    row.update(
+        unit=unit,
+        units=units,
+        executable=lex.file_identity(cmd[0]),
+        per_unit={
+            key: row[key] / units
+            for key in (*metrics, "instructions", "median_seconds")
+            if row[key] is not None
+        },
+    )
+    return row
+
+
+def numeric(cli, directory, reps):
+    rows = {}
+    answers = {}
+
+    def collect(name, source, units, unit, group, expected=None):
+        path = directory / f"{name}.pr"
+        path.write_text(source)
+        exe = directory / name
+        run([cli, "-O2", path, "-o", exe])
+        result = run([exe]).stdout
+        if expected is not None and float(result) != expected:
+            raise ValueError(f"wrong {name} result: {result}")
+        if answers.setdefault(group, result) != result:
+            raise ValueError(f"{group} variants disagree at {name}")
+        row = native_row([exe], reps, units, unit, lambda out: out == result)
+        row.update(
+            source=lex.bytes_identity(source.encode(), name),
+            answer=result.decode().strip(),
+        )
+        rows[name] = row
+        print(name, row["instructions"], row["cells"], flush=True)
+
+    for name, source, size in loops.buffers():
+        collect(
+            name, source, loops.WRITES, "write", name, (loops.WRITES - 1) // (size - 1)
+        )
+    for name, source, order in loops.lu():
+        updates = sum(i * (i + 1) for i in range(order))
+        collect(name, source, updates, "trailing update including setup", order)
+    for name, source in loops.kernels():
+        collect(name, source, loops.INNER, "row update", "kernel", 1.5)
+    return dict(flags=["-O2"], rows=rows)
+
+
+def workers(cli, directory, reps, frame, packet, source, syntax_driver, rust):
+    rows = {}
+    for layer in lex.LAYERS:
+        cmd = [syntax_driver, source, layer]
+        count = int(run([rust, source, layer]).stdout.split()[0])
+        rows[layer] = native_row(
+            cmd,
+            reps,
+            source.stat().st_size,
+            "source byte",
+            lambda out, count=count: int(out) == count and count > 0,
+        )
+        rows[layer]["source"] = lex.file_identity(source)
+    check = directory / "checker"
+    run([cli, "packages/tc/src/Bootstrap.pr", "-o", check])
+    cmd = [check, "--artifact-files", *packet]
+    rows["checker"] = native_row(
+        cmd,
+        reps,
+        Path(INPUTS[-1]).stat().st_size,
+        "source byte",
+        lambda out: b"\nFACT\t" in out and out.endswith(b"DIFF\tNONE\n"),
+    )
+    rows["checker"]["packet"] = list(map(lex.file_identity, packet))
+    rows["checker"]["source"] = lex.file_identity(INPUTS[-1])
+    probe = directory / "core"
+    run([cli, "benches/coreprobe.pr", "-o", probe])
+    original = Path("packages/tc/src/Bootstrap.pr")
+    rows["core"] = native_row(
+        [probe, frame, "rewrite", str(SWEEPS)],
+        reps,
+        original.stat().st_size * SWEEPS,
+        "source byte per sweep",
+        lambda out: out.endswith(b"ok\n"),
+    )
+    rows["core"].update(
+        source=lex.file_identity(original),
+        frame=lex.file_identity(frame),
+        sweeps=SWEEPS,
+    )
+    return rows
+
+
+def compare(current, previous):
+    for group in ("numeric", "workers"):
+        left, right = current[group], previous[group]
+        if group == "numeric":
+            left, right = left["rows"], right["rows"]
+        for name, row in left.items():
+            for key in ("source", "frame", "result"):
+                if key in row and row[key]["sha256"] != right[name][key]["sha256"]:
+                    raise ValueError(f"{name} {key} differs between builds")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         "--qualify",
         action="store_true",
         help="also check the per-class token instruction limit",
+    )
+    parser.add_argument(
+        "--sample",
+        action="store_true",
+        help="collect macOS leaf samples on the baseline or current build",
+    )
+    parser.add_argument(
+        "--baseline",
+        type=Path,
+        help="also profile a release tree prepared with just coreprobe",
     )
     parser.add_argument("--reps", type=int, default=DEFAULT_REPS)
     parser.add_argument(
@@ -191,6 +326,8 @@ def main():
     if args.reps < 1:
         parser.error("positive repetition count required")
     os.chdir(lex.ROOT)
+    for name in ("PRISM_ALLOC_STATS", "PRISM_RC_STATS", "PRISM_CHECK_LEAKS"):
+        os.environ.pop(name, None)
     os.environ["PRISM_COMPILER_CACHE"] = "0"
     rust, cli = lex.build_drivers(False)
     with tempfile.TemporaryDirectory() as directory:
@@ -223,6 +360,45 @@ def main():
             print("Token instruction gate passed:", receipt["qualification"]["passes"])
         receipt["checker"] = checker(cli)
         receipt["core"] = core(args.reps)
+        directory = Path(directory)
+        run(
+            [
+                "cargo",
+                "test",
+                "--release",
+                "-p",
+                "prism-cli",
+                "--lib",
+                "capture_checker_packet",
+                "--",
+                "--ignored",
+            ]
+        )
+        folder = Path("target/checker-packet")
+        packet = [folder / str(i) for i in range(int((folder / "count").read_text()))]
+        source = directory / "stdlib.pr"
+        source.write_text(lex.classes("parse")[0][2](lex.SIZES[-1]))
+        frame = Path("target/coreprobe-bootstrap.bin")
+        receipt["numeric"] = numeric(cli, directory, args.reps)
+        receipt["workers"] = workers(
+            cli, directory, args.reps, frame, packet, source, native, rust
+        )
+        if args.baseline:
+            root = args.baseline.resolve()
+            cli = root / "target/release/prism"
+            frame = root / frame
+            previous = lex.compile_prism_driver(cli, directory / "previous")
+            receipt["baseline"] = dict(
+                compiler=lex.file_identity(cli),
+                numeric=numeric(cli, directory, args.reps),
+                workers=workers(
+                    cli, directory, args.reps, frame, packet, source, previous, rust
+                ),
+            )
+            compare(receipt, receipt["baseline"])
+        if args.sample:
+            target = receipt.get("baseline", receipt)
+            target["samples"] = bootstrap_sample.collect(cli, frame, packet, source)
     args.output.write_text(json.dumps(receipt, indent=2) + "\n")
     for row in receipt["syntax"]:
         print(row["source"]["path"], row["layer"], row["instruction_ratio"])

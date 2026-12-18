@@ -1,6 +1,6 @@
 [package]
 name = "prism"
-version = "0.29.0"
+version = "0.30.0"
 authors = ["Stephen Diehl <stephen.m.diehl@gmail.com>"]
 categories = ["compilers"]
 default-run = "prism"
@@ -12,44 +12,10 @@ repository = "https://github.com/sdiehl/prism"
 description = "An effect-typed functional language with a call-by-push-value core that compiles to native code through LLVM."
 
 [dependencies]
-anstyle = "1"
-ariadne = "0.6"
-blake3 = "1"
-clap = { version = "4", features = ["derive"], optional = true }
-glob = { version = "0.3", optional = true }
-imbl = "7"
-libmimalloc-sys = { version = "0.1", optional = true }
-logos = "0.16"
-marginalia = "0.4.0"
-num-bigint = "0.5.0"
-prism-common = { path = "crates/prism-common" }
-prism-core = { path = "crates/prism-core" }
-prism-lineage = { path = "crates/prism-lineage" }
-prism-native = { path = "crates/prism-native", optional = true }
-prism-store = { path = "crates/prism-store" }
-prism-syntax = { path = "crates/prism-syntax" }
-rustyline = { version = "18.0", optional = true }
-serde = { version = "1", features = ["derive"] }
-serde_json = { version = "1", features = ["unbounded_depth"] }
-sha2 = "0.11"
-stacker = "0.1"
-thiserror = "2.0"
-toml = { version = "1", optional = true }
+prism-cli = { path = "crates/prism-cli", optional = true, default-features = false }
+prism-compiler = { path = "crates/prism-compiler", default-features = false }
+serde_json = { version = "1", optional = true }
 wasm-bindgen = { version = "0.2", optional = true }
-
-# Unix advisory file locking (`flock`) for the on-disk store index. Only pulled
-# for unix targets; the wasm build has no filesystem and uses a no-op fallback.
-[target.'cfg(unix)'.dependencies]
-rustix = { version = "1", features = ["fs", "event"] }
-
-# The wasm interpreter cannot FFI into the vendored C libm (no C toolchain in that
-# build), so it falls back to the pure-Rust `libm` crate for transcendentals. This
-# differs from the vendored copy by about 1 ULP on a few functions: a documented,
-# ungated, browser-only boundary (there is no native backend in the browser). On
-# native, the interpreter FFIs the vendored `prism_m_*` symbols instead, so this
-# dependency is never pulled for a native build.
-[target.'cfg(target_arch = "wasm32")'.dependencies]
-libm = "0.2.16"
 
 # Runs the playground smoke under node: a `cargo check` compiles the wasm build
 # but never executes it, so a default-path host syscall (a store open, a clock
@@ -58,9 +24,6 @@ libm = "0.2.16"
 [target.'cfg(target_arch = "wasm32")'.dev-dependencies]
 wasm-bindgen-test = "0.3"
 
-[build-dependencies]
-blake3 = "1"
-
 [dev-dependencies]
 blake3 = "1"
 # Lean bench harness (no plotting/rayon pull-in): just the measurement engine for
@@ -68,8 +31,14 @@ blake3 = "1"
 criterion = { version = "0.8", default-features = false, features = ["cargo_bench_support"] }
 indoc = "2"
 insta = { version = "1.41", features = ["glob"] }
+marginalia = "0.4.0"
+num-bigint = "0.5.0"
+prism-common = { path = "crates/prism-common" }
 prism-core = { path = "crates/prism-core", features = ["test-hooks"] }
+prism-syntax = { path = "crates/prism-syntax" }
 rstest = "0.27.0"
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["unbounded_depth"] }
 
 [[bench]]
 name = "compile"
@@ -87,26 +56,15 @@ harness = false
 #   cargo build --target wasm32-unknown-unknown --no-default-features --features wasm
 [features]
 default = ["native"]
-native = [
-  "project",
-  "dep:prism-native",
-  "dep:clap",
-  "dep:rustyline",
-  "dep:glob",
-  "prism-core/native",
-]
-# Project manifests and the package layout, without the native backend: what an
-# editor needs to resolve a file's search path the way `prism check` does.
-project = ["dep:toml", "prism-core/native"]
-mlir = ["native", "prism-native/mlir"]
-wasm = ["dep:wasm-bindgen", "prism-syntax/wasm"]
-# Opt-in: route the native C runtime allocator through mimalloc. The mi_*
-# symbols come from the libmimalloc-sys crate (no in-tree source).
-mimalloc = ["dep:libmimalloc-sys"]
+native = ["project", "prism-cli/native", "prism-compiler/native"]
+project = ["dep:prism-cli"]
+mlir = ["native", "prism-cli/mlir"]
+wasm = ["dep:wasm-bindgen", "dep:serde_json", "prism-compiler/wasm"]
+mimalloc = ["prism-compiler/mimalloc", "prism-cli?/mimalloc"]
 
 [lib]
 name = "prism"
-path = "src/lib.rs"
+path = "src/facade.rs"
 # Native builds and tests link the rlib; the ~23 MB `cdylib` is only the
 # wasm-bindgen output and was dead weight on every native build. The wasm recipe
 # (`just wasm`) asks for the cdylib explicitly via `cargo rustc --crate-type
@@ -197,7 +155,9 @@ pre-release-replacements = [
 
 [workspace]
 members = [
+  "crates/prism-cli",
   "crates/prism-common",
+  "crates/prism-compiler",
   "crates/prism-core",
   "crates/prism-lineage",
   "crates/prism-native",
@@ -210,7 +170,7 @@ exclude = ["tools/prismup"]
 resolver = "2"
 
 [workspace.package]
-version = "0.29.0"
+version = "0.30.0"
 authors = ["Stephen Diehl <stephen.m.diehl@gmail.com>"]
 edition = "2021"
 license = "MIT"

@@ -363,7 +363,7 @@ instance eqStr : Eq(String)
 
 ### `eqFloat`
 
-```prism,def,h-41b0f65d424091d0eb27334f78e9f30c797f4f8490263c13d7857285047ef6f0
+```prism,def,h-f545b3dc1958deb6ce1965c5ddf180c5478a65fa63d93125b94b615d47994e31
 instance eqFloat : Eq(Float)
 ```
 
@@ -411,7 +411,7 @@ instance ordChar : Ord(Char)
 
 ### `ordFloat`
 
-```prism,def,h-4da38a4d8d977ede9bcacea5274daf633ccb5977ba28f4722a9d12a19b006709
+```prism,def,h-a8acc119ae759d0671664b8fb0cb26669ac990943ee789a2e0457819e12a674f
 instance ordFloat : Ord(Float)
 ```
 
@@ -907,7 +907,7 @@ false
 
 ### `gcd`
 
-```prism,sig,h-8e9ee5e5fd351c8ae840165cc02f9467a84c08450036071bc6b165f242d872a0
+```prism,sig,h-932878a415cf28cf4c85303492ee0ed537e48acdc575fc368593ddbd552e40d3
 gcd : (Int, Int) -> Int
 ```
 
@@ -923,7 +923,7 @@ gcd(12, 18)
 
 ### `lcm`
 
-```prism,sig,h-7905e87dabf76d50b2e96596b61d212268a1a69bafe944532593b05502ba44d4
+```prism,sig,h-3e9092d281a6d3f9ae51e9c17abdfd0061cb8cf90d52a1af3db6178671dfdae0
 lcm : (Int, Int) -> Int
 ```
 
@@ -1238,6 +1238,38 @@ at_array(array_of_list([5, 6, 7]), 2)
 ```output
 7
 ```
+
+### `at_float_buf`
+
+```prism,sig,h-1535262b04d6bbcfca7f25eecfd98212f39c0376ccc927734402604127629252
+at_float_buf : (FloatBuf, Int) -> Float ! {Fail}
+```
+
+Read a FloatBuf element, performing Fail for an invalid index.
+
+### `at_int_buf`
+
+```prism,sig,h-a0963a3ff4c3fa205839f781588366a1a9bdfe71cc8c89b56f25e2bb03fdcf7b
+at_int_buf : (IntBuf, Int) -> I64 ! {Fail}
+```
+
+Read an IntBuf element, performing Fail for an invalid index.
+
+### `put_float_buf`
+
+```prism,sig,h-8a2cbd22c94df70e11ca02fdf6b63a7451c469d2a2452913fea6d2efdb59fa75
+put_float_buf : (FloatBuf, Int, Float) -> FloatBuf
+```
+
+Replace a FloatBuf element, ignoring an out-of-range write.
+
+### `put_int_buf`
+
+```prism,sig,h-96f146895d81c164de50a1430b6323d59ed8d3e35df47ffbc54c67993830f5f1
+put_int_buf : (IntBuf, Int, I64) -> IntBuf
+```
+
+Replace an IntBuf element, ignoring an out-of-range write.
 
 ### `at_hashmap`
 

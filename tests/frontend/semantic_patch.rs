@@ -9,7 +9,7 @@ use serde_json::Value;
 
 use crate::support::{assert_success, prism, run_with_store as run, success_json, TempDir};
 
-const SOURCE: &str = "fn patch_leaf(x : Int) : Int = x + 1\n\nfn main() = println(patch_leaf(4))\n";
+const SOURCE: &str = include_str!("../fixtures/programs/semantic_patch/definition.pr");
 const REPLACEMENT: &str = "fn patch_leaf(x : Int) : Int = x + 2\n";
 
 #[test]
@@ -195,7 +195,12 @@ fn behavior_receipt_accepts_equivalence_and_refuses_ambient_host_inputs() {
 
     let output_path = temp.join("must-not-exist.txt");
     let ambient_source = format!(
-        "fn patch_leaf(x : Int) : Int = x + 1\n\nfn main() =\n  write_file(\"{}\", \"bad\")\n  println(patch_leaf(4))\n",
+        r#"fn patch_leaf(x : Int) : Int = x + 1
+
+fn main() =
+  write_file("{}", "bad")
+  println(patch_leaf(4))
+"#,
         output_path.display()
     );
     fs::write(&source, ambient_source).unwrap();

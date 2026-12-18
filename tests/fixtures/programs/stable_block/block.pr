@@ -1,0 +1,6 @@
+import Wire (..)
+
+stable Order {
+  V1 = { id: Int, qty: Int, sym: String },
+  V2 = { ..V1, tif: Int = 0 }
+}

@@ -1,0 +1,11 @@
+effect Peek
+  peek(Int) : Int
+
+fn ask() : Int ! {Peek} = peek(4) + peek(7)
+
+fn peeked() =
+  handle ask() with
+    peek(n) resume k => k(n) + k(n * 2)
+    return r => r
+
+fn main() = println(peeked())

@@ -3,8 +3,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
 
 use super::abi::{idx64, STATIC_CELL, STR_TAG};
-use super::emit::{emit_with_isa, escape_str, str_builtin_decls};
+use super::emit::{emit_with_isa, escape_str};
 use super::isa::{Buf, Cmp, FloatBinOp, FloatIntrinsic, IntOp, Isa, WideIsa};
+use super::rt::{AbiType, SIGNATURES};
 use prism_core::core::LoweredCore;
 use prism_core::types::CtorInfo;
 
@@ -12,6 +13,35 @@ use prism_core::types::CtorInfo;
 /// `mlir-translate --mlir-to-llvmir` with no pass pipeline. Constants are
 /// `llvm.mlir.constant` ops. Merges are blocks with one block argument.
 struct MlirText;
+
+const fn abi_type(ty: AbiType) -> &'static str {
+    match ty {
+        AbiType::Word => "i64",
+        AbiType::Double => "f64",
+        AbiType::Pointer | AbiType::CString => "!llvm.ptr",
+        AbiType::Void => unreachable!(),
+    }
+}
+
+impl MlirText {
+    fn declare_runtime(out: &mut String, seen: &mut BTreeSet<String>, name: &str) {
+        if seen.insert(name.to_owned()) {
+            let sig = &SIGNATURES[name];
+            let params = sig
+                .params
+                .iter()
+                .copied()
+                .map(abi_type)
+                .collect::<Vec<_>>()
+                .join(", ");
+            write!(out, "llvm.func @{name}({params})").unwrap();
+            if sig.result != AbiType::Void {
+                write!(out, " -> {}", abi_type(sig.result)).unwrap();
+            }
+            out.push('\n');
+        }
+    }
+}
 
 impl Isa for MlirText {
     fn wide(&self) -> Option<&dyn WideIsa> {
@@ -128,12 +158,6 @@ impl Isa for MlirText {
 
     fn f_call1(&self, b: &mut Buf, dst: &str, sym: &str, a: &str) {
         b.line(&format!("{dst} = llvm.call @{sym}({a}) : (f64) -> f64"));
-    }
-
-    fn declare_f(&self, out: &mut String, seen: &mut BTreeSet<String>, sym: &str) {
-        if seen.insert(sym.to_string()) {
-            writeln!(out, "llvm.func @{sym}(f64) -> f64").unwrap();
-        }
     }
 
     fn fneg(&self, b: &mut Buf, dst: &str, x: &str) {
@@ -256,70 +280,20 @@ impl Isa for MlirText {
     }
 
     fn prelude(&self, out: &mut String, seen: &mut BTreeSet<String>) {
-        // The fixed runtime declarations. Some (the `taq` ops) also reach the
-        // per-use declares below, so each is registered in `seen` to keep the
-        // textual module from declaring a symbol twice (which fails to verify).
-        const FIXED: &[&str] = &[
-            "llvm.func @printf(!llvm.ptr, ...) -> i32",
-            "llvm.func @prism_alloc(i64) -> !llvm.ptr",
-            "llvm.func @prism_apply_error()",
-            "llvm.func @prism_match_error()",
-            "llvm.func @prism_fatal(i64)",
-            "llvm.func @prism_error_int(i64)",
-            "llvm.func @prism_rc_inc(i64)",
-            "llvm.func @prism_rc_dec(i64)",
-            "llvm.func @prism_reuse_token(i64) -> i64",
-            "llvm.func @prism_reuse_alloc(i64, i64) -> !llvm.ptr",
-            "llvm.func @prism_ref_new(i64) -> i64",
-            "llvm.func @prism_ref_get(i64) -> i64",
-            "llvm.func @prism_ref_set(i64, i64)",
-            "llvm.func @prism_effop_alloc()",
-            "llvm.func @prism_drive_step()",
-            "llvm.func @prism_taq_snoc(i64, i64) -> i64",
-            "llvm.func @prism_taq_concat(i64, i64) -> i64",
-            "llvm.func @prism_taq_uncons(i64) -> i64",
-            "llvm.func @prism_frame_bind(i64, i64, i64) -> i64",
-            "llvm.func @prism_frame_handle(i64, i64, i64) -> i64",
-            "llvm.func @prism_frame_mask(i64, i64) -> i64",
-            "llvm.func @prism_kont_splice(i64, i64) -> i64",
-            "llvm.func @prism_drive_enter() -> i64",
-            "llvm.func @prism_drive_leave(i64, i64) -> i64",
-            "llvm.func @prism_box(i64) -> i64",
-            "llvm.func @prism_unbox(i64) -> i64",
-            "llvm.func @prism_print_int(i64)",
-            "llvm.func @prism_print_float(i64)",
-            "llvm.func @prism_print_nl()",
-            "llvm.func @prism_prim_read_int() -> i64",
-            "llvm.func @prism_prim_read_line() -> i64",
-            "llvm.func @prism_prim_rand() -> i64",
-            "llvm.func @prism_srand(i64)",
-            // The saturating fp->int intrinsic, called by `fptosi_sat`. Quoted
-            // because the symbol has dots; `mlir-translate` binds it to the real
-            // `@llvm.fptosi.sat.i64.f64` (an unused declaration is harmless).
-            "llvm.func @\"llvm.fptosi.sat.i64.f64\"(f64) -> i64",
-        ];
-        for line in FIXED {
-            let name = line
-                .split('@')
-                .nth(1)
-                .and_then(|s| s.split('(').next())
-                .unwrap_or("")
-                .trim();
-            if seen.insert(name.to_string()) {
-                out.push_str(line);
-                out.push('\n');
-            }
-        }
-        for (sym, arity) in str_builtin_decls() {
-            self.declare(out, seen, &sym, arity);
+        out.push_str("llvm.func @printf(!llvm.ptr, ...) -> i32\n");
+        out.push_str("llvm.func @\"llvm.fptosi.sat.i64.f64\"(f64) -> i64\n");
+        for name in SIGNATURES.keys() {
+            Self::declare_runtime(out, seen, name);
         }
         Self::fmt_global(out, "fmt_s", "%s");
     }
 
-    fn declare(&self, out: &mut String, seen: &mut BTreeSet<String>, sym: &str, arity: usize) {
-        if seen.insert(sym.to_string()) {
-            writeln!(out, "llvm.func @{sym}({}) -> i64", i64s(arity)).unwrap();
-        }
+    fn declare_f(&self, out: &mut String, seen: &mut BTreeSet<String>, sym: &str) {
+        Self::declare_runtime(out, seen, sym);
+    }
+
+    fn declare(&self, out: &mut String, seen: &mut BTreeSet<String>, sym: &str, _arity: usize) {
+        Self::declare_runtime(out, seen, sym);
     }
 
     // A string literal's static cell: the exact heap str-cell shape

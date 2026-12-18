@@ -728,7 +728,13 @@ impl Deref for LoweredCore {
 // the platform scan over the reachable set, misreport a program as needing input.
 #[must_use]
 pub fn reachable_fns(core: &Core) -> BTreeSet<Sym> {
-    reach(core).0.into_keys().collect()
+    reachable_from(core, Sym::new(ENTRY_POINT))
+}
+
+/// Definitions reachable from an explicit execution root, including a test harness.
+#[must_use]
+pub fn reachable_from(core: &Core, entry: Sym) -> BTreeSet<Sym> {
+    reach_from(core, entry).0.into_keys().collect()
 }
 
 /// Every name reachable from `main`, each with the name that first reached it.
@@ -758,8 +764,11 @@ impl Reach {
 /// The reachability walk behind [`reachable_fns`], keeping the predecessors.
 #[must_use]
 pub fn reach(core: &Core) -> Reach {
+    reach_from(core, Sym::new(ENTRY_POINT))
+}
+
+fn reach_from(core: &Core, entry: Sym) -> Reach {
     let fn_map: BTreeMap<Sym, &CoreFn> = core.fns.iter().map(|f| (f.name, f)).collect();
-    let entry = Sym::new(ENTRY_POINT);
     let mut preds = BTreeMap::from([(entry, None)]);
     let mut queue = std::collections::VecDeque::from([entry]);
     while let Some(name) = queue.pop_front() {

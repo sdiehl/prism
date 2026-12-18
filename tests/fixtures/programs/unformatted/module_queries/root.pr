@@ -1,0 +1,2 @@
+import A
+fn main() : Int = A.total()

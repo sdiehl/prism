@@ -1,4 +1,13 @@
 pub(super) fn fmt_float(f: f64) -> String {
+    // Overflow literals parse to infinity. "inf" would reparse as a binder.
+    if f.is_infinite() {
+        return if f.is_sign_negative() {
+            "-1e999"
+        } else {
+            "1e999"
+        }
+        .into();
+    }
     let s = format!("{f}");
     if f.is_finite() && !s.contains(['.', 'e', 'E']) {
         format!("{s}.0")

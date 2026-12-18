@@ -1,0 +1,66 @@
+-- LU decomposition with partial pivoting. The first pivot is zero,
+-- so row 1 moves to the top. Read A in the printed row order to get L * U.
+-- Try replacing the last row with the first to see a singular pivot.
+
+import Data.Matrix (..)
+
+error Singular(Int)
+
+type Lu = Lu { l: Matrix, u: Matrix, p: IntBuf }
+
+fn lu(a : Matrix) =
+  let n = rows(a)
+  guard(cols(a) == n)
+  var u := a
+  var l := zeros(n, n)
+  var p := identity_perm(n)
+  for j in srange(0, n) do
+    -- Pivot on the largest remaining entry in column j.
+    var best := j
+    for i in srange(j + 1, n) do
+      if abs_float(u[i, j]) > abs_float(u[best, j]) then
+        best := i
+    if u[best, j] == 0.0 then
+      throw Singular(j)
+    if best > j then
+      u := swap_rows(u, j, best)
+      l := swap_rows_upto(l, j, best, j)
+      p := swap_perm(p, j, best)
+    -- Record each multiplier in L as we clear the column below the pivot.
+    l[j, j] := 1.0
+    let pivot = u[j, j]
+    for i in srange(j + 1, n) do
+      let f = u[i, j] / pivot
+      l[i, j] := f
+      u := subtract_scaled_row(u, i, j, f, j)
+  Lu { l = l, u = u, p = p }
+
+fn row(a : Matrix, i : Int, x : Float, y : Float, z : Float) =
+  var m := a
+  m[i, 0] := x
+  m[i, 1] := y
+  m[i, 2] := z
+  m
+
+fn display(a : Matrix) =
+  for i in srange(0, 3) do
+    println("{a[i, 0]}  {a[i, 1]}  {a[i, 2]}")
+
+fn main() =
+  let a = row(zeros(3, 3), 0, 0.0, 2.0, 1.0)
+  let b = row(a, 1, 4.0, 2.0, 0.0)
+  let matrix = row(b, 2, 2.0, 5.0, 4.0)
+  println("A")
+  display(matrix)
+  try
+    let r = lu(matrix)
+    let p = r.p
+    println(
+        "Row order: {int_of_i64(p[0])} {int_of_i64(p[1])} {int_of_i64(p[2])}",
+      )
+    println("L")
+    display(r.l)
+    println("U")
+    display(r.u)
+  catch
+    Singular(j) => println("Singular matrix at column {j}")

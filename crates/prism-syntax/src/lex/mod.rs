@@ -320,10 +320,24 @@ mod tests {
     fn layout_matches_original_offsets_including_virtual_tokens() {
         for src in [
             "  fn main() =\r\n\t\tlet x = 1 in x\r\n",
-            "class Show(a)\n  fn show(x : a) : String\nfn f(x) = x",
-            "fn f(x) =\n  if x then\n    \"λ {x}\"\n  else\n    \"ok\"",
-            "fn f(\n  x : Int,\n  y : Int\n) =\n  x + y",
-            "fn g() =\n  let s = \"\"\"\n    text\n    \"\"\"\n  s",
+            r"class Show(a)
+  fn show(x : a) : String
+fn f(x) = x",
+            r#"fn f(x) =
+  if x then
+    "λ {x}"
+  else
+    "ok""#,
+            r"fn f(
+  x : Int,
+  y : Int
+) =
+  x + y",
+            r#"fn g() =
+  let s = """
+    text
+    """
+  s"#,
         ] {
             let (raw, _) = lex_raw(src).unwrap();
             let original = inject_decl_openers(raw, src)

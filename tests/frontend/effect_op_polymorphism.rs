@@ -13,31 +13,13 @@ use prism::{check_on, default_roots, report, report_on, with_prelude, Config};
 
 /// An ordinary class, a declaration that mentions its own type variable under a
 /// constraint, and an operation polymorphic in a variable it names in a parameter.
-const SHARING_A_NAME: &str = indoc! {"
-    class C(a)
-      c : (a) -> Int
-
-    effect Ask
-      ask(a) : Int
-
-    fn needs(x : a) : Int given C(a) = c(x)
-
-    fn main() = 1
-"};
+const SHARING_A_NAME: &str =
+    include_str!("../fixtures/programs/effect_op_polymorphism/sharing_a_name.pr");
 
 /// The same program with the operation's variable spelled differently, so nothing
 /// shares a name — the control for what the fault is.
-const NOT_SHARING: &str = indoc! {"
-    class C(a)
-      c : (a) -> Int
-
-    effect Ask
-      ask(zz) : Int
-
-    fn needs(x : a) : Int given C(a) = c(x)
-
-    fn main() = 1
-"};
+const NOT_SHARING: &str =
+    include_str!("../fixtures/programs/effect_op_polymorphism/not_sharing.pr");
 
 /// The operation alone: no other declaration mentions `a` under a constraint.
 const OPERATION_ALONE: &str = indoc! {"
@@ -100,21 +82,8 @@ const MONOMORPHIC: &str = indoc! {"
 ///
 /// Unlike the cases above, this one needs the prelude (`str_len`, `println`), so it is
 /// checked with roots rather than with nothing resolved for it.
-const CAPTURING_HANDLER: &str = indoc! {r#"
-    effect Id
-      id(a) : a
-
-    fn go() : Int ! {Id} =
-      let s = id("hello")
-      str_len(s) + 0
-
-    fn run(y : a) : Unit =
-      handle go() with
-        id(x) resume k => k(y)
-        return r => println("{r}")
-
-    fn main() = run(42)
-"#};
+const CAPTURING_HANDLER: &str =
+    include_str!("../fixtures/programs/effect_op_polymorphism/capturing_handler.pr");
 
 /// Checked with nothing resolved for it: `Int` is built in, and every name these
 /// programs use is declared in the program itself.
@@ -218,19 +187,8 @@ const NESTED_DEFAULTS: &str = indoc! {r#"
 
 /// A clause that keeps the operation's value at the operation's own type, through
 /// locals of its own, is generic and accepted.
-const GENERIC_CLAUSE: &str = indoc! {r#"
-    effect Id
-      id(a) : a
-
-    fn go() : Int ! {Id} = id(41) + 1
-
-    fn main() =
-      handle go() with
-        id(x) resume k =>
-          let y = x
-          k(y)
-        return r => println("{r}")
-"#};
+const GENERIC_CLAUSE: &str =
+    include_str!("../fixtures/programs/effect_op_polymorphism/generic_clause.pr");
 
 #[test]
 fn a_clause_leaves_deferred_constraints_resolvable() {

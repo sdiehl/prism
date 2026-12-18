@@ -1,0 +1,35 @@
+effect Async
+  yield() : Unit
+
+type Cmd(a, e : Row) = Done(a) | Yielded(() -> Cmd(a, e) ! {e})
+
+type Sched(a, e : Row) = Sched(List(() -> Cmd(a, e) ! {e}))
+
+fn step(t : () -> a ! {Async, IO | e}) : Cmd(a, {IO | e}) ! {IO | e} =
+  handle t() with
+    yield() resume k => Yielded(\() -> k(()))
+    return r => Done(r)
+
+fn run_next(s : Sched(Int, {IO})) : Unit ! {IO} =
+  match s of
+    Sched(Nil) => ()
+    Sched(Cons(k, rest)) =>
+      match k() of
+        Done(r) =>
+          println(r)
+          run_next(Sched(rest))
+        Yielded(k2) => run_next(Sched(append(rest, [k2])))
+
+fn tick(name : String, n : Int) : Int ! {Async, IO} =
+  if n > 0 then
+    println(name)
+    yield()
+    tick(name, n - 1)
+  else
+    n
+
+fn main() =
+  run_next(Sched([
+      \() -> step(\() -> tick("a", 2)),
+      \() -> step(\() -> tick("b", 1)),
+    ]))

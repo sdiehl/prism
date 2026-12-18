@@ -1,0 +1,29 @@
+effect Warn
+  warn(String) : Unit
+
+fn capture(action : () -> a ! {Warn | r}) : (a, Int) =
+  let f =
+    handle action() with
+      warn(_m) resume k => \(n) -> k(())(n + 1)
+      return v => \(n) -> (v, n)
+  f(0)
+
+fn tolerate(action : () -> a ! {Warn | r}) : a ! {Warn | r} =
+  match capture(action) of
+    (v, n) =>
+      warn("captured")
+      v
+
+fn branch() : Int ! {Warn} =
+  let x = tolerate(\() -> warn("inner"))
+  warn("after")
+  7
+
+fn count(action : () -> a ! {Warn}) : Int =
+  let f =
+    handle action() with
+      warn(_m) resume k => \(n) -> k(())(n + 1)
+      return v => \(n) -> n
+  f(0)
+
+fn main() = println(count(branch))

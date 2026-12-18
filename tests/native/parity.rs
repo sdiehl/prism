@@ -31,9 +31,10 @@ use prism::{build_on, default_roots, Config, Root};
 #[cfg(feature = "mlir")]
 use crate::support::have;
 use crate::support::{
-    assert_success, build_quiet, check_native_parity_costed, cleanup_bin, corpus_candidates,
-    corpus_drops, corpus_is_sharded, interpreted, leak_free, parallel_collect, quiet_cfg,
-    require_cc, shard_by, sharded_corpus, source, temp_bin, CaseCost, CHECK_LEAKS, CORPUS_SKIPS,
+    assert_success, build_quiet, check_native_parity, check_native_parity_costed, cleanup_bin,
+    corpus_candidates, corpus_drops, corpus_is_sharded, interpreted, leak_free, parallel_collect,
+    quiet_cfg, require_cc, shard_by, sharded_corpus, source, temp_bin, CaseCost, CHECK_LEAKS,
+    CORPUS_SKIPS,
 };
 #[cfg(feature = "mlir")]
 use prism::build_mlir_on;
@@ -256,24 +257,8 @@ fn native_on_input(tag: &str, full: &str, input: &str) -> std::process::Output {
 #[test]
 fn tagged_literal_operations_match_interpreter() {
     require_cc();
-    let src = indoc! {"
-        fn exercise(n : Int) =
-          println(show_int(n + 1))
-          println(show_int(1 + n))
-          println(show_int(n - 1))
-          println(show_int(n + 4611686018427387903))
-          println(show_int(n - 4611686018427387903))
-          println(show_int(if n == 0 then 1 else 0))
-          println(show_int(if 0 /= n then 1 else 0))
-          println(show_int(if n + 1 - 1 == n then 1 else 0))
-
-        fn main() =
-          exercise(read_int())
-          exercise(read_int())
-          exercise(read_int())
-          exercise(read_int())
-          exercise(read_int())
-    "};
+    let src =
+        include_str!("../fixtures/programs/parity/tagged_literal_operations_match_interpreter.pr");
     let full = prism::with_prelude(src);
     let input =
         "4611686018427387903\n-4611686018427387904\n4611686018427387904\n-4611686018427387905\n0\n";
@@ -403,18 +388,7 @@ fn file_env_io_matches_interpreter() {
     // unset variable (deterministic empty string) to avoid mutating the
     // process-global environment while other test threads read it.
     let src = format!(
-        "fn main() : Unit ! {{IO}} =\n  \
-         let path = \"{path}\"\n  \
-         write_file(path, \"hello, os surface\")\n  \
-         println(if file_exists(path) then 1 else 0)\n  \
-         let a = read_file(path)\n  \
-         println(str_len(a))\n  \
-         println(a)\n  \
-         append_file(path, \"!!\")\n  \
-         println(str_len(read_file(path)))\n  \
-         remove_file(path)\n  \
-         println(if file_exists(path) then 1 else 0)\n  \
-         println(str_len(getenv(\"PRISM_IO_PARITY_UNSET\")))\n",
+        include_str!("../fixtures/programs/unformatted/templates/file_io.pr.in"),
         path = file.display()
     );
     let full = prism::with_prelude(&src);
@@ -586,13 +560,17 @@ fn polymorphic_print_requires_show_constraint() {
     // Annotated wrapper, no `given`: the `Show(a)` obligation has no witness, so
     // constraint resolution rejects it and names the fix.
     rejects(
-        "fn echo(x : a) : Unit ! {IO} = println(x)\nfn main() : Unit ! {IO} = echo(())\n",
+        r"fn echo(x : a) : Unit ! {IO} = println(x)
+fn main() : Unit ! {IO} = echo(())
+",
         "given Show(a)",
     );
     // Inferred wrapper: `foo` generalizes to `forall a. (a) -> ...` but cannot carry
     // a constraint (no annotation), so the elaborator's backstop rejects it.
     rejects(
-        "fn foo(x) = print(x)\nfn main() : Unit ! {IO} = foo((1, 2))\n",
+        r"fn foo(x) = print(x)
+fn main() : Unit ! {IO} = foo((1, 2))
+",
         "polymorphic type",
     );
 
@@ -604,7 +582,9 @@ fn polymorphic_print_requires_show_constraint() {
             fn echo(x : a) : Unit ! {IO} given Show(a) = println(x)
             fn main() : Unit ! {IO} = echo(())
         "},
-        "fn echo(x : Int) : Unit ! {IO} = println(x)\nfn main() : Unit ! {IO} = echo(5)\n",
+        r"fn echo(x : Int) : Unit ! {IO} = println(x)
+fn main() : Unit ! {IO} = echo(5)
+",
         "fn main() : Unit ! {IO} = print(())\n",
         "fn main() : Unit ! {IO} = println([])\n",
     ] {
@@ -624,19 +604,7 @@ fn polymorphic_print_requires_show_constraint() {
 fn polymorphic_show_print_dispatches_through_dictionary() {
     require_cc();
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let src = indoc! {r#"
-        type Color = Red | Green | Blue deriving (Show)
-        fn shout(x : a) : Unit ! {IO} given Show(a) =
-          print("[")
-          print(x)
-          println("]")
-        fn main() : Unit ! {IO} =
-          shout(42)
-          shout(true)
-          shout(false)
-          shout(Green)
-          shout([1, 2, 3])
-    "#};
+    let src = include_str!("../fixtures/programs/unformatted/parity/polymorphic_show_print_dispatches_through_dictionary.pr");
     let full = prism::with_prelude(src);
     let mut sink = Vec::new();
     let want = prism::interpret_io_at(&full, root, &mut sink, &mut std::io::empty())
@@ -665,27 +633,9 @@ fn polymorphic_show_print_dispatches_through_dictionary() {
 fn string_of_buf_lossy_matches_interpreter() {
     require_cc();
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let src = indoc! {"
-        fn push2(a, x, y) = buf_push(buf_push(a, x), y)
-        fn push3(a, x, y, z) = buf_push(push2(a, x, y), z)
-        fn e() = buf_empty()
-        fn show_bytes(bs) : Unit ! {IO} =
-          let s = string_of_buf(bs)
-          println(byte_len(s))
-          println(s)
-        fn main() : Unit ! {IO} =
-          show_bytes(push2(e(), 72, 105))
-          show_bytes(push2(e(), 195, 169))
-          show_bytes(buf_push(e(), 128))
-          show_bytes(push2(e(), 255, 65))
-          show_bytes(push2(e(), 192, 128))
-          show_bytes(buf_push(e(), 195))
-          show_bytes(push3(e(), 224, 128, 128))
-          show_bytes(push3(e(), 226, 130, 172))
-          show_bytes(push3(e(), 237, 160, 128))
-          show_bytes(push2(e(), 240, 40))
-          show_bytes(push2(e(), 240, 144))
-    "};
+    let src = include_str!(
+        "../fixtures/programs/unformatted/parity/string_of_buf_lossy_matches_interpreter.pr"
+    );
     let full = prism::with_prelude(src);
     let mut sink = Vec::new();
     let want = prism::interpret_io_at(&full, root, &mut sink, &mut std::io::empty())
@@ -707,7 +657,7 @@ fn string_of_buf_lossy_matches_interpreter() {
 fn read_int_rejects_trailing_garbage() {
     require_cc();
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let full = prism::with_prelude("fn main() : Unit ! {IO} = println(show_int(read_int()))\n");
+    let full = prism::with_prelude(include_str!("../fixtures/programs/shared/read_int.pr"));
     let input = "123abc\n";
     let mut sink = Vec::new();
     let interp = prism::interpret_io_at(&full, root, &mut sink, &mut input.as_bytes());
@@ -736,7 +686,7 @@ fn read_int_rejects_trailing_garbage() {
 fn read_int_eof_and_whitespace_match_interpreter() {
     require_cc();
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let full = prism::with_prelude("fn main() : Unit ! {IO} = println(show_int(read_int()))\n");
+    let full = prism::with_prelude(include_str!("../fixtures/programs/shared/read_int.pr"));
 
     // Empty line, true EOF, and an interior space all fault before any output.
     for bad in ["\n", "", "12 34\n"] {
@@ -1134,4 +1084,60 @@ fn duplicate_fixture_stems_have_distinct_artifacts() {
     let second = temp_bin("state", "scoped_wait");
     assert_ne!(first, second);
     assert_ne!(first.with_extension("bc"), second.with_extension("bc"));
+}
+
+// Exercise shared and unique shells, a smaller result with heap children,
+// and a list rebuilt by tail recursion modulo constructors.
+#[test]
+fn reuse_preserves_aliases_and_releases_children() {
+    require_cc();
+    let case = Path::new("tests/fixtures/programs/parity/reuse_shell.pr");
+    check_native_parity(case, "reuse-llvm", build_quiet).unwrap();
+    #[cfg(feature = "mlir")]
+    check_native_parity(case, "reuse-mlir", build_mlir_quiet).unwrap();
+}
+
+#[test]
+fn shadowed_operands_keep_their_outer_meaning() {
+    require_cc();
+    let full = prism::with_prelude(include_str!(
+        "../fixtures/programs/parity/shadowed_operands.pr"
+    ));
+    let expected = interpreted(&full);
+    assert_eq!(expected, "7002\n910\n");
+    assert_native_leak_free("shadowed-operands", &full, &expected);
+}
+
+#[test]
+fn string_print_uses_the_exact_byte_window() {
+    require_cc();
+    let full = prism::with_prelude(
+        r#"fn main() =
+  print(substring("beforeafter", 2, 4))
+  print(concat(show_char(chr(0)), "end"))
+"#,
+    );
+    let expected = interpreted(&full);
+    assert_eq!(expected, "fore\0end");
+    assert_native_leak_free("string-window", &full, &expected);
+}
+
+#[test]
+fn numeric_edges_agree_across_backends() {
+    require_cc();
+    let full = prism::with_prelude(
+        r"fn main() =
+  println(gcd(4, -6))
+  println(lcm(0, 0))
+  println(lcm(-4, 6))
+  let nan = 0.0 / 0.0
+  println(cmp(nan, 1.0))
+  println(cmp(1.0, nan))
+  println(cmp(nan, nan))
+  println(if eq(nan, nan) then 1 else 0)
+",
+    );
+    let expected = interpreted(&full);
+    assert_eq!(expected, "2\n0\n12\n1\n-1\n0\n1\n");
+    assert_native_leak_free("numeric-edges", &full, &expected);
 }

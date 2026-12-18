@@ -1,0 +1,4 @@
+fn main() : Unit ! {IO} =
+  let cfg = read_file("input.json")
+  write_file("out.txt", "seen:{cfg}")
+  println("wrote out.txt")

@@ -1,0 +1,29 @@
+effect Async
+  yield() : Unit
+
+type Cmd(a, e : Row) = Done(a) | Yielded(() -> Cmd(a, e) ! {e})
+
+fn step(t : () -> a ! {Async}) : Cmd(a, {}) =
+  handle t() with
+    yield() resume k => Yielded(\() -> k(()))
+    return r => Done(r)
+
+fn run_all(ks : List(() -> Cmd(Int, {}))) : Int =
+  match ks of
+    Nil => 0
+    Cons(k, rest) =>
+      match k() of
+        Done(r) => r + run_all(rest)
+        Yielded(k2) => run_all(append(rest, [k2]))
+
+fn tick(n : Int) : Int ! {Async} =
+  if n > 0 then
+    yield()
+    n + tick(n - 1)
+  else
+    0
+
+fn main() =
+  let total = run_all([\() -> step(\() -> tick(2)), \() -> step(\() -> tick(1))])
+  println(total)
+  if total < 0 then fail()

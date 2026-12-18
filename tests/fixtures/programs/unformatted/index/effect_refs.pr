@@ -1,0 +1,11 @@
+effect Ask
+  ask() : Int
+
+effect Chirp(a)
+  chirp(a) : Unit
+
+fn one(): Int ! {Ask} = ask()
+
+fn two(): Unit ! {Ask, Chirp(Int)} = chirp(ask())
+
+fn main(): Unit = ()

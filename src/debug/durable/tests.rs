@@ -350,14 +350,8 @@ fn durable_resume_is_exactly_once_and_trace_equals_uninterrupted() {
 
 // -- Version compatibility fixture ----------------------------------------------
 
-const FIXTURE_LOG: &str = concat!(
-    env!("CARGO_MANIFEST_DIR"),
-    "/tests/fixtures/replay/durable.replay"
-);
-const FIXTURE_IDX: &str = concat!(
-    env!("CARGO_MANIFEST_DIR"),
-    "/tests/fixtures/replay/durable.replay.idx"
-);
+const FIXTURE_LOG: &str = "../../tests/fixtures/replay/durable.replay";
+const FIXTURE_IDX: &str = "../../tests/fixtures/replay/durable.replay.idx";
 
 // The committed replay-log fixture and its `prism-replay-idx-v1` sidecar. Current
 // reads current byte for byte, a future schema is refused, and a partial index

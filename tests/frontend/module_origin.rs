@@ -8,7 +8,7 @@ use prism::{
     check_modules_on, check_validated_on_in, default_roots, with_prelude, Config, Error, Root,
 };
 
-const ROOT: &str = "import Util\n\nfn main() : Unit = println(show_int(Util.twice(2)))\n";
+const ROOT: &str = include_str!("../fixtures/programs/module_origin/root.pr");
 
 fn roots(util: &str) -> Vec<Root> {
     let mut roots = vec![Root::source_bundle(

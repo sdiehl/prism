@@ -4,6 +4,20 @@
 #include "prism_mem.h"
 #include "prism_arena.h"
 
+#if defined(__has_feature)
+#if __has_feature(address_sanitizer)
+#define PRISM_CELL_ASAN
+#endif
+#endif
+#if defined(PRISM_CELL_ASAN) || defined(__SANITIZE_ADDRESS__)
+#include <sanitizer/asan_interface.h>
+#define PRISM_POISON(p, size) ASAN_POISON_MEMORY_REGION(p, size)
+#define PRISM_UNPOISON(p, size) ASAN_UNPOISON_MEMORY_REGION(p, size)
+#else
+#define PRISM_POISON(p, size) ((void)0)
+#define PRISM_UNPOISON(p, size) ((void)0)
+#endif
+
 /* Live-cell balance, the box-1 acceptance oracle: every prism_alloc bumps it,
  * every freed cell drops it. With PRISM_CHECK_LEAKS set, a destructor prints the
  * final balance to stderr at exit; a clean run reports zero. stderr keeps stdout
@@ -56,16 +70,58 @@ static size_t prism_cell_bytes(long n_words) {
     return bytes;
 }
 
-/* The one malloc for a cell: checked sizing, a hard failure on exhaustion, and
- * the byte total. Every allocator that builds a cell of its own (strings, string
- * windows, bignums) goes through it rather than sizing a malloc itself, so the
- * overflow guard and the counter each have one home, the way the live-cell
- * balance does. The caller writes the header, which differs per family. */
+/* Keep a short stack per small arity on the single runtime mutator.
+ * Slots are dead storage, outside the live-cell count. Their headers are
+ * reinitialized by the same allocators that initialize fresh storage.
+ * Keep links out of the cells so ASan can poison the whole released cell. */
+enum { PRISM_CACHE_MAX_ARITY = 4, PRISM_CACHE_DEPTH = 32 };
+typedef struct {
+    unsigned count;
+    void *slots[PRISM_CACHE_DEPTH];
+} PrismCellCache;
+static PrismCellCache prism_cache[PRISM_CACHE_MAX_ARITY + 1];
+
+__attribute__((destructor)) static void prism_cache_drain(void) {
+    for (long i = 0; i <= PRISM_CACHE_MAX_ARITY; ++i) {
+        PrismCellCache *bin = &prism_cache[i];
+        while (bin->count) {
+            void *p = bin->slots[--bin->count];
+            PRISM_UNPOISON(p, prism_cell_bytes(i));
+            free(p);
+        }
+    }
+}
+
+/* Called only for ordinary cells after their children have been released.
+ * A payload tag can repurpose arity as a byte length, so those cells must
+ * go straight to free. Shrinking a shell can only understate capacity. */
+static void prism_release_shell(long *p, long arity) {
+    if ((unsigned long)arity <= PRISM_CACHE_MAX_ARITY) {
+        PrismCellCache *bin = &prism_cache[arity];
+        if (bin->count < PRISM_CACHE_DEPTH) {
+            PRISM_POISON(p, prism_cell_bytes(arity));
+            bin->slots[bin->count++] = p;
+            return;
+        }
+    }
+    free(p);
+}
+
+/* Charge the requested size even on a hit. The allocation oracle counts
+ * materialized cells and bytes independently of the underlying allocator. */
 void *prism_cell_malloc(long n_words) {
     size_t bytes = prism_cell_bytes(n_words);
+    prism_alloc_bytes += (long)bytes;
+    if (n_words <= PRISM_CACHE_MAX_ARITY) {
+        PrismCellCache *bin = &prism_cache[n_words];
+        if (bin->count) {
+            void *cell = bin->slots[--bin->count];
+            PRISM_UNPOISON(cell, bytes);
+            return cell;
+        }
+    }
     void *p = malloc(bytes);
     if (!p) abort();
-    prism_alloc_bytes += (long)bytes;
     return p;
 }
 
@@ -481,15 +537,8 @@ void prism_rc_inc(long v) {
  * doubling as the NULL terminator) is reused as the next link of a pending free
  * list, so arbitrarily deep structures drop in O(1) extra space with no
  * allocation instead of recursing once per child on the C stack. */
-void prism_rc_dec(long v) {
-    PRISM_RC_COUNT(prism_rc_decs);
-    if ((v & 1) || !v) return;
-    long *p = (long *)v;
-    /* Arena-owned cells the region reclaims wholesale; static cells nothing
-     * ever reclaims. Neither has a count to decrement. */
-    if (p[PRISM_RC_W] & PRISM_RC_INERT) return;
-    PRISM_RC_COUNT(prism_rc_cell_decs);
-    if (--p[PRISM_RC_W] != 0) return;
+/* Keep the worklist frame off the hot path for non-final decrements. */
+static __attribute__((noinline)) void prism_release_cells(long *p) {
     while (p) {
         long *next = (long *)p[PRISM_RC_W];
         if (prism_cell_has_children(p)) {
@@ -509,11 +558,25 @@ void prism_rc_dec(long v) {
                     next = cp;
                 }
             }
+            prism_release_shell(p, n);
+        } else {
+            free(p);
         }
-        free(p);
         prism_live_cells--;
         p = next;
     }
+}
+
+void prism_rc_dec(long v) {
+    PRISM_RC_COUNT(prism_rc_decs);
+    if ((v & 1) || !v) return;
+    long *p = (long *)v;
+    /* Arena-owned cells the region reclaims wholesale; static cells nothing
+     * ever reclaims. Neither has a count to decrement. */
+    if (p[PRISM_RC_W] & PRISM_RC_INERT) return;
+    PRISM_RC_COUNT(prism_rc_cell_decs);
+    if (--p[PRISM_RC_W] != 0) return;
+    prism_release_cells(p);
 }
 
 /* A var cell: an arity-1 mutable cell holding one owned value. Escape-checked

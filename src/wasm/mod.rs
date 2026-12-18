@@ -771,23 +771,8 @@ mod wasm_smoke {
 
     // Effects, a handler, and IO: enough of the compile path to open the durable
     // cache if it is ever left enabled on wasm. Its output is deterministic.
-    const EFFECTFUL: &str = "\
-effect Ask
-  once ask(Unit) : Int
-
-fn f() : Unit ! {IO} = println(\"f\")
-
-fn g() : Int ! {Ask} = ask(())
-
-fn foo() : Int ! {IO, Ask} =
-  f()
-  g()
-
-fn bar() : Int ! {IO} =
-  handle foo() with
-    once ask(u) => 7
-
-fn main() = println(bar())";
+    const EFFECTFUL: &str =
+        include_str!("../../tests/fixtures/programs/unformatted/wasm/effectful.pr");
 
     #[wasm_bindgen_test]
     fn effectful_snippet_runs_without_host_io() {

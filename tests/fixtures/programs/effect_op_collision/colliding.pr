@@ -1,0 +1,7 @@
+effect Ping
+  beep(Int) : Unit
+
+effect Pong
+  beep(Int) : Unit
+
+fn main() = println(1)

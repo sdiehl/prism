@@ -18,6 +18,13 @@
 
 pub mod lint;
 
+#[cfg(feature = "test-hooks")]
+pub fn replace_field_for_test(checked: &mut Checked, id: NodeId, field: FieldRef) {
+    let mut facts = checked.facts.clone();
+    place_dense(&mut facts.res, id.0 as usize, Some(NodeRes::Field(field)));
+    checked.replace_node_facts_for_test(facts);
+}
+
 use std::collections::{BTreeMap, BTreeSet};
 
 use prism_common::record::RecordError;
@@ -539,11 +546,7 @@ mod tests {
         check(&core).expect("checks")
     }
 
-    const SRC: &str = indoc! {"
-        type Point = Point { x: Int, y: Int }
-        fn get_x(p : Point) : Int = p.x
-        fn main() : Unit = println(get_x(Point { x = 1, y = 2 }))
-    "};
+    const SRC: &str = include_str!("../../tests/fixtures/programs/unformatted/hir/point.pr");
 
     #[test]
     fn build_lints_clean_on_checked_output() {
@@ -698,15 +701,8 @@ mod tests {
         assert!(lint::lint_hir(&hir).is_empty());
     }
 
-    const HANDLER_SRC: &str = r"effect E
-  one() : Int
-  two() : Int
-
-fn run() : Int ! {} =
-  handle one() with partial {
-    one() resume k => k(1),
-    return r => r
-  }";
+    const HANDLER_SRC: &str =
+        include_str!("../../tests/fixtures/programs/unformatted/hir/handler_src.pr");
 
     #[test]
     fn lint_rejects_missing_and_stale_handler_residuals() {

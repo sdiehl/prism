@@ -149,11 +149,18 @@ impl FactEnv {
 
     pub(crate) fn bind(&mut self, name: Sym, value: &TypedValue) {
         if let Some(kind) = classify(value) {
+            let dependencies = free_value_vars(value);
+            // The RHS sees the outer binding. Reusing it under the new
+            // binder would capture any free occurrence of that same name.
+            if dependencies.contains(&name) {
+                self.entries.remove(&name);
+                return;
+            }
             self.entries.insert(
                 name,
                 Arc::new(Scoped {
                     value: (kind, value.clone()),
-                    dependencies: free_value_vars(value),
+                    dependencies,
                     depth: self.depth,
                 }),
             );

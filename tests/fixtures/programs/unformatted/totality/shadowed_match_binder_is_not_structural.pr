@@ -1,0 +1,9 @@
+type Nat = Z | S(Nat)
+
+total fn loops(n: Nat): Int =
+  match n of
+    Z => 0
+    S(m) =>
+      match S(n) of
+        Z => 0
+        S(m) => loops(m)

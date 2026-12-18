@@ -150,16 +150,8 @@ fn persisted_fact_graph_spans_all_active_native_query_producers() {
     require_cc();
     let tmp = TempDir::new("compiler-cache", "query-fact-chain");
     let roots = [prism::Root::Embedded(prism::stdlib::STDLIB)];
-    let before = with_prelude(concat!(
-        "effect Tick\n",
-        "  tick() : Int\n",
-        "fn apply(f : (Int) -> Int, x : Int) : Int = f(x)\n",
-        "fn work() : Int ! {Tick} = tick()\n",
-        "fn run() : Int =\n",
-        "  handle work() with\n",
-        "    tick() resume k => k(41)\n",
-        "    return r => r\n",
-        "fn main() : Unit = println(run() + apply(\\(x) -> x + 1, 0))\n",
+    let before = with_prelude(include_str!(
+        "../fixtures/programs/unformatted/compiler_cache/query_fact_chain.pr"
     ));
     let after = before.replace("k(41)", "k(42)");
     let mut cfg = Config::default();
@@ -209,7 +201,9 @@ fn persisted_fact_graph_spans_all_active_native_query_producers() {
 fn warm_native_build_materializes_byte_identical_binary() {
     require_cc();
     let tmp = TempDir::new("compiler-cache", "warm");
-    let src = with_prelude("fn main() = println(40 + 2)");
+    let src = with_prelude(include_str!(
+        "../fixtures/programs/unformatted/shared/print_sum.pr"
+    ));
     let roots = [prism::Root::Embedded(prism::stdlib::STDLIB)];
     let mut cfg = Config::default();
     cfg.update_flags(|flags| flags.compiler_cache = true);
@@ -321,7 +315,11 @@ fn warm_native_build_materializes_byte_identical_binary() {
     );
 
     fs::remove_file(&bin).unwrap();
-    let formatted_only = format!("{src}\n-- query identity ignores trivia\n");
+    let formatted_only = format!(
+        r"{src}
+-- query identity ignores trivia
+"
+    );
     let semantic = build_on_report(&formatted_only, &roots, &bin, &cfg).unwrap();
     assert_eq!(semantic.cache, NativeCacheStatus::Hit);
     assert!(semantic.definition_hashes.is_some());
@@ -494,7 +492,11 @@ fn incremental_store_reaches_the_fresh_final_artifacts() {
             fn api(x : Int) : Int = hidden(x)
             fn main() : Unit = println(api(41))
         "});
-    let formatted = format!("{base}\n-- trivia-only edit\n");
+    let formatted = format!(
+        r"{base}
+-- trivia-only edit
+"
+    );
     let private_edit = formatted.replace("x + 1", "x + 2");
     let interface_edit = private_edit
         .replace(
@@ -594,7 +596,9 @@ fn sequential_and_parallel_scc_artifacts_are_identical() {
     let sequential = TempDir::new("compiler-cache", "scc-sequential");
     let parallel = TempDir::new("compiler-cache", "scc-parallel");
     let src = with_prelude(
-        "fn left(x : Int) = x + 1\nfn right(x : Int) = x * 2\nfn main() = println(left(20) + right(10))",
+        r"fn left(x : Int) = x + 1
+fn right(x : Int) = x * 2
+fn main() = println(left(20) + right(10))",
     );
     let roots = [prism::Root::Embedded(prism::stdlib::STDLIB)];
     let mut sequential_cfg = Config::default();
@@ -875,7 +879,9 @@ fn effectful_build_publishes_no_legacy_effect_queries_and_retires_stale_facts() 
 fn corrupt_backend_scc_is_rejected() {
     require_cc();
     let tmp = TempDir::new("compiler-cache", "corrupt-backend-scc");
-    let src = with_prelude("fn main() = println(40 + 2)");
+    let src = with_prelude(include_str!(
+        "../fixtures/programs/unformatted/shared/print_sum.pr"
+    ));
     let roots = [prism::Root::Embedded(prism::stdlib::STDLIB)];
     let mut cfg = Config::default();
     cfg.update_flags(|flags| flags.compiler_cache = true);
@@ -949,7 +955,11 @@ fn session_semantic_hit_matches_cold_native_build() {
     cfg.update_flags(|flags| flags.compiler_cache = false);
     let bin = tmp.join("program");
     let source = with_prelude("fn main() = println(42)\n");
-    let formatted = format!("{source}\n-- formatting-only edit\n");
+    let formatted = format!(
+        r"{source}
+-- formatting-only edit
+"
+    );
 
     let first = build_on_report(&source, &roots, &bin, &cfg).unwrap();
     assert_eq!(first.cache, NativeCacheStatus::Disabled);
@@ -978,7 +988,11 @@ fn session_semantic_hit_matches_cold_native_build() {
 fn prepared_prelude_preserves_cold_and_warm_query_bytes() {
     let tmp = TempDir::new("prepared-prelude", "queries");
     let source = tmp.join("identity.pr");
-    fs::write(&source, "fn myIdentity(x) = x\nfn main() = myIdentity(0)\n").unwrap();
+    fs::write(
+        &source,
+        include_str!("../fixtures/programs/unformatted/warn_dupes/stdlib_dupe.pr"),
+    )
+    .unwrap();
     let probe = |mode: &str| {
         let root = tmp.join(mode);
         let invoke = || {

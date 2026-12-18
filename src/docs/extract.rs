@@ -20,7 +20,7 @@ use marginalia::{Trivia, TriviaTable};
 /// than beside the lint host because the doc generator is the consumer that is
 /// always compiled, and `pragma_marker_matches_the_rule_package` in that host
 /// holds this copy to the package's own so the two cannot drift.
-pub(crate) const PRAGMA_MARKER: &str = "lint: allow";
+pub const PRAGMA_MARKER: &str = "lint: allow";
 
 /// Doc text recovered from a module's trivia, keyed by the byte offset of the
 /// declaration each block documents. `module` is the top-of-file description.

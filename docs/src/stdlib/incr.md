@@ -40,7 +40,7 @@ The raw, type-erased effect the engine actually handles: node handles are string
 
 ### `run_incr`
 
-```prism,sig,h-e2cf247087d9441fa01be1a5b95edc9f454c2155ac9ad0ad78c6bb9988da3a71
+```prism,sig,h-12c14d5ff8e5f9f598a3def88853c38150cf6a54d6973283ff1af557edc63dc4
 run_incr : forall e0 a. (() -> a ! {Incr.IncrRaw, e0}) -> a ! {e0}
 ```
 
@@ -142,7 +142,7 @@ run_incr() fn
 
 ### `run_incr_durable`
 
-```prism,sig,h-b145e5c4e7dc6824d4b769b4d3bba50fee8981474087dc49edc824927bfcc826
+```prism,sig,h-8edb267e8566906f9a0767de1c3d9bffd50b70e286ebfe179e75640c72a4b4f7
 run_incr_durable : forall a. (String, String, () -> a ! {Fail, Incr.IncrRaw}) -> a ! {Fail, IO}
 ```
 
@@ -158,7 +158,7 @@ run_incr_durable("totals.snap", "report") fn
 
 ### `run_incr_store`
 
-```prism,sig,h-f7df3d4dd17d045b1a6d624b44d70b8a6cd07738b35456c849d0d5e45ea9e77b
+```prism,sig,h-7aaddd2d7a322db51c7e2bfa1721837a94d3687768e5abaf61f7519f8147a430
 run_incr_store : forall a. (String, String, () -> a ! {Fail, Incr.IncrRaw}) -> a ! {Fail, IO}
 ```
 
@@ -174,7 +174,7 @@ run_incr_store(".prism-store", "report") fn
 
 ### `run_incr_durable_replay`
 
-```prism,sig,h-0ab4ae1ec029c7271995d1bafc5bf3fe26afbcabd5f798a160f196f15b0e955a
+```prism,sig,h-7b6ba1606e0a133c36cad12dc21bb2e600129b9ed2e3b3a2c701898da4a9f2d0
 run_incr_durable_replay : forall e0 a. (String, String, () -> a ! {Fail, IO, Incr.IncrRaw, Output, e0}) -> a ! {Fail, IO, e0}
 ```
 
@@ -188,7 +188,7 @@ run_incr_durable_replay("run.snap", "job") fn
 
 ### `run_incr_store_replay`
 
-```prism,sig,h-fbbc01b9822581c86737141c913667f6c1ba69a9e087b369057fffea9c78719d
+```prism,sig,h-7caac7502bc621610e13ccbc697c6d44f95be286c933ca39fd2203dbc2b2186d
 run_incr_store_replay : forall e0 a. (String, String, () -> a ! {Fail, IO, Incr.IncrRaw, Output, e0}) -> a ! {Fail, IO, e0}
 ```
 

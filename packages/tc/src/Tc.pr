@@ -66,6 +66,7 @@ pub type VTy
   | VUnit
   | VString
   | VCon(String, List(VTy))
+  | VApp(VTy, List(VTy))
   | VTuple(List(VTy))
   | VThunk(CTy)
   | VVar(Name(TyVarSpace))
@@ -189,6 +190,13 @@ fn row_solution(a : Int) : Option(Row) ! {Solve(Sol)} =
 -- twice is the same as zonking once, because a zonked term contains only
 -- unsolved roots.
 
+-- A solved constructor head and its arguments have the same normal form
+-- as a nominal annotation written directly.
+fn applied(head : VTy, args : List(VTy)) : VTy =
+  match head of
+    VCon(name, []) => VCon(name, args)
+    _ => VApp(head, args)
+
 -- | Chase every solved metavariable in a value type to its solution.
 pub fn zonk_v(ty : VTy) : VTy ! {Solve(Sol)} =
   match ty of
@@ -197,6 +205,7 @@ pub fn zonk_v(ty : VTy) : VTy ! {Solve(Sol)} =
       match ty_solution(r) of
         None => VMeta(r)
         Some(t) => zonk_v(t)
+    VApp(h, args) => applied(zonk_v(h), zonk_each(args))
     VCon(name, args) => VCon(name, zonk_each(args))
     VTuple(items) => VTuple(zonk_each(items))
     VThunk(c) => VThunk(zonk_c(c))
@@ -265,6 +274,7 @@ pub fn apply_v(s : Subst, ty : VTy) : VTy =
       match map_lookup(v, s.tys) of
         Some(t) => t
         None => ty
+    VApp(h, args) => applied(apply_v(s, h), map(\(t) -> apply_v(s, t), args))
     VCon(name, args) => VCon(name, map(\(t) -> apply_v(s, t), args))
     VTuple(items) => VTuple(map(\(t) -> apply_v(s, t), items))
     VThunk(c) => VThunk(apply_c(s, c))
@@ -423,6 +433,7 @@ pub fn free_row_metas_row(r : Row) : List(Int) =
 fn fm_v(ty : VTy, acc : FreeMetas) : FreeMetas =
   match ty of
     VMeta(a) => add_ty_meta(acc, a)
+    VApp(h, args) => fm_each(Cons(h, args), acc)
     VCon(_name, args) => fm_each(args, acc)
     VTuple(items) => fm_each(items, acc)
     VThunk(c) => fm_c(c, acc)
@@ -497,6 +508,7 @@ pub fn row_normalize(r : Row) : Row ! {TcFail} =
 fn occurs_v(a : Int, ty : VTy) : Bool ! {Solve(Sol)} =
   match zonk_v(ty) of
     VMeta(b) => sv_equiv(a, b)
+    VApp(h, args) => occurs_each(a, Cons(h, args))
     VCon(_name, args) => occurs_each(a, args)
     VTuple(items) => occurs_each(a, items)
     VThunk(c) => occurs_c(a, c)
@@ -554,6 +566,12 @@ pub fn unify_v(left : VTy, right : VTy) : Unit ! {Solve(Sol), TcFail} =
         ()
       else
         mismatch(a, b)
+    (VApp(h, xs), VApp(k, ys)) =>
+      unify_v(h, k)
+      unify_each(a, b, xs, ys)
+    (VApp(h, xs), VCon(name, ys)) | (VCon(name, ys), VApp(h, xs)) =>
+      unify_v(h, VCon(name, []))
+      unify_each(a, b, xs, ys)
     (VCon(n1, args1), VCon(n2, args2)) =>
       if n1 == n2 then
         unify_each(a, b, args1, args2)
@@ -747,6 +765,7 @@ pub fn close_rows_row(r : Row) : Row ! {Solve(Sol)} = close_tails_row(zonk_row(r
 
 fn close_tails_v(ty : VTy) : VTy =
   match ty of
+    VApp(h, args) => VApp(close_tails_v(h), map(close_tails_v, args))
     VCon(name, args) => VCon(name, map(close_tails_v, args))
     VTuple(items) => VTuple(map(close_tails_v, items))
     VThunk(c) => VThunk(close_tails_c(c))
@@ -768,6 +787,11 @@ fn close_tails_label(l : Label) : Label =
 
 fn close_tails_except_v(keep : List(Int), ty : VTy) : VTy =
   match ty of
+    VApp(h, args) =>
+      VApp(
+          close_tails_except_v(keep, h),
+          map(\(arg) -> close_tails_except_v(keep, arg), args),
+        )
     VCon(name, args) =>
       VCon(name, map(\(arg) -> close_tails_except_v(keep, arg), args))
     VTuple(items) =>
@@ -895,6 +919,7 @@ pub fn show_vty(ty : VTy) : String =
     VBool => "Bool"
     VUnit => "Unit"
     VString => "String"
+    VApp(h, args) => "{show_vty(h)}({join_tys(args)})"
     VCon(name, []) => name
     VCon(name, args) => "{name}({join_tys(args)})"
     VTuple(items) => "({join_tys(items)})"

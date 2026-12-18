@@ -60,22 +60,7 @@ impl Case {
     }
 
     fn masked(&self) -> String {
-        let mut src = String::from(
-            "effect Tick
-  tick() : Int
-
-effect Fork
-  fork() : Int
-
-fn reads() =
-  let base = tick()
-  println(base)
-  let branch = fork()
-  println(branch)
-  let first = mask<Tick>(tick())
-  println(first)
-",
-        );
+        let mut src = String::from(include_str!("../../fixtures/programs/effects/masked.pr"));
         let mut sum = String::from("base + branch + first");
         for (i, step) in self.steps.iter().enumerate() {
             let read = if step.is_multiple_of(MASK_PERIOD) {
@@ -90,28 +75,25 @@ fn reads() =
         let outer = self.initial;
         writeln!(
             src,
-            r"  {sum}
-
-fn main() =
-  let f =
-    handle (handle handle reads() with {{
-        fork() resume k => k({inner}) + k({inner} + {SHIFT}),
-        return r => r
-      }} with {{
-        tick() resume k => k({inner}),
-        return r => r
-      }}) with
-      tick() resume k => \(n) -> k(n)(n + {SHIFT})
-      return r => \(n) -> r + n
-  println(f({outer}))"
+            include_str!("../../fixtures/programs/unformatted/templates/nested_handlers.pr.in"),
+            sum = sum,
+            inner = inner,
+            SHIFT = SHIFT,
+            outer = outer
         )
         .unwrap();
         src
     }
 
     fn cleanup(&self) -> String {
-        let mut src =
-            String::from("effect Prompt\n  prompt(Int) : Int\n  stop(Int) : Int\n\nfn work() =\n");
+        let mut src = String::from(
+            r"effect Prompt
+  prompt(Int) : Int
+  stop(Int) : Int
+
+fn work() =
+",
+        );
         writeln!(
             src,
             "  let base = prompt({})\n  println(base)",
@@ -131,18 +113,13 @@ fn main() =
         let arg = self.argument;
         writeln!(
             src,
-            "  let last = {op}({arg})
-  println(last)
-  {sum}
-
-fn main() =
-  let result =
-    handle work() with
-      prompt(i) resume k => k(i + {SHIFT})
-      stop(i) resume _k => i
-      return r => r * {RETURN_FACTOR}
-      finally => println({CLEANUP})
-  println(result)"
+            include_str!("../../fixtures/programs/unformatted/templates/cleanup_handler.pr.in"),
+            op = op,
+            arg = arg,
+            sum = sum,
+            SHIFT = SHIFT,
+            RETURN_FACTOR = RETURN_FACTOR,
+            CLEANUP = CLEANUP
         )
         .unwrap();
         src

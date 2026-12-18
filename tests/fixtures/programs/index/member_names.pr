@@ -1,0 +1,7 @@
+effect Cell(s)
+  s() : s
+
+class Size(size)
+  size : (size) -> Int
+
+fn main() : Unit = println("ok")

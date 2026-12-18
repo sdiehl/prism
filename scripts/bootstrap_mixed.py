@@ -60,6 +60,8 @@ def build():
             "cargo",
             "test",
             "--release",
+            "-p",
+            "prism-compiler",
             "--lib",
             "rebuild_syntax_worker",
             "--",

@@ -1,0 +1,13 @@
+import Blit (..)
+
+fn copy_one(src : s, dst : s) : s given Blit(s) = blit(src, 0, 1, dst, 0)
+
+fn ints() : Int =
+  array_get(copy_one(array_new(1, 1), array_new(1, 2)), 0)
+
+fn bools() : Bool =
+  array_get(copy_one(array_new(1, true), array_new(1, false)), 0)
+
+fn bool_score() : Int = if bools() then 1 else 0
+
+fn main() : Int = ints() + bool_score()

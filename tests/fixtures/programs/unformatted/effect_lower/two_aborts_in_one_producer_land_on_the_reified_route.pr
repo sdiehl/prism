@@ -1,0 +1,27 @@
+error NotFound(String)
+
+error Malformed(String)
+
+fn lookup(k) =
+  if k == "x" then
+    7
+  else
+    throw NotFound(k)
+
+fn parse_num(s) =
+  if s == "1" then
+    1
+  else
+    throw Malformed(s)
+
+fn both(k, s) : Int ! {NotFound, Malformed} =
+  lookup(k) + parse_num(s)
+
+fn main() =
+  let c =
+    try
+      both("y", "1")
+    catch
+      NotFound(k) => 100
+      Malformed(m) => 200
+  println(c)

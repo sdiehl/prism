@@ -26,7 +26,6 @@ use std::collections::BTreeSet;
 use std::env;
 use std::fs;
 
-use indoc::indoc;
 use serde_json::Value;
 
 use crate::scratch::write_golden;
@@ -46,11 +45,7 @@ const HIR_FIXTURE_SCHEMA: &str = "prism-hir-fixture-v2";
 // The dump phase that renders the fixture.
 const HIR_PHASE: DumpPhase = DumpPhase::Hir;
 
-const SRC: &str = indoc! {"
-    type Point = Point { x: Int, y: Int }
-    fn get_x(p : Point) : Int = p.x
-    fn main() : Unit = println(show(get_x(Point { x = 1, y = 2 })))
-"};
+const SRC: &str = include_str!("../fixtures/programs/unformatted/hir_fixture/point.pr");
 
 // The fixture stems, sorted. Rejects a source without a golden and a golden
 // without a source: an orphan on either side means a rename or deletion left

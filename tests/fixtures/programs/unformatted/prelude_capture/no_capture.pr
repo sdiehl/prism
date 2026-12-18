@@ -1,0 +1,2 @@
+fn tally(xs) = 0
+fn main() = println(tally([1, 2]))

@@ -1,0 +1,9 @@
+class Ord(a)
+  cmp : (a, a) -> Int
+instance ordA : Ord(Int)
+  fn cmp(x, y) = 0
+instance ordB : Ord(Int)
+  fn cmp(x, y) = 1
+canonical Ord(Int) = ordA
+fn pick(x : a, y : a) : Int given Ord(a) = cmp(x, y)
+fn main() : Int = pick(1, 2, using ordB)

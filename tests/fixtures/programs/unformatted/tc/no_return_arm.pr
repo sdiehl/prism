@@ -1,0 +1,9 @@
+
+effect Box
+  take() : Int
+  put(Int) : Unit
+
+fn passes_through() =
+  handle put(1) with
+    take() resume k => k(0)
+    put(v) resume w => w(())

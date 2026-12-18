@@ -14,9 +14,9 @@
 use prism::parse::parse;
 use prism::syntax::ast::{Expr, Ty};
 
-const ONE_STEP: &str = "fn f() =\n  let a = #path hp\n  a\n";
+const ONE_STEP: &str = include_str!("../fixtures/programs/path_lit/one_step.pr");
 
-const TWO_STEPS: &str = "fn f() =\n  let a = #path pos.x\n  a\n";
+const TWO_STEPS: &str = include_str!("../fixtures/programs/path_lit/two_steps.pr");
 
 // Pull the single `let`'s bound value out of the only function in `src`.
 fn bound_value(src: &str) -> Expr {
@@ -106,7 +106,11 @@ fn the_expansion_binds_names_no_program_can_write() {
 // otherwise to a reader who meets it first in a `match`.
 #[test]
 fn a_literal_is_an_expression_not_a_pattern() {
-    let src = "fn f(o : Option(Int)) : Int =\n  match o of\n    #path hp => 1\n    _ => 0\n";
+    let src = r"fn f(o : Option(Int)) : Int =
+  match o of
+    #path hp => 1
+    _ => 0
+";
     assert!(
         parse(src).is_err(),
         "a path literal must not parse where a pattern is expected"
@@ -119,7 +123,9 @@ fn a_literal_is_an_expression_not_a_pattern() {
 // whole type; these tests pin that it is an annotation and nothing more.
 #[test]
 fn an_anchored_literal_annotates_both_whole_binders() {
-    let src = "fn f() =\n  let a = #path Solver.metas.next\n  a\n";
+    let src = include_str!(
+        "../fixtures/programs/path_lit/an_anchored_literal_annotates_both_whole_binders.pr"
+    );
     let Expr::Call(_, args) = bound_value(src) else {
         panic!("the literal must expand to a call");
     };
@@ -140,7 +146,10 @@ fn an_anchored_literal_annotates_both_whole_binders() {
 // literal to denote and it is refused at the parser.
 #[test]
 fn an_anchor_without_a_field_is_refused() {
-    let src = "fn f() =\n  let a = #path Solver\n  a\n";
+    let src = r"fn f() =
+  let a = #path Solver
+  a
+";
     assert!(
         parse(src).is_err(),
         "an anchored literal needs at least one field"

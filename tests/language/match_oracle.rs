@@ -154,7 +154,12 @@ fn reference(arms: &[(P, B)], vt: &V, vb: bool) -> usize {
 }
 
 fn source(arms: &[(P, B)], vt: &V, vb: bool) -> String {
-    let mut body = String::from("type T = L | N(T, T)\nfn test(p) =\n  match p of\n");
+    let mut body = String::from(
+        r"type T = L | N(T, T)
+fn test(p) =
+  match p of
+",
+    );
     for (i, (tp, bp)) in arms.iter().enumerate() {
         let mut next = 0;
         writeln!(
@@ -173,7 +178,9 @@ fn source(arms: &[(P, B)], vt: &V, vb: bool) -> String {
     );
     write!(
         body,
-        "fn main() : Unit ! {{IO}} =\n  println(test(({}, {})))\n",
+        r"fn main() : Unit ! {{IO}} =
+  println(test(({}, {})))
+",
         render_val(vt),
         if vb { "true" } else { "false" }
     )
@@ -224,18 +231,7 @@ fn match_compiler_selects_first_match() {
 // must not be, since no value reaches it.
 #[test]
 fn a_column_covered_only_with_the_listed_constructor_compiles() {
-    let src = r"
-type P = P(Bool, Int)
-
-fn pick(p : P, q : P) : Int =
-  match (p, q) of
-    (_, P(true, n)) => n
-    (P(_, m), P(false, _)) => m
-
-fn main() =
-  println(pick(P(true, 1), P(false, 2)))
-  println(pick(P(false, 3), P(true, 4)))
-";
+    let src = include_str!("../fixtures/programs/unformatted/match_oracle/a_column_covered_only_with_the_listed_constructor_compiles.pr");
     let run = interpret(src).unwrap_or_else(|e| panic!("{e}"));
     assert_eq!(run.term, "1\n4\n");
 }

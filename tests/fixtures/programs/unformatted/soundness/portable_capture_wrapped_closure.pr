@@ -1,0 +1,7 @@
+type Box = Box(() -> Int)
+fn run(f : (() -> Int) @ portable) : Int = f()
+fn open(b : Box) : Int =
+  match b of
+    Box(g) => g()
+fn mk(b : Box) : Int = run(\() -> open(b))
+fn main() = println(mk(Box(\() -> 1)))

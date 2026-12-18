@@ -1,0 +1,5 @@
+fn base(n) = n + @
+fn g(n) = base(n) * 2
+fn h(n) = g(n) + 5
+fn other(n) = n * n
+fn main() = println(h(1) + other(1))

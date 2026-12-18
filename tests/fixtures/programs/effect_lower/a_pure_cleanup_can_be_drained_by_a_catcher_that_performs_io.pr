@@ -1,0 +1,16 @@
+effect Quit
+  never quit(Unit) : Int
+
+fn guarded() : Int ! {Quit} =
+  handle quit(()) with
+    return r => r
+    finally => ()
+
+fn attempt() : Int ! {IO} =
+  handle guarded() with
+    never quit(u) =>
+      println("caught")
+      7
+    return r => r
+
+fn main() : Unit ! {IO} = println(attempt())

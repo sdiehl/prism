@@ -25,16 +25,7 @@ fn roots() -> Vec<prism::resolve::Root> {
 
 // A recursive printer: many machine steps and many output boundaries, so a step
 // budget can pause the machine between, before, and after any of them.
-const COUNTER: &str = r"
-fn go(i, n) =
-  if i >= n then
-    ()
-  else
-    println(show_int(i * i))
-    go(i + 1, n)
-
-fn main() = go(0, 8)
-";
+const COUNTER: &str = include_str!("../fixtures/programs/unformatted/kont_suspend/counter.pr");
 
 const TELEPORT: &str = include_str!("../../examples/fixtures/runtime/teleport.pr");
 
@@ -482,15 +473,6 @@ fn named_cut_rejects_an_unknown_op() {
 #[test]
 fn certified_identifier_survives_every_suspension_cut() {
     check_all_cuts(
-        r"
-opaque newtype Ticket = Secret(Int) deriving (Portable)
-fn read(x : Ticket) : Int = match x of
-  Secret(i) => i
-fn ship(f : (() -> Int) @ portable) =
-  println(1)
-  f()
-fn send(x : Ticket) = ship(\() -> read(x))
-fn main() = println(send(Secret(42)))
-",
+        include_str!("../fixtures/programs/unformatted/kont_suspend/certified_identifier_survives_every_suspension_cut.pr"),
     );
 }

@@ -127,7 +127,7 @@ How many nodes satisfy `q`.
 
 ### `lay_any`
 
-```prism,sig,h-d8c7c1ca8055d63da95534e1dbcdf76a1d091895a26bd66bfd607564672e1366
+```prism,sig,h-6befa8b36cfa7cf9f9d3e9720cb4f8986012b69aa53e04e28366d80cf1cd1de1
 lay_any : forall e0 a. (Control.Layer.Layer(a), (a) -> Bool ! {e0}, a) -> Bool ! {e0}
 ```
 

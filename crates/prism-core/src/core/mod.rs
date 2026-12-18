@@ -22,8 +22,8 @@ pub mod typed;
 pub mod work;
 
 pub use cbpv::{
-    reachable_fns, CheckedHandler, Comp, Core, CoreFn, CoreOp, CorePat, ElaboratedCore, HandleOp,
-    IoOp, LoweredCore, NegLane, Value,
+    reachable_fns, reachable_from, CheckedHandler, Comp, Core, CoreFn, CoreOp, CorePat,
+    ElaboratedCore, HandleOp, IoOp, LoweredCore, NegLane, Value,
 };
 pub use effect_analysis::latent_ops;
 pub use effect_check::residual_effects;
