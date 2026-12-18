@@ -1,15 +1,9 @@
+use crate::support::idempotent_format as fmt;
 // A `stable` block prints as declared: rungs, then any converters, then the
 // `migrations` table, one entry per line inside real braces. The migration table
 // nests a further level and each direction of a `version(...)` route prints back
 // as written. Layout idempotence (`format(format(x)) == format(x)`) rides along,
 // and the canonical form is stable so `prism fmt` never churns the block.
-
-fn fmt(src: &str) -> String {
-    let once = prism::format(src).expect("case must parse");
-    let twice = prism::format(&once).expect("formatted output must parse");
-    assert_eq!(once, twice, "formatter is not idempotent on this case");
-    once
-}
 
 #[test]
 fn migrations_table_round_trips() {

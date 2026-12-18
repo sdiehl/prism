@@ -19,6 +19,10 @@ fn fixture_stems(dir: &Path, suffix: &str, excluded_prefix: &str) -> Vec<String>
     stems
 }
 
+#[path = "support/harness.rs"]
+mod fixtures;
+#[path = "support/scratch.rs"]
+mod scratch;
 #[path = "support/seam.rs"]
 mod seam;
 

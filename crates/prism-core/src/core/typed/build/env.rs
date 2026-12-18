@@ -219,6 +219,12 @@ fn peel_quantifiers(mut ty: &Type) -> (Vec<CoreQuantifier>, &Type) {
 }
 
 pub(crate) fn lower_value_type(ty: &Type) -> CoreType {
+    lower_owned_value_type(clone_type(ty))
+}
+
+// Substitution already owns its result. Consume that tree without another
+// stack-safe copy followed immediately by a stack-safe discard.
+pub(crate) fn lower_owned_value_type(ty: Type) -> CoreType {
     enum Task {
         Type(Type),
         Function(Vec<CoreQuantifier>, usize, EffRow),
@@ -228,9 +234,9 @@ pub(crate) fn lower_value_type(ty: &Type) -> CoreType {
         ty,
         Type::Forall(..) | Type::RowForall(..) | Type::Fun(..) | Type::Coeffect(..)
     ) {
-        return CoreType::Source(clone_type(ty));
+        return CoreType::Source(ty);
     }
-    let mut work = vec![Task::Type(clone_type(ty))];
+    let mut work = vec![Task::Type(ty)];
     let mut output = Vec::new();
     while let Some(task) = work.pop() {
         match task {

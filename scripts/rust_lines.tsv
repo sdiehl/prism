@@ -1,0 +1,41 @@
+# Physical lines in tracked Rust sources, including comments and blank lines.
+# prism covers the root package except tests. Module rows overlap their crate.
+# Run just budget to check or just budget-ratchet to adopt reductions.
+# Review increases and new rows explicitly in this file.
+# subtree	lines
+crates/prism-common	1457
+crates/prism-core	85809
+crates/prism-core/src/core/typed/effect_lower	29433
+crates/prism-lineage	3911
+crates/prism-native	7642
+crates/prism-store	3870
+crates/prism-syntax	15339
+prism	104968
+src/cli	10761
+src/core	4323
+src/debug	1179
+src/docs	4838
+src/driver	19443
+src/eval	8202
+src/hir	1086
+src/index	4675
+src/lib	174
+src/lineage	1994
+src/patch	711
+src/pkg	4089
+src/project	1055
+src/repl	1817
+src/resolve	2919
+src/scheme_canon	164
+src/stable	477
+src/stdlib	197
+src/store	3403
+src/syntax	8955
+src/tc	13131
+src/testing	2194
+src/types	17
+src/verify	6291
+src/wasm	862
+src/wired	115
+tests	48869
+tools/prismup	542

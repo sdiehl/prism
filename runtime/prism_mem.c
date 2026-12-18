@@ -419,9 +419,11 @@ long prism_unbox(long p) {
 }
 
 /* Reference-count traffic counters: every prism_rc_inc/prism_rc_dec entry
- * bumps a total, including calls that return without touching a count
- * (immediates, inert cells). Borrow discipline removes the threaded call
- * itself, so entry counting measures threading, not just count mutation; the
+ * bumps a total, including calls that return without touching a count (inert
+ * cells, and immediates from a caller that did not test the word itself;
+ * generated code tests first and never enters for one). Borrow discipline
+ * removes the threaded call itself, so entry counting measures threading, not
+ * just count mutation; the
  * freeing walk's inline child decrements are program-independent bookkeeping
  * and stay uncounted. A second pair counts only entries that reach a live
  * cell's count word: those are the operations with a memory cost, and the pair
@@ -433,10 +435,25 @@ static long prism_rc_decs = 0;
 static long prism_rc_cell_incs = 0;
 static long prism_rc_cell_decs = 0;
 
+/* Read once at load: an unrequested count costs a predicted branch on the
+ * count path, not a store to shared state. Generated code reads it too: its
+ * inline count path adjusts an ordinary count itself only while this is zero,
+ * so every count still passes through here when statistics are requested. */
+long prism_rc_stats = 0;
+
+__attribute__((constructor)) static void prism_rc_stats_init(void) {
+    prism_rc_stats = getenv("PRISM_RC_STATS") != NULL;
+}
+
+#define PRISM_RC_COUNT(counter)                                                                    \
+    do {                                                                                           \
+        if (__builtin_expect(prism_rc_stats, 0)) { (counter)++; }                                  \
+    } while (0)
+
 /* One counter per line, `prism: N <suffix>` shaped, so the perf-gate stderr
  * parser can pick each out by its distinct suffix. */
 __attribute__((destructor)) static void prism_rc_report(void) {
-    if (getenv("PRISM_RC_STATS")) {
+    if (prism_rc_stats) {
         fprintf(stderr, "prism: %ld rc increments\n", prism_rc_incs);
         fprintf(stderr, "prism: %ld rc increments on cells\n", prism_rc_cell_incs);
         fprintf(stderr, "prism: %ld rc decrements\n", prism_rc_decs);
@@ -450,13 +467,13 @@ __attribute__((destructor)) static void prism_rc_report(void) {
  * cell; a string cell holds inline bytes rather than child cells, so its tag
  * short-circuits the traversal. */
 void prism_rc_inc(long v) {
-    prism_rc_incs++;
+    PRISM_RC_COUNT(prism_rc_incs);
     if ((v & 1) || !v) return;
     long *p = (long *)v;
     /* An arena cell's sole owner is its region and a static cell is the
      * image's: both inert, and a static rc word may not even be writable. */
     if (p[PRISM_RC_W] & PRISM_RC_INERT) return;
-    prism_rc_cell_incs++;
+    PRISM_RC_COUNT(prism_rc_cell_incs);
     p[PRISM_RC_W]++;
 }
 
@@ -465,13 +482,13 @@ void prism_rc_inc(long v) {
  * list, so arbitrarily deep structures drop in O(1) extra space with no
  * allocation instead of recursing once per child on the C stack. */
 void prism_rc_dec(long v) {
-    prism_rc_decs++;
+    PRISM_RC_COUNT(prism_rc_decs);
     if ((v & 1) || !v) return;
     long *p = (long *)v;
     /* Arena-owned cells the region reclaims wholesale; static cells nothing
      * ever reclaims. Neither has a count to decrement. */
     if (p[PRISM_RC_W] & PRISM_RC_INERT) return;
-    prism_rc_cell_decs++;
+    PRISM_RC_COUNT(prism_rc_cell_decs);
     if (--p[PRISM_RC_W] != 0) return;
     while (p) {
         long *next = (long *)p[PRISM_RC_W];

@@ -35,6 +35,11 @@ t:
     PRISM_COMPILER_CACHE=0 cargo nextest run --all
     PRISM_COMPILER_CACHE=0 cargo test --workspace --doc
 
+# Run tests without optimization, for stepping through the compiler in a debugger.
+[group('development')]
+t-unoptimized *ARGS:
+    PRISM_COMPILER_CACHE=0 cargo nextest run --cargo-profile dev {{ ARGS }}
+
 # Run one test target or filter with compact output.
 [group('development')]
 t1 FILTER:
@@ -91,6 +96,12 @@ csyn:
 bench *ARGS:
     cargo bench --bench compile -- {{ ARGS }}
 
+# Replay a native Prism dead-let sweep on captured typed simplifier inputs.
+[group('benchmarks')]
+coreprobe: build-release
+    PRISM_COMPILER_CACHE=0 target/release/prism benches/coreprobe.pr -o target/coreprobe
+    cargo test --release --lib native_core_probe -- --ignored --nocapture
+
 # Measure Prism lexer throughput and peak memory.
 [group('benchmarks')]
 lexperf *ARGS: build-release
@@ -105,3 +116,33 @@ smoke1 FILE:
 [group('development')]
 smoke: build
     ./target/debug/prism run --examples
+
+# Measure native syntax, checker and typed rewrite workloads.
+[group('benchmarks')]
+bootstrap-perf *ARGS:
+    python3 scripts/bootstrap_perf.py {{ ARGS }}
+
+# Recompile sentinel sources with distinct preceding requests.
+[group('gates')]
+bootstrap-history:
+    PRISM_COMPILER_CACHE=0 PRISM_SENTINEL_CORPUS=1 cargo test --release --test differential corpus_dump_history -- --ignored
+
+# Compare native token and AST artifacts in two clean worker sessions.
+[group('gates')]
+bootstrap-shadow *ARGS: build-release
+    python3 scripts/bootstrap_shadow.py {{ ARGS }}
+
+# Rebuild the syntax worker using its own verified native token streams.
+[group('gates')]
+bootstrap-build: build-release
+    python3 scripts/bootstrap_mixed.py build
+
+# Compare the rebuilt worker to the pinned build and Rust oracle.
+[group('gates')]
+bootstrap-compare:
+    python3 scripts/bootstrap_mixed.py compare
+
+# Compile current Prism compiler sources with the pinned previous release.
+[group('gates')]
+bootstrap-check:
+    python3 scripts/bootstrap_check.py

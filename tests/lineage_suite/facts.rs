@@ -5,11 +5,9 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::{self, Command, Output};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::process::Output;
 use std::sync::Arc;
 use std::thread;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use prism::default_roots;
 use prism::lineage::{
@@ -18,32 +16,10 @@ use prism::lineage::{
 };
 use prism::store::disk::Store;
 
-struct TempDir {
-    path: PathBuf,
-}
-
-impl TempDir {
-    fn new(tag: &str) -> Self {
-        static COUNTER: AtomicU64 = AtomicU64::new(0);
-        let n = COUNTER.fetch_add(1, Ordering::Relaxed);
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_or(0, |d| d.as_nanos());
-        let mut path = std::env::temp_dir();
-        path.push(format!("prism-facts-{tag}-{}-{nanos}-{n}", process::id()));
-        fs::create_dir_all(&path).unwrap();
-        Self { path }
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.path);
-    }
-}
+use crate::support::{prism, success_stdout, TempDir};
 
 fn why_recompiled(source: &Path, store: &Path) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_prism"))
+    prism()
         .args(["lineage", "why-recompiled"])
         .arg(source)
         .env("PRISM_STORE_PATH", store)
@@ -51,15 +27,6 @@ fn why_recompiled(source: &Path, store: &Path) -> Output {
         .env_remove("PRISM_STORE")
         .output()
         .expect("runs prism lineage why-recompiled")
-}
-
-fn stdout_of(output: &Output) -> String {
-    assert!(
-        output.status.success(),
-        "stderr:\n{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    String::from_utf8_lossy(&output.stdout).into_owned()
 }
 
 fn sample_fact(kind: QueryKind, identity: &str, source: &str) -> QueryFact {
@@ -109,16 +76,16 @@ fn ledger_bytes(store: &Store, scope: &FactScope) -> Vec<u8> {
 
 #[test]
 fn fact_graph_bytes_are_deterministic_over_repeated_runs() {
-    let tmp = TempDir::new("determinism");
-    let scope = FactScope::of_roots(&default_roots(&tmp.path));
+    let tmp = TempDir::new("facts", "determinism");
+    let scope = FactScope::of_roots(&default_roots(tmp.path()));
     let facts = kind_family_facts();
 
     let graph_once = FactGraph::new(facts.clone()).to_json_string().unwrap();
     let graph_twice = FactGraph::new(facts.clone()).to_json_string().unwrap();
     assert_eq!(graph_once, graph_twice);
 
-    let store_a = Store::open_or_create(tmp.path.join("a")).unwrap();
-    let store_b = Store::open_or_create(tmp.path.join("b")).unwrap();
+    let store_a = Store::open_or_create(tmp.join("a")).unwrap();
+    let store_b = Store::open_or_create(tmp.join("b")).unwrap();
     let recorder_a = FactRecorder::new();
     for fact in &facts {
         recorder_a.record(fact.clone());
@@ -153,9 +120,9 @@ fn fact_graph_bytes_are_deterministic_over_repeated_runs() {
 
 #[test]
 fn retired_effect_producer_moves_stale_fact_out_of_current_graph() {
-    let tmp = TempDir::new("retire-effect");
-    let store = Store::open_or_create(tmp.path.join("store")).unwrap();
-    let scope = FactScope::of_roots(&default_roots(&tmp.path));
+    let tmp = TempDir::new("facts", "retire-effect");
+    let store = Store::open_or_create(tmp.join("store")).unwrap();
+    let scope = FactScope::of_roots(&default_roots(tmp.path()));
     let recorder = FactRecorder::new();
     let effect = sample_fact(QueryKind::Effect, "whole-program", "legacy");
     recorder.record(effect.clone());
@@ -197,14 +164,14 @@ fn retired_effect_producer_moves_stale_fact_out_of_current_graph() {
 
 #[test]
 fn module_cutoff_is_explained_from_previous_and_current_graphs() {
-    let tmp = TempDir::new("cutoff");
-    let store_path = tmp.path.join("store");
-    let main = tmp.path.join("main.pr");
-    let greet = tmp.path.join("Greet.pr");
+    let tmp = TempDir::new("facts", "cutoff");
+    let store_path = tmp.join("store");
+    let main = tmp.join("main.pr");
+    let greet = tmp.join("Greet.pr");
     fs::write(&main, "import Greet\n\nfn main() : Int = Greet.greet(41)\n").unwrap();
     fs::write(&greet, "pub fn greet(x : Int) : Int = x + 1\n").unwrap();
 
-    let first = stdout_of(&why_recompiled(&main, &store_path));
+    let first = success_stdout(&why_recompiled(&main, &store_path));
     assert!(
         first.contains("recompiled Greet: no previous successful module query"),
         "first build has no previous fact: {first}"
@@ -213,7 +180,7 @@ fn module_cutoff_is_explained_from_previous_and_current_graphs() {
 
     // A body-only edit: the tokens move, the public interface digest does not.
     fs::write(&greet, "pub fn greet(x : Int) : Int = x + 2\n").unwrap();
-    let second = stdout_of(&why_recompiled(&main, &store_path));
+    let second = success_stdout(&why_recompiled(&main, &store_path));
     assert!(
         second.contains(
             "recompiled Greet: module tokens changed; public interface remained unchanged"
@@ -229,7 +196,7 @@ fn module_cutoff_is_explained_from_previous_and_current_graphs() {
     // in their source inputs while the output identity held, so the recorded
     // outcome is a cutoff.
     let store = Store::open_or_create(&store_path).unwrap();
-    let scope = FactScope::of_roots(&default_roots(&tmp.path));
+    let scope = FactScope::of_roots(&default_roots(tmp.path()));
     let ledger = FactLedger::load(&store, &scope).unwrap();
     let current = ledger
         .current
@@ -246,17 +213,17 @@ fn module_cutoff_is_explained_from_previous_and_current_graphs() {
 
 #[test]
 fn offline_explanation_survives_source_deletion() {
-    let tmp = TempDir::new("offline");
-    let store_path = tmp.path.join("store");
-    let main = tmp.path.join("main.pr");
+    let tmp = TempDir::new("facts", "offline");
+    let store_path = tmp.join("store");
+    let main = tmp.join("main.pr");
     fs::write(&main, "fn main() : Int = 42\n").unwrap();
 
-    stdout_of(&why_recompiled(&main, &store_path));
-    let warm = stdout_of(&why_recompiled(&main, &store_path));
+    success_stdout(&why_recompiled(&main, &store_path));
+    let warm = success_stdout(&why_recompiled(&main, &store_path));
     assert!(warm.contains("reused <root>"), "second run reuses: {warm}");
 
     fs::remove_file(&main).unwrap();
-    let offline = stdout_of(&why_recompiled(&main, &store_path));
+    let offline = success_stdout(&why_recompiled(&main, &store_path));
     assert!(
         offline.contains("reused <root>"),
         "persisted facts must explain the last run without sources: {offline}"
@@ -265,14 +232,14 @@ fn offline_explanation_survives_source_deletion() {
 
 #[test]
 fn malformed_and_version_mismatched_ledgers_are_rejected() {
-    let tmp = TempDir::new("malformed");
-    let store_path = tmp.path.join("store");
-    let main = tmp.path.join("main.pr");
+    let tmp = TempDir::new("facts", "malformed");
+    let store_path = tmp.join("store");
+    let main = tmp.join("main.pr");
     fs::write(&main, "fn main() : Int = 42\n").unwrap();
-    stdout_of(&why_recompiled(&main, &store_path));
+    success_stdout(&why_recompiled(&main, &store_path));
 
     let store = Store::open_or_create(&store_path).unwrap();
-    let scope = FactScope::of_roots(&default_roots(&tmp.path));
+    let scope = FactScope::of_roots(&default_roots(tmp.path()));
 
     // Well-formed decisions envelope, unreadable document.
     store
@@ -327,11 +294,11 @@ fn find_file_named(root: &Path, name: &str) -> Option<PathBuf> {
 
 #[test]
 fn parallel_completion_order_keeps_stable_bytes() {
-    let tmp = TempDir::new("parallel");
-    let scope = FactScope::of_roots(&default_roots(&tmp.path));
+    let tmp = TempDir::new("facts", "parallel");
+    let scope = FactScope::of_roots(&default_roots(tmp.path()));
     let facts = kind_family_facts();
 
-    let reference = Store::open_or_create(tmp.path.join("reference")).unwrap();
+    let reference = Store::open_or_create(tmp.join("reference")).unwrap();
     let recorder = FactRecorder::new();
     for fact in &facts {
         recorder.record(fact.clone());
@@ -340,7 +307,7 @@ fn parallel_completion_order_keeps_stable_bytes() {
     let expected = ledger_bytes(&reference, &scope);
 
     for round in 0..4 {
-        let store = Store::open_or_create(tmp.path.join(format!("round-{round}"))).unwrap();
+        let store = Store::open_or_create(tmp.join(format!("round-{round}"))).unwrap();
         let recorder = Arc::new(FactRecorder::new());
         let handles: Vec<_> = facts
             .chunks(2)

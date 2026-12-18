@@ -22,6 +22,7 @@
 // 7. Repository-wide properties. Every example and test case that lexes/parses
 //    also satisfies determinism, schema, and the cover invariant.
 
+use crate::fixtures::{fixture_dir, read};
 use prism::DumpPhase;
 use std::env;
 use std::fs;
@@ -30,6 +31,8 @@ use std::path::{Path, PathBuf};
 use serde_json::Value;
 
 use super::fixture_stems;
+
+use crate::scratch::write_golden;
 
 const FIXTURE_DIR: &str = "tests/fixtures/syntax";
 const ACCEPT: &str = "PRISM_ACCEPT_SYNTAX_FIXTURES";
@@ -46,14 +49,6 @@ const PHASES: [(DumpPhase, &str); 3] = [
 // silently empty glob reading as "covered everything".
 const CORPUS_FLOOR: usize = 100;
 
-fn fixture_dir() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join(FIXTURE_DIR)
-}
-
-fn read(path: &Path) -> String {
-    fs::read_to_string(path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()))
-}
-
 // The committed golden: the dump's bytes with the build stamp punched out, plus
 // one terminating newline for the end-of-file hook. The stamp is still checked
 // live below, against the dump rather than the golden.
@@ -61,18 +56,10 @@ fn golden_document(dump: &str) -> String {
     format!("{}\n", super::seam::json(dump))
 }
 
-// Write a golden atomically (temp then rename) so an interrupted acceptance never
-// leaves a truncated golden behind.
-fn write_golden(path: &Path, bytes: &str) {
-    let tmp = path.with_extension("tmp");
-    fs::write(&tmp, bytes).unwrap_or_else(|e| panic!("write {}: {e}", tmp.display()));
-    fs::rename(&tmp, path).unwrap_or_else(|e| panic!("rename to {}: {e}", path.display()));
-}
-
 // The positive corpus stems: every committed `.pr` fixture except the malformed
 // negatives, sorted for a stable iteration order.
 fn positive_stems() -> Vec<String> {
-    let stems = fixture_stems(&fixture_dir(), ".pr", "malformed");
+    let stems = fixture_stems(&fixture_dir(FIXTURE_DIR), ".pr", "malformed");
     assert!(!stems.is_empty(), "no positive syntax fixtures found");
     stems
 }
@@ -83,7 +70,7 @@ fn positive_stems() -> Vec<String> {
 #[test]
 fn syntax_seam_goldens_hold() {
     let accepting = env::var_os(ACCEPT).is_some();
-    let dir = fixture_dir();
+    let dir = fixture_dir(FIXTURE_DIR);
     for stem in positive_stems() {
         let src = read(&dir.join(format!("{stem}.pr")));
         for (phase, schema) in PHASES {
@@ -365,7 +352,7 @@ fn assert_surface_doc(stem: &str, doc: &Value) {
 // boundary between the two artifacts.
 #[test]
 fn syntax_seam_refuses_malformed() {
-    let dir = fixture_dir();
+    let dir = fixture_dir(FIXTURE_DIR);
     let lex_bad = read(&dir.join("malformed_lex.pr"));
     for (phase, _) in PHASES {
         // The diagnostics seam never refuses: a refusal IS its payload. The
@@ -400,7 +387,7 @@ fn syntax_seam_refuses_malformed() {
 // while still recognizing it as a (wrongly versioned) export.
 #[test]
 fn syntax_seam_rejects_version_mismatch() {
-    let dir = fixture_dir();
+    let dir = fixture_dir(FIXTURE_DIR);
     for (phase, schema) in PHASES {
         let path = dir.join(format!("mismatch.{phase}.json"));
         let doc: Value = serde_json::from_str(&read(&path))

@@ -835,7 +835,7 @@ fn finish_front(
     )?;
     let (core, typed, verify_env) = elaboration.into_parts();
     if opts.validate {
-        fip_check(&program, &checked, &core, &typed)?;
+        fip_check(&program, &checked, &core, &typed, &verify_env)?;
         replayable_check(&program, &checked)?;
         reconcile_effects(&checked, &core)?;
     }
@@ -1037,3 +1037,6 @@ mod typed_pass_route_tests {
         let _ = std::fs::remove_dir_all(store);
     }
 }
+
+#[cfg(all(test, feature = "native"))]
+mod bootstrap;

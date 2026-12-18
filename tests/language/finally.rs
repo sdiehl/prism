@@ -14,9 +14,11 @@
 
 use std::io::Cursor;
 use std::path::Path;
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 
 use prism::eval::Rv;
+
+use crate::support::prism;
 use prism::{
     check_on, check_validated_on_in, default_roots, interpret, record_on_with_args, replay_on,
     with_prelude, Config,
@@ -208,7 +210,7 @@ fn a_handler_entered_twice_is_left_twice() {
 // over and nothing pending runs, the same rule the native runtime's abort keeps.
 #[test]
 fn an_operation_no_handler_catches_faults_without_cleanup() {
-    let out = Command::new(env!("CARGO_BIN_EXE_prism"))
+    let out = prism()
         .arg("run")
         .arg(UNHANDLED)
         .stdin(Stdio::null())

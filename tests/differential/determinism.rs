@@ -1,18 +1,18 @@
-use prism::DumpPhase;
-// Determinism harness.
-//
-// `Sym` interns into a process-global table with a process-global fresh-id
-// counter (`src/sym.rs`). A program compiled after an unrelated one therefore
-// sees a shifted fresh-id supply and, for shared spellings, a different
-// first-seen intern order. The compiler's CANONICAL output (content hashes)
-// must not depend on any of that: it is what content addressing, replay, and
-// the equivalence gate rest on. These tests pin that invariant: canonical output
-// must remain independent of prior-compilation and scheduling history even if
-// symbol ownership changes.
-//
-// Note: raw human dumps (`dump core`) print fresh ids like `t@733` verbatim and
-// are deliberately NOT asserted here; only the alpha-invariant `core-hash` and
-// the stdlib hash are canonical.
+use crate::support::{parallel_each, sharded_corpus, source};
+use prism::{DumpPhase, Sym};
+use std::collections::BTreeSet;
+use std::path::Path;
+
+// Fresh binders guarantee reverse allocation order even in a warm process.
+#[test]
+fn symbol_order_preserves_spelling_and_binder_identity() {
+    let z = Sym::fresh_named(Sym::new("z"));
+    let a = Sym::fresh_named(Sym::new("a"));
+    let other_a = Sym::fresh_named(a);
+    let keys = BTreeSet::from([z, a, other_a]);
+    let names: Vec<_> = keys.iter().map(|key| key.as_str()).collect();
+    assert_eq!(names, ["a", "a", "z"]);
+}
 
 const P: &str = "\
 fn compose(f : (b) -> c, g : (a) -> b, x : a) : c = f(g(x))
@@ -39,7 +39,6 @@ fn core_hash(src: &str) -> String {
 #[test]
 fn core_hash_is_independent_of_prior_compilations() {
     let first = core_hash(P);
-    // Advance the process-global interner and fresh counter with other work.
     let _ = core_hash(UNRELATED);
     let _ = core_hash(UNRELATED);
     let again = core_hash(P);
@@ -86,8 +85,7 @@ fn core_hash_is_independent_of_parallel_scheduling() {
     let handles: Vec<_> = (0..8)
         .map(|i| {
             std::thread::spawn(move || {
-                // Half the threads churn the interner first, to vary the order in
-                // which the shared global table sees P's spellings.
+                // Interleave unrelated allocations with the parallel compilations.
                 if i % 2 == 0 {
                     let _ = core_hash(UNRELATED);
                 }
@@ -102,4 +100,48 @@ fn core_hash_is_independent_of_parallel_scheduling() {
             "core hash depends on parallel scheduling"
         );
     }
+}
+
+// Compare errors too. Some introspection phases only accept particular inputs.
+fn check_history(label: &str, src: &str) {
+    let _ = core_hash(UNRELATED);
+    let render = |&phase| prism::dump(phase, src).map_err(|error| error.to_string());
+    let before: Vec<_> = DumpPhase::ALL.iter().map(render).collect();
+    let _ = core_hash(P);
+    let mut changed = Vec::new();
+    for (phase, first) in DumpPhase::ALL.iter().zip(before) {
+        let second = render(phase);
+        if first != second {
+            changed.push(phase);
+            if let (Ok(a), Ok(b)) = (first, second) {
+                if let Some((left, right)) = a.lines().zip(b.lines()).find(|(x, y)| x != y) {
+                    eprintln!("{label} {phase} differs: {left:.140} vs {right:.140}");
+                }
+            }
+        }
+    }
+    assert!(
+        changed.is_empty(),
+        "{label} depends on warmup history in {changed:?}"
+    );
+}
+
+#[test]
+fn dumps_and_diagnostics_survive_prior_requests() {
+    check_history("valid", P);
+    check_history("leaderboard", &source(Path::new("examples/leaderboard.pr")));
+    check_history("invalid", "fn main() : Int = true");
+}
+
+#[test]
+#[ignore = "run with just bootstrap-history for all sentinel dump phases"]
+fn corpus_dump_history() {
+    let paths = sharded_corpus();
+    assert!(!paths.is_empty());
+    let (failures, checked) = parallel_each(&paths, |path| {
+        check_history(&path.display().to_string(), &source(path));
+        Ok(())
+    });
+    assert!(failures.is_empty(), "{failures:?}");
+    assert_eq!(checked.len(), paths.len());
 }

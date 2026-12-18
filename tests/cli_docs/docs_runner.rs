@@ -1,6 +1,7 @@
 use std::fs;
 use std::path::Path;
-use std::process::Command;
+
+use crate::support::prism;
 
 // The docs copy of `mask.pr` is a deliberately minimal two-handler teaching
 // example; the corpus copy keeps the full nested-mask edge coverage.
@@ -58,7 +59,7 @@ fn mirrored_docs_examples_match_examples_unless_allowlisted() {
 #[test]
 fn wasm_visible_doc_examples_run_without_polymorphic_print_errors() {
     for path in WASM_VISIBLE_DOC_EXAMPLES {
-        let out = Command::new(env!("CARGO_BIN_EXE_prism"))
+        let out = prism()
             .arg("run")
             .arg(repo_path(path))
             .output()
@@ -90,7 +91,7 @@ const SPEC_ADDITION_EXAMPLES: &[&str] = &[
 #[test]
 fn spec_addition_examples_check() {
     for path in SPEC_ADDITION_EXAMPLES {
-        let out = Command::new(env!("CARGO_BIN_EXE_prism"))
+        let out = prism()
             .arg("check")
             .arg(repo_path(path))
             .output()

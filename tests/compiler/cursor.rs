@@ -18,11 +18,12 @@
 // every reported record, and a second test re-states the furthest-position
 // property directly, so a golden blessed with a wrong record still fails.
 
+use crate::fixtures::{self, fixture_dir, run_harness};
 use prism::DumpPhase;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
-use prism::{default_roots, dump, interpret_io_on_with_args, with_prelude, Config};
+use prism::dump;
 
 const FIXTURE_DIR: &str = "tests/fixtures/cursor";
 const PRECEDENCE_CORPUS: &str = "precedence.pr";
@@ -43,31 +44,12 @@ const PRECEDENCE_FLOOR: usize = 30;
 const VERDICT: &str = " => ";
 const WANT: &str = " want=";
 
-fn fixture_dir() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join(FIXTURE_DIR)
-}
-
 fn read(name: &str) -> String {
-    let path = fixture_dir().join(name);
-    fs::read_to_string(&path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()))
+    fixtures::read(&fixture_dir(FIXTURE_DIR).join(name))
 }
 
-// Run one harness over one argument file and capture its stdout.
 fn harness(name: &str, arg: &Path) -> String {
-    let src = with_prelude(&read(name));
-    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let mut sink = Vec::new();
-    let cfg = Config::from_env();
-    interpret_io_on_with_args(
-        &src,
-        &default_roots(root),
-        &mut sink,
-        &mut &b""[..],
-        &cfg,
-        vec![arg.display().to_string()],
-    )
-    .unwrap_or_else(|e| panic!("{name}: harness run: {e}"));
-    String::from_utf8(sink).expect("utf8 harness output")
+    run_harness(&fixture_dir(FIXTURE_DIR).join(name), arg)
 }
 
 // The Pratt driver's parse of every corpus body, diffed against the compiler's
@@ -113,9 +95,12 @@ fn cursor_binding_powers_are_the_compilers() {
 // golden: code, span, message, and merged expectation set.
 #[test]
 fn cursor_expectation_report_matches_the_golden() {
-    let report = harness(EXPECT_HARNESS, &fixture_dir().join(EXPECT_CORPUS));
+    let report = harness(
+        EXPECT_HARNESS,
+        &fixture_dir(FIXTURE_DIR).join(EXPECT_CORPUS),
+    );
     if std::env::var_os(ACCEPT).is_some() {
-        fs::write(fixture_dir().join(EXPECT_GOLDEN), &report).expect("write golden");
+        fs::write(fixture_dir(FIXTURE_DIR).join(EXPECT_GOLDEN), &report).expect("write golden");
         eprintln!("accepted {EXPECT_GOLDEN}");
         return;
     }
@@ -154,7 +139,10 @@ fn refusal(report: &str, input: &str) -> (usize, String) {
 // reordering of the parser's branches moves no artifact bytes).
 #[test]
 fn cursor_expectations_are_the_furthest_positions() {
-    let report = harness(EXPECT_HARNESS, &fixture_dir().join(EXPECT_CORPUS));
+    let report = harness(
+        EXPECT_HARNESS,
+        &fixture_dir(FIXTURE_DIR).join(EXPECT_CORPUS),
+    );
     let shallow = "(, [, ident, int";
     for (input, offset, want) in [
         ("[1 + 2", 6, "]"),

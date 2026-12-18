@@ -84,6 +84,16 @@ impl<T> Spanned<T> {
     }
 }
 
+// Print a field only when the condition holds, so a tree that never sets it
+// dumps byte-identically to one written before the field existed.
+macro_rules! field_when {
+    ($d:ident, $cond:expr, $name:expr, $value:expr) => {
+        if $cond {
+            $d.field($name, $value);
+        }
+    };
+}
+
 // Show `synth` only when set, so a sugar node stands out and non-sugar nodes
 // render identically to the derived form. `id` is identity, not content, so it
 // is never shown: an AST dump stays byte-identical across id assignment.
@@ -95,9 +105,7 @@ impl<T: fmt::Debug> fmt::Debug for Spanned<T> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let mut d = f.debug_struct("Spanned");
         d.field("node", &self.node).field("span", &self.span);
-        if self.synth {
-            d.field("synth", &self.synth);
-        }
+        field_when!(d, self.synth, "synth", &self.synth);
         d.finish()
     }
 }
@@ -325,40 +333,32 @@ impl Decl {
 impl<P: Phase + fmt::Debug> fmt::Debug for Program<P> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let mut d = f.debug_struct("Program");
-        if !self.imports.is_empty() {
-            d.field("imports", &self.imports);
-        }
+        field_when!(d, !self.imports.is_empty(), "imports", &self.imports);
         d.field("types", &self.types)
             .field("effects", &self.effects)
             .field("errors", &self.errors)
             .field("aliases", &self.aliases);
-        if !self.synonyms.is_empty() {
-            d.field("synonyms", &self.synonyms);
-        }
+        field_when!(d, !self.synonyms.is_empty(), "synonyms", &self.synonyms);
         d.field("classes", &self.classes)
             .field("instances", &self.instances);
-        if !self.stable.is_empty() {
-            d.field("stable", &self.stable);
-        }
-        if !self.canonicals.is_empty() {
-            d.field("canonicals", &self.canonicals);
-        }
-        if !self.patterns.is_empty() {
-            d.field("patterns", &self.patterns);
-        }
+        field_when!(d, !self.stable.is_empty(), "stable", &self.stable);
+        field_when!(
+            d,
+            !self.canonicals.is_empty(),
+            "canonicals",
+            &self.canonicals
+        );
+        field_when!(d, !self.patterns.is_empty(), "patterns", &self.patterns);
         d.field("fns", &self.fns);
-        if !self.logic_fns.is_empty() {
-            d.field("logic_fns", &self.logic_fns);
-        }
-        if !self.exports.is_empty() {
-            d.field("exports", &self.exports);
-        }
-        if !self.opaques.is_empty() {
-            d.field("opaques", &self.opaques);
-        }
-        if !self.deprecated.is_empty() {
-            d.field("deprecated", &self.deprecated);
-        }
+        field_when!(d, !self.logic_fns.is_empty(), "logic_fns", &self.logic_fns);
+        field_when!(d, !self.exports.is_empty(), "exports", &self.exports);
+        field_when!(d, !self.opaques.is_empty(), "opaques", &self.opaques);
+        field_when!(
+            d,
+            !self.deprecated.is_empty(),
+            "deprecated",
+            &self.deprecated
+        );
         d.finish()
     }
 }
@@ -923,39 +923,24 @@ impl<P: Phase + fmt::Debug> fmt::Debug for Decl<P> {
         if let Some(tail) = &self.eff_tail {
             d.field("eff_tail", tail);
         }
-        if !self.requires.is_empty() {
-            d.field("requires", &self.requires);
-        }
-        if !self.ensures.is_empty() {
-            d.field("ensures", &self.ensures);
-        }
+        field_when!(d, !self.requires.is_empty(), "requires", &self.requires);
+        field_when!(d, !self.ensures.is_empty(), "ensures", &self.ensures);
         if let Some(m) = &self.decreases {
             d.field("decreases", m);
         }
-        if self.konst {
-            d.field("konst", &self.konst);
-        }
-        if self.test {
-            d.field("test", &self.test);
-        }
-        if self.total != Total::No {
-            d.field("total", &self.total);
-        }
-        if self.fip != Fip::No {
-            d.field("fip", &self.fip);
-        }
-        if self.replayable {
-            d.field("replayable", &self.replayable);
-        }
-        if self.no_alloc {
-            d.field("no_alloc", &self.no_alloc);
-        }
-        if self.bounded_stack {
-            d.field(CoeffectFact::BoundedStack.name(), &self.bounded_stack);
-        }
-        if self.linear {
-            d.field(CoeffectFact::Linear.name(), &self.linear);
-        }
+        field_when!(d, self.konst, "konst", &self.konst);
+        field_when!(d, self.test, "test", &self.test);
+        field_when!(d, self.total != Total::No, "total", &self.total);
+        field_when!(d, self.fip != Fip::No, "fip", &self.fip);
+        field_when!(d, self.replayable, "replayable", &self.replayable);
+        field_when!(d, self.no_alloc, "no_alloc", &self.no_alloc);
+        field_when!(
+            d,
+            self.bounded_stack,
+            CoeffectFact::BoundedStack.name(),
+            &self.bounded_stack
+        );
+        field_when!(d, self.linear, CoeffectFact::Linear.name(), &self.linear);
         d.field("span", &self.span).finish()
     }
 }
@@ -1039,6 +1024,55 @@ pub enum Ty {
     Coeffect(Box<Self>, CoeffectRow),
 }
 
+// A child walk is stated once and expanded for shared and for exclusive access,
+// so the two cannot drift apart. `$rows` names the row accessor of the matching
+// access.
+macro_rules! ty_children {
+    ($this:expr, $f:ident, $rows:ident) => {
+        match $this {
+            Self::App(_, args)
+            | Self::Con(_, args)
+            | Self::Tuple(args)
+            | Self::UnboxedTuple(args) => {
+                for a in args {
+                    $f(a);
+                }
+            }
+            Self::UnboxedRecord(fields) => {
+                for (_, t) in fields {
+                    $f(t);
+                }
+            }
+            Self::Forall(_, b) | Self::Coeffect(b, _) => $f(b),
+            Self::Fun(ps, row, ret) => {
+                for p in ps {
+                    $f(p);
+                }
+                for a in $rows(row) {
+                    $f(a);
+                }
+                $f(ret);
+            }
+            Self::RowLit(row) => {
+                for a in $rows(row) {
+                    $f(a);
+                }
+            }
+            Self::Int
+            | Self::I64
+            | Self::U64
+            | Self::Bool
+            | Self::Unit
+            | Self::Float
+            | Self::Char
+            | Self::Str
+            | Self::Var(_)
+            | Self::State(_)
+            | Self::Nat(_) => {}
+        }
+    };
+}
+
 impl Ty {
     /// Visit each directly-nested `Ty` (including those inside effect-row label
     /// arguments). This is the single exhaustive statement of `Ty`'s structural
@@ -1046,92 +1080,12 @@ impl Ty {
     /// and adding a variant forces an update here rather than a quiet miss at every
     /// hand-written `match`.
     pub fn each_child(&self, f: &mut impl FnMut(&Self)) {
-        match self {
-            Self::App(_, args)
-            | Self::Con(_, args)
-            | Self::Tuple(args)
-            | Self::UnboxedTuple(args) => {
-                for a in args {
-                    f(a);
-                }
-            }
-            Self::UnboxedRecord(fields) => {
-                for (_, t) in fields {
-                    f(t);
-                }
-            }
-            Self::Forall(_, b) | Self::Coeffect(b, _) => f(b),
-            Self::Fun(ps, row, ret) => {
-                for p in ps {
-                    f(p);
-                }
-                for a in row_label_args(row) {
-                    f(a);
-                }
-                f(ret);
-            }
-            Self::RowLit(row) => {
-                for a in row_label_args(row) {
-                    f(a);
-                }
-            }
-            Self::Int
-            | Self::I64
-            | Self::U64
-            | Self::Bool
-            | Self::Unit
-            | Self::Float
-            | Self::Char
-            | Self::Str
-            | Self::Var(_)
-            | Self::State(_)
-            | Self::Nat(_) => {}
-        }
+        ty_children!(self, f, row_label_args);
     }
 
     /// Mutable counterpart of [`Ty::each_child`].
     pub fn each_child_mut(&mut self, f: &mut impl FnMut(&mut Self)) {
-        match self {
-            Self::App(_, args)
-            | Self::Con(_, args)
-            | Self::Tuple(args)
-            | Self::UnboxedTuple(args) => {
-                for a in args {
-                    f(a);
-                }
-            }
-            Self::UnboxedRecord(fields) => {
-                for (_, t) in fields {
-                    f(t);
-                }
-            }
-            Self::Forall(_, b) | Self::Coeffect(b, _) => f(b),
-            Self::Fun(ps, row, ret) => {
-                for p in ps {
-                    f(p);
-                }
-                for a in row_label_args_mut(row) {
-                    f(a);
-                }
-                f(ret);
-            }
-            Self::RowLit(row) => {
-                for a in row_label_args_mut(row) {
-                    f(a);
-                }
-            }
-            Self::Int
-            | Self::I64
-            | Self::U64
-            | Self::Bool
-            | Self::Unit
-            | Self::Float
-            | Self::Char
-            | Self::Str
-            | Self::Var(_)
-            | Self::State(_)
-            | Self::Nat(_) => {}
-        }
+        ty_children!(self, f, row_label_args_mut);
     }
 
     /// Fallible mutable child walk: stops and returns the first error `f` yields.
@@ -1274,60 +1228,59 @@ pub enum Core {}
 )]
 pub enum Never {}
 
-impl Phase for Surface {
-    type Sugar = Sugar<Self>;
-    type Arm = SugarArm<Self>;
-    type Marker = Marker;
-
-    fn each_sugar_child<'a, F: FnMut(&'a S<Expr<Self>>)>(s: &'a Self::Sugar, f: &mut F) {
-        match s {
+// The children of a surface-only form, stated once for both kinds of access.
+// `$each` and `$sub` name the accessors of the matching access, and the trailing
+// tokens are `mut` for the exclusive walk.
+macro_rules! sugar_children {
+    ($this:expr, $f:ident, $each:ident, $sub:ident, $($m:tt)*) => {
+        match $this {
             Sugar::NamedHandle(_, body, arms) => {
-                f(body);
+                $f(body);
                 for a in arms {
-                    a.each_child(f);
+                    a.$each($f);
                 }
             }
             Sugar::VarDecl(_, v, b) => {
-                f(v);
-                f(b);
+                $f(v);
+                $f(b);
             }
             Sugar::Assign(_, v) | Sugar::OptChain(v, _) | Sugar::Probe(_, v) | Sugar::Return(v) => {
-                f(v);
+                $f(v);
             }
             Sugar::IndexAssign(recv, key, v) => {
-                f(recv);
-                f(key);
-                f(v);
+                $f(recv);
+                $f(key);
+                $f(v);
             }
             Sugar::Throw(_, args) => {
                 for a in args {
-                    f(a);
+                    $f(a);
                 }
             }
             Sugar::TryCatch(body, arms) => {
-                f(body);
+                $f(body);
                 for a in arms {
-                    f(&a.body);
+                    $f(&$($m)* a.body);
                 }
             }
             Sugar::For(_, seq, quals, body) => {
-                f(seq);
+                $f(seq);
                 for q in quals {
-                    q.each_child(f);
+                    q.$each($f);
                 }
-                f(body);
+                $f(body);
             }
             Sugar::While(cond, body) => {
                 if let Some(cond) = cond {
-                    f(cond);
+                    $f(cond);
                 }
-                f(body);
+                $f(body);
             }
             Sugar::Comp(head, _, seq, quals) => {
-                f(head);
-                f(seq);
+                $f(head);
+                $f(seq);
                 for q in quals {
-                    q.each_child(f);
+                    q.$each($f);
                 }
             }
             Sugar::Default(a, b)
@@ -1335,25 +1288,35 @@ impl Phase for Surface {
             | Sugar::Compose(_, a, b)
             | Sugar::Cons(a, b)
             | Sugar::PathJoin(a, b) => {
-                f(a);
-                f(b);
+                $f(a);
+                $f(b);
             }
             Sugar::Range(prefix, hi) => {
                 for a in prefix {
-                    f(a);
+                    $f(a);
                 }
-                f(hi);
+                $f(hi);
             }
             Sugar::ReadPath(base, steps) => {
-                f(base);
+                $f(base);
                 for s in steps {
-                    if let Some(e) = s.sub_expr() {
-                        f(e);
+                    if let Some(e) = s.$sub() {
+                        $f(e);
                     }
                 }
             }
             Sugar::Break | Sugar::Continue | Sugar::Reflect(..) => {}
         }
+    };
+}
+
+impl Phase for Surface {
+    type Sugar = Sugar<Self>;
+    type Arm = SugarArm<Self>;
+    type Marker = Marker;
+
+    fn each_sugar_child<'a, F: FnMut(&'a S<Expr<Self>>)>(s: &'a Self::Sugar, f: &mut F) {
+        sugar_children!(s, f, each_child, sub_expr,);
     }
 
     fn each_arm_child<'a, F: FnMut(&'a S<Expr<Self>>)>(a: &'a Self::Arm, f: &mut F) {
@@ -1365,80 +1328,7 @@ impl Phase for Surface {
     }
 
     fn each_sugar_child_mut<F: FnMut(&mut S<Expr<Self>>)>(s: &mut Self::Sugar, f: &mut F) {
-        match s {
-            Sugar::NamedHandle(_, body, arms) => {
-                f(body);
-                for a in arms {
-                    a.each_child_mut(f);
-                }
-            }
-            Sugar::VarDecl(_, v, b) => {
-                f(v);
-                f(b);
-            }
-            Sugar::Assign(_, v) | Sugar::OptChain(v, _) | Sugar::Probe(_, v) | Sugar::Return(v) => {
-                f(v);
-            }
-            Sugar::IndexAssign(recv, key, v) => {
-                f(recv);
-                f(key);
-                f(v);
-            }
-            Sugar::Throw(_, args) => {
-                for a in args {
-                    f(a);
-                }
-            }
-            Sugar::TryCatch(body, arms) => {
-                f(body);
-                for a in arms {
-                    f(&mut a.body);
-                }
-            }
-            Sugar::For(_, seq, quals, body) => {
-                f(seq);
-                for q in quals {
-                    q.each_child_mut(f);
-                }
-                f(body);
-            }
-            Sugar::While(cond, body) => {
-                if let Some(cond) = cond {
-                    f(cond);
-                }
-                f(body);
-            }
-            Sugar::Comp(head, _, seq, quals) => {
-                f(head);
-                f(seq);
-                for q in quals {
-                    q.each_child_mut(f);
-                }
-            }
-            Sugar::Default(a, b)
-            | Sugar::Transact(a, b)
-            | Sugar::Compose(_, a, b)
-            | Sugar::Cons(a, b)
-            | Sugar::PathJoin(a, b) => {
-                f(a);
-                f(b);
-            }
-            Sugar::Range(prefix, hi) => {
-                for a in prefix {
-                    f(a);
-                }
-                f(hi);
-            }
-            Sugar::ReadPath(base, steps) => {
-                f(base);
-                for s in steps {
-                    if let Some(e) = s.sub_expr_mut() {
-                        f(e);
-                    }
-                }
-            }
-            Sugar::Break | Sugar::Continue | Sugar::Reflect(..) => {}
-        }
+        sugar_children!(s, f, each_child_mut, sub_expr_mut, mut);
     }
 
     fn each_arm_child_mut<F: FnMut(&mut S<Expr<Self>>)>(a: &mut Self::Arm, f: &mut F) {
@@ -1755,6 +1645,90 @@ pub enum Expr<P: Phase = Surface> {
     Sugar(P::Sugar),
 }
 
+// The children of an expression, stated once for both kinds of access. The
+// identifiers name the accessors of the matching access, and the trailing tokens
+// are `mut` for the exclusive walk.
+macro_rules! expr_children {
+    ($this:expr, $f:ident, $each:ident, $sub:ident, $op:ident, $sugar:ident, $($m:tt)*) => {
+        match $this {
+            Self::Bin(_, a, b) | Self::Let(_, a, b) | Self::Pipe(a, b) | Self::Index(a, b) => {
+                $f(a);
+                $f(b);
+            }
+            Self::Neg(a)
+            | Self::Lam(_, a)
+            | Self::FieldAccess(a, _)
+            | Self::UnboxedField(a, _)
+            | Self::Inst(a, _)
+            | Self::Ann(a, _)
+            | Self::Mask(_, a) => $f(a),
+            Self::If(a, b, c) | Self::IndexSet(a, b, c) => {
+                $f(a);
+                $f(b);
+                $f(c);
+            }
+            Self::Call(head, args) => {
+                $f(head);
+                for a in args {
+                    $f(a);
+                }
+            }
+            Self::Match(scrut, arms) => {
+                $f(scrut);
+                for a in arms {
+                    if let Some(g) = &$($m)* a.guard {
+                        $f(g);
+                    }
+                    $f(&$($m)* a.body);
+                }
+            }
+            Self::List(items) | Self::Tuple(items) | Self::UnboxedTuple(items) => {
+                for a in items {
+                    $f(a);
+                }
+            }
+            Self::RecordCreate(_, fields) | Self::UnboxedRecord(fields) => {
+                for (_, value) in fields {
+                    $f(value);
+                }
+            }
+            Self::RecordUpdate(base, _, fields) => {
+                $f(base);
+                for (_, value) in fields {
+                    $f(value);
+                }
+            }
+            Self::RecordUpdatePath(base, updates) => {
+                $f(base);
+                for (steps, op) in updates {
+                    for step in steps {
+                        if let Some(e) = step.$sub() {
+                            $f(e);
+                        }
+                    }
+                    $f(op.$op());
+                }
+            }
+            Self::Handle(body, arms, _) => {
+                $f(body);
+                for a in arms {
+                    a.$each($f);
+                }
+            }
+            Self::Sugar(s) => P::$sugar(s, $f),
+            Self::Int(_)
+            | Self::Float(_)
+            | Self::Char(_)
+            | Self::Bool(_)
+            | Self::Unit
+            | Self::Str(_)
+            | Self::Var(_)
+            | Self::Hole(_)
+            | Self::Marker(_) => {}
+        }
+    };
+}
+
 impl<P: Phase> Expr<P> {
     /// Visit each directly-nested expression child.
     ///
@@ -1763,163 +1737,21 @@ impl<P: Phase> Expr<P> {
     /// variant, and adding a variant forces an update here rather than a quiet
     /// miss at every hand-written `match`.
     pub fn each_child<'a>(&'a self, f: &mut impl FnMut(&'a S<Self>)) {
-        match self {
-            Self::Bin(_, a, b) | Self::Let(_, a, b) | Self::Pipe(a, b) | Self::Index(a, b) => {
-                f(a);
-                f(b);
-            }
-            Self::Neg(a)
-            | Self::Lam(_, a)
-            | Self::FieldAccess(a, _)
-            | Self::UnboxedField(a, _)
-            | Self::Inst(a, _)
-            | Self::Ann(a, _)
-            | Self::Mask(_, a) => f(a),
-            Self::If(a, b, c) | Self::IndexSet(a, b, c) => {
-                f(a);
-                f(b);
-                f(c);
-            }
-            Self::Call(head, args) => {
-                f(head);
-                for a in args {
-                    f(a);
-                }
-            }
-            Self::Match(scrut, arms) => {
-                f(scrut);
-                for a in arms {
-                    if let Some(g) = &a.guard {
-                        f(g);
-                    }
-                    f(&a.body);
-                }
-            }
-            Self::List(items) | Self::Tuple(items) | Self::UnboxedTuple(items) => {
-                for a in items {
-                    f(a);
-                }
-            }
-            Self::RecordCreate(_, fields) | Self::UnboxedRecord(fields) => {
-                for (_, value) in fields {
-                    f(value);
-                }
-            }
-            Self::RecordUpdate(base, _, fields) => {
-                f(base);
-                for (_, value) in fields {
-                    f(value);
-                }
-            }
-            Self::RecordUpdatePath(base, updates) => {
-                f(base);
-                for (steps, op) in updates {
-                    for step in steps {
-                        if let Some(e) = step.sub_expr() {
-                            f(e);
-                        }
-                    }
-                    f(op.expr());
-                }
-            }
-            Self::Handle(body, arms, _) => {
-                f(body);
-                for a in arms {
-                    a.each_child(f);
-                }
-            }
-            Self::Sugar(s) => P::each_sugar_child(s, f),
-            Self::Int(_)
-            | Self::Float(_)
-            | Self::Char(_)
-            | Self::Bool(_)
-            | Self::Unit
-            | Self::Str(_)
-            | Self::Var(_)
-            | Self::Hole(_)
-            | Self::Marker(_) => {}
-        }
+        expr_children!(self, f, each_child, sub_expr, expr, each_sugar_child,);
     }
 
     /// Mutable counterpart of [`Self::each_child`], and the reason a pass that
     /// rewrites whole expression nodes in place needs no traversal of its own.
     pub fn each_child_mut(&mut self, f: &mut impl FnMut(&mut S<Self>)) {
-        match self {
-            Self::Bin(_, a, b) | Self::Let(_, a, b) | Self::Pipe(a, b) | Self::Index(a, b) => {
-                f(a);
-                f(b);
-            }
-            Self::Neg(a)
-            | Self::Lam(_, a)
-            | Self::FieldAccess(a, _)
-            | Self::UnboxedField(a, _)
-            | Self::Inst(a, _)
-            | Self::Ann(a, _)
-            | Self::Mask(_, a) => f(a),
-            Self::If(a, b, c) | Self::IndexSet(a, b, c) => {
-                f(a);
-                f(b);
-                f(c);
-            }
-            Self::Call(head, args) => {
-                f(head);
-                for a in args {
-                    f(a);
-                }
-            }
-            Self::Match(scrut, arms) => {
-                f(scrut);
-                for a in arms {
-                    if let Some(g) = &mut a.guard {
-                        f(g);
-                    }
-                    f(&mut a.body);
-                }
-            }
-            Self::List(items) | Self::Tuple(items) | Self::UnboxedTuple(items) => {
-                for a in items {
-                    f(a);
-                }
-            }
-            Self::RecordCreate(_, fields) | Self::UnboxedRecord(fields) => {
-                for (_, value) in fields {
-                    f(value);
-                }
-            }
-            Self::RecordUpdate(base, _, fields) => {
-                f(base);
-                for (_, value) in fields {
-                    f(value);
-                }
-            }
-            Self::RecordUpdatePath(base, updates) => {
-                f(base);
-                for (steps, op) in updates {
-                    for step in steps {
-                        if let Some(e) = step.sub_expr_mut() {
-                            f(e);
-                        }
-                    }
-                    f(op.expr_mut());
-                }
-            }
-            Self::Handle(body, arms, _) => {
-                f(body);
-                for a in arms {
-                    a.each_child_mut(f);
-                }
-            }
-            Self::Sugar(s) => P::each_sugar_child_mut(s, f),
-            Self::Int(_)
-            | Self::Float(_)
-            | Self::Char(_)
-            | Self::Bool(_)
-            | Self::Unit
-            | Self::Str(_)
-            | Self::Var(_)
-            | Self::Hole(_)
-            | Self::Marker(_) => {}
-        }
+        expr_children!(
+            self,
+            f,
+            each_child_mut,
+            sub_expr_mut,
+            expr_mut,
+            each_sugar_child_mut,
+            mut
+        );
     }
 }
 
@@ -2047,9 +1879,7 @@ impl<P: Phase + fmt::Debug> fmt::Debug for Arm<P> {
         if let Some(g) = &self.guard {
             d.field("guard", g);
         }
-        if self.alt {
-            d.field("alt", &self.alt);
-        }
+        field_when!(d, self.alt, "alt", &self.alt);
         d.field("body", &self.body).finish()
     }
 }

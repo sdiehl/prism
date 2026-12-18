@@ -7,7 +7,8 @@
 //! it so a change to the world node/edge vocabulary that breaks the CLI is caught.
 
 use std::path::Path;
-use std::process::Command;
+
+use crate::support::prism;
 
 const FIXTURE: &str = "tests/fixtures/world.plineage";
 // The HighLife tip: branch 1, tick 4. Its full content-hash id and a prefix a user
@@ -15,15 +16,8 @@ const FIXTURE: &str = "tests/fixtures/world.plineage";
 const TIP: &str = "f844444444444444444444444444444444444444444444444444444444444444";
 const TIP_PREFIX: &str = "f84";
 
-const fn prism_bin() -> &'static str {
-    env!("CARGO_BIN_EXE_prism")
-}
-
 fn run(args: &[&str]) -> (bool, String) {
-    let output = Command::new(prism_bin())
-        .args(args)
-        .output()
-        .expect("runs prism");
+    let output = prism().args(args).output().expect("runs prism");
     let mut text = String::from_utf8_lossy(&output.stdout).into_owned();
     text.push_str(&String::from_utf8_lossy(&output.stderr));
     (output.status.success(), text)

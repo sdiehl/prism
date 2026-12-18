@@ -1,0 +1,55 @@
+fn scan(text : String, start : Int) : Int =
+  var i := start
+  while i < byte_len(text) && byte_at(text, i) == 32 do
+    i += 1
+  i
+
+fn bump(n : Int) : Int =
+  var i := n
+  i += 1
+  i += i
+  i
+
+fn weighted(n : Int) : Int =
+  var i := 1
+  var total := i + 2
+  var hits := 0
+  while i < n do
+    if i < 3 then
+      total += i
+    else
+      total += 2
+    i += 1
+    if i < 4 then
+      hits += total
+    else
+      hits += i
+      total += hits
+    total += 1
+  total + hits + i
+
+fn choose(b : Bool) =
+  var i := 1
+  if b then
+    i += 2
+  i
+
+fn advance(n : Int) =
+  var i := 0
+  while i < n do
+    i += 1
+    while i < 3 do
+      i += 1
+  i
+
+fn main() =
+  println(scan("   x", 0))
+  println(scan("", 0))
+  println(bump(4))
+  println(weighted(1))
+  println(weighted(4))
+  println(choose(true))
+  println(choose(false))
+  println(advance(0))
+  println(advance(1))
+  println(advance(6))

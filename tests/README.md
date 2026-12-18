@@ -12,6 +12,7 @@ The suite compiles as six binaries ([`compiler`](compiler.rs), [`differential`](
 - **[Lineage](lineage_suite/): Keeps provenance verifiable and byte-identical across repeated runs.**
 - **[Native cache](native/compiler_cache.rs): Demands byte-identical cold and cached native artifacts.**
 - **[Runtime](runtime/): Checks byte-for-byte replay, suspension, scheduling, and recovery.**
+- [Golden review](../docs/internal/GOLDENS.md) lists the exact contracts, diagnostic output and corpus cost limits checked by `just accept`.
 - **[Snapshots](snapshots.rs): Byte-for-byte golden gates for compiler phases and program output.**
 - **[Standard-library hash](compiler/stdlib_hash.rs): Pins the standard library to one reproducible semantic root.**
 - [Bootstrap](tooling/bootstrap.rs): Checks the Prism-written checker against authoritative Rust facts and reports honest coverage.

@@ -1,0 +1,16 @@
+effect St
+  get(Unit) : Int
+  put(Int) : Unit
+
+fn counter() : Int ! {St} =
+  put(get(()) + 10)
+  put(get(()) + 5)
+  get(())
+
+fn run() =
+  handle counter() with
+    get(u) resume k => \(s) -> k(s)(s)
+    put(v) resume k => \(s) -> k(())(v)
+    return r => \(_s) -> r
+
+fn main() = println(run()(0))

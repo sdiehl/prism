@@ -12,6 +12,7 @@ use std::{
 use prism_common::sym::Sym;
 
 use crate::core::work;
+use crate::types::ty::EffRow;
 
 use super::verify::{
     clone_core_instantiation, clone_core_type, discard_core_instantiation, discard_core_type,
@@ -108,14 +109,30 @@ fn scope<'a>(binders: impl IntoIterator<Item = &'a TypedBinder>) -> Scope<'a> {
     binders.into_iter().collect::<Vec<_>>().into()
 }
 
-fn pattern_binders(pattern: &TypedPattern) -> Scope<'_> {
-    match pattern {
-        TypedPattern::Wild => Rc::from([]),
-        TypedPattern::Var(binder) => Rc::from([binder]),
-        TypedPattern::Ctor { fields, .. } | TypedPattern::Tuple(fields) => {
-            scope(fields.iter().flatten())
-        }
-    }
+pub(super) fn pattern_binders(pattern: &TypedPattern) -> impl Iterator<Item = &TypedBinder> {
+    let (single, fields): (_, &[Option<TypedBinder>]) = match pattern {
+        TypedPattern::Wild => (None, &[]),
+        TypedPattern::Var(binder) => (Some(binder), &[]),
+        TypedPattern::Ctor { fields, .. } | TypedPattern::Tuple(fields) => (None, fields),
+    };
+    single.into_iter().chain(fields.iter().flatten())
+}
+
+pub(super) fn rebuild_bind(
+    sig: CompSig,
+    first: impl Into<Box<TypedComp>>,
+    binder: TypedBinder,
+    rest: impl Into<Box<TypedComp>>,
+) -> TypedComp {
+    TypedComp::new(sig, TypedCompKind::Bind(first.into(), binder, rest.into()))
+}
+
+pub(super) fn bind_value(binder: TypedBinder, value: TypedValue, body: TypedComp) -> TypedComp {
+    let first = TypedComp::new(
+        CompSig::new(value.ty.clone(), EffRow::Empty),
+        TypedCompKind::Return(value),
+    );
+    rebuild_bind(body.sig.clone(), first, binder, body)
 }
 
 fn push_scope<'a>(stack: &mut Vec<Frame<'a>>, binders: Scope<'a>, body: &'a TypedComp, depth: u64) {
@@ -348,7 +365,7 @@ fn push_comp_children<'a>(stack: &mut Vec<Frame<'a>>, comp: &'a TypedComp, depth
         }
         TypedCompKind::Case(scrutinee, arms) => {
             for (pattern, body) in arms.iter().rev() {
-                let binders = pattern_binders(pattern);
+                let binders = scope(pattern_binders(pattern));
                 push_scope(stack, binders, body, depth);
                 stack.push(Frame::Pattern(pattern, depth));
             }
@@ -627,8 +644,8 @@ pub(crate) fn count_free_comp_var_visits<T>(f: impl FnOnce() -> T) -> (T, usize)
 ///
 /// The default descent is the exhaustive node inventory for private typed
 /// passes. Implementors override only the nodes or witness leaves they change.
-/// Binder-sensitive rewrites override the corresponding computation forms so
-/// their context extension stays explicit.
+/// Override `scoped_comp` for lexical shadowing and individual nodes for
+/// extensions that depend on the rewritten right-hand side or scrutinee.
 pub(crate) trait Rewrite {
     type Ctx;
 
@@ -691,6 +708,17 @@ pub(crate) trait Rewrite {
 
     fn comp(&mut self, comp: &TypedComp, cx: &Self::Ctx) -> TypedComp {
         self.descend_comp(comp, cx)
+    }
+
+    /// The original binders are visible only in this child. Siblings use
+    /// the enclosing context, including the cleanup clause of a handler.
+    fn scoped_comp<'a>(
+        &mut self,
+        body: &TypedComp,
+        cx: &Self::Ctx,
+        _binders: impl Iterator<Item = &'a TypedBinder>,
+    ) -> TypedComp {
+        self.comp(body, cx)
     }
 
     fn function(&mut self, function: &TypedCoreFn, cx: &Self::Ctx) -> TypedCoreFn {
@@ -814,7 +842,7 @@ pub(crate) trait Rewrite {
             TypedCompKind::Bind(first, binder, rest) => TypedCompKind::Bind(
                 Box::new(self.comp(first, cx)),
                 self.binder(binder, cx),
-                Box::new(self.comp(rest, cx)),
+                Box::new(self.scoped_comp(rest, cx, std::iter::once(binder))),
             ),
             TypedCompKind::Force(value) => TypedCompKind::Force(self.value(value, cx)),
             TypedCompKind::Lam(params, body) => TypedCompKind::Lam(
@@ -822,7 +850,7 @@ pub(crate) trait Rewrite {
                     .iter()
                     .map(|binder| self.binder(binder, cx))
                     .collect(),
-                Box::new(self.comp(body, cx)),
+                Box::new(self.scoped_comp(body, cx, params.iter())),
             ),
             TypedCompKind::App {
                 callee,
@@ -857,7 +885,12 @@ pub(crate) trait Rewrite {
             TypedCompKind::Case(scrutinee, arms) => TypedCompKind::Case(
                 self.value(scrutinee, cx),
                 arms.iter()
-                    .map(|(pattern, body)| (self.pattern(pattern, cx), self.comp(body, cx)))
+                    .map(|(pattern, body)| {
+                        (
+                            self.pattern(pattern, cx),
+                            self.scoped_comp(body, cx, pattern_binders(pattern)),
+                        )
+                    })
                     .collect(),
             ),
             TypedCompKind::FloatBuiltin(op, value) => {
@@ -887,7 +920,7 @@ pub(crate) trait Rewrite {
                 return_binder: return_binder.as_ref().map(|binder| self.binder(binder, cx)),
                 return_body: return_body
                     .as_ref()
-                    .map(|body| Box::new(self.comp(body, cx))),
+                    .map(|body| Box::new(self.scoped_comp(body, cx, return_binder.iter()))),
                 finally_body: finally_body
                     .as_ref()
                     .map(|body| Box::new(self.comp(body, cx))),
@@ -904,7 +937,11 @@ pub(crate) trait Rewrite {
                                 .map(|binder| self.binder(binder, cx))
                                 .collect(),
                             resume: self.binder(&arm.resume, cx),
-                            body: self.comp(&arm.body, cx),
+                            body: self.scoped_comp(
+                                &arm.body,
+                                cx,
+                                arm.params.iter().chain([&arm.resume]),
+                            ),
                         })
                         .collect(),
                     forwarded: ops
@@ -931,7 +968,7 @@ pub(crate) trait Rewrite {
             TypedCompKind::WithReuse { token, freed, body } => TypedCompKind::WithReuse {
                 token: self.binder(token, cx),
                 freed: self.value(freed, cx),
-                body: Box::new(self.comp(body, cx)),
+                body: Box::new(self.scoped_comp(body, cx, std::iter::once(token))),
             },
             TypedCompKind::Reuse(token, value) => {
                 TypedCompKind::Reuse(self.binder(token, cx), self.value(value, cx))

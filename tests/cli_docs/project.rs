@@ -9,6 +9,8 @@ use prism::eval::Rv;
 use prism::project::load_project;
 use prism::{interpret_at, with_custom_prelude, with_prelude};
 
+use crate::support::{assert_success, cc, have, prism, PRISM};
+
 fn hello() -> &'static Path {
     Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/projects/hello"))
 }
@@ -46,7 +48,7 @@ fn withdep() -> &'static Path {
 // hard failure, not a silent skip, so the native path is never vacuously green.
 fn assert_native_matches_interp(project_dir: &Path) {
     assert!(
-        have_cc(),
+        have(&cc()),
         r"C compiler `{}` not found (set PRISM_CC). Native project tests require it; install clang or LLVM so the project backend is exercised.",
         cc()
     );
@@ -130,31 +132,23 @@ fn why_recompiled_uses_persisted_module_decisions() {
     let source = env::temp_dir().join(format!("prism-why-recompiled-{}.pr", process::id()));
     let _ = fs::remove_dir_all(&store);
     fs::write(&source, "fn main() : Int = 42\n").unwrap();
-    let first = Command::new(env!("CARGO_BIN_EXE_prism"))
+    let first = prism()
         .args(["lineage", "why-recompiled", source.to_str().unwrap()])
         .env("PRISM_STORE_PATH", &store)
         .env("PRISM_COMPILER_CACHE", "1")
         .output()
         .unwrap();
-    assert!(
-        first.status.success(),
-        "{}",
-        String::from_utf8_lossy(&first.stderr)
-    );
+    assert_success(&first);
     let first_stdout = String::from_utf8(first.stdout).unwrap();
     assert!(first_stdout.contains("recompiled <root>: no previous successful module query"));
 
-    let second = Command::new(env!("CARGO_BIN_EXE_prism"))
+    let second = prism()
         .args(["lineage", "why-recompiled", source.to_str().unwrap()])
         .env("PRISM_STORE_PATH", &store)
         .env("PRISM_COMPILER_CACHE", "1")
         .output()
         .unwrap();
-    assert!(
-        second.status.success(),
-        "{}",
-        String::from_utf8_lossy(&second.stderr)
-    );
+    assert_success(&second);
     let second_stdout = String::from_utf8(second.stdout).unwrap();
     assert!(second_stdout.contains("reused <root>"));
     assert!(second_stdout.contains("reused backend-scc main"));
@@ -234,7 +228,7 @@ entry = "src/main.pr"
     let keep = dir.join("src").join("main.pr");
     fs::write(&keep, b"fn main() = print(1)\n").unwrap();
 
-    let prism = env!("CARGO_BIN_EXE_prism");
+    let prism = PRISM;
     // From a nested subdirectory: clean still finds the enclosing manifest.
     let sub = dir.join("src");
     assert!(Command::new(prism)
@@ -277,16 +271,12 @@ entry = "src/main.pr"
     .unwrap();
     fs::write(dir.join("src").join("main.pr"), "fn main() = ()\n").unwrap();
 
-    let out = Command::new(env!("CARGO_BIN_EXE_prism"))
+    let out = prism()
         .arg("check")
         .current_dir(dir.join("src").join("nested"))
         .output()
         .unwrap();
-    assert!(
-        out.status.success(),
-        "check failed:\n{}",
-        String::from_utf8_lossy(&out.stderr)
-    );
+    assert_success(&out);
     assert!(out.stdout.is_empty(), "stdout should be quiet: {out:?}");
     assert!(out.stderr.is_empty(), "stderr should be quiet: {out:?}");
 
@@ -349,7 +339,7 @@ entry = "src/main.pr"
     )
     .unwrap();
 
-    let out = Command::new(env!("CARGO_BIN_EXE_prism"))
+    let out = prism()
         .args(["check", "--licenses"])
         .current_dir(workspace.join("app"))
         .output()
@@ -376,17 +366,13 @@ fn check_explicit_file_checks_that_file_without_project() {
     let file = dir.join("oneoff.pr");
     fs::write(&file, "fn main() = ()\n").unwrap();
 
-    let out = Command::new(env!("CARGO_BIN_EXE_prism"))
+    let out = prism()
         .arg("check")
         .arg(&file)
         .current_dir(&dir)
         .output()
         .unwrap();
-    assert!(
-        out.status.success(),
-        "check failed:\n{}",
-        String::from_utf8_lossy(&out.stderr)
-    );
+    assert_success(&out);
     assert!(out.stdout.is_empty(), "stdout should be quiet: {out:?}");
     assert!(out.stderr.is_empty(), "stderr should be quiet: {out:?}");
 
@@ -437,7 +423,7 @@ fn main() = print(Logic.answer())
     fs::write(&logic, "pub fn answer() : Int = 2\n").unwrap();
     git(&dir, ["add", "src/Logic.pr"]);
 
-    let output = Command::new(env!("CARGO_BIN_EXE_prism"))
+    let output = prism()
         .arg("diff")
         .current_dir(dir.join("src").join("nested"))
         .output()
@@ -467,12 +453,7 @@ fn main() = print(Logic.answer())
     let new = dir.join("new.pr");
     fs::write(&old, "fn main() = print(1)\n").unwrap();
     fs::write(&new, "fn main() = print(2)\n").unwrap();
-    let explicit = Command::new(env!("CARGO_BIN_EXE_prism"))
-        .arg("diff")
-        .arg(&old)
-        .arg(&new)
-        .output()
-        .unwrap();
+    let explicit = prism().arg("diff").arg(&old).arg(&new).output().unwrap();
     assert!(
         explicit.status.success(),
         "explicit diff failed:\n{}",
@@ -602,17 +583,6 @@ fn git<const N: usize>(dir: &Path, args: [&str; N]) {
         "git failed:\n{}",
         String::from_utf8_lossy(&output.stderr)
     );
-}
-
-fn cc() -> String {
-    env::var("PRISM_CC").unwrap_or_else(|_| "clang".into())
-}
-
-fn have_cc() -> bool {
-    Command::new(cc())
-        .arg("--version")
-        .output()
-        .is_ok_and(|o| o.status.success())
 }
 
 // End-to-end: a multi-module project compiled to a native binary must reproduce

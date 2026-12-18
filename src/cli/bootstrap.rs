@@ -1,17 +1,85 @@
 //! Rust-authoritative bootstrap shadow checking.
 
-use crate::DumpPhase;
-use std::collections::{BTreeMap, HashMap};
+use crate::core::ElaboratedCore;
+use crate::pkg::trust::private_temp_dir;
+use crate::{build_on, DumpPhase};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::fs;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::time::{Duration, Instant};
 
 use prism_common::format::FormatTag;
 use serde::{Deserialize, Serialize};
 
 use super::{file_name, resolve_input, tool_package_source, CmdError, CmdResult};
-use crate::error::Error;
+use crate::driver::PRELUDE;
+use crate::error::{Error, SourceMap};
+use crate::lex::{lex_raw, Token};
+use crate::names::ORD_METHOD;
+use crate::parse::parse;
+use crate::resolve::{module_source, serving_root};
 use crate::scheme_canon::{canonical_scheme, SCHEME_CANON_CONTRACT};
 use crate::{dump_on, with_prelude, Config, OptLevel, Root};
+
+const NATIVE_CHECKER: &str = "prism-bootstrap";
+const ARTIFACT_FILES: &str = "--artifact-files";
+
+struct NativeChecker(PathBuf);
+
+impl Drop for NativeChecker {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+impl NativeChecker {
+    fn build(src: &str, roots: &[Root], cfg: &Config) -> Result<Self, Error> {
+        let checker = Self(private_temp_dir(NATIVE_CHECKER).map_err(Error::Io)?);
+        build_on(src, roots, &checker.0.join(NATIVE_CHECKER), cfg)?;
+        Ok(checker)
+    }
+
+    fn run(&self, artifacts: &[String]) -> Result<Vec<u8>, String> {
+        let mut command = Command::new(self.0.join(NATIVE_CHECKER));
+        command.arg(ARTIFACT_FILES);
+        for (index, text) in artifacts.iter().enumerate() {
+            let path = self.0.join(index.to_string());
+            fs::write(&path, text).map_err(|e| format!("writing checker input: {e}"))?;
+            command.arg(path);
+        }
+        let output = command
+            .output()
+            .map_err(|e| format!("starting native checker: {e}"))?;
+        if !output.status.success() {
+            return Err(format!(
+                "native checker failed ({}): {}",
+                output.status,
+                String::from_utf8_lossy(&output.stderr)
+            ));
+        }
+        Ok(output.stdout)
+    }
+}
+
+enum Checker {
+    Native(NativeChecker),
+    Interpreted(Box<ElaboratedCore>),
+}
+
+impl Checker {
+    fn run(&self, args: Vec<String>) -> Result<Vec<u8>, String> {
+        match self {
+            Self::Native(checker) => checker.run(&args),
+            Self::Interpreted(core) => {
+                let mut output = Vec::new();
+                crate::eval::run_io_with_args(core, &mut output, &mut &b""[..], args, None)
+                    .map_err(|error| format!("Prism T1 shadow failed to run: {error}"))?;
+                Ok(output)
+            }
+        }
+    }
+}
 
 const REPORT_SCHEMA: FormatTag = FormatTag::new("prism-bootstrap-check-v2");
 const SHADOW_NAME: &str = "prism-t1";
@@ -121,7 +189,7 @@ struct TargetEvidence {
 ///
 /// A disagreement is report-only. This command returns failure only when the
 /// authoritative Rust check or the workbench machinery itself cannot run.
-pub fn check_cmd(files: &[PathBuf], json: bool, cfg: &Config) -> CmdResult {
+pub fn check_cmd(files: &[PathBuf], json: bool, native: bool, cfg: &Config) -> CmdResult {
     if files.is_empty() {
         return Err(command_error(
             "bootstrap check requires at least one target".into(),
@@ -148,16 +216,20 @@ pub fn check_cmd(files: &[PathBuf], json: bool, cfg: &Config) -> CmdResult {
     let (checker_src, checker_roots) =
         checker_input(cfg).map_err(|error| (error, first_src.clone(), first_name.clone()))?;
 
-    // The checker is an interpreter oracle. Core optimization cannot improve
-    // its evidence and is disproportionately expensive for the checker.
-    let mut shadow_cfg = cfg.clone().use_level(OptLevel::O0);
+    let mut shadow_cfg = cfg.clone();
     shadow_cfg.set_timing(None);
     let started = Instant::now();
-    let checker = crate::driver::prepared_oracle_core(
-        &with_prelude(&checker_src),
-        &checker_roots,
-        &shadow_cfg,
-    )
+    let full = with_prelude(&checker_src);
+    let checker = if native {
+        NativeChecker::build(&full, &checker_roots, &shadow_cfg).map(Checker::Native)
+    } else {
+        crate::driver::prepared_oracle_core(
+            &full,
+            &checker_roots,
+            &shadow_cfg.use_level(OptLevel::O0),
+        )
+        .map(|core| Checker::Interpreted(Box::new(core)))
+    }
     .map_err(|error| {
         command_error(
             format!("Prism T1 shadow failed to prepare: {error}"),
@@ -167,7 +239,11 @@ pub fn check_cmd(files: &[PathBuf], json: bool, cfg: &Config) -> CmdResult {
     })?;
     bootstrap_timing(
         cfg,
-        "checker_front_prepare",
+        if native {
+            "checker_native_build"
+        } else {
+            "checker_front_prepare"
+        },
         BUNDLE_LABEL,
         started.elapsed(),
     );
@@ -205,6 +281,62 @@ pub fn check_cmd(files: &[PathBuf], json: bool, cfg: &Config) -> CmdResult {
     Ok(())
 }
 
+// Send source declarations, never inferred schemes. Only explicit, unaliased
+// imports from the pinned library are candidates for independent inference.
+fn support_declarations(src: &str, roots: &[Root], cfg: &Config) -> Result<String, Error> {
+    let src = SourceMap::new(src).user();
+    let referenced: BTreeSet<_> = lex_raw(src)?
+        .0
+        .into_iter()
+        .filter_map(|(_, token, _)| {
+            if let Token::Ident(name) = token {
+                Some(name)
+            } else {
+                None
+            }
+        })
+        .collect();
+    let prelude = parse(PRELUDE)?.program;
+    let mut declarations = prelude
+        .types
+        .iter()
+        .map(|d| &PRELUDE[d.span.start..d.span.end])
+        .chain(
+            prelude
+                .fns
+                .iter()
+                .filter(|d| referenced.contains(&d.name))
+                .map(|d| &PRELUDE[d.span.start..d.span.end]),
+        )
+        .chain(
+            prelude
+                .classes
+                .iter()
+                .filter(|c| c.methods.iter().any(|m| m.name == ORD_METHOD))
+                .map(|c| &PRELUDE[c.span.start..c.span.end]),
+        )
+        .collect::<Vec<_>>()
+        .join("\n");
+    for import in parse(src)?.program.imports {
+        let Some(names) = import.names.filter(|_| import.alias.is_none()) else {
+            continue;
+        };
+        let path = import.path.join(".");
+        if !matches!(serving_root(&path, roots)?, Some(Root::Embedded(_))) {
+            continue;
+        }
+        if let Some(text) = module_source(&path, roots) {
+            for d in parse(&text)?.program.fns {
+                if names.contains(&d.name) {
+                    declarations.push('\n');
+                    declarations.push_str(&text[d.span.start..d.span.end]);
+                }
+            }
+        }
+    }
+    dump_on(DumpPhase::SurfaceSyntax, &declarations, &[], cfg)
+}
+
 fn target_evidence(file: &Path, cfg: &Config) -> Result<TargetEvidence, CmdError> {
     let (src, roots, name, _out) = resolve_input(file, cfg)?;
 
@@ -225,6 +357,8 @@ fn target_evidence(file: &Path, cfg: &Config) -> Result<TargetEvidence, CmdError
             &name,
         )
     })?;
+    let support = support_declarations(&src, &roots, cfg)
+        .map_err(|error| (error, src.clone(), name.clone()))?;
     let oracle = rust_facts
         .decls
         .iter()
@@ -236,12 +370,12 @@ fn target_evidence(file: &Path, cfg: &Config) -> Result<TargetEvidence, CmdError
         name,
         report_source: file_name(file),
         rust_facts,
-        args: vec![tc_input, resolved, surface, oracle],
+        args: vec![tc_input, resolved, surface, oracle, support],
     })
 }
 
 fn run_target(
-    checker: &crate::core::Core,
+    checker: &Checker,
     target: TargetEvidence,
     cfg: &Config,
 ) -> Result<BootstrapReport, CmdError> {
@@ -253,17 +387,14 @@ fn run_target(
         args,
     } = target;
     let started = Instant::now();
-    let mut output = Vec::new();
-    crate::eval::run_io_with_args(checker, &mut output, &mut &b""[..], args, None).map_err(
-        |error| {
-            command_error(
-                format!("Prism T1 shadow failed to run: {error}"),
-                &src,
-                &name,
-            )
-        },
-    )?;
-    bootstrap_timing(cfg, "shadow_eval", &report_source, started.elapsed());
+    let output = checker
+        .run(args)
+        .map_err(|message| command_error(message, &src, &name))?;
+    let phase = match checker {
+        Checker::Native(_) => "shadow_native",
+        Checker::Interpreted(_) => "shadow_eval",
+    };
+    bootstrap_timing(cfg, phase, &report_source, started.elapsed());
     let protocol_text = String::from_utf8(output).map_err(|error| {
         command_error(
             format!("Prism T1 shadow emitted non-UTF-8 output: {error}"),
@@ -463,7 +594,7 @@ fn render_text(report: &BootstrapReport) {
 mod tests {
     use super::parse_protocol;
 
-    const HEADER: &str = "BOOTSTRAP\t2\tprism-scheme-canon-v1";
+    const HEADER: &str = "BOOTSTRAP\t2\tprism-scheme-canon-v2";
 
     #[test]
     fn protocol_requires_and_decodes_every_singleton_record() {

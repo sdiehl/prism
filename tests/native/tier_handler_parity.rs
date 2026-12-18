@@ -107,45 +107,13 @@ fn main() =
     // candidate) and concatenates the outcomes. `k` is an ordinary closure.
     (
         "multishot",
-        "\
-effect Amb
-  choose(Int) : Int
-fn pick() : Int ! {Amb} =
-  let a = choose(2)
-  let b = choose(2)
-  a + b
-fn solutions() =
-  handle pick() with
-    choose(m) resume k => flatten(map(\\(i) -> k(i), range(0, m)))
-    return r => Cons(r, Nil)
-fn main() =
-  let s = solutions()
-  println(length(s))
-  println(sum(s))
-",
+        include_str!("../fixtures/programs/tier_handler_parity/multishot.pr"),
     ),
     // Multishot with a pruning `reject` arm alongside the resuming `choose` arm:
     // a search that both branches and dead-ends within one handler.
     (
         "multishot_prune",
-        "\
-effect Amb
-  choose(Int) : Int
-  reject(Unit) : Int
-fn triple(n) : Int ! {Amb} =
-  let a = choose(n)
-  let b = choose(n)
-  if a > 0 && a <= b && a + b == 4 then a * 10 + b else reject(())
-fn solutions(n) =
-  handle triple(n) with
-    choose(m) resume k => flatten(map(\\(i) -> k(i), range(0, m)))
-    reject(u) resume k => Nil
-    return r => Cons(r, Nil)
-fn main() =
-  let s = solutions(5)
-  println(length(s))
-  println(sum(s))
-",
+        include_str!("../fixtures/programs/tier_handler_parity/multishot_prune.pr"),
     ),
     // Nested handlers: an Ask handler wrapping the body, itself inside a Log
     // handler, so each performs to a different enclosing region.
@@ -228,21 +196,7 @@ fn main() =
     // accumulator lowering (get/put threaded as a parameter).
     (
         "param_state",
-        "\
-effect St
-  get(Unit) : Int
-  put(Int) : Unit
-fn counter() : Int ! {St} =
-  put(get(()) + 10)
-  put(get(()) + 5)
-  get(())
-fn run() =
-  handle counter() with
-    get(u) resume k => \\(s) -> k(s)(s)
-    put(v) resume k => \\(s) -> k(())(v)
-    return r => \\(_s) -> r
-fn main() = println(run()(0))
-",
+        include_str!("../fixtures/programs/tier_handler_parity/param_state.pr"),
     ),
 ];
 

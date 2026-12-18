@@ -1,28 +1,8 @@
 //! Type search and bounded, verified hole synthesis through the real CLI.
 
 use std::fs;
-use std::path::Path;
-use std::process::{Command, Output};
 
-use crate::support::TempDir;
-use serde_json::Value;
-
-fn run(store: &Path, args: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_prism"))
-        .env("PRISM_STORE_PATH", store)
-        .args(args)
-        .output()
-        .expect("runs prism")
-}
-
-fn json(output: &Output) -> Value {
-    assert!(
-        output.status.success(),
-        "stderr:\n{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    serde_json::from_slice(&output.stdout).expect("stdout is JSON")
-}
+use crate::support::{run_with_store as run, success_json as json, TempDir};
 
 #[test]
 fn search_covers_unimported_project_package_and_stdlib_interfaces() {

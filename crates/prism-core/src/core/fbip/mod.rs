@@ -15,8 +15,6 @@ mod borrow;
 mod callable;
 mod check;
 mod imbalance;
-mod rc;
-mod reuse;
 
 pub use balance::balanced;
 pub use borrow::{check_borrow_sigs, infer_borrow_sigs};
@@ -27,8 +25,6 @@ pub use check::{
     Fips,
 };
 pub use imbalance::{Imbalance, TokenFault};
-pub use rc::insert_rc;
-pub use reuse::reuse;
 
 // Compile-time precise reference counting. Function parameters and
 // every let-bound result are owned; each owned value is consumed exactly once on

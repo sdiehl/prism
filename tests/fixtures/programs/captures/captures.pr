@@ -1,0 +1,27 @@
+effect Signal
+  ask(Int) : Int
+
+fn helper(x : Int) : Int = x + 1
+
+fn use_cell(n : Int) : Int =
+  var total := 0
+  for i in srange(1, n) do
+    let f = \() -> total + helper(i)
+    total := f()
+  total
+
+fn plain(x : Int) : Int =
+  let g = \() -> x + 1
+  g()
+
+fn named(x : Int) : Int =
+  with acc <- handler
+    ask(v) resume k => k(v + x)
+    return r => r
+  let f = \() -> acc.ask(x)
+  f()
+
+fn main() =
+  println(use_cell(5))
+  println(plain(3))
+  println(named(4))

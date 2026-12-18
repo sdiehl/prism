@@ -8,14 +8,10 @@
 
 use serde_json::Value;
 use std::path::{Path, PathBuf};
-use std::process::{self, Command};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::process::{self};
 use std::{env, fs};
 
-const fn prism_bin() -> &'static str {
-    env!("CARGO_BIN_EXE_prism")
-}
+use crate::support::{self, TempDir};
 
 // The example's committed directory, the source of the fixtures each test copies.
 fn example_dir() -> PathBuf {
@@ -33,42 +29,16 @@ const SUMMARY: &str = r#"{"threshold":128,"tiles":[{"above":3,"count":8,"histogr
 const NORTH_ORIGINAL: [u8; 8] = [0x10, 0x20, 0x30, 0x40, 0x60, 0x80, 0xa0, 0xc8];
 const NORTH_EDITED: [u8; 8] = [0x11, 0x20, 0x30, 0x40, 0x60, 0x80, 0xa0, 0xc8];
 
-struct TempDir {
-    path: PathBuf,
-}
-
-impl TempDir {
-    fn new(tag: &str) -> Self {
-        static COUNTER: AtomicU64 = AtomicU64::new(0);
-        let n = COUNTER.fetch_add(1, Ordering::Relaxed);
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_or(0, |d| d.as_nanos());
-        let mut path = env::temp_dir();
-        path.push(format!(
-            "prism-lineage-tiles-{tag}-{}-{nanos}-{n}",
-            process::id()
-        ));
-        fs::create_dir_all(path.join("tiles")).unwrap();
-        Self { path }
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.path);
-    }
-}
-
 // Generate the config in a fresh working directory and copy the pipeline and tiles so
 // each test runs hermetically and never mutates the checked-in fixtures.
 fn stage() -> TempDir {
     let src = example_dir();
-    let dir = TempDir::new("run");
+    let dir = TempDir::new("lineage-tiles", "run");
+    fs::create_dir_all(dir.join("tiles")).unwrap();
     for name in ["pipeline.pr", "settings.pr"] {
-        fs::copy(src.join(name), dir.path.join(name)).unwrap();
+        fs::copy(src.join(name), dir.join(name)).unwrap();
     }
-    let generated = prism(&dir.path, &["run", "settings.pr"]);
+    let generated = prism(dir.path(), &["run", "settings.pr"]);
     assert!(
         generated.status.success(),
         "settings failed: {}",
@@ -79,19 +49,15 @@ fn stage() -> TempDir {
         serde_json::from_slice::<Value>(&generated.stdout).unwrap(),
         serde_json::from_slice::<Value>(&expected).unwrap()
     );
-    fs::write(dir.path.join("config.json"), generated.stdout).unwrap();
+    fs::write(dir.join("config.json"), generated.stdout).unwrap();
     for tile in ["north.gray", "south.gray", "delta.gray"] {
-        fs::copy(
-            src.join("tiles").join(tile),
-            dir.path.join("tiles").join(tile),
-        )
-        .unwrap();
+        fs::copy(src.join("tiles").join(tile), dir.join("tiles").join(tile)).unwrap();
     }
     dir
 }
 
 fn prism(dir: &Path, args: &[&str]) -> process::Output {
-    Command::new(prism_bin())
+    support::prism()
         .current_dir(dir)
         .args(args)
         .output()
@@ -134,7 +100,7 @@ fn record(dir: &Path, replay: &str, lineage: &str) {
 #[test]
 fn four_verb_loop_over_the_tiles_pipeline() {
     let dir = stage();
-    let p = dir.path.as_path();
+    let p = dir.path();
 
     // 1. record.
     record(p, "run.replay", "old.plineage");

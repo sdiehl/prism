@@ -4,8 +4,9 @@ use std::{collections::BTreeMap, rc::Rc};
 
 use prism_common::sym::Sym;
 
+use super::super::traverse::pattern_binders;
 use super::super::verify::discard_core_instantiation;
-use super::super::{TypedComp, TypedCompKind, TypedPattern, TypedValue, TypedValueKind};
+use super::super::{TypedComp, TypedCompKind, TypedValue, TypedValueKind};
 
 type Renames = Rc<BTreeMap<Sym, Sym>>;
 
@@ -34,16 +35,6 @@ fn scoped(renames: &Renames, binders: impl IntoIterator<Item = Sym>) -> Renames 
         inner.remove(&name);
     }
     Rc::new(inner)
-}
-
-fn pattern_names(pattern: &TypedPattern) -> Vec<Sym> {
-    match pattern {
-        TypedPattern::Wild => Vec::new(),
-        TypedPattern::Var(binder) => vec![binder.name],
-        TypedPattern::Ctor { fields, .. } | TypedPattern::Tuple(fields) => {
-            fields.iter().flatten().map(|binder| binder.name).collect()
-        }
-    }
 }
 
 fn push_comp<'a>(nodes: &mut Vec<Node<'a>>, comp: &'a mut TypedComp, renames: Renames) {
@@ -94,7 +85,10 @@ fn push_comp<'a>(nodes: &mut Vec<Node<'a>>, comp: &'a mut TypedComp, renames: Re
         }
         TypedCompKind::Case(scrutinee, arms) => {
             for (pattern, body) in arms.iter_mut().rev() {
-                nodes.push(Node::Comp(body, scoped(&renames, pattern_names(pattern))));
+                nodes.push(Node::Comp(
+                    body,
+                    scoped(&renames, pattern_binders(pattern).map(|b| b.name)),
+                ));
             }
             nodes.push(Node::Value(scrutinee, renames));
         }

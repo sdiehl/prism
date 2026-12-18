@@ -8,11 +8,11 @@ use crate::core::opt::PassStage;
 use crate::core::typed::effect_lower::{FinishedLowering, TypedLoweringTransitionError};
 use crate::core::typed::{
     explain_effect_tiers, explain_suspension, insert_rc as insert_typed_rc,
-    lower_effects as lower_typed_effects, prepare_effects, reuse as reuse_typed, EffectPlan,
-    TypedLowering,
+    lower_effects as lower_typed_effects, prepare_effects, reuse as reuse_typed, source_ownership,
+    EffectPlan, TypedLowering,
 };
 use crate::core::{
-    balanced, fip_annots, hash_program, hash_root, insert_rc, pp_core_pretty, reachable_fns, reuse,
+    balanced, fip_annots, hash_program, hash_root, pp_core_pretty, reachable_fns,
     typed_verification_error, verify_typed_core, Comp, Core, DepGraph, Digest, EffectStrategy,
     ElaboratedCore, Hashes, LoweredCore, OpGrades, TypedCore, TypedCoreFn, TypedEffectLowered,
     TypedElaborated, TypedReuseLowered, Value, VerifyEnv,
@@ -585,6 +585,13 @@ fn prepared_core_deferred_holes(
     prepared_core_with_opts(src, roots, cfg, FrontRequest::FullDeferredHoles)
 }
 
+fn fbip_core(src: &str, roots: &[Root], cfg: &Config) -> Result<Core, Error> {
+    let (program, checked, core, typed, env) =
+        run_front(src, roots, cfg, FrontRequest::Full)?.into_typed_pre();
+    let sigs = rc_borrow_sigs(&program, &checked, &core, cfg)?;
+    source_ownership(typed, &sigs, &env).map_err(typed_verification_error)
+}
+
 // The borrow masks the reference-count lanes consume. With borrow inference
 // enabled, the declared masks are extended over the provably pure functions;
 // every RC consumer in one compilation reads this single map, so caller and
@@ -943,9 +950,7 @@ pub fn core_of(src: &str) -> Result<Core, Error> {
 pub fn core_ir_full(full: &str, base: &Path) -> Result<String, Error> {
     let prelude = prelude_fn_names()?;
     let cfg = Config::from_env();
-    let (program, checked, core) = frontend(full, &default_roots(base), &cfg)?;
-    let sigs = rc_borrow_sigs(&program, &checked, &core, &cfg)?;
-    let optimized = reuse(&insert_rc(&core, &sigs));
+    let optimized = fbip_core(full, &default_roots(base), &cfg)?;
     Ok(pp_core_pretty(&strip_prelude(optimized, &prelude)))
 }
 

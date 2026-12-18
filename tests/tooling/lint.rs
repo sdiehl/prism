@@ -7,11 +7,12 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::{self, Command};
+use std::process::{self};
 
 use indoc::indoc;
 
-const PRISM: &str = env!("CARGO_BIN_EXE_prism");
+use crate::support::prism;
+
 const FIXTURE: &str = "tests/fixtures/lint/codepoint_scan.pr";
 const CODE_KEY: &str = "code";
 const MESSAGE_KEY: &str = "message";
@@ -54,7 +55,7 @@ fn projected_findings(stdout: &str) -> Vec<(String, String)> {
 fn lint_json(target: &Path) -> String {
     // Lint exits non-zero when it reports findings; the JSON is on stdout
     // regardless, so the status is expected, not asserted.
-    let out = Command::new(PRISM)
+    let out = prism()
         .arg("lint")
         .arg("--json")
         .arg(target)
@@ -64,7 +65,7 @@ fn lint_json(target: &Path) -> String {
 }
 
 fn fmt_is_canonical(target: &Path) -> bool {
-    Command::new(PRISM)
+    prism()
         .arg("fmt")
         .arg("--check")
         .arg(target)
@@ -99,7 +100,7 @@ fn lint_findings_are_fmt_invariant() {
         "the corpus must produce findings to compare:\n{before}"
     );
 
-    let fmt = Command::new(PRISM).arg("fmt").arg(&dir).output().unwrap();
+    let fmt = prism().arg("fmt").arg(&dir).output().unwrap();
     assert!(fmt.status.success(), "fmt failed: {fmt:?}");
     assert!(
         fmt_is_canonical(&dir),

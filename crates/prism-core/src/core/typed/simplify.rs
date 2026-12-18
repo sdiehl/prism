@@ -28,10 +28,11 @@ use prism_syntax::error::TypedCoreSimplifyFailure;
 
 use super::facts::{classify, discriminable, peel, FactEnv, FactKind, RefinedCtor};
 use super::specialize_support::{free_comp_vars, free_value_vars, Rewrite};
+use super::traverse::{bind_value, pattern_binders};
 use super::verify::{instantiate_value_scheme, union_rows};
 use super::{
-    on_core_stack, CompSig, TypedBinder, TypedComp, TypedCompKind, TypedHandleOp, TypedHandler,
-    TypedPattern, TypedValue, TypedValueKind, UncheckedTypedCore,
+    on_core_stack, CompSig, TypedBinder, TypedComp, TypedCompKind, TypedPattern, TypedValue,
+    TypedValueKind, UncheckedTypedCore,
 };
 
 // A runaway guard: a correct fixed point converges far below this, so exceeding
@@ -66,26 +67,28 @@ pub fn simplify<P>(
 fn simplify_on_core_stack<P>(
     core: UncheckedTypedCore<P>,
 ) -> Result<(UncheckedTypedCore<P>, SimplifyStats), TypedCoreSimplifyFailure> {
-    let mut current = core;
+    let mut functions = core.into_functions();
+    // Facts are function-local. Once a body reaches its fixed point, edits in
+    // other bodies cannot enable another rewrite there. Keep the original
+    // round order and global runaway budget for the remaining bodies.
+    let mut active: Vec<_> = functions.iter_mut().collect();
     let mut total = 0u64;
-    loop {
+    while !active.is_empty() {
         let mut pass = Simplifier { ticks: 0 };
-        current = UncheckedTypedCore::new(
-            current
-                .functions()
-                .iter()
-                .map(|function| pass.function(function, &Env::new()))
-                .collect(),
-        );
+        active.retain_mut(|function| {
+            let before = pass.ticks;
+            function.body = pass.comp(&function.body, &Env::new());
+            pass.ticks != before
+        });
         total += pass.ticks;
         if total > MAX_TICKS {
             return Err(TypedCoreSimplifyFailure::RunawayRewrite { ticks: total });
         }
-        if pass.ticks == 0 {
-            break;
-        }
     }
-    Ok((current, SimplifyStats { ticks: total }))
+    Ok((
+        UncheckedTypedCore::new(functions),
+        SimplifyStats { ticks: total },
+    ))
 }
 
 // The binder facts live for the region where they are still true.
@@ -133,16 +136,6 @@ fn alias_at(alias: &TypedValue, occurrence: &TypedValue) -> Option<TypedValue> {
             },
         )
     })
-}
-
-fn pattern_binder_names(pattern: &TypedPattern) -> Vec<Sym> {
-    match pattern {
-        TypedPattern::Wild => Vec::new(),
-        TypedPattern::Var(binder) => vec![binder.name],
-        TypedPattern::Ctor { fields, .. } | TypedPattern::Tuple(fields) => {
-            fields.iter().flatten().map(|binder| binder.name).collect()
-        }
-    }
 }
 
 // Bindings produced by matching `pat` against the known value `kv`, or `None`
@@ -326,18 +319,7 @@ fn build_arm(binds: Vec<(TypedBinder, TypedValue)>, body: &TypedComp) -> TypedCo
     );
     let mut out = body.clone();
     for (binder, value) in binds.into_iter().rev() {
-        let ty = value.ty.clone();
-        out = TypedComp::new(
-            out.sig.clone(),
-            TypedCompKind::Bind(
-                Box::new(TypedComp::new(
-                    CompSig::new(ty, EffRow::Empty),
-                    TypedCompKind::Return(value),
-                )),
-                binder,
-                Box::new(out),
-            ),
-        );
+        out = bind_value(binder, value, out);
     }
     out
 }
@@ -536,7 +518,7 @@ fn case_of_case(x: &TypedBinder, rhs: &TypedComp, body: &TypedComp) -> Option<Ty
                 .collect();
             let mut out = Vec::with_capacity(arms.len());
             for (pat, abody) in arms {
-                if pattern_binder_names(pat).iter().any(|b| kfv.contains(b)) {
+                if pattern_binders(pat).any(|b| kfv.contains(&b.name)) {
                     return None;
                 }
                 out.push((pat.clone(), cont.select(&ret_known(abody)?)?));
@@ -592,6 +574,17 @@ fn case_of_sequence(x: &TypedBinder, rhs: &TypedComp, body: &TypedComp) -> Optio
 
 impl Rewrite for Simplifier {
     type Ctx = Env;
+    fn scoped_comp<'a>(
+        &mut self,
+        body: &TypedComp,
+        env: &Env,
+        binders: impl Iterator<Item = &'a TypedBinder>,
+    ) -> TypedComp {
+        self.comp(
+            body,
+            &env.narrow(&binders.map(TypedBinder::name).collect::<Vec<_>>()),
+        )
+    }
 
     fn value(&mut self, v: &TypedValue, env: &Env) -> TypedValue {
         if let TypedValueKind::Var { name, .. } = &v.kind {
@@ -748,7 +741,7 @@ impl Simplifier {
                 let arms2: Vec<(TypedPattern, TypedComp)> = arms
                     .iter()
                     .map(|(p, b)| {
-                        let binders = pattern_binder_names(p);
+                        let binders: Vec<_> = pattern_binders(p).map(TypedBinder::name).collect();
                         let mut e = env.narrow(&binders);
                         // Inside a constructor arm the scrutinee variable is
                         // provably that constructor with these field binders;
@@ -842,58 +835,6 @@ impl Simplifier {
                     TypedCompKind::UnboxedProject(value2, *field),
                 )
             }
-            TypedCompKind::Lam(ps, b) => {
-                let names: Vec<Sym> = ps.iter().map(|p| p.name).collect();
-                let e = env.narrow(&names);
-                TypedComp::new(
-                    comp.sig.clone(),
-                    TypedCompKind::Lam(ps.clone(), Box::new(self.comp(b, &e))),
-                )
-            }
-            TypedCompKind::Handle {
-                body,
-                return_binder,
-                return_body,
-                finally_body,
-                ops,
-            } => {
-                let body2 = Box::new(self.comp(body, env));
-                let return_body2 = return_body.as_ref().map(|b| {
-                    let names: Vec<Sym> = return_binder.iter().map(|rb| rb.name).collect();
-                    let e = env.narrow(&names);
-                    Box::new(self.comp(b, &e))
-                });
-                let finally_body2 = finally_body.as_ref().map(|b| Box::new(self.comp(b, env)));
-                let ops2 = TypedHandler {
-                    arms: ops
-                        .arms
-                        .iter()
-                        .map(|o| {
-                            let mut bs: Vec<Sym> = o.params.iter().map(|p| p.name).collect();
-                            bs.push(o.resume.name);
-                            let e = env.narrow(&bs);
-                            TypedHandleOp {
-                                name: o.name,
-                                instantiation: o.instantiation.clone(),
-                                params: o.params.clone(),
-                                resume: o.resume.clone(),
-                                body: self.comp(&o.body, &e),
-                            }
-                        })
-                        .collect(),
-                    forwarded: ops.forwarded.clone(),
-                };
-                TypedComp::new(
-                    comp.sig.clone(),
-                    TypedCompKind::Handle {
-                        body: body2,
-                        return_binder: return_binder.clone(),
-                        return_body: return_body2,
-                        finally_body: finally_body2,
-                        ops: ops2,
-                    },
-                )
-            }
             TypedCompKind::WithReuse { token, freed, body } => {
                 let freed2 = self.value(freed, env);
                 let e = env.narrow(&[token.name]);
@@ -956,6 +897,7 @@ impl Simplifier {
 
 #[cfg(test)]
 mod tests {
+    use super::super::{TypedHandleOp, TypedHandler};
     use std::collections::BTreeMap;
     use std::slice;
 

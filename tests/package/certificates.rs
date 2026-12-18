@@ -11,10 +11,7 @@
 //! certificate is rejected rather than silently accepted.
 
 use std::fs;
-use std::path::{Path, PathBuf};
-use std::process::{self, Command};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::path::Path;
 
 use prism::core::HASH_SCHEME;
 use prism::lineage::provenance::{sha256_hex, EVENT_HASH_SCHEME};
@@ -23,6 +20,8 @@ use prism::store::cert::{
     CertRow, CertStatus, LineageCert, LineageClaim,
 };
 use prism_common::digest::SchemedDigest;
+
+use crate::support::{prism, TempDir};
 
 // A program that observes one file input, so a recorded run has an input-file node
 // to rehash for the lineage-verified certificate and a trace to replay for the
@@ -116,43 +115,12 @@ fn hostile_bytes_never_panic() {
 
 // ------------------------------ subprocess cases ---------------------------
 
-const fn prism_bin() -> &'static str {
-    env!("CARGO_BIN_EXE_prism")
-}
-
-struct TempDir {
-    path: PathBuf,
-}
-
-impl TempDir {
-    fn new(tag: &str) -> Self {
-        static COUNTER: AtomicU64 = AtomicU64::new(0);
-        let n = COUNTER.fetch_add(1, Ordering::Relaxed);
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_or(0, |d| d.as_nanos());
-        let mut path = std::env::temp_dir();
-        path.push(format!(
-            "prism-certificates-{tag}-{}-{nanos}-{n}",
-            process::id()
-        ));
-        fs::create_dir_all(&path).unwrap();
-        Self { path }
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.path);
-    }
-}
-
 // Record a run of PROGRAM in `dir`, leaving `run.plineage` and `run.replay` beside
 // its input. The recorded run is the fixture both certificate kinds ride over.
 fn record(dir: &Path) {
     fs::write(dir.join("pipe.pr"), PROGRAM).unwrap();
     fs::write(dir.join("input.json"), "{\"t\": 5}").unwrap();
-    let output = Command::new(prism_bin())
+    let output = prism()
         .current_dir(dir)
         .args([
             "run",
@@ -173,7 +141,7 @@ fn record(dir: &Path) {
 
 // Run a `prism lineage` subcommand in `dir`, returning (success, stdout, stderr).
 fn lineage(dir: &Path, args: &[&str]) -> (bool, String, String) {
-    let output = Command::new(prism_bin())
+    let output = prism()
         .current_dir(dir)
         .arg("lineage")
         .args(args)
@@ -188,11 +156,11 @@ fn lineage(dir: &Path, args: &[&str]) -> (bool, String, String) {
 
 #[test]
 fn replay_verified_certificate_mints_and_checks() {
-    let tmp = TempDir::new("replay");
-    record(&tmp.path);
+    let tmp = TempDir::new("certificates", "replay");
+    record(tmp.path());
 
     let (ok, out, err) = lineage(
-        &tmp.path,
+        tmp.path(),
         &[
             "verify",
             "run.plineage",
@@ -203,62 +171,59 @@ fn replay_verified_certificate_mints_and_checks() {
     );
     assert!(ok, "mint failed:\n{err}");
     assert!(out.contains("certificate written"), "stdout:\n{out}");
-    assert!(
-        tmp.path.join("run.pcert").exists(),
-        "certificate was written"
-    );
+    assert!(tmp.join("run.pcert").exists(), "certificate was written");
 
-    let (ok, out, err) = lineage(&tmp.path, &["check-cert", "run.pcert", "run.plineage"]);
+    let (ok, out, err) = lineage(tmp.path(), &["check-cert", "run.pcert", "run.plineage"]);
     assert!(ok, "check failed:\n{err}");
     assert!(out.contains("replay-verified"), "stdout:\n{out}");
 }
 
 #[test]
 fn lineage_verified_certificate_mints_and_checks() {
-    let tmp = TempDir::new("rehash");
-    record(&tmp.path);
+    let tmp = TempDir::new("certificates", "rehash");
+    record(tmp.path());
 
     let (ok, out, err) = lineage(
-        &tmp.path,
+        tmp.path(),
         &["verify", "run.plineage", "--certify", "run.pcert"],
     );
     assert!(ok, "mint failed:\n{err}");
     assert!(out.contains("certificate written"), "stdout:\n{out}");
 
-    let (ok, out, err) = lineage(&tmp.path, &["check-cert", "run.pcert", "run.plineage"]);
+    let (ok, out, err) = lineage(tmp.path(), &["check-cert", "run.pcert", "run.plineage"]);
     assert!(ok, "check failed:\n{err}");
     assert!(out.contains("lineage-verified"), "stdout:\n{out}");
 }
 
 #[test]
 fn tampering_the_sidecar_fails_the_check_naming_the_mismatch() {
-    let tmp = TempDir::new("tamper");
-    record(&tmp.path);
+    let tmp = TempDir::new("certificates", "tamper");
+    record(tmp.path());
     let (ok, _, err) = lineage(
-        &tmp.path,
+        tmp.path(),
         &["verify", "run.plineage", "--certify", "run.pcert"],
     );
     assert!(ok, "mint failed:\n{err}");
 
     // Tamper the sidecar after the certificate was minted: its digest moves.
-    let sidecar = tmp.path.join("run.plineage");
+    let sidecar = tmp.join("run.plineage");
     let mut bytes = fs::read(&sidecar).unwrap();
     bytes.push(b' ');
     fs::write(&sidecar, &bytes).unwrap();
 
-    let (ok, _, err) = lineage(&tmp.path, &["check-cert", "run.pcert", "run.plineage"]);
+    let (ok, _, err) = lineage(tmp.path(), &["check-cert", "run.pcert", "run.plineage"]);
     assert!(!ok, "a tampered sidecar must fail the certificate check");
     assert!(err.contains("digest mismatch"), "stderr:\n{err}");
 }
 
 #[test]
 fn an_unknown_claim_certificate_is_rejected() {
-    let tmp = TempDir::new("unknown");
-    record(&tmp.path);
+    let tmp = TempDir::new("certificates", "unknown");
+    record(tmp.path());
 
     // Forge a certificate whose subject correctly binds the sidecar but whose claim
     // this build does not recognize: an older build must not trust a future claim.
-    let sidecar_bytes = fs::read(tmp.path.join("run.plineage")).unwrap();
+    let sidecar_bytes = fs::read(tmp.join("run.plineage")).unwrap();
     let forged = LineageCert {
         subject: subject_of(&sidecar_bytes),
         claim: LineageClaim::Reserved(4096),
@@ -266,9 +231,9 @@ fn an_unknown_claim_certificate_is_rejected() {
         compiler: "a-future-build".to_string(),
         evidence: Vec::new(),
     };
-    fs::write(tmp.path.join("forged.pcert"), encode_lineage_cert(&forged)).unwrap();
+    fs::write(tmp.join("forged.pcert"), encode_lineage_cert(&forged)).unwrap();
 
-    let (ok, _, err) = lineage(&tmp.path, &["check-cert", "forged.pcert", "run.plineage"]);
+    let (ok, _, err) = lineage(tmp.path(), &["check-cert", "forged.pcert", "run.plineage"]);
     assert!(!ok, "an unknown claim must not be silently accepted");
     assert!(
         err.contains("untrusted") || err.contains("not recognized"),
@@ -278,13 +243,13 @@ fn an_unknown_claim_certificate_is_rejected() {
 
 #[test]
 fn a_failed_verification_writes_no_certificate() {
-    let tmp = TempDir::new("nofail");
-    record(&tmp.path);
+    let tmp = TempDir::new("certificates", "nofail");
+    record(tmp.path());
     // Tamper the recorded input so the replay's input-file rehash disagrees.
-    fs::write(tmp.path.join("input.json"), "{\"t\": 6}").unwrap();
+    fs::write(tmp.join("input.json"), "{\"t\": 6}").unwrap();
 
     let (ok, _, _) = lineage(
-        &tmp.path,
+        tmp.path(),
         &[
             "verify",
             "run.plineage",
@@ -295,7 +260,7 @@ fn a_failed_verification_writes_no_certificate() {
     );
     assert!(!ok, "a diverging replay must fail");
     assert!(
-        !tmp.path.join("run.pcert").exists(),
+        !tmp.join("run.pcert").exists(),
         "a failed verification must write no certificate"
     );
 }

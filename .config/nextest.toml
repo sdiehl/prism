@@ -8,10 +8,22 @@ failure-output = "immediate-final"
 status-level = "fail"
 slow-timeout = { period = "60s", terminate-after = 6 }
 
+# Per-test times, uploaded by the test shards; scripts/test_shards.py folds
+# them into tests/test_weights.txt.
+[profile.ci.junit]
+path = "junit.xml"
+
 [test-groups]
 corpus-compilers = { max-threads = 1 }
 native-oracles = { max-threads = 1 }
 snapshot-goldens = { max-threads = 1 }
+
+# Allow four times the larger of the hosted relation time and three times
+# the reference laptop time, rounding up to a whole reporting interval.
+# Reference seconds with the optimized test profile: optimizer 208, tier 208,
+# typed spine 299, forced tiers 232, native parity 115, snapshots 93, tooling
+# 55. The hosted optimizer step took 671 s. Keep the compiler allowance for
+# concurrent runs and the separate cold MLIR allowance below.
 
 # The suites below live in shared targets, so the narrow rules select them by
 # their module prefix and the binary-wide rule catches the rest. Anchored
@@ -21,14 +33,11 @@ snapshot-goldens = { max-threads = 1 }
 # The whole-corpus test lowers every runnable program under eight optimizer
 # configurations and interprets each; the sample test is its fast subset. Same
 # rule as every other entry here: the timeout catches a hang, it does not bound
-# honest work. Measured at 26 minutes in the debug profile on an M-series
-# laptop; a four-core CI runner sharing those cores with the rest of its shard
-# crossed the previous 64-minute cap with the corpus still growing, so the cap
-# doubles to keep its only job: distinguishing a hang from a big corpus.
+# honest work.
 [[profile.default.overrides]]
 filter = 'binary(differential) & test(/^gate::/)'
 test-group = 'corpus-compilers'
-slow-timeout = { period = "120s", terminate-after = 64 }
+slow-timeout = { period = "120s", terminate-after = 23 }
 
 # The tier-equivalence suite is the same shape at three optimization levels.
 # the sharded relation lowers and interprets a quarter of the corpus three
@@ -37,24 +46,20 @@ slow-timeout = { period = "120s", terminate-after = 64 }
 [[profile.default.overrides]]
 filter = 'binary(differential) & test(/^tier_gate::/)'
 test-group = 'corpus-compilers'
-slow-timeout = { period = "120s", terminate-after = 64 }
+slow-timeout = { period = "120s", terminate-after = 21 }
 
 # The typed-spine gates compile every corpus program twice, once with Core lint on
 # and once without, then diff the two Core dumps, and the group below pins them to
-# one thread. Measured at 1142s standalone in the debug profile on an M-series
-# laptop against the previous 1920s cap: headroom on a quiet machine, none left
-# once the rest of the suite competes for the cores, which is where it timed out.
-# Same rule as every other entry here: the timeout catches a hang, it does not
-# bound honest work.
+# one thread. It is the slowest test in the suite, so its cap is the largest.
 [[profile.default.overrides]]
 filter = 'binary(differential) & test(/^typed_spine::/)'
 test-group = 'corpus-compilers'
-slow-timeout = { period = "120s", terminate-after = 32 }
+slow-timeout = { period = "120s", terminate-after = 30 }
 
 [[profile.default.overrides]]
 filter = 'binary(compiler) & test(core_lint_clean_on_corpus)'
 test-group = 'corpus-compilers'
-slow-timeout = { period = "120s", terminate-after = 16 }
+slow-timeout = { period = "120s", terminate-after = 4 }
 
 # Nine of this binary's modules compile a program and then interpret a Prism
 # consumer over the resulting artifact, so their cost is measured in minutes and
@@ -65,7 +70,7 @@ slow-timeout = { period = "120s", terminate-after = 16 }
 # It follows the narrower compiler rules above so those keep their test groups.
 [[profile.default.overrides]]
 filter = 'binary(compiler)'
-slow-timeout = { period = "120s", terminate-after = 16 }
+slow-timeout = { period = "120s", terminate-after = 4 }
 
 # The MLIR backend proves the same parity corpus as the LLVM one, but where that
 # work is split across four sharded jobs this is a single test pinned to one
@@ -80,9 +85,7 @@ slow-timeout = { period = "120s", terminate-after = 32 }
 
 # Each forced tier test re-plans the whole corpus twice per program to select the
 # ones whose lowering actually moves, then builds and diffs every one it selects,
-# and the group below pins the oracles to one thread. Measured at 502s, 508s, and
-# 569s per forced test on an M-series laptop; a runner is several times slower,
-# which put one of them a few percent over the shared cap. Fusion parity
+# and the group below pins the oracles to one thread. Fusion parity
 # discovers its cases the same way, compiling the whole corpus twice (fuse off
 # and on) before it builds a single binary, so its honest runtime scales with the
 # corpus identically. Same rule as every other entry here: the timeout catches a
@@ -90,52 +93,57 @@ slow-timeout = { period = "120s", terminate-after = 32 }
 [[profile.default.overrides]]
 filter = 'binary(native) & test(/^(tier_parity|tier_cross|tier_handler_parity|partial_handler_fuzz|typed_fuzz|fuse_parity)::/)'
 test-group = 'native-oracles'
-slow-timeout = { period = "120s", terminate-after = 32 }
+slow-timeout = { period = "120s", terminate-after = 24 }
 
 [[profile.default.overrides]]
 filter = 'binary(native)'
 test-group = 'native-oracles'
-slow-timeout = { period = "120s", terminate-after = 16 }
+slow-timeout = { period = "120s", terminate-after = 12 }
 
 [[profile.default.overrides]]
 filter = 'binary(snapshots)'
 test-group = 'snapshot-goldens'
-slow-timeout = { period = "120s", terminate-after = 16 }
+slow-timeout = { period = "120s", terminate-after = 10 }
 
 # Several of this binary's modules drive the whole compiler over a corpus: the
 # receipt lane encodes every corpus file with the authority parser and re-encodes
 # it with the Prism-implemented one, and the bootstrap lanes compile the
-# compiler's own sources. That is minutes of honest work in the debug profile, and
-# the receipt lane crossed the shared default the first time the rest of the suite
-# competed for the machine while it ran. Same rule as every other entry here: the
+# compiler's own sources. That is about a minute of honest work, more when the rest
+# of the suite competes for the machine. Same rule as every other entry here: the
 # timeout catches a hang, it does not bound honest work.
 [[profile.default.overrides]]
 filter = 'binary(tooling)'
-slow-timeout = { period = "120s", terminate-after = 16 }
+slow-timeout = { period = "120s", terminate-after = 6 }
+
+# Start the two serial groups alongside the compiler tests. Otherwise the
+# compiler binary occupies every worker before either group gets a turn.
+[[profile.ci.overrides]]
+filter = 'binary(native) | binary(snapshots)'
+priority = 1
 
 [[profile.ci.overrides]]
 filter = 'binary(differential) & test(/^gate::/)'
 test-group = 'corpus-compilers'
-slow-timeout = { period = "120s", terminate-after = 64 }
+slow-timeout = { period = "120s", terminate-after = 23 }
 
 [[profile.ci.overrides]]
 filter = 'binary(differential) & test(/^tier_gate::/)'
 test-group = 'corpus-compilers'
-slow-timeout = { period = "120s", terminate-after = 64 }
+slow-timeout = { period = "120s", terminate-after = 21 }
 
 [[profile.ci.overrides]]
 filter = 'binary(differential) & test(/^typed_spine::/)'
 test-group = 'corpus-compilers'
-slow-timeout = { period = "120s", terminate-after = 32 }
+slow-timeout = { period = "120s", terminate-after = 30 }
 
 [[profile.ci.overrides]]
 filter = 'binary(compiler) & test(core_lint_clean_on_corpus)'
 test-group = 'corpus-compilers'
-slow-timeout = { period = "120s", terminate-after = 16 }
+slow-timeout = { period = "120s", terminate-after = 4 }
 
 [[profile.ci.overrides]]
 filter = 'binary(compiler)'
-slow-timeout = { period = "120s", terminate-after = 16 }
+slow-timeout = { period = "120s", terminate-after = 4 }
 
 [[profile.ci.overrides]]
 filter = 'binary(native) & test(mlir_matches_interpreter)'
@@ -145,18 +153,18 @@ slow-timeout = { period = "120s", terminate-after = 32 }
 [[profile.ci.overrides]]
 filter = 'binary(native) & test(/^(tier_parity|tier_cross|tier_handler_parity|partial_handler_fuzz|typed_fuzz|fuse_parity)::/)'
 test-group = 'native-oracles'
-slow-timeout = { period = "120s", terminate-after = 32 }
+slow-timeout = { period = "120s", terminate-after = 24 }
 
 [[profile.ci.overrides]]
 filter = 'binary(native)'
 test-group = 'native-oracles'
-slow-timeout = { period = "120s", terminate-after = 16 }
+slow-timeout = { period = "120s", terminate-after = 12 }
 
 [[profile.ci.overrides]]
 filter = 'binary(snapshots)'
 test-group = 'snapshot-goldens'
-slow-timeout = { period = "120s", terminate-after = 16 }
+slow-timeout = { period = "120s", terminate-after = 10 }
 
 [[profile.ci.overrides]]
 filter = 'binary(tooling)'
-slow-timeout = { period = "120s", terminate-after = 16 }
+slow-timeout = { period = "120s", terminate-after = 6 }

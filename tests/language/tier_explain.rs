@@ -3,6 +3,8 @@
 
 use prism::{dump, with_prelude, DumpPhase, EffectStrategy};
 
+use crate::support::{assert_success, prism};
+
 fn explain(src: &str) -> String {
     dump(DumpPhase::TierExplain, &with_prelude(src)).expect("tier-explain")
 }
@@ -143,7 +145,7 @@ fn chains_name_the_path_and_the_edge_that_costs() {
 // the same lines (the CLI adds a final newline).
 #[test]
 fn tier_explain_is_stable_across_processes() {
-    let out = std::process::Command::new(env!("CARGO_BIN_EXE_prism"))
+    let out = prism()
         .args([
             "dump",
             "tier-explain",
@@ -151,11 +153,7 @@ fn tier_explain_is_stable_across_processes() {
         ])
         .output()
         .expect("spawn prism");
-    assert!(
-        out.status.success(),
-        "{}",
-        String::from_utf8_lossy(&out.stderr)
-    );
+    assert_success(&out);
     assert_eq!(
         String::from_utf8_lossy(&out.stdout).trim_end(),
         explain(LOCAL_SRC).trim_end()

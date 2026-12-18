@@ -7,9 +7,7 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::{self, Command};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::process::Command;
 
 use serde_json::Value;
 
@@ -21,31 +19,9 @@ use prism::lineage::{
 use prism::resolve::SourceBundleIdentity;
 use prism::{Config, Root};
 
+use crate::support::{assert_success, copy_dir, prism, TempDir, PRISM};
+
 const TRIVIAL_SOURCE: &str = "fn main() = ()\n";
-
-struct TempDir {
-    path: PathBuf,
-}
-
-impl TempDir {
-    fn new(tag: &str) -> Self {
-        static COUNTER: AtomicU64 = AtomicU64::new(0);
-        let n = COUNTER.fetch_add(1, Ordering::Relaxed);
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_or(0, |d| d.as_nanos());
-        let mut path = std::env::temp_dir();
-        path.push(format!("prism-lineage-{tag}-{}-{nanos}-{n}", process::id()));
-        fs::create_dir_all(&path).unwrap();
-        Self { path }
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.path);
-    }
-}
 
 fn fixture(name: &str) -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -54,39 +30,17 @@ fn fixture(name: &str) -> PathBuf {
         .join(name)
 }
 
-fn copy_dir(src: &Path, dst: &Path) {
-    fs::create_dir_all(dst).unwrap();
-    for entry in fs::read_dir(src).unwrap() {
-        let entry = entry.unwrap();
-        let from = entry.path();
-        let to = dst.join(entry.file_name());
-        if entry.file_type().unwrap().is_dir() {
-            copy_dir(&from, &to);
-        } else {
-            fs::copy(&from, &to).unwrap();
-        }
-    }
-}
-
 fn build(project: &Path) -> Value {
-    let prism = env!("CARGO_BIN_EXE_prism");
+    let prism = PRISM;
     let output = Command::new(prism)
         .arg("build")
         .arg(project)
         .env_remove("PRISM_STORE")
         .output()
         .expect("runs prism build");
-    assert!(
-        output.status.success(),
-        "stderr:\n{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
+    assert_success(&output);
     let text = fs::read_to_string(project.join("target").join("lineage.plineage")).unwrap();
     serde_json::from_str(&text).unwrap()
-}
-
-const fn prism_bin() -> &'static str {
-    env!("CARGO_BIN_EXE_prism")
 }
 
 // The id of the single node of `kind` in a serialized graph.
@@ -103,8 +57,8 @@ fn node_id(graph: &Value, kind: &str) -> String {
 
 #[test]
 fn project_build_writes_stable_graph_and_source_changes_move_source_root() {
-    let tmp = TempDir::new("project");
-    let project = tmp.path.join("lineage");
+    let tmp = TempDir::new("lineage", "project");
+    let project = tmp.join("lineage");
     copy_dir(&fixture("lineage"), &project);
 
     let first = build(&project);
@@ -114,33 +68,33 @@ fn project_build_writes_stable_graph_and_source_changes_move_source_root() {
     assert_eq!(first["variant"].as_str(), Some("build"));
 
     let artifact = project.join("target").join("lineage");
-    let json = Command::new(prism_bin())
+    let json = prism()
         .arg("lineage")
         .arg("show")
         .arg(&artifact)
         .arg("--json")
         .output()
         .expect("runs prism lineage show --json");
-    assert!(json.status.success());
+    assert_success(&json);
     let read_back: Value = serde_json::from_slice(&json.stdout).unwrap();
     assert_eq!(
         read_back, first,
         "`lineage show --json` must echo the sidecar graph"
     );
 
-    let human = Command::new(prism_bin())
+    let human = prism()
         .arg("lineage")
         .arg("show")
         .arg(&artifact)
         .output()
         .expect("runs prism lineage show");
-    assert!(human.status.success());
+    assert_success(&human);
     assert!(
         String::from_utf8_lossy(&human.stdout).contains("why: artifact exists because"),
         "human lineage should explain why the artifact exists"
     );
 
-    let verified = Command::new(prism_bin())
+    let verified = prism()
         .arg("lineage")
         .arg("verify")
         .arg(&artifact)
@@ -172,43 +126,43 @@ fn project_build_writes_stable_graph_and_source_changes_move_source_root() {
 
 #[test]
 fn changed_artifact_byte_fails_verification_and_names_the_artifact() {
-    let tmp = TempDir::new("verify");
-    let artifact = tmp.path.join("artifact");
+    let tmp = TempDir::new("lineage", "verify");
+    let artifact = tmp.join("artifact");
     fs::write(&artifact, b"artifact bytes").unwrap();
 
     let lineage = sample_lineage("std", "pkg", &artifact);
     let sidecar = write_sidecar(&artifact, &lineage).unwrap();
     let graph = read_lineage(&sidecar).unwrap();
     assert_eq!(
-        verify(&graph, tmp.path.as_path()).unwrap().checked,
+        verify(&graph, tmp.path()).unwrap().checked,
         1,
         "the recorded artifact must verify before tampering"
     );
 
     fs::write(&artifact, b"artifact bytez").unwrap();
-    let err = verify(&graph, tmp.path.as_path()).unwrap_err().to_string();
+    let err = verify(&graph, tmp.path()).unwrap_err().to_string();
     assert!(err.contains("artifact"), "error names the artifact: {err}");
     assert!(err.contains("changed"), "error reports a mismatch: {err}");
 }
 
 #[test]
 fn missing_artifact_is_a_distinct_verification_error() {
-    let tmp = TempDir::new("missing");
-    let artifact = tmp.path.join("artifact");
+    let tmp = TempDir::new("lineage", "missing");
+    let artifact = tmp.join("artifact");
     fs::write(&artifact, b"present at record time").unwrap();
     let lineage = sample_lineage("std", "pkg", &artifact);
     let sidecar = write_sidecar(&artifact, &lineage).unwrap();
     let graph = read_lineage(&sidecar).unwrap();
 
     fs::remove_file(&artifact).unwrap();
-    let err = verify(&graph, tmp.path.as_path()).unwrap_err().to_string();
+    let err = verify(&graph, tmp.path()).unwrap_err().to_string();
     assert!(err.contains("missing"), "missing file is distinct: {err}");
 }
 
 #[test]
 fn artifact_verification_preserves_recorded_subdirectories() {
-    let tmp = TempDir::new("artifact-subdir");
-    fs::write(tmp.path.join("out"), b"artifact bytes").unwrap();
+    let tmp = TempDir::new("lineage", "artifact-subdir");
+    fs::write(tmp.join("out"), b"artifact bytes").unwrap();
     let digest = blake3::hash(b"artifact bytes").to_hex().to_string();
     let graph = LineageGraph {
         format: LINEAGE_GRAPH_FORMAT,
@@ -226,21 +180,21 @@ fn artifact_verification_preserves_recorded_subdirectories() {
         edges: Vec::new(),
     };
 
-    let err = verify(&graph, tmp.path.as_path()).unwrap_err().to_string();
+    let err = verify(&graph, tmp.path()).unwrap_err().to_string();
     assert!(
         err.contains("missing"),
         "must not verify by basename: {err}"
     );
 
-    fs::create_dir_all(tmp.path.join("a")).unwrap();
-    fs::write(tmp.path.join("a").join("out"), b"artifact bytes").unwrap();
-    assert_eq!(verify(&graph, tmp.path.as_path()).unwrap().checked, 1);
+    fs::create_dir_all(tmp.join("a")).unwrap();
+    fs::write(tmp.join("a").join("out"), b"artifact bytes").unwrap();
+    assert_eq!(verify(&graph, tmp.path()).unwrap().checked, 1);
 }
 
 #[test]
 fn build_lineage_projection_keeps_its_embedded_format() {
-    let tmp = TempDir::new("adapter");
-    let artifact = tmp.path.join("artifact");
+    let tmp = TempDir::new("lineage", "adapter");
+    let artifact = tmp.join("artifact");
     fs::write(&artifact, b"adapter bytes").unwrap();
     let lineage = sample_lineage("std", "pkg", &artifact);
 
@@ -255,8 +209,8 @@ fn build_lineage_projection_keeps_its_embedded_format() {
 
 #[test]
 fn graph_serialization_is_byte_deterministic() {
-    let tmp = TempDir::new("determinism");
-    let artifact = tmp.path.join("artifact");
+    let tmp = TempDir::new("lineage", "determinism");
+    let artifact = tmp.join("artifact");
     fs::write(&artifact, b"deterministic bytes").unwrap();
     let lineage = sample_lineage("std", "pkg", &artifact);
 
@@ -267,8 +221,8 @@ fn graph_serialization_is_byte_deterministic() {
 
 #[test]
 fn std_and_package_roots_are_explicit_graph_nodes() {
-    let tmp = TempDir::new("roots");
-    let artifact = tmp.path.join("artifact");
+    let tmp = TempDir::new("lineage", "roots");
+    let artifact = tmp.join("artifact");
     fs::write(&artifact, b"artifact").unwrap();
 
     let graph_a =

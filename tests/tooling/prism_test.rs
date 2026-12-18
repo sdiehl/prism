@@ -10,7 +10,6 @@
 use prism::DumpPhase;
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 use prism::cli::test::TestOptions;
 use prism::testing::{
@@ -19,6 +18,8 @@ use prism::testing::{
     Failure, TestStatus,
 };
 use prism::Config;
+
+use crate::support::{copy_dir, prism};
 
 fn project() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/projects/prism_test_basic")
@@ -736,19 +737,6 @@ fn copy_project_to_temp(prefix: &str) -> PathBuf {
     dst
 }
 
-fn copy_dir(src: &Path, dst: &Path) {
-    std::fs::create_dir_all(dst).unwrap();
-    for entry in std::fs::read_dir(src).unwrap() {
-        let entry = entry.unwrap();
-        let target = dst.join(entry.file_name());
-        if entry.file_type().unwrap().is_dir() {
-            copy_dir(&entry.path(), &target);
-        } else {
-            std::fs::copy(entry.path(), &target).unwrap();
-        }
-    }
-}
-
 // A two-package project: an `app` binary with its own test, depending on a path
 // `dep` package that also declares a test. Only the app's test must be discovered.
 fn tempdir_project_with_dependency() -> PathBuf {
@@ -950,7 +938,7 @@ fn junit_report_projects_the_results() {
 }
 
 fn property_cli(flags: &[&str]) -> String {
-    let output = Command::new(env!("CARGO_BIN_EXE_prism"))
+    let output = prism()
         .arg("test")
         .arg(case("shrinking.pr"))
         .args(flags)

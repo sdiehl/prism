@@ -1,8 +1,7 @@
-// Interned identifiers. Names are a bounded set, so the first time a string is
-// interned it is leaked to `&'static str` and recorded; thereafter a `Sym` is a
-// `Copy` id with O(1) equality and hashing. `as_str`/`Display`/`Debug` resolve
-// back to the name. Ordering is by intern id (first-seen order), so callers that
-// need name order must sort on `as_str` (see effect-op id assignment).
+// Interned spellings live for the lifetime of the process. Identity and hashing
+// use the intern ID. Ordered collections compare spelling first, so changing
+// the order of earlier requests cannot reorder distinct names. Equal-spelling
+// fresh binders remain distinct identities and require lexical numbering on wire.
 
 use std::collections::HashMap;
 use std::fmt;
@@ -138,6 +137,20 @@ impl<'de> Deserialize<'de> for Sym {
 }
 
 impl Sym {
+    /// Number of process-lifetime identities, including fresh binders.
+    ///
+    /// # Panics
+    /// Panics if the interner lock is poisoned.
+    #[must_use]
+    pub fn interned_count() -> usize {
+        arena()
+            .table
+            .lock()
+            .expect("sym arena poisoned")
+            .names
+            .len()
+    }
+
     /// Intern a string, returning its `Sym`.
     ///
     /// # Panics
@@ -217,7 +230,9 @@ impl PartialOrd for Sym {
 
 impl Ord for Sym {
     fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        self.id.cmp(&other.id)
+        self.name
+            .cmp(other.name)
+            .then_with(|| self.id.cmp(&other.id))
     }
 }
 

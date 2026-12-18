@@ -10,11 +10,11 @@
 // specialization is caught by the `sort_prim` assertion on the lowered core.
 
 use prism::DumpPhase;
-use std::path::Path;
-use std::process::Command;
-use std::{env, fs};
 
-use crate::support::require_cc;
+use std::env;
+use std::process::Command;
+
+use crate::support::{cleanup_bin, require_cc};
 
 // Each case: a label naming the kind under test and a `main` that prints the
 // sorted list. The literals are chosen so the tag actually matters.
@@ -73,7 +73,7 @@ fn check(label: &str, full: &str) -> Result<(), String> {
     let out = Command::new(&bin)
         .output()
         .map_err(|e| format!("{label}: spawn failed: {e}"))?;
-    cleanup(&bin);
+    cleanup_bin(&bin);
     let got = String::from_utf8_lossy(&out.stdout);
     if got != want {
         return Err(format!(
@@ -83,11 +83,4 @@ fn check(label: &str, full: &str) -> Result<(), String> {
         ));
     }
     Ok(())
-}
-
-fn cleanup(bin: &Path) {
-    for ext in ["bc", "ll"] {
-        let _ = fs::remove_file(bin.with_extension(ext));
-    }
-    let _ = fs::remove_file(bin);
 }

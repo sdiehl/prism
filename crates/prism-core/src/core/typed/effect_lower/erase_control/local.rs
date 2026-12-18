@@ -1,0 +1,431 @@
+//! Scalar replacement after var erasure's multishot check. Each private
+//! cell becomes a succession of values. Loops pass them as separate arguments
+//! and execute the remainder on exit, avoiding a heap-allocated result tuple.
+use std::collections::BTreeSet;
+
+use super::{
+    as_var, bind, binder_value, contains_control_signal, core_type_has_active_var, free_comp_vars,
+    if_then, on_core_stack, peel_loop_spine, unit_value_typed, value_return, CompSig, ControlFresh,
+    CoreFnSig, CoreType, EffRow, Eraser, Sym, Type, TypeEnv, TypedBinder, TypedComp, TypedCompKind,
+    TypedCoreFn, TypedValue,
+};
+use crate::core::typed::traverse::Rewrite;
+
+const SLOT: &str = "local";
+const DRIVER: &str = "local_loop";
+
+type Spine = Vec<(TypedComp, TypedBinder)>;
+
+fn rebuild(locals: &Locals, spine: Spine, mut tail: TypedComp) -> Option<TypedComp> {
+    for (head, binder) in spine.into_iter().rev() {
+        tail = bind(head, binder, tail);
+    }
+    locals.closed(&tail).then_some(tail)
+}
+
+#[derive(Clone)]
+struct Locals(Vec<(Sym, TypedBinder)>);
+
+impl Rewrite for Locals {
+    type Ctx = ();
+
+    // A closure could observe later writes. Keep captures intact so the
+    // residual free-variable check rejects them.
+    fn value(&mut self, value: &TypedValue, (): &()) -> TypedValue {
+        value.clone()
+    }
+
+    fn comp(&mut self, c: &TypedComp, (): &()) -> TypedComp {
+        match c.kind() {
+            TypedCompKind::RefGet(v) => self
+                .index(v)
+                .map_or_else(|| c.clone(), |i| value_return(binder_value(&self.0[i].1))),
+            TypedCompKind::Lam(..) | TypedCompKind::Handle { .. } | TypedCompKind::Mask(..) => {
+                c.clone()
+            }
+            _ => self.descend_comp(c, &()),
+        }
+    }
+}
+
+impl Locals {
+    fn index(&self, v: &TypedValue) -> Option<usize> {
+        let name = as_var(v)?;
+        self.0.iter().position(|(cell, _)| *cell == name)
+    }
+
+    fn closed(&self, c: &TypedComp) -> bool {
+        let free = free_comp_vars(c);
+        self.0.iter().all(|(cell, _)| !free.contains(cell))
+    }
+
+    // A conditional store joins on the new value of one local. An arm
+    // returning Unit without a store keeps its incoming value. Any hidden
+    // writes in the prefix or arms remain visible to the closure check.
+    fn update(&mut self, mut c: &TypedComp) -> Option<(usize, TypedComp)> {
+        let mut spine = Vec::new();
+        while let TypedCompKind::Bind(head, binder, rest) = c.kind() {
+            spine.push((head, binder));
+            c = rest;
+        }
+        let (i, out) = match c.kind() {
+            TypedCompKind::RefSet(cell, value) => (self.index(cell)?, value_return(value.clone())),
+            TypedCompKind::If(cond, yes, no) => {
+                let left = on_core_stack(|| self.update(yes));
+                let right = on_core_stack(|| self.update(no));
+                let i = left.as_ref().or(right.as_ref())?.0;
+                let arm = |result, original: &TypedComp| match result {
+                    Some((j, value)) if i == j => Some(value),
+                    None if original.sig().result() == &CoreType::Source(Type::Unit) => {
+                        let kept = value_return(binder_value(&self.0[i].1));
+                        let TypedCompKind::Return(_) = original.kind() else {
+                            return None;
+                        };
+                        Some(kept)
+                    }
+                    _ => None,
+                };
+                (i, if_then(cond.clone(), arm(left, yes)?, arm(right, no)?))
+            }
+            _ => return None,
+        };
+        let mut out = out;
+        for (head, binder) in spine.into_iter().rev() {
+            out = bind(self.comp(head, &()), binder.clone(), out);
+        }
+        Some((i, out))
+    }
+
+    fn assign(&mut self, i: usize, value: TypedComp, fresh: &mut ControlFresh, spine: &mut Spine) {
+        let slot = &mut self.0[i].1;
+        *slot = fresh.binder(SLOT, slot.ty().clone());
+        spine.push((value, slot.clone()));
+    }
+}
+
+// A nested loop can introduce extra locals. Its exit passes only the
+// enclosing driver's prefix, in the same order in which it was declared.
+struct Driver {
+    name: Sym,
+    captures: Vec<TypedBinder>,
+    slots: usize,
+    sig: CompSig,
+}
+
+impl Driver {
+    fn invoke(&self, locals: &Locals) -> TypedComp {
+        let args = self
+            .captures
+            .iter()
+            .chain(locals.0.iter().take(self.slots).map(|(_, slot)| slot))
+            .map(binder_value)
+            .collect();
+        TypedComp::new(
+            self.sig.clone(),
+            TypedCompKind::Call {
+                callee: self.name,
+                instantiation: Vec::new(),
+                args,
+            },
+        )
+    }
+
+    fn finish(
+        self,
+        locals: &Locals,
+        body: TypedComp,
+        fresh: &mut ControlFresh,
+        width: usize,
+    ) -> TypedCoreFn {
+        let mut params = self.captures;
+        params.extend(locals.0.iter().map(|(_, slot)| slot.clone()));
+        params.resize_with(width, || fresh.binder(SLOT, CoreType::Source(Type::Unit)));
+        let signature = CoreFnSig::new(
+            Vec::new(),
+            params.iter().map(|p| p.ty().clone()).collect(),
+            self.sig,
+        );
+        TypedCoreFn::new(self.name, params, body, signature, 0)
+    }
+}
+
+// A mutual tail call is guaranteed to reuse the native frame only at
+// equal arity. Pad the private group with Unit, including its entry calls.
+struct Frame {
+    names: BTreeSet<Sym>,
+    width: usize,
+}
+
+impl Rewrite for Frame {
+    type Ctx = ();
+    fn comp(&mut self, c: &TypedComp, (): &()) -> TypedComp {
+        if let TypedCompKind::Call {
+            callee,
+            instantiation,
+            args,
+        } = c.kind()
+        {
+            if self.names.contains(callee) {
+                let mut args = args.clone();
+                args.resize_with(self.width, unit_value_typed);
+                return TypedComp::new(
+                    c.sig().clone(),
+                    TypedCompKind::Call {
+                        callee: *callee,
+                        instantiation: instantiation.clone(),
+                        args,
+                    },
+                );
+            }
+        }
+        self.descend_comp(c, &())
+    }
+}
+
+// Accumulate every generated function privately. If even the outermost
+// capture check fails, no helper or fresh name escapes this attempt.
+struct Promotion<'a, 'b> {
+    owner: &'a Eraser<'b>,
+    fresh: ControlFresh,
+    generated: Vec<(Driver, Locals, TypedComp)>,
+}
+
+impl Promotion<'_, '_> {
+    fn driver(
+        &mut self,
+        locals: &Locals,
+        env: &TypeEnv,
+        body: &TypedComp,
+        extra: &[&TypedComp],
+    ) -> Option<Driver> {
+        if core_type_has_active_var(body.sig().result())
+            || body.sig().effects() != &EffRow::Empty
+            || locals
+                .0
+                .iter()
+                .any(|(_, slot)| core_type_has_active_var(slot.ty()))
+        {
+            return None;
+        }
+        let mut captures = free_comp_vars(body);
+        for term in extra {
+            captures.extend(free_comp_vars(term));
+        }
+        for (cell, slot) in &locals.0 {
+            captures.remove(cell);
+            captures.remove(&slot.name());
+        }
+        let captures = self.owner.driver_params(captures, env)?;
+        if captures
+            .iter()
+            .any(|p| matches!(p.ty(), CoreType::Ref(_)) || core_type_has_active_var(p.ty()))
+        {
+            return None;
+        }
+        Some(Driver {
+            name: self
+                .fresh
+                .binder(DRIVER, body.sig().result().clone())
+                .name(),
+            captures,
+            slots: locals.0.len(),
+            sig: body.sig().clone(),
+        })
+    }
+
+    fn loop_call(
+        &mut self,
+        locals: &mut Locals,
+        env: &TypeEnv,
+        cond: &TypedComp,
+        update: &TypedComp,
+        exit: TypedComp,
+    ) -> Option<TypedComp> {
+        if cond.sig().effects() != &EffRow::Empty
+            || update.sig().effects() != &EffRow::Empty
+            || cond.sig().result() != &CoreType::Source(Type::Bool)
+        {
+            return None;
+        }
+        let test = locals.comp(cond, &());
+        let driver = self.driver(locals, env, &exit, &[&test, update])?;
+        let flag = self.fresh.binder("b", CoreType::Source(Type::Bool));
+        let again = self.sequence(locals.clone(), env, update, Some(&driver))?;
+        let code = bind(
+            test,
+            flag.clone(),
+            if_then(binder_value(&flag), again, exit),
+        );
+        if !locals.closed(&code) {
+            return None;
+        }
+        let start = driver.invoke(locals);
+        self.generated.push((driver, locals.clone(), code));
+        Some(start)
+    }
+
+    fn sequence(
+        &mut self,
+        locals: Locals,
+        env: &TypeEnv,
+        c: &TypedComp,
+        target: Option<&Driver>,
+    ) -> Option<TypedComp> {
+        on_core_stack(|| self.sequence_inner(locals, env.clone(), c, target))
+    }
+
+    fn sequence_inner(
+        &mut self,
+        mut locals: Locals,
+        mut env: TypeEnv,
+        mut c: &TypedComp,
+        target: Option<&Driver>,
+    ) -> Option<TypedComp> {
+        let mut spine = Vec::new();
+        while let TypedCompKind::Bind(head, binder, rest) = c.kind() {
+            if target.is_some_and(|d| d.captures.iter().any(|p| p.name() == binder.name())) {
+                return None;
+            }
+            if let TypedCompKind::RefNew(initial) = head.kind() {
+                let slot = self.fresh.binder(SLOT, initial.ty().clone());
+                spine.push((value_return(initial.clone()), slot.clone()));
+                locals.0.push((binder.name(), slot));
+                c = rest;
+                continue;
+            }
+            // A tail-position inner loop exits directly to its parent's
+            // back edge. A sequenced one needs the rest of this iteration.
+            if let Some(parent) = target {
+                if let Some((Some(test), step, None)) = peel_loop_spine(c) {
+                    let exit = parent.invoke(&locals);
+                    let start = self.loop_call(&mut locals, &env, &test, &step, exit)?;
+                    return rebuild(&locals, spine, start);
+                }
+            }
+            if let Some((Some(test), step, None)) = peel_loop_spine(head) {
+                if free_comp_vars(rest).contains(&binder.name()) {
+                    return None;
+                }
+                let exit = self.sequence(locals.clone(), &env, rest, target)?;
+                let start = self.loop_call(&mut locals, &env, &test, &step, exit)?;
+                return rebuild(&locals, spine, start);
+            }
+            let first =
+                if let Some((i, value)) = locals.update(head).filter(|(_, v)| locals.closed(v)) {
+                    locals.assign(i, value, &mut self.fresh, &mut spine);
+                    value_return(unit_value_typed())
+                } else {
+                    let read = locals.comp(head, &());
+                    if !locals.closed(&read) {
+                        // A branch writing several cells cannot join on one
+                        // value. Pass its outgoing state to a shared continuation
+                        // so the rest is evaluated once and never duplicated.
+                        if head.sig().result() != &CoreType::Source(Type::Unit)
+                            || free_comp_vars(rest).contains(&binder.name())
+                            || !ends_in_if(head)
+                        {
+                            return None;
+                        }
+                        let exit = self.sequence(locals.clone(), &env, rest, target)?;
+                        let join = self.driver(&locals, &env, &exit, &[])?;
+                        let branches = self.sequence(locals.clone(), &env, head, Some(&join))?;
+                        let out = rebuild(&locals, spine, branches)?;
+                        self.generated.push((join, locals, exit));
+                        return Some(out);
+                    }
+                    read
+                };
+            env.insert(binder.name(), binder.ty().clone());
+            spine.push((first, binder.clone()));
+            c = rest;
+        }
+        let tail = match (target, c.kind()) {
+            (None, _) => locals.comp(c, &()),
+            (Some(_), TypedCompKind::If(cond, yes, no)) => {
+                let left = self.sequence(locals.clone(), &env, yes, target)?;
+                let right = self.sequence(locals.clone(), &env, no, target)?;
+                if_then(cond.clone(), left, right)
+            }
+            (Some(d), TypedCompKind::RefSet(cell, value)) => {
+                locals.assign(
+                    locals.index(cell)?,
+                    value_return(value.clone()),
+                    &mut self.fresh,
+                    &mut spine,
+                );
+                d.invoke(&locals)
+            }
+            (Some(d), TypedCompKind::Return(_))
+                if c.sig().result() == &CoreType::Source(Type::Unit) =>
+            {
+                d.invoke(&locals)
+            }
+            _ => return None,
+        };
+        rebuild(&locals, spine, tail)
+    }
+}
+
+fn ends_in_if(mut c: &TypedComp) -> bool {
+    while let TypedCompKind::Bind(_, _, rest) = c.kind() {
+        c = rest;
+    }
+    matches!(c.kind(), TypedCompKind::If(..))
+}
+
+impl Eraser<'_> {
+    pub(super) fn promote(
+        &mut self,
+        initial: &TypedValue,
+        cell: Sym,
+        body: &TypedComp,
+        env: &TypeEnv,
+    ) -> Option<TypedComp> {
+        if body.sig().effects() != &EffRow::Empty
+            || self.has_foreign_effect(body)
+            || contains_control_signal(body)
+        {
+            return None;
+        }
+        let mut attempt = Promotion {
+            owner: self,
+            fresh: ControlFresh(self.fresh.0.clone()),
+            generated: Vec::new(),
+        };
+        let slot = attempt.fresh.binder(SLOT, initial.ty().clone());
+        let locals = Locals(vec![(cell, slot.clone())]);
+        let result = attempt.sequence(locals, env, body, None)?;
+        let Promotion {
+            mut fresh,
+            generated,
+            ..
+        } = attempt;
+        let width = generated
+            .iter()
+            .map(|(d, _, _)| d.captures.len() + d.slots)
+            .max()
+            .unwrap_or_default();
+        let mut frame = Frame {
+            names: generated
+                .iter()
+                .filter(|(d, _, _)| d.captures.len() + d.slots < width)
+                .map(|(d, _, _)| d.name)
+                .collect(),
+            width,
+        };
+        let mut pad = |body| {
+            if frame.names.is_empty() {
+                body
+            } else {
+                frame.comp(&body, &())
+            }
+        };
+        let result = pad(result);
+        for (driver, state, code) in generated {
+            self.generated
+                .push(driver.finish(&state, pad(code), &mut fresh, width));
+        }
+        self.fresh = fresh;
+        Some(bind(value_return(initial.clone()), slot, result))
+    }
+}

@@ -14,16 +14,17 @@
 // variant; the covers test below fails if a new malformed lex fixture is added
 // without a gate entry.
 
+use crate::fixtures::{fixture_dir, read, syntax_verdict, SYNTAX_DIR};
 use prism::DumpPhase;
 use std::env;
 use std::fs;
-use std::path::{Path, PathBuf};
 
-use prism::{default_roots, interpret_io_on_with_args, with_prelude, Config};
 use serde_json::Value;
 
-const FIXTURE_DIR: &str = "tests/fixtures/syntax";
+use crate::scratch::write_golden;
+
 const HARNESS: &str = "consumers/diag_check.pr";
+
 const ACCEPT: &str = "PRISM_ACCEPT_SYNTAX_FIXTURES";
 const PHASE: DumpPhase = DumpPhase::SyntaxDiagnostics;
 const SCHEMA: &str = "prism-syntax-diagnostics-v1";
@@ -50,14 +51,6 @@ const NEG_PARSE: [(&str, &str, bool); 3] = [
     ("malformed_parse_flip", "E7100", false),
 ];
 
-fn fixture_dir() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join(FIXTURE_DIR)
-}
-
-fn read(path: &Path) -> String {
-    fs::read_to_string(path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()))
-}
-
 // The committed golden: the dump's bytes with the build stamp punched out, plus
 // one terminating newline for the end-of-file hook. The stamp is still checked
 // live below, against the dump rather than the golden.
@@ -65,18 +58,10 @@ fn golden_document(dump: &str) -> String {
     format!("{}\n", super::seam::json(dump))
 }
 
-// Write a golden atomically (temp then rename) so an interrupted acceptance never
-// leaves a truncated golden behind.
-fn write_golden(path: &Path, bytes: &str) {
-    let tmp = path.with_extension("tmp");
-    fs::write(&tmp, bytes).unwrap_or_else(|e| panic!("write {}: {e}", tmp.display()));
-    fs::rename(&tmp, path).unwrap_or_else(|e| panic!("rename to {}: {e}", path.display()));
-}
-
 // Dump one negative source, assert determinism, hold (or accept) its golden,
 // and return the single diagnostic it carries.
 fn golden_diagnostic(stem: &str, accepting: bool) -> Value {
-    let dir = fixture_dir();
+    let dir = fixture_dir(SYNTAX_DIR);
     let src = read(&dir.join(format!("{stem}.pr")));
     let out = prism::dump(PHASE, &src).unwrap_or_else(|e| panic!("{stem}: dump: {e}"));
     let again = prism::dump(PHASE, &src).unwrap_or_else(|e| panic!("{stem}: dump: {e}"));
@@ -154,34 +139,8 @@ fn parse_diag_goldens_hold() {
     }
 }
 
-// Run the differential harness over one artifact and capture its single verdict
-// line.
-fn diag_verdict(stem: &str) -> String {
-    let dir = fixture_dir();
-    let src = fs::read_to_string(dir.join(HARNESS)).expect("harness source");
-    let full = with_prelude(&src);
-    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let artifact = dir.join(format!("{stem}.{PHASE}.json"));
-    let mut sink = Vec::new();
-    let cfg = Config::from_env();
-    let args = vec![artifact.display().to_string()];
-    interpret_io_on_with_args(
-        &full,
-        &default_roots(root),
-        &mut sink,
-        &mut &b""[..],
-        &cfg,
-        args,
-    )
-    .unwrap_or_else(|e| panic!("{stem}: harness run: {e}"));
-    String::from_utf8(sink)
-        .expect("utf8 harness output")
-        .trim()
-        .to_string()
-}
-
 fn assert_agrees(stem: &str, code: &str) {
-    let out = diag_verdict(stem);
+    let out = syntax_verdict(stem, HARNESS, PHASE);
     assert!(
         out.starts_with("ok "),
         "{stem}: Prism lexer diverged from the compiler's {code} diagnostic: {out}"
@@ -213,7 +172,7 @@ diag_gate! {
 fn diag_covers_every_malformed_fixture() {
     let mut lex_found: Vec<String> = Vec::new();
     let mut parse_found: Vec<String> = Vec::new();
-    for entry in fs::read_dir(fixture_dir()).expect("fixture dir") {
+    for entry in fs::read_dir(fixture_dir(SYNTAX_DIR)).expect("fixture dir") {
         let Ok(entry) = entry else { continue };
         let Ok(name) = entry.file_name().into_string() else {
             continue;

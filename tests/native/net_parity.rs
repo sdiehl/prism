@@ -12,11 +12,12 @@
 
 use std::path::{Path, PathBuf};
 
-use prism::error::Error;
+use prism::default_roots;
 use prism::lineage::provenance::{EventValue, OP_NET_POLL};
-use prism::{build_on, default_roots, Config};
 
-use crate::support::{check_native_parity, interpreted, require_cc, source};
+use crate::support::{
+    build_quiet, check_native_parity, interpreted, quiet_cfg, require_cc, source,
+};
 
 const WAIT_MS: i64 = 1000;
 
@@ -66,17 +67,6 @@ fn fixture(name: &str) -> PathBuf {
     Path::new("examples/fixtures/net").join(name)
 }
 
-fn quiet() -> Config {
-    let mut cfg = Config::from_env();
-    cfg.update_flags(|flags| flags.quiet = true);
-    cfg.update_flags(|flags| flags.compiler_cache = false);
-    cfg
-}
-
-fn build(src: &str, out: &Path) -> Result<(), Error> {
-    build_on(src, &default_roots(Path::new(".")), out, &quiet())
-}
-
 // Interpret the fixture, pin what it printed, then diff a native build of it
 // against that same interpreted run. The pin is what makes a change of meaning
 // visible: without it two tiers could agree on the wrong answer.
@@ -85,7 +75,7 @@ fn both_tiers(name: &str, want: &str) {
     let case = fixture(name);
     let got = interpreted(&source(&case));
     assert_eq!(got, want, "{name}: interpreted output changed");
-    if let Err(e) = check_native_parity(&case, "net", build) {
+    if let Err(e) = check_native_parity(&case, "net", build_quiet) {
         panic!("{e}");
     }
 }
@@ -152,14 +142,14 @@ fn reactor_records_one_canonical_frame_per_host_poll() {
         &default_roots(Path::new(".")),
         &mut Vec::new(),
         &mut &[][..],
-        &quiet(),
+        &quiet_cfg(),
         vec![],
     )
     .unwrap();
     let full = source(&fixture("reactor.pr"));
     let roots = default_roots(Path::new("."));
     let offline =
-        prism::replay_run_on(&full, &roots, &mut Vec::new(), &run.trace, &quiet()).unwrap();
+        prism::replay_run_on(&full, &roots, &mut Vec::new(), &run.trace, &quiet_cfg()).unwrap();
     assert_eq!(offline.events, run.events);
     assert_eq!(offline.term, run.term);
     let mut changed = run.trace.clone();
@@ -168,7 +158,7 @@ fn reactor_records_one_canonical_frame_per_host_poll() {
     let bits = "[0,1,1]";
     let start = offset + changed[offset..].find(bits).unwrap();
     changed.replace_range(start..start + bits.len(), "[1,1,1]");
-    let divergence = prism::replay_run_on(&full, &roots, &mut Vec::new(), &changed, &quiet())
+    let divergence = prism::replay_run_on(&full, &roots, &mut Vec::new(), &changed, &quiet_cfg())
         .expect_err("altered poll");
     assert!(divergence.to_string().contains("Net.poll"), "{divergence}");
     let mut polls = run.events.iter().filter(|event| event.op == OP_NET_POLL);

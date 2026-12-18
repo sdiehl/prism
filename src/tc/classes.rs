@@ -470,7 +470,7 @@ fn check_superclass_cycles(
         None
     }
     let mut color: BTreeMap<&str, u8> = BTreeMap::new();
-    // `Sym` keys order by intern id; sort on the name so the reported cycle is
+    // Specify name order at the diagnostic boundary so the reported cycle is
     // deterministic when several independent cycles exist.
     let mut starts: Vec<&str> = classes.keys().map(|s| s.as_str()).collect();
     starts.sort_unstable();
@@ -908,7 +908,7 @@ fn build_canonical(
             .at(c.span));
         }
     }
-    // Iterate in name order: `Sym` keys order by intern id, so sort on the class
+    // Sort explicitly on the class
     // name to keep the chosen diagnostic deterministic across runs.
     let mut entries: Vec<_> = inst_keys.iter().collect();
     entries.sort_by_key(|((class, key), _)| (class.as_str(), key.clone()));

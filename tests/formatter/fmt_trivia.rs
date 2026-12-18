@@ -1,5 +1,7 @@
 use indoc::indoc;
 
+use crate::support::idempotent_format as fmt;
+
 // Snapshot tests for comment and blank-line (trivia) preservation through
 // the formatter, across every offside surface that can carry it. Inputs are
 // inline rather than `.pr` fixtures so they stay out of the recursive
@@ -7,13 +9,6 @@ use indoc::indoc;
 //
 // Each case also asserts idempotence: formatting the formatter's own output
 // must reproduce it, so a snapshot can never lock in an unstable layout.
-
-fn fmt(src: &str) -> String {
-    let once = prism::format(src).expect("case must parse");
-    let twice = prism::format(&once).expect("formatted output must parse");
-    assert_eq!(once, twice, "formatter is not idempotent on this case");
-    once
-}
 
 macro_rules! trivia_case {
     ($name:ident, $src:expr) => {

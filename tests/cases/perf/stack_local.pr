@@ -1,0 +1,7 @@
+fn run(text : String, n : Int) : Int =
+  var i := 0
+  while i < n do
+    i += byte_len(text)
+  i
+
+fn main() = println(run("x", __N__))

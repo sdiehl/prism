@@ -116,39 +116,37 @@ impl<P: TypedCorePhase> Checker<'_, P> {
                 name,
                 instantiation,
             } => {
-                if let Some(local) = self.local(*name) {
+                if let Some((local, _)) = self.locals.get(name).and_then(|stack| stack.last()) {
+                    // Empty instantiation of an identical witness needs no
+                    // owned type. Still enforce capture and token restrictions.
+                    let same = instantiation.is_empty() && value.ty() == local;
+                    let token = matches!(local, CoreType::ReuseToken(_));
+                    let invalid_capture = self.captured(*name) && !self.one_boundary_word(local);
+                    let captured = invalid_capture.then(|| local.clone());
+                    let instantiated =
+                        (!same).then(|| instantiate_value_scheme(local, instantiation));
                     self.check_instantiation(instantiation);
-                    let instantiated = if instantiation.is_empty() && value.ty() == &local {
-                        Ok(local.clone())
-                    } else {
-                        instantiate_value_scheme(&local, instantiation)
-                    };
                     match instantiated {
-                        Ok(instantiated) => {
-                            self.expect_type(
-                                value.ty(),
-                                &instantiated,
-                                Site::LocalReference(*name),
-                            );
+                        Some(Ok(ty)) => {
+                            self.expect_type(value.ty(), &ty, Site::LocalReference(*name));
                         }
-                        Err(error) => {
-                            self.fail(Violation::Instantiation {
-                                subject: InstantiationSubject::Local(*name),
-                                error,
-                            });
-                        }
+                        Some(Err(error)) => self.fail(Violation::Instantiation {
+                            subject: InstantiationSubject::Local(*name),
+                            error,
+                        }),
+                        None => {}
                     }
-                    if matches!(local, CoreType::ReuseToken(_)) {
+                    if token {
                         self.fail(Violation::Reuse(ReuseFault::Escapes(*name)));
                     }
-                    if self.captured(*name) && !self.one_boundary_word(&local) {
+                    if let Some(local) = captured {
                         self.fail(Violation::CellSlotNotOneWord {
                             site: Site::LocalReference(*name),
                             ty: local,
                         });
                     }
-                } else if let Some(global) = self.globals.get(name).cloned() {
-                    if let Some(sig) = self.instantiate_fn(&global, instantiation, "global") {
+                } else if let Some(global) = self.globals.get(name).copied() {
+                    if let Some(sig) = self.instantiate_fn(global, instantiation, "global") {
                         self.expect_type(
                             value.ty(),
                             &CoreType::Function(Box::new(sig)),
@@ -481,7 +479,7 @@ impl<P: TypedCorePhase> Checker<'_, P> {
                 instantiation,
                 args,
             } => {
-                let Some(declared) = self.globals.get(callee).cloned() else {
+                let Some(declared) = self.globals.get(callee).copied() else {
                     self.fail(Violation::UnknownName {
                         kind: NameKind::Function,
                         name: *callee,
@@ -489,7 +487,7 @@ impl<P: TypedCorePhase> Checker<'_, P> {
                     self.values(args, &[], "call argument");
                     return;
                 };
-                let Some(signature) = self.instantiate_fn(&declared, instantiation, "call") else {
+                let Some(signature) = self.instantiate_fn(declared, instantiation, "call") else {
                     return;
                 };
                 self.values(args, signature.params(), "call argument");

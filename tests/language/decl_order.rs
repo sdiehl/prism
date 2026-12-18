@@ -146,35 +146,9 @@ fn caller(z) =
 // inferred monomorphically against `fs`'s single use, stripping its polymorphism
 // (`forall e. (List(() -> Unit ! {E, e})) -> ...`). Scope-aware collection keeps
 // `visit` general, identical to a control that only renames the caller.
-const SHADOW_COLLIDE: &str = "\
-effect E
-  op(Unit) : Unit
+const SHADOW_COLLIDE: &str = include_str!("../fixtures/programs/decl_order/shadow_collide.pr");
 
-fn visit(fs) =
-  match fs of
-    Nil => ()
-    Cons(f, rest) =>
-      f()
-      visit(rest)
-
-fn fs() : Unit ! {E} =
-  visit([\\() -> op(())])
-";
-
-const SHADOW_CONTROL: &str = "\
-effect E
-  op(Unit) : Unit
-
-fn visit(fs) =
-  match fs of
-    Nil => ()
-    Cons(f, rest) =>
-      f()
-      visit(rest)
-
-fn runner() : Unit ! {E} =
-  visit([\\() -> op(())])
-";
+const SHADOW_CONTROL: &str = include_str!("../fixtures/programs/decl_order/shadow_control.pr");
 
 #[test]
 fn parameter_shadowing_a_top_level_name_keeps_the_callee_general() {
@@ -194,22 +168,7 @@ fn parameter_shadowing_a_top_level_name_keeps_the_callee_general() {
 // []`). With scope-aware collection the call's full row flows out unchanged.
 #[test]
 fn scope_caller_named_after_a_concurrent_parameter_infers_its_row() {
-    let src = "\
-import Concurrent (..)
-
-effect Trace
-  note(Int) : Unit
-
-fn task(n : Int, r : Int) : Int ! {Async(Int), Trace} =
-  note(n)
-  yield()
-  r
-
-fn tasks() : Int ! {Async(Int), Trace} =
-  match scope([\\() -> task(1, 10), \\() -> task(2, 20)]) of
-    Cons(a, Cons(b, Nil)) => a + b
-    _ => 0
-";
+    let src = include_str!("../fixtures/programs/decl_order/scope_caller_named_after_parameter.pr");
     assert_eq!(
         sig(src, "tasks"),
         "() -> Int ! {Concurrent.Async(Int), Trace}"

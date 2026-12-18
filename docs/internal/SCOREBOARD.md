@@ -24,12 +24,12 @@ compaction, above it is not.
 
 | component        | Rust raw | Rust code | Prism raw | Prism code | ratio |
 | ---------------- | -------: | --------: | --------: | ---------: | ----: |
-| lexer and layout |    1,685 |     1,342 |     1,686 |      1,236 |  0.92 |
+| lexer and layout |    1,728 |     1,380 |     1,686 |      1,236 |  0.90 |
 | parser           |    2,662 |     2,000 |     7,777 |      6,687 |  3.34 |
-| surface AST      |    2,137 |     1,514 |       363 |        205 |  0.14 |
+| surface AST      |    1,967 |     1,329 |       363 |        205 |  0.15 |
 | syntax codecs    |     none |      none |     2,996 |      2,456 |   n/a |
 | lint             |     none |      none |     1,190 |        866 |   n/a |
-| checker          |   13,117 |    10,417 |     4,239 |      3,390 |  0.33 |
+| checker          |   13,131 |    10,431 |     4,454 |      3,582 |  0.34 |
 
 What each row counts:
 
@@ -62,7 +62,7 @@ What each row counts:
 ## Verdicts
 
 - **lexer and layout**, threshold control, recorded rather than judged: recorded
-  at 0.92. The Prism side was deliberately written to track the Rust side token
+  at 0.90. The Prism side was deliberately written to track the Rust side token
   for token so the two can be diffed, so what this row measures is that decision
   and not the language.
 - **parser**, threshold ratio 0.50 or lower: FAILED at 3.34. The pre-registered
@@ -82,7 +82,7 @@ What each row counts:
   tables derive. No further compiler work is pre-registered against this row; it
   stays failed rather than re-excused, and the rise is recorded rather than
   netted against the earlier fall.
-- **surface AST**, threshold not evidence for the claim: not evidence at 0.14.
+- **surface AST**, threshold not evidence for the claim: not evidence at 0.15.
   The Rust file carries derives and hand-written trait impls alongside the
   declarations and the Prism file carries declarations only, so most of the gap
   is a difference in what the two files hold. It becomes a comparison when the
@@ -97,20 +97,11 @@ What each row counts:
   house-style linter exists only in Prism, so there is no Rust side to divide
   by; the row is here so the package's growth per rule stays public. Its own
   tests are left out of the count.
-- **checker**, threshold ratio 0.50 or lower at full coverage: recorded, not
-  judged, at 0.33. The Prism side checks the subset the bootstrap workbench
-  supports, so the number says what a subset costs, not what the full checker
-  will. That subset is no longer the pure first-order one it was: this release
-  added written effect rows, parameterized effect labels, shared handler effect
-  evidence, and generalization of local types, and the Prism side nearly doubled
-  paying for them while the ratio rose from 0.24. That is the curve this row
-  exists to publish and it is moving against the claim, which is the expected
-  shape, since the cheapest part of a checker is the part written first. Both
-  counting asymmetries push the ratio up rather than down: the Prism files carry
-  their own type definitions and the artifact decoding, while the Rust side
-  counts the inference engine alone. The threshold binds when the shadow's
-  coverage reaches the whole language, and every subset number stays recorded so
-  the curve from subset to full checker is public.
+- **checker**, threshold ratio 0.50 or lower at full coverage: recorded at 0.34
+  for the supported subset. Prism infers all 38 declarations in Data.List and
+  all 24 in Data.Map. This includes a single explicit Ord assumption. General
+  instance resolution and rejection parity remain open. The Prism count includes
+  types and artifact decoding. The Rust count covers the inference engine..
 
 ## Cost
 
@@ -120,75 +111,121 @@ it, and a scoreboard printing only the flattering half of that pair is
 advertising. The size half above is computed from the tree and checked by CI.
 This half is not: it is measured by hand and carries its provenance instead.
 
-Measured 2026-08-23, all three layers in one `just lexperf` run, on an Apple M5
+Measured 2026-12-17, all three layers in one `just lexperf` run, on an Apple M5
 running macOS 26.3, release profile, the Prism side compiled to a native binary.
-The absolute rates belong to that machine; the ratio is the figure that carries
-across hosts, and `just lexperf` reprints all of it. Each class climbs a
-doubling ladder until the Prism side crosses two seconds, so a row is measured
-at whatever size that ladder reached and the `at KiB` column carries it: the two
-peak columns compare to each other within a row and to nothing across rows.
-Re-run 2026-08-25 on the shipped v0.20.0 tree (the squash commit `92392b70`, the
-same tree these numbers were transcribed from) on the same machine class: every
-row reproduced within box noise, the structured-layer ratios and the peak
-resident set everywhere unchanged, so the table is confirmed as the shipped
-tree's reading rather than an artifact of a pre-cut checkout. The
-comment-dominated class's ratio wanders by a few x between runs by construction,
-its Rust side being microsecond-fast, and the rows are left at their measured
-2026-08-23 values rather than overwritten with a noisier same-tree re-read.
+The absolute rates belong to that machine and to whatever else it was doing; the
+wall-clock ratio carries across hosts only roughly. The two instruction columns
+are billions of instructions retired by one whole run at the row's size, launch
+included, and `insn` is their ratio: that count barely moves between runs, so it
+is the figure to compare one reading with the next. `just lexperf` reprints all
+of it. Each class climbs a doubling ladder until the Prism side crosses two
+seconds, so a row is measured at whatever size that ladder reached and the `at
+KiB` column carries it: the peak and instruction columns compare to each other
+within a row and to nothing across rows.
 
-| workload | layer  | at KiB | Rust MB/s | Prism MB/s | ratio | Rust peak | Prism peak |
-| -------- | ------ | -----: | --------: | ---------: | ----: | --------: | ---------: |
-| stdlib   | raw    |   4096 |     210.6 |      7.396 |   28x |    130.8M |     164.3M |
-| example  | raw    |   4095 |     175.6 |      5.210 |   34x |    135.6M |     233.1M |
-| flat     | raw    |   4096 |     147.1 |      4.102 |   36x |    184.7M |     328.0M |
-| comments | raw    |   4096 |    1024.1 |     29.956 |   34x |     30.0M |      15.5M |
-| nesting  | raw    |   4096 |      75.7 |      3.019 |   25x |    476.7M |     871.8M |
-| interp   | raw    |   4096 |      59.0 |      1.534 |   38x |    173.3M |     307.9M |
-| corpus   | raw    |   1282 |     206.0 |      7.648 |   27x |     35.9M |      52.5M |
-| stdlib   | layout |   4096 |      62.1 |      4.264 |   15x |    214.3M |     242.7M |
-| example  | layout |   4095 |      47.0 |      2.993 |   16x |    201.3M |     355.7M |
-| flat     | layout |   4096 |      43.6 |      2.304 |   19x |    274.7M |     493.8M |
-| comments | layout |   4096 |     824.0 |     29.753 |   28x |     30.1M |      15.5M |
-| nesting  | layout |   4096 |       9.9 |      1.265 |    8x |    709.1M |    1272.4M |
-| interp   | layout |   4096 |      31.7 |      1.187 |   27x |    254.6M |     456.1M |
-| corpus   | layout |   1282 |      59.9 |      4.036 |   15x |     61.6M |      76.9M |
-| stdlib   | parse  |   4109 |      26.7 |      2.685 |   10x |    298.9M |     276.8M |
-| example  | parse  |   4102 |      19.0 |      1.848 |   10x |    323.5M |     414.3M |
-| flat     | parse  |   4096 |      15.6 |      1.359 |   11x |    577.9M |     616.8M |
-| comments | parse  |   4096 |     673.3 |     14.743 |   46x |     25.9M |      15.7M |
-| nesting  | parse  |   2048 |       3.9 |      0.535 |    7x |    359.7M |     669.1M |
-| interp   | parse  |   2048 |      12.5 |      0.798 |   16x |    254.7M |     286.5M |
-| corpus   | parse  |   1282 |      25.2 |      2.554 |   10x |     88.3M |      85.9M |
+| workload | layer  | at KiB | Rust MB/s | Prism MB/s | ratio | Rust peak | Prism peak | Rust Ginsn | Prism Ginsn |  insn |
+| -------- | ------ | -----: | --------: | ---------: | ----: | --------: | ---------: | ---------: | ----------: | ----: |
+| stdlib   | raw    |   4096 |     185.6 |     22.486 |    8x |    132.7M |     164.4M |      0.437 |       4.384 | 10.0x |
+| example  | raw    |   4095 |     150.5 |     14.005 |   11x |    135.6M |     233.2M |      0.584 |       7.307 | 12.5x |
+| flat     | raw    |   4096 |     125.7 |     12.654 |   10x |    184.8M |     328.1M |      0.803 |       8.524 | 10.6x |
+| comments | raw    |   4096 |    1010.5 |    212.724 |    5x |     30.0M |      15.5M |      0.143 |       0.529 |  3.7x |
+| nesting  | raw    |   4096 |      59.0 |      6.442 |    9x |    476.8M |     871.8M |      1.140 |      17.341 | 15.2x |
+| interp   | raw    |   4096 |      53.4 |      2.406 |   22x |    173.4M |     308.0M |      2.064 |      45.372 | 22.0x |
+| corpus   | raw    |   1408 |     190.9 |     23.984 |    8x |     38.2M |      56.5M |      0.163 |       1.534 |  9.4x |
+| stdlib   | layout |   4096 |      64.2 |     11.419 |    6x |    214.5M |     242.9M |      1.091 |       9.150 |  8.4x |
+| example  | layout |   4095 |      48.6 |      7.496 |    6x |    201.4M |     355.8M |      1.535 |      14.295 |  9.3x |
+| flat     | layout |   4096 |      42.0 |      5.773 |    7x |    274.7M |     493.9M |      2.136 |      19.053 |  8.9x |
+| comments | layout |   4096 |     804.2 |    235.857 |    3x |     30.1M |      15.6M |      0.170 |       0.529 |  3.1x |
+| nesting  | layout |   4096 |      21.3 |      2.812 |    8x |    709.2M |    1272.5M |      4.221 |      42.221 | 10.0x |
+| interp   | layout |   4096 |      31.0 |      2.009 |   15x |    254.7M |     456.3M |      3.295 |      54.787 | 16.6x |
+| corpus   | layout |   1408 |      72.8 |     11.988 |    6x |     66.2M |      82.6M |      0.375 |       3.129 |  8.3x |
+| stdlib   | parse  |   4109 |      26.9 |      5.471 |    5x |    299.0M |     278.0M |      2.832 |      19.260 |  6.8x |
+| example  | parse  |   4102 |      20.1 |      3.824 |    5x |    324.2M |     415.6M |      4.131 |      29.601 |  7.2x |
+| flat     | parse  |   4096 |      16.2 |      2.988 |    5x |    578.0M |     624.6M |      5.388 |      39.403 |  7.3x |
+| comments | parse  |   4096 |     760.6 |    168.754 |    5x |     30.8M |      16.0M |      0.179 |       0.749 |  4.2x |
+| nesting  | parse  |   2048 |       5.4 |      0.967 |    6x |    359.8M |     669.2M |      8.213 |      61.985 |  7.5x |
+| interp   | parse  |   4096 |      12.3 |      0.827 |   15x |    504.6M |     577.7M |      7.170 |      76.876 | 10.7x |
+| corpus   | parse  |   1408 |      27.2 |      5.646 |    5x |     94.8M |      92.7M |      0.958 |       6.423 |  6.7x |
 
-Every workload class the harness offers is above except `modules`, which it
-flagged on all three layers as launch dominated: most of the Prism wall clock
-was process startup, subtracted rather than measured. Its ratio would be an
-artifact of that subtraction, so it is named here instead of quoted. The
-`corpus` class is the one input that is not synthetic, being the 110 committed
-modules concatenated whole, which is why its ladder stops at the size the tree
-actually is rather than at a doubling.
+The 116 committed modules form the corpus row. Running each module in a separate
+process spent 89% of raw lexer time, 73% of layout time and 46% of parse time on
+startup. Those individual rates are omitted.
 
-Log-log slopes of time against input size came back between 0.91 and 1.07 on
-both sides, which is to say linear on both. The Prism lexer is a constant factor
-behind rather than asymptotically worse, and the size of that constant is the
-thing to keep reporting.
+Measured log-log time slopes ranged from 0.94 to 1.08, consistent with
+approximately linear growth over the sampled input sizes.
 
-Peak resident set is the other half of the cost, and it does not track
-throughput: the Prism side peaks higher on most classes and lower on the
-comment-heavy one, where it allocates less per byte of input than the token
-stream the Rust side materializes. Read it against `at KiB` and never against
-the previous reading of this table, which carried no such column: a class that
-got faster climbs further up the ladder before the two-second cut and reports a
-larger peak for that reason alone.
+On 4 MiB of standard-library input, raw lexing retired 4.384 billion
+instructions, down from 8.540 billion in the previous reading. The layout
+scanner now carries its offset, line count and line start through a conditional
+update without allocating local cells. The layout row includes lexing, and the
+parse row includes both. These timings do not measure a full compiler build.
 
-Against the readings this table replaces, the two structured layers closed most
-of the way and the raw layer barely moved. Layout went from 21x to 15x on the
-standard library and from 126x to 8x on the deeply nested class; parse went from
-13x to 10x and from 59x to 7x on the same two. The comment-heavy class is the
-one that went the other way, 40x to 46x at parse. This run measured the tree,
-not the cause: nothing here attributes the move to a particular change, and the
-earlier figures were taken on two separate days against a table that did not
-record the size each row reached.
+On 2026-12-17, `just coreprobe` captured verified Core entering the first late
+simplifier. A native Prism worker used binding tags and lexically resolved use
+IDs to select dead lets in one sweep. Rust kept the typed tree, checked the
+edits against its free-variable query and replayed them. The fixture, Data.List,
+Tc and Bootstrap agreed on 1, 6, 30 and 39 removals respectively. Verification
+succeeded and the full typed trees matched after simplification and inlining.
+
+Before reusing definitions, five release runs gave median capture, rebuild and
+verification times of 3.97, 13.13 and 45.54 ms for Bootstrap. Encoding 11,365
+bindings and 11,572 use edges took 6.9 µs and produced 57,661 bytes. Launch and
+file load took 1.29 ms. The worker allocated 47 cells (128,664 bytes) with no
+leaks in a separate one-sweep run. Verification here checks the reconstructed
+input and is not the cost of the dead-let rule itself.
+
+For each run, take the median of five 500-sweep batches per mode. Subtract the
+load-only median and divide by 500. Across runs the median native Prism sweep
+took 143 µs on Bootstrap, 34 µs on Data.List and 15 µs on Tc. Rust processing
+the same bytes took 12.1, 2.4 and 1.1 µs respectively. These are projected
+workloads, not full-pass speed ratios. The small fixture is dominated by launch
+noise.
+
+With four byte reads per word, decoding and marking uses took 88% of worker
+instructions after subtracting launch and file load. A four-second sample of
+`target/coreprobe target/coreprobe-bootstrap.bin rewrite 30000` put 804 of 3,423
+worker samples in word decoding, 655 in buffer reads and 482 in integer
+multiplication. LLVM and MLIR returned identical edit lists.
+
+For production timings, temporarily time each typed pass and its independent
+verification separately in the release compiler. Take medians of three runs of
+`PRISM_COMPILER_CACHE=0 prism dump lowered --opt-stats -O2` per input, summing
+all invocations within each run. Against `2ae9c6fc`, Bootstrap simplification
+fell from 285 to 175 ms, inlining from 98 to 72 ms, and all pass bodies from 750
+to 619 ms. Verification across those boundaries remained expensive at 733 and
+723 ms. The corresponding pass body totals fell from 579 to 522 ms on lexbench
+and 78 to 67 ms on Data.List. All three lowered dumps matched byte for byte.
+
+The packed little-endian load replaced four byte reads and three
+arbitrary-precision multiplications per use ID. On the same Bootstrap frame,
+subtracting load-only instructions from a 500-sweep rewrite batch measured with
+`/usr/bin/time -l` gave 1.886 billion instructions before and 926 million after,
+a 51% reduction. LLVM and MLIR emitted the same 39 edits with zero leaks.
+
+Repeating the five-run protocol with the packed worker and replay restricted to
+edited definitions gave Bootstrap medians of 3.49 ms for capture, 0.60 ms for
+replay and 43.70 ms for verification. The harness clones a reference tree
+outside the timed sections. The median Prism sweep took 72.5 µs on Bootstrap,
+17.3 µs on Data.List and 8.2 µs on Tc. Rust took 12.1, 2.2 and 1.0 µs
+respectively.
+
+A follow-up release profile showed repeated type cloning in substitution and
+local variable verification. Consuming substituted types and borrowing unchanged
+local witnesses reduced aggregate verification from 723 to 555 ms on Bootstrap,
+455 to 361 ms on lexbench and 172 to 161 ms on Data.List. The three lowered
+dumps stayed byte-identical.
+
+In two native worker sessions, `just bootstrap-shadow --corpus` checked 117
+files in opposite orders. Each session returned 75,074,444 bytes of tokens,
+trivia, layout and surface syntax matching Rust exactly. Peak resident sizes
+were 409 and 403 MiB. These include JSON encoding and file transport. The
+measurements do not establish lexer throughput.
+
+`just bootstrap-perf --qualify` measured 3.73–22.03× Rust instructions for raw
+tokens and 3.11–16.59× for layout across six frozen classes. The standard
+library measured 10.16× and 8.29× respectively. All twelve exceeded the 3×
+handover limit. The persistent Core worker handled five captures with 1.64 MiB
+peak RSS and a 7.64 ms launch on this host.
 
 Where the other pairs stand on cost:
 
@@ -202,25 +239,15 @@ Where the other pairs stand on cost:
   both sides, so the ratio is unmeasured rather than favorable.
 - **lint**: runs in the interpreter on every `prism lint`; no native build of
   the package has been timed against it, so the cost is unmeasured.
-- **checker**: the reproducible figure is end to end: the shipped workbench,
-  which is `just tc` on the committed bootstrap fixture with the release binary
-  hosting the interpreter, takes 2.29 s median of 20 on an Apple M5 measured
-  2026-08-23, against 1.9 s for the same fixture on 2026-08-14, the workbench
-  having grown the effect-row and local-generalization coverage named above in
-  between. Re-measured 2026-08-25 on the shipped tree with the fixture set named
-  for once and a quiet box (stdev under 0.02 s over 20 runs):
-  `tests/fixtures/bootstrap/t1.pr` alone is 2.11 s median, reproducing that
-  single-fixture 2.29 s reading, and the full committed workbench
-  `t1`+`t2`+`t3`, 556 surface nodes with every fixture at parity, is 4.68 s, the
-  difference being the fixtures checked and not a slowdown. The pair that
-  produced the 54x, 625 ms for the checker compiled to a native binary and run
-  to full parity on the fixture's exported artifacts against 11.6 ms for the
-  Rust typecheck phase on the same 270-definition universe, was measured
-  2026-08-14 on an apparatus that was never committed, with artifact decode
-  inside the Prism figure and outside the Rust one. It is carried here as
-  vintage rather than as a number this tree can re-derive, and a committed
-  driver that isolates the Rust phase and the compiled checker over one universe
-  is what would make that ratio quotable again.
+- **checker**: on 2026-12-17, a release build on Apple silicon ran the three
+  bootstrap fixtures t1, t2 and t3 followed by Data.List and Data.Map. With the
+  compiler cache off, the native checker took 26.34 s to build once and 132 to
+  219 ms per target. The interpreter took 1.76 s to prepare and 2.39 to 8.41 s
+  per target. All five JSON reports matched byte for byte. Repeat with `prism
+  bootstrap check --time-compile --json` on the same files with and without
+  `--native`. These are single runs. Native times include artifact transfer,
+  launch and decoding. Neither measurement isolates inference or establishes a
+  ratio to Rust.
 
 ## Documentation debt
 

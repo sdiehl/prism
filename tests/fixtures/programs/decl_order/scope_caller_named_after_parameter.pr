@@ -1,0 +1,14 @@
+import Concurrent (..)
+
+effect Trace
+  note(Int) : Unit
+
+fn task(n : Int, r : Int) : Int ! {Async(Int), Trace} =
+  note(n)
+  yield()
+  r
+
+fn tasks() : Int ! {Async(Int), Trace} =
+  match scope([\() -> task(1, 10), \() -> task(2, 20)]) of
+    [a, b] => a + b
+    _ => 0

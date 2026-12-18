@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.29.0 - Mulberry
+
+- Common subexpression elimination rechecks only the functions it rewrites.
+- Faster programs pass the corpus cost checks without resetting regression limits.
+- Allocation checks and `dump fbip` use the same reference-counting and reuse passes as native compilation.
+- Compiler dumps use stable names for implicit type parameters across requests.
+- `prism patch serve` exits after a complete response once the session adds one million symbol identities.
+- The optimizer skips unchanged functions during repeated simplification and inlining. On the bootstrap checker, verification time fell from 723 to 555 ms.
+- `buf_load_u32_le` reads an unsigned little-endian word at any byte offset with one bounds check.
+- Native code borrows inputs for read-only operations and avoids heap cells for eligible nested loops with multiple local variables and conditional updates.
+- `prism bootstrap check` covers Data.List and Data.Map, numbers scheme variables by first use and supports native batches with `--native`.
+- Native code skips reference counting for proven immediates and specializes integer comparisons and literal offsets.
+- All 365 parity programs retained their v0.28.0 Core hashes and store bytes. Native code changed across the corpus. We refreshed 35 pipeline snapshots and the typed-hole diagnostic for the new builtin.
+
 ## 0.28.0 - Orchid
 
 - `--verify-opt` checks supported rewrites for changes to results, string operations, callback order, recursion, effects and traps.

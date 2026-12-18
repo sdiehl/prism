@@ -1,9 +1,11 @@
 use prism::DumpPhase;
 use std::fmt::Write;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use rstest::rstest;
+
+use crate::scratch::{case_name, fixture_paths};
 
 #[rstest]
 fn allocation_certificate_accepts_expected_programs(
@@ -84,19 +86,4 @@ fn allocation_certificate_diagnostics_are_snapshotted() {
     }, {
         insta::assert_snapshot!("alloc_certificate__allocation_certificate_diagnostics", out);
     });
-}
-
-fn fixture_paths(dir: &str) -> Vec<PathBuf> {
-    fs::read_dir(dir)
-        .unwrap()
-        .map(|entry| entry.unwrap().path())
-        .filter(|path| path.extension().is_some_and(|ext| ext == "pr"))
-        .collect()
-}
-
-fn case_name(path: &Path) -> String {
-    path.file_stem()
-        .unwrap()
-        .to_string_lossy()
-        .replace('_', " ")
 }

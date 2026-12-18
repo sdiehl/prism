@@ -1,8 +1,10 @@
 use std::fs;
 use std::path::Path;
-use std::process::{self, Command};
+use std::process::{self};
 
 use serde_json::Value;
+
+use crate::support::prism;
 
 const PURE_FIXTURE: &str = "tests/fixtures/bootstrap/t1.pr";
 const ROW_FIXTURE: &str = "tests/fixtures/bootstrap/t2.pr";
@@ -10,7 +12,7 @@ const ROW_FIXTURE: &str = "tests/fixtures/bootstrap/t2.pr";
 #[test]
 fn bootstrap_batch_prepares_once_and_evaluates_each_target_fresh() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let output = Command::new(env!("CARGO_BIN_EXE_prism"))
+    let output = prism()
         .current_dir(root)
         .env("PRISM_TIME_COMPILE", "1")
         .env_remove("PRISM_TOOL_PACKAGES_ROOT")
@@ -59,7 +61,7 @@ fn target_modules_cannot_supply_the_checker_or_its_codec() {
     )
     .expect("write hostile Syntax.Codec");
 
-    let output = Command::new(env!("CARGO_BIN_EXE_prism"))
+    let output = prism()
         .current_dir(root)
         .env("PRISM_TOOL_PACKAGES_ROOT", root.join("packages"))
         .arg("bootstrap")

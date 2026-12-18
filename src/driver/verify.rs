@@ -12,11 +12,12 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::core::fbip::borrow_sigs;
+use crate::core::typed::source_ownership;
 use crate::core::{
     bounded_stack_annots, callable_requirements, check_alloc, check_bounded_stack,
-    check_callable_flow, check_linear, fip_annots, insert_rc, latent_ops, linear_annots,
-    newtype_ctors, replayable_annots, reuse, ClaimError, ClaimErrorKind, ClaimOrigin, Core,
-    TypedCore, TypedElaborated,
+    check_callable_flow, check_linear, fip_annots, latent_ops, linear_annots, newtype_ctors,
+    replayable_annots, typed_verification_error, ClaimError, ClaimErrorKind, ClaimOrigin, Core,
+    TypedCore, TypedElaborated, VerifyEnv,
 };
 use crate::error::{ErrKind, Error, TypeError};
 use crate::kw::AT;
@@ -286,6 +287,7 @@ pub(super) fn fip_check(
     checked: &Checked,
     core: &Core,
     typed: &TypedCore<TypedElaborated>,
+    env: &VerifyEnv,
 ) -> Result<(), Error> {
     let annots = fip_annots(program);
     let stack_claims = bounded_stack_annots(program);
@@ -405,7 +407,7 @@ pub(super) fn fip_check(
         &users,
     )
     .map_err(to_err)?;
-    let lowered = reuse(&insert_rc(core, &sigs));
+    let lowered = source_ownership(typed.clone(), &sigs, env).map_err(typed_verification_error)?;
     check_alloc(
         &lowered,
         &annots,

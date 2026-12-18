@@ -1,9 +1,9 @@
 # Resource-cost baselines for the differential parity corpus. One
 # `<program>\t<interpreter steps>\t<native cells allocated>` line per corpus
-# program, sorted. The golden checked by tests/parity.rs::native_matches_interpreter
-# against a loose band: a count that moves further than that fails, an increase as
-# a cost regression and a decrease as a stale baseline. Regenerate a reviewed
-# change with PRISM_ACCEPT_COST_MANIFEST=1 from a full cold run. Do not hand-edit.
+# program, sorted. Each count has an upper limit of twice the baseline plus 64.
+# Lower counts pass. General acceptance updates membership only. To replace
+# budgets, run cold and unsharded with PRISM_ACCEPT_COST_MANIFEST=1.
+# Do not hand-edit.
 examples/accum.pr	2146	0
 examples/ad.pr	507	33
 examples/arena.pr	491	2

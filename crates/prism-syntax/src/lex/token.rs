@@ -343,7 +343,10 @@ fn parse_float(lex: &mut Lexer<'_, Token>) -> Result<f64, LexFail> {
               only reads the lexer"
 )]
 fn parse_int(lex: &mut Lexer<'_, Token>) -> Result<IntLit, LexFail> {
-    let s = lex.slice();
+    integer_payload(lex.slice(), lex.span().start)
+}
+
+fn integer_payload(s: &str, start: usize) -> Result<IntLit, LexFail> {
     let (digits, suffix) = match (s.strip_suffix("i64"), s.strip_suffix("u64")) {
         (Some(d), _) => (d, Suffix::I64),
         (None, Some(d)) => (d, Suffix::U64),
@@ -351,7 +354,7 @@ fn parse_int(lex: &mut Lexer<'_, Token>) -> Result<IntLit, LexFail> {
     };
     if let Some(off) = bad_separator(digits) {
         return Err(LexFail::NumberSep {
-            offset: lex.span().start + off,
+            offset: start + off,
         });
     }
     // The regex guarantees `digits` is a non-empty run of digits and separators.
@@ -723,6 +726,30 @@ macro_rules! fixed_token_table {
         }
 
         impl Token {
+            /// Decode the post-layout vocabulary. Refuse noncanonical payloads,
+            /// including values on punctuation and missing literal values.
+            #[must_use]
+            pub fn from_wire(kind: &str, value: Option<&str>) -> Option<Self> {
+                let token = match kind {
+                    $(kw::$spelling => Self::$variant,)*
+                    "ident" => Self::Ident(value?.into()),
+                    "uid" => Self::UIdent(value?.into()),
+                    "qual" => Self::QualName(value?.into()),
+                    "int" => Self::Int(integer_payload(value?, 0).ok()?),
+                    "float" => Self::Float(value?.parse().ok()?),
+                    "char" => Self::CharLit(value?.chars().next()?),
+                    "str" => Self::StringLit(value?.into()),
+                    "istart" => Self::InterpStart(value?.into()),
+                    "imid" => Self::InterpMid(value?.into()),
+                    "iend" => Self::InterpEnd(value?.into()),
+                    "v{" => Self::VOpen,
+                    "v}" => Self::VClose,
+                    "v;" => Self::VSemi,
+                    _ => return None,
+                };
+                (token.wire_value().as_deref() == value).then_some(token)
+            }
+
             /// Whether `name` is the spelling of a fixed token that reads as a
             /// word — a keyword — and so cannot be used as a name.
             ///
@@ -1151,6 +1178,22 @@ mod tests {
             (Token::VHead, "vhead"),
             (Token::Comment(String::new()), "comment"),
         ]
+    }
+
+    #[test]
+    fn layout_wire_round_trip() {
+        for (token, kind) in fixed_tokens().into_iter().chain(special_wire_names()) {
+            let decoded = Token::from_wire(kind, token.wire_value().as_deref());
+            if matches!(token, Token::Comment(_) | Token::VHead) {
+                assert_eq!(decoded, None);
+            } else {
+                assert_eq!(decoded, Some(token));
+            }
+        }
+        assert_eq!(Token::from_wire("int", Some("001")), None);
+        assert_eq!(Token::from_wire("char", Some("ab")), None);
+        assert_eq!(Token::from_wire("v;", Some("x")), None);
+        assert_eq!(Token::from_wire("ident", None), None);
     }
 
     // Every token kind has a nonempty wire name, fixed tokens reuse their exact

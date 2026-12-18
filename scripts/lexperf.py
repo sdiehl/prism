@@ -75,6 +75,10 @@ SIZES = [8 * KIB << i for i in range(10)]
 MAXRSS_RE = re.compile(r"^\s*(\d+)\s+maximum resident set size", re.M)
 # GNU `/usr/bin/time -v` spells the same number in kilobytes.
 MAXRSS_GNU_RE = re.compile(r"Maximum resident set size \(kbytes\):\s*(\d+)")
+# `/usr/bin/time -l` also reports the instructions the process retired. Unlike
+# the wall clock, that count barely moves with whatever else the machine is
+# doing, so it is the figure to compare across runs on a shared box.
+INSTRUCTIONS_RE = re.compile(r"^\s*(\d+)\s+instructions retired", re.M)
 # A fit needs enough points to mean anything.
 MIN_FIT_POINTS = 3
 # An externally timed run counts only once it is this many times its own process
@@ -356,17 +360,23 @@ def classes(layer, corpus=None):
     ]
 
 
-def peak_rss(cmd):
-    """Peak RSS in bytes for one run of `cmd`, or None if unmeasurable."""
-    timer = shutil.which("gtime") or shutil.which("time", path="/usr/bin")
-    if timer is None:
-        return None
-    for flag, pattern, scale in (("-l", MAXRSS_RE, 1), ("-v", MAXRSS_GNU_RE, 1024)):
-        r = run([timer, flag] + cmd)
-        m = pattern.search(r.stderr)
-        if m:
-            return int(m.group(1)) * scale
-    return None
+def process_cost(cmd):
+    """`(peak RSS bytes, instructions retired)` for one run of `cmd`.
+
+    Either is None where the platform's `time` does not report it; only the
+    BSD spelling carries an instruction count.
+    """
+    timers = [shutil.which("time", path="/usr/bin"), shutil.which("gtime")]
+    for timer in filter(None, timers):
+        for flag, pattern, scale in (("-l", MAXRSS_RE, 1),
+                                     ("-v", MAXRSS_GNU_RE, 1024)):
+            r = run([timer, flag] + cmd)
+            m = pattern.search(r.stderr)
+            if m:
+                insns = INSTRUCTIONS_RE.search(r.stderr)
+                return (int(m.group(1)) * scale,
+                        int(insns.group(1)) if insns else None)
+    return None, None
 
 
 def measure(driver, paths, layer, reps):
@@ -512,7 +522,7 @@ class Bench:
             row["note"] = self.floor_note()
         if widest_path is not None:
             for side in ("rust", "prism"):
-                row[f"{side}_rss"] = peak_rss(
+                row[f"{side}_rss"], row[f"{side}_instructions"] = process_cost(
                     [str(self.drivers[side]), str(widest_path), layer])
         return row
 
@@ -590,7 +600,7 @@ class Bench:
             here[side] = (secs, tokens)
             row["samples"].setdefault(size, {})[side] = samples
             solid = solid and ok
-            row[f"{side}_rss"] = peak_rss(
+            row[f"{side}_rss"], row[f"{side}_instructions"] = process_cost(
                 [str(self.drivers[side]), str(path), layer])
         if here["rust"][1] != here["prism"][1]:
             row["note"] = (f"count mismatch: rust={here['rust'][1]} "
@@ -610,7 +620,8 @@ class Bench:
 def report(rows, budget):
     head = (f"{'class':<9} {'layer':<7} {'at KiB':>7} {'rust MB/s':>10} "
             f"{'prism MB/s':>11} {'ratio':>8} {'rust n':>7} {'prism n':>8} "
-            f"{'rust RSS':>9} {'prism RSS':>10}")
+            f"{'rust RSS':>9} {'prism RSS':>10} {'rust Ginsn':>10} "
+            f"{'prism Ginsn':>11} {'insn':>6}")
     print(head)
     print("-" * len(head))
     for r in rows:
@@ -631,6 +642,10 @@ def report(rows, budget):
         for side in ("rust", "prism"):
             v = r.get(f"{side}_rss")
             rss[side] = f"{v / 1e6:>8.1f}M" if v else f"{'-':>9}"
+        counts = {side: r.get(f"{side}_instructions") for side in ("rust", "prism")}
+        insn = {s: f"{v / 1e9:.3f}" if v else "-" for s, v in counts.items()}
+        insn_ratio = (f"{counts['prism'] / counts['rust']:.1f}x"
+                      if all(counts.values()) else "-")
         # A row whose wall clock was mostly process startup has already been
         # declared an artifact of the subtraction, so it does not also get to
         # print the artifact as a throughput: a near-zero denominator renders as
@@ -643,13 +658,17 @@ def report(rows, budget):
         else:
             rates = f"{'-':>10} {'-':>11} {'-':>8}"
         print(f"{r['class']:<9} {r['layer']:<7} {widest // KIB:>7} {rates} "
-              f"{cell['rust']} {cell['prism']:>8} {rss['rust']} {rss['prism']:>10}")
+              f"{cell['rust']} {cell['prism']:>8} {rss['rust']} {rss['prism']:>10} "
+              f"{insn['rust']:>10} {insn['prism']:>11} {insn_ratio:>6}")
         for kind in ("note", "caveat"):
             if r[kind]:
                 print(f"{'':>9} {'':>7} {kind}: {r[kind]}")
     print()
     print("`rust n`/`prism n` are log-log slopes of time against bytes; "
           "1.0 is linear, 2.0 quadratic.")
+    print("`Ginsn` is billions of instructions retired by one whole run at "
+          "`at KiB`, launch included, and `insn` their ratio; it is the "
+          "figure that survives a busy machine.")
     print(f"Each class climbs an 8 KiB doubling ladder until the Prism side "
           f"passes {budget:.1f}s, so `at KiB` differs by row.")
 

@@ -25,7 +25,7 @@ use std::sync::mpsc::{self, Receiver};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use crate::support::TempDir;
+use crate::support::{prism, TempDir};
 
 const FIXTURE: &str = "examples/fixtures/net/teleport_tcp.pr";
 
@@ -59,18 +59,12 @@ struct Done {
 
 impl Kid {
     fn spawn(program: &Path, args: &[&str]) -> Self {
-        Self::launch(
-            Command::new(env!("CARGO_BIN_EXE_prism"))
-                .arg("run")
-                .arg(program)
-                .arg("--")
-                .args(args),
-        )
+        Self::launch(prism().arg("run").arg(program).arg("--").args(args))
     }
 
     fn recording(program: &Path, args: &[&str], trace: &Path) -> Self {
         Self::launch(
-            Command::new(env!("CARGO_BIN_EXE_prism"))
+            prism()
                 .arg("run")
                 .arg(program)
                 .arg("--record")
@@ -81,13 +75,7 @@ impl Kid {
     }
 
     fn offline(program: &Path, trace: &Path) -> Done {
-        Self::launch(
-            Command::new(env!("CARGO_BIN_EXE_prism"))
-                .args(["exec", "replay"])
-                .arg(program)
-                .arg(trace),
-        )
-        .finish()
+        Self::launch(prism().args(["exec", "replay"]).arg(program).arg(trace)).finish()
     }
 
     fn launch(command: &mut Command) -> Self {

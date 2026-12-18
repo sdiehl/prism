@@ -41,7 +41,6 @@ ACCEPT_KNOBS = (
     "PRISM_ACCEPT_CURSOR_FIXTURES",
     "PRISM_ACCEPT_TEST_FIXTURES",
     "PRISM_ACCEPT_HIR_FIXTURES",
-    "PRISM_ACCEPT_COST_MANIFEST",
     "PRISM_ACCEPT_OPTIMIZER_BASELINE",
 )
 
@@ -115,6 +114,8 @@ def golden_test_pass(env: dict[str, str]) -> int:
     pass_env["INSTA_UPDATE"] = "always"
     for knob in ACCEPT_KNOBS:
         pass_env[knob] = "1"
+    # Refresh membership without loosening budgets or churning rows on wins.
+    pass_env["PRISM_ACCEPT_COST_MANIFEST"] = "membership"
     selectors = [item for target in GOLDEN_TARGETS for item in ("--test", target)]
     # --no-fail-fast so one genuine failure cannot leave later families stale
     # while the task looks done; with INSTA_UPDATE=always a non-zero status is

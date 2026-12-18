@@ -20,7 +20,9 @@ use std::path::Path;
 use std::process::Command;
 use std::{env, fs};
 
-use crate::support::{stat_build_counters, ALLOCATED_BYTES_SUFFIX, ALLOCATED_SUFFIX, ALLOC_STATS};
+use crate::support::{
+    require_cc, stat_build_counters, ALLOCATED_BYTES_SUFFIX, ALLOCATED_SUFFIX, ALLOC_STATS,
+};
 
 const PERF_FLAT_VAR_WHILE: &str = include_str!("../cases/perf/flat_var_while.pr");
 const PERF_FLAT_VAR_FOR: &str = include_str!("../cases/perf/flat_var_for.pr");
@@ -29,6 +31,8 @@ const PERF_PULL_SEQUENCE_MODULE: &str = include_str!("../cases/perf/pull_sequenc
 const PERF_EACH_UPDATE_REUSE: &str = include_str!("../cases/perf/each_update_reuse.pr");
 const PERF_STACK_TAIL_RECURSION: &str = include_str!("../cases/perf/stack_tail_recursion.pr");
 const PERF_STACK_VAR_WHILE: &str = include_str!("../cases/perf/stack_var_while.pr");
+const PERF_NESTED_LOCAL: &str = include_str!("../cases/perf/nested_local.pr");
+const PERF_STACK_LOCAL: &str = include_str!("../cases/perf/stack_local.pr");
 const PERF_STACK_VAR_FOR: &str = include_str!("../cases/perf/stack_var_for.pr");
 const PERF_STACK_CONTINUE_WHILE: &str = include_str!("../cases/perf/stack_continue_while.pr");
 const PERF_STACK_BREAK_WHILE: &str = include_str!("../cases/perf/stack_break_while.pr");
@@ -116,10 +120,6 @@ fn state_result_pairs_do_not_allocate_per_iteration() {
     );
 }
 
-fn cc() -> String {
-    env::var("PRISM_CC").unwrap_or_else(|_| "clang".into())
-}
-
 fn instantiate(template: &str, replacements: &[(&str, String)]) -> String {
     replacements
         .iter()
@@ -134,24 +134,6 @@ fn perf_src(template: &str, replacements: &[(&str, String)]) -> String {
 
 fn perf_src_n(template: &str, n: i64) -> String {
     perf_src(template, &[(N_PLACEHOLDER, n.to_string())])
-}
-
-fn have(tool: &str) -> bool {
-    Command::new(tool)
-        .arg("--version")
-        .output()
-        .is_ok_and(|o| o.status.success())
-}
-
-// Assert a C compiler is reachable, panicking with an actionable message if not.
-// A performance ratchet that never builds natively passes vacuously, so its
-// absence fails the test loudly.
-fn require_cc() {
-    assert!(
-        have(&cc()),
-        r"C compiler `{}` not found (set PRISM_CC). The native perf gate requires it; install clang or LLVM so the ratchets actually build.",
-        cc()
-    );
 }
 
 // Build `case` natively, run it with `stat_env=1`, and return the integer the
@@ -822,6 +804,24 @@ fn alloc_bytes_o2(template: &str, tag: &str, n: i64) -> i64 {
     .unwrap_or_else(|e| panic!("{e}"))
 }
 
+// A bignum can never equal a tagged integer. Sending this comparison to
+// the general comparator boxes the literal once per iteration. Temporary
+// bignums count towards allocated bytes even when the cell count stays flat.
+const MIXED_INT_EQUALITY: &str = "
+fn scan(n : Int, x : Int) : Int =
+  if n == 0 || x == 32 then n else scan(n - 1, x)
+
+fn main() = println(scan(__N__, 4611686018427387904))
+";
+
+#[test]
+fn equality_with_a_small_literal_never_boxes_it_per_iteration() {
+    require_cc();
+    let short = alloc_bytes_o2(MIXED_INT_EQUALITY, "mixed_int_short", 10);
+    let long = alloc_bytes_o2(MIXED_INT_EQUALITY, "mixed_int_long", 1000);
+    assert_eq!(short, long, "integer equality allocated per iteration");
+}
+
 // Slicing a string is a window onto it, not a copy: the result holds a reference
 // to the parent and reads through it, so a slice costs the same on three bytes as
 // on three megabytes. The probe takes 200 long windows onto one N-byte string, so
@@ -1026,6 +1026,20 @@ fn fbip_reuse_fires_at_runtime() {
     );
 }
 
+#[test]
+fn promoted_loop_allocates_no_cells() {
+    require_cc();
+    for (name, template) in [
+        ("local_scalar", PERF_STACK_LOCAL),
+        ("local_pair", PERF_STACK_VAR_WHILE),
+        ("local_nested", PERF_NESTED_LOCAL),
+    ] {
+        let full = perf_src_n(template, 1_000);
+        let cells = stat_src_o2(&full, name, ALLOC_STATS, ALLOCATED_SUFFIX).unwrap();
+        assert_eq!(cells, 0, "{name}");
+    }
+}
+
 // Build `full` and run it under a constrained native stack (`stack_kb`). Returns
 // Ok only if it exits successfully; a constant-stack program passes a tight
 // limit, an O(n)-stack one (a loop reified into the free monad, whose resumption
@@ -1077,6 +1091,8 @@ fn loops_run_in_constant_stack() {
     let cases: &[(&str, &str)] = &[
         ("pure tail recursion", PERF_STACK_TAIL_RECURSION),
         ("var while-loop", PERF_STACK_VAR_WHILE),
+        ("promoted local", PERF_STACK_LOCAL),
+        ("nested promoted locals", PERF_NESTED_LOCAL),
         ("var for-loop", PERF_STACK_VAR_FOR),
     ];
     let mut fails = Vec::new();

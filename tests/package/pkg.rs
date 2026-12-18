@@ -13,9 +13,7 @@ use std::collections::BTreeSet;
 use std::fs;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::process::Stdio;
 
 use prism::core::Digest;
 use prism::core::HASH_SCHEME;
@@ -30,8 +28,10 @@ use prism::project::{hash_pin, load_project, DepSource, Dependency};
 use prism::resolve::{SourceBundleArtifactKind, SourceBundleKind, SourceBundleOrigin};
 use prism::store::coherence::is_representation_affecting;
 use prism::store::disk::Store;
-use prism::{commit_to_store, default_roots, with_custom_prelude, with_prelude, Config, DynFlags};
+use prism::{with_custom_prelude, DynFlags};
 use serde_json::Value;
+
+use crate::support::{assert_success, commit_program, copy_dir, prism, TempDir};
 
 // A multi-definition program with a deliberate dependency chain, `pkg_`-prefixed
 // to stay clear of the prelude: main -> top -> {mid, leaf}, mid -> leaf.
@@ -53,10 +53,6 @@ const STORE_PKG_TAG: &str = "v1";
 const USAGE_SUMMARY_GOLDEN: &str = "usage-summary.md";
 
 // --- temp store scaffolding ---------------------------------------------
-
-struct TempDir {
-    path: PathBuf,
-}
 
 #[test]
 fn spectra_path_dependencies_include_the_typst_package_transitively() {
@@ -89,52 +85,21 @@ fn spectra_path_dependencies_include_the_typst_package_transitively() {
 #[test]
 fn spectra_facade_checks_with_its_transitive_typst_dependency() {
     let workspace = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let output = Command::new(env!("CARGO_BIN_EXE_prism"))
+    let output = prism()
         .arg("check")
         .arg(workspace.join("examples/spectra-deck"))
         .output()
         .expect("checks Spectra example");
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-}
-
-impl TempDir {
-    fn new(tag: &str) -> Self {
-        static COUNTER: AtomicU64 = AtomicU64::new(0);
-        let n = COUNTER.fetch_add(1, Ordering::Relaxed);
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_or(0, |d| d.as_nanos());
-        let mut path = std::env::temp_dir();
-        path.push(format!(
-            "prism-pkg-{tag}-{}-{nanos}-{n}",
-            std::process::id()
-        ));
-        fs::create_dir_all(&path).unwrap();
-        Self { path }
-    }
-
-    fn root(&self) -> PathBuf {
-        self.path.join("store")
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.path);
-    }
+    assert_success(&output);
 }
 
 #[test]
 fn pkg_init_prompts_and_creates_minimal_package() {
-    let tmp = TempDir::new("init");
-    let mut child = Command::new(env!("CARGO_BIN_EXE_prism"))
+    let tmp = TempDir::new("pkg", "init");
+    let mut child = prism()
         .arg("pkg")
         .arg("init")
-        .current_dir(&tmp.path)
+        .current_dir(tmp.path())
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -150,11 +115,7 @@ fn pkg_init_prompts_and_creates_minimal_package() {
         )
         .expect("writes init answers");
     let out = child.wait_with_output().expect("waits for init");
-    assert!(
-        out.status.success(),
-        "{}",
-        String::from_utf8_lossy(&out.stderr)
-    );
+    assert_success(&out);
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(stdout.contains("package name: "), "{stdout}");
     assert!(stdout.contains("directory name: "), "{stdout}");
@@ -164,7 +125,7 @@ fn pkg_init_prompts_and_creates_minimal_package() {
     assert!(stdout.contains("license: "), "{stdout}");
     assert!(stdout.contains("created package `demo_pkg`"), "{stdout}");
 
-    let project = tmp.path.join("demo-dir");
+    let project = tmp.join("demo-dir");
     assert!(project.join("prism.toml").is_file());
     let main = project.join("src").join("main.pr");
     assert!(main.is_file());
@@ -180,50 +141,32 @@ fn pkg_init_prompts_and_creates_minimal_package() {
         "fn main() = println(\"Hello World from Prism! Taste the rainbow.\")\n"
     );
 
-    let check = Command::new(env!("CARGO_BIN_EXE_prism"))
+    let check = prism()
         .arg("check")
         .current_dir(&project)
         .output()
         .expect("runs prism check");
-    assert!(
-        check.status.success(),
-        "{}",
-        String::from_utf8_lossy(&check.stderr)
-    );
+    assert_success(&check);
 
-    let run = Command::new(env!("CARGO_BIN_EXE_prism"))
+    let run = prism()
         .arg("run")
         .arg(".")
         .current_dir(&project)
         .output()
         .expect("runs generated package");
-    assert!(
-        run.status.success(),
-        "{}",
-        String::from_utf8_lossy(&run.stderr)
-    );
+    assert_success(&run);
     assert_eq!(
         String::from_utf8_lossy(&run.stdout),
         "Hello World from Prism! Taste the rainbow.\n=> ()\n"
     );
 }
 
-fn store_cfg(root: PathBuf) -> Config {
-    let mut cfg = Config::default();
-    cfg.update_flags(|flags| flags.store = true);
-    cfg.update_flags(|flags| flags.store_path = Some(root));
-    cfg.update_flags(|flags| flags.quiet = true);
-    cfg
-}
-
 // Commit the program to a fresh store and return the store handle. The store's
 // own name index is the source of full content hashes (the `core-hash` dump
 // abbreviates to a prefix and is not a store key).
+
 fn commit(tmp: &TempDir) -> Store {
-    let cfg = store_cfg(tmp.root());
-    commit_to_store(&with_prelude(PROG), &default_roots(Path::new(".")), &cfg)
-        .expect("commit_to_store");
-    Store::open_or_create(tmp.root()).unwrap()
+    commit_program(PROG, &tmp.store_root())
 }
 
 // The full content hash a definition is keyed by in the store, read from the
@@ -244,10 +187,10 @@ fn hash(store: &Store, name: &str) -> String {
 
 #[test]
 fn resolver_closure_is_the_transitive_merkle_set() {
-    let tmp = TempDir::new("closure");
+    let tmp = TempDir::new("pkg", "closure");
     let store = commit(&tmp);
     let root = hash(&store, "pkg_top");
-    let transport = DiskTransport::open(tmp.root()).unwrap();
+    let transport = DiskTransport::open(tmp.store_root()).unwrap();
 
     let closure = resolve_closure(&transport, std::slice::from_ref(&root)).expect("resolve");
 
@@ -277,11 +220,11 @@ fn resolver_closure_is_the_transitive_merkle_set() {
 fn a_missing_hash_names_the_hash_and_the_edge_that_wanted_it() {
     // Resolve pkg_top from an empty store: its own object is the missing root, so
     // the error names it with no requesting edge.
-    let empty = TempDir::new("missing-root");
-    let source = TempDir::new("missing-src");
+    let empty = TempDir::new("pkg", "missing-root");
+    let source = TempDir::new("pkg", "missing-src");
     let src_store = commit(&source);
     let root = hash(&src_store, "pkg_top");
-    let empty_transport = DiskTransport::open(empty.root()).unwrap();
+    let empty_transport = DiskTransport::open(empty.store_root()).unwrap();
 
     let err = resolve_closure(&empty_transport, std::slice::from_ref(&root)).unwrap_err();
     match err {
@@ -295,13 +238,13 @@ fn a_missing_hash_names_the_hash_and_the_edge_that_wanted_it() {
     // Now delete a leaf object from a committed store and resolve from the top:
     // the leaf is missing and the error names the edge (a dependent) that pulled
     // it in.
-    let tmp = TempDir::new("missing-leaf");
+    let tmp = TempDir::new("pkg", "missing-leaf");
     let store = commit(&tmp);
     let top = hash(&store, "pkg_top");
     let leaf = hash(&store, "pkg_leaf");
-    delete_object(&tmp.root(), &leaf);
+    delete_object(&tmp.store_root(), &leaf);
     // Reopen so the deletion is visible.
-    let transport = DiskTransport::open(tmp.root()).unwrap();
+    let transport = DiskTransport::open(tmp.store_root()).unwrap();
 
     let err = resolve_closure(&transport, &[top]).unwrap_err();
     match err {
@@ -318,10 +261,10 @@ fn a_missing_hash_names_the_hash_and_the_edge_that_wanted_it() {
 
 #[test]
 fn why_traces_a_root_to_a_transitive_dependency() {
-    let tmp = TempDir::new("why");
+    let tmp = TempDir::new("pkg", "why");
     let store = commit(&tmp);
     let root = hash(&store, "pkg_top");
-    let transport = DiskTransport::open(tmp.root()).unwrap();
+    let transport = DiskTransport::open(tmp.store_root()).unwrap();
     let closure = resolve_closure(&transport, std::slice::from_ref(&root)).expect("resolve");
 
     let leaf = hash(&store, "pkg_leaf");
@@ -416,16 +359,16 @@ fn foreign_std_lock_scheme_is_an_error() {
 
 #[test]
 fn stale_std_pin_loads_source_bundle_from_store() {
-    let tmp = TempDir::new("std-source");
+    let tmp = TempDir::new("pkg", "std-source");
     let module_src = "pub fn answer() : Int = 42\n";
     let bundle = encode_source_bundle([("StoreOnly", module_src)]);
     let root = Digest::of_bytes(blake3::hash(&bundle).as_bytes());
-    let store = Store::open_or_create(tmp.root()).unwrap();
+    let store = Store::open_or_create(tmp.store_root()).unwrap();
     store.put(&root, &bundle).unwrap();
 
     let mut lock = Lock::default();
     lock.pin_std(root);
-    let std_root = prism::pkg::stdlib_source_root(&lock, &tmp.root()).unwrap();
+    let std_root = prism::pkg::stdlib_source_root(&lock, &tmp.store_root()).unwrap();
     let roots = prism::project_roots_with_std(Path::new("/no/project/src"), &[], std_root);
     let src = with_custom_prelude("", "import StoreOnly (answer)\nfn main() = answer()\n");
 
@@ -435,15 +378,15 @@ fn stale_std_pin_loads_source_bundle_from_store() {
 
 #[test]
 fn stale_std_pin_rejects_corrupt_store_bytes() {
-    let tmp = TempDir::new("std-source-corrupt");
+    let tmp = TempDir::new("pkg", "std-source-corrupt");
     let bundle = encode_source_bundle([("StoreOnly", "pub fn answer() : Int = 42\n")]);
     let root = Digest::of_bytes(blake3::hash(&bundle).as_bytes());
-    let store = Store::open_or_create(tmp.root()).unwrap();
+    let store = Store::open_or_create(tmp.store_root()).unwrap();
     store.put(&root, b"corrupt source bundle").unwrap();
 
     let mut lock = Lock::default();
     lock.pin_std(root.clone());
-    let err = prism::pkg::stdlib_source_root(&lock, &tmp.root())
+    let err = prism::pkg::stdlib_source_root(&lock, &tmp.store_root())
         .unwrap_err()
         .to_string();
 
@@ -453,8 +396,8 @@ fn stale_std_pin_rejects_corrupt_store_bytes() {
 
 #[test]
 fn project_check_uses_locked_std_source_bundle() {
-    let tmp = TempDir::new("std-project");
-    let project = tmp.path.join("project");
+    let tmp = TempDir::new("pkg", "std-project");
+    let project = tmp.join("project");
     fs::create_dir_all(project.join("src")).unwrap();
     fs::write(
         project.join("prism.toml"),
@@ -481,23 +424,19 @@ entry = "src/main.pr"
     let module_src = "pub fn answer() : Int = 42\n";
     let bundle = encode_source_bundle([("StoreOnly", module_src)]);
     let root = Digest::of_bytes(blake3::hash(&bundle).as_bytes());
-    let store = Store::open_or_create(tmp.root()).unwrap();
+    let store = Store::open_or_create(tmp.store_root()).unwrap();
     store.put(&root, &bundle).unwrap();
     let mut lock = Lock::default();
     lock.pin_std(root);
     fs::write(project.join("prism.lock"), lock.render().unwrap()).unwrap();
 
-    let out = Command::new(env!("CARGO_BIN_EXE_prism"))
+    let out = prism()
         .arg("check")
         .arg(&project)
-        .env("PRISM_STORE_PATH", tmp.root())
+        .env("PRISM_STORE_PATH", tmp.store_root())
         .output()
         .expect("runs prism check");
-    assert!(
-        out.status.success(),
-        "{}",
-        String::from_utf8_lossy(&out.stderr)
-    );
+    assert_success(&out);
     assert!(
         out.stdout.is_empty(),
         "successful `prism check` should be quiet, stdout:\n{}",
@@ -561,25 +500,11 @@ fn project_fixture(name: &str) -> PathBuf {
         .join(name)
 }
 
-fn copy_dir(src: &Path, dst: &Path) {
-    fs::create_dir_all(dst).unwrap();
-    for entry in fs::read_dir(src).unwrap() {
-        let entry = entry.unwrap();
-        let from = entry.path();
-        let to = dst.join(entry.file_name());
-        if from.is_dir() {
-            copy_dir(&from, &to);
-        } else {
-            fs::copy(&from, &to).unwrap();
-        }
-    }
-}
-
 #[test]
 fn run_uses_hash_pinned_package_source_bundle() {
-    let tmp = TempDir::new("hash-package");
-    let project = tmp.path.join("app");
-    let root = store_package_bundle(&tmp.root(), STORE_PKG_NAME, STORE_PKG_SOURCE);
+    let tmp = TempDir::new("pkg", "hash-package");
+    let project = tmp.join("app");
+    let root = store_package_bundle(&tmp.store_root(), STORE_PKG_NAME, STORE_PKG_SOURCE);
     write_package_project(&project, &format!("{:?}", hash_pin(&root)));
 
     let mut lock = Lock::default();
@@ -591,24 +516,20 @@ fn run_uses_hash_pinned_package_source_bundle() {
     });
     fs::write(project.join("prism.lock"), lock.render().unwrap()).unwrap();
 
-    let out = Command::new(env!("CARGO_BIN_EXE_prism"))
+    let out = prism()
         .arg("run")
         .arg(&project)
-        .env("PRISM_STORE_PATH", tmp.root())
+        .env("PRISM_STORE_PATH", tmp.store_root())
         .output()
         .expect("runs prism run");
-    assert!(
-        out.status.success(),
-        "{}",
-        String::from_utf8_lossy(&out.stderr)
-    );
+    assert_success(&out);
     assert!(String::from_utf8_lossy(&out.stdout).contains("42"));
 }
 
 #[test]
 fn package_source_roots_carry_bundle_identity() {
-    let tmp = TempDir::new("package-root-identity");
-    let root = store_package_bundle(&tmp.root(), STORE_PKG_NAME, STORE_PKG_SOURCE);
+    let tmp = TempDir::new("pkg", "package-root-identity");
+    let root = store_package_bundle(&tmp.store_root(), STORE_PKG_NAME, STORE_PKG_SOURCE);
     let dependencies = vec![Dependency {
         name: STORE_PKG_NAME.to_string(),
         source: DepSource::Hash(root.clone()),
@@ -621,8 +542,13 @@ fn package_source_roots_carry_bundle_identity() {
         source: dependencies[0].source.clone(),
     });
 
-    let roots =
-        package_source_roots(&lock, &dependencies, &tmp.root(), &DynFlags::default()).unwrap();
+    let roots = package_source_roots(
+        &lock,
+        &dependencies,
+        &tmp.store_root(),
+        &DynFlags::default(),
+    )
+    .unwrap();
     let identity = roots[0].source_bundle_identity().unwrap();
     assert_eq!(identity.root.as_str(), root);
     assert_eq!(identity.scheme, HASH_SCHEME);
@@ -636,8 +562,8 @@ fn package_source_roots_carry_bundle_identity() {
 
 #[test]
 fn git_package_source_roots_carry_origin_identity() {
-    let tmp = TempDir::new("git-package-root-identity");
-    let root = store_package_bundle(&tmp.root(), STORE_PKG_NAME, STORE_PKG_SOURCE);
+    let tmp = TempDir::new("pkg", "git-package-root-identity");
+    let root = store_package_bundle(&tmp.store_root(), STORE_PKG_NAME, STORE_PKG_SOURCE);
     let dependencies = vec![Dependency {
         name: STORE_PKG_NAME.to_string(),
         source: DepSource::Git {
@@ -652,7 +578,7 @@ fn git_package_source_roots_carry_origin_identity() {
         hash: Digest::parse(root.clone()).unwrap(),
         source: dependencies[0].source.clone(),
     });
-    let transport = DiskTransport::open(tmp.root()).unwrap();
+    let transport = DiskTransport::open(tmp.store_root()).unwrap();
     let body = serialize_index(&[IndexRow {
         origin: STORE_PKG_ORIGIN.to_string(),
         name: STORE_PKG_NAME.to_string(),
@@ -669,7 +595,7 @@ fn git_package_source_roots_carry_origin_identity() {
         ..DynFlags::default()
     };
 
-    let roots = package_source_roots(&lock, &dependencies, &tmp.root(), &flags).unwrap();
+    let roots = package_source_roots(&lock, &dependencies, &tmp.store_root(), &flags).unwrap();
     let identity = roots[0].source_bundle_identity().unwrap();
     assert_eq!(identity.root.as_str(), root);
     assert_eq!(identity.scheme, HASH_SCHEME);
@@ -684,9 +610,9 @@ fn git_package_source_roots_carry_origin_identity() {
 
 #[test]
 fn git_package_requires_an_authenticated_index_pointer() {
-    let tmp = TempDir::new("git-package");
-    let project = tmp.path.join("app");
-    let root = store_package_bundle(&tmp.root(), STORE_PKG_NAME, STORE_PKG_SOURCE);
+    let tmp = TempDir::new("pkg", "git-package");
+    let project = tmp.join("app");
+    let root = store_package_bundle(&tmp.store_root(), STORE_PKG_NAME, STORE_PKG_SOURCE);
     write_package_project(
         &project,
         &format!("{{ git = \"{STORE_PKG_ORIGIN}\", version = \"{STORE_PKG_TAG}\" }}"),
@@ -705,16 +631,16 @@ fn git_package_requires_an_authenticated_index_pointer() {
     });
     fs::write(project.join("prism.lock"), lock.render().unwrap()).unwrap();
 
-    let missing_index = Command::new(env!("CARGO_BIN_EXE_prism"))
+    let missing_index = prism()
         .arg("check")
         .arg(&project)
-        .env("PRISM_STORE_PATH", tmp.root())
+        .env("PRISM_STORE_PATH", tmp.store_root())
         .output()
         .expect("runs prism check");
     assert!(!missing_index.status.success());
     assert!(String::from_utf8_lossy(&missing_index.stderr).contains("signed package index"));
 
-    let transport = DiskTransport::open(tmp.root()).unwrap();
+    let transport = DiskTransport::open(tmp.store_root()).unwrap();
     let wrong_origin = serialize_index(&[IndexRow {
         origin: STORE_PKG_OTHER_ORIGIN.to_string(),
         name: STORE_PKG_NAME.to_string(),
@@ -730,10 +656,10 @@ fn git_package_requires_an_authenticated_index_pointer() {
         })
         .unwrap();
 
-    let wrong_dev_index = Command::new(env!("CARGO_BIN_EXE_prism"))
+    let wrong_dev_index = prism()
         .arg("run")
         .arg(&project)
-        .env("PRISM_STORE_PATH", tmp.root())
+        .env("PRISM_STORE_PATH", tmp.store_root())
         .env("PRISM_SIGN_MODE", "unsigned")
         .output()
         .expect("runs prism run");
@@ -756,25 +682,21 @@ fn git_package_requires_an_authenticated_index_pointer() {
         .publish_index(&SignedArtifact { body, sig: None })
         .unwrap();
 
-    let trusted_dev_index = Command::new(env!("CARGO_BIN_EXE_prism"))
+    let trusted_dev_index = prism()
         .arg("run")
         .arg(&project)
-        .env("PRISM_STORE_PATH", tmp.root())
+        .env("PRISM_STORE_PATH", tmp.store_root())
         .env("PRISM_SIGN_MODE", "unsigned")
         .output()
         .expect("runs prism run");
-    assert!(
-        trusted_dev_index.status.success(),
-        "{}",
-        String::from_utf8_lossy(&trusted_dev_index.stderr)
-    );
+    assert_success(&trusted_dev_index);
     assert!(String::from_utf8_lossy(&trusted_dev_index.stdout).contains("42"));
 }
 
 #[test]
 fn package_resolution_rejects_foreign_lock_scheme() {
-    let tmp = TempDir::new("foreign-lock-scheme");
-    let root = store_package_bundle(&tmp.root(), STORE_PKG_NAME, STORE_PKG_SOURCE);
+    let tmp = TempDir::new("pkg", "foreign-lock-scheme");
+    let root = store_package_bundle(&tmp.store_root(), STORE_PKG_NAME, STORE_PKG_SOURCE);
     let dependencies = vec![Dependency {
         name: STORE_PKG_NAME.to_string(),
         source: DepSource::Hash(root.clone()),
@@ -787,17 +709,22 @@ fn package_resolution_rejects_foreign_lock_scheme() {
         source: dependencies[0].source.clone(),
     });
 
-    let err = package_source_roots(&lock, &dependencies, &tmp.root(), &DynFlags::default())
-        .unwrap_err()
-        .to_string();
+    let err = package_source_roots(
+        &lock,
+        &dependencies,
+        &tmp.store_root(),
+        &DynFlags::default(),
+    )
+    .unwrap_err()
+    .to_string();
     assert!(err.contains(&format!("dependency `{STORE_PKG_NAME}`")));
     assert!(err.contains("future-scheme"));
 }
 
 #[test]
 fn why_rejects_foreign_lock_scheme_before_using_hashes() {
-    let tmp = TempDir::new("why-foreign-lock-scheme");
-    let project = tmp.path.join("app");
+    let tmp = TempDir::new("pkg", "why-foreign-lock-scheme");
+    let project = tmp.join("app");
     fs::create_dir_all(project.join("src")).unwrap();
     fs::write(
         project.join("prism.toml"),
@@ -820,7 +747,7 @@ entry = "src/main.pr"
     )
     .unwrap();
 
-    let out = Command::new(env!("CARGO_BIN_EXE_prism"))
+    let out = prism()
         .arg("pkg")
         .arg("why")
         .arg(STORE_PKG_NAME)
@@ -838,8 +765,8 @@ entry = "src/main.pr"
 
 #[test]
 fn signed_index_resolution_rejects_foreign_scheme() {
-    let tmp = TempDir::new("foreign-index-scheme");
-    let transport = DiskTransport::open(tmp.root()).unwrap();
+    let tmp = TempDir::new("pkg", "foreign-index-scheme");
+    let transport = DiskTransport::open(tmp.store_root()).unwrap();
     let body = serialize_index(&[IndexRow {
         origin: STORE_PKG_ORIGIN.to_string(),
         name: STORE_PKG_NAME.to_string(),
@@ -860,7 +787,7 @@ fn signed_index_resolution_rejects_foreign_scheme() {
         STORE_PKG_ORIGIN,
         STORE_PKG_NAME,
         STORE_PKG_TAG,
-        &tmp.root(),
+        &tmp.store_root(),
         &flags,
     )
     .unwrap_err()
@@ -871,11 +798,11 @@ fn signed_index_resolution_rejects_foreign_scheme() {
 
 #[test]
 fn publish_add_and_run_git_package_end_to_end() {
-    let tmp = TempDir::new("publish-add-run");
-    let package = tmp.path.join("StorePkg.pr");
+    let tmp = TempDir::new("pkg", "publish-add-run");
+    let package = tmp.join("StorePkg.pr");
     fs::write(&package, "pub fn answer() : Int = 41\n").unwrap();
 
-    let publish = Command::new(env!("CARGO_BIN_EXE_prism"))
+    let publish = prism()
         .arg("pkg")
         .arg("publish")
         .arg(&package)
@@ -885,17 +812,13 @@ fn publish_add_and_run_git_package_end_to_end() {
         .arg("StorePkg")
         .arg("--origin")
         .arg("example.invalid/StorePkg")
-        .env("PRISM_STORE_PATH", tmp.root())
+        .env("PRISM_STORE_PATH", tmp.store_root())
         .env("PRISM_SIGN_MODE", "unsigned")
         .output()
         .expect("runs prism pkg publish");
-    assert!(
-        publish.status.success(),
-        "{}",
-        String::from_utf8_lossy(&publish.stderr)
-    );
+    assert_success(&publish);
 
-    let project = tmp.path.join("app");
+    let project = tmp.join("app");
     fs::create_dir_all(project.join("src")).unwrap();
     fs::write(
         project.join("prism.toml"),
@@ -917,45 +840,37 @@ entry = "src/main.pr"
     )
     .unwrap();
 
-    let add = Command::new(env!("CARGO_BIN_EXE_prism"))
+    let add = prism()
         .arg("pkg")
         .arg("add")
         .arg("example.invalid/StorePkg@v1")
         .current_dir(&project)
-        .env("PRISM_STORE_PATH", tmp.root())
+        .env("PRISM_STORE_PATH", tmp.store_root())
         .env("PRISM_SIGN_MODE", "unsigned")
         .output()
         .expect("runs prism pkg add");
-    assert!(
-        add.status.success(),
-        "{}",
-        String::from_utf8_lossy(&add.stderr)
-    );
+    assert_success(&add);
     let lock = fs::read_to_string(project.join("prism.lock")).unwrap();
     assert!(lock.contains("StorePkg"));
     assert!(fs::read_to_string(project.join("prism.toml"))
         .unwrap()
         .contains("example.invalid/StorePkg"));
 
-    let run = Command::new(env!("CARGO_BIN_EXE_prism"))
+    let run = prism()
         .arg("run")
         .arg(&project)
-        .env("PRISM_STORE_PATH", tmp.root())
+        .env("PRISM_STORE_PATH", tmp.store_root())
         .env("PRISM_SIGN_MODE", "unsigned")
         .output()
         .expect("runs prism run");
-    assert!(
-        run.status.success(),
-        "{}",
-        String::from_utf8_lossy(&run.stderr)
-    );
+    assert_success(&run);
     assert!(String::from_utf8_lossy(&run.stdout).contains("42"));
 }
 
 #[test]
 fn repo_tzdb_package_publishes_and_runs_end_to_end() {
-    let tmp = TempDir::new("tzdb-seed");
-    let publish = Command::new(env!("CARGO_BIN_EXE_prism"))
+    let tmp = TempDir::new("pkg", "tzdb-seed");
+    let publish = prism()
         .arg("pkg")
         .arg("publish")
         .arg(tzdb_package())
@@ -965,63 +880,47 @@ fn repo_tzdb_package_publishes_and_runs_end_to_end() {
         .arg("Tzdb")
         .arg("--origin")
         .arg("example.invalid/Tzdb")
-        .env("PRISM_STORE_PATH", tmp.root())
+        .env("PRISM_STORE_PATH", tmp.store_root())
         .env("PRISM_SIGN_MODE", "unsigned")
         .output()
         .expect("runs prism pkg publish");
-    assert!(
-        publish.status.success(),
-        "{}",
-        String::from_utf8_lossy(&publish.stderr)
-    );
+    assert_success(&publish);
 
-    let project = tmp.path.join("tz-app");
+    let project = tmp.join("tz-app");
     copy_dir(&project_fixture("tzdb_app"), &project);
 
-    let add = Command::new(env!("CARGO_BIN_EXE_prism"))
+    let add = prism()
         .arg("pkg")
         .arg("add")
         .arg("example.invalid/Tzdb@v0")
         .current_dir(&project)
-        .env("PRISM_STORE_PATH", tmp.root())
+        .env("PRISM_STORE_PATH", tmp.store_root())
         .env("PRISM_SIGN_MODE", "unsigned")
         .output()
         .expect("runs prism pkg add");
-    assert!(
-        add.status.success(),
-        "{}",
-        String::from_utf8_lossy(&add.stderr)
-    );
+    assert_success(&add);
 
-    let run = Command::new(env!("CARGO_BIN_EXE_prism"))
+    let run = prism()
         .arg("run")
         .arg(&project)
-        .env("PRISM_STORE_PATH", tmp.root())
+        .env("PRISM_STORE_PATH", tmp.store_root())
         .env("PRISM_SIGN_MODE", "unsigned")
         .output()
         .expect("runs prism run");
-    assert!(
-        run.status.success(),
-        "{}",
-        String::from_utf8_lossy(&run.stderr)
-    );
+    assert_success(&run);
     assert!(String::from_utf8_lossy(&run.stdout).contains("1970-01-01T09:00:00+09:00"));
 }
 
 #[test]
 fn check_world_reports_real_package_roots_by_digest() {
-    let output = Command::new(env!("CARGO_BIN_EXE_prism"))
+    let output = prism()
         .arg("pkg")
         .arg("check-world")
         .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("packages"))
         .arg("--json")
         .output()
         .expect("runs prism pkg check-world");
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
+    assert_success(&output);
 
     let report: Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(report["format"], "prism-check-world-v1");
@@ -1046,18 +945,14 @@ fn check_world_reports_real_package_roots_by_digest() {
 
 #[test]
 fn check_world_reports_package_identity_conflicts() {
-    let output = Command::new(env!("CARGO_BIN_EXE_prism"))
+    let output = prism()
         .arg("pkg")
         .arg("check-world")
         .arg(project_fixture("check_world_duplicate"))
         .arg("--json")
         .output()
         .expect("runs prism pkg check-world");
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
+    assert_success(&output);
 
     let report: Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(report["compatibility"]["verdict"], "incompatible");
@@ -1074,11 +969,15 @@ fn check_world_reports_package_identity_conflicts() {
 
 #[test]
 fn check_world_reports_dependency_root_conflicts() {
-    let tmp = TempDir::new("check-world-dep-conflict");
-    let root_a = store_package_bundle(&tmp.root(), STORE_PKG_NAME, STORE_PKG_SOURCE);
-    let root_b = store_package_bundle(&tmp.root(), STORE_PKG_NAME, "pub fn answer() : Int = 42\n");
-    let app_a = tmp.path.join("world").join("app-a");
-    let app_b = tmp.path.join("world").join("app-b");
+    let tmp = TempDir::new("pkg", "check-world-dep-conflict");
+    let root_a = store_package_bundle(&tmp.store_root(), STORE_PKG_NAME, STORE_PKG_SOURCE);
+    let root_b = store_package_bundle(
+        &tmp.store_root(),
+        STORE_PKG_NAME,
+        "pub fn answer() : Int = 42\n",
+    );
+    let app_a = tmp.join("world").join("app-a");
+    let app_b = tmp.join("world").join("app-b");
     write_named_package_project(&app_a, "app-a", &format!("{:?}", hash_pin(&root_a)));
     write_named_package_project(&app_b, "app-b", &format!("{:?}", hash_pin(&root_b)));
 
@@ -1093,19 +992,15 @@ fn check_world_reports_dependency_root_conflicts() {
         fs::write(project.join("prism.lock"), lock.render().unwrap()).unwrap();
     }
 
-    let output = Command::new(env!("CARGO_BIN_EXE_prism"))
+    let output = prism()
         .arg("pkg")
         .arg("check-world")
-        .arg(tmp.path.join("world"))
+        .arg(tmp.join("world"))
         .arg("--json")
-        .env("PRISM_STORE_PATH", tmp.root())
+        .env("PRISM_STORE_PATH", tmp.store_root())
         .output()
         .expect("runs prism pkg check-world");
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
+    assert_success(&output);
 
     let report: Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(report["compatibility"]["verdict"], "incompatible");
@@ -1117,7 +1012,7 @@ fn check_world_reports_dependency_root_conflicts() {
 
 #[test]
 fn check_world_strict_fails_on_incompatible_universe() {
-    let output = Command::new(env!("CARGO_BIN_EXE_prism"))
+    let output = prism()
         .arg("pkg")
         .arg("check-world")
         .arg(project_fixture("check_world_duplicate"))
@@ -1158,7 +1053,7 @@ fn tzdb_entry(report: &Value) -> Value {
 }
 
 fn run_docs(args: &[&std::ffi::OsStr]) -> std::process::Output {
-    Command::new(env!("CARGO_BIN_EXE_prism"))
+    prism()
         .arg("docs")
         .args(args)
         .output()
@@ -1167,19 +1062,15 @@ fn run_docs(args: &[&std::ffi::OsStr]) -> std::process::Output {
 
 #[test]
 fn docs_manifest_round_trips_and_rejects_stale_and_drifted_inputs() {
-    let tmp = TempDir::new("docs-manifest");
-    let project = tmp.path.join("tzdb");
+    let tmp = TempDir::new("pkg", "docs-manifest");
+    let project = tmp.join("tzdb");
     copy_dir(tzdb_package(), &project);
     let _ = fs::remove_dir_all(project.join("docs"));
     let out = project.join("docs");
 
     // Generation writes the manifest beside the pages, and it verifies clean.
     let gen = run_docs(&[project.as_os_str(), "--out".as_ref(), out.as_ref()]);
-    assert!(
-        gen.status.success(),
-        "{}",
-        String::from_utf8_lossy(&gen.stderr)
-    );
+    assert_success(&gen);
     assert!(out.join("docs.plineage").is_file(), "manifest is written");
     let index = fs::read_to_string(out.join("index.md")).unwrap();
     assert!(
@@ -1198,11 +1089,7 @@ fn docs_manifest_round_trips_and_rejects_stale_and_drifted_inputs() {
         out.as_ref(),
         "--verify-manifest".as_ref(),
     ]);
-    assert!(
-        ok.status.success(),
-        "{}",
-        String::from_utf8_lossy(&ok.stderr)
-    );
+    assert_success(&ok);
 
     // A tampered page fails verification, naming the changed page by digest.
     let page = out.join("tzdb.md");
@@ -1228,7 +1115,7 @@ fn docs_manifest_round_trips_and_rejects_stale_and_drifted_inputs() {
     // Restore the page, then move a source root: verification fails on the drifted
     // input rather than silently documenting against a new one.
     let regen = run_docs(&[project.as_os_str(), "--out".as_ref(), out.as_ref()]);
-    assert!(regen.status.success());
+    assert_success(&regen);
     let entry = project.join("src").join("Tzdb.pr");
     let mutated = fs::read_to_string(&entry)
         .unwrap()
@@ -1253,18 +1140,14 @@ fn docs_manifest_round_trips_and_rejects_stale_and_drifted_inputs() {
 
 #[test]
 fn check_world_reports_per_package_gates_and_public_surface() {
-    let output = Command::new(env!("CARGO_BIN_EXE_prism"))
+    let output = prism()
         .arg("pkg")
         .arg("check-world")
         .arg(tzdb_package())
         .arg("--json")
         .output()
         .expect("runs prism pkg check-world");
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
+    assert_success(&output);
     let report: Value = serde_json::from_slice(&output.stdout).unwrap();
     let live = tzdb_entry(&report);
     let fixture = tzdb_entry(&check_world_fixture());
@@ -1308,8 +1191,8 @@ fn check_world_reports_per_package_gates_and_public_surface() {
 
 #[test]
 fn check_world_names_moved_public_definition_against_baseline() {
-    let tmp = TempDir::new("check-world-public-surface");
-    let project = tmp.path.join("tzdb");
+    let tmp = TempDir::new("pkg", "check-world-public-surface");
+    let project = tmp.join("tzdb");
     copy_dir(tzdb_package(), &project);
     // The committed docs manifest no longer matches the mutated source; drop it so
     // the docs gate is honestly not-run and the report focuses on the surface diff.
@@ -1324,7 +1207,7 @@ fn check_world_names_moved_public_definition_against_baseline() {
         .join("tests")
         .join("fixtures")
         .join("check_world_tzdb.json");
-    let output = Command::new(env!("CARGO_BIN_EXE_prism"))
+    let output = prism()
         .arg("pkg")
         .arg("check-world")
         .arg(&project)
@@ -1333,11 +1216,7 @@ fn check_world_names_moved_public_definition_against_baseline() {
         .arg("--json")
         .output()
         .expect("runs prism pkg check-world");
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
+    assert_success(&output);
     let report: Value = serde_json::from_slice(&output.stdout).unwrap();
     let changes = &tzdb_entry(&report)["public_api_changes"];
     assert_eq!(changes["changed"], true);
@@ -1372,8 +1251,8 @@ fn usage_gate_passes_on_committed_golden() {
 // mode: `--strict` still exits zero.
 #[test]
 fn usage_gate_reports_drift_with_named_line_yet_never_fails_strict() {
-    let tmp = TempDir::new("usage-gate-drift");
-    let project = tmp.path.join("tzdb");
+    let tmp = TempDir::new("pkg", "usage-gate-drift");
+    let project = tmp.join("tzdb");
     copy_dir(tzdb_package(), &project);
     drift_usage_golden(&project);
 
@@ -1391,7 +1270,7 @@ fn usage_gate_reports_drift_with_named_line_yet_never_fails_strict() {
 
     // Report-only: a drifted usage gate does not fail strict mode the way the other
     // gates do.
-    let strict = Command::new(env!("CARGO_BIN_EXE_prism"))
+    let strict = prism()
         .arg("pkg")
         .arg("check-world")
         .arg(&project)
@@ -1408,8 +1287,8 @@ fn usage_gate_reports_drift_with_named_line_yet_never_fails_strict() {
 // A package that commits no golden reports `not-run`, with no drift line.
 #[test]
 fn usage_gate_is_not_run_without_a_golden() {
-    let tmp = TempDir::new("usage-gate-not-run");
-    let project = tmp.path.join("tzdb");
+    let tmp = TempDir::new("pkg", "usage-gate-not-run");
+    let project = tmp.join("tzdb");
     copy_dir(tzdb_package(), &project);
     fs::remove_file(project.join(USAGE_SUMMARY_GOLDEN)).unwrap();
 
@@ -1440,7 +1319,7 @@ fn drift_usage_golden(project: &Path) {
 }
 
 fn accept_usage(path: &Path) -> std::process::Output {
-    Command::new(env!("CARGO_BIN_EXE_prism"))
+    prism()
         .arg("pkg")
         .arg("accept-usage")
         .arg(path)
@@ -1451,7 +1330,7 @@ fn accept_usage(path: &Path) -> std::process::Output {
 // Run `pkg check-world` against `path` with extra flags, returning the raw output so
 // a test can assert on the exit status.
 fn check_world_exit(path: &Path, flags: &[&str]) -> std::process::Output {
-    Command::new(env!("CARGO_BIN_EXE_prism"))
+    prism()
         .arg("pkg")
         .arg("check-world")
         .arg(path)
@@ -1465,18 +1344,14 @@ fn check_world_exit(path: &Path, flags: &[&str]) -> std::process::Output {
 // package a second time rewrites identical bytes, so a committed golden never churns.
 #[test]
 fn accept_usage_writes_a_gate_passing_and_byte_stable_summary() {
-    let tmp = TempDir::new("accept-usage");
-    let project = tmp.path.join("tzdb");
+    let tmp = TempDir::new("pkg", "accept-usage");
+    let project = tmp.join("tzdb");
     copy_dir(tzdb_package(), &project);
     let golden = project.join(USAGE_SUMMARY_GOLDEN);
     fs::remove_file(&golden).unwrap();
 
     let out = accept_usage(&project);
-    assert!(
-        out.status.success(),
-        "{}",
-        String::from_utf8_lossy(&out.stderr)
-    );
+    assert_success(&out);
     assert!(golden.is_file(), "accept-usage writes the summary");
     assert!(
         String::from_utf8_lossy(&out.stdout).contains("usage-summary.md"),
@@ -1502,8 +1377,8 @@ fn accept_usage_writes_a_gate_passing_and_byte_stable_summary() {
 // the gate returns to `passed`.
 #[test]
 fn accept_usage_heals_a_drifted_summary() {
-    let tmp = TempDir::new("accept-usage-heal");
-    let project = tmp.path.join("tzdb");
+    let tmp = TempDir::new("pkg", "accept-usage-heal");
+    let project = tmp.join("tzdb");
     copy_dir(tzdb_package(), &project);
     drift_usage_golden(&project);
     assert_eq!(
@@ -1522,8 +1397,8 @@ fn accept_usage_heals_a_drifted_summary() {
 // still ignores it (usage is report-only by default).
 #[test]
 fn strict_usage_promotes_drift_to_a_strict_failure() {
-    let tmp = TempDir::new("strict-usage");
-    let project = tmp.path.join("tzdb");
+    let tmp = TempDir::new("pkg", "strict-usage");
+    let project = tmp.join("tzdb");
     copy_dir(tzdb_package(), &project);
     drift_usage_golden(&project);
 
@@ -1543,8 +1418,8 @@ fn strict_usage_promotes_drift_to_a_strict_failure() {
 // mode: missing means the package has not opted in.
 #[test]
 fn missing_usage_summary_is_never_fatal() {
-    let tmp = TempDir::new("missing-usage");
-    let project = tmp.path.join("tzdb");
+    let tmp = TempDir::new("pkg", "missing-usage");
+    let project = tmp.join("tzdb");
     copy_dir(tzdb_package(), &project);
     fs::remove_file(project.join(USAGE_SUMMARY_GOLDEN)).unwrap();
 
@@ -1572,17 +1447,13 @@ fn check_world_json_names_usage_format_and_tier() {
 
 // Run `pkg check-world --json` against `path` and parse the report.
 fn check_world_json(path: &Path) -> Value {
-    let output = Command::new(env!("CARGO_BIN_EXE_prism"))
+    let output = prism()
         .arg("pkg")
         .arg("check-world")
         .arg(path)
         .arg("--json")
         .output()
         .expect("runs prism pkg check-world");
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
+    assert_success(&output);
     serde_json::from_slice(&output.stdout).unwrap()
 }

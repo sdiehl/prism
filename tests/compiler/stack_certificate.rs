@@ -1,11 +1,9 @@
-use std::{
-    fmt::Write,
-    fs,
-    path::{Path, PathBuf},
-};
+use std::{fmt::Write, fs, path::PathBuf};
 
 use prism::DumpPhase;
 use rstest::rstest;
+
+use crate::scratch::{case_name, fixture_paths};
 
 #[rstest]
 fn stack_certificate_accepts_expected_programs(
@@ -58,19 +56,4 @@ fn stack_certificate_diagnostics_are_snapshotted() {
     }, {
         insta::assert_snapshot!("stack_certificate__bounded_stack_diagnostics", out);
     });
-}
-
-fn fixture_paths(dir: &str) -> Vec<PathBuf> {
-    fs::read_dir(dir)
-        .unwrap()
-        .map(|entry| entry.unwrap().path())
-        .filter(|path| path.extension().is_some_and(|ext| ext == "pr"))
-        .collect()
-}
-
-fn case_name(path: &Path) -> String {
-    path.file_stem()
-        .unwrap()
-        .to_string_lossy()
-        .replace('_', " ")
 }

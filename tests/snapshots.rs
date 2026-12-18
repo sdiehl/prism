@@ -10,6 +10,10 @@ use std::{env, fs};
 
 use indoc::indoc;
 
+use scratch::{prism, PRISM};
+
+#[path = "support/scratch.rs"]
+mod scratch;
 #[path = "support/seam.rs"]
 mod seam;
 
@@ -467,11 +471,7 @@ fn exit_code_and_stdout() {
         "fn main() =\n  println(1)\n  exit(7)\n  println(2)\n",
     )
     .unwrap();
-    let out = Command::new(env!("CARGO_BIN_EXE_prism"))
-        .arg("run")
-        .arg(&path)
-        .output()
-        .unwrap();
+    let out = prism().arg("run").arg(&path).output().unwrap();
     assert_eq!(String::from_utf8_lossy(&out.stdout), "1\n");
     assert_eq!(out.status.code(), Some(7));
 }
@@ -533,11 +533,7 @@ fn read_file_missing_fails_loudly() {
         missing.display()
     );
     fs::write(&prog, src).unwrap();
-    let out = Command::new(env!("CARGO_BIN_EXE_prism"))
-        .arg("run")
-        .arg(&prog)
-        .output()
-        .unwrap();
+    let out = prism().arg("run").arg(&prog).output().unwrap();
     assert!(!out.status.success());
     assert!(String::from_utf8_lossy(&out.stderr).contains("read_file"));
 }
@@ -555,7 +551,7 @@ fn unhandled_effect_traps_both_backends() {
         "effect Ask\n  ask() : Int\nfn f() = ask()\nfn main() = println(f())\n",
     )
     .unwrap();
-    let bin = env!("CARGO_BIN_EXE_prism");
+    let bin = PRISM;
 
     let run = Command::new(bin).arg("run").arg(&prog).output().unwrap();
     assert!(

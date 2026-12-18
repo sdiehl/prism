@@ -18,9 +18,10 @@
 // the multi-line arrow, so the boundary is pinned from both sides instead of
 // asserted in a comment.
 
+use crate::fixtures::{fixture_dir, read};
 use prism::DumpPhase;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use prism::lex::lex;
 use prism::parse::parse;
@@ -69,16 +70,8 @@ const CORPUS: [(&str, bool); 15] = [
     ("multiline_span", false),
 ];
 
-fn fixture_dir() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join(FIXTURE_DIR)
-}
-
-fn read(path: &Path) -> String {
-    fs::read_to_string(path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()))
-}
-
 fn source(stem: &str) -> String {
-    read(&fixture_dir().join(format!("{stem}.pr")))
+    read(&fixture_dir(FIXTURE_DIR).join(format!("{stem}.pr")))
 }
 
 // The bytes the compiler prints for the source's first syntax fault, built the
@@ -102,7 +95,7 @@ fn rendered(stem: &str, src: &str) -> String {
     let document = prism::dump(PHASE, src).unwrap_or_else(|e| panic!("{stem}: dump: {e}"));
     fs::write(&artifact, &document).unwrap_or_else(|e| panic!("write {}: {e}", artifact.display()));
 
-    let full = with_prelude(&read(&fixture_dir().join(HARNESS)));
+    let full = with_prelude(&read(&fixture_dir(FIXTURE_DIR).join(HARNESS)));
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
     let mut sink = Vec::new();
     let cfg = Config::from_env();
@@ -178,7 +171,7 @@ report_gate! {
 // here rather than silently going unrendered.
 #[test]
 fn report_covers_every_fixture() {
-    let mut found: Vec<String> = fs::read_dir(fixture_dir())
+    let mut found: Vec<String> = fs::read_dir(fixture_dir(FIXTURE_DIR))
         .expect("fixture dir")
         .filter_map(Result::ok)
         .filter_map(|e| {

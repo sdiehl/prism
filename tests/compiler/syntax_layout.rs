@@ -8,14 +8,11 @@
 // value), including the virtual block delimiters. This test asserts that
 // verdict: a divergence is a failure, not a silent fallback.
 
-use std::fs;
-use std::path::{Path, PathBuf};
-
-use prism::{default_roots, interpret_io_on_with_args, with_prelude, Config};
+use crate::fixtures::{fixture_dir, syntax_verdict, SYNTAX_DIR};
+use prism::DumpPhase;
 
 use super::fixture_stems;
 
-const FIXTURE_DIR: &str = "tests/fixtures/syntax";
 const HARNESS: &str = "consumers/layout_check.pr";
 
 // Every committed syntax-tokens stem: the layout pass must reproduce the
@@ -34,38 +31,8 @@ const STEMS: [&str; 10] = [
     "types",
 ];
 
-fn fixture_dir() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join(FIXTURE_DIR)
-}
-
-// Run the differential harness over one artifact and capture its single verdict
-// line.
-fn layout_verdict(stem: &str) -> String {
-    let dir = fixture_dir();
-    let src = fs::read_to_string(dir.join(HARNESS)).expect("harness source");
-    let full = with_prelude(&src);
-    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let artifact = dir.join(format!("{stem}.syntax-tokens.json"));
-    let mut sink = Vec::new();
-    let cfg = Config::from_env();
-    let args = vec![artifact.display().to_string()];
-    interpret_io_on_with_args(
-        &full,
-        &default_roots(root),
-        &mut sink,
-        &mut &b""[..],
-        &cfg,
-        args,
-    )
-    .unwrap_or_else(|e| panic!("{stem}: harness run: {e}"));
-    String::from_utf8(sink)
-        .expect("utf8 harness output")
-        .trim()
-        .to_string()
-}
-
 fn assert_clean(stem: &str) {
-    let out = layout_verdict(stem);
+    let out = syntax_verdict(stem, HARNESS, DumpPhase::SyntaxTokens);
     assert!(
         out.starts_with("ok "),
         "{stem}: Prism layout diverged from the compiler's parse stream: {out}"
@@ -98,7 +65,7 @@ layout_gate! {
 // layout gate, so a new corpus file cannot slip past it.
 #[test]
 fn layout_covers_every_stem() {
-    let found = fixture_stems(&fixture_dir(), ".syntax-tokens.json", "mismatch");
+    let found = fixture_stems(&fixture_dir(SYNTAX_DIR), ".syntax-tokens.json", "mismatch");
 
     let mut expected: Vec<String> = STEMS.iter().map(ToString::to_string).collect();
     expected.sort_unstable();

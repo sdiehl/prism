@@ -73,6 +73,15 @@ long prism_buf_get(long b, long i) {
     return (long)buf_data(p)[i]; /* raw byte; the call site retags it */
 }
 
+long prism_buf_load_u32_le(long b, long i) {
+    long *p = (long *)b;
+    if (i < 0 || i > buf_len(p) - (long)sizeof(uint32_t)) prism_buf_oob();
+    /* No alignment or host byte-order assumptions. The result fits a tagged Int. */
+    const unsigned char *q = buf_data(p) + i;
+    return (long)((uint32_t)q[0] | (uint32_t)q[1] << 8 |
+                  (uint32_t)q[2] << 16 | (uint32_t)q[3] << 24);
+}
+
 long prism_buf_set(long b, long i, long x) {
     long *p = (long *)b;
     long len = buf_len(p);

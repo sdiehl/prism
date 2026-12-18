@@ -6,7 +6,7 @@ use prism_syntax::names;
 use crate::types::ty::{EffRow, Label};
 use crate::types::Type;
 
-use super::super::build::lower_value_type;
+use super::super::build::lower_owned_value_type;
 use super::super::{CompSig, CoreFnSig, CoreInstantiation, CoreQuantifier, CoreType, LoweredType};
 use super::compat::union_rows;
 
@@ -787,6 +787,9 @@ fn substitute_type_in(ty: &Type, substitution: &Substitution<'_>) -> Type {
 }
 
 fn substitute_row_in(row: &EffRow, substitution: &Substitution<'_>) -> EffRow {
+    if matches!(row, EffRow::Empty) {
+        return EffRow::Empty;
+    }
     let (types, rows) = substitution.maps();
     substitute_row_with(row, &types, &rows, &BTreeSet::new(), &BTreeSet::new())
 }
@@ -875,8 +878,7 @@ fn substitute_core_node(root: CoreSubstitutionTask<'_>) -> ClonedCoreNode {
                 CoreType::Source(ty) => {
                     let substituted = substitute_type_in(&ty, &substitution);
                     discard_type(ty);
-                    let lowered = lower_value_type(&substituted);
-                    discard_type(substituted);
+                    let lowered = lower_owned_value_type(substituted);
                     output.push(ClonedCoreNode::Type(lowered));
                 }
                 CoreType::Thunk(signature) => {
@@ -1003,6 +1005,11 @@ pub fn substitute_core_type(
     quantifiers: &[CoreQuantifier],
     arguments: &[CoreInstantiation],
 ) -> CoreType {
+    // A source root has no enclosing Core binders to rename. Substitute
+    // under the source binders directly, including application reduction.
+    if let CoreType::Source(source) = ty {
+        return lower_owned_value_type(substitute_type(source, quantifiers, arguments));
+    }
     let root = clone_core_type(ty);
     let ClonedCoreNode::Type(ty) = substitute_core_node(CoreSubstitutionTask::Type(
         root,
@@ -1035,6 +1042,12 @@ pub fn substitute_sig(
     quantifiers: &[CoreQuantifier],
     arguments: &[CoreInstantiation],
 ) -> CompSig {
+    if let CoreType::Source(_) = signature.result() {
+        return CompSig::new(
+            substitute_core_type(signature.result(), quantifiers, arguments),
+            substitute_row(signature.effects(), quantifiers, arguments),
+        );
+    }
     let root = clone_comp_sig(signature);
     let ClonedCoreNode::Sig(signature) = substitute_core_node(CoreSubstitutionTask::Sig(
         root,

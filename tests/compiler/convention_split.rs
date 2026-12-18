@@ -1,40 +1,18 @@
-use std::collections::{BTreeMap, BTreeSet};
+use crate::fixtures::typed_from_program;
+use std::collections::BTreeSet;
 
 use prism::core::typed::effect_lower::plan::collect_calls;
 use prism::core::typed::effect_lower::{lower_effects, prepare, EffectPlan};
-use prism::core::typed::verify::VerifyEnv;
-use prism::core::typed::{Elaborated, TypedCore, TypedCoreFn};
-use prism::core::{EffectStrategy, OpGrades};
+
+use prism::core::typed::TypedCoreFn;
+use prism::core::EffectStrategy;
 use prism::flags::DynFlags;
-use prism::types::CtorInfo;
+
 use prism_common::sym::Sym;
 
 const PURE: &str = include_str!("../fixtures/tier_cross/convention_split_map_pure.pr");
 const MIXED: &str = include_str!("../fixtures/tier_cross/convention_split_map.pr");
 const UNROLLED: &str = include_str!("../fixtures/tier_cross/convention_split_map_unrolled.pr");
-
-fn typed_from_program(
-    source: &str,
-) -> (
-    TypedCore<Elaborated>,
-    VerifyEnv,
-    BTreeMap<String, CtorInfo>,
-    OpGrades,
-) {
-    let source = prism::driver::with_prelude(source);
-    let parsed = prism_syntax::parse::parse(&source)
-        .expect("fixture parses")
-        .program;
-    let roots = [prism::resolve::Root::Embedded(prism::stdlib::STDLIB)];
-    let resolved = prism::resolve::resolve_modules_in(parsed, &roots).expect("fixture resolves");
-    let program = prism::syntax::desugar::desugar(resolved).expect("fixture desugars");
-    let checked = prism::types::check(&program).expect("fixture typechecks");
-    let grades = checked.op_grades();
-    let ctors = checked.defs.ctors.clone();
-    let elaboration = prism::core::elaborate_typed(&program, &checked).expect("fixture elaborates");
-    let (_compat, typed, env) = elaboration.into_parts();
-    (typed, env, ctors, grades)
-}
 
 fn calls(function: &TypedCoreFn) -> BTreeSet<Sym> {
     let mut calls = BTreeSet::new();

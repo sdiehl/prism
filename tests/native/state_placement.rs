@@ -8,7 +8,7 @@
 
 use std::path::Path;
 
-use prism::OptLevel;
+use prism::{dump_on, DumpPhase, OptLevel};
 
 use crate::support::{check_native_parity, interpreted, require_cc, source};
 
@@ -38,4 +38,26 @@ fn every_floor_keeps_the_placement() {
         }
     }
     assert!(fails.is_empty(), "{}", fails.join("\n"));
+}
+
+#[test]
+fn private_locals_need_no_cell_or_loop_closures() {
+    require_cc();
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/cases/perf/local_scalar.pr");
+    let full = source(&path);
+    assert_eq!(interpreted(&full), "3\n0\n10\n4\n45\n3\n1\n0\n3\n6\n");
+    let roots = prism::default_roots(Path::new("."));
+    for erasures in [true, false] {
+        let cfg = crate::configured(OptLevel::O2, erasures);
+        if erasures {
+            let lowered = dump_on(DumpPhase::Lowered, &full, &roots, &cfg).unwrap();
+            for op in ["ref_new", "ref_get", "ref_set", "thunk {"] {
+                assert!(!lowered.contains(op), "unexpected {op} in {lowered}");
+            }
+        }
+        check_native_parity(&path, &format!("private-local-{erasures}"), |src, bin| {
+            prism::build_on(src, &roots, bin, &cfg)
+        })
+        .unwrap();
+    }
 }

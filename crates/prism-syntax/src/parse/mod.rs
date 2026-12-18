@@ -93,6 +93,31 @@ pub fn incomplete(src: &str) -> bool {
 /// Fails on lex or syntax errors.
 pub fn parse(src: &str) -> Result<ParseResult, ParseError> {
     let (tokens, trivia) = lex(src).map_err(|e| from_lex(src, &e))?;
+    parse_tokens(src, tokens, trivia)
+}
+
+/// Parse a candidate layout stream only after validating it against the
+/// authoritative lexer. Retain Rust trivia for reflection.
+///
+/// # Errors
+/// Rejects lex errors, token differences and invalid syntax.
+pub fn parse_verified(src: &str, candidate: Vec<LexSpanned>) -> Result<ParseResult, ParseError> {
+    let (reference, trivia) = lex(src).map_err(|e| from_lex(src, &e))?;
+    if reference != candidate {
+        return Err(ParseError::syntax(
+            Span::default(),
+            "worker layout differs from source".into(),
+            Vec::new(),
+        ));
+    }
+    parse_tokens(src, candidate, trivia)
+}
+
+fn parse_tokens(
+    src: &str,
+    tokens: Vec<LexSpanned>,
+    trivia: TriviaTable,
+) -> Result<ParseResult, ParseError> {
     check_nesting(&tokens)?;
     let items = ProgramParser::new()
         .parse(tokens)
@@ -335,7 +360,17 @@ fn from_lalrpop(
 
 #[cfg(test)]
 mod keyword_tests {
-    use super::parse;
+    use super::{parse, parse_verified};
+    use crate::lex::lex;
+
+    #[test]
+    fn verified_stream_rejects_stale_spans() {
+        let source = "fn f() = 1";
+        let (mut tokens, _) = lex(source).unwrap();
+        parse_verified(source, tokens.clone()).unwrap();
+        tokens.pop();
+        assert!(parse_verified(source, tokens).is_err());
+    }
 
     // A keyword where a name belongs is a natural mistake — `let stable = 1` — and
     // "unexpected" read as though the word were a typo, listing `(`, an identifier

@@ -22,10 +22,10 @@ use crate::core::CoreOp;
 use prism_common::sym::Sym;
 
 use super::facts::peel;
-use super::specialize_support::Rewrite;
+use super::traverse::{rebuild_bind, Rewrite};
 use super::{
-    on_core_stack, TypedBinder, TypedComp, TypedCompKind, TypedCoreFn, TypedHandleOp, TypedHandler,
-    TypedPattern, TypedValue, TypedValueKind, UncheckedTypedCore,
+    on_core_stack, BodyEdits, TypedBinder, TypedComp, TypedCompKind, TypedCorePhase, TypedValue,
+    TypedValueKind, UncheckedTypedCore, VerifiedStage,
 };
 
 /// Rewrite counts for typed common subexpression elimination.
@@ -49,26 +49,33 @@ pub fn cse<P>(core: UncheckedTypedCore<P>) -> (UncheckedTypedCore<P>, CseStats) 
 
 fn cse_on_core_stack<P>(core: UncheckedTypedCore<P>) -> (UncheckedTypedCore<P>, CseStats) {
     let mut eliminator = Cse { ticks: 0 };
-    let fns = core
-        .into_functions()
-        .into_iter()
-        .map(|function| {
-            let body = eliminator.comp(&function.body, &Avail::new());
-            TypedCoreFn::new(
-                function.name,
-                function.params,
-                body,
-                function.sig,
-                function.dict_arity,
-            )
-        })
-        .collect();
+    let mut functions = core.into_functions();
+    for function in &mut functions {
+        if let Some(body) = eliminator.replace(&function.body) {
+            function.body = body;
+        }
+    }
     (
-        UncheckedTypedCore::new(fns),
+        UncheckedTypedCore::new(functions),
         CseStats {
             ticks: eliminator.ticks,
         },
     )
+}
+
+/// Run the same local rewrite while retaining proof for untouched bodies.
+#[must_use]
+pub fn cse_checked<P: TypedCorePhase>(stage: VerifiedStage<'_, P>) -> (BodyEdits<'_, P>, CseStats) {
+    on_core_stack(|| {
+        let mut eliminator = Cse { ticks: 0 };
+        let edits = stage.rewrite(|body| eliminator.replace(body));
+        (
+            edits,
+            CseStats {
+                ticks: eliminator.ticks,
+            },
+        )
+    })
 }
 
 // A key for a value usable as a `Prim` operand. `Float` keys on the bit
@@ -148,151 +155,60 @@ fn narrow(avail: &Avail, names: &[Sym]) -> Avail {
         .collect()
 }
 
-fn pattern_binder_names(pattern: &TypedPattern) -> Vec<Sym> {
-    match pattern {
-        TypedPattern::Wild => Vec::new(),
-        TypedPattern::Var(binder) => vec![binder.name()],
-        TypedPattern::Ctor { fields, .. } | TypedPattern::Tuple(fields) => {
-            fields.iter().flatten().map(TypedBinder::name).collect()
-        }
-    }
-}
-
 struct Cse {
     ticks: u64,
+}
+
+impl Cse {
+    fn replace(&mut self, body: &TypedComp) -> Option<TypedComp> {
+        let before = self.ticks;
+        let rebuilt = self.comp(body, &Avail::new());
+        (self.ticks != before).then_some(rebuilt)
+    }
 }
 
 impl Rewrite for Cse {
     type Ctx = Avail;
 
+    fn scoped_comp<'a>(
+        &mut self,
+        body: &TypedComp,
+        avail: &Avail,
+        binders: impl Iterator<Item = &'a TypedBinder>,
+    ) -> TypedComp {
+        self.comp(
+            body,
+            &narrow(avail, &binders.map(TypedBinder::name).collect::<Vec<_>>()),
+        )
+    }
+
     fn comp(&mut self, comp: &TypedComp, avail: &Avail) -> TypedComp {
-        // Bind spines recurse per node ahead of the shared descent; grow
-        // stack segments inside the recursion, same discipline as
-        // `descend_comp`.
-        on_core_stack(|| match &comp.kind {
-            TypedCompKind::Bind(rhs, binder, body) => {
-                let rhs2 = self.comp(rhs, avail);
-                if let Some(key) = shareable(&rhs2) {
-                    if let Some(previous) = avail.get(&key) {
-                        // CSE hit: reuse the earlier binder; copy-prop/dead-let
-                        // then erase this binding.
-                        self.ticks += 1;
-                        let rebind = TypedComp::new(
-                            rhs2.sig.clone(),
-                            TypedCompKind::Return(TypedValue::new(
-                                rhs2.sig.result.clone(),
-                                TypedValueKind::Var {
-                                    name: *previous,
-                                    instantiation: Vec::new(),
-                                },
-                            )),
-                        );
-                        let body2 = self.comp(body, &narrow(avail, &[binder.name()]));
-                        return TypedComp::new(
-                            comp.sig.clone(),
-                            TypedCompKind::Bind(Box::new(rebind), binder.clone(), Box::new(body2)),
-                        );
-                    }
-                    let mut avail2 = narrow(avail, &[binder.name()]);
-                    avail2.insert(key, binder.name());
-                    return TypedComp::new(
-                        comp.sig.clone(),
-                        TypedCompKind::Bind(
-                            Box::new(rhs2),
-                            binder.clone(),
-                            Box::new(self.comp(body, &avail2)),
-                        ),
-                    );
+        let TypedCompKind::Bind(rhs, binder, body) = &comp.kind else {
+            return self.descend_comp(comp, avail);
+        };
+        on_core_stack(|| {
+            let mut first = self.comp(rhs, avail);
+            let mut inner = narrow(avail, &[binder.name()]);
+            if let Some(key) = shareable(&first) {
+                if let Some(previous) = avail.get(&key) {
+                    self.ticks += 1;
+                    first.kind = TypedCompKind::Return(TypedValue::new(
+                        first.sig.result.clone(),
+                        TypedValueKind::Var {
+                            name: *previous,
+                            instantiation: Vec::new(),
+                        },
+                    ));
+                } else {
+                    inner.insert(key, binder.name());
                 }
-                let avail2 = narrow(avail, &[binder.name()]);
-                TypedComp::new(
-                    comp.sig.clone(),
-                    TypedCompKind::Bind(
-                        Box::new(rhs2),
-                        binder.clone(),
-                        Box::new(self.comp(body, &avail2)),
-                    ),
-                )
             }
-            TypedCompKind::Lam(params, body) => {
-                let names: Vec<Sym> = params.iter().map(TypedBinder::name).collect();
-                let avail2 = narrow(avail, &names);
-                TypedComp::new(
-                    comp.sig.clone(),
-                    TypedCompKind::Lam(params.clone(), Box::new(self.comp(body, &avail2))),
-                )
-            }
-            TypedCompKind::Case(scrutinee, arms) => TypedComp::new(
+            rebuild_bind(
                 comp.sig.clone(),
-                TypedCompKind::Case(
-                    scrutinee.clone(),
-                    arms.iter()
-                        .map(|(pattern, body)| {
-                            let avail2 = narrow(avail, &pattern_binder_names(pattern));
-                            (pattern.clone(), self.comp(body, &avail2))
-                        })
-                        .collect(),
-                ),
-            ),
-            TypedCompKind::Handle {
-                body,
-                return_binder,
-                return_body,
-                finally_body,
-                ops,
-            } => {
-                let body2 = Box::new(self.comp(body, avail));
-                let return_body2 = return_body.as_ref().map(|rb| {
-                    let names: Vec<Sym> = return_binder.iter().map(TypedBinder::name).collect();
-                    let avail2 = narrow(avail, &names);
-                    Box::new(self.comp(rb, &avail2))
-                });
-                let finally_body2 = finally_body
-                    .as_ref()
-                    .map(|fb| Box::new(self.comp(fb, avail)));
-                let ops2 = TypedHandler {
-                    arms: ops
-                        .arms
-                        .iter()
-                        .map(|arm| {
-                            let mut names: Vec<Sym> =
-                                arm.params.iter().map(TypedBinder::name).collect();
-                            names.push(arm.resume.name());
-                            let avail2 = narrow(avail, &names);
-                            TypedHandleOp {
-                                name: arm.name,
-                                instantiation: arm.instantiation.clone(),
-                                params: arm.params.clone(),
-                                resume: arm.resume.clone(),
-                                body: self.comp(&arm.body, &avail2),
-                            }
-                        })
-                        .collect(),
-                    forwarded: ops.forwarded.clone(),
-                };
-                TypedComp::new(
-                    comp.sig.clone(),
-                    TypedCompKind::Handle {
-                        body: body2,
-                        return_binder: return_binder.clone(),
-                        return_body: return_body2,
-                        finally_body: finally_body2,
-                        ops: ops2,
-                    },
-                )
-            }
-            TypedCompKind::WithReuse { token, freed, body } => {
-                let avail2 = narrow(avail, &[token.name()]);
-                TypedComp::new(
-                    comp.sig.clone(),
-                    TypedCompKind::WithReuse {
-                        token: token.clone(),
-                        freed: self.value(freed, avail),
-                        body: Box::new(self.comp(body, &avail2)),
-                    },
-                )
-            }
-            _ => self.descend_comp(comp, avail),
+                first,
+                binder.clone(),
+                self.comp(body, &inner),
+            )
         })
     }
 }
@@ -309,8 +225,8 @@ mod tests {
     use super::super::effect_lower::lower_effects;
     use super::super::verify::{OperationSig, VerifyEnv};
     use super::super::{
-        verify, CompSig, CoreFnSig, CoreType, EffectLowered, Elaborated, TypedCore,
-        UncheckedTypedCore,
+        verify, CompSig, CoreFnSig, CoreType, EffectLowered, Elaborated, TypedCore, TypedCoreFn,
+        TypedHandleOp, TypedHandler, UncheckedTypedCore,
     };
     use super::*;
 
@@ -452,9 +368,32 @@ mod tests {
     }
 
     #[test]
+    fn replacement_errors_match_a_complete_assembly_check() {
+        let (input, env) = lowered_cse_fixture();
+        let stage = VerifiedStage::check(input, &env).unwrap();
+        let mut last = stage.core().functions().len();
+        let edits = stage.rewrite(|body| {
+            last -= 1;
+            (last == 0).then(|| {
+                TypedComp::new(
+                    body.sig.clone(),
+                    TypedCompKind::Return(var("missing", source(Type::Int))),
+                )
+            })
+        });
+        let full = UncheckedTypedCore::<EffectLowered>::new(edits.functions().to_vec());
+        let expected = verify(full, &env).expect_err("unbound local");
+        assert_eq!(edits.verify().unwrap_err(), expected);
+    }
+
+    #[test]
     fn effect_lowered_cse_shares_the_repeated_prim() {
         let (input, env) = lowered_cse_fixture();
+        let stage = VerifiedStage::check(input.clone(), &env).unwrap();
+        let (edits, stats) = cse_checked(stage);
         let (actual, ticks) = run_lowered_cse(input, &env);
+        assert_eq!(edits.verify().unwrap().into_core(), actual);
+        assert_eq!(stats.ticks(), ticks);
         assert_eq!(ticks, 1, "the lowered fixture shares exactly one repeat");
         let target = actual
             .functions()

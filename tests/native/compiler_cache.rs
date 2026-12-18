@@ -15,7 +15,7 @@ use prism::{
     NativeCacheStatus, OptLevel, Root, SessionStats,
 };
 
-use crate::support::{assert_same_binary, require_cc, TempDir};
+use crate::support::{assert_same_binary, assert_success, prism, require_cc, TempDir};
 
 // The default worker count auto-detects host parallelism, so the sequential
 // arm of each byte-diff oracle must pin one worker explicitly.
@@ -982,7 +982,7 @@ fn prepared_prelude_preserves_cold_and_warm_query_bytes() {
     let probe = |mode: &str| {
         let root = tmp.join(mode);
         let invoke = || {
-            let result = Command::new(env!("CARGO_BIN_EXE_prism"))
+            let result = prism()
                 .env("PRISM_PREPARED_PRELUDE", mode)
                 .env("PRISM_COMPILER_CACHE", "1")
                 .env("PRISM_STORE_PATH", &root)
@@ -1022,7 +1022,7 @@ fn relational_validation_preserves_artifacts_and_identity() {
     let plain = build_on_report(&src, &roots, &bin, &cfg).unwrap();
     let bytes = fs::read(&bin).unwrap();
     let output = Command::new(&bin).output().unwrap();
-    assert!(output.status.success());
+    assert_success(&output);
     cfg.update_flags(|flags| flags.verify_opt = true);
     let checked = build_on_report(&src, &roots, &bin, &cfg).unwrap();
     assert!(plain.definition_hashes.is_some());

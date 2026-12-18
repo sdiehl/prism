@@ -6,14 +6,19 @@
 //! passes outside the verified typed prefix.
 
 mod authority;
+#[cfg(feature = "test-hooks")]
+pub mod branch_probe;
 mod build;
 mod cse;
+#[cfg(feature = "test-hooks")]
+pub mod dead_let_probe;
 pub mod effect_lower;
 mod exact_size;
 mod facts;
 mod fuse;
 mod inline;
 mod newtypes;
+mod ownership;
 mod rc;
 mod reuse;
 mod simplify;
@@ -26,11 +31,11 @@ pub(crate) mod traverse;
 pub mod verify;
 pub mod violation;
 
-pub use authority::{audit, verify, TypedCore, UncheckedTypedCore};
+pub use authority::{audit, verify, BodyEdits, TypedCore, UncheckedTypedCore, VerifiedStage};
 pub use build::{build_typed, build_typed_owned, build_verify_env, core_fn_sig, dict_type};
 // The raw typed passes, exposed for the driver's ordered stage runner (which
 // owns verification boundaries and the SCC fixed-point cache).
-pub use cse::cse;
+pub use cse::{cse, cse_checked};
 pub use exact_size::{exact_size, ExactSizeStats};
 pub use fuse::fuse;
 pub use inline::inline;
@@ -44,6 +49,7 @@ pub use effect_lower::{
     lower_effects, lower_effects_with_options, prepare as prepare_effects,
     prepare_with_options as prepare_effects_with_options, EffectPlan, Prepared, TypedLowering,
 };
+pub use ownership::source_ownership;
 pub use rc::insert_rc;
 pub use reuse::reuse;
 pub use verify::{

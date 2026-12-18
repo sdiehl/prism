@@ -12,6 +12,8 @@ use std::io::Cursor;
 use std::path::Path;
 use std::process::Command;
 
+use crate::support::PRISM;
+
 fn cfg() -> Config {
     Config::from_env()
 }
@@ -80,7 +82,7 @@ fn recorded_argv_replays_when_command_line_differs() {
     let trace = dir.join("argv.replay");
     std::fs::write(&prog, ARGS_PROGRAM).expect("write program");
 
-    let bin = env!("CARGO_BIN_EXE_prism");
+    let bin = PRISM;
 
     // Record: only arguments after `--` reach the Prism program; compiler words
     // like `run` and `--record` are not visible through `args()`.

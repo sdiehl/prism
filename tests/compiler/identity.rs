@@ -20,9 +20,10 @@
 // identical program text, identical source and surface identity, different Core
 // identity, different output.
 
+use crate::fixtures::fixture_dir;
 use prism::DumpPhase;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use prism::{
     default_roots, dump, interpret_io_on_with_args, namespace_root, with_prelude, Config, Root,
@@ -125,10 +126,6 @@ const MATRIX: [Row; 4] = [
     },
 ];
 
-fn fixture_dir() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join(FIXTURE_DIR)
-}
-
 fn roots() -> Vec<Root> {
     default_roots(Path::new(env!("CARGO_MANIFEST_DIR")))
 }
@@ -139,7 +136,8 @@ fn report(artifact: &str, mode: &str, label: &str, roots: &[Root]) -> String {
     let tmp = std::env::temp_dir().join(format!("prism_identity_{label}.surface-syntax.json"));
     fs::write(&tmp, artifact).expect("write artifact");
 
-    let harness = fs::read_to_string(fixture_dir().join(HARNESS)).expect("harness source");
+    let harness =
+        fs::read_to_string(fixture_dir(FIXTURE_DIR).join(HARNESS)).expect("harness source");
     let full = with_prelude(&harness);
     let cfg = Config::from_env();
     let args = vec![tmp.display().to_string(), mode.to_string()];

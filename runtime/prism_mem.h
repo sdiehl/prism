@@ -45,6 +45,7 @@ long prism_box(long payload);
 long prism_unbox(long p);
 void prism_rc_inc(long v);
 void prism_rc_dec(long v);
+extern long prism_rc_stats;
 long prism_reuse_token(long v);
 void *prism_reuse_alloc(long token, long n_words);
 long prism_ref_new(long v);

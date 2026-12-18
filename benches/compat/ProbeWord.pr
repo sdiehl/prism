@@ -1,0 +1,7 @@
+-- Portable implementation for compilers with byte loads only.
+let radix = 256
+
+pub fn read_word(b : Buf, i : Int) : Int =
+  let high = buf_get(b, i + 3) * radix + buf_get(b, i + 2)
+  let low = buf_get(b, i + 1) * radix + buf_get(b, i)
+  high * radix * radix + low

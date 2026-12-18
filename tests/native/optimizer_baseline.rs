@@ -18,12 +18,9 @@ use std::fmt::Write as _;
 use std::path::Path;
 use std::{env, fs};
 
-use prism::error::Error;
-use prism::{build_on, default_roots, Config};
-
 use crate::support::{
-    require_cc, source, stat_build_counters, ALLOCATED_SUFFIX, ALLOC_STATS, CHECK_LEAKS,
-    LEAKED_SUFFIX, REUSED_SUFFIX, REUSE_STATS,
+    build_quiet, require_cc, source, stat_build_counters, ALLOCATED_SUFFIX, ALLOC_STATS,
+    CHECK_LEAKS, LEAKED_SUFFIX, REUSED_SUFFIX, REUSE_STATS,
 };
 
 /// The committed golden this gate diffs against.
@@ -63,13 +60,6 @@ struct BaselineRow {
     reused_cells: i64,
 }
 
-fn quiet_cfg() -> Config {
-    let mut cfg = Config::from_env();
-    cfg.update_flags(|flags| flags.quiet = true);
-    cfg.update_flags(|flags| flags.compiler_cache = false);
-    cfg
-}
-
 fn measure(label: &'static str) -> BaselineRow {
     let full = source(Path::new(label));
     let counters = stat_build_counters(
@@ -77,9 +67,7 @@ fn measure(label: &'static str) -> BaselineRow {
         label,
         &[CHECK_LEAKS, ALLOC_STATS, REUSE_STATS],
         &[LEAKED_SUFFIX, ALLOCATED_SUFFIX, REUSED_SUFFIX],
-        |src, bin| -> Result<(), Error> {
-            build_on(src, &default_roots(Path::new(".")), bin, &quiet_cfg())
-        },
+        build_quiet,
     )
     .unwrap_or_else(|e| panic!("{e}"));
     assert_eq!(

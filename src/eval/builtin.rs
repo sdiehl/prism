@@ -699,6 +699,13 @@ pub(super) fn str_builtin(b: Builtin, vals: &[Rv], args: &[String]) -> Result<Rv
             .and_then(|k| v.get(k))
             .map(|b| Rv::Int(i64::from(*b)))
             .ok_or_else(|| BUFFER_INDEX_ERROR.to_string()),
+        (B::BufLoadU32Le, [Rv::Buf(v), Rv::Int(i)]) => usize::try_from(*i)
+            .ok()
+            .and_then(|offset| v.get(offset..))
+            .and_then(<[u8]>::first_chunk)
+            .map(|bytes| Rv::Int(i64::from(u32::from_le_bytes(*bytes))))
+            .ok_or_else(|| BUFFER_INDEX_ERROR.to_string()),
+        (B::BufLoadU32Le, [Rv::Buf(_), Rv::Big(_)]) => Err(BUFFER_INDEX_ERROR.to_string()),
         (B::BufSet, [Rv::Buf(v), Rv::Int(i), Rv::Int(x)]) => {
             let k = usize::try_from(*i).map_err(|_| BUFFER_INDEX_ERROR.to_string())?;
             if k >= v.len() {

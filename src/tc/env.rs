@@ -743,15 +743,15 @@ type SaturateMemo = BTreeMap<(Sym, Vec<Type>), Vec<Type>>;
 
 // Saturate an under-applied constructor spine: `Map(k, v)` names the arity-3
 // `Map(k, v, ord)`, filling each omitted trailing parameter of its declared
-// kind. `fill` supplies each omitted `Type`-kinded parameter (the phantom
-// brand); a `Row`-kinded one always takes a fresh row variable. Only a partial
+// kind. `fill` supplies each omitted parameter by kind, constructor
+// occurrence and slot. Only a partial
 // application fills: a bare `Map` head is a higher-kinded operand and is left
 // untouched, and a fully applied spine is unchanged. `memo` scopes fill
 // sharing (see `SaturateMemo`).
 fn saturate_fill(
     t: Type,
     data: &BTreeMap<String, super::DataInfo>,
-    fill: &dyn Fn() -> Type,
+    fill: &dyn Fn(&Kind, usize, usize) -> Type,
     memo: &mut SaturateMemo,
 ) -> Type {
     match t {
@@ -763,15 +763,14 @@ fn saturate_fill(
             if let Some(info) = data.get(n.as_str()) {
                 if !conv.is_empty() && conv.len() < info.params.len() {
                     let kinds = &info.param_kinds()[conv.len()..];
+                    let occurrence = memo.len();
                     let suffix = memo
                         .entry((n, conv.clone()))
                         .or_insert_with(|| {
                             kinds
                                 .iter()
-                                .map(|k| match k {
-                                    Kind::Row => Type::Row(EffRow::Var(Sym::fresh())),
-                                    _ => fill(),
-                                })
+                                .enumerate()
+                                .map(|(slot, kind)| fill(kind, occurrence, slot))
                                 .collect()
                         })
                         .clone();
@@ -808,7 +807,7 @@ fn saturate_fill(
 fn saturate_each(
     xs: Vec<Type>,
     data: &BTreeMap<String, super::DataInfo>,
-    fill: &dyn Fn() -> Type,
+    fill: &dyn Fn(&Kind, usize, usize) -> Type,
     memo: &mut SaturateMemo,
 ) -> Vec<Type> {
     xs.into_iter()
@@ -823,11 +822,23 @@ fn saturate_each(
 // annotation of one declaration (params and result together), so a spelling
 // repeated across them shares its fill.
 fn saturate_cons(
+    owner: &str,
     t: Type,
     data: &BTreeMap<String, super::DataInfo>,
     memo: &mut SaturateMemo,
 ) -> Type {
-    saturate_fill(t, data, &|| Type::Var(Sym::fresh()), memo)
+    saturate_fill(
+        t,
+        data,
+        &|kind, occurrence, slot| {
+            let var = Sym::from(names::implicit_parameter(owner, occurrence, slot));
+            match kind {
+                Kind::Row => Type::Row(EffRow::Var(var)),
+                _ => Type::Var(var),
+            }
+        },
+        memo,
+    )
 }
 
 // Datatype-field saturation: an omitted brand is pinned to the concrete
@@ -840,7 +851,10 @@ fn saturate_field(t: Type, data: &BTreeMap<String, super::DataInfo>) -> Type {
     saturate_fill(
         t,
         data,
-        &|| Type::Con(Sym::from(CANONICAL), vec![]),
+        &|kind, _, _| match kind {
+            Kind::Row => Type::Row(EffRow::Var(Sym::fresh())),
+            _ => Type::Con(Sym::from(CANONICAL), vec![]),
+        },
         &mut SaturateMemo::new(),
     )
 }
@@ -1174,9 +1188,9 @@ pub(super) fn annotation_scheme(
     let mut memo = SaturateMemo::new();
     let pt: Vec<Type> = annots
         .into_iter()
-        .map(|t| saturate_cons(convert_data_rp(t, &row_names), data, &mut memo))
+        .map(|t| saturate_cons(&d.name, convert_data_rp(t, &row_names), data, &mut memo))
         .collect();
-    let rt = saturate_cons(convert_data_rp(ret, &row_names), data, &mut memo);
+    let rt = saturate_cons(&d.name, convert_data_rp(ret, &row_names), data, &mut memo);
     let mut tvars = BTreeSet::new();
     let mut rvars = BTreeSet::new();
     for t in &pt {
@@ -1199,7 +1213,7 @@ pub(super) fn fn_stub(d: &Decl<Core>, data: &BTreeMap<String, super::DataInfo>) 
         return d.ret.as_ref().map_or_else(
             || Type::Var(Sym::fresh()),
             |ann| {
-                let t = saturate_cons(convert_data(ann), data, &mut SaturateMemo::new());
+                let t = saturate_cons(&d.name, convert_data(ann), data, &mut SaturateMemo::new());
                 let mut vars = BTreeSet::new();
                 collect_type_vars(&t, &mut vars);
                 wrap_forall(&vars.into_iter().collect::<Vec<_>>(), t)

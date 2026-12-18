@@ -1,0 +1,17 @@
+fn grid(rows : Int, cols : Int) : Int =
+  var r := 0
+  var total := 0
+  while r < rows do
+    var c := 0
+    while c < cols do
+      if c == 0 then
+        total += 1
+        c += 1
+      else
+        c += 1
+        total += c
+      total += r
+    r += 1
+  total
+
+fn main() = println(grid(__N__, 2))

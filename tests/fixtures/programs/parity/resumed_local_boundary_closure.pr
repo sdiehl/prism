@@ -1,0 +1,29 @@
+effect Log
+  log(Int) : Int
+
+effect AskFn
+  ask_fn() : (Unit) -> Int
+
+fn invoke(f) = f(())
+
+fn run_all(fs, acc) =
+  match fs of
+    [] => acc
+    f :: rest => run_all(rest, acc + f(()))
+
+fn logged(value) =
+  let fs = [\(_u) -> log(1), \(_u) -> log(2)]
+  let n =
+    handle run_all(fs, 0) with
+      log(item) resume k => k(item)
+      return result => result
+  n + invoke(value)
+
+fn request() = ask_fn()
+
+fn answered() =
+  handle request() with
+    ask_fn() resume k => k(\(_u) -> 40)
+    return result => result
+
+fn main() = println(logged(answered()))

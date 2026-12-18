@@ -1,0 +1,22 @@
+effect Amb
+  choose(Int) : Int
+  reject(Unit) : Int
+
+fn triple(n) : Int ! {Amb} =
+  let a = choose(n)
+  let b = choose(n)
+  if a > 0 && a <= b && a + b == 4 then
+    a * 10 + b
+  else
+    reject(())
+
+fn solutions(n) =
+  handle triple(n) with
+    choose(m) resume k => flatten(map(\(i) -> k(i), range(0, m)))
+    reject(u) resume k => Nil
+    return r => Cons(r, Nil)
+
+fn main() =
+  let s = solutions(5)
+  println(length(s))
+  println(sum(s))

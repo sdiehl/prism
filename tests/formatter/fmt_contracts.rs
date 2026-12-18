@@ -1,14 +1,8 @@
+use crate::support::idempotent_format as fmt;
 // SMT contract surface: `logic fn` declarations and `requires`/`ensures` clauses
 // format canonically and round-trip. The `=` is pushed onto its own
 // indented line so the offside rule cannot shear it off at column 0, and layout
 // idempotence (`format(format(x)) == format(x)`) rides along.
-
-fn fmt(src: &str) -> String {
-    let once = prism::format(src).expect("case must parse");
-    let twice = prism::format(&once).expect("formatted output must parse");
-    assert_eq!(once, twice, "formatter is not idempotent on this case");
-    once
-}
 
 #[test]
 fn logic_fn_and_inline_body_contract() {

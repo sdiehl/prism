@@ -8,6 +8,8 @@
 use std::path::{Path, PathBuf};
 use std::process::{self, Command, Stdio};
 
+use crate::support::prism;
+
 // A program that compiles through every phase and reads no input, so its stdout is
 // deterministic and the interpreter `eval` row always fires.
 const PROGRAM: &str = "fn main() = println(1 + 2)\n";
@@ -42,7 +44,7 @@ fn temp_program(name: &str) -> PathBuf {
 }
 
 fn run(file: &Path, time_compile: bool) -> Output {
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_prism"));
+    let mut cmd = prism();
     cmd.arg("run").arg(file).stdin(Stdio::null());
     if time_compile {
         cmd.env("PRISM_TIME_COMPILE", "1");
@@ -58,7 +60,7 @@ fn run(file: &Path, time_compile: bool) -> Output {
 }
 
 fn build_native(file: &Path, bin: &Path, store: &Path) -> Output {
-    let out = Command::new(env!("CARGO_BIN_EXE_prism"))
+    let out = prism()
         .arg(file)
         .arg("-o")
         .arg(bin)
@@ -76,7 +78,7 @@ fn build_native(file: &Path, bin: &Path, store: &Path) -> Output {
 }
 
 fn build_native_direct(file: &Path, bin: &Path, store: &Path) -> Output {
-    let out = Command::new(env!("CARGO_BIN_EXE_prism"))
+    let out = prism()
         .arg(file)
         .arg("-o")
         .arg(bin)

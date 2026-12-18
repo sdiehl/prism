@@ -3,6 +3,7 @@
 // they exercise the full front end (resolve, check, elaborate) that lives
 // above that crate.
 
+use crate::fixtures::{typed_from_program, typed_from_source};
 use std::collections::BTreeMap;
 #[cfg(not(debug_assertions))]
 use std::collections::BTreeSet;
@@ -295,44 +296,6 @@ fn an_open_callback_row_coalesces_into_the_monadic_ambient() {
 // Compile source through the real front end so fixtures carry the exact
 // desugar shapes: parse -> resolve -> desugar -> typecheck ->
 // elaborate_typed.
-// A loop fixture needs the prelude: `while`/`for` desugar to calls to the
-// prelude's `repeat_while`/`forever` drivers, so a prelude-free loop does
-// not even typecheck.
-fn typed_from_program(
-    src: &str,
-) -> (
-    TypedCore<Elaborated>,
-    VerifyEnv,
-    BTreeMap<String, CtorInfo>,
-    OpGrades,
-) {
-    typed_from_source(&prism::driver::with_prelude(src))
-}
-
-fn typed_from_source(
-    src: &str,
-) -> (
-    TypedCore<Elaborated>,
-    VerifyEnv,
-    BTreeMap<String, CtorInfo>,
-    OpGrades,
-) {
-    let parsed = prism_syntax::parse::parse(src)
-        .expect("fixture parses")
-        .program;
-    // The embedded stdlib alone: a fixture imports only prelude modules,
-    // never a file beside the compiler.
-    let roots = [prism::resolve::Root::Embedded(prism::stdlib::STDLIB)];
-    let resolved = prism::resolve::resolve_modules_in(parsed, &roots).expect("fixture resolves");
-    let program = prism::syntax::desugar::desugar(resolved).expect("fixture desugars");
-    let checked = prism::types::check(&program).expect("fixture typechecks");
-    let grades = checked.op_grades();
-    let ctors = checked.defs.ctors.clone();
-    let elaboration = prism::core::elaborate_typed(&program, &checked).expect("fixture elaborates");
-    let (_compat, typed, env) = elaboration.into_parts();
-    (typed, env, ctors, grades)
-}
-
 fn assert_program_lowering(src: &str) -> TypedLowering {
     assert_compiled_lowering(typed_from_program(src))
 }
@@ -975,36 +938,9 @@ fn raw_effects_sees_through_thunks() {
 
 #[test]
 fn lowering_supports_a_closure_hidden_behind_boundary_variables() {
-    let out = assert_program_lowering(
-        "effect Log
-  log(Int) : Int
-
-fn weight(x) = x * 3
-
-fn invoke(f) = f()
-fn make() = \\() -> 7
-
-fn run_all(fs, acc) =
-  match fs of
-    Nil => acc
-    Cons(f, rest) => run_all(rest, acc + f())
-
-fn logged(f) =
-  let fs = [\\() -> log(weight(1)), \\() -> log(weight(2)), \\() -> log(weight(3))]
-  let n =
-    handle run_all(fs, 0) with
-      log(value) resume k => k(value)
-      return result => result
-  n + invoke(f)
-
-fn square(n) = n * n
-
-fn main() =
-  let stream = srange(1, 100).smap(square).ssum()
-  let f = make()
-  stream + logged(f)
-",
-    );
+    let out = assert_program_lowering(include_str!(
+        "../fixtures/programs/effect_lower/closure_hidden_behind_boundary_variables.pr"
+    ));
     assert_eq!(out.strategy(), StateFusion);
 }
 
@@ -1070,36 +1006,8 @@ fn applying_the_returned_closure_recovers_its_scalar_result() {
 
 #[test]
 fn lowering_supports_a_closure_returned_through_resume() {
-    let source = "effect Log
-  log(Int) : Int
-
-effect AskFn
-  ask_fn() : (Unit) -> Int
-
-fn invoke(f) = f(())
-
-fn run_all(fs, acc) =
-  match fs of
-    Nil => acc
-    Cons(f, rest) => run_all(rest, acc + f(()))
-
-fn logged(value) =
-  let fs = [\\(_u) -> log(1), \\(_u) -> log(2)]
-  let n =
-    handle run_all(fs, 0) with
-      log(item) resume k => k(item)
-      return result => result
-  n + invoke(value)
-
-fn request() = ask_fn()
-
-fn answered() =
-  handle request() with
-    ask_fn() resume k => k(\\(_u) -> 40)
-    return result => result
-
-fn main() = logged(answered())
-";
+    let source =
+        include_str!("../fixtures/programs/effect_lower/closure_returned_through_resume.pr");
     let out = assert_program_lowering(source);
     assert_eq!(out.strategy(), StateFusion);
 }

@@ -10,9 +10,7 @@
 use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::{self, Command, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::process::Command;
 
 use prism::core::Digest;
 use prism::core::HASH_SCHEME;
@@ -27,45 +25,9 @@ use prism::pkg::trust::{
 };
 use prism::resolve::SourceBundleArtifactKind;
 use prism::store::disk::Store;
-use prism::{commit_to_store, default_roots, namespace_identity, with_prelude, Config, DynFlags};
+use prism::{default_roots, namespace_identity, with_prelude, DynFlags};
 
-// A unique scratch directory removed on drop.
-struct TempDir {
-    path: PathBuf,
-}
-
-impl TempDir {
-    fn new(tag: &str) -> Self {
-        static COUNTER: AtomicU64 = AtomicU64::new(0);
-        let n = COUNTER.fetch_add(1, Ordering::Relaxed);
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_or(0, |d| d.as_nanos());
-        let mut path = std::env::temp_dir();
-        path.push(format!("prism-pkg-{tag}-{}-{nanos}-{n}", process::id()));
-        fs::create_dir_all(&path).unwrap();
-        Self { path }
-    }
-
-    fn join(&self, rel: &str) -> PathBuf {
-        self.path.join(rel)
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.path);
-    }
-}
-
-fn have(tool: &str) -> bool {
-    Command::new(tool)
-        .arg("--version")
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .is_ok_and(|s| s.success())
-}
+use crate::support::{commit_program as commit, have, store_cfg, TempDir};
 
 // Two functions with an internal edge, using no stdlib beyond primitive `+`.
 const PROG_PLAIN: &str = "fn double(x) = x + x\nfn quad(x) = double(double(x))\n";
@@ -73,22 +35,6 @@ const PROG_PLAIN: &str = "fn double(x) = x + x\nfn quad(x) = double(double(x))\n
 // A function that calls a stdlib definition (`map`), so its closure reaches the
 // shared baseline.
 const PROG_STDLIB: &str = "fn inc(xs) = map(\\(x) -> x + 1, xs)\n";
-
-fn store_cfg(root: PathBuf) -> Config {
-    let mut cfg = Config::default();
-    cfg.update_flags(|flags| flags.store = true);
-    cfg.update_flags(|flags| flags.store_path = Some(root));
-    cfg.update_flags(|flags| flags.quiet = true);
-    cfg
-}
-
-// Commit a program into a fresh store, returning the opened store.
-fn commit(prog: &str, root: &Path) -> Store {
-    let cfg = store_cfg(root.to_path_buf());
-    commit_to_store(&with_prelude(prog), &default_roots(Path::new(".")), &cfg)
-        .expect("commit_to_store");
-    Store::open_or_create(root).expect("open store")
-}
 
 fn hash_of(store: &Store, name: &str) -> String {
     store
@@ -102,7 +48,7 @@ fn hash_of(store: &Store, name: &str) -> String {
 
 #[test]
 fn disk_transport_round_trips_and_verifies() {
-    let tmp = TempDir::new("disk");
+    let tmp = TempDir::new("pkg-transport", "disk");
     let store = commit(PROG_PLAIN, &tmp.join("store"));
     let hash = hash_of(&store, "double");
 
@@ -117,7 +63,7 @@ fn disk_transport_round_trips_and_verifies() {
 
 #[test]
 fn fetch_rejects_a_corrupted_object() {
-    let tmp = TempDir::new("corrupt");
+    let tmp = TempDir::new("pkg-transport", "corrupt");
     let store = commit(PROG_PLAIN, &tmp.join("store"));
     let hash = hash_of(&store, "double");
     let good = store.get(&hash).unwrap();
@@ -138,7 +84,7 @@ fn fetch_rejects_a_corrupted_object() {
 
 #[test]
 fn push_closure_dedups_the_stdlib_baseline() {
-    let tmp = TempDir::new("dedup");
+    let tmp = TempDir::new("pkg-transport", "dedup");
     let src = commit(PROG_STDLIB, &tmp.join("src"));
     let inc = hash_of(&src, "inc");
     let baseline: BTreeSet<String> = prism::pkg::stdlib_baseline().unwrap();
@@ -181,7 +127,7 @@ fn git_adapter_replicates_a_store_with_verification() {
         eprintln!("skipping: git not installed");
         return;
     }
-    let tmp = TempDir::new("git");
+    let tmp = TempDir::new("pkg-transport", "git");
     let src = commit(PROG_STDLIB, &tmp.join("src"));
     let inc = hash_of(&src, "inc");
     let baseline = prism::pkg::stdlib_baseline().unwrap();
@@ -218,7 +164,7 @@ fn git_adapter_replicates_a_store_with_verification() {
 
 #[test]
 fn export_is_a_source_level_fixpoint() {
-    let tmp = TempDir::new("export");
+    let tmp = TempDir::new("pkg-transport", "export");
     let roots = default_roots(Path::new("."));
 
     let full1 = with_prelude(PROG_PLAIN);
@@ -332,9 +278,9 @@ fn signed_index_round_trips_and_detects_tampering() {
         eprintln!("skipping: ssh-keygen not installed");
         return;
     }
-    let tmp = TempDir::new("sign");
+    let tmp = TempDir::new("pkg-transport", "sign");
     let identity = "test@prism";
-    let (key, allowed) = ssh_keypair(&tmp.path, identity);
+    let (key, allowed) = ssh_keypair(tmp.path(), identity);
     let flags = ssh_flags(&key, &allowed, identity);
 
     let rows = vec![IndexRow {
@@ -392,7 +338,7 @@ fn unsigned_mode_produces_no_signature() {
 
 #[test]
 fn log_is_append_only_and_detects_repoints() {
-    let tmp = TempDir::new("log");
+    let tmp = TempDir::new("pkg-transport", "log");
     let log = Log::at(tmp.join("log"));
 
     assert_eq!(
@@ -493,7 +439,7 @@ fn publish_unsigned(root: &Path, name: &str, tag: &str) -> IndexRow {
 
 #[test]
 fn publish_writes_the_pointer_and_a_log_row() {
-    let tmp = TempDir::new("publish");
+    let tmp = TempDir::new("pkg-transport", "publish");
     let store_root = tmp.join("store");
     let row = publish_unsigned(&store_root, "http", "2.0");
 
@@ -511,7 +457,7 @@ fn publish_writes_the_pointer_and_a_log_row() {
 
 #[test]
 fn audit_passes_the_green_path_and_names_each_failure() {
-    let tmp = TempDir::new("audit");
+    let tmp = TempDir::new("pkg-transport", "audit");
     let store_root = tmp.join("store");
     let row = publish_unsigned(&store_root, "http", "2.0");
 
@@ -587,7 +533,7 @@ fn audit_passes_the_green_path_and_names_each_failure() {
 
 #[test]
 fn verify_closure_counts_the_user_objects() {
-    let tmp = TempDir::new("closure");
+    let tmp = TempDir::new("pkg-transport", "closure");
     let src = commit(PROG_PLAIN, &tmp.join("store"));
     let quad = hash_of(&src, "quad");
     let baseline = prism::pkg::stdlib_baseline().unwrap();
@@ -603,7 +549,7 @@ fn verify_closure_counts_the_user_objects() {
 // the next publish writes the header and entry 0, healing it.
 #[test]
 fn empty_log_file_is_uninitialized_not_bricked() {
-    let tmp = TempDir::new("log-empty");
+    let tmp = TempDir::new("pkg-transport", "log-empty");
     let path = tmp.join("log");
     fs::write(&path, "").unwrap();
     let log = Log::at(&path);
@@ -626,7 +572,7 @@ fn empty_log_file_is_uninitialized_not_bricked() {
 // file; the next append must not write a second header.
 #[test]
 fn header_only_log_appends_without_a_second_header() {
-    let tmp = TempDir::new("log-header-only");
+    let tmp = TempDir::new("pkg-transport", "log-header-only");
     let path = tmp.join("log");
     let log = Log::at(&path);
     log.append(
@@ -670,7 +616,7 @@ fn header_only_log_appends_without_a_second_header() {
 // removing an entry would produce. Density still catches it.
 #[test]
 fn a_sequence_hole_is_a_loud_error_not_a_renumbering() {
-    let tmp = TempDir::new("log-hole");
+    let tmp = TempDir::new("pkg-transport", "log-hole");
     let path = tmp.join("log");
     let header = "prism-pkg-log\tv5";
     fs::write(&path, format!("{header}\n")).unwrap();
@@ -707,7 +653,7 @@ fn a_sequence_hole_is_a_loud_error_not_a_renumbering() {
 // skipping would desynchronize the numbering under the reader's feet.
 #[test]
 fn an_unrecognized_line_is_a_loud_error() {
-    let tmp = TempDir::new("log-garbage");
+    let tmp = TempDir::new("pkg-transport", "log-garbage");
     let path = tmp.join("log");
     let log = Log::at(&path);
     log.append(
@@ -733,7 +679,7 @@ fn an_unrecognized_line_is_a_loud_error() {
 // hashes to what its successor committed.
 #[test]
 fn editing_a_line_in_place_breaks_the_chain() {
-    let tmp = TempDir::new("log-chain-tamper");
+    let tmp = TempDir::new("pkg-transport", "log-chain-tamper");
     let path = tmp.join("log");
     let log = Log::at(&path);
     for (name, c) in [("http", 'a'), ("geo", 'b'), ("tz", 'c')] {
@@ -762,7 +708,7 @@ fn editing_a_line_in_place_breaks_the_chain() {
 // who pinned the longer log's head.
 #[test]
 fn suffix_truncation_moves_the_chain_head() {
-    let tmp = TempDir::new("log-chain-head");
+    let tmp = TempDir::new("pkg-transport", "log-chain-head");
     let path = tmp.join("log");
     let log = Log::at(&path);
     for (name, c) in [("http", 'a'), ("geo", 'b')] {
@@ -791,7 +737,7 @@ fn suffix_truncation_moves_the_chain_head() {
 #[test]
 fn a_legacy_log_is_rejected_outright() {
     for legacy_header in ["prism-pkg-log\tv3", "prism-pkg-log\tv4"] {
-        let tmp = TempDir::new("log-legacy");
+        let tmp = TempDir::new("pkg-transport", "log-legacy");
         let path = tmp.join("log");
         fs::write(
             &path,

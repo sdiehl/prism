@@ -1,6 +1,6 @@
 [package]
 name = "prism"
-version = "0.28.0"
+version = "0.29.0"
 authors = ["Stephen Diehl <stephen.m.diehl@gmail.com>"]
 categories = ["compilers"]
 default-run = "prism"
@@ -159,6 +159,17 @@ assert_is_empty = "allow"
 debug = "line-tables-only"
 split-debuginfo = "unpacked"
 
+# Tests compile and interpret Prism programs, so their run time is the compiler's
+# own speed. Light optimization of the workspace cuts that run time by more than
+# three and a half times for a few seconds on an incremental rebuild; a higher
+# level builds slower and runs the corpus tests no faster. Debug assertions and
+# overflow checks stay on, inherited from the development profile.
+[profile.test]
+opt-level = 1
+
+[profile.test.package."*"]
+opt-level = 3
+
 # The web playground bundle must stay within the size ratchet in CI, so the
 # wasm build trades compile time and speed for size: whole-program LTO, one
 # codegen unit, size-first codegen, and no unwinding machinery (nothing in the
@@ -199,7 +210,7 @@ exclude = ["tools/prismup"]
 resolver = "2"
 
 [workspace.package]
-version = "0.28.0"
+version = "0.29.0"
 authors = ["Stephen Diehl <stephen.m.diehl@gmail.com>"]
 edition = "2021"
 license = "MIT"

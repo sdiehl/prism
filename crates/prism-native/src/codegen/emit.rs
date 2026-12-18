@@ -32,8 +32,8 @@ const CLOSURE_TAG_MASK: u64 = i64::MAX.cast_unsigned();
 const TAGGED_INT_VALUE_BITS: u32 = i64::BITS - 2;
 
 use super::abi::{
-    ctor_tag, field_slot_off, idx64, require_scalar_plan, ScalarPlan, HDR_BYTES, NULL_WORD,
-    RESERVED_HEAP_TAGS, TAG_OFF,
+    ctor_tag, field_slot_off, idx64, require_scalar_plan, scalar_plan, ScalarPlan, HDR_BYTES,
+    NULL_WORD, RESERVED_HEAP_TAGS, TAG_OFF,
 };
 use super::dispatch::partial_app_body;
 use super::isa::{Buf, Cmp, FloatBinOp, FloatIntrinsic, IntOp, Isa};
@@ -55,7 +55,89 @@ use prism_syntax::names::generated_param;
 
 // Variable identity stays `Sym` end-to-end; the value is the SSA register name
 // (`%t3`, `%a0`, ...), the legitimate output-edge text.
-type Regs = BTreeMap<Sym, String>;
+// Keep representation facts local to the binding. Rebinding a parameter,
+// capture or pattern variable always clears a previous proof. These facts
+// only suppress machine operations after the ownership check has run.
+#[derive(Clone, Default)]
+struct Regs {
+    bindings: BTreeMap<Sym, (String, bool)>,
+    // A verified dup immediately spent by one read-only instruction.
+    loan: Option<Sym>,
+}
+
+impl Regs {
+    fn get(&self, name: &Sym) -> Option<&String> {
+        self.bindings.get(name).map(|(reg, _)| reg)
+    }
+
+    fn insert(&mut self, name: Sym, reg: String) {
+        self.bindings.insert(name, (reg, false));
+    }
+
+    fn loaned(&self, v: &Value) -> bool {
+        matches!(v, Value::Var(x) if Some(*x) == self.loan)
+    }
+
+    fn immediate(&self, v: &Value) -> bool {
+        match v {
+            Value::Var(x) => self
+                .bindings
+                .get(x)
+                .is_some_and(|(_, immediate)| *immediate),
+            _ => v.literal_scalar_type().is_some_and(|ty| {
+                matches!(
+                    scalar_plan(&ty),
+                    Ok(ScalarPlan::ZeroWord | ScalarPlan::TaggedImmediate)
+                )
+            }),
+        }
+    }
+
+    fn bind(&self, name: Sym, reg: String, rhs: &Comp) -> Self {
+        // An inlined expression can end in a comparison after local binds.
+        // Only look up aliases in the scope that actually introduced them.
+        let mut result = rhs;
+        while let Comp::Bind(_, _, tail) = result {
+            result = tail;
+        }
+        let immediate = match result {
+            Comp::Return(v) if !matches!(rhs, Comp::Bind(..)) => self.immediate(v),
+            Comp::Io(
+                IoOp::Print
+                | IoOp::PrintF
+                | IoOp::PrintS
+                | IoOp::PrintNl
+                | IoOp::Srand
+                | IoOp::Rand,
+                _,
+            )
+            | Comp::RefSet(..)
+            | Comp::Dup(_)
+            | Comp::Drop(_) => true,
+            Comp::StrBuiltin(b, _) => matches!(b.abi().result(), AbiResult::RetagImmediate),
+            Comp::Prim(op, _, _) => matches!(
+                op,
+                CoreOp::Eq
+                    | CoreOp::Ne
+                    | CoreOp::Lt
+                    | CoreOp::Le
+                    | CoreOp::Gt
+                    | CoreOp::Ge
+                    | CoreOp::Eqf
+                    | CoreOp::Nef
+                    | CoreOp::Ltf
+                    | CoreOp::Lef
+                    | CoreOp::Gtf
+                    | CoreOp::Gef
+            ),
+            _ => false,
+        };
+        let mut next = self.clone();
+        next.loan = None;
+        next.bindings.insert(name, (reg, immediate));
+        next
+    }
+}
 
 fn closure_tag(owner: Sym, ordinal: usize) -> usize {
     let mut hasher = blake3::Hasher::new();
@@ -261,7 +343,7 @@ impl<'a, I: Isa> Cg<'a, I> {
         params: &[Sym],
         body: &Comp,
     ) -> Result<String, String> {
-        // `Sym` orders by intern id, so sort captures by name to keep the closure
+        // Sort captures explicitly by spelling to keep the closure
         // cell layout (and `_fv` numbering) byte-stable across runs. Each capture
         // fills one word of the cell, an invariant the typed verifier checks on
         // every binding referenced across a suspension, so the capture count
@@ -443,7 +525,9 @@ impl<'a, I: Isa> Cg<'a, I> {
                 let r = self.value(regs, &args[0])?;
                 self.isa
                     .call_void(&mut self.b, rt::PRINT_INT, slice::from_ref(&r));
-                self.rc_dec(&r);
+                if !regs.immediate(&args[0]) {
+                    self.rc_dec(&r);
+                }
             }
             IoOp::PrintF => {
                 let r = self.value(regs, &args[0])?;
@@ -486,21 +570,73 @@ impl<'a, I: Isa> Cg<'a, I> {
         Ok(self.isa.const_int(&mut self.b, 0))
     }
 
+    // RC insertion has proved a live owner by emitting a dup. For an
+    // adjacent non-capturing read the original token lasts through the
+    // instruction. Cancel exactly one retain and its matching release.
+    fn lower_binding(
+        &mut self,
+        regs: &Regs,
+        head: &Comp,
+        name: Sym,
+        rest: &Comp,
+    ) -> Result<Regs, String> {
+        if let Comp::Dup(Value::Var(x)) = head {
+            let read = match rest {
+                Comp::Bind(first, _, _) => first.as_ref(),
+                other => other,
+            };
+            let is_x = |v: &Value| matches!(v, Value::Var(y) if x == y);
+            let once = match read {
+                Comp::StrBuiltin(op, args) if op.reads_arguments() => {
+                    args.iter().filter(|v| is_x(v)).count() == 1
+                }
+                Comp::Prim(_, a, b) => is_x(a) != is_x(b),
+                Comp::RefGet(v) => is_x(v),
+                _ => false,
+            };
+            if *x != name && once {
+                let mut next = regs.bind(name, self.isa.fresh_zero(&mut self.b), head);
+                next.loan = Some(*x);
+                return Ok(next);
+            }
+        }
+        let r = self.lower(regs, head)?;
+        Ok(regs.bind(name, r, head))
+    }
+
     fn lower(&mut self, regs: &Regs, c: &Comp) -> Result<String, String> {
         match c {
             Comp::Return(v) | Comp::Force(v) => self.value(regs, v),
             Comp::Bind(m, x, n) => {
-                let r = self.lower(regs, m)?;
-                let mut r2 = regs.clone();
-                r2.insert(*x, r);
+                let r2 = self.lower_binding(regs, m, *x, n)?;
                 self.lower(&r2, n)
             }
             Comp::Prim(op, a, b) => {
-                let a = self.value(regs, a)?;
-                let b = self.value(regs, b)?;
-                let r = self.prim(*op, &a, &b);
-                self.rc_dec(&a);
-                self.rc_dec(&b);
+                let x = self.value(regs, a)?;
+                let y = self.value(regs, b)?;
+                let left = regs.immediate(a);
+                let right = regs.immediate(b);
+                // Int producers normalize every in-range result (prism_int.c).
+                // A heap integer therefore cannot equal a tagged integer.
+                let r = match (op, a, b) {
+                    (CoreOp::Eq | CoreOp::Ne, _, _) if left || right => {
+                        self.tagged_cmp(*op, &x, &y)
+                    }
+                    (CoreOp::Lt | CoreOp::Le | CoreOp::Gt | CoreOp::Ge, _, _) if left && right => {
+                        self.tagged_cmp(*op, &x, &y)
+                    }
+                    (CoreOp::Add | CoreOp::Sub, _, Value::Int(n)) => {
+                        self.prim_addsub(*op, &x, &y, Some(*n))
+                    }
+                    (CoreOp::Add, Value::Int(n), _) => self.prim_addsub(*op, &y, &x, Some(*n)),
+                    _ => self.prim(*op, &x, &y),
+                };
+                if !left && !regs.loaned(a) {
+                    self.rc_dec(&x);
+                }
+                if !right && !regs.loaned(b) {
+                    self.rc_dec(&y);
+                }
                 Ok(r)
             }
             Comp::Call(name, args) => {
@@ -680,7 +816,9 @@ impl<'a, I: Isa> Cg<'a, I> {
                         AbiArg::BoxedFloat => self.unbox(&v),
                         AbiArg::Raw => v.clone(),
                     });
-                    owned.push(v);
+                    if !regs.immediate(a) && !regs.loaned(a) {
+                        owned.push(v);
+                    }
                 }
                 let t = self.dst(|i, b, d| i.call(b, d, &sym, &avs));
                 let out = match abi.result() {
@@ -701,14 +839,16 @@ impl<'a, I: Isa> Cg<'a, I> {
                 }
                 Ok(out)
             }
-            Comp::Dup(v) => {
+            Comp::Dup(v) | Comp::Drop(v) => {
                 let r = self.value(regs, v)?;
-                self.isa.call_void(&mut self.b, rt::RC_INC, &[r]);
-                Ok(self.isa.fresh_zero(&mut self.b))
-            }
-            Comp::Drop(v) => {
-                let r = self.value(regs, v)?;
-                self.isa.call_void(&mut self.b, rt::RC_DEC, &[r]);
+                if !regs.immediate(v) {
+                    let sym = if matches!(c, Comp::Dup(_)) {
+                        rt::RC_INC
+                    } else {
+                        rt::RC_DEC
+                    };
+                    self.isa.call_void(&mut self.b, sym, &[r]);
+                }
                 Ok(self.isa.fresh_zero(&mut self.b))
             }
             Comp::WithReuse { token, freed, body } => {
@@ -760,7 +900,9 @@ impl<'a, I: Isa> Cg<'a, I> {
             Comp::RefGet(c) => {
                 let cv = self.value(regs, c)?;
                 let r = self.dst(|i, b, d| i.call(b, d, rt::REF_GET, slice::from_ref(&cv)));
-                self.rc_dec(&cv);
+                if !regs.loaned(c) {
+                    self.rc_dec(&cv);
+                }
                 Ok(r)
             }
             Comp::RefSet(c, v) => {
@@ -787,9 +929,7 @@ impl<'a, I: Isa> Cg<'a, I> {
                         }
                     }
                 }
-                let r = self.lower(regs, m)?;
-                let mut r2 = regs.clone();
-                r2.insert(*x, r);
+                let r2 = self.lower_binding(regs, m, *x, n)?;
                 self.lower_tail(&r2, n)
             }
             Comp::If(v, t, e) => self.lower_if(regs, v, t, e, true).map(|_| ()),
@@ -1105,14 +1245,14 @@ impl<'a, I: Isa> Cg<'a, I> {
                 let args = [a.to_string(), b.to_string()];
                 self.dst(|i, bf, d| i.call(bf, d, sym, &args))
             }
-            CoreOp::Add | CoreOp::Sub => self.prim_addsub(op, a, b),
+            CoreOp::Add | CoreOp::Sub => self.prim_addsub(op, a, b, None),
             CoreOp::Eq | CoreOp::Ne | CoreOp::Lt | CoreOp::Le | CoreOp::Gt | CoreOp::Ge => {
                 self.prim_icmp(op, a, b)
             }
         }
     }
 
-    fn prim_addsub(&mut self, op: CoreOp, a: &str, b: &str) -> String {
+    fn prim_addsub(&mut self, op: CoreOp, a: &str, b: &str, literal: Option<i64>) -> String {
         let cond = self.both_imm(a, b);
         let fast = self.b.label();
         let slow = self.b.label();
@@ -1126,16 +1266,30 @@ impl<'a, I: Isa> Cg<'a, I> {
         let fastok = self.b.label();
         self.isa.cond_br(&mut self.b, &cond, &fast, &slow);
         self.isa.open_block(&mut self.b, &fast);
-        let ua = self.untag(a);
-        let ub = self.untag(b);
-        let r = self.dst(|i, bf, d| i.bin(bf, d, instr, &ua, &ub));
-        let one = self.isa.const_int(&mut self.b, 1);
-        let s = self.dst(|i, bf, d| i.bin(bf, d, IntOp::Shl, &r, &one));
-        let back = self.dst(|i, bf, d| i.bin(bf, d, IntOp::Ashr, &s, &one));
-        let fit = self.dst(|i, bf, d| i.icmp(bf, d, Cmp::Eq, &back, &r));
-        self.isa.cond_br(&mut self.b, &fit, &fastok, &slow);
-        self.isa.open_block(&mut self.b, &fastok);
-        let rf = self.dst(|i, bf, d| i.bin(bf, d, IntOp::Or, &s, &one));
+        let rf = if let Some(n) = literal {
+            // Changing a tagged word by twice the literal preserves its tag.
+            // With a known direction, signed wrap is exactly a reversal of
+            // order. Subtract directly so the minimum literal also works.
+            let delta = self.isa.const_int(&mut self.b, n.wrapping_shl(1));
+            let r = self.dst(|i, bf, d| i.bin(bf, d, instr, a, &delta));
+            let increasing = (op == CoreOp::Add) == (n >= 0);
+            let pred = if increasing { Cmp::Ge } else { Cmp::Le };
+            let fit = self.dst(|i, bf, d| i.icmp(bf, d, pred, &r, a));
+            self.isa.cond_br(&mut self.b, &fit, &fastok, &slow);
+            self.isa.open_block(&mut self.b, &fastok);
+            r
+        } else {
+            let ua = self.untag(a);
+            let ub = self.untag(b);
+            let r = self.dst(|i, bf, d| i.bin(bf, d, instr, &ua, &ub));
+            let one = self.isa.const_int(&mut self.b, 1);
+            let s = self.dst(|i, bf, d| i.bin(bf, d, IntOp::Shl, &r, &one));
+            let back = self.dst(|i, bf, d| i.bin(bf, d, IntOp::Ashr, &s, &one));
+            let fit = self.dst(|i, bf, d| i.icmp(bf, d, Cmp::Eq, &back, &r));
+            self.isa.cond_br(&mut self.b, &fit, &fastok, &slow);
+            self.isa.open_block(&mut self.b, &fastok);
+            self.dst(|i, bf, d| i.bin(bf, d, IntOp::Or, &s, &one))
+        };
         let pf = self.b.cur.clone();
         self.isa.jump_merge(&mut self.b, &merge, &rf);
         self.isa.open_block(&mut self.b, &slow);
@@ -1149,11 +1303,7 @@ impl<'a, I: Isa> Cg<'a, I> {
         out
     }
 
-    fn prim_icmp(&mut self, op: CoreOp, a: &str, b: &str) -> String {
-        let cond = self.both_imm(a, b);
-        let fast = self.b.label();
-        let slow = self.b.label();
-        let merge = self.b.label();
+    fn tagged_cmp(&mut self, op: CoreOp, a: &str, b: &str) -> String {
         let pred = match op {
             CoreOp::Eq => Cmp::Eq,
             CoreOp::Ne => Cmp::Ne,
@@ -1162,22 +1312,28 @@ impl<'a, I: Isa> Cg<'a, I> {
             CoreOp::Gt => Cmp::Gt,
             _ => Cmp::Ge,
         };
+        let c = self.dst(|i, bf, d| i.icmp(bf, d, pred, a, b));
+        let z = self.dst(|i, bf, d| i.zext(bf, d, &c));
+        self.retag(&z)
+    }
+
+    fn prim_icmp(&mut self, op: CoreOp, a: &str, b: &str) -> String {
+        let cond = self.both_imm(a, b);
+        let fast = self.b.label();
+        let slow = self.b.label();
+        let merge = self.b.label();
         // Tagging is order-preserving, so immediates compare as tagged words.
         self.used_rt.insert(rt::INT_CMP.into(), 2);
         self.isa.cond_br(&mut self.b, &cond, &fast, &slow);
         self.isa.open_block(&mut self.b, &fast);
-        let c1 = self.dst(|i, bf, d| i.icmp(bf, d, pred, a, b));
-        let z1 = self.dst(|i, bf, d| i.zext(bf, d, &c1));
-        let rf = self.retag(&z1);
+        let rf = self.tagged_cmp(op, a, b);
         let pf = self.b.cur.clone();
         self.isa.jump_merge(&mut self.b, &merge, &rf);
         self.isa.open_block(&mut self.b, &slow);
         let args = [a.to_string(), b.to_string()];
         let c = self.dst(|i, bf, d| i.call(bf, d, rt::INT_CMP, &args));
         let zero = self.isa.const_int(&mut self.b, 0);
-        let c2 = self.dst(|i, bf, d| i.icmp(bf, d, pred, &c, &zero));
-        let z2 = self.dst(|i, bf, d| i.zext(bf, d, &c2));
-        let rs = self.retag(&z2);
+        let rs = self.tagged_cmp(op, &c, &zero);
         let ps = self.b.cur.clone();
         self.isa.jump_merge(&mut self.b, &merge, &rs);
         let out = self.b.tmp();
@@ -1229,7 +1385,7 @@ impl<'a, I: Isa> Cg<'a, I> {
             return self.trmc_function(f, body, mode);
         }
         self.b.reset();
-        let mut regs = Regs::new();
+        let mut regs = Regs::default();
         let params = Self::bind_a_params(&mut regs, &f.params);
         self.cur_arity = f.params.len();
         let header = self.isa.fn_define(&Self::sym(f.name.as_str()), &params);
@@ -1249,7 +1405,7 @@ impl<'a, I: Isa> Cg<'a, I> {
     fn trmc_function(&mut self, f: &CoreFn, body: &Comp, mode: TrmcMode) -> Result<String, String> {
         let sym = super::trmc_symbol(f.name.as_str());
         self.b.reset();
-        let mut regs = Regs::new();
+        let mut regs = Regs::default();
         let mut params = Self::bind_a_params(&mut regs, &f.params);
         let extra = format!("%a{}", f.params.len());
         params.push(extra.clone());
@@ -1303,7 +1459,7 @@ impl<'a, I: Isa> Cg<'a, I> {
         let body = self.lams[idx].body.clone();
 
         self.b.reset();
-        let mut regs = Regs::new();
+        let mut regs = Regs::default();
         let mut all_params = Vec::new();
         for (i, fv) in free_vars.iter().enumerate() {
             let r = format!("%_fv{i}");
@@ -1378,6 +1534,27 @@ mod tests {
     use prism_core::core::builtins::{Builtin, BuiltinKind, BUILTINS};
 
     use super::super::abi;
+    use super::{Comp, CoreOp, IoOp, Regs, Sym, Value};
+
+    #[test]
+    fn immediate_proofs_stop_at_shadowing_and_integer_promotion() {
+        let x = Sym::fresh();
+        let y = Sym::fresh();
+        let read = Comp::Io(IoOp::ReadInt, vec![]);
+        let byte = Comp::StrBuiltin(Builtin::ByteAt, vec![Value::Str("a".into()), Value::Int(0)]);
+        let mut regs = Regs::default().bind(x, "byte".into(), &byte);
+        let var = Value::Var(x);
+        assert!(regs.immediate(&var));
+        assert!(!regs.immediate(&Value::Float(1.0)));
+        let add = Comp::Prim(CoreOp::Add, var.clone(), Value::Int(1));
+        let unknown = regs.bind(y, "sum".into(), &add);
+        assert!(!unknown.immediate(&Value::Var(y)));
+        let nested = Comp::Bind(Box::new(read), x, Box::new(Comp::Return(var.clone())));
+        let inner = regs.bind(y, "input".into(), &nested);
+        assert!(!inner.immediate(&Value::Var(y)));
+        regs.insert(x, "field".into());
+        assert!(!regs.immediate(&var));
+    }
 
     fn c_def(name: &str) -> i64 {
         let prefix = format!("#define {name} ");

@@ -1261,6 +1261,15 @@ pub fn convention_clone(function: &str, n: usize) -> String {
     format!("{function}$ec{n}")
 }
 
+/// A quantified parameter omitted from a partially applied constructor.
+///
+/// Number first occurrences within a declaration, independently of the
+/// process interner. Repeated uses of the same spine share one occurrence.
+#[must_use]
+pub fn implicit_parameter(owner: &str, occurrence: usize, slot: usize) -> String {
+    format!("$implicit{occurrence}_{slot}_{owner}")
+}
+
 /// A function quantifier the verifier's substitution renames away from a
 /// collision with a name it just inserted.
 ///

@@ -50,6 +50,8 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - run: python3 scripts/scoreboard.py --check
+      - run: python3 scripts/test_line_budget.py
+      - run: python3 scripts/line_budget.py
 
   # The toolchain installer is excluded from the workspace (its HTTP/TLS tree
   # must never burden the compiler build), so nothing else in CI compiles it; a
@@ -230,9 +232,19 @@ jobs:
 
   # The C-runtime sanitizer + structural-backstop parity re-runs, split off `test`
   # so they run in parallel instead of tailing it (free runners: wall-clock, not cost).
+  # The two instrumented runtimes are independent whole-corpus runs, so each
+  # gets its own machine.
   sanitizers:
-    name: Sanitizers
+    name: Sanitizers (${{ matrix.name }})
     runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: ASan + UBSan runtime
+            cc-flags: "-fsanitize=address,undefined -fno-sanitize-recover=all"
+          - name: runtime structural backstop
+            cc-flags: "-DPRISM_RT_DEBUG"
     env:
       LLVM_SYS_221_PREFIX: /usr/lib/llvm-22
       PRISM_REAL_CC: /usr/lib/llvm-22/bin/clang
@@ -253,17 +265,29 @@ jobs:
           prefix-key: "v1-libm"
       - name: Install LLVM 22
         uses: ./.github/actions/setup-llvm
-      - name: ASan + UBSan runtime
+      - name: Native parity under the ${{ matrix.name }}
         env:
-          PRISM_CC_FLAGS: "-fsanitize=address,undefined -fno-sanitize-recover=all"
+          PRISM_CC_FLAGS: ${{ matrix.cc-flags }}
           ASAN_OPTIONS: "detect_leaks=0:abort_on_error=1"
         run: cargo test --test native native_matches_interpreter
-      - name: Runtime structural backstop
-        env:
-          PRISM_CC_FLAGS: "-DPRISM_RT_DEBUG"
-        run: cargo test --test native native_matches_interpreter
 
-  # The non-test verification steps, split out of the sharded `test` job below so
+  bootstrap-compatibility:
+    name: Previous-release compiler compatibility
+    runs-on: ubuntu-24.04
+    env:
+      LLVM_SYS_221_PREFIX: /usr/lib/llvm-22
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          # The compatibility build verifies the tag against a pinned commit.
+          fetch-depth: 0
+      - uses: ./.github/actions/setup-llvm
+      - name: Build compiler components with the previous release
+        run: |
+          export PATH="$LLVM_SYS_221_PREFIX/bin:$PATH"
+          python3 scripts/bootstrap_check.py
+
+  # The Rust-side verification steps, split out of the sharded `test` job below so
   # they run once instead of being duplicated across every shard.
   checks:
     name: Checks
@@ -316,67 +340,92 @@ jobs:
       - name: Run doctests
         run: cargo test --doc
 
-      - name: Check prism formatting
-        run: |
-          cargo build --all --release 2>/dev/null
-          ./target/release/prism fmt --check
+  # The checks that run the release compiler over the tree. They are independent
+  # of each other, so each runs on its own machine. All of them restore the same
+  # dependency cache, and only the one that builds the most saves it, so the
+  # release build is compiled once and reused.
+  compiler-checks:
+    name: ${{ matrix.name }}
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # PRISM_CORE_LINT runs Core Lint between every optimization pass, so the
+          # whole example corpus is the lint's gate: a pass that produces ill-formed
+          # Core (an escaped binder, a reuse token spent twice) aborts the compile.
+          - name: Formatting, late passes and examples
+            run: |
+              ./target/release/prism fmt --check
+              python3 scripts/verify-opt.py
+              PRISM_CORE_LINT=1 ./target/release/prism run --examples
+          - name: Effect lowering inventory
+            run: python3 scripts/effect_inventory.py
+          # The stdlib and the package world are held to the house style rules;
+          # exceptions are carried as counted allow pragmas, never silently. The
+          # examples are reported, not gated: their findings count is visible in
+          # the log while the corpus is brought under the rules.
+          - name: Package world and lint
+            run: |
+              ./target/release/prism pkg check-world packages --strict
+              ./target/release/prism lint lib/std packages
+              ./target/release/prism lint --advisory examples | tail -n 1
+          # The committed Standard Library Reference is generated from the stdlib
+          # sources; fail if it drifts, and run the doctests in its `-- |` comments.
+          #
+          # The book's prose blocks and the `docs/examples/*.pr` files pulled in via
+          # `{{#include}}` are live-checked only by the `prism mdbook` preprocessor,
+          # which runs solely under `mdbook build`. That build lived only in pages.yml
+          # (main-only), so a doc block that stopped type-checking (e.g. an example
+          # instance missing a newly-required class method) surfaced on the post-merge
+          # Pages deploy instead of on the PR. Run the same strict build here so a stale
+          # doc block is a red PR check, not a red main deploy.
+          # `PRISM_MDBOOK_STRICT=1` turns a non-type-checking block fatal.
+          - name: Stdlib docs and book
+            run: |
+              ./target/release/prism docs --stdlib --check --out docs/src/stdlib
+              ./target/release/prism docs --stdlib --test
+              cargo install mdbook mdbook-tabs
+              PRISM_MDBOOK_STRICT=1 mdbook build docs
+          # The committed generated artifacts whose currency no ordinary test
+          # asserts. Several of them (the frozen parser corpus, the production
+          # manifest, the generated Type parser, the book figures) had no CI gate at
+          # all, so one could be deleted or go stale and still pass every job here
+          # while the local run failed. `just` exists only inside the nix shell, so
+          # this calls the script the recipe wraps. It builds the binaries it needs.
+          - name: Generated artifacts
+            run: ./scripts/artifacts-check.sh
+            saves-cache: true
+    env:
+      LLVM_SYS_221_PREFIX: /usr/lib/llvm-22
+      PRISM_REAL_CC: /usr/lib/llvm-22/bin/clang
+      PRISM_CC: ${{ github.workspace }}/scripts/clang-sccache
+      RUSTC_WRAPPER: sccache
+    steps:
+      - uses: actions/checkout@v7
 
-      - name: Validate late optimization passes
-        run: python3 scripts/verify-opt.py
+      - name: Setup Rust toolchain
+        run: rustup show
 
-      # The committed Standard Library Reference is generated from the stdlib
-      # sources; fail if it drifts, and run the doctests in its `-- |` comments.
-      - name: Check stdlib docs
-        run: |
-          ./target/release/prism docs --stdlib --check --out docs/src/stdlib
-          ./target/release/prism docs --stdlib --test
+      - name: Cache dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          prefix-key: "v1-libm"
+          shared-key: compiler-checks
+          save-if: ${{ matrix.saves-cache == true }}
 
-      # The book's prose blocks and the `docs/examples/*.pr` files pulled in via
-      # `{{#include}}` are live-checked only by the `prism mdbook` preprocessor,
-      # which runs solely under `mdbook build`. That build lived only in pages.yml
-      # (main-only), so a doc block that stopped type-checking (e.g. an example
-      # instance missing a newly-required class method) surfaced on the post-merge
-      # Pages deploy instead of on the PR. Run the same strict build here so a stale
-      # doc block is a red PR check, not a red main deploy. Uses the release binary
-      # built above; `PRISM_MDBOOK_STRICT=1` turns a non-type-checking block fatal.
-      - name: Install mdbook
-        run: cargo install mdbook mdbook-tabs
-      - name: Book doc-blocks type-check (strict)
-        run: PRISM_MDBOOK_STRICT=1 mdbook build docs
+      - name: Install LLVM 22
+        uses: ./.github/actions/setup-llvm
 
-      # PRISM_CORE_LINT runs Core Lint between every optimization pass, so the
-      # whole example corpus is the lint's gate: a pass that produces ill-formed
-      # Core (an escaped binder, a reuse token spent twice) aborts the compile.
-      - name: Compile every example
-        env:
-          PRISM_CORE_LINT: 1
-        run: ./target/release/prism run --examples
+      - name: sccache
+        uses: mozilla-actions/sccache-action@v0.0.11
 
-      - name: Check default effect lowering inventory
-        run: python3 scripts/effect_inventory.py
+      - name: Build the release compiler
+        run: cargo build --all --release 2>/dev/null
 
-      - name: Check package world
-        run: ./target/release/prism pkg check-world packages --strict
-
-      # The stdlib and the package world are held to the house style rules;
-      # exceptions are carried as counted allow pragmas, never silently.
-      - name: Lint stdlib and packages
-        run: ./target/release/prism lint lib/std packages
-
-      # The examples are reported, not gated: their findings count is visible
-      # in the log while the corpus is brought under the rules.
-      - name: Lint examples (advisory)
+      - name: ${{ matrix.name }}
         shell: bash
-        run: ./target/release/prism lint --advisory examples | tail -n 1
-
-      # The committed generated artifacts whose currency no ordinary test
-      # asserts. Several of them (the frozen parser corpus, the production
-      # manifest, the generated Type parser, the book figures) had no CI gate at
-      # all, so one could be deleted or go stale and still pass every job here
-      # while the local run failed. `just` exists only inside the nix shell, so
-      # this calls the script the recipe wraps. It builds the binaries it needs.
-      - name: Check generated artifacts
-        run: ./scripts/artifacts-check.sh
+        run: ${{ matrix.run }}
 
       # Ordinary tests/checks must not rewrite committed generated artifacts. The
       # accept/regeneration recipes (`just snap`, `just docs-gen`, `just hash`,
@@ -384,8 +433,10 @@ jobs:
       - name: No surprise generated drift
         run: git diff --exit-code
 
-  # The test runner, sharded across machines. nextest --partition splits the
-  # suite by a stable hash of each test id. Heavy whole-corpus relations are
+  # The test runner, sharded across machines. scripts/test_shards.py deals the
+  # listed tests into shards of equal measured time, test binary by test binary,
+  # because a few tests carry most of the time and some binaries run one test
+  # at a time. The shards cover every listed test whatever the weights say. Heavy whole-corpus relations are
   # delegated to input-sharded jobs below; this matrix retains their focused
   # engagement tests plus the ordinary and snapshot suite. Native parity remains
   # delegated to its own input-sharded job (PRISM_CORPUS_SHARDED).
@@ -450,7 +501,22 @@ jobs:
         env:
           PRISM_CORPUS_SHARDED: "1"
           PRISM_HEAVY_CORPUS_SHARDED: "1"
-        run: cargo nextest run --profile ci --workspace --partition hash:${{ matrix.partition }}/4
+        shell: bash
+        run: |
+          cargo nextest list --workspace --message-format json > "$RUNNER_TEMP/tests.json"
+          python3 scripts/test_shards.py select ${{ matrix.partition }} 4 < "$RUNNER_TEMP/tests.json" > "$RUNNER_TEMP/shard.txt"
+          mapfile -t shard < "$RUNNER_TEMP/shard.txt"
+          cargo nextest run --profile ci --workspace "${shard[@]}"
+
+      # `scripts/test_shards.py fold` turns these reports into
+      # tests/test_weights.txt.
+      - name: Upload test timings
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: test-timings-${{ matrix.partition }}
+          path: target/nextest/ci/junit.xml
+          if-no-files-found: ignore
 
   # Whole-corpus relational gates are individually too large for hash partitioning:
   # one test id still lands on one runner. Partition their sorted inputs instead,
@@ -545,13 +611,13 @@ jobs:
   # enumerate the matrix and the split does not weaken enforcement.
   test-complete:
     name: Test
-    needs: [checks, test, corpus-oracles]
+    needs: [checks, compiler-checks, test, corpus-oracles]
     if: always()
     runs-on: ubuntu-latest
     steps:
       - name: Checks and all test shards passed
         run: |
-          if [ "${{ needs.checks.result }}" != "success" ] || [ "${{ needs.test.result }}" != "success" ] || [ "${{ needs.corpus-oracles.result }}" != "success" ]; then
+          if [ "${{ needs.checks.result }}" != "success" ] || [ "${{ needs.compiler-checks.result }}" != "success" ] || [ "${{ needs.test.result }}" != "success" ] || [ "${{ needs.corpus-oracles.result }}" != "success" ]; then
             echo "checks, a test shard, or a corpus-oracle shard failed"
             exit 1
           fi
