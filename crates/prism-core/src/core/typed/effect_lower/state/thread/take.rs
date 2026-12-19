@@ -7,6 +7,7 @@ use super::{
     BTreeSet, CompSig, CoreType, EffRow, Loc, Spine, StepAt, Sym, Threader, Type, TypedBinder,
     TypedComp, TypedCompKind, TypedPattern, TypedValue, TypedValueKind,
 };
+use prism_common::worklist::{self, Descend, Stk};
 
 /// The argument of `g(n)` when a computation evaluates to a unary application
 /// of `g` through A-normal-form binds, the seed resolved to its source value.
@@ -82,8 +83,9 @@ impl Threader<'_> {
     /// while resuming, and yields `SDone` when it drops the continuation. The
     /// handled body threads from the combined seed `SMore (st, n)`, and the
     /// consumer takes back the downstream step the loop carried.
-    pub(super) fn thread_take(
+    pub(super) async fn thread_take_step(
         &mut self,
+        stk: &mut Stk,
         handle: &TypedComp,
         seed: &TypedValue,
         evs: &BTreeMap<Sym, Sym>,
@@ -132,7 +134,9 @@ impl Threader<'_> {
             aliases: &aliases,
             step: &step,
         };
-        let smore_body = self.take_clause(inner, &take, loc, &dstep, cnt)?;
+        let smore_body = stk
+            .descend(|stk| self.take_clause_step(stk, inner, &take, loc, &dstep, cnt))
+            .await?;
         let tstep = TypedBinder::new(self.mint("ts"), step.ty());
         // The SDone payload is the outer take pair (downstream step, counter),
         // not the bare downstream step; both the pattern and the reconstructed
@@ -172,7 +176,9 @@ impl Threader<'_> {
             TypedValueKind::Tuple(vec![binder_var(st), seed.clone()]),
         ));
         let saved_step = self.step.replace(step.clone());
-        let threaded = self.thread_st(body, &evs_src, loc, &seedvar)?;
+        let threaded = stk
+            .descend(|stk| self.thread_st_step(stk, body, &evs_src, loc, &seedvar))
+            .await?;
         self.step = saved_step;
         let fin = TypedBinder::new(self.mint("fin"), step.ty());
         let d1 = TypedBinder::new(self.mint("d"), st.ty().clone());
@@ -210,8 +216,9 @@ impl Threader<'_> {
     /// counter-testing binds, then transform the tail `if`: the resuming side
     /// folds the downstream evidence and continues, and the dropping side stops
     /// with `SDone` carrying the current downstream step and counter.
-    fn take_clause(
+    async fn take_clause_step(
         &mut self,
+        stk: &mut Stk,
         c: &TypedComp,
         t: &TakeSite<'_>,
         loc: &Loc,
@@ -220,7 +227,9 @@ impl Threader<'_> {
     ) -> Option<TypedComp> {
         Some(match c.kind() {
             TypedCompKind::Bind(m, x, n) => {
-                let tail = self.take_clause(n, t, loc, dstep, cnt)?;
+                let tail = stk
+                    .descend(|stk| self.take_clause_step(stk, n, t, loc, dstep, cnt))
+                    .await?;
                 TypedComp::new(
                     tail.sig().clone(),
                     TypedCompKind::Bind(m.clone(), x.clone(), Box::new(tail)),
@@ -232,7 +241,7 @@ impl Threader<'_> {
                 } else {
                     (b2, b1, true)
                 };
-                let more = self.take_thread(resume_b, t, loc, dstep)?;
+                let more = self.take_thread_step(stk, resume_b, t, loc, dstep).await?;
                 let d = TypedBinder::new(self.mint("d"), drop_b.sig().result().clone());
                 let stopped = t.step.sdone(TypedValue::new(
                     CoreType::Source(Type::Tuple(vec![
@@ -244,7 +253,10 @@ impl Threader<'_> {
                 let dropped = TypedComp::new(
                     CompSig::new(t.step.ty(), EffRow::Empty),
                     TypedCompKind::Bind(
-                        Box::new(self.rewrite(drop_b, loc, t.evs)?),
+                        Box::new(
+                            stk.descend(|stk| self.rewrite_step(stk, drop_b, loc, t.evs))
+                                .await?,
+                        ),
                         d,
                         Box::new(TypedComp::new(
                             CompSig::new(t.step.ty(), EffRow::Empty),
@@ -270,18 +282,28 @@ impl Threader<'_> {
     /// each re-emit folds into the downstream evidence, advancing the downstream
     /// step, and the parameter-passing resume becomes the new step carrying the
     /// advanced downstream step and the next counter value.
-    fn take_thread(
+    async fn take_thread_step(
         &mut self,
+        stk: &mut Stk,
         c: &TypedComp,
         t: &TakeSite<'_>,
         loc: &Loc,
         dstep: &TypedBinder,
     ) -> Option<TypedComp> {
-        Spine::with_reads(c, |spine| self.take_spine(spine, t, loc, dstep))
+        {
+            let reads = Spine::reads(c);
+            let spine = Spine {
+                body: c,
+                reads: &reads,
+            };
+            stk.descend(|stk| self.take_spine_step(stk, spine, t, loc, dstep))
+                .await
+        }
     }
 
-    fn take_spine(
+    async fn take_spine_step(
         &mut self,
+        stk: &mut Stk,
         spine: Spine<'_>,
         t: &TakeSite<'_>,
         loc: &Loc,
@@ -293,17 +315,15 @@ impl Threader<'_> {
             // sub-block surfaces as a head this pass can rewrite.
             TypedCompKind::Bind(m, ..) if matches!(m.kind(), TypedCompKind::Bind(..)) => {
                 let reassoc = associate_binds(c);
-                return self.take_thread(&reassoc, t, loc, dstep);
+                return self.take_thread_step(stk, &reassoc, t, loc, dstep).await;
             }
             TypedCompKind::Bind(m, x, n) if is_alias_return(m, t.aliases) => {
                 let mut a2 = t.aliases.clone();
                 a2.insert(x.name());
-                return self.take_spine(
-                    spine.tail(n).1,
-                    &TakeSite { aliases: &a2, ..*t },
-                    loc,
-                    dstep,
-                );
+                let site = TakeSite { aliases: &a2, ..*t };
+                return stk
+                    .descend(|stk| self.take_spine_step(stk, spine.tail(n).1, &site, loc, dstep))
+                    .await;
             }
             // A re-emit: fold the downstream evidence, advancing the step.
             TypedCompKind::Bind(m, x, n) if matches!(m.kind(), TypedCompKind::Do { operation, .. } if *operation == t.op) =>
@@ -316,10 +336,11 @@ impl Threader<'_> {
                 else {
                     unreachable!("guarded above")
                 };
-                let mut a: Vec<TypedValue> = args
-                    .iter()
-                    .map(|arg| self.rewrite_value(arg, loc, t.evs))
-                    .collect::<Option<_>>()?;
+                let mut a: Vec<TypedValue> = worklist::collect_some(args.iter(), async |arg| {
+                    stk.descend(|stk| self.rewrite_value_step(stk, arg, loc, t.evs))
+                        .await
+                })
+                .await?;
                 a.push(binder_var(dstep));
                 let ds2 = TypedBinder::new(self.mint("ds"), dstep.ty().clone());
                 let CoreType::Thunk(thunk) = t.ev.ty() else {
@@ -351,7 +372,9 @@ impl Threader<'_> {
                     },
                 );
                 let (reads, tail) = spine.tail(n);
-                let mut cont = self.take_spine(tail, t, loc, &ds2)?;
+                let mut cont = stk
+                    .descend(|stk| self.take_spine_step(stk, tail, t, loc, &ds2))
+                    .await?;
                 if reads {
                     cont = TypedComp::new(
                         cont.sig().clone(),
@@ -396,15 +419,17 @@ impl Threader<'_> {
                 )
             }
             TypedCompKind::Bind(m, x, n) if free_comp_vars(m).is_disjoint(t.aliases) => {
-                let tail = self.take_spine(spine.tail(n).1, t, loc, dstep)?;
+                let tail = stk
+                    .descend(|stk| self.take_spine_step(stk, spine.tail(n).1, t, loc, dstep))
+                    .await?;
                 TypedComp::new(
                     tail.sig().clone(),
                     TypedCompKind::Bind(m.clone(), x.clone(), Box::new(tail)),
                 )
             }
             TypedCompKind::If(v, tb, e) if free_value_vars(v).is_disjoint(t.aliases) => {
-                let t2 = self.take_thread(tb, t, loc, dstep)?;
-                let e2 = self.take_thread(e, t, loc, dstep)?;
+                let t2 = self.take_thread_step(stk, tb, t, loc, dstep).await?;
+                let e2 = self.take_thread_step(stk, e, t, loc, dstep).await?;
                 TypedComp::new(
                     t2.sig().clone(),
                     TypedCompKind::If(v.clone(), Box::new(t2), Box::new(e2)),

@@ -2,7 +2,7 @@ effect Cell(s)
   cget() : s
   cput(s) : Unit
 
-fn run_cell(init : s, action : () -> a ! {Cell(s) | e}) : (a, s) ! {| e} =
+fn run_cell(init : s, action : () -> a ! {Cell(s) | _}) : (a, s) ! {| _} =
   var cell := init
   let r =
     handle action() with

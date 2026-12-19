@@ -51,8 +51,8 @@ use super::facts::peel;
 use super::specialize_support::{binder_occurrence, next_fresh, Rewrite};
 use super::summary::{local_counts, summarize, CardExpr, Cardinality};
 use super::{
-    on_core_stack, CompSig, CoreFnSig, CoreInstantiation, CoreQuantifier, CoreType, TypedBinder,
-    TypedComp, TypedCompKind, TypedCore, TypedCoreFn, TypedPattern, TypedValue, TypedValueKind,
+    CompSig, CoreFnSig, CoreInstantiation, CoreQuantifier, CoreType, TypedBinder, TypedComp,
+    TypedCompKind, TypedCore, TypedCoreFn, TypedPattern, TypedValue, TypedValueKind,
     UncheckedTypedCore,
 };
 
@@ -84,10 +84,6 @@ impl ExactSizeStats {
 /// Redirect proven-count builder call sites to sized clones.
 #[must_use]
 pub fn exact_size<P>(core: TypedCore<P>) -> (UncheckedTypedCore<P>, ExactSizeStats) {
-    on_core_stack(|| exact_size_on_core_stack(core))
-}
-
-fn exact_size_on_core_stack<P>(core: TypedCore<P>) -> (UncheckedTypedCore<P>, ExactSizeStats) {
     let functions = core.into_unchecked().into_functions();
     let (functions, ticks) = run(functions);
     (UncheckedTypedCore::new(functions), ExactSizeStats { ticks })
@@ -123,7 +119,7 @@ fn run(functions: Vec<TypedCoreFn>) -> (Vec<TypedCoreFn>, u64) {
             counts: &counts,
             params: &function.params,
         };
-        rewritten.push(sites.function(function, &()));
+        rewritten.push(sites.rewrite_function_from_hooks(function, &()));
     }
     let ticks = cx.ticks;
     rewritten.append(&mut cx.emitted);
@@ -142,7 +138,8 @@ enum BuildAtom {
     /// A field bound by the recognized cons pattern.
     Field(Sym),
     /// The first atom's array with the second atom pushed onto it.
-    Pushed(Box<Self>, Box<Self>),
+    Pushed(usize, Sym),
+    OtherPush,
     /// A fresh empty destination.
     Empty,
     /// The result of a forward wrapper's one delegated call.
@@ -177,12 +174,25 @@ fn atom_of_value(value: &TypedValue, env: &AtomEnv) -> Option<BuildAtom> {
 
 /// Record what one bind head proves about its binder, declining on any head
 /// outside the inventory (see the module doc for why this must fail closed).
+fn learn_heads<'a>(
+    binder: Sym,
+    head: &'a TypedComp,
+    mut learn: impl FnMut(Sym, &'a TypedComp) -> Option<()>,
+) -> Option<()> {
+    let mut pending = vec![(binder, head)];
+    while let Some((name, comp)) = pending.pop() {
+        if let TypedCompKind::Bind(inner, nested, rest) = &comp.kind {
+            pending.push((name, rest));
+            pending.push((nested.name, inner));
+        } else {
+            learn(name, comp)?;
+        }
+    }
+    Some(())
+}
+
 fn learn_atom(binder: Sym, head: &TypedComp, env: &mut AtomEnv) -> Option<()> {
     match &head.kind {
-        TypedCompKind::Bind(inner, inner_binder, rest) => {
-            learn_atom(inner_binder.name, inner, env)?;
-            learn_atom(binder, rest, env)
-        }
         TypedCompKind::Return(value) => {
             let atom = atom_of_value(value, env)?;
             env.atoms.insert(binder, atom);
@@ -199,8 +209,11 @@ fn learn_atom(binder: Sym, head: &TypedComp, env: &mut AtomEnv) -> Option<()> {
             let dst = atom_of_value(dst, env)?;
             let item = atom_of_value(item, env)?;
             env.pushes.push((head.sig.clone(), instantiation.clone()));
-            env.atoms
-                .insert(binder, BuildAtom::Pushed(Box::new(dst), Box::new(item)));
+            let pushed = match (dst, item) {
+                (BuildAtom::Param(slot), BuildAtom::Field(field)) => BuildAtom::Pushed(slot, field),
+                _ => BuildAtom::OtherPush,
+            };
+            env.atoms.insert(binder, pushed);
             Some(())
         }
         TypedCompKind::StrBuiltin {
@@ -217,14 +230,12 @@ fn learn_atom(binder: Sym, head: &TypedComp, env: &mut AtomEnv) -> Option<()> {
 
 /// Strip a body's bind chain down to its tail, learning every binder on the
 /// way; `None` when any head is outside the strict inventory.
-fn strip<'c>(comp: &'c TypedComp, env: &mut AtomEnv) -> Option<&'c TypedComp> {
-    match &comp.kind {
-        TypedCompKind::Bind(head, binder, rest) => {
-            learn_atom(binder.name, head, env)?;
-            strip(rest, env)
-        }
-        _ => Some(comp),
+fn strip<'c>(mut comp: &'c TypedComp, env: &mut AtomEnv) -> Option<&'c TypedComp> {
+    while let TypedCompKind::Bind(head, binder, rest) = &comp.kind {
+        learn_heads(binder.name, head, |name, c| learn_atom(name, c, env))?;
+        comp = rest;
     }
+    Some(comp)
 }
 
 /// A recognized growable builder, with everything clone synthesis needs
@@ -389,10 +400,7 @@ fn classify_growable(function: &TypedCoreFn) -> Option<Growable> {
     {
         return None;
     }
-    let expected_dst = BuildAtom::Pushed(
-        Box::new(BuildAtom::Param(dst_slot)),
-        Box::new(BuildAtom::Field(head.name)),
-    );
+    let expected_dst = BuildAtom::Pushed(dst_slot, head.name);
     if atom_of_value(&args[dst_slot], &cons_env)? != expected_dst
         || atom_of_value(&args[list_slot], &cons_env)? != BuildAtom::Field(tail_binder.name)
     {
@@ -473,11 +481,7 @@ fn forward_learn(
     inner: &mut Option<Sym>,
     builders: &BTreeMap<Sym, BuilderKind>,
 ) -> Option<()> {
-    match &head.kind {
-        TypedCompKind::Bind(nested, nested_binder, rest) => {
-            forward_learn(nested_binder.name, nested, env, inner, builders)?;
-            forward_learn(binder, rest, env, inner, builders)
-        }
+    learn_heads(binder, head, |binder, head| match &head.kind {
         TypedCompKind::Call { .. } => {
             if inner.is_some() {
                 return None;
@@ -487,7 +491,7 @@ fn forward_learn(
             Some(())
         }
         _ => learn_atom(binder, head, env),
-    }
+    })
 }
 
 fn classify_forward(function: &TypedCoreFn, builders: &BTreeMap<Sym, BuilderKind>) -> Option<Sym> {
@@ -552,27 +556,25 @@ fn redirect(
     target: Sym,
     rebuild: &impl Fn(&[CoreInstantiation], &[TypedValue]) -> (Sym, Vec<TypedValue>),
 ) -> TypedComp {
-    let kind = match &comp.kind {
-        TypedCompKind::Bind(head, binder, rest) => TypedCompKind::Bind(
-            Box::new(redirect(head, target, rebuild)),
-            binder.clone(),
-            Box::new(redirect(rest, target, rebuild)),
-        ),
-        TypedCompKind::Call {
-            callee,
-            instantiation,
-            args,
-        } if *callee == target => {
-            let (callee, args) = rebuild(instantiation, args);
+    let mut out = comp.clone();
+    let mut pending = vec![&mut out];
+    while let Some(node) = pending.pop() {
+        match &mut node.kind {
+            TypedCompKind::Bind(head, _, rest) => {
+                pending.push(rest);
+                pending.push(head);
+            }
             TypedCompKind::Call {
                 callee,
-                instantiation: instantiation.clone(),
+                instantiation,
                 args,
+            } if *callee == target => {
+                (*callee, *args) = rebuild(instantiation, args);
             }
+            _ => {}
         }
-        other => other.clone(),
-    };
-    TypedComp::new(comp.sig.clone(), kind)
+    }
+    out
 }
 
 impl Cx<'_> {
@@ -586,16 +588,25 @@ impl Cx<'_> {
     /// The sized clone's name for one chain function, synthesizing it (and
     /// its dependencies down to the growable's entry and fill) on first use.
     fn ensure(&mut self, name: Sym) -> Sym {
-        if let Some(&sized) = self.sized.get(&name) {
-            return sized;
+        // Classification only links a wrapper to an already classified builder.
+        let mut pending = Vec::new();
+        let mut current = name;
+        while !self.sized.contains_key(&current) {
+            pending.push(current);
+            current = match self.builders[&current] {
+                BuilderKind::Growable(_) => break,
+                BuilderKind::Seed { inner } | BuilderKind::Forward { inner } => inner,
+            };
         }
-        let sized = match &self.builders[&name] {
-            BuilderKind::Growable(growable) => self.growable_clones(name, &growable.clone()),
-            BuilderKind::Seed { inner } => self.seed_clone(name, *inner),
-            BuilderKind::Forward { inner } => self.forward_clone(name, *inner),
-        };
-        self.sized.insert(name, sized);
-        sized
+        for name in pending.into_iter().rev() {
+            let sized = match &self.builders[&name] {
+                BuilderKind::Growable(growable) => self.growable_clones(name, &growable.clone()),
+                BuilderKind::Seed { inner } => self.seed_clone(name, *inner),
+                BuilderKind::Forward { inner } => self.forward_clone(name, *inner),
+            };
+            self.sized.insert(name, sized);
+        }
+        self.sized[&name]
     }
 
     /// The growable's replacement pair. The entry allocates the whole
@@ -761,7 +772,7 @@ impl Cx<'_> {
     /// The seed's clone drops the empty destination in favor of the sized
     /// entry; the dead `array_empty` bind stays behind for the simplifier.
     fn seed_clone(&mut self, name: Sym, inner: Sym) -> Sym {
-        let sized_inner = self.ensure(inner);
+        let sized_inner = self.sized[&inner];
         let BuilderKind::Growable(growable) = &self.builders[&inner] else {
             unreachable!("a seed's inner is a growable by classification");
         };
@@ -772,7 +783,7 @@ impl Cx<'_> {
     }
 
     fn forward_clone(&mut self, name: Sym, inner: Sym) -> Sym {
-        let sized_inner = self.ensure(inner);
+        let sized_inner = self.sized[&inner];
         self.wrapper_clone(name, inner, |count, _, args| {
             let mut sized_args = vec![count];
             sized_args.extend(args.iter().cloned());
@@ -849,11 +860,11 @@ impl Sites<'_, '_> {
 impl Rewrite for Sites<'_, '_> {
     type Ctx = ();
 
-    fn value(&mut self, value: &TypedValue, _cx: &Self::Ctx) -> TypedValue {
-        value.clone()
+    fn replace_value(&mut self, value: &TypedValue, _cx: &Self::Ctx) -> Option<TypedValue> {
+        Some(value.clone())
     }
 
-    fn comp(&mut self, comp: &TypedComp, cx: &Self::Ctx) -> TypedComp {
+    fn replace_comp(&mut self, comp: &TypedComp, _cx: &Self::Ctx) -> Option<TypedComp> {
         if let TypedCompKind::Call {
             callee,
             instantiation,
@@ -869,18 +880,18 @@ impl Rewrite for Sites<'_, '_> {
                     self.cx.ticks += 1;
                     let mut sized_args = vec![count];
                     sized_args.extend(args.iter().cloned());
-                    return TypedComp::new(
+                    return Some(TypedComp::new(
                         comp.sig.clone(),
                         TypedCompKind::Call {
                             callee: sized,
                             instantiation: instantiation.clone(),
                             args: sized_args,
                         },
-                    );
+                    ));
                 }
             }
         }
-        self.descend_comp(comp, cx)
+        None
     }
 }
 

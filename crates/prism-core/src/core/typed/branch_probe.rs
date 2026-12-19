@@ -77,13 +77,14 @@ impl Visit for Capture {
 struct Select(HashMap<*const TypedComp, bool>);
 impl Rewrite for Select {
     type Ctx = ();
-    fn comp(&mut self, c: &TypedComp, cx: &()) -> TypedComp {
-        if let TypedCompKind::If(_, yes, no) = c.kind() {
-            if let Some(&take_yes) = self.0.get(&ptr::from_ref(c)) {
-                return self.comp(if take_yes { yes } else { no }, cx);
-            }
+    fn select_comp<'a>(&self, mut c: &'a TypedComp, (): &()) -> &'a TypedComp {
+        while let TypedCompKind::If(_, yes, no) = c.kind() {
+            let Some(&take_yes) = self.0.get(&ptr::from_ref(c)) else {
+                break;
+            };
+            c = if take_yes { yes } else { no };
         }
-        self.descend_comp(c, cx)
+        c
     }
 }
 
@@ -125,7 +126,7 @@ pub fn replay(
             .iter()
             .any(|(node, _)| select.0.contains_key(node))
         {
-            f.body = select.comp(&f.body, &());
+            f.body = select.rewrite_comp_from_hooks(&f.body, &());
         }
         start = end;
     }

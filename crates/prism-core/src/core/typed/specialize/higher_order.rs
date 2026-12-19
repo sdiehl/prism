@@ -1,7 +1,7 @@
 //! Higher-order callable recognition, lambda lifting, and clone rewriting.
 
-use crate::core::typed::on_core_stack;
 use crate::core::typed::traverse::Visit;
+use prism_common::worklist::{self, Stk};
 
 use super::{
     collect_ops, comp_rigid_vars, core_type_row_vars, free_comp_vars, free_value_vars, freshen,
@@ -30,10 +30,10 @@ pub fn ho_specialize<P>(
     core: TypedCore<P>,
     report_declines: bool,
 ) -> Result<(UncheckedTypedCore<P>, SpecializeStats), TypedCoreSpecializationFailure> {
-    on_core_stack(|| Ok(ho_specialize_on_core_stack(core, report_declines)))
+    Ok(ho_specialize_functions(core, report_declines))
 }
 
-fn ho_specialize_on_core_stack<P>(
+fn ho_specialize_functions<P>(
     core: TypedCore<P>,
     report_declines: bool,
 ) -> (UncheckedTypedCore<P>, SpecializeStats) {
@@ -202,8 +202,9 @@ impl HoSpecializer {
 
     /// Request (or reuse) a clone of `callee` with the given constant callables
     /// fixed at their positions, monomorphized at the call's instantiation.
-    fn request(
+    async fn request(
         &mut self,
+        stk: &mut Stk,
         callee: Sym,
         instantiation: &[CoreInstantiation],
         fixed: &[(usize, HoCallable)],
@@ -281,7 +282,7 @@ impl HoSpecializer {
             .iter()
             .map(|(index, callable)| (params[*index].name, callable.clone()))
             .collect();
-        let mut body = self.comp(&body, &env);
+        let mut body = self.comp_child(stk, &body, &env).await;
         // Materialize a fixed callable only when a live use survives devirtualization.
         // When every use was a force-and-apply the pass rewrote away, the parameter
         // is dead; emitting its binding would re-allocate the callable on each
@@ -329,8 +330,9 @@ impl HoSpecializer {
         Some((clone, clone_sig))
     }
 
-    fn rewritten_call(
+    async fn rewritten_call(
         &mut self,
+        stk: &mut Stk,
         comp: &TypedComp,
         callee: Sym,
         instantiation: &[CoreInstantiation],
@@ -350,19 +352,22 @@ impl HoSpecializer {
                 )
                 .collect();
             if !fixed.is_empty() {
-                if let Some((clone, clone_sig)) = self.request(callee, instantiation, &fixed) {
+                if let Some((clone, clone_sig)) =
+                    self.request(stk, callee, instantiation, &fixed).await
+                {
                     let dropped: BTreeSet<_> = fixed.iter().map(|(index, _)| *index).collect();
                     return TypedComp::new(
                         clone_sig,
                         TypedCompKind::Call {
                             callee: clone,
                             instantiation: Vec::new(),
-                            args: args
-                                .iter()
-                                .enumerate()
-                                .filter(|(index, _)| !dropped.contains(index))
-                                .map(|(_, argument)| self.value(argument, env))
-                                .collect(),
+                            args: worklist::map(
+                                args.iter()
+                                    .enumerate()
+                                    .filter(|(index, _)| !dropped.contains(index)),
+                                async |(_, argument)| self.value_child(stk, argument, env).await,
+                            )
+                            .await,
                         },
                     );
                 }
@@ -373,18 +378,19 @@ impl HoSpecializer {
             TypedCompKind::Call {
                 callee,
                 instantiation: instantiation.to_vec(),
-                args: args
-                    .iter()
-                    .map(|argument| self.value(argument, env))
-                    .collect(),
+                args: worklist::map(args.iter(), async |argument| {
+                    self.value_child(stk, argument, env).await
+                })
+                .await,
             },
         )
     }
 
     /// Reduce `(force v)(args)` to the callable's body with parameters bound to
     /// the arguments, when `v` is a constant callable in scope.
-    fn try_devirtualize(
+    async fn try_devirtualize(
         &mut self,
+        stk: &mut Stk,
         callee: &TypedComp,
         instantiation: &[CoreInstantiation],
         args: &[TypedValue],
@@ -409,10 +415,10 @@ impl HoSpecializer {
         if params.len() != args.len() {
             return None;
         }
-        let values: Vec<_> = args
-            .iter()
-            .map(|argument| self.value(argument, env))
-            .collect();
+        let values: Vec<_> = worklist::map(args.iter(), async |argument| {
+            self.value_child(stk, argument, env).await
+        })
+        .await;
         let substitution: BTreeMap<_, _> = params
             .iter()
             .map(|binder| binder.name)
@@ -432,13 +438,10 @@ impl HoSpecializer {
 impl Rewrite for HoSpecializer {
     type Ctx = BTreeMap<Sym, HoCallable>;
 
-    fn comp(&mut self, comp: &TypedComp, env: &Self::Ctx) -> TypedComp {
-        // Bind spines recurse per node ahead of the shared descent; grow
-        // stack segments inside the recursion, same discipline as
-        // `descend_comp`.
-        on_core_stack(|| match &comp.kind {
+    async fn comp_step(&mut self, stk: &mut Stk, comp: &TypedComp, env: &Self::Ctx) -> TypedComp {
+        match &comp.kind {
             TypedCompKind::Bind(first, binder, rest) => {
-                let first = self.comp(first, env);
+                let first = self.comp_child(stk, first, env).await;
                 let mut next = env.clone();
                 // A pure `Return` of a constant callable (a closed eta-thunk), or of a
                 // variable already bound to one, aliases the binder to that callable so
@@ -460,7 +463,7 @@ impl Rewrite for HoSpecializer {
                         next.remove(&binder.name);
                     }
                 }
-                let rest = self.comp(rest, &next);
+                let rest = self.comp_child(stk, rest, &next).await;
                 // Once every use of a materialized callable devirtualized away, the
                 // binding is a dead pure `Return`. Dropping it now avoids allocating
                 // the same callable on every recursive entry. A pure
@@ -478,16 +481,23 @@ impl Rewrite for HoSpecializer {
                 callee,
                 instantiation,
                 args,
-            } => self.rewritten_call(comp, *callee, instantiation, args, env),
+            } => {
+                self.rewritten_call(stk, comp, *callee, instantiation, args, env)
+                    .await
+            }
             TypedCompKind::App {
                 callee,
                 instantiation,
                 args,
-            } => self
-                .try_devirtualize(callee, instantiation, args, env)
-                .unwrap_or_else(|| self.descend_comp(comp, env)),
-            _ => self.descend_comp(comp, env),
-        })
+            } => match self
+                .try_devirtualize(stk, callee, instantiation, args, env)
+                .await
+            {
+                Some(out) => out,
+                None => self.descend_comp_step(stk, comp, env).await,
+            },
+            _ => self.descend_comp_step(stk, comp, env).await,
+        }
     }
 }
 
@@ -611,8 +621,9 @@ impl LambdaLifter<'_> {
     /// Hoist `value` when it is a liftable lambda that `rest` applies through
     /// `binder`, returning the closed eta-wrapper that takes its place. Every
     /// guard fails closed: a declined lambda simply stays where it is.
-    fn lift(
+    async fn lift(
         &mut self,
+        stk: &mut Stk,
         value: &TypedValue,
         binder: &TypedBinder,
         rest: &TypedComp,
@@ -674,7 +685,7 @@ impl LambdaLifter<'_> {
         }
         self.counter += 1;
         let name = Sym::from(&names::lifted_lambda(self.enclosing.as_str(), self.counter));
-        let body = self.comp(inner, &());
+        let body = self.comp_child(stk, inner, &()).await;
         let signature = CoreFnSig::new(
             Vec::new(),
             params.iter().map(|param| param.ty.clone()).collect(),
@@ -714,36 +725,36 @@ impl LambdaLifter<'_> {
 /// lifted lambda found behind a `Reinterpret` keeps the exact wrapper
 /// structure the surrounding types expect.
 fn rewrap_coercions(original: &TypedValue, replacement: TypedValue) -> TypedValue {
-    match &original.kind {
-        TypedValueKind::Reinterpret(inner) => TypedValue::new(
-            original.ty.clone(),
-            TypedValueKind::Reinterpret(Box::new(rewrap_coercions(inner, replacement))),
-        ),
-        _ => replacement,
+    let mut wrappers = Vec::new();
+    let mut layer = original;
+    while let TypedValueKind::Reinterpret(inner) = &layer.kind {
+        wrappers.push(&layer.ty);
+        layer = inner;
     }
+    wrappers.into_iter().rev().fold(replacement, |value, ty| {
+        TypedValue::new(ty.clone(), TypedValueKind::Reinterpret(Box::new(value)))
+    })
 }
 
 impl Rewrite for LambdaLifter<'_> {
     type Ctx = ();
 
-    fn comp(&mut self, comp: &TypedComp, cx: &Self::Ctx) -> TypedComp {
+    async fn comp_step(&mut self, stk: &mut Stk, comp: &TypedComp, cx: &Self::Ctx) -> TypedComp {
         // Same growth discipline as the specializer's walk.
-        on_core_stack(|| {
-            if let TypedCompKind::Bind(first, binder, rest) = &comp.kind {
-                if let TypedCompKind::Return(value) = &first.kind {
-                    if let Some(wrapper) = self.lift(value, binder, rest) {
-                        let first =
-                            TypedComp::new(first.sig.clone(), TypedCompKind::Return(wrapper));
-                        let rest = self.comp(rest, cx);
-                        return TypedComp::new(
-                            comp.sig.clone(),
-                            TypedCompKind::Bind(Box::new(first), binder.clone(), Box::new(rest)),
-                        );
-                    }
+
+        if let TypedCompKind::Bind(first, binder, rest) = &comp.kind {
+            if let TypedCompKind::Return(value) = &first.kind {
+                if let Some(wrapper) = self.lift(stk, value, binder, rest).await {
+                    let first = TypedComp::new(first.sig.clone(), TypedCompKind::Return(wrapper));
+                    let rest = self.comp_child(stk, rest, cx).await;
+                    return TypedComp::new(
+                        comp.sig.clone(),
+                        TypedCompKind::Bind(Box::new(first), binder.clone(), Box::new(rest)),
+                    );
                 }
             }
-            self.descend_comp(comp, cx)
-        })
+        }
+        self.descend_comp_step(stk, comp, cx).await
     }
 }
 

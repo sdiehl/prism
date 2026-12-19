@@ -1,3 +1,6 @@
+// These continuations borrow the current worker's heap stack and never migrate.
+#![allow(clippy::future_not_send)]
+
 //! JSON serialization of the CBPV core, in the tagged schema the Lean model's
 //! decoder (`models/Json.lean`) reads.
 //!
@@ -19,6 +22,7 @@ use super::cbpv::CoreOp::{
 };
 use super::cbpv::{Comp, Core, CoreFn, CoreOp, CorePat, HandleOp, IoOp, Value};
 use prism_common::sym::Sym;
+use prism_common::worklist::{self, Descend, Stack, Stk};
 
 fn syms(ss: &[Sym]) -> J {
     J::Array(ss.iter().map(|s| json!(s.as_str())).collect())
@@ -50,7 +54,43 @@ const fn op_name(op: CoreOp) -> &'static str {
     }
 }
 
-fn value(v: &Value) -> J {
+// Each subterm renders as its own heap task, so a term of any depth costs no
+// native stack.
+async fn sub(stk: &mut Stk, c: &Comp) -> J {
+    stk.descend(|stk| comp(stk, c)).await
+}
+
+async fn field(stk: &mut Stk, v: &Value) -> J {
+    stk.descend(|stk| value(stk, v)).await
+}
+
+async fn values(stk: &mut Stk, vs: &[Value]) -> J {
+    J::Array(worklist::map(vs, async |v| field(stk, v).await).await)
+}
+
+async fn record(stk: &mut Stk, fields: &[(Sym, Value)]) -> Vec<J> {
+    worklist::map(
+        fields,
+        async |(n, x)| json!({"name": n.as_str(), "val": field(stk, x).await}),
+    )
+    .await
+}
+
+async fn case_arms(stk: &mut Stk, arms: &[(CorePat, Comp)]) -> J {
+    J::Array(
+        worklist::map(
+            arms,
+            async |(p, b)| json!({"pat": pat(p), "body": sub(stk, b).await}),
+        )
+        .await,
+    )
+}
+
+async fn handle_ops(stk: &mut Stk, ops: &[HandleOp]) -> J {
+    J::Array(worklist::map(ops, async |h| handle_op(stk, h).await).await)
+}
+
+async fn value(stk: &mut Stk, v: &Value) -> J {
     match v {
         Value::Var(x) => json!({"v": "var", "x": x.as_str()}),
         // Distinct width tags mirror the `i`/`j`/`u` split in `hash.rs::val`, so a
@@ -65,21 +105,17 @@ fn value(v: &Value) -> J {
         Value::Bool(b) => json!({"v": "bool", "b": b}),
         Value::Unit => json!({"v": "unit"}),
         Value::Str(s) => json!({"v": "str", "s": s}),
-        Value::Thunk(c) => json!({"v": "thunk", "c": comp(c)}),
+        Value::Thunk(c) => json!({"v": "thunk", "c": sub(stk, c).await}),
         Value::Ctor(n, tag, args) => {
-            json!({"v": "ctor", "name": n.as_str(), "tag": tag, "args": values(args)})
+            json!({"v": "ctor", "name": n.as_str(), "tag": tag, "args": values(stk, args).await})
         }
-        Value::Tuple(args) => json!({"v": "tuple", "args": values(args)}),
-        Value::UnboxedTuple(args) => json!({"v": "utuple", "args": values(args)}),
+        Value::Tuple(args) => json!({"v": "tuple", "args": values(stk, args).await}),
+        Value::UnboxedTuple(args) => json!({"v": "utuple", "args": values(stk, args).await}),
         Value::UnboxedRecord(fs) => json!({
             "v": "urecord",
-            "fields": fs.iter().map(|(n, x)| json!({"name": n.as_str(), "val": value(x)})).collect::<Vec<_>>(),
+            "fields": record(stk, fs).await,
         }),
     }
-}
-
-fn values(vs: &[Value]) -> J {
-    J::Array(vs.iter().map(value).collect())
 }
 
 // A core ctor/tuple pattern binder list: `Some(x)` binds, `None` is a wildcard.
@@ -105,25 +141,35 @@ fn pat(p: &CorePat) -> J {
     }
 }
 
-fn handle_op(h: &HandleOp) -> J {
-    json!({"name": h.name.as_str(), "params": syms(&h.params), "resume": h.resume.as_str(), "body": comp(&h.body)})
+async fn handle_op(stk: &mut Stk, h: &HandleOp) -> J {
+    json!({"name": h.name.as_str(), "params": syms(&h.params), "resume": h.resume.as_str(), "body": sub(stk, &h.body).await})
 }
 
-fn comp(c: &Comp) -> J {
+async fn comp(stk: &mut Stk, c: &Comp) -> J {
     match c {
-        Comp::Return(v) => json!({"c": "ret", "v": value(v)}),
-        Comp::Bind(m, x, n) => json!({"c": "bind", "m": comp(m), "x": x.as_str(), "n": comp(n)}),
-        Comp::Force(v) => json!({"c": "force", "v": value(v)}),
-        Comp::Lam(xs, b) => json!({"c": "lam", "xs": syms(xs), "body": comp(b)}),
-        Comp::App(f, args) => json!({"c": "app", "f": comp(f), "args": values(args)}),
-        Comp::If(v, t, e) => json!({"c": "ite", "cond": value(v), "t": comp(t), "e": comp(e)}),
-        Comp::Prim(op, a, b) => {
-            json!({"c": "prim", "op": op_name(*op), "a": value(a), "b": value(b)})
+        Comp::Return(v) => json!({"c": "ret", "v": value(stk, v).await}),
+        Comp::Bind(m, x, n) => {
+            json!({"c": "bind", "m": sub(stk, m).await, "x": x.as_str(), "n": sub(stk, n).await})
         }
-        Comp::Call(n, args) => json!({"c": "call", "name": n.as_str(), "args": values(args)}),
-        Comp::Case(v, arms) => json!({"c": "case", "scrut": value(v),
-            "arms": J::Array(arms.iter().map(|(p, b)| json!({"pat": pat(p), "body": comp(b)})).collect())}),
-        Comp::Do(op, args) => json!({"c": "doOp", "name": op.as_str(), "args": values(args)}),
+        Comp::Force(v) => json!({"c": "force", "v": value(stk, v).await}),
+        Comp::Lam(xs, b) => json!({"c": "lam", "xs": syms(xs), "body": sub(stk, b).await}),
+        Comp::App(f, args) => {
+            json!({"c": "app", "f": sub(stk, f).await, "args": values(stk, args).await})
+        }
+        Comp::If(v, t, e) => {
+            json!({"c": "ite", "cond": value(stk, v).await, "t": sub(stk, t).await, "e": sub(stk, e).await})
+        }
+        Comp::Prim(op, a, b) => {
+            json!({"c": "prim", "op": op_name(*op), "a": value(stk, a).await, "b": value(stk, b).await})
+        }
+        Comp::Call(n, args) => {
+            json!({"c": "call", "name": n.as_str(), "args": values(stk, args).await})
+        }
+        Comp::Case(v, arms) => json!({"c": "case", "scrut": value(stk, v).await,
+            "arms": case_arms(stk, arms).await}),
+        Comp::Do(op, args) => {
+            json!({"c": "doOp", "name": op.as_str(), "args": values(stk, args).await})
+        }
         Comp::Handle {
             body,
             return_var,
@@ -133,59 +179,68 @@ fn comp(c: &Comp) -> J {
         } => {
             let mut m = Map::new();
             m.insert("c".into(), json!("handle"));
-            m.insert("body".into(), comp(body));
-            m.insert("ops".into(), J::Array(ops.iter().map(handle_op).collect()));
+            m.insert("body".into(), sub(stk, body).await);
+            m.insert("ops".into(), handle_ops(stk, ops).await);
             if let Some(rv) = return_var {
                 m.insert("retVar".into(), json!(rv.as_str()));
             }
             if let Some(rb) = return_body {
-                m.insert("retBody".into(), comp(rb));
+                m.insert("retBody".into(), sub(stk, rb).await);
             }
             if let Some(fb) = finally_body {
-                m.insert("finBody".into(), comp(fb));
+                m.insert("finBody".into(), sub(stk, fb).await);
             }
             J::Object(m)
         }
-        Comp::Mask(ops, b) => json!({"c": "mask", "ops": syms(ops), "body": comp(b)}),
+        Comp::Mask(ops, b) => json!({"c": "mask", "ops": syms(ops), "body": sub(stk, b).await}),
         // IO / builtins / ref: tagged faithfully; the Lean model erases or rejects these.
         Comp::Io(op, args) => match op {
-            IoOp::Print => json!({"c": "print", "v": value(&args[0])}),
-            IoOp::PrintF => json!({"c": "printf", "v": value(&args[0])}),
-            IoOp::PrintS => json!({"c": "prints", "v": value(&args[0])}),
+            IoOp::Print => json!({"c": "print", "v": value(stk, &args[0]).await}),
+            IoOp::PrintF => json!({"c": "printf", "v": value(stk, &args[0]).await}),
+            IoOp::PrintS => json!({"c": "prints", "v": value(stk, &args[0]).await}),
             IoOp::PrintNl => json!({"c": "printNl"}),
             IoOp::ReadInt => json!({"c": "readInt"}),
             IoOp::ReadLine => json!({"c": "readLine"}),
             IoOp::Rand => json!({"c": "rand"}),
-            IoOp::Srand => json!({"c": "srand", "v": value(&args[0])}),
+            IoOp::Srand => json!({"c": "srand", "v": value(stk, &args[0]).await}),
         },
-        Comp::Error(v) => json!({"c": "err", "v": value(v)}),
+        Comp::Error(v) => json!({"c": "err", "v": value(stk, v).await}),
         Comp::FloatBuiltin(op, v) => {
-            json!({"c": "floatBuiltin", "name": format!("{op:?}"), "v": value(v)})
+            json!({"c": "floatBuiltin", "name": format!("{op:?}"), "v": value(stk, v).await})
         }
         Comp::Neg(lane, v) => {
-            json!({"c": "neg", "lane": format!("{lane:?}"), "v": value(v)})
+            json!({"c": "neg", "lane": format!("{lane:?}"), "v": value(stk, v).await})
         }
         Comp::UnboxedProject(v, field) => {
-            json!({"c": "uproject", "v": value(v), "field": field.as_str()})
+            json!({"c": "uproject", "v": value(stk, v).await, "field": field.as_str()})
         }
         Comp::StrBuiltin(b, args) => {
-            json!({"c": "strBuiltin", "name": format!("{b:?}"), "args": values(args)})
+            json!({"c": "strBuiltin", "name": format!("{b:?}"), "args": values(stk, args).await})
         }
-        Comp::Dup(v) => json!({"c": "dup", "v": value(v)}),
-        Comp::Drop(v) => json!({"c": "drop", "v": value(v)}),
+        Comp::Dup(v) => json!({"c": "dup", "v": value(stk, v).await}),
+        Comp::Drop(v) => json!({"c": "drop", "v": value(stk, v).await}),
         Comp::WithReuse { token, freed, body } => {
-            json!({"c": "withReuse", "tok": token.as_str(), "freed": value(freed), "body": comp(body)})
+            json!({"c": "withReuse", "tok": token.as_str(), "freed": value(stk, freed).await, "body": sub(stk, body).await})
         }
-        Comp::Reuse(tok, v) => json!({"c": "reuse", "tok": tok.as_str(), "v": value(v)}),
-        Comp::InitAt(cell, v) => json!({"c": "initAt", "cell": value(cell), "v": value(v)}),
-        Comp::RefNew(v) => json!({"c": "refNew", "v": value(v)}),
-        Comp::RefGet(v) => json!({"c": "refGet", "v": value(v)}),
-        Comp::RefSet(a, b) => json!({"c": "refSet", "a": value(a), "b": value(b)}),
+        Comp::Reuse(tok, v) => json!({"c": "reuse", "tok": tok.as_str(), "v": value(stk, v).await}),
+        Comp::InitAt(cell, v) => {
+            json!({"c": "initAt", "cell": value(stk, cell).await, "v": value(stk, v).await})
+        }
+        Comp::RefNew(v) => json!({"c": "refNew", "v": value(stk, v).await}),
+        Comp::RefGet(v) => json!({"c": "refGet", "v": value(stk, v).await}),
+        Comp::RefSet(a, b) => {
+            json!({"c": "refSet", "a": value(stk, a).await, "b": value(stk, b).await})
+        }
     }
 }
 
+// The sync entry: render one body on a fresh heap work stack.
+fn render(body: &Comp) -> J {
+    Stack::new().enter(|stk| comp(stk, body)).finish()
+}
+
 fn core_fn(f: &CoreFn) -> J {
-    json!({"name": f.name.as_str(), "params": syms(&f.params), "body": comp(&f.body)})
+    json!({"name": f.name.as_str(), "params": syms(&f.params), "body": render(&f.body)})
 }
 
 /// Serialize a whole core program to the Lean-readable JSON schema.

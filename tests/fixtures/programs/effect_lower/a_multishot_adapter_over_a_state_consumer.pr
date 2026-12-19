@@ -4,7 +4,7 @@ effect Ask
 effect Tell
   tell() : Int
 
-fn adapt(action : () -> Int ! {Ask | e}) : Int =
+fn adapt(action : () -> Int ! {Ask, Tell | e}) : Int =
   handle action() with
     ask() resume k => k(tell() + 1) + k(0)
     return r => r

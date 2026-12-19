@@ -14,8 +14,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::core::builtins::Builtin;
 use crate::core::fbip::{borrow_sigs, fip_annots, Fips};
+use crate::core::traverse::Visit;
 use crate::core::{
-    hash_program, reachable_fns, Comp, Core, DepGraph, Hashes, OptLevel, Value, HASH_SCHEME,
+    hash_program, reachable_fns, Comp, Core, DepGraph, Hashes, OptLevel, HASH_SCHEME,
 };
 use crate::error::{Error, SourceMap};
 use crate::lineage::provenance::Observation;
@@ -1161,121 +1162,29 @@ fn ambient_builtins(core: &Core) -> Vec<String> {
         )
     }
 
-    fn scan_value(value: &Value, out: &mut BTreeSet<String>) {
-        match value {
-            Value::Thunk(body) => comp(body, out),
-            Value::Ctor(_, _, fields) | Value::Tuple(fields) | Value::UnboxedTuple(fields) => {
-                for field in fields {
-                    scan_value(field, out);
-                }
-            }
-            Value::UnboxedRecord(fields) => {
-                for (_, field) in fields {
-                    scan_value(field, out);
-                }
-            }
-            Value::Var(_)
-            | Value::Int(_)
-            | Value::I64(_)
-            | Value::U64(_)
-            | Value::Float(_)
-            | Value::Bool(_)
-            | Value::Str(_)
-            | Value::Unit => {}
-        }
-    }
+    struct Ambient(BTreeSet<String>);
 
-    fn comp(node: &Comp, out: &mut BTreeSet<String>) {
-        if let Comp::StrBuiltin(builtin, _) = node {
-            if ambient(*builtin) {
-                out.insert(builtin.name().to_string());
-            }
-        }
-        match node {
-            Comp::Return(v)
-            | Comp::Force(v)
-            | Comp::Error(v)
-            | Comp::FloatBuiltin(_, v)
-            | Comp::Neg(_, v)
-            | Comp::UnboxedProject(v, _)
-            | Comp::Dup(v)
-            | Comp::Drop(v)
-            | Comp::Reuse(_, v)
-            | Comp::RefNew(v)
-            | Comp::RefGet(v) => scan_value(v, out),
-            Comp::RefSet(cell, v) | Comp::InitAt(cell, v) => {
-                scan_value(cell, out);
-                scan_value(v, out);
-            }
-            Comp::WithReuse { freed, body, .. } => {
-                scan_value(freed, out);
-                comp(body, out);
-            }
-            Comp::Prim(_, left, right) => {
-                scan_value(left, out);
-                scan_value(right, out);
-            }
-            Comp::Bind(bound, _, body) => {
-                comp(bound, out);
-                comp(body, out);
-            }
-            Comp::App(function, args) => {
-                comp(function, out);
-                for arg in args {
-                    scan_value(arg, out);
+    impl Visit for Ambient {
+        fn comp(&mut self, node: &Comp) -> bool {
+            if let Comp::StrBuiltin(builtin, _) = node {
+                if ambient(*builtin) {
+                    self.0.insert(builtin.name().to_string());
                 }
             }
-            Comp::If(condition, then_body, else_body) => {
-                scan_value(condition, out);
-                comp(then_body, out);
-                comp(else_body, out);
-            }
-            Comp::Call(_, args)
-            | Comp::Do(_, args)
-            | Comp::StrBuiltin(_, args)
-            | Comp::Io(_, args) => {
-                for arg in args {
-                    scan_value(arg, out);
-                }
-            }
-            Comp::Lam(_, body) | Comp::Mask(_, body) => comp(body, out),
-            Comp::Case(scrutinee, arms) => {
-                scan_value(scrutinee, out);
-                for (_, body) in arms {
-                    comp(body, out);
-                }
-            }
-            Comp::Handle {
-                body,
-                return_body,
-                finally_body,
-                ops,
-                ..
-            } => {
-                comp(body, out);
-                if let Some(return_body) = return_body {
-                    comp(return_body, out);
-                }
-                if let Some(finally_body) = finally_body {
-                    comp(finally_body, out);
-                }
-                for op in ops {
-                    comp(&op.body, out);
-                }
-            }
+            true
         }
     }
 
     let reachable = reachable_fns(core);
-    let mut out = BTreeSet::new();
+    let mut scan = Ambient(BTreeSet::new());
     for function in core
         .fns
         .iter()
         .filter(|function| reachable.contains(&function.name))
     {
-        comp(&function.body, &mut out);
+        scan.walk_comp(&function.body);
     }
-    out.into_iter().collect()
+    scan.0.into_iter().collect()
 }
 
 fn compiler_refusal(judgment: &str, error: &Error) -> PatchRefusal {

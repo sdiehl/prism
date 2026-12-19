@@ -3,6 +3,7 @@ use super::{
     IoOp, Locals, NodeId, Pattern, Span, Spanned, Sym, Type, TypeError, Value, CONS, LIST, NIL, S,
 };
 use crate::core::typed::core_fn_sig;
+use prism_common::worklist::{try_run, Descend, Stack, Stk};
 use prism_syntax::names;
 
 // Name prefix for a generated structural `show` function, completed by the
@@ -153,6 +154,18 @@ impl Elab<'_> {
     }
 
     pub(super) fn show_for_type(&mut self, v: Value, ty: &Type, span: Span) -> Result<Comp, Error> {
+        Stack::new()
+            .enter(|stk| self.show_on(stk, v, ty, span))
+            .finish()
+    }
+
+    async fn show_on(
+        &mut self,
+        stk: &mut Stk,
+        v: Value,
+        ty: &Type,
+        span: Span,
+    ) -> Result<Comp, Error> {
         Ok(match ty {
             Type::Int => Comp::StrBuiltin(Builtin::ShowInt, vec![v]),
             Type::I64 => Comp::StrBuiltin(Builtin::ShowI64, vec![v]),
@@ -166,10 +179,15 @@ impl Elab<'_> {
             Type::Str => Comp::Call(names::STR_ESCAPE_FN.into(), vec![v]),
             Type::Unit => Comp::Return(Value::Str("()".into())),
             Type::Con(name, args) => Comp::Call(
-                self.ensure_show_con(name.as_str(), args, span)?.into(),
+                self.ensure_show_con(stk, name.as_str(), args, span)
+                    .await?
+                    .into(),
                 vec![v],
             ),
-            Type::Tuple(tys) => Comp::Call(self.ensure_show_tuple(tys, span)?.into(), vec![v]),
+            Type::Tuple(tys) => Comp::Call(
+                self.ensure_show_tuple(stk, tys, span).await?.into(),
+                vec![v],
+            ),
             other => return Err(unshowable(Some(other), span)),
         })
     }
@@ -209,8 +227,9 @@ impl Elab<'_> {
     // its bare name, a record constructor prints `Name { f = v, ... }`, and a
     // positional one prints `Name(v, ...)`. `fields` is empty unless the
     // constructor has named fields.
-    pub(super) fn show_arm_body(
+    pub(super) async fn show_arm_body(
         &mut self,
+        stk: &mut Stk,
         label: String,
         field_tys: &[Type],
         fields: &[Sym],
@@ -233,7 +252,11 @@ impl Elab<'_> {
             if record {
                 comps.push(Comp::Return(Value::Str(format!("{} = ", fields[i]))));
             }
-            comps.push(self.show_for_type(Value::Var(fv.clone().into()), fty, span)?);
+            let field = Value::Var(fv.clone().into());
+            comps.push(
+                stk.descend(|stk| self.show_on(stk, field, fty, span))
+                    .await?,
+            );
         }
         comps.push(Comp::Return(Value::Str(if record {
             " }".into()
@@ -244,8 +267,9 @@ impl Elab<'_> {
         Ok((fvars, body))
     }
 
-    pub(super) fn ensure_show_con(
+    pub(super) async fn ensure_show_con(
         &mut self,
+        stk: &mut Stk,
         name: &str,
         args: &[Type],
         span: Span,
@@ -259,7 +283,7 @@ impl Elab<'_> {
         self.show_seen.insert(fname.clone());
         if name == LIST {
             if let [elem] = args {
-                return self.ensure_show_list(fname, &elem.clone(), span);
+                return self.ensure_show_list(stk, fname, elem, span).await;
             }
         }
         let ctor_names = self
@@ -280,7 +304,9 @@ impl Elab<'_> {
                 .zip(args.iter().cloned())
                 .collect();
             let field_tys: Vec<Type> = info.args.iter().map(|a| subst_ty(a, &subst)).collect();
-            let (fvars, body) = self.show_arm_body(cn.clone(), &field_tys, &info.fields, span)?;
+            let (fvars, body) = self
+                .show_arm_body(stk, cn.clone(), &field_tys, &info.fields, span)
+                .await?;
             let subs = fvars
                 .iter()
                 .map(|fv| Spanned {
@@ -303,8 +329,9 @@ impl Elab<'_> {
         Ok(fname)
     }
 
-    pub(super) fn ensure_show_list(
+    pub(super) async fn ensure_show_list(
         &mut self,
+        stk: &mut Stk,
         fname: String,
         elem: &Type,
         span: Span,
@@ -317,7 +344,10 @@ impl Elab<'_> {
             span: Span::new(0, 0),
         };
         for (fun, sep, end) in [(&fname, "[", "[]"), (&tail, ", ", "]")] {
-            let head = self.show_for_type(Value::Var("_h".into()), elem, span)?;
+            let head = Value::Var("_h".into());
+            let head = stk
+                .descend(|stk| self.show_on(stk, head, elem, span))
+                .await?;
             let cons = self.concat_comps(vec![
                 Comp::Return(Value::Str(sep.into())),
                 head,
@@ -345,7 +375,12 @@ impl Elab<'_> {
         Ok(fname)
     }
 
-    pub(super) fn ensure_show_tuple(&mut self, tys: &[Type], span: Span) -> Result<String, Error> {
+    pub(super) async fn ensure_show_tuple(
+        &mut self,
+        stk: &mut Stk,
+        tys: &[Type],
+        span: Span,
+    ) -> Result<String, Error> {
         let tup = Type::Tuple(tys.to_vec());
         let mangled = mangle_ty(&tup).ok_or_else(|| unshowable(Some(&tup), span))?;
         let fname = format!("{SHOW_FN_PREFIX}{mangled}");
@@ -359,7 +394,11 @@ impl Elab<'_> {
             if i > 0 {
                 comps.push(Comp::Return(Value::Str(", ".into())));
             }
-            comps.push(self.show_for_type(Value::Var(fv.clone().into()), fty, span)?);
+            let field = Value::Var(fv.clone().into());
+            comps.push(
+                stk.descend(|stk| self.show_on(stk, field, fty, span))
+                    .await?,
+            );
         }
         comps.push(Comp::Return(Value::Str(")".into())));
         let body = self.concat_comps(comps);
@@ -395,7 +434,7 @@ fn default_printable(t: Type) -> Option<Type> {
     // the free theorem proves empty, so its show is dead code. A bare or
     // tuple-component local var is a *present* value (a not-yet-generalized
     // parameter), which would be miscompiled, so bail.
-    if !local_guarded(&t, &mut Vec::new(), false) {
+    if !local_guarded(&t) {
         return None;
     }
     let t = strip_foralls(t);
@@ -408,54 +447,70 @@ fn default_printable(t: Type) -> Option<Type> {
 // Whether every local var (an existential, or a var bound by a `forall` within
 // this type) appears only under an ADT constructor. A free rigid var (an
 // enclosing parameter) is left for `has_var` to reject after defaulting.
-fn local_guarded(t: &Type, bound: &mut Vec<Sym>, under_con: bool) -> bool {
-    match t {
-        Type::Exist(_) => under_con,
-        Type::Var(n) => !bound.contains(n) || under_con,
-        Type::Con(_, ps) => ps.iter().all(|p| local_guarded(p, bound, true)),
-        Type::Tuple(ps) => ps.iter().all(|p| local_guarded(p, bound, under_con)),
-        Type::Fun(ps, _, r) => {
-            ps.iter().all(|p| local_guarded(p, bound, under_con))
-                && local_guarded(r, bound, under_con)
-        }
-        Type::Forall(n, b) => {
-            bound.push(*n);
-            let ok = local_guarded(b, bound, under_con);
+fn local_guarded(t: &Type) -> bool {
+    // A pending entry is a type and whether a constructor encloses it, or
+    // `None` where the innermost `forall` binder goes out of scope.
+    let (mut pending, mut bound) = (vec![Some((t, false))], Vec::new());
+    while let Some(entry) = pending.pop() {
+        let Some((t, under_con)) = entry else {
             bound.pop();
-            ok
+            continue;
+        };
+        let fields = |under_con| move |p| Some((p, under_con));
+        match t {
+            Type::Exist(_) if !under_con => return false,
+            Type::Var(n) if bound.contains(n) && !under_con => return false,
+            Type::Con(_, ps) => pending.extend(ps.iter().map(fields(true))),
+            Type::Tuple(ps) => pending.extend(ps.iter().map(fields(under_con))),
+            Type::Fun(ps, _, r) => {
+                pending.extend(ps.iter().chain([&**r]).map(fields(under_con)));
+            }
+            Type::Forall(n, b) => {
+                bound.push(*n);
+                pending.extend([None, Some((&**b, under_con))]);
+            }
+            Type::RowForall(_, b) => pending.push(Some((b, under_con))),
+            _ => {}
         }
-        Type::RowForall(_, b) => local_guarded(b, bound, under_con),
-        _ => true,
     }
+    true
 }
 
 // Eliminate every (possibly nested) `forall` by defaulting its bound var to Int;
 // each is a local generalization labelling an empty container.
-fn strip_foralls(t: Type) -> Type {
-    match t {
-        Type::Forall(n, body) => strip_foralls(body.subst_var(n, &Type::Int)),
-        Type::RowForall(n, body) => Type::RowForall(n, Box::new(strip_foralls(*body))),
-        Type::Con(n, ps) => Type::Con(n, ps.into_iter().map(strip_foralls).collect()),
-        Type::Tuple(ps) => Type::Tuple(ps.into_iter().map(strip_foralls).collect()),
-        Type::Fun(ps, row, r) => Type::Fun(
-            ps.into_iter().map(strip_foralls).collect(),
-            row,
-            Box::new(strip_foralls(*r)),
-        ),
-        other => other,
+fn strip_foralls(mut t: Type) -> Type {
+    let mut pending = vec![&mut t];
+    while let Some(target) = pending.pop() {
+        while let Type::Forall(n, body) = target {
+            *target = body.subst_var(*n, &Type::Int);
+        }
+        match target {
+            Type::RowForall(_, body) => pending.push(body),
+            Type::Con(_, args) | Type::Tuple(args) => pending.extend(args),
+            Type::Fun(args, _, result) => {
+                pending.push(result);
+                pending.extend(args);
+            }
+            _ => {}
+        }
     }
+    t
 }
 
 // Whether a type still mentions a rigid type variable, which the structural
 // printer cannot resolve without runtime type information.
 fn has_var(t: &Type) -> bool {
-    match t {
-        Type::Var(_) => true,
-        Type::Con(_, ps) | Type::Tuple(ps) => ps.iter().any(has_var),
-        Type::Fun(ps, _, r) => ps.iter().any(has_var) || has_var(r),
-        Type::Forall(_, b) | Type::RowForall(_, b) => has_var(b),
-        _ => false,
+    let mut pending = vec![t];
+    while let Some(t) = pending.pop() {
+        match t {
+            Type::Var(_) => return true,
+            Type::Con(_, ps) | Type::Tuple(ps) => pending.extend(ps),
+            Type::Fun(ps, _, r) => pending.extend(ps.iter().chain([&**r])),
+            Type::Forall(_, b) | Type::RowForall(_, b) => pending.push(b),
+            _ => {}
+        }
     }
+    false
 }
 
 // A `print`/`println` whose argument type is still a free rigid variable (an
@@ -499,25 +554,57 @@ fn unshowable(ty: Option<&Type>, span: Span) -> Error {
 // generated show functions, so the caller turns `None` into an `unshowable`
 // diagnostic instead.
 fn mangle_ty(ty: &Type) -> Option<String> {
-    Some(match ty {
-        Type::Unit => "Unit".into(),
-        Type::Int => "Int".into(),
-        Type::I64 => "I64".into(),
-        Type::U64 => "U64".into(),
-        Type::Bool => "Bool".into(),
-        Type::Float => "Float".into(),
-        Type::Char => "Char".into(),
-        Type::Str => "Str".into(),
-        Type::Con(n, args) => mangle_con(n.as_str(), args)?,
-        Type::Tuple(tys) => {
-            let mut s = format!("Tup{}", tys.len());
-            for t in tys {
-                mangle_chunk(&mut s, &mangle_ty(t)?);
+    mangle(Mangle::Type(ty))
+}
+
+// A pending step of a mangling: a type, a constructor applied to arguments, or
+// the join of a head with that many finished argument manglings.
+enum Mangle<'a> {
+    Type(&'a Type),
+    Con(&'a str, &'a [Type]),
+    Join(String, usize),
+}
+
+fn mangle(root: Mangle<'_>) -> Option<String> {
+    let done = try_run(root, |step, steps, done: &mut Vec<String>| {
+        let (head, args) = match step {
+            Mangle::Join(mut head, count) => {
+                for chunk in done.split_off(done.len() - count) {
+                    mangle_chunk(&mut head, &chunk);
+                }
+                done.push(head);
+                return Ok(());
             }
-            s
-        }
-        _ => return None,
-    })
+            Mangle::Con(name, args) => {
+                let mut head = String::new();
+                mangle_chunk(&mut head, name);
+                (head, args)
+            }
+            Mangle::Type(Type::Con(n, args)) => {
+                steps.push(Mangle::Con(n.as_str(), args));
+                return Ok(());
+            }
+            Mangle::Type(Type::Tuple(tys)) => (format!("Tup{}", tys.len()), tys.as_slice()),
+            Mangle::Type(leaf) => {
+                done.push(String::from(match leaf {
+                    Type::Unit => "Unit",
+                    Type::Int => "Int",
+                    Type::I64 => "I64",
+                    Type::U64 => "U64",
+                    Type::Bool => "Bool",
+                    Type::Float => "Float",
+                    Type::Char => "Char",
+                    Type::Str => "Str",
+                    _ => return Err(()),
+                }));
+                return Ok(());
+            }
+        };
+        steps.push(Mangle::Join(head, args.len()));
+        steps.extend(args.iter().rev().map(Mangle::Type));
+        Ok(())
+    });
+    done.ok()?.pop()
 }
 
 // Length-prefix the name and every argument so the encoding is injective:
@@ -528,12 +615,7 @@ fn mangle_ty(ty: &Type) -> Option<String> {
 // `{len}_{mangled}` chunk is self-delimiting, so a `_` inside a name can no
 // longer read as a structural boundary.
 fn mangle_con(name: &str, args: &[Type]) -> Option<String> {
-    let mut s = String::new();
-    mangle_chunk(&mut s, name);
-    for a in args {
-        mangle_chunk(&mut s, &mangle_ty(a)?);
-    }
-    Some(s)
+    mangle(Mangle::Con(name, args))
 }
 
 // Append a self-delimiting `{len}_{chunk}` so a `_` inside `chunk` cannot be
@@ -542,4 +624,26 @@ fn mangle_chunk(s: &mut String, chunk: &str) {
     s.push_str(&chunk.len().to_string());
     s.push('_');
     s.push_str(chunk);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{default_printable, mangle_ty, subst_ty, BTreeMap, Sym, Type, LIST};
+    use crate::stack_gate::{run, DEPTH};
+
+    #[test]
+    fn deep_print_site_types_default_and_mangle_on_a_small_stack() {
+        run(|| {
+            let (a, list) = (Sym::from("a"), Sym::from(LIST));
+            let lists = |leaf| (0..DEPTH).fold(leaf, |inner, _| Type::Con(list, vec![inner]));
+            let empty = Type::Forall(a, Box::new(lists(Type::Var(a))));
+            let ints = lists(Type::Int);
+            assert_eq!(default_printable(empty), Some(ints.clone()));
+            let params = BTreeMap::from([(a.to_string(), Type::Int)]);
+            assert_eq!(subst_ty(&lists(Type::Var(a)), &params), ints);
+            let name = mangle_ty(&ints).unwrap();
+            assert!(name.starts_with("4_List") && name.ends_with("_Int"));
+            assert_eq!(mangle_ty(&lists(Type::Var(a))), None);
+        });
+    }
 }

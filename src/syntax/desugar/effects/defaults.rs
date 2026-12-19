@@ -1,104 +1,159 @@
-//! Named-argument resolution and default filling for calls of top-level fns.
-
+//! Resolve arguments in source order. Each successful slot is rewritten
+//! before checking the next one, preserving diagnostic and fresh-name order.
 use marginalia::Span;
+use std::collections::BTreeSet;
 
-use super::{rw, Vars};
+use super::Vars;
 use crate::error::{suggest, ErrKind, TypeError};
 use crate::syntax::ast::{Core, Expr, Sugar, S};
-use crate::syntax::desugar::{call, evar, Cx};
+use crate::syntax::desugar::{call, evar, FnSig};
 
-// Rewrite a call to a top-level fn, resolving named arguments and filling in
-// defaults. All-positional under-application is a complete call only when every
-// missing parameter is defaulted; otherwise it stays a partial application
-// (currying). A named argument anywhere signals complete-call intent, so a
-// still-missing non-defaulted parameter is an error. Defaults are capture-free,
-// rewritten in an empty scope.
-pub(super) fn fill_call(
-    name: &str,
-    sig: &[(String, Option<S<Expr>>)],
-    args: &[S<Expr>],
+pub(super) struct Arguments<'a> {
+    name: &'a str,
     fspan: Span,
     span: Span,
-    env: &Vars,
-    cx: &mut Cx,
-) -> Result<S<Expr<Core>>, TypeError> {
-    let n = sig.len();
-    let named = args
-        .iter()
-        .any(|a| matches!(&a.node, Expr::Sugar(Sugar::Assign(..))));
-    if !named {
-        let k = args.len();
-        if !sig[k..].iter().all(|(_, d)| d.is_some()) {
-            let args2: Result<Vec<_>, _> = args.iter().map(|a| rw(a, env, cx)).collect();
-            return Ok(call(evar(name, fspan), args2?, span));
+    scope: Vars,
+    sig: FnSig,
+    args: std::vec::IntoIter<&'a S<Expr>>,
+    slots: Vec<Option<S<Expr<Core>>>>,
+    current: Option<Slot>,
+    next: usize,
+    named: bool,
+}
+
+enum Slot {
+    Supplied(usize),
+    Default(usize),
+}
+
+pub(super) enum Input<'a> {
+    Explicit(&'a S<Expr>, Vars),
+    Default(S<Expr>),
+}
+
+impl<'a> Arguments<'a> {
+    pub(super) fn new(
+        name: &'a str,
+        fspan: Span,
+        span: Span,
+        scope: Vars,
+        mut sig: FnSig,
+        args: Vec<&'a S<Expr>>,
+    ) -> Self {
+        let named = args
+            .iter()
+            .any(|a| matches!(a.node, Expr::Sugar(Sugar::Assign(..))));
+        // Incomplete positional calls without defaults remain partial.
+        if !named && args.len() < sig.len() && sig[args.len()..].iter().any(|(_, d)| d.is_none()) {
+            sig.truncate(args.len());
         }
-        let mut filled = Vec::with_capacity(n);
-        for a in args {
-            filled.push(rw(a, env, cx)?);
+        Self {
+            name,
+            fspan,
+            span,
+            scope,
+            slots: vec![None; sig.len()],
+            sig,
+            args: args.into_iter(),
+            current: None,
+            next: 0,
+            named: false,
         }
-        for (_, d) in &sig[k..] {
-            filled.push(rw(d.as_ref().unwrap(), &Vars::new(), cx)?);
-        }
-        return Ok(call(evar(name, fspan), filled, span));
     }
-    let mut slots: Vec<Option<S<Expr<Core>>>> = (0..n).map(|_| None).collect();
-    let mut seen_named = false;
-    let mut pos = 0usize;
-    for a in args {
-        if let Expr::Sugar(Sugar::Assign(k, v)) = &a.node {
-            seen_named = true;
-            let Some(j) = sig.iter().position(|(pn, _)| pn == k) else {
-                return Err(ErrKind::NoParameter {
-                    fn_name: name.to_string(),
-                    param: k.clone(),
+
+    pub(super) fn advance(
+        &mut self,
+        results: &mut Vec<S<Expr<Core>>>,
+        active: &mut BTreeSet<(&'a str, usize)>,
+    ) -> Result<Option<Input<'a>>, TypeError> {
+        if let Some(slot) = self.current.take() {
+            let i = match slot {
+                Slot::Supplied(i) => i,
+                Slot::Default(i) => {
+                    active.remove(&(self.name, i));
+                    i
                 }
-                .at(a.span)
-                .maybe_help(suggest::suggestion(
-                    k,
-                    sig.iter().map(|(pn, _)| pn.as_str()),
-                )));
             };
-            if slots[j].is_some() {
-                return Err(ErrKind::ArgGivenTwice {
-                    param: k.clone(),
-                    fn_name: name.to_string(),
-                }
-                .at(a.span));
-            }
-            slots[j] = Some(rw(v, env, cx)?);
-        } else {
-            if seen_named {
-                return Err(ErrKind::PositionalAfterNamed {
-                    fn_name: name.to_string(),
-                }
-                .at(a.span));
-            }
-            if pos >= n {
-                return Err(ErrKind::TooManyArgs {
-                    fn_name: name.to_string(),
-                    takes: n,
-                }
-                .at(a.span));
-            }
-            slots[pos] = Some(rw(a, env, cx)?);
-            pos += 1;
+            self.slots[i] = Some(results.pop().expect("rewritten argument"));
         }
-    }
-    let mut filled = Vec::with_capacity(n);
-    for (j, slot) in slots.into_iter().enumerate() {
-        match slot {
-            Some(e) => filled.push(e),
-            None => match &sig[j].1 {
-                Some(d) => filled.push(rw(d, &Vars::new(), cx)?),
-                None => {
-                    return Err(ErrKind::MissingArgument {
-                        fn_name: name.to_string(),
-                        param: sig[j].0.clone(),
+        if let Some(arg) = self.args.next() {
+            let (index, expr) = if let Expr::Sugar(Sugar::Assign(k, v)) = &arg.node {
+                self.named = true;
+                let Some(index) = self.sig.iter().position(|(n, _)| n == k) else {
+                    return Err(ErrKind::NoParameter {
+                        fn_name: self.name.to_string(),
+                        param: k.clone(),
                     }
-                    .at(span));
+                    .at(arg.span)
+                    .maybe_help(suggest::suggestion(
+                        k,
+                        self.sig.iter().map(|(n, _)| n.as_str()),
+                    )));
+                };
+                if self.slots[index].is_some() {
+                    return Err(ErrKind::ArgGivenTwice {
+                        param: k.clone(),
+                        fn_name: self.name.to_string(),
+                    }
+                    .at(arg.span));
                 }
-            },
+                (index, v.as_ref())
+            } else {
+                if self.named {
+                    return Err(ErrKind::PositionalAfterNamed {
+                        fn_name: self.name.to_string(),
+                    }
+                    .at(arg.span));
+                }
+                if self.next >= self.sig.len() {
+                    return Err(ErrKind::TooManyArgs {
+                        fn_name: self.name.to_string(),
+                        takes: self.sig.len(),
+                    }
+                    .at(arg.span));
+                }
+                self.next += 1;
+                (self.next - 1, arg)
+            };
+            self.current = Some(Slot::Supplied(index));
+            return Ok(Some(Input::Explicit(expr, self.scope.clone())));
         }
+        while self.next < self.sig.len() {
+            let i = self.next;
+            self.next += 1;
+            if self.slots[i].is_none() {
+                let (param, default) = &mut self.sig[i];
+                let Some(d) = default.take() else {
+                    return Err(ErrKind::MissingArgument {
+                        fn_name: self.name.to_string(),
+                        param: param.clone(),
+                    }
+                    .at(self.span));
+                };
+                // A default always runs in an empty lexical scope. Re-entering
+                // the same default before it finishes cannot make progress.
+                if !active.insert((self.name, i)) {
+                    return Err(ErrKind::CyclicDefault {
+                        fn_name: self.name.to_owned(),
+                        param: param.clone(),
+                    }
+                    .at(self.span));
+                }
+                self.current = Some(Slot::Default(i));
+                return Ok(Some(Input::Default(d)));
+            }
+        }
+        Ok(None)
     }
-    Ok(call(evar(name, fspan), filled, span))
+
+    pub(super) fn finish(self) -> S<Expr<Core>> {
+        call(
+            evar(self.name, self.fspan),
+            self.slots
+                .into_iter()
+                .map(|s| s.expect("filled slot"))
+                .collect(),
+            self.span,
+        )
+    }
 }

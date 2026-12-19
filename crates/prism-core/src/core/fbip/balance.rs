@@ -479,47 +479,36 @@ fn merge(
 
 #[cfg(test)]
 mod tests {
-    use std::{iter, mem, thread};
+    use std::iter;
 
     use super::*;
     use crate::core::cbpv::{CheckedHandler, CoreFn};
 
     const DEEP_BALANCE_DEPTH: usize = 20_000;
-    const ORDINARY_TEST_STACK: usize = 2 * 1024 * 1024;
 
     #[test]
     fn balanced_handles_deep_computations_and_thunks_on_an_ordinary_stack() {
-        thread::Builder::new()
-            .name("deep-balance".into())
-            .stack_size(ORDINARY_TEST_STACK)
-            .spawn(|| {
-                let mut value = Value::Thunk(Box::new(Comp::Return(Value::Unit)));
-                for _ in 0..DEEP_BALANCE_DEPTH {
-                    value = Value::Tuple(vec![value]);
-                }
-                let mut body = Comp::Return(value);
-                for _ in 0..DEEP_BALANCE_DEPTH {
-                    body = Comp::Bind(
-                        Box::new(Comp::Return(Value::Int(0))),
-                        Sym::new(names::WILD),
-                        Box::new(body),
-                    );
-                }
-                let core = Core {
-                    fns: vec![CoreFn {
-                        name: Sym::new("deep_balance"),
-                        params: Vec::new(),
-                        body,
-                        dict_arity: 0,
-                    }],
-                };
-
-                assert_eq!(balanced(&core, &Sigs::new()), Ok(()));
-                mem::forget(core);
-            })
-            .expect("spawn deep balance test")
-            .join()
-            .expect("deep balance test panicked");
+        let mut value = Value::Thunk(Box::new(Comp::Return(Value::Unit)));
+        for _ in 0..DEEP_BALANCE_DEPTH {
+            value = Value::Tuple(vec![value]);
+        }
+        let mut body = Comp::Return(value);
+        for _ in 0..DEEP_BALANCE_DEPTH {
+            body = Comp::Bind(
+                Box::new(Comp::Return(Value::Int(0))),
+                Sym::new(names::WILD),
+                Box::new(body),
+            );
+        }
+        let core = Core {
+            fns: vec![CoreFn {
+                name: Sym::new("deep_balance"),
+                params: Vec::new(),
+                body,
+                dict_arity: 0,
+            }],
+        };
+        assert_eq!(balanced(&core, &Sigs::new()), Ok(()));
     }
 
     #[test]

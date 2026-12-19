@@ -1,0 +1,13 @@
+effect Read
+  read_value() : Int
+
+fn main() =
+  let answer =
+    handle (handle read_value() + 1 with {
+        return x => x,
+        finally => println("cleanup")
+      }) with
+      read_value() resume k => \(s) -> k(s)(s + 1)
+      return x => \(_s) -> x
+  println("apply")
+  println(answer(6))

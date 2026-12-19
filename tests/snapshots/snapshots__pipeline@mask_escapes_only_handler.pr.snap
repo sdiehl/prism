@@ -160,9 +160,9 @@ Program {
 
 == types ==
 [E5004] Type Error: in `main`: effect `E` not declared in annotation
-    ╭─[ <source>:13:27 ]
+    ╭─[ <source>:13:1 ]
     │
  13 │ fn main() : Unit ! {IO} = println(f())
-    │                           ──────┬─────  
-    │                                 ╰─────── in `main`: effect `E` not declared in annotation
+    │ ───────────────────┬──────────────────  
+    │                    ╰──────────────────── in `main`: effect `E` not declared in annotation
 ────╯

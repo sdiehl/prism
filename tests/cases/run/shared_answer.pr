@@ -1,0 +1,12 @@
+effect Read
+  read_value() : Int
+
+fn main() =
+  var total := 0
+  let answer =
+    handle let n = read_value() in let _ = total := total + n in total with
+      read_value() resume k => \(s) -> k(s)(s + 1)
+      return x => \(_s) -> x
+  println(answer(3))
+  println(answer(7))
+  println(total)

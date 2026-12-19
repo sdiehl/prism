@@ -236,9 +236,9 @@ Program {
 
 == types ==
 [E5004] Type Error: in `main`: effect `E` not declared in annotation
-    ╭─[ <source>:19:3 ]
+    ╭─[ <source>:18:1 ]
     │
- 19 │ ╭─▶   let r =
+ 18 │ ╭─▶ fn main() : Unit ! {IO} =
     ┆ ┆   
  23 │ ├─▶   println(r)
     │ │                  

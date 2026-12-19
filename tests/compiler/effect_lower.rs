@@ -9,7 +9,6 @@ use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::fs;
 use std::path::Path;
-use std::{panic, thread};
 
 use prism::core::CoreOp;
 use prism::types::ty::Label;
@@ -30,9 +29,6 @@ use prism::types::CtorInfo;
 use prism::types::Type;
 use prism_common::sym::Sym;
 use prism_syntax::ast::Grade;
-
-const MEBIBYTE: usize = 1024 * 1024;
-const ORDINARY_TEST_STACK: usize = 2 * MEBIBYTE;
 
 fn sym(name: &str) -> Sym {
     Sym::new(name)
@@ -481,18 +477,6 @@ fn residual_rows_are_rewritten_through_the_whole_body() {
 // extraction.
 #[test]
 fn declared_effectful_callbacks_hidden_in_data_verify() {
-    let result = thread::Builder::new()
-        .name("effect-lowering-normal-stack".into())
-        .stack_size(ORDINARY_TEST_STACK)
-        .spawn(assert_hidden_callbacks_verify)
-        .expect("spawning ordinary-stack lowering probe")
-        .join();
-    if let Err(payload) = result {
-        panic::resume_unwind(payload);
-    }
-}
-
-fn assert_hidden_callbacks_verify() {
     let src = include_str!("../cases/run/row_widen_named_effect_list.pr");
     let (typed, env, ctors, grades) = typed_from_program(src);
     let flags = DynFlags::default();

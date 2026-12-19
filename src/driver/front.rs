@@ -24,8 +24,8 @@ use crate::resolve::{
 use crate::syntax::ast::{self, Core as CorePhase, Program};
 use crate::syntax::desugar::{desugar, retarget_cooperative};
 use crate::syntax::reflect::parse_unit;
-use crate::tc::{check_tooltips, Warning, WarningOrigin};
-use crate::types::{check as typecheck, check_allow_holes, Checked};
+use crate::tc::{check_requested, Warning, WarningOrigin};
+use crate::types::{check as typecheck, Checked, TypecheckSeed};
 use crate::verify::check_program;
 
 use super::downstream::run_typed_opt_queries;
@@ -782,13 +782,9 @@ fn finish_front(
         Phase::Typecheck,
         src,
         || {
-            if opts.typed_tooltips {
-                check_tooltips(&program)
-            } else if opts.allow_holes {
-                check_allow_holes(&program)
-            } else {
-                typecheck(&program)
-            }
+            let trace = cfg.flags().dump_tc_trace.as_deref();
+            let seed = &TypecheckSeed::default();
+            check_requested(&program, seed, opts.typed_tooltips, opts.allow_holes, trace)
         },
         |c: &Checked| RowExtras::default().count(CountKey::Defs, c.defs.decls.len()),
     )?;
@@ -880,8 +876,14 @@ fn finish_front(
                 } else {
                     typed
                 };
-                let typed =
-                    run_typed_opt_queries(typed, &verify_env, &nt, PassStage::PreLowering, cfg)?;
+                let typed = run_typed_opt_queries(
+                    typed,
+                    &verify_env,
+                    &nt,
+                    PassStage::PreLowering,
+                    cfg,
+                    cfg.flags().pass_fuel,
+                )?;
                 Ok((typed.clone().erase(), typed))
             },
             |_| RowExtras::default(),

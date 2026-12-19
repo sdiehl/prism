@@ -14,6 +14,7 @@
 
 use prism_common::fresh::Fresh;
 use prism_common::sym::Sym;
+use prism_common::worklist::Stk;
 use prism_syntax::names;
 
 use crate::types::ty::EffRow;
@@ -37,7 +38,7 @@ struct Transparent;
 impl Rewrite for Transparent {
     type Ctx = ();
 
-    fn comp(&mut self, comp: &TypedComp, (): &()) -> TypedComp {
+    async fn comp_step(&mut self, stk: &mut Stk, comp: &TypedComp, (): &()) -> TypedComp {
         let TypedCompKind::Handle {
             body,
             return_binder,
@@ -46,15 +47,15 @@ impl Rewrite for Transparent {
             ops,
         } = comp.kind()
         else {
-            return self.descend_comp(comp, &());
+            return self.descend_comp_step(stk, comp, &()).await;
         };
         if !ops.arms().is_empty() {
-            return self.descend_comp(comp, &());
+            return self.descend_comp_step(stk, comp, &()).await;
         }
-        let body = self.comp(body, &());
+        let body = self.comp_child(stk, body, &()).await;
         match (return_binder, return_body) {
             (Some(binder), Some(return_body)) => {
-                let return_body = self.comp(return_body, &());
+                let return_body = self.comp_child(stk, return_body, &()).await;
                 then(body, binder.clone(), return_body)
             }
             _ => body,
@@ -106,7 +107,7 @@ fn then(first: TypedComp, binder: TypedBinder, rest: TypedComp) -> TypedComp {
 impl Rewrite for Sequencer {
     type Ctx = ();
 
-    fn comp(&mut self, comp: &TypedComp, (): &()) -> TypedComp {
+    async fn comp_step(&mut self, stk: &mut Stk, comp: &TypedComp, (): &()) -> TypedComp {
         let TypedCompKind::Handle {
             body,
             return_binder,
@@ -115,17 +116,17 @@ impl Rewrite for Sequencer {
             ops,
         } = comp.kind()
         else {
-            return self.descend_comp(comp, &());
+            return self.descend_comp_step(stk, comp, &()).await;
         };
         if !ops.arms().is_empty() {
-            return self.descend_comp(comp, &());
+            return self.descend_comp_step(stk, comp, &()).await;
         }
         self.found = true;
-        let body = self.comp(body, &());
-        let cleanup = self.comp(cleanup, &());
+        let body = self.comp_child(stk, body, &()).await;
+        let cleanup = self.comp_child(stk, cleanup, &()).await;
         let answered = match (return_binder, return_body) {
             (Some(binder), Some(return_body)) => {
-                let return_body = self.comp(return_body, &());
+                let return_body = self.comp_child(stk, return_body, &()).await;
                 then(body, binder.clone(), return_body)
             }
             _ => body,

@@ -1,3 +1,6 @@
+// Formatter continuations borrow a thread-local work stack.
+#![allow(clippy::future_not_send)]
+
 use std::collections::BTreeMap;
 
 use marginalia::pretty::{concat, flat_alt, nil, text, Doc};
@@ -173,4 +176,64 @@ pub fn format_items(
 pub fn format_check(src: &str) -> Result<bool, Error> {
     let formatted = format(src)?;
     Ok(formatted == src)
+}
+
+// The layout engine borrows a document. Dismantle its boxes explicitly once
+// rendering finishes so nested groups do not recurse in drop glue.
+fn render_doc(doc: Doc, render: impl FnOnce(&Doc) -> String) -> String {
+    let output = render(&doc);
+    let mut pending = vec![doc];
+    while let Some(d) = pending.pop() {
+        match d {
+            Doc::Concat(ds) | Doc::Fill(ds) => pending.extend(ds),
+            Doc::FlatAlt(a, b) => pending.extend([*a, *b]),
+            Doc::Group(a) | Doc::Align(a) | Doc::Indent(_, a) => pending.push(*a),
+            _ => {}
+        }
+    }
+    output
+}
+
+#[cfg(test)]
+#[path = "../../../../tests/support/stack_gate.rs"]
+mod gate;
+
+#[cfg(test)]
+mod depth_tests {
+    use super::{
+        decl::fmt_ty,
+        gate::{run, DEPTH},
+        pat::fmt_pat_inline,
+        Fmt, Mode, TriviaTable,
+    };
+    use crate::ast::{sp, Expr, Pattern, Span, Spanned, Ty};
+
+    #[test]
+    fn nested_formatter_inputs() {
+        run(|| {
+            let span = Span::empty(0);
+            let mut pat = Spanned::new(Pattern::Wild, span);
+            let mut ty = Ty::Int;
+            let mut expr = sp(Expr::Var("x".into()), span);
+            for _ in 0..DEPTH {
+                pat = Spanned::new(Pattern::Ctor("Box".into(), vec![pat]), span);
+                ty = Ty::Con("Box".into(), vec![ty]);
+                expr = sp(Expr::Neg(Box::new(expr)), span);
+            }
+            let fmt = Fmt {
+                source: "",
+                trivia: &TriviaTable::default(),
+            };
+            assert_eq!(
+                fmt.fmt_expr_inline(&expr, Mode::Flat)
+                    .unwrap()
+                    .matches('-')
+                    .count(),
+                DEPTH
+            );
+            assert_eq!(ty, ty.clone());
+            assert_eq!(fmt_ty(&ty).matches("Box(").count(), DEPTH);
+            assert_eq!(fmt_pat_inline(&pat).matches("Box(").count(), DEPTH);
+        });
+    }
 }

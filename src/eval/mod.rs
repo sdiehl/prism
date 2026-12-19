@@ -240,6 +240,10 @@ pub enum Frame {
     Trigger(Rc<Cell<bool>>, Vec<Cleanup>),
     // An answer held back while the cleanups still ahead of it run.
     Held(Rv, Vec<Cleanup>),
+    // The floor of a landed continuation: its frames sit above this one and the
+    // landing host's own continuation below. An effect performed above it never
+    // reaches a handler below it.
+    Landed,
 }
 
 // A cleanup clause closed by its handler's environment.
@@ -334,55 +338,85 @@ impl Rv {
     // fields. Arrays always render their elements unquoted (`repr` of an array
     // historically deferred to `show`), so the `Array` arm recurses via `show`.
     fn render(&self, quote: bool) -> String {
+        let mut out = String::new();
+        let mut pending = Vec::new();
+        let mut piece = Piece::Value(self, quote);
+        loop {
+            match piece {
+                Piece::Text(text) => out.push_str(text),
+                Piece::Value(value, quote) => value.render_head(quote, &mut out, &mut pending),
+            }
+            match pending.pop() {
+                Some(next) => piece = next,
+                None => return out,
+            }
+        }
+    }
+
+    // Write everything of this value that precedes its first field, and queue
+    // the fields, their separators and the closing text behind it. Fields are
+    // rendered by the caller's loop, so nesting depth costs heap, not stack.
+    fn render_head<'a>(&'a self, quote: bool, out: &mut String, pending: &mut Vec<Piece<'a>>) {
         match self {
-            Self::Int(n) | Self::I64(n) => n.to_string(),
-            Self::U64(n) => n.to_string(),
-            Self::Float(f) => fmt_g(*f),
-            Self::Bool(b) => b.to_string(),
-            Self::Unit => UNIT_REPR.into(),
-            Self::Str(s) if quote => format!("{s:?}"),
-            Self::Str(s) => s.clone(),
-            Self::Big(n) => n.to_string(),
-            Self::Closure(..) | Self::Thunk(..) => FUNCTION_REPR.into(),
-            Self::Resume(..) => CONTINUATION_REPR.into(),
-            Self::Ref(_) => LOCAL_REF_REPR.into(),
+            Self::Int(n) | Self::I64(n) => {
+                let _ = write!(out, "{n}");
+            }
+            Self::U64(n) => {
+                let _ = write!(out, "{n}");
+            }
+            Self::Float(f) => out.push_str(&fmt_g(*f)),
+            Self::Bool(b) => {
+                let _ = write!(out, "{b}");
+            }
+            Self::Unit => out.push_str(UNIT_REPR),
+            Self::Str(s) if quote => {
+                let _ = write!(out, "{s:?}");
+            }
+            Self::Str(s) => out.push_str(s),
+            Self::Big(n) => {
+                let _ = write!(out, "{n}");
+            }
+            Self::Closure(..) | Self::Thunk(..) => out.push_str(FUNCTION_REPR),
+            Self::Resume(..) => out.push_str(CONTINUATION_REPR),
+            Self::Ref(_) => out.push_str(LOCAL_REF_REPR),
             // Opaque: a SIMD vector has no surface representation. It only ever
             // reaches here through a diagnostic path, never ordinary output.
-            Self::Vec128(_) => "<simd>".into(),
+            Self::Vec128(_) => out.push_str("<simd>"),
             Self::Data(name, fs) => match self.list_elems() {
                 Some(es) => {
-                    let es: Vec<_> = es.iter().map(|e| e.render(quote)).collect();
-                    format!("[{}]", es.join(", "))
+                    out.push('[');
+                    queue_fields(pending, es.into_iter(), "]", quote);
                 }
-                None if fs.is_empty() => name.to_string(),
+                None if fs.is_empty() => {
+                    let _ = write!(out, "{name}");
+                }
                 None => {
-                    let fs: Vec<_> = fs.iter().map(|f| f.render(quote)).collect();
-                    format!("{name}({})", fs.join(", "))
+                    let _ = write!(out, "{name}(");
+                    queue_fields(pending, fs.iter(), ")", quote);
                 }
             },
             Self::Tuple(fs) => {
-                let fs: Vec<_> = fs.iter().map(|f| f.render(quote)).collect();
-                format!("({})", fs.join(", "))
+                out.push('(');
+                queue_fields(pending, fs.iter(), ")", quote);
             }
             Self::Array(es) => {
-                let es: Vec<_> = es.iter().map(Self::show).collect();
-                format!("[|{}|]", es.join(", "))
+                out.push_str("[|");
+                queue_fields(pending, es.iter(), "|]", false);
             }
             // A raw buffer has no surface literal; render its bytes as lowercase
             // hex for debugging. Normal programs print a `Bytes` through its
             // stdlib `Show`, never a bare buffer through this path.
             Self::Buf(bytes) => {
-                let mut s = String::from("buf\"");
+                out.push_str("buf\"");
                 for b in bytes.iter() {
-                    let _ = write!(s, "{b:02x}");
+                    let _ = write!(out, "{b:02x}");
                 }
-                s.push('"');
-                s
+                out.push('"');
             }
             // A debug fallback: the tensor library owns user-facing rendering.
             Self::TBuf(words) => {
                 let elems: Vec<String> = words.iter().map(|w| fmt_g(f64::from_bits(*w))).collect();
-                format!("fbuf[{}]", elems.join(", "))
+                let _ = write!(out, "fbuf[{}]", elems.join(", "));
             }
         }
     }
@@ -400,6 +434,30 @@ impl Rv {
                 _ => return None,
             }
         }
+    }
+}
+
+// One pending piece of a rendered value: a field still to render (with whether
+// its strings are quoted), or fixed text between and after fields.
+enum Piece<'a> {
+    Value(&'a Rv, bool),
+    Text(&'static str),
+}
+
+// Queue `fields` separated by commas and followed by `close`, so they pop in
+// source order.
+fn queue_fields<'a>(
+    pending: &mut Vec<Piece<'a>>,
+    fields: impl DoubleEndedIterator<Item = &'a Rv>,
+    close: &'static str,
+    quote: bool,
+) {
+    pending.push(Piece::Text(close));
+    for (index, field) in fields.rev().enumerate() {
+        if index > 0 {
+            pending.push(Piece::Text(", "));
+        }
+        pending.push(Piece::Value(field, quote));
     }
 }
 
@@ -442,6 +500,8 @@ pub struct Machine<'a> {
     pub term: String,
     rng: u64,
     fn_name: Sym,
+    // The definition each open landing interrupted, outermost first.
+    landings: Vec<Sym>,
     out_sink: &'a mut dyn io::Write,
     input: &'a mut dyn io::BufRead,
     args: Rc<[String]>,
@@ -653,6 +713,7 @@ impl<'a> Machine<'a> {
             term: String::new(),
             rng: DEFAULT_SEED,
             fn_name: ENTRY_POINT.into(),
+            landings: Vec::new(),
             out_sink,
             input,
             args: Rc::from(args),
@@ -1213,7 +1274,25 @@ impl<'a> Machine<'a> {
     // continuation picks up exactly where a suspend left off. It ends either with a
     // final value or, if a step budget is set and reached, paused with its whole
     // live state handed back for snapshotting.
-    fn run_loop(&mut self, mut stack: Vec<Frame>, mut state: State) -> Result<Outcome, String> {
+    fn run_loop(&mut self, stack: Vec<Frame>, state: State) -> Result<Outcome, String> {
+        let open = self.landings.len();
+        let outcome = self.drive(stack, state);
+        let Some(&host) = self.landings.get(open) else {
+            return outcome;
+        };
+        // The run ended inside a landed continuation: a fault, an `exit`, or a
+        // pause. The landing host's own continuation resumes under its own name,
+        // an exit answers what the landing would have, and a pause is refused
+        // because a landed suffix is not a resumable snapshot.
+        self.fn_name = host;
+        self.landings.truncate(open);
+        match outcome? {
+            Outcome::Done(_) => Ok(Outcome::Done(mobility::landed())),
+            Outcome::Suspended { .. } => Err("landed continuation paused unexpectedly".into()),
+        }
+    }
+
+    fn drive(&mut self, mut stack: Vec<Frame>, mut state: State) -> Result<Outcome, String> {
         loop {
             // `exit` short-circuits the whole program: stop unwinding and hand
             // the last value back so the host can act on `self.exit`. A replay
@@ -1438,7 +1517,7 @@ impl<'a> Machine<'a> {
                     // they are here and not among the value-returning builtins.
                     State::Ret(mobility::seal(self, work)?)
                 } else if let (Builtin::KontResume, [envelope]) = (*name, vals.as_slice()) {
-                    State::Ret(mobility::land(self, envelope)?)
+                    mobility::land(self, stack, envelope)?
                 } else if let (Builtin::Eprint, [Rv::Str(s)]) = (*name, vals.as_slice()) {
                     // Program output on stderr, not a compiler diagnostic: it goes
                     // to the process's real fd 2 exactly as the native runtime's
@@ -1657,6 +1736,12 @@ impl<'a> Machine<'a> {
                 }
             }
             Frame::Held(held, rest) => cleanup_then(stack, held, &rest),
+            Frame::Landed => {
+                if let Some(host) = self.landings.pop() {
+                    self.fn_name = host;
+                }
+                State::Ret(mobility::landed())
+            }
         })
     }
 
@@ -1709,6 +1794,7 @@ impl<'a> Machine<'a> {
                     pending.extend(rest.iter().cloned());
                     captured.push(Frame::Held(held, rest));
                 }
+                Frame::Landed => break,
                 Frame::Handle(hi, henv) if hi.ops.contains_key(&op) => {
                     // A masked op skips one matching handler; otherwise this
                     // handler catches it, binding the op args and the captured
@@ -1757,27 +1843,87 @@ impl<'a> Machine<'a> {
     }
 }
 
-fn atom(env: &Env, a: &Atom) -> Result<Rv, String> {
-    match a {
+// An atom without fields, evaluated in place, or the head and fields of a
+// constructor (named) or tuple (unnamed).
+enum Shallow<'a> {
+    Done(Rv),
+    Fields(Option<Sym>, &'a [Atom]),
+}
+
+fn shallow<'a>(env: &Env, a: &'a Atom) -> Result<Shallow<'a>, String> {
+    Ok(Shallow::Done(match a {
         Atom::Var(x) => env
             .get(x)
             .cloned()
-            .ok_or_else(|| format!("unbound {x} at runtime")),
-        Atom::Int(n) => Ok(Rv::Int(*n)),
-        Atom::I64(n) => Ok(Rv::I64(*n)),
-        Atom::U64(n) => Ok(Rv::U64(*n)),
-        Atom::Float(f) => Ok(Rv::Float(*f)),
-        Atom::Bool(b) => Ok(Rv::Bool(*b)),
-        Atom::Unit => Ok(Rv::Unit),
-        Atom::Str(s) => Ok(Rv::Str(s.clone())),
-        Atom::Thunk(c) => Ok(Rv::Thunk(Rc::clone(c), env.clone())),
-        Atom::Ctor(name, vs) => Ok(Rv::Data(*name, atoms(env, vs)?.into())),
-        Atom::Tuple(vs) => Ok(Rv::Tuple(atoms(env, vs)?.into())),
+            .ok_or_else(|| format!("unbound {x} at runtime"))?,
+        Atom::Int(n) => Rv::Int(*n),
+        Atom::I64(n) => Rv::I64(*n),
+        Atom::U64(n) => Rv::U64(*n),
+        Atom::Float(f) => Rv::Float(*f),
+        Atom::Bool(b) => Rv::Bool(*b),
+        Atom::Unit => Rv::Unit,
+        Atom::Str(s) => Rv::Str(s.clone()),
+        Atom::Thunk(c) => Rv::Thunk(Rc::clone(c), env.clone()),
+        Atom::Ctor(name, vs) => return Ok(Shallow::Fields(Some(*name), vs)),
+        Atom::Tuple(vs) => return Ok(Shallow::Fields(None, vs)),
+    }))
+}
+
+fn product(head: Option<Sym>, fields: Vec<Rv>) -> Rv {
+    match head {
+        Some(name) => Rv::Data(name, fields.into()),
+        None => Rv::Tuple(fields.into()),
     }
 }
 
+fn atom(env: &Env, a: &Atom) -> Result<Rv, String> {
+    Ok(match shallow(env, a)? {
+        Shallow::Done(v) => v,
+        Shallow::Fields(head, fields) => product(head, atoms(env, fields)?),
+    })
+}
+
 fn atoms(env: &Env, args: &[Atom]) -> Result<Vec<Rv>, String> {
-    args.iter().map(|a| atom(env, a)).collect()
+    let mut out = Vec::with_capacity(args.len());
+    for a in args {
+        out.push(match shallow(env, a)? {
+            Shallow::Done(v) => v,
+            Shallow::Fields(head, fields) => nested(env, head, fields)?,
+        });
+    }
+    Ok(out)
+}
+
+// One step of building a nested product: evaluate an atom, or assemble the
+// last `usize` finished fields under a head.
+enum Assemble<'a> {
+    Open(&'a Atom),
+    Close(Option<Sym>, usize),
+}
+
+// A constructor or tuple that is itself a field. Its fields are evaluated left
+// to right on a heap stack, so nesting depth never reaches the native stack.
+fn nested(env: &Env, head: Option<Sym>, fields: &[Atom]) -> Result<Rv, String> {
+    let mut work = vec![Assemble::Close(head, fields.len())];
+    work.extend(fields.iter().rev().map(Assemble::Open));
+    let mut done = Vec::new();
+    while let Some(step) = work.pop() {
+        match step {
+            Assemble::Open(a) => match shallow(env, a)? {
+                Shallow::Done(v) => done.push(v),
+                Shallow::Fields(head, fields) => {
+                    work.push(Assemble::Close(head, fields.len()));
+                    work.extend(fields.iter().rev().map(Assemble::Open));
+                }
+            },
+            Assemble::Close(head, arity) => {
+                let fields = done.split_off(done.len() - arity);
+                done.push(product(head, fields));
+            }
+        }
+    }
+    done.pop()
+        .ok_or_else(|| "a nested product built no value".to_string())
 }
 
 // The owned math surface for the interpreter. On native it FFIs the vendored
@@ -2541,15 +2687,30 @@ mod tests {
 
     use crate::core::{Comp, Core, CoreFn, Value};
     use crate::lineage::provenance::{EventValue, Observation, OP_PROCESS_SYSTEM};
+    use crate::stack_gate;
 
     use super::builtin::big_of_str;
     use super::tape::{bind_request, request_key};
     use super::OP_CONSOLE_EPRINT;
     use super::{
         fmt_g, run_observed_lowered_with_args, run_observed_with_args, run_traced,
-        runtime_oracle::rt_oracle, splitmix64, Builtin, Obs, Sym, Tape, TracedRun, DEFAULT_SEED,
-        SPLITMIX_GAMMA,
+        runtime_oracle::rt_oracle, splitmix64, Builtin, Obs, Rv, Sym, Tape, TracedRun,
+        DEFAULT_SEED, SPLITMIX_GAMMA,
     };
+
+    // A value nested far past what a small native stack holds still prints.
+    #[test]
+    fn deep_values_render_on_the_heap() {
+        stack_gate::run(|| {
+            let mut v = Rv::Int(7);
+            for _ in 0..stack_gate::DEPTH {
+                v = Rv::Tuple(vec![v, Rv::Unit].into());
+            }
+            let text = v.show();
+            assert_eq!(text.matches('7').count(), 1);
+            assert_eq!(text.matches("()").count(), stack_gate::DEPTH);
+        });
+    }
 
     // Both halves of the generator are re-declared in the C runtime; a drift in
     // either constant would silently fork the interpreter and native streams.

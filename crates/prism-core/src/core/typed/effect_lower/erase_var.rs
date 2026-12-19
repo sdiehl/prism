@@ -17,6 +17,7 @@
 //! canonical [`crate::core::cbpv::CheckedHandler`] classification, recomputed
 //! on an erased clone of each typed handler.
 
+use prism_common::worklist::{self, Stk};
 use std::collections::BTreeSet;
 
 use crate::core::OpGrades;
@@ -122,19 +123,21 @@ fn multishot_ops(fns: &[TypedCoreFn], grades: &OpGrades, drift: &DriftLog) -> BT
 }
 
 fn collect_multishot(c: &TypedComp, grades: &OpGrades, drift: &DriftLog, out: &mut BTreeSet<Sym>) {
-    if let TypedCompKind::Handle { ops, .. } = c.kind() {
-        let checked = ops.clone().erase();
-        for (op, ru) in checked.iter_with_use() {
-            if !ru.multishot {
-                continue;
+    worklist::visit(c, |c, pending| {
+        if let TypedCompKind::Handle { ops, .. } = c.kind() {
+            let checked = ops.clone().erase();
+            for (op, ru) in checked.iter_with_use() {
+                if !ru.multishot {
+                    continue;
+                }
+                if matches!(grades.get(&op.name), Some(g) if *g <= Grade::Once) {
+                    drift.shape_drift(GRADE_MULTISHOT);
+                }
+                out.insert(op.name);
             }
-            if matches!(grades.get(&op.name), Some(g) if *g <= Grade::Once) {
-                drift.shape_drift(GRADE_MULTISHOT);
-            }
-            out.insert(op.name);
         }
-    }
-    each_subterm(c, &mut |sc| collect_multishot(sc, grades, drift, out));
+        each_subterm(c, &mut |sc| pending.push(sc));
+    });
 }
 
 struct Eraser<'a> {
@@ -146,7 +149,7 @@ struct Eraser<'a> {
 impl Rewrite for Eraser<'_> {
     type Ctx = ();
 
-    fn comp(&mut self, c: &TypedComp, (): &()) -> TypedComp {
+    async fn comp_step(&mut self, stk: &mut Stk, c: &TypedComp, (): &()) -> TypedComp {
         if let Some(block) = match_var_block(c) {
             // The private effect the removed handler discharged, from the op's
             // declared signature. A verified program always carries it; if it
@@ -155,9 +158,9 @@ impl Rewrite for Eraser<'_> {
             if let Some(label) = self.env.operation(block.get).map(|sig| sig.effect().name) {
                 self.discharged.insert(label);
                 let cell = Sym::from(names::lowered("cell", self.fresh.bump()));
-                let init = self.comp(&block.init, &());
+                let init = self.comp_child(stk, &block.init, &()).await;
                 // Erase nested vars in the body first, then this var's own ops.
-                let body = self.comp(&block.body, &());
+                let body = self.comp_child(stk, &block.body, &()).await;
                 let init_ty = init.sig().result().clone();
                 let cell_binder = TypedBinder::new(cell, CoreType::Ref(Box::new(init_ty)));
                 let body = SubtractVar {
@@ -166,7 +169,8 @@ impl Rewrite for Eraser<'_> {
                     cell: cell_binder.clone(),
                     rows: SubtractEffect { label },
                 }
-                .comp(&body, &());
+                .comp_child(stk, &body, &())
+                .await;
                 // run@n(init) threaded the State and discarded it, so the
                 // block's value is the body's value; the cell holds the state.
                 let refnew = TypedComp::new(
@@ -187,7 +191,7 @@ impl Rewrite for Eraser<'_> {
                 );
             }
         }
-        self.descend_comp(c, &())
+        self.descend_comp_step(stk, c, &()).await
     }
 }
 
@@ -295,7 +299,7 @@ struct SubtractVar {
 impl Rewrite for SubtractVar {
     type Ctx = ();
 
-    fn comp(&mut self, c: &TypedComp, (): &()) -> TypedComp {
+    async fn comp_step(&mut self, stk: &mut Stk, c: &TypedComp, (): &()) -> TypedComp {
         match c.kind() {
             TypedCompKind::Do { operation, .. } if *operation == self.get => TypedComp::new(
                 CompSig::new(self.core_type(c.sig().result(), &()), EffRow::Empty),
@@ -305,13 +309,17 @@ impl Rewrite for SubtractVar {
                 operation, args, ..
             } if *operation == self.set => {
                 // set takes one argument: the new value.
-                let v = args.first().map_or_else(unit_value, |v| self.value(v, &()));
+                let v = if let Some(v) = args.first() {
+                    self.value_child(stk, v, &()).await
+                } else {
+                    unit_value()
+                };
                 TypedComp::new(
                     CompSig::new(self.core_type(c.sig().result(), &()), EffRow::Empty),
                     TypedCompKind::RefSet(binder_var(&self.cell), v),
                 )
             }
-            _ => self.descend_comp(c, &()),
+            _ => self.descend_comp_step(stk, c, &()).await,
         }
     }
 

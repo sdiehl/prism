@@ -349,6 +349,7 @@ const BEHAVIOR_ENV: &[&str] = &[
     "PRISM_FUSE",
     "PRISM_SCHEDULER",
     "PRISM_ERASURES",
+    "PRISM_PASS_FUEL",
     "PRISM_THREAD_NONTAIL",
     "PRISM_CC_FLAGS",
 ];
@@ -500,7 +501,7 @@ pub fn reference_in(
     verdict.map(|reference| (reference, Served::Interpreted))
 }
 
-fn memo_reference(full: &str, record: bool) -> Result<Reference, String> {
+pub fn memo_reference(full: &str, record: bool) -> Result<Reference, String> {
     let dir = reference_memo_dir();
     let identity = dir.as_ref().map_or_else(
         || GateCacheIdentity::new(String::new()),
@@ -1579,19 +1580,7 @@ pub fn parallel_each<I: Sync, T: Send>(
                     Err(e) => fails.lock().unwrap().push(e),
                 }
             };
-            // In release the deep corpus runs on the ordinary scoped-thread
-            // stack now that traversals are iterative, so a recursion
-            // regression deep enough to need more fails here first. Debug
-            // frames are several times release size and overflow that budget
-            // at legal depths, so debug workers get the public compiler's
-            // 8 MiB main-thread budget instead.
-            let mut builder = thread::Builder::new();
-            if cfg!(debug_assertions) {
-                builder = builder.stack_size(8 * 1024 * 1024);
-            }
-            builder
-                .spawn_scoped(s, worker)
-                .expect("spawning corpus worker");
+            s.spawn(worker);
         }
     });
     (fails.into_inner().unwrap(), values.into_inner().unwrap())

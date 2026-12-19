@@ -36,12 +36,23 @@ impl RehydratedModuleInterface {
     }
 }
 
+// A ground kind is its own tag. An arrow kind is carried flat, in preorder:
+// each `Fun` tag is followed by its parameter and then its result, so neither
+// the wire value nor its codec nests with the kind.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 enum KindWire {
     Type,
     Row,
     Nat,
-    Fun(Box<Self>, Box<Self>),
+    Fun(Vec<KindTag>),
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+enum KindTag {
+    Type,
+    Row,
+    Nat,
+    Fun,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -532,21 +543,48 @@ fn kind_to_wire(kind: &Kind) -> KindWire {
         Kind::Type => KindWire::Type,
         Kind::Row => KindWire::Row,
         Kind::Nat => KindWire::Nat,
-        Kind::Fun(param, result) => KindWire::Fun(
-            Box::new(kind_to_wire(param)),
-            Box::new(kind_to_wire(result)),
-        ),
+        Kind::Fun(..) => {
+            let mut tags = Vec::new();
+            let mut pending = vec![kind];
+            while let Some(kind) = pending.pop() {
+                tags.push(match kind {
+                    Kind::Type => KindTag::Type,
+                    Kind::Row => KindTag::Row,
+                    Kind::Nat => KindTag::Nat,
+                    Kind::Fun(param, result) => {
+                        pending.push(result);
+                        pending.push(param);
+                        KindTag::Fun
+                    }
+                });
+            }
+            KindWire::Fun(tags)
+        }
     }
 }
 
+// Read back to front, every arrow finds its two operands already built. A
+// truncated listing reads its missing operands as the default kind.
 fn kind_from_wire(kind: KindWire) -> Kind {
     match kind {
         KindWire::Type => Kind::Type,
         KindWire::Row => Kind::Row,
         KindWire::Nat => Kind::Nat,
-        KindWire::Fun(param, result) => Kind::Fun(
-            Box::new(kind_from_wire(*param)),
-            Box::new(kind_from_wire(*result)),
-        ),
+        KindWire::Fun(tags) => {
+            let mut built = Vec::new();
+            for tag in tags.into_iter().rev() {
+                let kind = match tag {
+                    KindTag::Type => Kind::Type,
+                    KindTag::Row => Kind::Row,
+                    KindTag::Nat => Kind::Nat,
+                    KindTag::Fun => {
+                        let param = built.pop().unwrap_or_default();
+                        Kind::Fun(Box::new(param), Box::new(built.pop().unwrap_or_default()))
+                    }
+                };
+                built.push(kind);
+            }
+            built.pop().unwrap_or_default()
+        }
     }
 }

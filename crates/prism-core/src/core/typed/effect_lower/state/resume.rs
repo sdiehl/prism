@@ -10,6 +10,7 @@
 use std::collections::BTreeSet;
 
 use prism_common::sym::Sym;
+use prism_common::worklist::{Descend, Stack, Stk};
 
 use crate::types::ty::EffRow;
 
@@ -39,7 +40,18 @@ pub(super) fn strip_resume(
     aliases: &BTreeSet<Sym>,
     drift: &DriftLog,
 ) -> Option<TypedComp> {
-    let stripped = strip_resume_go(c, aliases, drift)?;
+    Stack::new()
+        .enter(|stk| strip_resume_step(stk, c, aliases, drift))
+        .finish()
+}
+
+async fn strip_resume_step(
+    stk: &mut Stk,
+    c: &TypedComp,
+    aliases: &BTreeSet<Sym>,
+    drift: &DriftLog,
+) -> Option<TypedComp> {
+    let stripped = strip_resume_go(stk, c, aliases, drift).await?;
     if !free_comp_vars(&stripped).is_disjoint(aliases) {
         debug_assert!(
             false,
@@ -55,7 +67,12 @@ pub(super) fn strip_resume(
 // The matcher this guard names in a drift report.
 const STRIP_RESUME: &str = "strip_resume";
 
-fn strip_resume_go(c: &TypedComp, aliases: &BTreeSet<Sym>, drift: &DriftLog) -> Option<TypedComp> {
+async fn strip_resume_go(
+    stk: &mut Stk,
+    c: &TypedComp,
+    aliases: &BTreeSet<Sym>,
+    drift: &DriftLog,
+) -> Option<TypedComp> {
     match c.kind() {
         // The tail `resume(v)`: the continuation is the clause's own return.
         TypedCompKind::App { callee, args, .. } if forces_alias(callee, aliases) => {
@@ -76,14 +93,18 @@ fn strip_resume_go(c: &TypedComp, aliases: &BTreeSet<Sym>, drift: &DriftLog) -> 
                 if as_var(v).is_some_and(|name| aliases.contains(&name)) {
                     let mut extended = aliases.clone();
                     extended.insert(x.name());
-                    return strip_resume(n, &extended, drift);
+                    return stk
+                        .descend(|stk| strip_resume_step(stk, n, &extended, drift))
+                        .await;
                 }
             }
             // Resume may not be consumed off the tail.
             if !free_comp_vars(m).is_disjoint(aliases) {
                 return None;
             }
-            let rest = strip_resume(n, aliases, drift)?;
+            let rest = stk
+                .descend(|stk| strip_resume_step(stk, n, aliases, drift))
+                .await?;
             Some(TypedComp::new(
                 CompSig::new(
                     rest.sig().result().clone(),
@@ -96,8 +117,12 @@ fn strip_resume_go(c: &TypedComp, aliases: &BTreeSet<Sym>, drift: &DriftLog) -> 
             if !free_value_vars(v).is_disjoint(aliases) {
                 return None;
             }
-            let t2 = strip_resume(t, aliases, drift)?;
-            let e2 = strip_resume(e, aliases, drift)?;
+            let t2 = stk
+                .descend(|stk| strip_resume_step(stk, t, aliases, drift))
+                .await?;
+            let e2 = stk
+                .descend(|stk| strip_resume_step(stk, e, aliases, drift))
+                .await?;
             Some(TypedComp::new(
                 CompSig::new(
                     t2.sig().result().clone(),
@@ -112,7 +137,10 @@ fn strip_resume_go(c: &TypedComp, aliases: &BTreeSet<Sym>, drift: &DriftLog) -> 
             }
             let mut out = Vec::with_capacity(arms.len());
             for (p, b) in arms {
-                out.push((p.clone(), strip_resume(b, aliases, drift)?));
+                let arm = stk
+                    .descend(|stk| strip_resume_step(stk, b, aliases, drift))
+                    .await?;
+                out.push((p.clone(), arm));
             }
             let result = out.first()?.1.sig().result().clone();
             let effects = out.iter().fold(EffRow::Empty, |acc, (_, b)| {
@@ -190,10 +218,10 @@ mod tests {
     // `resume(v)` at the clause's tail.
     fn resume_call(arg: TypedValue) -> TypedComp {
         let k = var("k", resume_ty());
-        let CoreType::Thunk(sig) = resume_ty() else {
+        let CoreType::Thunk(sig) = &resume_ty() else {
             unreachable!()
         };
-        let force = TypedComp::new(*sig, TypedCompKind::Force(k));
+        let force = TypedComp::new((**sig).clone(), TypedCompKind::Force(k));
         TypedComp::new(
             CompSig::new(int(), EffRow::Empty),
             TypedCompKind::App {
@@ -266,10 +294,10 @@ mod tests {
         let drift = DriftLog::new(true);
         let tail = {
             let j = var("j", resume_ty());
-            let CoreType::Thunk(sig) = resume_ty() else {
+            let CoreType::Thunk(sig) = &resume_ty() else {
                 unreachable!()
             };
-            let force = TypedComp::new(*sig, TypedCompKind::Force(j));
+            let force = TypedComp::new((**sig).clone(), TypedCompKind::Force(j));
             TypedComp::new(
                 CompSig::new(int(), EffRow::Empty),
                 TypedCompKind::App {

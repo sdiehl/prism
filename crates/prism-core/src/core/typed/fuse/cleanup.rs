@@ -4,6 +4,7 @@ use super::{
     free_comp_vars, is_stream_comb, substitute_terms, union_effects, BTreeMap, CompSig, Cx,
     Rewrite, Sym, TypedComp, TypedCompKind, TypedValue, FRESH_FUSE,
 };
+use prism_common::worklist::Stk;
 
 pub(super) fn subst(c: &TypedComp, sub: &BTreeMap<Sym, TypedValue>, cx: &mut Cx) -> TypedComp {
     substitute_terms(c, sub, &mut cx.fresh, FRESH_FUSE)
@@ -27,16 +28,16 @@ struct CopyProp<'a> {
 
 impl Rewrite for CopyProp<'_> {
     type Ctx = ();
-    fn comp(&mut self, c: &TypedComp, (): &()) -> TypedComp {
+    async fn comp_step(&mut self, stk: &mut Stk, c: &TypedComp, (): &()) -> TypedComp {
         match c.kind() {
             TypedCompKind::Bind(first, binder, rest) => {
-                let first = self.comp(first, &());
+                let first = self.comp_child(stk, first, &()).await;
                 // Inline a trivial value alias.
                 if let TypedCompKind::Return(value) = first.kind() {
                     let mut sub = BTreeMap::new();
                     sub.insert(binder.name(), value.clone());
                     let rest = substitute_terms(rest, &sub, self.counter, FRESH_FUSE);
-                    return self.comp(&rest, &());
+                    return self.comp_child(stk, &rest, &()).await;
                 }
                 // Re-associate `Bind(Bind(ia, iy, ib), x, k)` to
                 // `Bind(ia, iy, Bind(ib, x, k))` (monad associativity), so the
@@ -60,18 +61,18 @@ impl Rewrite for CopyProp<'_> {
                             Box::new(inner),
                         ),
                     );
-                    return self.comp(&reassoc, &());
+                    return self.comp_child(stk, &reassoc, &()).await;
                 }
                 TypedComp::new(
                     c.sig().clone(),
                     TypedCompKind::Bind(
                         Box::new(first),
                         binder.clone(),
-                        Box::new(self.comp(rest, &())),
+                        self.boxed_comp_child(stk, rest, &()).await,
                     ),
                 )
             }
-            _ => self.descend_comp(c, &()),
+            _ => self.descend_comp_step(stk, c, &()).await,
         }
     }
 }
@@ -92,11 +93,11 @@ struct Dce<'a> {
 
 impl Rewrite for Dce<'_> {
     type Ctx = ();
-    fn comp(&mut self, c: &TypedComp, (): &()) -> TypedComp {
+    async fn comp_step(&mut self, stk: &mut Stk, c: &TypedComp, (): &()) -> TypedComp {
         match c.kind() {
             TypedCompKind::Bind(first, binder, rest) => {
-                let first = self.comp(first, &());
-                let rest = self.comp(rest, &());
+                let first = self.comp_child(stk, first, &()).await;
+                let rest = self.comp_child(stk, rest, &()).await;
                 if !free_comp_vars(&rest).contains(&binder.name()) && self.removable(&first) {
                     rest
                 } else {
@@ -106,7 +107,7 @@ impl Rewrite for Dce<'_> {
                     )
                 }
             }
-            _ => self.descend_comp(c, &()),
+            _ => self.descend_comp_step(stk, c, &()).await,
         }
     }
 }
@@ -119,11 +120,18 @@ impl Dce<'_> {
     // of `Return(_)` and lazy stream-combinator calls, every step `O(1)` and
     // total; a chain of total steps is total.
     fn removable(&self, a: &TypedComp) -> bool {
-        match a.kind() {
-            TypedCompKind::Return(_) => true,
-            TypedCompKind::Call { callee, .. } => is_stream_comb(*callee, self.cx),
-            TypedCompKind::Bind(first, _, rest) => self.removable(first) && self.removable(rest),
-            _ => false,
+        let mut pending = vec![a];
+        while let Some(a) = pending.pop() {
+            match a.kind() {
+                TypedCompKind::Return(_) => {}
+                TypedCompKind::Call { callee, .. } if is_stream_comb(*callee, self.cx) => {}
+                TypedCompKind::Bind(first, _, rest) => {
+                    pending.push(rest);
+                    pending.push(first);
+                }
+                _ => return false,
+            }
         }
+        true
     }
 }

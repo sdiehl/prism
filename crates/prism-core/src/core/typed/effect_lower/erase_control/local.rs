@@ -1,14 +1,16 @@
 //! Scalar replacement after var erasure's multishot check. Each private
 //! cell becomes a succession of values. Loops pass them as separate arguments
 //! and execute the remainder on exit, avoiding a heap-allocated result tuple.
+
+use prism_common::worklist::{Descend, Stack, Stk};
 use std::collections::BTreeSet;
 
 use super::super::{subtract::subtract_row, union_effects};
 use super::{
     as_var, bind, binder_value, contains_control_signal, core_type_has_active_var, free_comp_vars,
-    if_then, match_break, names, on_core_stack, peel_loop_spine, unit_value_typed, value_return,
-    CompSig, ControlFresh, CoreFnSig, CoreType, EffRow, Eraser, Sym, Type, TypeEnv, TypedBinder,
-    TypedComp, TypedCompKind, TypedCoreFn, TypedValue,
+    if_then, match_break, names, peel_loop_spine, unit_value_typed, value_return, CompSig,
+    ControlFresh, CoreFnSig, CoreType, EffRow, Eraser, Sym, Type, TypeEnv, TypedBinder, TypedComp,
+    TypedCompKind, TypedCoreFn, TypedValue,
 };
 use crate::core::typed::traverse::Rewrite;
 
@@ -32,11 +34,12 @@ impl Rewrite for Locals {
 
     // A closure could observe later writes. Keep captures intact so the
     // residual free-variable check rejects them.
-    fn value(&mut self, value: &TypedValue, (): &()) -> TypedValue {
+    #[allow(clippy::unused_async_trait_impl)] // This rewrite substitutes the whole value.
+    async fn value_step(&mut self, _stk: &mut Stk, value: &TypedValue, (): &()) -> TypedValue {
         value.clone()
     }
 
-    fn comp(&mut self, c: &TypedComp, (): &()) -> TypedComp {
+    async fn comp_step(&mut self, stk: &mut Stk, c: &TypedComp, (): &()) -> TypedComp {
         match c.kind() {
             TypedCompKind::RefGet(v) => self
                 .index(v)
@@ -44,7 +47,7 @@ impl Rewrite for Locals {
             TypedCompKind::Lam(..) | TypedCompKind::Handle { .. } | TypedCompKind::Mask(..) => {
                 c.clone()
             }
-            _ => self.descend_comp(c, &()),
+            _ => self.descend_comp_step(stk, c, &()).await,
         }
     }
 }
@@ -63,7 +66,14 @@ impl Locals {
     // A conditional store joins on the new value of one local. An arm
     // returning Unit without a store keeps its incoming value. Any hidden
     // writes in the prefix or arms remain visible to the closure check.
-    fn update(&mut self, mut c: &TypedComp) -> Option<(usize, TypedComp)> {
+    fn update(&mut self, c: &TypedComp) -> Option<(usize, TypedComp)> {
+        Stack::new().enter(|stk| self.update_step(stk, c)).finish()
+    }
+    async fn update_step(
+        &mut self,
+        stk: &mut Stk,
+        mut c: &TypedComp,
+    ) -> Option<(usize, TypedComp)> {
         let mut spine = Vec::new();
         while let TypedCompKind::Bind(head, binder, rest) = c.kind() {
             spine.push((head, binder));
@@ -72,8 +82,8 @@ impl Locals {
         let (i, out) = match c.kind() {
             TypedCompKind::RefSet(cell, value) => (self.index(cell)?, value_return(value.clone())),
             TypedCompKind::If(cond, yes, no) => {
-                let left = on_core_stack(|| self.update(yes));
-                let right = on_core_stack(|| self.update(no));
+                let left = stk.descend(|stk| self.update_step(stk, yes)).await;
+                let right = stk.descend(|stk| self.update_step(stk, no)).await;
                 let i = left.as_ref().or(right.as_ref())?.0;
                 let arm = |result, original: &TypedComp| match result {
                     Some((j, value)) if i == j => Some(value),
@@ -160,7 +170,7 @@ struct Frame {
 
 impl Rewrite for Frame {
     type Ctx = ();
-    fn comp(&mut self, c: &TypedComp, (): &()) -> TypedComp {
+    async fn comp_step(&mut self, stk: &mut Stk, c: &TypedComp, (): &()) -> TypedComp {
         if let TypedCompKind::Call {
             callee,
             instantiation,
@@ -180,7 +190,7 @@ impl Rewrite for Frame {
                 );
             }
         }
-        self.descend_comp(c, &())
+        self.descend_comp_step(stk, c, &()).await
     }
 }
 
@@ -245,8 +255,9 @@ impl Promotion<'_, '_> {
         })
     }
 
-    fn loop_call(
+    async fn loop_call_step(
         &mut self,
+        stk: &mut Stk,
         locals: &mut Locals,
         env: &TypeEnv,
         cond: &TypedComp,
@@ -261,7 +272,9 @@ impl Promotion<'_, '_> {
         let test = locals.comp(cond, &());
         let driver = self.driver(locals, env, &exit, &[&test, update])?;
         let flag = self.fresh.binder("b", CoreType::Source(Type::Bool));
-        let again = self.sequence(locals.clone(), env, update, Some(&driver))?;
+        let again = stk
+            .descend(|stk| self.sequence_step(stk, locals.clone(), env, update, Some(&driver)))
+            .await?;
         let code = bind(
             test,
             flag.clone(),
@@ -282,11 +295,25 @@ impl Promotion<'_, '_> {
         c: &TypedComp,
         target: Option<&Driver>,
     ) -> Option<TypedComp> {
-        on_core_stack(|| self.sequence_inner(locals, env.clone(), c, target))
+        Stack::new()
+            .enter(|stk| self.sequence_step(stk, locals, env, c, target))
+            .finish()
+    }
+    async fn sequence_step(
+        &mut self,
+        stk: &mut Stk,
+        locals: Locals,
+        env: &TypeEnv,
+        c: &TypedComp,
+        target: Option<&Driver>,
+    ) -> Option<TypedComp> {
+        self.sequence_inner_step(stk, locals, env.clone(), c, target)
+            .await
     }
 
-    fn sequence_inner(
+    async fn sequence_inner_step(
         &mut self,
+        stk: &mut Stk,
         mut locals: Locals,
         mut env: TypeEnv,
         mut c: &TypedComp,
@@ -308,11 +335,15 @@ impl Promotion<'_, '_> {
                 if free_comp_vars(rest).contains(&binder.name()) {
                     return None;
                 }
-                let exit = self.sequence(locals.clone(), &env, rest, target)?;
+                let exit = stk
+                    .descend(|stk| self.sequence_step(stk, locals.clone(), &env, rest, target))
+                    .await?;
                 let join = self.driver(&locals, &env, &exit, &[])?;
                 let done = join.invoke(&locals);
                 self.breaks.push(join.clone());
-                let start = self.loop_call(&mut locals, &env, &test, &step, done)?;
+                let start = self
+                    .loop_call_step(stk, &mut locals, &env, &test, &step, done)
+                    .await?;
                 self.breaks.pop();
                 self.generated.push((join, locals.clone(), exit));
                 return rebuild(&locals, spine, start);
@@ -322,18 +353,29 @@ impl Promotion<'_, '_> {
             // from the same recognizer as the tail form.
             if let Some((Some(test), step, rest)) = peel_loop_spine(c) {
                 let exit = match rest {
-                    Some(rest) => self.sequence(locals.clone(), &env, &rest, target)?,
+                    Some(rest) => {
+                        stk.descend(|stk| {
+                            self.sequence_step(stk, locals.clone(), &env, &rest, target)
+                        })
+                        .await?
+                    }
                     None => target?.invoke(&locals),
                 };
-                let start = self.loop_call(&mut locals, &env, &test, &step, exit)?;
+                let start = self
+                    .loop_call_step(stk, &mut locals, &env, &test, &step, exit)
+                    .await?;
                 return rebuild(&locals, spine, start);
             }
             if let Some((Some(test), step, None)) = peel_loop_spine(head) {
                 if free_comp_vars(rest).contains(&binder.name()) {
                     return None;
                 }
-                let exit = self.sequence(locals.clone(), &env, rest, target)?;
-                let start = self.loop_call(&mut locals, &env, &test, &step, exit)?;
+                let exit = stk
+                    .descend(|stk| self.sequence_step(stk, locals.clone(), &env, rest, target))
+                    .await?;
+                let start = self
+                    .loop_call_step(stk, &mut locals, &env, &test, &step, exit)
+                    .await?;
                 return rebuild(&locals, spine, start);
             }
             let first = if let Some((i, value)) = locals
@@ -354,9 +396,15 @@ impl Promotion<'_, '_> {
                     {
                         return None;
                     }
-                    let exit = self.sequence(locals.clone(), &env, rest, target)?;
+                    let exit = stk
+                        .descend(|stk| self.sequence_step(stk, locals.clone(), &env, rest, target))
+                        .await?;
                     let join = self.driver(&locals, &env, &exit, &[])?;
-                    let branches = self.sequence(locals.clone(), &env, head, Some(&join))?;
+                    let branches = stk
+                        .descend(|stk| {
+                            self.sequence_step(stk, locals.clone(), &env, head, Some(&join))
+                        })
+                        .await?;
                     let out = rebuild(&locals, spine, branches)?;
                     self.generated.push((join, locals, exit));
                     return Some(out);
@@ -389,8 +437,12 @@ impl Promotion<'_, '_> {
             }
             (None, _) => locals.comp(c, &()),
             (Some(_), TypedCompKind::If(cond, yes, no)) => {
-                let left = self.sequence(locals.clone(), &env, yes, target)?;
-                let right = self.sequence(locals.clone(), &env, no, target)?;
+                let left = stk
+                    .descend(|stk| self.sequence_step(stk, locals.clone(), &env, yes, target))
+                    .await?;
+                let right = stk
+                    .descend(|stk| self.sequence_step(stk, locals.clone(), &env, no, target))
+                    .await?;
                 if_then(cond.clone(), left, right)
             }
             (Some(d), TypedCompKind::RefSet(cell, value)) => {

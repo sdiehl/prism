@@ -18,6 +18,8 @@
 //! optimizer fact domain (`facts`); this pass owns only the rewrites that
 //! consume those facts.
 
+use prism_common::limits::MAX_TICKS;
+use prism_common::worklist::{self, Descend, Stk};
 use std::collections::BTreeSet;
 
 use crate::core::builtins::Builtin;
@@ -28,16 +30,12 @@ use prism_syntax::error::TypedCoreSimplifyFailure;
 
 use super::facts::{classify, discriminable, peel, FactEnv, FactKind, RefinedCtor};
 use super::specialize_support::{free_comp_vars, free_value_vars, Rewrite};
-use super::traverse::{bind_value, pattern_binders};
+use super::traverse::{bind_value, pattern_binders, Visit};
 use super::verify::{instantiate_value_scheme, representation_preserving_stable, union_rows};
 use super::{
-    on_core_stack, CompSig, TypedBinder, TypedComp, TypedCompKind, TypedPattern, TypedValue,
-    TypedValueKind, UncheckedTypedCore,
+    CompSig, TypedBinder, TypedComp, TypedCompKind, TypedPattern, TypedValue, TypedValueKind,
+    UncheckedTypedCore,
 };
-
-// A runaway guard: a correct fixed point converges far below this, so exceeding
-// it means a rewrite is fighting itself.
-const MAX_TICKS: u64 = 5_000_000;
 
 /// Rewrite counts for typed simplification.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -61,10 +59,10 @@ impl SimplifyStats {
 pub fn simplify<P>(
     core: UncheckedTypedCore<P>,
 ) -> Result<(UncheckedTypedCore<P>, SimplifyStats), TypedCoreSimplifyFailure> {
-    on_core_stack(|| simplify_on_core_stack(core))
+    simplify_functions(core)
 }
 
-fn simplify_on_core_stack<P>(
+fn simplify_functions<P>(
     core: UncheckedTypedCore<P>,
 ) -> Result<(UncheckedTypedCore<P>, SimplifyStats), TypedCoreSimplifyFailure> {
     let mut functions = core.into_functions();
@@ -412,25 +410,19 @@ const COC_SIZE_LIMIT: usize = 48;
 
 // A bounded node count of `c`, for the case-of-case size guard.
 fn comp_nodes(c: &TypedComp) -> usize {
-    1 + match &c.kind {
-        TypedCompKind::Bind(a, _, b) => comp_nodes(a) + comp_nodes(b),
-        TypedCompKind::Case(_, arms) => arms.iter().map(|(_, b)| comp_nodes(b)).sum(),
-        TypedCompKind::If(_, t, e) => comp_nodes(t) + comp_nodes(e),
-        TypedCompKind::Lam(_, b) | TypedCompKind::Mask(_, b) => comp_nodes(b),
-        TypedCompKind::App { callee, .. } => comp_nodes(callee),
-        TypedCompKind::WithReuse { body, .. } => comp_nodes(body),
-        TypedCompKind::Handle {
-            body,
-            return_body,
-            ops,
-            ..
-        } => {
-            comp_nodes(body)
-                + return_body.as_ref().map_or(0, |b| comp_nodes(b))
-                + ops.arms.iter().map(|o| comp_nodes(&o.body)).sum::<usize>()
+    struct Nodes(usize);
+    impl Visit for Nodes {
+        fn comp(&mut self, _: &TypedComp) -> bool {
+            self.0 += 1;
+            true
         }
-        _ => 0,
+        fn value(&mut self, _: &TypedValue) -> bool {
+            false
+        }
     }
+    let mut nodes = Nodes(0);
+    nodes.walk_comp(c);
+    nodes.0
 }
 
 // A continuation `K` that immediately scrutinizes the let-bound `x` and
@@ -601,7 +593,7 @@ impl Rewrite for Simplifier {
         Some(env.narrow(&binders.map(TypedBinder::name).collect::<Vec<_>>()))
     }
 
-    fn value(&mut self, v: &TypedValue, env: &Env) -> TypedValue {
+    async fn value_step(&mut self, stk: &mut Stk, v: &TypedValue, env: &Env) -> TypedValue {
         if let TypedValueKind::Var { name, .. } = &v.kind {
             if let Some(fact) = env.fact(*name) {
                 if matches!(fact.kind, FactKind::Constant | FactKind::Alias) {
@@ -620,26 +612,28 @@ impl Rewrite for Simplifier {
             // instead: failing closed on the rare root-narrowing rewrite
             // beats restamping a type that has already propagated.
             let ticks = self.ticks;
-            let body2 = self.comp(body, env);
+            let body2 = self.comp_child(stk, body, env).await;
             if body2.sig == body.sig {
                 return TypedValue::new(v.ty.clone(), TypedValueKind::Thunk(Box::new(body2)));
             }
             self.ticks = ticks;
             return v.clone();
         }
-        self.descend_value(v, env)
+        self.descend_value_step(stk, v, env).await
     }
 
-    fn comp(&mut self, comp: &TypedComp, env: &Env) -> TypedComp {
-        self.with_suffix(comp, env, &mut None)
+    async fn comp_step(&mut self, stk: &mut Stk, comp: &TypedComp, env: &Env) -> TypedComp {
+        self.with_suffix(stk, comp, env, &mut None).await
     }
 }
 
 impl Simplifier {
     // Only a chain of retained binds can propagate the rewritten suffix's
     // free names. Branches and replacements start their own lazy scan.
-    fn simplify_bind(
+    #[allow(clippy::too_many_arguments)] // The stack is an explicit continuation parameter.
+    async fn simplify_bind(
         &mut self,
+        stk: &mut Stk,
         comp: &TypedComp,
         env: &Env,
         rhs: &TypedComp,
@@ -647,12 +641,14 @@ impl Simplifier {
         body: &TypedComp,
         suffix: &mut Option<fv::Set>,
     ) -> TypedComp {
-        let rhs2 = self.comp(rhs, env);
+        let rhs2 = self.comp_child(stk, rhs, env).await;
         let mut benv = env.narrow(&[x.name]);
         if let TypedCompKind::Return(v) = &rhs2.kind {
             benv.bind(x.name, v);
         }
-        let body2 = self.with_suffix(body, &benv, suffix);
+        let body2 = stk
+            .descend(|stk| self.with_suffix(stk, body, &benv, suffix))
+            .await;
         if let Some(sequence) = case_of_sequence(x, &rhs2, &body2) {
             self.ticks += 1;
             *suffix = None;
@@ -710,8 +706,9 @@ impl Simplifier {
         }
     }
 
-    fn simplify_case(
+    async fn simplify_case(
         &mut self,
+        stk: &mut Stk,
         comp: &TypedComp,
         env: &Env,
         scrut: &TypedValue,
@@ -754,35 +751,33 @@ impl Simplifier {
                 return selected;
             }
         }
-        let scrut2 = self.value(scrut, env);
-        let arms2: Vec<(TypedPattern, TypedComp)> = arms
-            .iter()
-            .map(|(p, b)| {
-                let binders: Vec<_> = pattern_binders(p).map(TypedBinder::name).collect();
-                let mut e = env.narrow(&binders);
-                // Inside a constructor arm the scrutinee variable is
-                // provably that constructor with these field binders;
-                // record the refinement for nested scrutinies of the
-                // same variable.
-                if let TypedPattern::Ctor {
-                    name: ctor, fields, ..
-                } = p
-                {
-                    if let TypedValueKind::Var { name, .. } = &peel(&scrut2).kind {
-                        if !binders.contains(name) {
-                            e.refine_ctor(
-                                *name,
-                                RefinedCtor {
-                                    name: *ctor,
-                                    fields: fields.clone(),
-                                },
-                            );
-                        }
+        let scrut2 = self.value_child(stk, scrut, env).await;
+        let arms2: Vec<(TypedPattern, TypedComp)> = worklist::map(arms.iter(), async |(p, b)| {
+            let binders: Vec<_> = pattern_binders(p).map(TypedBinder::name).collect();
+            let mut e = env.narrow(&binders);
+            // Inside a constructor arm the scrutinee variable is
+            // provably that constructor with these field binders;
+            // record the refinement for nested scrutinies of the
+            // same variable.
+            if let TypedPattern::Ctor {
+                name: ctor, fields, ..
+            } = p
+            {
+                if let TypedValueKind::Var { name, .. } = &peel(&scrut2).kind {
+                    if !binders.contains(name) {
+                        e.refine_ctor(
+                            *name,
+                            RefinedCtor {
+                                name: *ctor,
+                                fields: fields.clone(),
+                            },
+                        );
                     }
                 }
-                (p.clone(), self.comp(b, &e))
-            })
-            .collect();
+            }
+            (p.clone(), self.comp_child(stk, b, &e).await)
+        })
+        .await;
         let row = branch_row(comp.sig.effects(), arms2.iter().map(|(_, body)| body));
         TypedComp::new(
             CompSig::new(comp.sig.result.clone(), row),
@@ -790,21 +785,33 @@ impl Simplifier {
         )
     }
 
-    fn simplify_if(
+    async fn simplify_if(
         &mut self,
+        stk: &mut Stk,
         comp: &TypedComp,
         env: &Env,
         scrut: &TypedValue,
         t: &TypedComp,
         e: &TypedComp,
     ) -> TypedComp {
-        let scrut2 = self.value(scrut, env);
+        let scrut2 = self.value_child(stk, scrut, env).await;
         // A literal condition selects its branch outright. The
         // condition is a value, so discarding the untaken branch
         // drops no effect.
         if let TypedValueKind::Bool(b) = &peel(&scrut2).kind {
             self.ticks += 1;
-            return if *b { t.clone() } else { e.clone() };
+            // Peel consecutive literal guards before copying the residual.
+            // Each guard still costs one tick. Cloning one suffix per round
+            // would copy a quadratic number of nodes on a constant spine.
+            let mut selected = if *b { t } else { e };
+            while let TypedCompKind::If(test, yes, no) = &selected.kind {
+                let TypedValueKind::Bool(bit) = &peel(test).kind else {
+                    break;
+                };
+                self.ticks += 1;
+                selected = if *bit { yes } else { no };
+            }
+            return selected.clone();
         }
         // A bare monomorphic variable condition is provably `true` in
         // the then branch and `false` in the else branch; recording
@@ -828,8 +835,8 @@ impl Simplifier {
             }
             branch_env
         };
-        let t2 = self.comp(t, &refined(true));
-        let e2 = self.comp(e, &refined(false));
+        let t2 = self.comp_child(stk, t, &refined(true)).await;
+        let e2 = self.comp_child(stk, e, &refined(false)).await;
         let row = branch_row(comp.sig.effects(), [&t2, &e2]);
         TypedComp::new(
             CompSig::new(comp.sig.result.clone(), row),
@@ -837,23 +844,24 @@ impl Simplifier {
         )
     }
 
-    fn with_suffix(
+    async fn with_suffix(
         &mut self,
+        stk: &mut Stk,
         comp: &TypedComp,
         env: &Env,
         suffix: &mut Option<fv::Set>,
     ) -> TypedComp {
-        // Bind spines recurse per node ahead of the shared descent; grow
-        // stack segments inside the recursion, same discipline as
-        // `descend_comp`.
-        on_core_stack(|| match &comp.kind {
+        match &comp.kind {
             TypedCompKind::Bind(rhs, x, body) => {
-                self.simplify_bind(comp, env, rhs, x, body, suffix)
+                self.simplify_bind(stk, comp, env, rhs, x, body, suffix)
+                    .await
             }
-            TypedCompKind::Case(scrut, arms) => self.simplify_case(comp, env, scrut, arms),
-            TypedCompKind::If(scrut, t, e) => self.simplify_if(comp, env, scrut, t, e),
+            TypedCompKind::Case(scrut, arms) => {
+                self.simplify_case(stk, comp, env, scrut, arms).await
+            }
+            TypedCompKind::If(scrut, t, e) => self.simplify_if(stk, comp, env, scrut, t, e).await,
             TypedCompKind::UnboxedProject(value, field) => {
-                let value2 = self.value(value, env);
+                let value2 = self.value_child(stk, value, env).await;
                 // Projecting from a record whose construction is in view
                 // returns the stored field value directly. The type guard
                 // declines a projection whose result type differs from the
@@ -877,9 +885,9 @@ impl Simplifier {
                 )
             }
             TypedCompKind::WithReuse { token, freed, body } => {
-                let freed2 = self.value(freed, env);
+                let freed2 = self.value_child(stk, freed, env).await;
                 let e = env.narrow(&[token.name]);
-                let body2 = Box::new(self.comp(body, &e));
+                let body2 = self.boxed_comp_child(stk, body, &e).await;
                 // The stored sig here is derived data: the verifier demands
                 // it EQUAL the body's, which a collapse inside the body may
                 // have narrowed. Restamp from the rebuilt body.
@@ -893,8 +901,8 @@ impl Simplifier {
                 )
             }
             TypedCompKind::Prim(op, a, b) => {
-                let a2 = self.value(a, env);
-                let b2 = self.value(b, env);
+                let a2 = self.value_child(stk, a, env).await;
+                let b2 = self.value_child(stk, b, env).await;
                 if let Some(folded) = const_fold(*op, &a2, &b2) {
                     self.ticks += 1;
                     TypedComp::new(
@@ -910,10 +918,10 @@ impl Simplifier {
                 instantiation,
                 args,
             } => {
-                let args2 = args
-                    .iter()
-                    .map(|arg| self.value(arg, env))
-                    .collect::<Vec<_>>();
+                let args2 = worklist::map(args.iter(), async |arg| {
+                    self.value_child(stk, arg, env).await
+                })
+                .await;
                 if let Some(folded) = const_fold_str_builtin(*op, &args2) {
                     self.ticks += 1;
                     TypedComp::new(
@@ -931,8 +939,8 @@ impl Simplifier {
                     )
                 }
             }
-            _ => self.descend_comp(comp, env),
-        })
+            _ => self.descend_comp_step(stk, comp, env).await,
+        }
     }
 }
 
@@ -994,7 +1002,7 @@ mod tests {
             sym("f"),
             Vec::new(),
             body.clone(),
-            CoreFnSig::new(Vec::new(), Vec::new(), body.sig),
+            CoreFnSig::new(Vec::new(), Vec::new(), body.into_parts().0),
             0,
         )]
     }
@@ -1263,7 +1271,7 @@ mod tests {
             sym("f"),
             vec![TypedBinder::new(sym("v"), source(Type::Int))],
             body.clone(),
-            CoreFnSig::new(Vec::new(), vec![source(Type::Int)], body.sig),
+            CoreFnSig::new(Vec::new(), vec![source(Type::Int)], body.into_parts().0),
             0,
         )];
         let (actual, _) = run_simplify(functions, &env);
@@ -1387,7 +1395,7 @@ mod tests {
             sym("f"),
             vec![TypedBinder::new(sym("index"), source(Type::Int))],
             body.clone(),
-            CoreFnSig::new(Vec::new(), vec![source(Type::Int)], body.sig),
+            CoreFnSig::new(Vec::new(), vec![source(Type::Int)], body.into_parts().0),
             0,
         )];
         let (actual, ticks) = run_simplify(functions, &env);
@@ -1576,7 +1584,7 @@ mod tests {
             sym("f"),
             vec![TypedBinder::new(sym("c"), source(Type::Bool))],
             body.clone(),
-            CoreFnSig::new(Vec::new(), vec![source(Type::Bool)], body.sig),
+            CoreFnSig::new(Vec::new(), vec![source(Type::Bool)], body.into_parts().0),
             0,
         )];
         let (actual, _) = run_simplify(functions, &env);
@@ -1801,7 +1809,7 @@ mod tests {
             sym("f"),
             vec![TypedBinder::new(sym("id"), id_ty.clone())],
             body.clone(),
-            CoreFnSig::new(Vec::new(), vec![id_ty], body.sig),
+            CoreFnSig::new(Vec::new(), vec![id_ty], body.into_parts().0),
             0,
         )];
         let (_, ticks) = run_simplify(functions, &env);
@@ -1837,7 +1845,7 @@ mod tests {
             CoreFnSig::new(
                 vec![CoreQuantifier::Row(quantified)],
                 vec![thunk_ty],
-                body.sig,
+                body.into_parts().0,
             ),
             0,
         )];
@@ -2033,7 +2041,7 @@ mod tests {
             sym("f"),
             vec![TypedBinder::new(sym("c"), source(Type::Bool))],
             body.clone(),
-            CoreFnSig::new(Vec::new(), vec![source(Type::Bool)], body.sig),
+            CoreFnSig::new(Vec::new(), vec![source(Type::Bool)], body.into_parts().0),
             0,
         )];
         let (actual, _) = run_simplify(functions, &env);
@@ -2065,7 +2073,7 @@ mod tests {
             sym("f"),
             vec![TypedBinder::new(sym("s"), source(Type::Int))],
             body.clone(),
-            CoreFnSig::new(Vec::new(), vec![source(Type::Int)], body.sig),
+            CoreFnSig::new(Vec::new(), vec![source(Type::Int)], body.into_parts().0),
             0,
         )];
         let (actual, _) = run_simplify(functions, &env);
@@ -2120,7 +2128,7 @@ mod tests {
             sym("f"),
             vec![TypedBinder::new(sym("s"), source(Type::Int))],
             body.clone(),
-            CoreFnSig::new(Vec::new(), vec![source(Type::Int)], body.sig),
+            CoreFnSig::new(Vec::new(), vec![source(Type::Int)], body.into_parts().0),
             0,
         )];
         let (actual, _) = run_simplify(functions, &env);

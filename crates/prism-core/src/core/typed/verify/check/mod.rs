@@ -8,6 +8,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::marker::PhantomData;
 
 use prism_common::sym::Sym;
+use prism_common::worklist::Stack;
 
 use super::super::{CoreFnSig, CoreType, TypedCoreFn};
 use super::{CoreViolation, VerifyEnv};
@@ -42,6 +43,7 @@ pub(in crate::core::typed) fn check_functions<P: TypedCorePhase>(
     }
 
     let mut violations = Vec::new();
+    let mut stack = Stack::new();
     for (index, function) in functions.iter().enumerate() {
         if replacements.is_some_and(|changed| !changed[index]) {
             continue;
@@ -50,7 +52,7 @@ pub(in crate::core::typed) fn check_functions<P: TypedCorePhase>(
         if duplicate_globals.contains(&function.name()) {
             checker.fail(super::Violation::DuplicateGlobal);
         }
-        checker.function(function);
+        stack.enter(|stk| checker.function(stk, function)).finish();
         violations.extend(checker.violations);
     }
 

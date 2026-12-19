@@ -46,7 +46,7 @@ fn serve_v3(action) =
 
 -- Rung one: V1 in terms of V2. get_v1's sentinel is recovered from the Option;
 -- everything V2 (the whole ambient rest-of-row) forwards out untouched.
-fn adapt_v1_to_v2(action : () -> a ! {KvV1 | e}) =
+fn adapt_v1_to_v2(action : () -> a ! {KvV1, KvV2 | e}) =
   handle action() with
     get_v1(key) resume k =>
       match get_v2(key) of
@@ -58,7 +58,7 @@ fn adapt_v1_to_v2(action : () -> a ! {KvV1 | e}) =
     return r => r
 
 -- Rung two: V2 in terms of V3. put gains a ttl; V2's permanence is ttl 0.
-fn adapt_v2_to_v3(action : () -> a ! {KvV2 | e}) =
+fn adapt_v2_to_v3(action : () -> a ! {KvV2, KvV3 | e}) =
   handle action() with
     get_v2(key) resume k => k(get_v3(key))
     put_v2(key, value) resume k =>

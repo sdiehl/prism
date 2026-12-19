@@ -1,4 +1,7 @@
-use std::fmt;
+// Coverage checks borrow a thread-local work stack.
+#![allow(clippy::future_not_send)]
+use prism_common::worklist::{self, Descend, Stack, Stk};
+use std::rc::Rc;
 
 use marginalia::Span;
 
@@ -34,66 +37,42 @@ impl Head {
 #[derive(Clone)]
 enum Pat {
     Any,
-    Con(Head, Vec<Self>),
+    Con(Head, Rc<Vec<Self>>),
 }
 
+impl Pat {
+    fn con(h: Head, args: Vec<Self>) -> Self {
+        Self::Con(h, Rc::new(args))
+    }
+}
+
+impl Drop for Pat {
+    fn drop(&mut self) {
+        let mut pending = Vec::new();
+        let detach = |p: &mut Self, pending: &mut Vec<Self>| {
+            if let Self::Con(_, args) = p {
+                if let Some(children) = Rc::get_mut(args) {
+                    pending.append(children);
+                }
+            }
+        };
+        detach(self, &mut pending);
+        while let Some(mut child) = pending.pop() {
+            detach(&mut child, &mut pending);
+        }
+    }
+}
 type Row = Vec<Pat>;
 
-#[derive(Clone)]
-enum Witness {
-    Any,
-    Lit(String),
-    Ctor(String, Vec<Self>),
-    Tuple(Vec<Self>),
-}
-
-impl Witness {
-    fn of(h: &Head) -> Self {
-        match h {
-            Head::Ctor(name, n) => Self::Ctor(name.clone(), vec![Self::Any; *n]),
-            Head::Tuple(n) => Self::Tuple(vec![Self::Any; *n]),
-            Head::Bool(b) => Self::Lit(b.to_string()),
-            Head::Int(v) => Self::Lit(v.to_string()),
-            Head::Float(bits) => Self::Lit(f64::from_bits(*bits).to_string()),
-        }
-    }
-
-    fn rebuild(h: &Head, args: Vec<Self>) -> Self {
-        match h {
-            Head::Ctor(name, _) => Self::Ctor(name.clone(), args),
-            Head::Tuple(_) => Self::Tuple(args),
-            _ => Self::of(h),
-        }
-    }
-}
-
-fn write_args(f: &mut fmt::Formatter<'_>, args: &[Witness]) -> fmt::Result {
-    for (i, a) in args.iter().enumerate() {
-        if i > 0 {
-            write!(f, ", ")?;
-        }
-        write!(f, "{a}")?;
-    }
-    Ok(())
-}
-
-impl fmt::Display for Witness {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Any => write!(f, "_"),
-            Self::Lit(s) => write!(f, "{s}"),
-            Self::Ctor(name, args) if args.is_empty() => write!(f, "{name}"),
-            Self::Ctor(name, args) => {
-                write!(f, "{name}(")?;
-                write_args(f, args)?;
-                write!(f, ")")
-            }
-            Self::Tuple(args) => {
-                write!(f, "(")?;
-                write_args(f, args)?;
-                write!(f, ")")
-            }
-        }
+// Witnesses only escape through the non-exhaustiveness diagnostic.
+fn witness_head(h: &Head, args: &[String]) -> String {
+    match h {
+        Head::Ctor(name, _) if args.is_empty() => name.clone(),
+        Head::Ctor(name, _) => format!("{name}({})", args.join(", ")),
+        Head::Tuple(_) => format!("({})", args.join(", ")),
+        Head::Bool(b) => b.to_string(),
+        Head::Int(v) => v.to_string(),
+        Head::Float(bits) => f64::from_bits(*bits).to_string(),
     }
 }
 
@@ -130,7 +109,7 @@ fn heads(m: &[Row]) -> Vec<Head> {
     out
 }
 
-fn fresh_lit(present: &[Head]) -> Witness {
+fn fresh_lit(present: &[Head]) -> String {
     let ints: Vec<BigInt> = present
         .iter()
         .filter_map(|h| match h {
@@ -139,49 +118,64 @@ fn fresh_lit(present: &[Head]) -> Witness {
         })
         .collect();
     if present.is_empty() || ints.len() != present.len() {
-        return Witness::Any;
+        return "_".into();
     }
     // Pigeonhole guarantees one of len+1 candidates is absent; if that somehow
     // fails, degrade to a wildcard rather than crash the checker.
     (0..=ints.len() as u64)
         .map(BigInt::from)
         .find(|n| !ints.contains(n))
-        .map_or(Witness::Any, |n| Witness::Lit(n.to_string()))
+        .map_or_else(|| "_".into(), |n| n.to_string())
 }
 
 impl Tc<'_> {
     fn lower_pat(&self, p: &Pattern) -> Pat {
-        let subs = |ps: &[S<Pattern>]| -> Vec<Pat> {
-            ps.iter().map(|s| self.lower_pat(&s.node)).collect()
-        };
+        Stack::new().enter(|stk| self.lower_step(stk, p)).finish()
+    }
+
+    async fn lower_step(&self, stk: &mut Stk, p: &Pattern) -> Pat {
         match p {
             Pattern::Wild | Pattern::Var(_) => Pat::Any,
-            Pattern::Int(lit) => Pat::Con(Head::Int(lit.value.clone()), vec![]),
-            Pattern::Char(c) => Pat::Con(Head::Int(BigInt::from(u32::from(*c))), vec![]),
-            Pattern::Float(v) => Pat::Con(Head::Float(v.to_bits()), vec![]),
-            Pattern::Bool(b) => Pat::Con(Head::Bool(*b), vec![]),
-            Pattern::Tuple(ps) => Pat::Con(Head::Tuple(ps.len()), subs(ps)),
-            Pattern::Ctor(name, ps) => Pat::Con(Head::Ctor(name.clone(), ps.len()), subs(ps)),
-            Pattern::Record(name, fps, _) => self.ctors.get(name).map_or(Pat::Any, |info| {
-                let args = info
-                    .fields
-                    .iter()
-                    .map(|fname| {
-                        fps.iter()
-                            .find(|(n, _)| fname.as_str() == n)
-                            .map_or(Pat::Any, |(_, s)| self.lower_pat(&s.node))
-                    })
-                    .collect();
-                Pat::Con(Head::Ctor(name.clone(), info.fields.len()), args)
-            }),
+            Pattern::Int(lit) => Pat::con(Head::Int(lit.value.clone()), vec![]),
+            Pattern::Char(c) => Pat::con(Head::Int(BigInt::from(u32::from(*c))), vec![]),
+            Pattern::Float(v) => Pat::con(Head::Float(v.to_bits()), vec![]),
+            Pattern::Bool(b) => Pat::con(Head::Bool(*b), vec![]),
+            Pattern::Tuple(ps) => Pat::con(
+                Head::Tuple(ps.len()),
+                worklist::map(ps, async |s| {
+                    stk.descend(|stk| self.lower_step(stk, &s.node)).await
+                })
+                .await,
+            ),
+            Pattern::Ctor(name, ps) => Pat::con(
+                Head::Ctor(name.clone(), ps.len()),
+                worklist::map(ps, async |s| {
+                    stk.descend(|stk| self.lower_step(stk, &s.node)).await
+                })
+                .await,
+            ),
+            Pattern::Record(name, fps, _) => {
+                let Some(info) = self.session.ctors.get(name) else {
+                    return Pat::Any;
+                };
+                let mut args = Vec::with_capacity(info.fields.len());
+                for fname in &info.fields {
+                    args.push(match fps.iter().find(|(n, _)| fname.as_str() == n) {
+                        Some((_, s)) => stk.descend(|stk| self.lower_step(stk, &s.node)).await,
+                        None => Pat::Any,
+                    });
+                }
+                Pat::con(Head::Ctor(name.clone(), info.fields.len()), args)
+            }
             // Desugaring splits an alternation into one arm per alternative
             // before the checker runs, so this is unreachable. Reading only the
             // first alternative keeps it fail-closed if it ever is reached: the
             // matrix covers less, so the arm is reported unreachable or the
             // match non-exhaustive rather than silently passing.
-            Pattern::Or(alts) => alts
-                .first()
-                .map_or(Pat::Any, |first| self.lower_pat(&first.node)),
+            Pattern::Or(alts) => match alts.first() {
+                Some(first) => stk.descend(|stk| self.lower_step(stk, &first.node)).await,
+                None => Pat::Any,
+            },
         }
     }
 
@@ -197,8 +191,9 @@ impl Tc<'_> {
                 Head::Ctor(kw::CTOR_THIS.to_string(), 1),
             ]),
             Head::Ctor(name, _) => {
-                let tname = &self.ctors.get(name)?.type_name;
+                let tname = &self.session.ctors.get(name)?.type_name;
                 let mut cs: Vec<(usize, Head)> = self
+                    .session
                     .ctors
                     .iter()
                     .filter(|(_, i)| &i.type_name == tname)
@@ -212,53 +207,75 @@ impl Tc<'_> {
     }
 
     fn useful(&self, m: &[Row], row: &[Pat]) -> bool {
-        let Some((head, rest)) = row.split_first() else {
-            return m.is_empty();
-        };
-        match head {
-            Pat::Con(h, args) => {
-                let r2: Row = args.iter().chain(rest).cloned().collect();
-                self.useful(&specialize(m, h), &r2)
-            }
-            Pat::Any => {
-                let present = heads(m);
-                let complete = present
-                    .first()
-                    .and_then(|h| self.siblings(h))
-                    .is_some_and(|all| all.iter().all(|h| present.contains(h)));
-                if complete {
-                    present.iter().any(|h| {
-                        let mut r2 = vec![Pat::Any; h.arity()];
-                        r2.extend_from_slice(rest);
-                        self.useful(&specialize(m, h), &r2)
-                    })
-                } else {
-                    self.useful(&defaults(m), rest)
+        let mut pending = vec![(m.to_vec(), row.to_vec())];
+        while let Some((matrix, row)) = pending.pop() {
+            let Some((head, rest)) = row.split_first() else {
+                if matrix.is_empty() {
+                    return true;
+                }
+                continue;
+            };
+            match head {
+                Pat::Con(h, args) => pending.push((
+                    specialize(&matrix, h),
+                    args.iter().chain(rest).cloned().collect(),
+                )),
+                Pat::Any => {
+                    let present = heads(&matrix);
+                    let complete = present
+                        .first()
+                        .and_then(|h| self.siblings(h))
+                        .is_some_and(|all| all.iter().all(|h| present.contains(h)));
+                    if complete {
+                        for h in present.iter().rev() {
+                            let mut r = vec![Pat::Any; h.arity()];
+                            r.extend_from_slice(rest);
+                            pending.push((specialize(&matrix, h), r));
+                        }
+                    } else {
+                        pending.push((defaults(&matrix), rest.to_vec()));
+                    }
                 }
             }
         }
+        false
     }
 
-    fn witness(&self, m: &[Row], width: usize) -> Option<Vec<Witness>> {
+    async fn witness(&self, stk: &mut Stk, m: &[Row], width: usize) -> Option<Vec<String>> {
         if width == 0 {
             return m.is_empty().then(Vec::new);
         }
         let present = heads(m);
         let Some(all) = present.first().and_then(|h| self.siblings(h)) else {
             let mut out = vec![fresh_lit(&present)];
-            out.extend(self.witness(&defaults(m), width - 1)?);
+            let next = defaults(m);
+            out.extend(
+                stk.descend(|stk| self.witness(stk, &next, width - 1))
+                    .await?,
+            );
             return Some(out);
         };
         if let Some(missing) = all.iter().find(|h| !present.contains(h)) {
-            let mut out = vec![Witness::of(missing)];
-            out.extend(self.witness(&defaults(m), width - 1)?);
+            let mut out = vec![witness_head(
+                missing,
+                &vec!["_".to_owned(); missing.arity()],
+            )];
+            let next = defaults(m);
+            out.extend(
+                stk.descend(|stk| self.witness(stk, &next, width - 1))
+                    .await?,
+            );
             return Some(out);
         }
         for h in &present {
             let n = h.arity();
-            if let Some(mut w) = self.witness(&specialize(m, h), n + width - 1) {
+            let next = specialize(m, h);
+            if let Some(mut w) = stk
+                .descend(|stk| self.witness(stk, &next, n + width - 1))
+                .await
+            {
                 let tail = w.split_off(n);
-                let mut out = vec![Witness::rebuild(h, w)];
+                let mut out = vec![witness_head(h, &w)];
                 out.extend(tail);
                 return Some(out);
             }
@@ -301,9 +318,12 @@ impl Tc<'_> {
             return Err(ErrKind::UnreachableMatchArm.at(run_span));
         }
         matrix.append(&mut run);
-        if let Some(w) = self.witness(&matrix, 1) {
+        if let Some(w) = Stack::new()
+            .enter(|stk| self.witness(stk, &matrix, 1))
+            .finish()
+        {
             return Err(ErrKind::NonExhaustiveMatch {
-                witness: w[0].to_string(),
+                witness: w[0].clone(),
             }
             .at(span));
         }
@@ -327,10 +347,10 @@ mod tests {
     fn specialize_matches_expands_and_drops() {
         let m = vec![
             vec![
-                Pat::Con(Head::Ctor("Cons".into(), 2), vec![Pat::Any, Pat::Any]),
-                Pat::Con(Head::Bool(true), vec![]),
+                Pat::con(Head::Ctor("Cons".into(), 2), vec![Pat::Any, Pat::Any]),
+                Pat::con(Head::Bool(true), vec![]),
             ],
-            vec![Pat::Con(Head::Ctor("Nil".into(), 0), vec![]), Pat::Any],
+            vec![Pat::con(Head::Ctor("Nil".into(), 0), vec![]), Pat::Any],
             vec![Pat::Any, Pat::Any],
         ];
         let out = specialize(&m, &Head::Ctor("Cons".into(), 2));
@@ -347,8 +367,8 @@ mod tests {
     #[test]
     fn defaults_keeps_wildcard_rows() {
         let m = vec![
-            vec![Pat::Con(Head::Bool(true), vec![]), Pat::Any],
-            vec![Pat::Any, Pat::Con(Head::Bool(false), vec![])],
+            vec![Pat::con(Head::Bool(true), vec![]), Pat::Any],
+            vec![Pat::Any, Pat::con(Head::Bool(false), vec![])],
         ];
         let out = defaults(&m);
         assert_eq!(out.len(), 1);
@@ -360,10 +380,10 @@ mod tests {
     // all-integer column (its pigeonhole search is total), and `_` otherwise.
     #[test]
     fn fresh_lit_finds_missing_integer() {
-        assert_eq!(fresh_lit(&[]).to_string(), "_");
-        assert_eq!(fresh_lit(&[int(0), int(1), int(2)]).to_string(), "3");
-        assert_eq!(fresh_lit(&[int(0), int(2)]).to_string(), "1");
+        assert_eq!(fresh_lit(&[]), "_");
+        assert_eq!(fresh_lit(&[int(0), int(1), int(2)]), "3");
+        assert_eq!(fresh_lit(&[int(0), int(2)]), "1");
         // a non-integer head present means no finite enumeration: fall to `_`.
-        assert_eq!(fresh_lit(&[int(0), Head::Bool(true)]).to_string(), "_");
+        assert_eq!(fresh_lit(&[int(0), Head::Bool(true)]), "_");
     }
 }

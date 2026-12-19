@@ -3,6 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use prism_common::sym::Sym;
+use prism_common::worklist::{Descend, Stk};
 use prism_syntax::names::{self, ALLOC_OP, IO_EFFECT};
 
 use crate::core::builtins::Builtin;
@@ -13,9 +14,9 @@ use crate::core::typed::violation::{
     RcOperandFault, RcSequenceFault, ReuseFault, RowRelation, Site, Violation,
 };
 use crate::core::typed::{
-    on_core_stack, BinderErasure, CompSig, CoreFnSig, CoreInstantiation, CoreQuantifier, CoreType,
-    TypedBinder, TypedComp, TypedCompKind, TypedCoreFn, TypedHandleOp, TypedHandler, TypedPattern,
-    TypedValue, TypedValueKind,
+    BinderErasure, CompSig, CoreFnSig, CoreInstantiation, CoreQuantifier, CoreType, TypedBinder,
+    TypedComp, TypedCompKind, TypedCoreFn, TypedHandleOp, TypedHandler, TypedPattern, TypedValue,
+    TypedValueKind,
 };
 use crate::core::CoreOp::{
     Add, Addf, Div, Divf, Eq, Eqf, Ge, Gef, Gt, Gtf, Le, Lef, Lt, Ltf, Mul, Mulf, Ne, Nef, Rem,
@@ -37,7 +38,7 @@ use super::state::{merge_shell_states, merge_token_states, pop_scoped};
 use super::Checker;
 
 impl<P: TypedCorePhase> Checker<'_, P> {
-    pub(super) fn function(&mut self, function: &TypedCoreFn) {
+    pub(super) async fn function(&mut self, stk: &mut Stk, function: &TypedCoreFn) {
         for quantifier in function.sig().quantifiers() {
             match quantifier {
                 CoreQuantifier::Type(name) => {
@@ -82,7 +83,7 @@ impl<P: TypedCorePhase> Checker<'_, P> {
         }
         let mut parameter_names = BTreeSet::new();
         for (index, parameter) in function.params().iter().enumerate() {
-            self.at(format!("param[{index}]"), |this| {
+            self.at(format!("param[{index}]"), async |this| {
                 if let Some(expected) = function.sig().params().get(index) {
                     this.expect_type(parameter.ty(), expected, "parameter witness");
                 }
@@ -92,10 +93,11 @@ impl<P: TypedCorePhase> Checker<'_, P> {
                     });
                 }
                 this.bind(parameter);
-            });
+            })
+            .await;
         }
 
-        self.comp(function.body());
+        stk.descend(|stk| self.comp(stk, function.body())).await;
         self.expect_subtype_sig(
             function.body().sig(),
             function.sig().body(),
@@ -103,13 +105,7 @@ impl<P: TypedCorePhase> Checker<'_, P> {
         );
     }
 
-    fn value(&mut self, value: &TypedValue) {
-        // Values nest as deeply as computations (thunks, reinterpret chains);
-        // grow stack segments inside the recursion, same discipline as `comp`.
-        on_core_stack(|| self.value_inner(value));
-    }
-
-    fn value_inner(&mut self, value: &TypedValue) {
+    async fn value(&mut self, stk: &mut Stk, value: &TypedValue) {
         self.check_core_type(value.ty());
         match value.kind() {
             TypedValueKind::Var {
@@ -174,7 +170,10 @@ impl<P: TypedCorePhase> Checker<'_, P> {
             TypedValueKind::Unit => self.expect_source(value.ty(), &Type::Unit, "unit literal"),
             TypedValueKind::Str(_) => self.expect_source(value.ty(), &Type::Str, "string literal"),
             TypedValueKind::Reinterpret(inner) => {
-                self.at("reinterpret", |this| this.value(inner));
+                self.at("reinterpret", async |this| {
+                    stk.descend(|stk| this.value(stk, inner)).await;
+                })
+                .await;
                 if !representation_preserving(inner.ty(), value.ty()) {
                     self.fail(Violation::ReprCoercionIllegal {
                         from: inner.ty().clone(),
@@ -186,7 +185,10 @@ impl<P: TypedCorePhase> Checker<'_, P> {
                 value: inner,
                 proof,
             } => {
-                self.at("lowered-repr", |this| this.value(inner));
+                self.at("lowered-repr", async |this| {
+                    stk.descend(|stk| this.value(stk, inner)).await;
+                })
+                .await;
                 if !P::ALLOW_LOWERED_ABI {
                     self.fail(Violation::PhaseIllegal {
                         what: Site::At("lowered representation evidence"),
@@ -205,7 +207,10 @@ impl<P: TypedCorePhase> Checker<'_, P> {
                 instantiation,
                 value: inner,
             } => {
-                self.at("newtype-repr", |this| this.value(inner));
+                self.at("newtype-repr", async |this| {
+                    stk.descend(|stk| this.value(stk, inner)).await;
+                })
+                .await;
                 if !self.env.newtype_constructors.contains(constructor) {
                     self.fail(Violation::NotANewtype {
                         constructor: *constructor,
@@ -252,9 +257,13 @@ impl<P: TypedCorePhase> Checker<'_, P> {
                     _ => Vec::new(),
                 };
                 self.thunk_depth += 1;
-                self.scoped_quantifiers(&quantifiers, |this| {
-                    this.at("thunk", |this| this.comp(body));
-                });
+                self.scoped_quantifiers(&quantifiers, async |this| {
+                    this.at("thunk", async |this| {
+                        stk.descend(|stk| this.comp(stk, body)).await;
+                    })
+                    .await;
+                })
+                .await;
                 self.thunk_depth -= 1;
                 if self.token_uses != token_state {
                     self.fail(Violation::Reuse(ReuseFault::CapturesToken(Site::At(
@@ -279,19 +288,27 @@ impl<P: TypedCorePhase> Checker<'_, P> {
                 tag,
                 instantiation,
                 fields,
-            } => self.constructor_value(*name, *tag, instantiation, fields, value.ty()),
+            } => {
+                self.constructor_value(stk, *name, *tag, instantiation, fields, value.ty())
+                    .await;
+            }
             TypedValueKind::Tuple(fields) => {
-                self.product_value(fields, value.ty(), ProductKind::Tuple);
+                self.product_value(stk, fields, value.ty(), ProductKind::Tuple)
+                    .await;
             }
             TypedValueKind::UnboxedTuple(fields) => {
-                self.product_value(fields, value.ty(), ProductKind::UnboxedTuple);
+                self.product_value(stk, fields, value.ty(), ProductKind::UnboxedTuple)
+                    .await;
             }
-            TypedValueKind::UnboxedRecord(fields) => self.record_value(fields, value.ty()),
+            TypedValueKind::UnboxedRecord(fields) => {
+                self.record_value(stk, fields, value.ty()).await;
+            }
         }
     }
 
-    fn constructor_value(
+    async fn constructor_value(
         &mut self,
+        stk: &mut Stk,
         name: Sym,
         tag: usize,
         instantiation: &[CoreInstantiation],
@@ -303,9 +320,12 @@ impl<P: TypedCorePhase> Checker<'_, P> {
                 kind: NameKind::Constructor,
                 name,
             });
-            fields.iter().enumerate().for_each(|(index, field)| {
-                self.at(format!("field[{index}]"), |this| this.value(field));
-            });
+            for (index, field) in fields.iter().enumerate() {
+                self.at(format!("field[{index}]"), async |this| {
+                    stk.descend(|stk| this.value(stk, field)).await;
+                })
+                .await;
+            }
             return;
         };
         let Some(instantiated) = self.instantiate_constructor(&declared, instantiation) else {
@@ -318,12 +338,19 @@ impl<P: TypedCorePhase> Checker<'_, P> {
                 declared: instantiated.tag,
             });
         }
-        self.values(fields, &instantiated.fields, SITE_CONSTRUCTOR_FIELD);
+        self.values(stk, fields, &instantiated.fields, SITE_CONSTRUCTOR_FIELD)
+            .await;
         self.cell_slots(&instantiated.fields, SITE_CONSTRUCTOR_FIELD);
         self.expect_type(witness, &instantiated.result, "constructor result");
     }
 
-    fn product_value(&mut self, fields: &[TypedValue], witness: &CoreType, kind: ProductKind) {
+    async fn product_value(
+        &mut self,
+        stk: &mut Stk,
+        fields: &[TypedValue],
+        witness: &CoreType,
+        kind: ProductKind,
+    ) {
         let expected = match witness {
             CoreType::Source(Type::Tuple(types)) if kind == ProductKind::Tuple => Some(types),
             CoreType::Source(Type::UnboxedTuple(types)) if kind == ProductKind::UnboxedTuple => {
@@ -334,10 +361,12 @@ impl<P: TypedCorePhase> Checker<'_, P> {
             {
                 let types: Vec<_> = expected.iter().map(|(_, ty)| ty.clone()).collect();
                 self.values(
+                    stk,
                     fields,
                     &types.iter().map(lower_value_type).collect::<Vec<_>>(),
                     SITE_PRODUCT_FIELD,
-                );
+                )
+                .await;
                 return;
             }
             _ => None,
@@ -345,7 +374,8 @@ impl<P: TypedCorePhase> Checker<'_, P> {
         let expected = expected.cloned();
         if let Some(expected) = expected {
             let expected: Vec<_> = expected.iter().map(lower_value_type).collect();
-            self.values(fields, &expected, SITE_PRODUCT_FIELD);
+            self.values(stk, fields, &expected, SITE_PRODUCT_FIELD)
+                .await;
             // Only a boxed tuple allocates a cell; an unboxed product has no
             // cell, and its fields keep their component layouts by design.
             if kind == ProductKind::Tuple {
@@ -356,12 +386,20 @@ impl<P: TypedCorePhase> Checker<'_, P> {
                 witness: witness.clone(),
             });
             for (index, field) in fields.iter().enumerate() {
-                self.at(format!("field[{index}]"), |this| this.value(field));
+                self.at(format!("field[{index}]"), async |this| {
+                    stk.descend(|stk| this.value(stk, field)).await;
+                })
+                .await;
             }
         }
     }
 
-    fn record_value(&mut self, fields: &[(Sym, TypedValue)], witness: &CoreType) {
+    async fn record_value(
+        &mut self,
+        stk: &mut Stk,
+        fields: &[(Sym, TypedValue)],
+        witness: &CoreType,
+    ) {
         let Some(expected) = (match witness {
             CoreType::Source(Type::UnboxedRecord(fields)) => Some(fields.clone()),
             _ => None,
@@ -370,7 +408,10 @@ impl<P: TypedCorePhase> Checker<'_, P> {
                 witness: witness.clone(),
             });
             for (name, value) in fields {
-                self.at(format!("field[{name}]"), |this| this.value(value));
+                self.at(format!("field[{name}]"), async |this| {
+                    stk.descend(|stk| this.value(stk, value)).await;
+                })
+                .await;
             }
             return;
         };
@@ -384,8 +425,8 @@ impl<P: TypedCorePhase> Checker<'_, P> {
             });
         }
         for (index, (name, value)) in fields.iter().enumerate() {
-            self.at(format!("field[{name}]"), |this| {
-                this.value(value);
+            self.at(format!("field[{name}]"), async |this| {
+                stk.descend(|stk| this.value(stk, value)).await;
                 if let Some((expected_name, ty)) = expected.get(index) {
                     if name != expected_name {
                         this.fail(Violation::RecordField {
@@ -395,35 +436,48 @@ impl<P: TypedCorePhase> Checker<'_, P> {
                     }
                     this.expect_type(value.ty(), &lower_value_type(ty), "record field");
                 }
-            });
+            })
+            .await;
         }
     }
 
-    fn comp(&mut self, comp: &TypedComp) {
-        // The verifier recurses per typed node; grow stack segments inside the
-        // recursion, same discipline as the builder it checks.
-        on_core_stack(|| {
-            self.comp_inner(comp);
-        });
+    async fn comp(&mut self, stk: &mut Stk, mut comp: &TypedComp) {
+        let mut pending = Vec::new();
+        while let TypedCompKind::Bind(first, binder, rest) = comp.kind() {
+            self.check_sig(comp.sig());
+            self.check_binding(stk, first, binder).await;
+            self.path.push("rest".into());
+            if binder.erasure != BinderErasure::RcSequence {
+                self.bind(binder);
+            }
+            pending.push((comp, first, binder, rest));
+            comp = rest;
+        }
+        self.comp_inner(stk, comp).await;
+        for (parent, first, binder, rest) in pending.into_iter().rev() {
+            if binder.erasure != BinderErasure::RcSequence {
+                self.unbind(binder.name());
+            }
+            self.path.pop();
+            self.check_bind_result(parent, first, rest);
+        }
     }
 
     #[allow(clippy::too_many_lines)] // One arm per computation form; the exhaustive match is the point.
-    fn comp_inner(&mut self, comp: &TypedComp) {
+    async fn comp_inner(&mut self, stk: &mut Stk, comp: &TypedComp) {
         self.check_sig(comp.sig());
         match comp.kind() {
             TypedCompKind::Return(value) => {
-                self.value(value);
+                stk.descend(|stk| self.value(stk, value)).await;
                 self.expect_sig(
                     comp.sig(),
                     &CompSig::new(value.ty().clone(), EffRow::Empty),
                     "return",
                 );
             }
-            TypedCompKind::Bind(first, binder, rest) => {
-                self.check_bind_comp(comp, first, binder, rest);
-            }
+            TypedCompKind::Bind(..) => unreachable!("comp consumes every leading bind"),
             TypedCompKind::Force(value) => {
-                self.value(value);
+                stk.descend(|stk| self.value(stk, value)).await;
                 match value.ty() {
                     CoreType::Thunk(sig) => {
                         self.expect_supertype_sig(comp.sig(), sig, "force");
@@ -435,13 +489,18 @@ impl<P: TypedCorePhase> Checker<'_, P> {
                     }),
                 }
             }
-            TypedCompKind::Lam(params, body) => self.check_lambda_comp(comp, params, body),
+            TypedCompKind::Lam(params, body) => {
+                self.check_lambda_comp(stk, comp, params, body).await;
+            }
             TypedCompKind::App {
                 callee,
                 instantiation,
                 args,
             } => {
-                self.at("callee", |this| this.comp(callee));
+                self.at("callee", async |this| {
+                    stk.descend(|stk| this.comp(stk, callee)).await;
+                })
+                .await;
                 let Some(signature) = (match callee.sig().result() {
                     CoreType::Function(sig) => {
                         self.instantiate_fn(sig, instantiation, "computed application")
@@ -457,7 +516,8 @@ impl<P: TypedCorePhase> Checker<'_, P> {
                 }) else {
                     return;
                 };
-                self.values(args, signature.params(), "application argument");
+                self.values(stk, args, signature.params(), "application argument")
+                    .await;
                 if let Some(effects) = self.union_rows(
                     callee.sig().effects(),
                     signature.body().effects(),
@@ -471,9 +531,9 @@ impl<P: TypedCorePhase> Checker<'_, P> {
                 }
             }
             TypedCompKind::If(condition, yes, no) => {
-                self.check_if_comp(comp, condition, yes, no);
+                self.check_if_comp(stk, comp, condition, yes, no).await;
             }
-            TypedCompKind::Prim(op, lhs, rhs) => self.primitive(comp, *op, lhs, rhs),
+            TypedCompKind::Prim(op, lhs, rhs) => self.primitive(stk, comp, *op, lhs, rhs).await,
             TypedCompKind::Call {
                 callee,
                 instantiation,
@@ -484,18 +544,19 @@ impl<P: TypedCorePhase> Checker<'_, P> {
                         kind: NameKind::Function,
                         name: *callee,
                     });
-                    self.values(args, &[], "call argument");
+                    self.values(stk, args, &[], "call argument").await;
                     return;
                 };
                 let Some(signature) = self.instantiate_fn(declared, instantiation, "call") else {
                     return;
                 };
-                self.values(args, signature.params(), "call argument");
+                self.values(stk, args, signature.params(), "call argument")
+                    .await;
                 self.expect_sig(comp.sig(), signature.body(), "direct call");
             }
-            TypedCompKind::Io(op, args) => self.io(comp, *op, args),
+            TypedCompKind::Io(op, args) => self.io(stk, comp, *op, args).await,
             TypedCompKind::Error(value) => {
-                self.value(value);
+                stk.descend(|stk| self.value(stk, value)).await;
                 if !matches!(value.ty(), CoreType::Source(Type::Int | Type::Str)) {
                     self.fail(Violation::ErrorArgumentWitness {
                         witness: value.ty().clone(),
@@ -505,20 +566,22 @@ impl<P: TypedCorePhase> Checker<'_, P> {
                 // `Exn` effect. Its result and row witnesses are unreachable
                 // and therefore inherited from the surrounding computation.
             }
-            TypedCompKind::Case(scrutinee, arms) => self.case(comp, scrutinee, arms),
+            TypedCompKind::Case(scrutinee, arms) => self.case(stk, comp, scrutinee, arms).await,
             TypedCompKind::FloatBuiltin(op, value) => {
-                self.value(value);
+                stk.descend(|stk| self.value(stk, value)).await;
                 if let Some(signature) = self.registry_signature(op.signature(), "float builtin") {
                     self.values(
+                        stk,
                         std::slice::from_ref(value),
                         signature.params(),
                         "float argument",
-                    );
+                    )
+                    .await;
                     self.expect_sig(comp.sig(), signature.body(), "float builtin");
                 }
             }
             TypedCompKind::Neg(lane, value) => {
-                self.value(value);
+                stk.descend(|stk| self.value(stk, value)).await;
                 let ty = match lane {
                     NegLane::Int => Type::Int,
                     NegLane::I64 => Type::I64,
@@ -532,7 +595,7 @@ impl<P: TypedCorePhase> Checker<'_, P> {
                 );
             }
             TypedCompKind::UnboxedProject(value, field) => {
-                self.value(value);
+                stk.descend(|stk| self.value(stk, value)).await;
                 let Some(field_ty) = (match value.ty() {
                     CoreType::Source(Type::UnboxedRecord(fields)) => fields
                         .iter()
@@ -555,24 +618,34 @@ impl<P: TypedCorePhase> Checker<'_, P> {
                 operation,
                 instantiation,
                 args,
-            } => self.operation(comp, *operation, instantiation, args),
+            } => {
+                self.operation(stk, comp, *operation, instantiation, args)
+                    .await;
+            }
             TypedCompKind::Handle {
                 body,
                 return_binder,
                 return_body,
                 finally_body,
                 ops,
-            } => self.handle(
-                comp,
-                body,
-                return_binder.as_ref(),
-                return_body.as_deref(),
-                finally_body.as_deref(),
-                ops,
-            ),
+            } => {
+                self.handle(
+                    stk,
+                    comp,
+                    body,
+                    return_binder.as_ref(),
+                    return_body.as_deref(),
+                    finally_body.as_deref(),
+                    ops,
+                )
+                .await;
+            }
             TypedCompKind::Mask(effects, body) => {
                 self.require_effect_node("mask");
-                self.at("masked", |this| this.comp(body));
+                self.at("masked", async |this| {
+                    stk.descend(|stk| this.comp(stk, body)).await;
+                })
+                .await;
                 let residual = subtract_names(body.sig().effects(), effects);
                 self.expect_sig(
                     comp.sig(),
@@ -584,10 +657,10 @@ impl<P: TypedCorePhase> Checker<'_, P> {
                 op,
                 instantiation,
                 args,
-            } => self.builtin(comp, *op, instantiation, args),
+            } => self.builtin(stk, comp, *op, instantiation, args).await,
             TypedCompKind::Dup(value) => {
                 self.require_rc_node(SITE_DUP);
-                self.value(value);
+                stk.descend(|stk| self.value(stk, value)).await;
                 self.check_rc_operand(value);
                 self.expect_sig(
                     comp.sig(),
@@ -597,7 +670,7 @@ impl<P: TypedCorePhase> Checker<'_, P> {
             }
             TypedCompKind::Drop(value) => {
                 self.require_rc_node("drop");
-                self.value(value);
+                stk.descend(|stk| self.value(stk, value)).await;
                 self.check_rc_operand(value);
                 self.expect_sig(
                     comp.sig(),
@@ -607,7 +680,7 @@ impl<P: TypedCorePhase> Checker<'_, P> {
             }
             TypedCompKind::WithReuse { token, freed, body } => {
                 self.require_reuse_node("with-reuse");
-                self.value(freed);
+                stk.descend(|stk| self.value(stk, freed)).await;
                 self.check_rc_operand(freed);
                 self.expect_type(
                     token.ty(),
@@ -626,9 +699,13 @@ impl<P: TypedCorePhase> Checker<'_, P> {
                     .entry(token.name())
                     .or_default()
                     .push(capacity);
-                self.at("reuse-body", |this| {
-                    this.scoped_binders(&[token], |this| this.comp(body));
-                });
+                self.at("reuse-body", async |this| {
+                    this.scoped_binders(&[token], async |this| {
+                        stk.descend(|stk| this.comp(stk, body)).await;
+                    })
+                    .await;
+                })
+                .await;
                 let credit = pop_scoped(&mut self.token_uses, token.name()).unwrap_or(1);
                 pop_scoped(&mut self.token_capacities, token.name());
                 if credit != 0 {
@@ -636,11 +713,13 @@ impl<P: TypedCorePhase> Checker<'_, P> {
                 }
                 self.expect_sig(comp.sig(), body.sig(), "with-reuse");
             }
-            TypedCompKind::Reuse(token, value) => self.check_reuse_comp(comp, token, value),
+            TypedCompKind::Reuse(token, value) => {
+                self.check_reuse_comp(stk, comp, token, value).await;
+            }
             TypedCompKind::InitAt(cell, ctor) => {
                 self.require_init_at_node(SITE_INIT_AT);
-                self.value(cell);
-                self.value(ctor);
+                stk.descend(|stk| self.value(stk, cell)).await;
+                stk.descend(|stk| self.value(stk, ctor)).await;
                 // The cell is whatever the checked `alloc` operation hands out,
                 // read from the environment rather than named here: the node is
                 // a proof that this allocator's cell now holds this
@@ -666,7 +745,7 @@ impl<P: TypedCorePhase> Checker<'_, P> {
             }
             TypedCompKind::RefNew(value) => {
                 self.require_ref_node("ref-new");
-                self.value(value);
+                stk.descend(|stk| self.value(stk, value)).await;
                 self.expect_sig(
                     comp.sig(),
                     &CompSig::new(CoreType::Ref(Box::new(value.ty().clone())), EffRow::Empty),
@@ -675,7 +754,7 @@ impl<P: TypedCorePhase> Checker<'_, P> {
             }
             TypedCompKind::RefGet(value) => {
                 self.require_ref_node("ref-get");
-                self.value(value);
+                stk.descend(|stk| self.value(stk, value)).await;
                 match value.ty() {
                     CoreType::Ref(inner) => self.expect_sig(
                         comp.sig(),
@@ -691,8 +770,8 @@ impl<P: TypedCorePhase> Checker<'_, P> {
             }
             TypedCompKind::RefSet(cell, value) => {
                 self.require_ref_node("ref-set");
-                self.value(cell);
-                self.value(value);
+                stk.descend(|stk| self.value(stk, cell)).await;
+                stk.descend(|stk| self.value(stk, value)).await;
                 match cell.ty() {
                     CoreType::Ref(inner) => {
                         self.expect_type(value.ty(), inner, "ref-set value");
@@ -712,14 +791,11 @@ impl<P: TypedCorePhase> Checker<'_, P> {
         }
     }
 
-    fn check_bind_comp(
-        &mut self,
-        comp: &TypedComp,
-        first: &TypedComp,
-        binder: &TypedBinder,
-        rest: &TypedComp,
-    ) {
-        self.at("first", |this| this.comp(first));
+    async fn check_binding(&mut self, stk: &mut Stk, first: &TypedComp, binder: &TypedBinder) {
+        self.at("first", async |this| {
+            stk.descend(|stk| this.comp(stk, first)).await;
+        })
+        .await;
         self.expect_type(binder.ty(), first.sig().result(), "bind binder");
         if binder.erasure == BinderErasure::RcSequence {
             if !P::ALLOW_RC_NODES {
@@ -755,12 +831,10 @@ impl<P: TypedCorePhase> Checker<'_, P> {
                 _ => self.fail(Violation::RcSequence(RcSequenceFault::NotADupOrDrop)),
             }
             self.check_core_type(binder.ty());
-            self.at("rest", |this| this.comp(rest));
-        } else {
-            self.at("rest", |this| {
-                this.scoped_binders(&[binder], |this| this.comp(rest));
-            });
         }
+    }
+
+    fn check_bind_result(&mut self, comp: &TypedComp, first: &TypedComp, rest: &TypedComp) {
         if let Some(effects) = self.union_rows(
             first.sig().effects(),
             rest.sig().effects(),
@@ -778,7 +852,13 @@ impl<P: TypedCorePhase> Checker<'_, P> {
         }
     }
 
-    fn check_lambda_comp(&mut self, comp: &TypedComp, params: &[TypedBinder], body: &TypedComp) {
+    async fn check_lambda_comp(
+        &mut self,
+        stk: &mut Stk,
+        comp: &TypedComp,
+        params: &[TypedBinder],
+        body: &TypedComp,
+    ) {
         // Mirror the suspension-state check used for thunks.
         let token_state = self.token_uses.clone();
         let shell_state = self.reuse_shells.clone();
@@ -809,16 +889,21 @@ impl<P: TypedCorePhase> Checker<'_, P> {
         // suspension depth, so a body reference to an outer binding is known
         // to read a closure capture slot.
         self.thunk_depth += 1;
-        self.scoped_quantifiers(signature.quantifiers(), |this| {
+        self.scoped_quantifiers(signature.quantifiers(), async |this| {
             for (parameter, expected) in params.iter().zip(signature.params()) {
                 this.expect_type(parameter.ty(), expected, "lambda parameter");
             }
-            this.at("lambda", |this| {
+            this.at("lambda", async |this| {
                 let binders: Vec<_> = params.iter().collect();
-                this.scoped_binders(&binders, |this| this.comp(body));
-            });
+                this.scoped_binders(&binders, async |this| {
+                    stk.descend(|stk| this.comp(stk, body)).await;
+                })
+                .await;
+            })
+            .await;
             this.expect_subtype_sig(body.sig(), signature.body(), "lambda body");
-        });
+        })
+        .await;
         self.thunk_depth -= 1;
         if self.token_uses != token_state {
             self.fail(Violation::Reuse(ReuseFault::CapturesToken(Site::At(
@@ -834,23 +919,30 @@ impl<P: TypedCorePhase> Checker<'_, P> {
         self.reuse_shells = shell_state;
     }
 
-    fn check_if_comp(
+    async fn check_if_comp(
         &mut self,
+        stk: &mut Stk,
         comp: &TypedComp,
         condition: &TypedValue,
         yes: &TypedComp,
         no: &TypedComp,
     ) {
-        self.value(condition);
+        stk.descend(|stk| self.value(stk, condition)).await;
         self.expect_source(condition.ty(), &Type::Bool, "if condition");
         let token_state = self.token_uses.clone();
         let shell_state = self.reuse_shells.clone();
-        self.at("yes", |this| this.comp(yes));
+        self.at("yes", async |this| {
+            stk.descend(|stk| this.comp(stk, yes)).await;
+        })
+        .await;
         let yes_tokens = self.token_uses.clone();
         let yes_shells = self.reuse_shells.clone();
         self.token_uses = token_state;
         self.reuse_shells = shell_state;
-        self.at("no", |this| this.comp(no));
+        self.at("no", async |this| {
+            stk.descend(|stk| this.comp(stk, no)).await;
+        })
+        .await;
         let no_tokens = self.token_uses.clone();
         let no_shells = self.reuse_shells.clone();
         if yes_tokens != no_tokens {
@@ -940,9 +1032,15 @@ impl<P: TypedCorePhase> Checker<'_, P> {
         }
     }
 
-    fn check_reuse_comp(&mut self, comp: &TypedComp, token: &TypedBinder, value: &TypedValue) {
+    async fn check_reuse_comp(
+        &mut self,
+        stk: &mut Stk,
+        comp: &TypedComp,
+        token: &TypedBinder,
+        value: &TypedValue,
+    ) {
         self.require_reuse_node("reuse");
-        self.value(value);
+        stk.descend(|stk| self.value(stk, value)).await;
         let rebuild = rebuild_arity(value);
         if rebuild.is_none() {
             self.fail(Violation::Reuse(ReuseFault::RebuildIsNotAllocation));
@@ -991,9 +1089,16 @@ impl<P: TypedCorePhase> Checker<'_, P> {
         );
     }
 
-    fn primitive(&mut self, comp: &TypedComp, op: CoreOp, lhs: &TypedValue, rhs: &TypedValue) {
-        self.value(lhs);
-        self.value(rhs);
+    async fn primitive(
+        &mut self,
+        stk: &mut Stk,
+        comp: &TypedComp,
+        op: CoreOp,
+        lhs: &TypedValue,
+        rhs: &TypedValue,
+    ) {
+        stk.descend(|stk| self.value(stk, lhs)).await;
+        stk.descend(|stk| self.value(stk, rhs)).await;
         let (operand, result) = match op {
             Add | Sub | Mul | Div | Rem => (CoreType::Source(Type::Int), Type::Int),
             Addf | Subf | Mulf | Divf => (CoreType::Source(Type::Float), Type::Float),
@@ -1022,7 +1127,7 @@ impl<P: TypedCorePhase> Checker<'_, P> {
         );
     }
 
-    fn io(&mut self, comp: &TypedComp, op: IoOp, args: &[TypedValue]) {
+    async fn io(&mut self, stk: &mut Stk, comp: &TypedComp, op: IoOp, args: &[TypedValue]) {
         if args.len() != op.arity() {
             self.fail(Violation::Arity {
                 counted: Site::At("I/O argument"),
@@ -1033,7 +1138,10 @@ impl<P: TypedCorePhase> Checker<'_, P> {
             });
         }
         for (index, argument) in args.iter().enumerate() {
-            self.at(format!("arg[{index}]"), |this| this.value(argument));
+            self.at(format!("arg[{index}]"), async |this| {
+                stk.descend(|stk| this.value(stk, argument)).await;
+            })
+            .await;
         }
         if let Some(argument) = args.first() {
             match op {
@@ -1064,13 +1172,14 @@ impl<P: TypedCorePhase> Checker<'_, P> {
         );
     }
 
-    fn case(
+    async fn case(
         &mut self,
+        stk: &mut Stk,
         comp: &TypedComp,
         scrutinee: &TypedValue,
         arms: &[(TypedPattern, TypedComp)],
     ) {
-        self.value(scrutinee);
+        stk.descend(|stk| self.value(stk, scrutinee)).await;
         if arms.is_empty() {
             self.fail(Violation::CaseHasNoArms);
             return;
@@ -1083,7 +1192,7 @@ impl<P: TypedCorePhase> Checker<'_, P> {
         for (index, (pattern, body)) in arms.iter().enumerate() {
             self.token_uses = token_state.clone();
             self.reuse_shells = shell_state.clone();
-            self.at(format!("arm[{index}]"), |this| {
+            self.at(format!("arm[{index}]"), async |this| {
                 let binders = this.pattern(pattern, scrutinee.ty());
                 let shell = this.case_reuse_shell(scrutinee, pattern);
                 let pushes_shell = shell.as_ref().is_some_and(|(name, shell)| {
@@ -1102,7 +1211,10 @@ impl<P: TypedCorePhase> Checker<'_, P> {
                     }
                 }
                 let refs: Vec<_> = binders.iter().collect();
-                this.scoped_binders(&refs, |this| this.comp(body));
+                this.scoped_binders(&refs, async |this| {
+                    stk.descend(|stk| this.comp(stk, body)).await;
+                })
+                .await;
                 if pushes_shell {
                     if let Some((name, _)) = shell {
                         pop_scoped(&mut this.reuse_shells, name);
@@ -1113,7 +1225,8 @@ impl<P: TypedCorePhase> Checker<'_, P> {
                     comp.sig().result(),
                     "case arm result",
                 );
-            });
+            })
+            .await;
             let arm_tokens = self.token_uses.clone();
             let arm_shells = self.reuse_shells.clone();
             if let Some(previous) = &merged_tokens {
@@ -1242,8 +1355,9 @@ impl<P: TypedCorePhase> Checker<'_, P> {
             .collect()
     }
 
-    fn operation(
+    async fn operation(
         &mut self,
+        stk: &mut Stk,
         comp: &TypedComp,
         name: Sym,
         instantiation: &[CoreInstantiation],
@@ -1260,7 +1374,8 @@ impl<P: TypedCorePhase> Checker<'_, P> {
         let Some(instantiated) = self.instantiate_operation(&declared, instantiation) else {
             return;
         };
-        self.values(args, &instantiated.params, "operation argument");
+        self.values(stk, args, &instantiated.params, "operation argument")
+            .await;
         self.expect_sig(
             comp.sig(),
             &CompSig::new(
@@ -1271,8 +1386,10 @@ impl<P: TypedCorePhase> Checker<'_, P> {
         );
     }
 
-    fn handle(
+    #[allow(clippy::too_many_arguments)] // The stack is an explicit continuation parameter.
+    async fn handle(
         &mut self,
+        stk: &mut Stk,
         comp: &TypedComp,
         body: &TypedComp,
         return_binder: Option<&TypedBinder>,
@@ -1281,7 +1398,10 @@ impl<P: TypedCorePhase> Checker<'_, P> {
         handler: &TypedHandler,
     ) {
         self.require_effect_node("handler");
-        self.at("handled", |this| this.comp(body));
+        self.at("handled", async |this| {
+            stk.descend(|stk| this.comp(stk, body)).await;
+        })
+        .await;
         let arms = handler.arms();
         if return_binder.is_some() != return_body.is_some() {
             self.fail(Violation::HandlerReturnClauseIncomplete);
@@ -1290,9 +1410,13 @@ impl<P: TypedCorePhase> Checker<'_, P> {
         let mut clause_effects =
             if let (Some(binder), Some(return_body)) = (return_binder, return_body) {
                 self.expect_type(binder.ty(), body.sig().result(), "handler return binder");
-                self.at("return", |this| {
-                    this.scoped_binders(&[binder], |this| this.comp(return_body));
-                });
+                self.at("return", async |this| {
+                    this.scoped_binders(&[binder], async |this| {
+                        stk.descend(|stk| this.comp(stk, return_body)).await;
+                    })
+                    .await;
+                })
+                .await;
                 self.expect_subtype_type(
                     return_body.sig().result(),
                     comp.sig().result(),
@@ -1310,7 +1434,7 @@ impl<P: TypedCorePhase> Checker<'_, P> {
 
         let mut instantiated_arms = BTreeMap::new();
         for (index, arm) in arms.iter().enumerate() {
-            self.at(format!("op[{}]", arm.name()), |this| {
+            self.at(format!("op[{}]", arm.name()), async |this| {
                 let Some(declared) = this.env.operations.get(&arm.name()).cloned() else {
                     this.fail(Violation::UnknownName {
                         kind: NameKind::HandledOperation,
@@ -1322,9 +1446,11 @@ impl<P: TypedCorePhase> Checker<'_, P> {
                 else {
                     return;
                 };
-                this.check_handler_arm(arm, &operation, comp.sig());
+                this.check_handler_arm(stk, arm, &operation, comp.sig())
+                    .await;
                 instantiated_arms.insert(arm.name(), operation.effect.clone());
-            });
+            })
+            .await;
             if let Some(union) = self.union_rows(
                 &clause_effects,
                 arm.body().sig().effects(),
@@ -1338,7 +1464,10 @@ impl<P: TypedCorePhase> Checker<'_, P> {
         if let Some(finally_body) = finally_body {
             // The cleanup clause runs once the handler has been left, outside
             // every clause binder, and answers unit at the handler's own row.
-            self.at("finally", |this| this.comp(finally_body));
+            self.at("finally", async |this| {
+                stk.descend(|stk| this.comp(stk, finally_body)).await;
+            })
+            .await;
             self.expect_type(
                 finally_body.sig().result(),
                 &CoreType::Source(Type::Unit),
@@ -1396,8 +1525,9 @@ impl<P: TypedCorePhase> Checker<'_, P> {
             .collect()
     }
 
-    fn check_handler_arm(
+    async fn check_handler_arm(
         &mut self,
+        stk: &mut Stk,
         arm: &TypedHandleOp,
         operation: &MonoOperation,
         outer: &CompSig,
@@ -1425,7 +1555,10 @@ impl<P: TypedCorePhase> Checker<'_, P> {
         self.expect_type(arm.resume().ty(), &resume, "operation resumption");
         let mut binders: Vec<_> = arm.params().iter().collect();
         binders.push(arm.resume());
-        self.scoped_binders(&binders, |this| this.comp(arm.body()));
+        self.scoped_binders(&binders, async |this| {
+            stk.descend(|stk| this.comp(stk, arm.body())).await;
+        })
+        .await;
         self.expect_subtype_type(
             arm.body().sig().result(),
             outer.result(),
@@ -1462,8 +1595,9 @@ impl<P: TypedCorePhase> Checker<'_, P> {
             .collect()
     }
 
-    fn builtin(
+    async fn builtin(
         &mut self,
+        stk: &mut Stk,
         comp: &TypedComp,
         op: Builtin,
         instantiation: &[CoreInstantiation],
@@ -1489,11 +1623,18 @@ impl<P: TypedCorePhase> Checker<'_, P> {
         let Some(signature) = self.instantiate_fn(&declared, instantiation, "builtin") else {
             return;
         };
-        self.values(args, signature.params(), "builtin argument");
+        self.values(stk, args, signature.params(), "builtin argument")
+            .await;
         self.expect_sig(comp.sig(), signature.body(), "builtin");
     }
 
-    fn values(&mut self, values: &[TypedValue], expected: &[CoreType], context: impl Into<Site>) {
+    async fn values(
+        &mut self,
+        stk: &mut Stk,
+        values: &[TypedValue],
+        expected: &[CoreType],
+        context: impl Into<Site>,
+    ) {
         let context = context.into();
         if values.len() != expected.len() {
             self.fail(Violation::Arity {
@@ -1505,12 +1646,13 @@ impl<P: TypedCorePhase> Checker<'_, P> {
             });
         }
         for (index, value) in values.iter().enumerate() {
-            self.at(format!("arg[{index}]"), |this| {
-                this.value(value);
+            self.at(format!("arg[{index}]"), async |this| {
+                stk.descend(|stk| this.value(stk, value)).await;
                 if let Some(expected) = expected.get(index) {
                     this.expect_subtype_type(value.ty(), expected, context);
                 }
-            });
+            })
+            .await;
         }
     }
 }

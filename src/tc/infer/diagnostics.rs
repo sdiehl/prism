@@ -7,14 +7,16 @@ use crate::types::ty::Type;
 
 use super::super::env::fully_annotated;
 
-pub(super) fn forall_ty_binders(ty: &Type, out: &mut BTreeSet<Sym>) {
-    match ty {
-        Type::Forall(name, body) => {
-            out.insert(*name);
-            forall_ty_binders(body, out);
+pub(super) fn forall_ty_binders(mut ty: &Type, out: &mut BTreeSet<Sym>) {
+    loop {
+        match ty {
+            Type::Forall(name, body) => {
+                out.insert(*name);
+                ty = body;
+            }
+            Type::RowForall(_, body) => ty = body,
+            _ => return,
         }
-        Type::RowForall(_, body) => forall_ty_binders(body, out),
-        _ => {}
     }
 }
 

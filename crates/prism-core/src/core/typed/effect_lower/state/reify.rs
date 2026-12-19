@@ -21,6 +21,8 @@ pub(super) mod analysis;
 
 use prism_common::fresh::Fresh;
 use prism_common::sym::Sym;
+use prism_common::worklist::{self, Descend, Stack, Stk};
+
 use prism_syntax::names;
 
 use crate::core::effect_abi::FreeMonadDriver;
@@ -324,7 +326,7 @@ impl Reifier<'_> {
     /// and reads the value out of the cell it answers; an operation cell
     /// cannot arrive, since the site's row admits none.
     fn settle(&mut self, value: &TypedValue) -> Option<TypedValue> {
-        let CoreType::Thunk(sig) = value.ty().clone() else {
+        let CoreType::Thunk(sig) = value.ty() else {
             return None;
         };
         let island = self.island.clone();
@@ -480,9 +482,10 @@ impl Reifier<'_> {
         false
     }
 
-    /// Whether an application's callee forces a carrying parameter.
+    /// An application may have a narrower row than the thunk it forces.
+    /// A resumed stream transformer still answers with cells at that site.
     fn applies_carrier(&self, callee: &TypedComp) -> bool {
-        matches!(callee.kind(), TypedCompKind::Force(thunk) if self.carrier(thunk))
+        matches!(callee.kind(), TypedCompKind::Force(thunk) if self.cells_value(thunk))
     }
 
     /// Whether an application's callee forces a parameter that is direct code.
@@ -771,11 +774,23 @@ impl Reifier<'_> {
         existing: Option<TypedValue>,
         want: Option<&CoreType>,
     ) -> Option<TypedValue> {
+        Stack::new()
+            .enter(|stk| self.cells_argument_step(stk, callee, arg, existing, want))
+            .finish()
+    }
+    async fn cells_argument_step(
+        &mut self,
+        stk: &mut Stk,
+        callee: Sym,
+        arg: &TypedValue,
+        existing: Option<TypedValue>,
+        want: Option<&CoreType>,
+    ) -> Option<TypedValue> {
         let value = if let Some(value) = existing {
             value
         } else if let TypedValueKind::Thunk(body) = arg.kind() {
-            self.reified_thunk(arg, body)?
-        } else if let Some(value) = self.eta_cells(arg) {
+            self.reified_thunk_step(stk, arg, body).await?
+        } else if let Some(value) = self.eta_cells_step(stk, arg).await {
             value
         } else {
             return self.refuse(&format!(
@@ -787,50 +802,60 @@ impl Reifier<'_> {
         self.carried(value, want)
     }
 
-    fn call_args(
+    async fn call_args_step(
         &mut self,
+        stk: &mut Stk,
         callee: Sym,
         instantiation: &[CoreInstantiation],
         args: &[TypedValue],
     ) -> Option<Vec<TypedValue>> {
         let wanted = self.wanted(callee, instantiation);
-        args.iter()
-            .enumerate()
-            .map(|(i, arg)| {
-                let want = wanted.as_ref().and_then(|params| params.get(i));
-                if self.carries(callee, i) {
-                    let existing = if self.cells_value(arg) {
-                        Some(self.value(arg)?)
-                    } else {
-                        None
-                    };
-                    self.cells_argument(callee, arg, existing, want)
+        worklist::collect_some(args.iter().enumerate(), async |(i, arg)| {
+            let want = wanted.as_ref().and_then(|params| params.get(i));
+            if self.carries(callee, i) {
+                let existing = if self.cells_value(arg) {
+                    Some(stk.descend(|stk| self.value_step(stk, arg)).await?)
                 } else {
-                    self.plain_argument(arg, want)
-                }
-            })
-            .collect()
+                    None
+                };
+                self.cells_argument_step(stk, callee, arg, existing, want)
+                    .await
+            } else {
+                self.plain_argument_step(stk, arg, want).await
+            }
+        })
+        .await
     }
 
     /// A value returned by a member spells a closed row where its reader
     /// may still name a row variable. The two share one representation.
-    fn plain_argument(&mut self, arg: &TypedValue, want: Option<&CoreType>) -> Option<TypedValue> {
-        let value = self.value(arg)?;
+    async fn plain_argument_step(
+        &mut self,
+        stk: &mut Stk,
+        arg: &TypedValue,
+        want: Option<&CoreType>,
+    ) -> Option<TypedValue> {
+        let value = stk.descend(|stk| self.value_step(stk, arg)).await?;
         match want {
             Some(ty) if phantom_rows_apart(value.ty(), ty) => self.bridge(value, ty.clone()),
             _ => Some(value),
         }
     }
 
-    fn app_args(&mut self, callee: &TypedComp, args: &[TypedValue]) -> Option<Vec<TypedValue>> {
+    async fn app_args_step(
+        &mut self,
+        stk: &mut Stk,
+        callee: &TypedComp,
+        args: &[TypedValue],
+    ) -> Option<Vec<TypedValue>> {
         let params = match callee.sig().result() {
             CoreType::Function(fun) => fun.params(),
             _ => &[],
         };
-        args.iter()
-            .enumerate()
-            .map(|(i, arg)| self.plain_argument(arg, params.get(i)))
-            .collect()
+        worklist::collect_some(args.iter().enumerate(), async |(i, arg)| {
+            self.plain_argument_step(stk, arg, params.get(i)).await
+        })
+        .await
     }
 
     /// A thunk seen at another thunk type. Both are one machine word, so the
@@ -848,16 +873,16 @@ impl Reifier<'_> {
 
     /// Run `f` with the lambda parameters `params` shadowing any word-width
     /// names they spell.
-    fn shadow<T>(
+    async fn shadow<T>(
         &mut self,
         params: &[TypedBinder],
-        f: impl FnOnce(&mut Self) -> Option<T>,
+        f: impl AsyncFnOnce(&mut Self) -> Option<T>,
     ) -> Option<T> {
         let saved: Vec<(Sym, Option<Carrier>)> = params
             .iter()
             .map(|param| (param.name(), self.names.remove(&param.name())))
             .collect();
-        let result = f(self);
+        let result = f(self).await;
         for (name, carrier) in saved {
             if let Some(carrier) = carrier {
                 self.names.insert(name, carrier);
@@ -872,6 +897,16 @@ impl Reifier<'_> {
     /// looks through the bridge to the cells.
     pub(super) fn reified_thunk(
         &mut self,
+        value: &TypedValue,
+        body: &TypedComp,
+    ) -> Option<TypedValue> {
+        Stack::new()
+            .enter(|stk| self.reified_thunk_step(stk, value, body))
+            .finish()
+    }
+    async fn reified_thunk_step(
+        &mut self,
+        stk: &mut Stk,
         value: &TypedValue,
         body: &TypedComp,
     ) -> Option<TypedValue> {
@@ -924,10 +959,18 @@ impl Reifier<'_> {
         let open = std::mem::replace(&mut self.open, false);
         let cells = match body.kind() {
             TypedCompKind::Lam(params, inner) => {
-                let inner = self.shadow(params, |this| this.comp_at(inner, answered.as_ref()));
+                let inner = self
+                    .shadow(params, async |this| {
+                        stk.descend(|stk| this.comp_at_step(stk, inner, answered.as_ref()))
+                            .await
+                    })
+                    .await;
                 inner.map(|inner| lam(params.clone(), inner))
             }
-            _ => self.comp_at(body, answered.as_ref()),
+            _ => {
+                stk.descend(|stk| self.comp_at_step(stk, body, answered.as_ref()))
+                    .await
+            }
         };
         self.row = site;
         self.open = open;
@@ -943,11 +986,11 @@ impl Reifier<'_> {
     /// the thunk it names is forced by a literal written here, and that
     /// literal is rebuilt to answer with cells like any other. A thunk over
     /// a scheme of its own has no literal spelling and stays refused.
-    fn eta_cells(&mut self, value: &TypedValue) -> Option<TypedValue> {
+    async fn eta_cells_step(&mut self, stk: &mut Stk, value: &TypedValue) -> Option<TypedValue> {
         let CoreType::Thunk(sig) = value.ty() else {
             return None;
         };
-        let held = self.value(value)?;
+        let held = stk.descend(|stk| self.value_step(stk, value)).await?;
         let body = match sig.result() {
             CoreType::Function(fun) if fun.quantifiers().is_empty() => {
                 let params: Vec<TypedBinder> = fun
@@ -991,12 +1034,12 @@ impl Reifier<'_> {
             value.ty().clone(),
             TypedValueKind::Thunk(Box::new(body.clone())),
         );
-        self.reified_thunk(&literal, &body)
+        self.reified_thunk_step(stk, &literal, &body).await
     }
 
     /// The callee of an application inside the island: a forced thunk, seen
     /// through the bridge at the type its cells answer at.
-    fn callee(&mut self, callee: &TypedComp) -> Option<TypedComp> {
+    async fn callee_step(&mut self, stk: &mut Stk, callee: &TypedComp) -> Option<TypedComp> {
         let TypedCompKind::Force(thunk) = callee.kind() else {
             return self.refuse("an application whose callee is not a forced thunk");
         };
@@ -1007,20 +1050,20 @@ impl Reifier<'_> {
             return None;
         };
         let forced = CompSig::new(sig.result().clone(), sig.effects().clone());
-        let thunk = self.value(thunk)?;
+        let thunk = stk.descend(|stk| self.value_step(stk, thunk)).await?;
         let thunk = self.bridge(thunk, retyped.clone())?;
         Some(TypedComp::new(forced, TypedCompKind::Force(thunk)))
     }
 
     /// Run `f` with `name` described by `carrier`.
-    fn with_carrier<T>(
+    async fn with_carrier<T>(
         &mut self,
         name: Sym,
         carrier: Carrier,
-        f: impl FnOnce(&mut Self) -> Option<T>,
+        f: impl AsyncFnOnce(&mut Self) -> Option<T>,
     ) -> Option<T> {
         let old = self.names.insert(name, carrier);
-        let result = f(self);
+        let result = f(self).await;
         match old {
             Some(carrier) => self.names.insert(name, carrier),
             None => self.names.remove(&name),
@@ -1031,8 +1074,9 @@ impl Reifier<'_> {
     // A constructor can widen a pure callback to an effectful field by
     // subsumption. Adapt just the stored occurrence to the row its pattern
     // reader sees. Other uses of the same binder may still be direct.
-    fn adapt_stored_callbacks(
+    async fn adapt_stored_callbacks_step(
         &mut self,
+        stk: &mut Stk,
         original: &TypedValue,
         rebuilt: &mut TypedValue,
     ) -> Option<()> {
@@ -1066,7 +1110,7 @@ impl Reifier<'_> {
                 && self.reified_thunk_type(field.ty()).is_none()
                 && !self.cells_value(field)
             {
-                let Some(callback) = self.eta_cells(field) else {
+                let Some(callback) = self.eta_cells_step(stk, field).await else {
                     return self.refuse(&format!("cannot lift a callback stored in `{name}`"));
                 };
                 *store = callback;
@@ -1077,6 +1121,11 @@ impl Reifier<'_> {
 
     /// Recover word-width names at their use types and adapt stored callbacks.
     fn value(&mut self, value: &TypedValue) -> Option<TypedValue> {
+        Stack::new()
+            .enter(|stk| self.value_step(stk, value))
+            .finish()
+    }
+    async fn value_step(&mut self, stk: &mut Stk, value: &TypedValue) -> Option<TypedValue> {
         let ty = value.ty().clone();
         match &value.kind {
             TypedValueKind::Var {
@@ -1116,10 +1165,10 @@ impl Reifier<'_> {
                 self.refuse(&why)
             }
             TypedValueKind::Thunk(body) if self.reified_thunk_type(&ty).is_some() => {
-                self.reified_thunk(value, body)
+                self.reified_thunk_step(stk, value, body).await
             }
             TypedValueKind::Thunk(body) => {
-                let body = self.direct(body)?;
+                let body = stk.descend(|stk| self.direct_step(stk, body)).await?;
                 // A direct callback inside a cells producer still expects
                 // plain answers from the island members it calls.
                 let body = Runners { reifier: self }.comp(&body, &());
@@ -1131,10 +1180,10 @@ impl Reifier<'_> {
                 instantiation,
                 fields,
             } => {
-                let fields = fields
-                    .iter()
-                    .map(|field| self.value(field))
-                    .collect::<Option<Vec<_>>>()?;
+                let fields = worklist::collect_some(fields.iter(), async |field| {
+                    stk.descend(|stk| self.value_step(stk, field)).await
+                })
+                .await?;
                 let mut rebuilt = TypedValue::new(
                     ty,
                     TypedValueKind::Ctor {
@@ -1144,20 +1193,21 @@ impl Reifier<'_> {
                         fields,
                     },
                 );
-                self.adapt_stored_callbacks(value, &mut rebuilt)?;
+                self.adapt_stored_callbacks_step(stk, value, &mut rebuilt)
+                    .await?;
                 Some(rebuilt)
             }
             TypedValueKind::Tuple(fields) => {
-                let fields = fields
-                    .iter()
-                    .map(|field| self.value(field))
-                    .collect::<Option<Vec<_>>>()?;
+                let fields = worklist::collect_some(fields.iter(), async |field| {
+                    stk.descend(|stk| self.value_step(stk, field)).await
+                })
+                .await?;
                 Some(TypedValue::new(ty, TypedValueKind::Tuple(fields)))
             }
             // A source reinterpretation keeps its target: whatever it wraps
             // comes back at the type it had, bridged if it was rebuilt.
             TypedValueKind::Reinterpret(inner) => {
-                let inner = self.value(inner)?;
+                let inner = stk.descend(|stk| self.value_step(stk, inner)).await?;
                 Some(TypedValue::new(
                     ty,
                     TypedValueKind::Reinterpret(Box::new(inner)),
@@ -1168,7 +1218,7 @@ impl Reifier<'_> {
                 instantiation,
                 value: inner,
             } => {
-                let inner = self.value(inner)?;
+                let inner = stk.descend(|stk| self.value_step(stk, inner)).await?;
                 Some(TypedValue::new(
                     ty,
                     TypedValueKind::NewtypeRepr {
@@ -1182,7 +1232,7 @@ impl Reifier<'_> {
                 value: inner,
                 proof,
             } => {
-                let inner = self.value(inner)?;
+                let inner = stk.descend(|stk| self.value_step(stk, inner)).await?;
                 Some(TypedValue::new(
                     ty,
                     TypedValueKind::LoweredRepr {
@@ -1192,17 +1242,17 @@ impl Reifier<'_> {
                 ))
             }
             TypedValueKind::UnboxedTuple(fields) => {
-                let fields = fields
-                    .iter()
-                    .map(|field| self.value(field))
-                    .collect::<Option<Vec<_>>>()?;
+                let fields = worklist::collect_some(fields.iter(), async |field| {
+                    stk.descend(|stk| self.value_step(stk, field)).await
+                })
+                .await?;
                 Some(TypedValue::new(ty, TypedValueKind::UnboxedTuple(fields)))
             }
             TypedValueKind::UnboxedRecord(fields) => {
-                let fields = fields
-                    .iter()
-                    .map(|(name, field)| Some((*name, self.value(field)?)))
-                    .collect::<Option<Vec<_>>>()?;
+                let fields = worklist::collect_some(fields.iter(), async |(name, field)| {
+                    Some((*name, stk.descend(|stk| self.value_step(stk, field)).await?))
+                })
+                .await?;
                 Some(TypedValue::new(ty, TypedValueKind::UnboxedRecord(fields)))
             }
             _ => Some(value.clone()),
@@ -1212,20 +1262,31 @@ impl Reifier<'_> {
     /// A computation that performs nothing reified, rebuilt so its uses of
     /// word-width names recover their own types.
     fn direct(&mut self, comp: &TypedComp) -> Option<TypedComp> {
+        Stack::new()
+            .enter(|stk| self.direct_step(stk, comp))
+            .finish()
+    }
+    async fn direct_step(&mut self, stk: &mut Stk, comp: &TypedComp) -> Option<TypedComp> {
         let kind = match comp.kind() {
-            TypedCompKind::Return(value) => TypedCompKind::Return(self.value(value)?),
-            TypedCompKind::Prim(op, a, b) => {
-                TypedCompKind::Prim(*op, self.value(a)?, self.value(b)?)
+            TypedCompKind::Return(value) => {
+                TypedCompKind::Return(stk.descend(|stk| self.value_step(stk, value)).await?)
             }
+            TypedCompKind::Prim(op, a, b) => TypedCompKind::Prim(
+                *op,
+                stk.descend(|stk| self.value_step(stk, a)).await?,
+                stk.descend(|stk| self.value_step(stk, b)).await?,
+            ),
             TypedCompKind::Bind(head, binder, tail) => {
                 let reading = match head.kind() {
                     TypedCompKind::Return(value) if self.carrier(value) => Reading::Cells,
                     _ => Reading::ByType,
                 };
-                let head = self.direct(head)?;
-                let tail = self.with_carrier(binder.name(), Carrier::own(reading), |this| {
-                    this.direct(tail)
-                })?;
+                let head = stk.descend(|stk| self.direct_step(stk, head)).await?;
+                let tail = self
+                    .with_carrier(binder.name(), Carrier::own(reading), async |this| {
+                        stk.descend(|stk| this.direct_step(stk, tail)).await
+                    })
+                    .await?;
                 TypedCompKind::Bind(Box::new(head), binder.clone(), Box::new(tail))
             }
             TypedCompKind::Call {
@@ -1239,7 +1300,9 @@ impl Reifier<'_> {
                     comp.sig().clone(),
                     TypedCompKind::Call {
                         callee: *callee,
-                        args: self.call_args(*callee, &instantiation, args)?,
+                        args: self
+                            .call_args_step(stk, *callee, &instantiation, args)
+                            .await?,
                         instantiation,
                     },
                 );
@@ -1250,12 +1313,16 @@ impl Reifier<'_> {
                 // Its caller expects the declared answer, not the cell the
                 // captured resumption returns inside the reified island.
                 let settle = self.carrier(value) && self.reified_thunk_type(value.ty()).is_none();
-                let value = self.value(value)?;
+                let value = stk.descend(|stk| self.value_step(stk, value)).await?;
                 let value = if settle { self.settle(&value)? } else { value };
                 TypedCompKind::Force(value)
             }
             TypedCompKind::Lam(params, body) => {
-                let body = self.shadow(params, |this| this.direct(body))?;
+                let body = self
+                    .shadow(params, async |this| {
+                        stk.descend(|stk| this.direct_step(stk, body)).await
+                    })
+                    .await?;
                 TypedCompKind::Lam(params.clone(), Box::new(body))
             }
             TypedCompKind::App {
@@ -1263,8 +1330,8 @@ impl Reifier<'_> {
                 instantiation,
                 args,
             } => {
-                let callee = self.direct(callee)?;
-                let args = self.app_args(&callee, args)?;
+                let callee = stk.descend(|stk| self.direct_step(stk, callee)).await?;
+                let args = self.app_args_step(stk, &callee, args).await?;
                 TypedCompKind::App {
                     callee: Box::new(callee),
                     instantiation: instantiation.clone(),
@@ -1272,21 +1339,26 @@ impl Reifier<'_> {
                 }
             }
             TypedCompKind::If(condition, then, otherwise) => TypedCompKind::If(
-                self.value(condition)?,
-                Box::new(self.direct(then)?),
-                Box::new(self.direct(otherwise)?),
+                stk.descend(|stk| self.value_step(stk, condition)).await?,
+                Box::new(stk.descend(|stk| self.direct_step(stk, then)).await?),
+                Box::new(stk.descend(|stk| self.direct_step(stk, otherwise)).await?),
             ),
             TypedCompKind::Case(scrutinee, arms) => TypedCompKind::Case(
-                self.value(scrutinee)?,
-                arms.iter()
-                    .map(|(pattern, body)| Some((pattern.clone(), self.direct(body)?)))
-                    .collect::<Option<Vec<_>>>()?,
+                stk.descend(|stk| self.value_step(stk, scrutinee)).await?,
+                worklist::collect_some(arms.iter(), async |(pattern, body)| {
+                    Some((
+                        pattern.clone(),
+                        stk.descend(|stk| self.direct_step(stk, body)).await?,
+                    ))
+                })
+                .await?,
             ),
             TypedCompKind::Io(op, args) => TypedCompKind::Io(
                 *op,
-                args.iter()
-                    .map(|arg| self.value(arg))
-                    .collect::<Option<Vec<_>>>()?,
+                worklist::collect_some(args.iter(), async |arg| {
+                    stk.descend(|stk| self.value_step(stk, arg)).await
+                })
+                .await?,
             ),
             TypedCompKind::StrBuiltin {
                 op,
@@ -1295,19 +1367,25 @@ impl Reifier<'_> {
             } => TypedCompKind::StrBuiltin {
                 op: *op,
                 instantiation: instantiation.clone(),
-                args: args
-                    .iter()
-                    .map(|arg| self.value(arg))
-                    .collect::<Option<Vec<_>>>()?,
+                args: worklist::collect_some(args.iter(), async |arg| {
+                    stk.descend(|stk| self.value_step(stk, arg)).await
+                })
+                .await?,
             },
-            TypedCompKind::Error(value) => TypedCompKind::Error(self.value(value)?),
-            TypedCompKind::Neg(lane, value) => TypedCompKind::Neg(*lane, self.value(value)?),
-            TypedCompKind::FloatBuiltin(op, value) => {
-                TypedCompKind::FloatBuiltin(*op, self.value(value)?)
+            TypedCompKind::Error(value) => {
+                TypedCompKind::Error(stk.descend(|stk| self.value_step(stk, value)).await?)
             }
-            TypedCompKind::UnboxedProject(value, field) => {
-                TypedCompKind::UnboxedProject(self.value(value)?, *field)
+            TypedCompKind::Neg(lane, value) => {
+                TypedCompKind::Neg(*lane, stk.descend(|stk| self.value_step(stk, value)).await?)
             }
+            TypedCompKind::FloatBuiltin(op, value) => TypedCompKind::FloatBuiltin(
+                *op,
+                stk.descend(|stk| self.value_step(stk, value)).await?,
+            ),
+            TypedCompKind::UnboxedProject(value, field) => TypedCompKind::UnboxedProject(
+                stk.descend(|stk| self.value_step(stk, value)).await?,
+                *field,
+            ),
             // An operation that is threaded rather than reified stays a `do`
             // for the threader to answer.
             TypedCompKind::Do {
@@ -1317,17 +1395,22 @@ impl Reifier<'_> {
             } => TypedCompKind::Do {
                 operation: *operation,
                 instantiation: instantiation.clone(),
-                args: args
-                    .iter()
-                    .map(|arg| self.value(arg))
-                    .collect::<Option<Vec<_>>>()?,
+                args: worklist::collect_some(args.iter(), async |arg| {
+                    stk.descend(|stk| self.value_step(stk, arg)).await
+                })
+                .await?,
             },
             // A lowered `var` cell is read and written through values alone.
-            TypedCompKind::RefNew(value) => TypedCompKind::RefNew(self.value(value)?),
-            TypedCompKind::RefGet(cell) => TypedCompKind::RefGet(self.value(cell)?),
-            TypedCompKind::RefSet(cell, value) => {
-                TypedCompKind::RefSet(self.value(cell)?, self.value(value)?)
+            TypedCompKind::RefNew(value) => {
+                TypedCompKind::RefNew(stk.descend(|stk| self.value_step(stk, value)).await?)
             }
+            TypedCompKind::RefGet(cell) => {
+                TypedCompKind::RefGet(stk.descend(|stk| self.value_step(stk, cell)).await?)
+            }
+            TypedCompKind::RefSet(cell, value) => TypedCompKind::RefSet(
+                stk.descend(|stk| self.value_step(stk, cell)).await?,
+                stk.descend(|stk| self.value_step(stk, value)).await?,
+            ),
             _ => {
                 return self.refuse(&format!(
                     "a direct {} the reified rewrite does not cover",
@@ -1341,8 +1424,8 @@ impl Reifier<'_> {
     /// A value as the machine word the cells carry. Everything crossing a cell
     /// boundary is one word wide, so the bridge is where a value's own type is
     /// traded for the representation proof that it fits.
-    fn word(&mut self, value: &TypedValue) -> Option<TypedValue> {
-        let value = self.value(value)?;
+    async fn word_step(&mut self, stk: &mut Stk, value: &TypedValue) -> Option<TypedValue> {
+        let value = stk.descend(|stk| self.value_step(stk, value)).await?;
         abi::try_word_bridge(value.clone(), abi::word())
             .or_else(|| Some(abi::lowered_repr(value, abi::word())))
     }
@@ -1350,25 +1433,31 @@ impl Reifier<'_> {
     /// A value as a word, read at the type its receiver expects: a thunk
     /// literal answered where a cells thunk is expected is rebuilt as one,
     /// whatever row its own type spells.
-    fn word_at(&mut self, value: &TypedValue, expected: Option<&CoreType>) -> Option<TypedValue> {
+    async fn word_at_step(
+        &mut self,
+        stk: &mut Stk,
+        value: &TypedValue,
+        expected: Option<&CoreType>,
+    ) -> Option<TypedValue> {
         match (expected, &value.kind) {
             (Some(expected), TypedValueKind::Thunk(body))
                 if self.reified_thunk_type(expected).is_some()
                     && self.reified_thunk_type(value.ty()).is_none() =>
             {
                 let declared = TypedValue::new(expected.clone(), value.kind.clone());
-                let rebuilt = self.reified_thunk(&declared, body)?;
+                let rebuilt = self.reified_thunk_step(stk, &declared, body).await?;
                 abi::try_word_bridge(rebuilt.clone(), abi::word())
                     .or_else(|| Some(abi::lowered_repr(rebuilt, abi::word())))
             }
-            _ => self.word(value),
+            _ => self.word_step(stk, value).await,
         }
     }
 
     /// A call into the island answers with a cell already; only its recorded
     /// type catches up.
-    fn member_call(
+    async fn member_call_step(
         &mut self,
+        stk: &mut Stk,
         callee: Sym,
         instantiation: &[CoreInstantiation],
         args: &[TypedValue],
@@ -1392,7 +1481,9 @@ impl Reifier<'_> {
             CompSig::new(abi::eff(answers.clone()), answers.clone()),
             TypedCompKind::Call {
                 callee,
-                args: self.call_args(callee, &instantiation, args)?,
+                args: self
+                    .call_args_step(stk, callee, &instantiation, args)
+                    .await?,
                 instantiation,
             },
         );
@@ -1423,16 +1514,20 @@ impl Reifier<'_> {
     /// An operation's arguments as the single word `EOp` carries: none is a
     /// placeholder, one is itself, and several travel as one tuple the
     /// clause takes apart again.
-    fn packed(&mut self, operation: Sym, args: &[TypedValue]) -> Option<TypedValue> {
+    async fn packed_step(
+        &mut self,
+        stk: &mut Stk,
+        operation: Sym,
+        args: &[TypedValue],
+    ) -> Option<TypedValue> {
         let declared: Vec<CoreType> = self
             .env
             .operation(operation)
             .map_or_default(|sig| sig.params().to_vec());
-        let payloads = args
-            .iter()
-            .enumerate()
-            .map(|(i, arg)| self.payload(arg, declared.get(i)))
-            .collect::<Option<Vec<_>>>()?;
+        let payloads = worklist::collect_some(args.iter().enumerate(), async |(i, arg)| {
+            self.payload_step(stk, arg, declared.get(i)).await
+        })
+        .await?;
         let value = match payloads.as_slice() {
             [] => TypedValue::new(CoreType::Source(Type::Int), TypedValueKind::Int(0)),
             [only] => only.clone(),
@@ -1453,14 +1548,19 @@ impl Reifier<'_> {
     /// its own type spells: a literal is rebuilt, a thunk the site holds by
     /// name is forced inside a literal that is. Either comes back at its own
     /// type; the word carries only the representation.
-    fn payload(&mut self, value: &TypedValue, declared: Option<&CoreType>) -> Option<TypedValue> {
+    async fn payload_step(
+        &mut self,
+        stk: &mut Stk,
+        value: &TypedValue,
+        declared: Option<&CoreType>,
+    ) -> Option<TypedValue> {
         let cells = declared.is_some_and(|ty| self.reified_thunk_type(ty).is_some());
         if !cells || self.cells_value(value) || self.reified_thunk_type(value.ty()).is_some() {
-            return self.value(value);
+            return stk.descend(|stk| self.value_step(stk, value)).await;
         }
         match &peel(value).kind {
-            TypedValueKind::Thunk(body) => self.reified_thunk(value, body),
-            _ => self.eta_cells(value).or_else(|| {
+            TypedValueKind::Thunk(body) => self.reified_thunk_step(stk, value, body).await,
+            _ => self.eta_cells_step(stk, value).await.or_else(|| {
                 let why = format!(
                     "`{}` handed to a payload the clause reads as cells and not cells",
                     describe(value)
@@ -1472,7 +1572,7 @@ impl Reifier<'_> {
 
     /// A computation that performs nothing reified, lifted into a cell: run it
     /// for its value, then answer with that value as a pure cell.
-    fn lift(&mut self, direct: TypedComp) -> Option<TypedComp> {
+    async fn lift_step(&mut self, stk: &mut Stk, direct: TypedComp) -> Option<TypedComp> {
         let result = direct.sig().result().clone();
         let binder = TypedBinder::new(self.mint("p"), result);
         let value = TypedValue::new(
@@ -1482,7 +1582,7 @@ impl Reifier<'_> {
                 instantiation: Vec::new(),
             },
         );
-        let pure = abi::epure(self.word(&value)?, self.row.clone());
+        let pure = abi::epure(self.word_step(stk, &value).await?, self.row.clone());
         Some(TypedComp::new(
             self.cells(),
             TypedCompKind::Bind(Box::new(direct), binder, Box::new(pure)),
@@ -1495,16 +1595,30 @@ impl Reifier<'_> {
         comp: &TypedComp,
         expected: Option<&CoreType>,
     ) -> Option<TypedComp> {
+        Stack::new()
+            .enter(|stk| self.comp_at_step(stk, comp, expected))
+            .finish()
+    }
+    async fn comp_at_step(
+        &mut self,
+        stk: &mut Stk,
+        comp: &TypedComp,
+        expected: Option<&CoreType>,
+    ) -> Option<TypedComp> {
         self.answer = expected.cloned();
-        self.comp(comp)
+        stk.descend(|stk| self.comp_step(stk, comp)).await
     }
 
     /// Rewrite one computation into the cell that stands for it.
     pub(super) fn comp(&mut self, comp: &TypedComp) -> Option<TypedComp> {
+        Stack::new().enter(|stk| self.comp_step(stk, comp)).finish()
+    }
+    #[allow(clippy::too_many_lines)] // Keep all alternatives of the typed rewrite together.
+    async fn comp_step(&mut self, stk: &mut Stk, comp: &TypedComp) -> Option<TypedComp> {
         let answer = self.answer.take();
         match comp.kind() {
             TypedCompKind::Return(value) => {
-                let word = self.word_at(value, answer.as_ref())?;
+                let word = self.word_at_step(stk, value, answer.as_ref()).await?;
                 Some(abi::epure(word, self.row.clone()))
             }
             TypedCompKind::Bind(head, binder, tail) => {
@@ -1532,18 +1646,22 @@ impl Reifier<'_> {
                             && self.settled_result(*callee, binder.ty())
                 );
                 let tail = if settled {
-                    self.shadow(std::slice::from_ref(binder), |this| {
-                        this.comp_at(tail, answer.as_ref())
-                    })?
+                    self.shadow(std::slice::from_ref(binder), async |this| {
+                        stk.descend(|stk| this.comp_at_step(stk, tail, answer.as_ref()))
+                            .await
+                    })
+                    .await?
                 } else {
                     let carrier = Carrier::word(binder.ty().clone(), reading);
-                    self.with_carrier(binder.name(), carrier, |this| {
-                        this.comp_at(tail, answer.as_ref())
-                    })?
+                    self.with_carrier(binder.name(), carrier, async |this| {
+                        stk.descend(|stk| this.comp_at_step(stk, tail, answer.as_ref()))
+                            .await
+                    })
+                    .await?
                 };
                 let head = match (literal, head.kind()) {
                     (Some((declared, body)), _) => {
-                        let rebuilt = self.reified_thunk(&declared, &body)?;
+                        let rebuilt = self.reified_thunk_step(stk, &declared, &body).await?;
                         let word = abi::try_word_bridge(rebuilt.clone(), abi::word())
                             .unwrap_or_else(|| abi::lowered_repr(rebuilt, abi::word()));
                         abi::epure(word, self.row.clone())
@@ -1555,8 +1673,11 @@ impl Reifier<'_> {
                             instantiation,
                             args,
                         },
-                    ) if settled => self.member_call(*callee, instantiation, args)?,
-                    (None, _) => self.comp(head)?,
+                    ) if settled => {
+                        self.member_call_step(stk, *callee, instantiation, args)
+                            .await?
+                    }
+                    (None, _) => stk.descend(|stk| self.comp_step(stk, head)).await?,
                 };
                 // The bound name crosses as a word, because the queue that
                 // may answer it later carries words and nothing else.
@@ -1608,7 +1729,7 @@ impl Reifier<'_> {
             } if self.reified.contains(operation) => {
                 let id = self.ids.id(*operation)?;
                 let packed = abi::operation_argument(
-                    self.packed(*operation, args)?,
+                    self.packed_step(stk, *operation, args).await?,
                     self.cleanups,
                     &self.row,
                 )?;
@@ -1622,7 +1743,9 @@ impl Reifier<'_> {
             }
             TypedCompKind::Mask(operations, body) => {
                 let row = self.row.clone();
-                let mut inner = self.comp_at(body, answer.as_ref())?;
+                let mut inner = stk
+                    .descend(|stk| self.comp_at_step(stk, body, answer.as_ref()))
+                    .await?;
                 let (masked, threaded): (Vec<_>, Vec<_>) = operations
                     .iter()
                     .copied()
@@ -1661,26 +1784,35 @@ impl Reifier<'_> {
                         TypedCompKind::Bind(Box::new(comp.clone()), raw, Box::new(read)),
                     );
                     self.answer = answer;
-                    return self.comp(&bound);
+                    return stk.descend(|stk| self.comp_step(stk, &bound)).await;
                 }
-                self.member_call(*callee, instantiation, args)
+                self.member_call_step(stk, *callee, instantiation, args)
+                    .await
             }
             TypedCompKind::If(condition, then, otherwise) => Some(TypedComp::new(
                 self.cells(),
                 TypedCompKind::If(
-                    self.value(condition)?,
-                    Box::new(self.comp_at(then, answer.as_ref())?),
-                    Box::new(self.comp_at(otherwise, answer.as_ref())?),
+                    stk.descend(|stk| self.value_step(stk, condition)).await?,
+                    Box::new(
+                        stk.descend(|stk| self.comp_at_step(stk, then, answer.as_ref()))
+                            .await?,
+                    ),
+                    Box::new(
+                        stk.descend(|stk| self.comp_at_step(stk, otherwise, answer.as_ref()))
+                            .await?,
+                    ),
                 ),
             )),
             TypedCompKind::Case(scrutinee, arms) => {
-                let scrutinee = self.value(scrutinee)?;
-                let arms = arms
-                    .iter()
-                    .map(|(pattern, body)| {
-                        Some((pattern.clone(), self.comp_at(body, answer.as_ref())?))
-                    })
-                    .collect::<Option<Vec<_>>>()?;
+                let scrutinee = stk.descend(|stk| self.value_step(stk, scrutinee)).await?;
+                let arms = worklist::collect_some(arms.iter(), async |(pattern, body)| {
+                    Some((
+                        pattern.clone(),
+                        stk.descend(|stk| self.comp_at_step(stk, body, answer.as_ref()))
+                            .await?,
+                    ))
+                })
+                .await?;
                 Some(TypedComp::new(
                     self.cells(),
                     TypedCompKind::Case(scrutinee, arms),
@@ -1691,10 +1823,12 @@ impl Reifier<'_> {
                 ..
             } => {
                 let (interior, fin) = cleanup::split_bracket(comp)?;
-                let inner = self.comp_at(&interior, answer.as_ref())?;
+                let inner = stk
+                    .descend(|stk| self.comp_at_step(stk, &interior, answer.as_ref()))
+                    .await?;
                 // Capture the actual representation in scope after lowering,
                 // including words carried across earlier suspensions.
-                let cleanup = self.comp(fin)?;
+                let cleanup = stk.descend(|stk| self.comp_step(stk, fin)).await?;
                 let mut free = free_comp_var_witnesses(&cleanup);
                 free.retain(|name, _| !self.sigs.contains_key(name));
                 let captures = free
@@ -1718,10 +1852,10 @@ impl Reifier<'_> {
                 let (name, minted, passed) = driver(comp, self, true)?;
                 self.drivers.push(minted);
                 let cell = TypedBinder::new(self.mint("r"), self.eff());
-                let mut args = passed
-                    .iter()
-                    .map(|local| self.value(local))
-                    .collect::<Option<Vec<_>>>()?;
+                let mut args = worklist::collect_some(passed.iter(), async |local| {
+                    stk.descend(|stk| self.value_step(stk, local)).await
+                })
+                .await?;
                 args.push(var(cell.name(), cell.ty().clone()));
                 let driven = TypedComp::new(
                     self.cells(),
@@ -1731,7 +1865,7 @@ impl Reifier<'_> {
                         args,
                     },
                 );
-                let body = self.comp(body)?;
+                let body = stk.descend(|stk| self.comp_step(stk, body)).await?;
                 Some(TypedComp::new(
                     driven.sig().clone(),
                     TypedCompKind::Bind(Box::new(body), cell, Box::new(driven)),
@@ -1747,8 +1881,8 @@ impl Reifier<'_> {
             } if (self.reifying_row(comp.sig().effects()) && !self.applies_direct(callee))
                 || self.applies_carrier(callee) =>
             {
-                let callee = self.callee(callee)?;
-                let args = self.app_args(&callee, args)?;
+                let callee = self.callee_step(stk, callee).await?;
+                let args = self.app_args_step(stk, &callee, args).await?;
                 Some(TypedComp::new(
                     self.cells(),
                     TypedCompKind::App {
@@ -1765,23 +1899,23 @@ impl Reifier<'_> {
                 let Some(retyped) = self.forced_thunk_type(thunk) else {
                     return self.refuse("a force of a thunk that performs nothing reified");
                 };
-                let thunk = self.value(thunk)?;
+                let thunk = stk.descend(|stk| self.value_step(stk, thunk)).await?;
                 let thunk = self.bridge(thunk, retyped)?;
                 Some(TypedComp::new(self.cells(), TypedCompKind::Force(thunk)))
             }
             // A call to a function off the island performs nothing reified,
             // whatever row its site was instantiated at: it is direct code.
             TypedCompKind::Call { callee, .. } if !self.members.contains(callee) => {
-                let direct = self.direct(comp)?;
-                self.lift(direct)
+                let direct = stk.descend(|stk| self.direct_step(stk, comp)).await?;
+                self.lift_step(stk, direct).await
             }
             // Anything that performs no reified operation is direct code as far
             // as the cells are concerned, whatever else it performs, and lifts.
             // A shape that does perform one and is not covered yet declines
             // with its own name so the gap is legible rather than silent.
             _ if !self.reifies(comp.sig().effects()) => {
-                let direct = self.direct(comp)?;
-                self.lift(direct)
+                let direct = stk.descend(|stk| self.direct_step(stk, comp)).await?;
+                self.lift_step(stk, direct).await
             }
             TypedCompKind::Call { callee, .. } => self.refuse(&format!(
                 "a call to `{}` the reified rewrite does not cover",
@@ -1811,31 +1945,40 @@ pub(super) fn producer_signature(
     )
 }
 
-/// A handled computation retyped to the cell its island call answers with:
-/// the binds ahead of the call keep their heads and every signature down the
-/// spine reads `Eff`. Only a call to a member answers with a cell; a driver
+/// Retype a handled computation to the cell its island call answers with.
+/// Only direct bind heads may stay ahead of it. Earlier operations must
+/// reach the same handler via ebind, even when the last call also performs.
+/// Every signature down the spine reads `Eff`. Only a call to a member answers with a cell; a driver
 /// or a host answers with the value it drove to.
 fn cells_tail(
     body: &TypedComp,
     row: &EffRow,
     ambient: &EffRow,
-    members: &BTreeSet<Sym>,
+    reifier: &Reifier<'_>,
 ) -> Option<TypedComp> {
     let signature = CompSig::new(abi::eff(row.clone()), ambient.clone());
-    match body.kind() {
-        TypedCompKind::Bind(head, binder, tail) => Some(TypedComp::new(
-            signature,
-            TypedCompKind::Bind(
-                head.clone(),
-                binder.clone(),
-                Box::new(cells_tail(tail, row, ambient, members)?),
-            ),
-        )),
-        TypedCompKind::Call { callee, .. } if members.contains(callee) => {
-            Some(TypedComp::new(signature, body.kind().clone()))
+    let mut last = body;
+    let mut heads = Vec::new();
+    while let TypedCompKind::Bind(head, binder, tail) = last.kind() {
+        if reifier.reifying_row(head.sig().effects()) {
+            return None;
         }
-        _ => None,
+        heads.push((head, binder));
+        last = tail;
     }
+    let TypedCompKind::Call { callee, .. } = last.kind() else {
+        return None;
+    };
+    if !reifier.members.contains(callee) {
+        return None;
+    }
+    let call = TypedComp::new(signature.clone(), last.kind().clone());
+    Some(heads.into_iter().rev().fold(call, |tail, (head, binder)| {
+        TypedComp::new(
+            signature.clone(),
+            TypedCompKind::Bind(head.clone(), binder.clone(), Box::new(tail)),
+        )
+    }))
 }
 
 /// The driver a reifying handle site becomes.
@@ -1878,7 +2021,9 @@ fn clause_body(
             let open = std::mem::replace(&mut this.open, true);
             let rebuilt = this.direct(arm.body());
             this.open = open;
-            rebuilt
+            // The clause is hoisted out of the enclosing function before
+            // its direct calls are settled. Read their pure answers here.
+            Some(Runners { reifier: this }.comp(&rebuilt?, &()))
         }
     })
 }
@@ -2223,19 +2368,20 @@ fn row_vars(ty: &CoreType, out: &mut BTreeSet<Sym>) {
             out.insert(*v);
         }
     };
-    match ty {
-        CoreType::Thunk(sig) => {
-            tail(sig.effects(), out);
-            row_vars(sig.result(), out);
-        }
-        CoreType::Function(fun) => {
-            for param in fun.params() {
-                row_vars(param, out);
+    let mut pending = vec![ty];
+    while let Some(ty) = pending.pop() {
+        match ty {
+            CoreType::Thunk(sig) => {
+                tail(sig.effects(), out);
+                pending.push(sig.result());
             }
-            tail(fun.body().effects(), out);
-            row_vars(fun.body().result(), out);
+            CoreType::Function(fun) => {
+                pending.extend(fun.params());
+                tail(fun.body().effects(), out);
+                pending.push(fun.body().result());
+            }
+            _ => {}
         }
-        _ => {}
     }
 }
 
@@ -2536,14 +2682,14 @@ struct Runners<'a, 'b> {
 impl Rewrite for Runners<'_, '_> {
     type Ctx = ();
 
-    fn comp(&mut self, comp: &TypedComp, cx: &Self::Ctx) -> TypedComp {
+    async fn comp_step(&mut self, stk: &mut Stk, comp: &TypedComp, cx: &Self::Ctx) -> TypedComp {
         let TypedCompKind::Call { callee, .. } = comp.kind() else {
-            return self.descend_comp(comp, cx);
+            return self.descend_comp_step(stk, comp, cx).await;
         };
         if !self.reifier.members.contains(callee)
             || abi::answers_with_effect_cell(comp.sig().result())
         {
-            return self.descend_comp(comp, cx);
+            return self.descend_comp_step(stk, comp, cx).await;
         }
         let island = self.reifier.island.clone();
         let call = TypedComp::new(
@@ -2573,19 +2719,27 @@ impl Rewrite for Sites<'_, '_> {
 
     /// A thunk built outside the island that performs something reified is
     /// rebuilt to answer with cells: whoever applies it does so inside.
-    fn value(&mut self, value: &TypedValue, cx: &Self::Ctx) -> TypedValue {
+    async fn value_step(
+        &mut self,
+        stk: &mut Stk,
+        value: &TypedValue,
+        cx: &Self::Ctx,
+    ) -> TypedValue {
         if matches!(value.kind, TypedValueKind::Thunk(_))
             && self.reifier.reified_thunk_type(value.ty()).is_some()
         {
             return self.reifier.value(value).unwrap_or_else(|| value.clone());
         }
-        let mut rebuilt = self.descend_value(value, cx);
+        let mut rebuilt = self.descend_value_step(stk, value, cx).await;
         // Failure is retained by the reifier and checked after the walk.
-        let _ = self.reifier.adapt_stored_callbacks(value, &mut rebuilt);
+        let _ = self
+            .reifier
+            .adapt_stored_callbacks_step(stk, value, &mut rebuilt)
+            .await;
         rebuilt
     }
 
-    fn comp(&mut self, comp: &TypedComp, cx: &Self::Ctx) -> TypedComp {
+    async fn comp_step(&mut self, stk: &mut Stk, comp: &TypedComp, cx: &Self::Ctx) -> TypedComp {
         // A literal thunk handed to a position the callee forces as cells is
         // rebuilt here, whatever its own row says.
         if let TypedCompKind::Call {
@@ -2596,20 +2750,21 @@ impl Rewrite for Sites<'_, '_> {
         {
             let instantiation = self.reifier.site_instantiation(*callee, instantiation);
             let wanted = self.reifier.wanted(*callee, &instantiation);
-            let args = args
-                .iter()
-                .enumerate()
-                .map(|(i, arg)| {
-                    if !self.reifier.carries(*callee, i) {
-                        return self.value(arg, cx);
-                    }
-                    let existing = self.reifier.cells_value(arg).then(|| self.value(arg, cx));
-                    let want = wanted.as_ref().and_then(|params| params.get(i));
-                    self.reifier
-                        .cells_argument(*callee, arg, existing, want)
-                        .unwrap_or_else(|| arg.clone())
-                })
-                .collect();
+            let args = worklist::map(args.iter().enumerate(), async |(i, arg)| {
+                if !self.reifier.carries(*callee, i) {
+                    return self.value_child(stk, arg, cx).await;
+                }
+                let existing = if self.reifier.cells_value(arg) {
+                    Some(self.value_child(stk, arg, cx).await)
+                } else {
+                    None
+                };
+                let want = wanted.as_ref().and_then(|params| params.get(i));
+                self.reifier
+                    .cells_argument(*callee, arg, existing, want)
+                    .unwrap_or_else(|| arg.clone())
+            })
+            .await;
             let call = TypedComp::new(
                 comp.sig().clone(),
                 TypedCompKind::Call {
@@ -2638,7 +2793,7 @@ impl Rewrite for Sites<'_, '_> {
                         .reifier
                         .names
                         .insert(binder.name(), Carrier::own(Reading::Cells));
-                    let tail = self.comp(tail, cx);
+                    let tail = self.comp_child(stk, tail, cx).await;
                     match old {
                         Some(carrier) => self.reifier.names.insert(binder.name(), carrier),
                         None => self.reifier.names.remove(&binder.name()),
@@ -2651,14 +2806,14 @@ impl Rewrite for Sites<'_, '_> {
             }
         }
         let TypedCompKind::Handle { body, ops, .. } = comp.kind() else {
-            return self.descend_comp(comp, cx);
+            return self.descend_comp_step(stk, comp, cx).await;
         };
         if !ops
             .arms()
             .iter()
             .any(|arm| self.reifier.reified.contains(&arm.name()))
         {
-            return self.descend_comp(comp, cx);
+            return self.descend_comp_step(stk, comp, cx).await;
         }
         let island = self.reifier.island.clone();
         let ambient = self.reifier.ambient.clone();
@@ -2669,29 +2824,29 @@ impl Rewrite for Sites<'_, '_> {
         // row joined with what the body performs directly: the island's
         // cells are read at that row, and the driver runs at it.
         let minted = self.generated.len();
-        let rebuilt = self.comp(body, cx);
-        let (row, head) =
-            if let Some(head) = cells_tail(&rebuilt, &island, &ambient, self.reifier.members) {
-                (island, head)
-            } else {
-                self.generated.truncate(minted);
-                let performed =
-                    residual_row(body.sig().effects(), self.reifier.fused, self.reifier.env);
-                let named = island.labels();
-                let added = performed
-                    .labels()
-                    .into_iter()
-                    .filter(|label| !named.iter().any(|mine| mine.name == label.name));
-                let site =
-                    EffRow::canonical(named.iter().copied().chain(added).cloned(), EffRow::Empty);
-                let saved = std::mem::replace(&mut self.reifier.row, site.clone());
-                let head = self.reifier.comp(body);
-                self.reifier.row = saved;
-                let Some(head) = head else {
-                    return comp.clone();
-                };
-                (site, head)
+        let rebuilt = self.comp_child(stk, body, cx).await;
+        let (row, head) = if let Some(head) = cells_tail(&rebuilt, &island, &ambient, self.reifier)
+        {
+            (island, head)
+        } else {
+            self.generated.truncate(minted);
+            let performed =
+                residual_row(body.sig().effects(), self.reifier.fused, self.reifier.env);
+            let named = island.labels();
+            let added = performed
+                .labels()
+                .into_iter()
+                .filter(|label| !named.iter().any(|mine| mine.name == label.name));
+            let site =
+                EffRow::canonical(named.iter().copied().chain(added).cloned(), EffRow::Empty);
+            let saved = std::mem::replace(&mut self.reifier.row, site.clone());
+            let head = self.reifier.comp(body);
+            self.reifier.row = saved;
+            let Some(head) = head else {
+                return comp.clone();
             };
+            (site, head)
+        };
         let saved = std::mem::replace(&mut self.reifier.row, row.clone());
         let minted = driver(comp, self.reifier, false);
         self.reifier.row = saved;
@@ -2755,21 +2910,33 @@ pub(super) fn close_thunk_row(ty: &CoreType, keep: Option<Sym>) -> CoreType {
 /// A thunk type with the reified labels gone from its rows: what a thunk
 /// still performs once its reified operations answer with cells.
 pub(super) fn residual_type(ty: &CoreType, reified: &BTreeSet<Sym>, env: &VerifyEnv) -> CoreType {
-    match ty {
-        CoreType::Thunk(sig) => CoreType::Thunk(Box::new(CompSig::new(
-            residual_type(sig.result(), reified, env),
-            residual_row(sig.effects(), reified, env),
-        ))),
-        CoreType::Function(fun) => CoreType::Function(Box::new(CoreFnSig::new(
-            fun.quantifiers().to_vec(),
-            fun.params().to_vec(),
-            CompSig::new(
-                residual_type(fun.body().result(), reified, env),
-                residual_row(fun.body().effects(), reified, env),
-            ),
-        ))),
-        other => other.clone(),
+    // Only what each signature answers with is rewritten, so the type is
+    // walked down that one spine and rebuilt back up it.
+    let mut answer = ty;
+    let mut spine = Vec::new();
+    loop {
+        let (sig, function) = match answer {
+            CoreType::Thunk(sig) => (&**sig, None),
+            CoreType::Function(fun) => (fun.body(), Some(&**fun)),
+            _ => break,
+        };
+        spine.push((sig, function));
+        answer = sig.result();
     }
+    spine
+        .into_iter()
+        .rev()
+        .fold(answer.clone(), |result, (sig, function)| {
+            let sig = CompSig::new(result, residual_row(sig.effects(), reified, env));
+            match function {
+                Some(fun) => CoreType::Function(Box::new(CoreFnSig::new(
+                    fun.quantifiers().to_vec(),
+                    fun.params().to_vec(),
+                    sig,
+                ))),
+                None => CoreType::Thunk(Box::new(sig)),
+            }
+        })
 }
 
 /// A call's instantiation with the reified labels gone from its rows.
@@ -2813,19 +2980,11 @@ fn phantom_rows_apart(have: &CoreType, want: &CoreType) -> bool {
 }
 
 fn map_rows_ty(ty: &CoreType, map: &impl Fn(&EffRow) -> EffRow) -> CoreType {
-    match ty {
-        CoreType::Source(source) => CoreType::Source(source.map_rows(map)),
-        CoreType::Thunk(sig) => CoreType::Thunk(Box::new(map_rows_sig(sig, map))),
-        CoreType::Function(fun) => CoreType::Function(Box::new(map_rows_fun(fun, map))),
-        CoreType::Ref(inner) => CoreType::Ref(Box::new(map_rows_ty(inner, map))),
-        CoreType::ReuseToken(inner) => CoreType::ReuseToken(Box::new(map_rows_ty(inner, map))),
-        CoreType::Lowered(lowered) => CoreType::Lowered(match lowered {
-            LoweredType::Word => LoweredType::Word,
-            LoweredType::Eff(row) => LoweredType::Eff(map(row)),
-            LoweredType::Queue(row) => LoweredType::Queue(map(row)),
-            LoweredType::QueueView(row) => LoweredType::QueueView(map(row)),
-        }),
-    }
+    map_rows_flat(ty, map).unwrap_or_else(|| {
+        Stack::new()
+            .enter(|stk| map_rows_ty_step(stk, ty, map))
+            .finish()
+    })
 }
 
 fn map_rows_sig(sig: &CompSig, map: &impl Fn(&EffRow) -> EffRow) -> CompSig {
@@ -2833,10 +2992,77 @@ fn map_rows_sig(sig: &CompSig, map: &impl Fn(&EffRow) -> EffRow) -> CompSig {
 }
 
 fn map_rows_fun(fun: &CoreFnSig, map: &impl Fn(&EffRow) -> EffRow) -> CoreFnSig {
+    Stack::new()
+        .enter(|stk| map_rows_fun_step(stk, fun, map))
+        .finish()
+}
+
+/// A type with no component Core types, mapped in place.
+fn map_rows_flat(ty: &CoreType, map: &impl Fn(&EffRow) -> EffRow) -> Option<CoreType> {
+    match ty {
+        CoreType::Source(source) => Some(CoreType::Source(source.map_rows(map))),
+        CoreType::Lowered(lowered) => Some(CoreType::Lowered(match lowered {
+            LoweredType::Word => LoweredType::Word,
+            LoweredType::Eff(row) => LoweredType::Eff(map(row)),
+            LoweredType::Queue(row) => LoweredType::Queue(map(row)),
+            LoweredType::QueueView(row) => LoweredType::QueueView(map(row)),
+        })),
+        CoreType::Thunk(_) | CoreType::Function(_) | CoreType::Ref(_) | CoreType::ReuseToken(_) => {
+            None
+        }
+    }
+}
+
+async fn map_rows_ty_step<M: Fn(&EffRow) -> EffRow>(
+    stk: &mut Stk,
+    ty: &CoreType,
+    map: &M,
+) -> CoreType {
+    if let Some(flat) = map_rows_flat(ty, map) {
+        return flat;
+    }
+    stk.descend(|stk| async move {
+        match ty {
+            CoreType::Thunk(sig) => {
+                CoreType::Thunk(Box::new(map_rows_sig_step(stk, sig, map).await))
+            }
+            CoreType::Function(fun) => {
+                CoreType::Function(Box::new(map_rows_fun_step(stk, fun, map).await))
+            }
+            CoreType::Ref(inner) => {
+                CoreType::Ref(Box::new(map_rows_ty_step(stk, inner, map).await))
+            }
+            CoreType::ReuseToken(inner) => {
+                CoreType::ReuseToken(Box::new(map_rows_ty_step(stk, inner, map).await))
+            }
+            CoreType::Source(_) | CoreType::Lowered(_) => ty.clone(),
+        }
+    })
+    .await
+}
+
+async fn map_rows_sig_step<M: Fn(&EffRow) -> EffRow>(
+    stk: &mut Stk,
+    sig: &CompSig,
+    map: &M,
+) -> CompSig {
+    let result = map_rows_ty_step(stk, sig.result(), map).await;
+    CompSig::new(result, map(sig.effects()))
+}
+
+async fn map_rows_fun_step<M: Fn(&EffRow) -> EffRow>(
+    stk: &mut Stk,
+    fun: &CoreFnSig,
+    map: &M,
+) -> CoreFnSig {
+    let mut params = Vec::with_capacity(fun.params().len());
+    for ty in fun.params() {
+        params.push(map_rows_ty_step(stk, ty, map).await);
+    }
     CoreFnSig::new(
         fun.quantifiers().to_vec(),
-        fun.params().iter().map(|ty| map_rows_ty(ty, map)).collect(),
-        map_rows_sig(fun.body(), map),
+        params,
+        map_rows_sig_step(stk, fun.body(), map).await,
     )
 }
 
@@ -2850,22 +3076,8 @@ struct Worded<'a> {
 
 impl Worded<'_> {
     fn ty(&mut self, ty: &CoreType) -> CoreType {
-        match ty {
-            CoreType::Source(Type::Var(v)) if self.generic.contains(v) => abi::word(),
-            CoreType::Source(source) => {
-                let mut mentioned = BTreeSet::new();
-                source.free_ty_vars(&mut mentioned);
-                if !mentioned.is_disjoint(self.generic) {
-                    self.nested = true;
-                }
-                ty.clone()
-            }
-            CoreType::Thunk(sig) => CoreType::Thunk(Box::new(self.sig(sig))),
-            CoreType::Function(fun) => CoreType::Function(Box::new(self.fun(fun))),
-            CoreType::Ref(inner) => CoreType::Ref(Box::new(self.ty(inner))),
-            CoreType::ReuseToken(inner) => CoreType::ReuseToken(Box::new(self.ty(inner))),
-            CoreType::Lowered(_) => ty.clone(),
-        }
+        self.flat(ty)
+            .unwrap_or_else(|| Stack::new().enter(|stk| self.ty_step(stk, ty)).finish())
     }
 
     fn sig(&mut self, sig: &CompSig) -> CompSig {
@@ -2873,10 +3085,62 @@ impl Worded<'_> {
     }
 
     fn fun(&mut self, fun: &CoreFnSig) -> CoreFnSig {
+        Stack::new().enter(|stk| self.fun_step(stk, fun)).finish()
+    }
+
+    /// A type with no component Core types, read in place.
+    fn flat(&mut self, ty: &CoreType) -> Option<CoreType> {
+        match ty {
+            CoreType::Source(Type::Var(v)) if self.generic.contains(v) => Some(abi::word()),
+            CoreType::Source(source) => {
+                let mut mentioned = BTreeSet::new();
+                source.free_ty_vars(&mut mentioned);
+                if !mentioned.is_disjoint(self.generic) {
+                    self.nested = true;
+                }
+                Some(ty.clone())
+            }
+            CoreType::Lowered(_) => Some(ty.clone()),
+            CoreType::Thunk(_)
+            | CoreType::Function(_)
+            | CoreType::Ref(_)
+            | CoreType::ReuseToken(_) => None,
+        }
+    }
+
+    async fn ty_step(&mut self, stk: &mut Stk, ty: &CoreType) -> CoreType {
+        if let Some(flat) = self.flat(ty) {
+            return flat;
+        }
+        stk.descend(|stk| async move {
+            match ty {
+                CoreType::Thunk(sig) => CoreType::Thunk(Box::new(self.sig_step(stk, sig).await)),
+                CoreType::Function(fun) => {
+                    CoreType::Function(Box::new(self.fun_step(stk, fun).await))
+                }
+                CoreType::Ref(inner) => CoreType::Ref(Box::new(self.ty_step(stk, inner).await)),
+                CoreType::ReuseToken(inner) => {
+                    CoreType::ReuseToken(Box::new(self.ty_step(stk, inner).await))
+                }
+                CoreType::Source(_) | CoreType::Lowered(_) => ty.clone(),
+            }
+        })
+        .await
+    }
+
+    async fn sig_step(&mut self, stk: &mut Stk, sig: &CompSig) -> CompSig {
+        CompSig::new(self.ty_step(stk, sig.result()).await, sig.effects().clone())
+    }
+
+    async fn fun_step(&mut self, stk: &mut Stk, fun: &CoreFnSig) -> CoreFnSig {
+        let mut params = Vec::with_capacity(fun.params().len());
+        for ty in fun.params() {
+            params.push(self.ty_step(stk, ty).await);
+        }
         CoreFnSig::new(
             fun.quantifiers().to_vec(),
-            fun.params().iter().map(|ty| self.ty(ty)).collect(),
-            self.sig(fun.body()),
+            params,
+            self.sig_step(stk, fun.body()).await,
         )
     }
 }
@@ -2890,8 +3154,13 @@ impl Rewrite for Worded<'_> {
 
     /// A bridge from a generic variable to the word is no bridge once the
     /// variable reads as the word itself.
-    fn value(&mut self, value: &TypedValue, cx: &Self::Ctx) -> TypedValue {
-        let worded = self.descend_value(value, cx);
+    async fn value_step(
+        &mut self,
+        stk: &mut Stk,
+        value: &TypedValue,
+        cx: &Self::Ctx,
+    ) -> TypedValue {
+        let worded = self.descend_value_step(stk, value, cx).await;
         if let TypedValueKind::LoweredRepr { value: inner, .. } = &worded.kind {
             if inner.ty() == worded.ty() {
                 return (**inner).clone();
@@ -3015,9 +3284,14 @@ impl Resign<'_> {
     /// rebinds such a binder at the type the rest of the program reads it
     /// at, across the word bridge every cell boundary crosses: what the
     /// field holds is cells already, built where the labels were struck.
-    fn arm(&mut self, pattern: &TypedPattern, body: &TypedComp) -> (TypedPattern, TypedComp) {
+    async fn arm(
+        &mut self,
+        stk: &mut Stk,
+        pattern: &TypedPattern,
+        body: &TypedComp,
+    ) -> (TypedPattern, TypedComp) {
         let mut pattern = self.pattern(pattern, &());
-        let mut body = self.comp(body, &());
+        let mut body = self.comp_child(stk, body, &()).await;
         let TypedPattern::Ctor { fields, .. } = &mut pattern else {
             return (pattern, body);
         };
@@ -3127,19 +3401,19 @@ impl Rewrite for Resign<'_> {
         }
     }
 
-    fn comp(&mut self, comp: &TypedComp, cx: &Self::Ctx) -> TypedComp {
+    async fn comp_step(&mut self, stk: &mut Stk, comp: &TypedComp, cx: &Self::Ctx) -> TypedComp {
         if let TypedCompKind::Case(scrutinee, arms) = comp.kind() {
-            let scrutinee = self.value(scrutinee, cx);
-            let arms = arms
-                .iter()
-                .map(|(pattern, body)| self.arm(pattern, body))
-                .collect();
+            let scrutinee = self.value_child(stk, scrutinee, cx).await;
+            let arms = worklist::map(arms.iter(), async |(pattern, body)| {
+                self.arm(stk, pattern, body).await
+            })
+            .await;
             return TypedComp::new(
                 self.comp_sig(comp.sig(), cx),
                 TypedCompKind::Case(scrutinee, arms),
             );
         }
-        let rebuilt = self.descend_comp(comp, cx);
+        let rebuilt = self.descend_comp_step(stk, comp, cx).await;
         let TypedCompKind::Call {
             callee,
             instantiation,

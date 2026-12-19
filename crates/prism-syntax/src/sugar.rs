@@ -231,17 +231,17 @@ pub struct DeclClaims {
 // other row (reserved facts, or a claim mixed with a non-claim) stays in the
 // `Ty` so the checker rejects it with its own diagnostic at its own span.
 #[must_use]
-pub fn lift_decl_claims(ret: Option<Ty>) -> (Option<Ty>, DeclClaims) {
-    match ret {
+pub fn lift_decl_claims(mut ret: Option<Ty>) -> (Option<Ty>, DeclClaims) {
+    match &mut ret {
         Some(Ty::Coeffect(inner, row)) if row.is_decl_claims_only() => {
             let claims = DeclClaims {
                 no_alloc: row.facts().contains(&CoeffectFact::Noalloc),
                 bounded_stack: row.facts().contains(&CoeffectFact::BoundedStack),
                 linear: row.facts().contains(&CoeffectFact::Linear),
             };
-            (Some(*inner), claims)
+            (Some(std::mem::replace(inner.as_mut(), Ty::Unit)), claims)
         }
-        other => (other, DeclClaims::default()),
+        _ => (ret, DeclClaims::default()),
     }
 }
 
@@ -330,7 +330,7 @@ pub fn dot_call(recv: S<Expr>, name: String, args: Vec<S<Expr>>, l: usize, r: us
 #[must_use]
 pub fn with_stmt(
     binder: Option<String>,
-    call: S<Expr>,
+    mut call: S<Expr>,
     rest: S<Expr>,
     l: usize,
     r: usize,
@@ -350,20 +350,11 @@ pub fn with_stmt(
         node: Expr::Lam(params, Box::new(rest)),
         span: Span::empty(l),
     };
-    let node = match call.node {
-        Expr::Call(f, mut args) => {
-            args.push(lam);
-            Expr::Call(f, args)
-        }
-        other => Expr::Call(
-            Box::new(Spanned {
-                id: NodeId::DUMMY,
-                synth: false,
-                node: other,
-                span: call.span,
-            }),
-            vec![lam],
-        ),
+    let node = if let Expr::Call(_, args) = &mut call.node {
+        args.push(lam);
+        call.node
+    } else {
+        Expr::Call(Box::new(sp(call.node, call.span)), vec![lam])
     };
     Spanned {
         id: NodeId::DUMMY,
@@ -373,29 +364,39 @@ pub fn with_stmt(
     }
 }
 
-#[derive(Debug)]
-pub enum IfTail {
-    End,
-    Rest(S<Expr>),
-    Elif(S<Expr>, S<Expr>, Box<Self>),
+// What follows the first branch of an open `if`: the `elif` arms, held last to
+// first because the grammar reduces the innermost one first, and the statements
+// after the chain.
+#[derive(Debug, Default)]
+pub struct IfTail {
+    elifs: Vec<(S<Expr>, S<Expr>)>,
+    rest: Option<S<Expr>>,
+}
+
+impl IfTail {
+    #[must_use]
+    pub const fn rest(rest: S<Expr>) -> Self {
+        Self {
+            elifs: Vec::new(),
+            rest: Some(rest),
+        }
+    }
+
+    // Put one `elif` arm ahead of the arms already gathered.
+    #[must_use]
+    pub fn elif(mut self, cond: S<Expr>, then: S<Expr>) -> Self {
+        self.elifs.push((cond, then));
+        self
+    }
 }
 
 // `if`/`elif` without a final `else` is a statement: the missing branch is
 // `()` and any following statements run after the whole chain.
 #[must_use]
 pub fn open_if(c: S<Expr>, t: S<Expr>, tail: IfTail, l: usize, r: usize) -> S<Expr> {
+    let IfTail { elifs, rest } = tail;
     let mut arms = vec![(c, t)];
-    let mut cur = tail;
-    let rest = loop {
-        match cur {
-            IfTail::Elif(c2, t2, next) => {
-                arms.push((c2, t2));
-                cur = *next;
-            }
-            IfTail::End => break None,
-            IfTail::Rest(e) => break Some(e),
-        }
-    };
+    arms.extend(elifs.into_iter().rev());
     let end = arms.last().map_or(r, |(_, t)| t.span.end);
     let unit = sp(Expr::Unit, Span::new(end, end));
     let chain = arms.into_iter().rev().fold(unit, |els, (c2, t2)| {
@@ -538,27 +539,35 @@ pub const PATH_ANCHOR_NEEDS_FIELD: &str =
 // `a.b.c` and means the three steps `a`, `b`, `c`. The bracketed read spelling is
 // the same path written another way and flattens to the same steps. Anything else
 // focuses something other than one field chain and is refused here.
-fn path_fields(e: &Expr, out: &mut Vec<String>) -> Result<(), String> {
-    match e {
-        // A qualified head (`Solver.metas.next`) lexes as one dotted token, so
-        // the root may carry several segments; split them here and let
-        // `path_lit` decide whether the first is a type anchor.
-        Expr::Var(root) => out.extend(root.split('.').map(str::to_string)),
-        Expr::FieldAccess(base, f) => {
-            path_fields(&base.node, out)?;
-            out.push(f.clone());
-        }
-        Expr::Sugar(Sugar::ReadPath(base, steps)) => {
-            path_fields(&base.node, out)?;
-            for s in steps {
-                let PathStep::Field(f) = s else {
-                    return Err(PATH_FIELDS_ONLY.to_string());
-                };
-                out.push(f.clone());
+fn path_fields(mut e: &Expr, out: &mut Vec<String>) -> Result<(), String> {
+    // Segments are gathered from the last one back to the root, then reversed.
+    let start = out.len();
+    loop {
+        match e {
+            // A qualified head (`Solver.metas.next`) lexes as one dotted token, so
+            // the root may carry several segments; split them here and let
+            // `path_lit` decide whether the first is a type anchor.
+            Expr::Var(root) => {
+                out.extend(root.split('.').rev().map(str::to_string));
+                break;
             }
+            Expr::FieldAccess(base, f) => {
+                out.push(f.clone());
+                e = &base.node;
+            }
+            Expr::Sugar(Sugar::ReadPath(base, steps)) => {
+                for s in steps.iter().rev() {
+                    let PathStep::Field(f) = s else {
+                        return Err(PATH_FIELDS_ONLY.to_string());
+                    };
+                    out.push(f.clone());
+                }
+                e = &base.node;
+            }
+            _ => return Err(PATH_FIELDS_ONLY.to_string()),
         }
-        _ => return Err(PATH_FIELDS_ONLY.to_string()),
     }
+    out[start..].reverse();
     Ok(())
 }
 
@@ -671,28 +680,14 @@ pub fn try_mark(e: S<Expr>, l: usize, r: usize) -> S<Expr> {
     sp(Expr::Call(Box::new(f), vec![e]), Span::new(l, r))
 }
 
-pub(super) fn unwrap_try(e: S<Expr>) -> Result<S<Expr>, S<Expr>> {
-    match e.node {
-        // Move the single argument out by value via the slice pattern, so the
-        // marker's one argument is bound directly with no fallible `pop`.
-        Expr::Call(f, args) if matches!(&f.node, Expr::Marker(Marker::Try)) => {
-            match <[S<Expr>; 1]>::try_from(args) {
-                Ok([arg]) => Ok(arg),
-                Err(args) => Err(Spanned {
-                    id: NodeId::DUMMY,
-                    synth: e.synth,
-                    node: Expr::Call(f, args),
-                    span: e.span,
-                }),
-            }
+pub(super) fn unwrap_try(mut e: S<Expr>) -> Result<S<Expr>, S<Expr>> {
+    if let Expr::Call(f, args) = &mut e.node {
+        if matches!(f.node, Expr::Marker(Marker::Try)) && args.len() == 1 {
+            return Ok(args.remove(0));
         }
-        node => Err(Spanned {
-            id: NodeId::DUMMY,
-            synth: e.synth,
-            node,
-            span: e.span,
-        }),
     }
+    e.id = NodeId::DUMMY;
+    Err(e)
 }
 
 // `let pat = e?` and bare `e?` statements: the rest of the block becomes the
@@ -768,22 +763,40 @@ pub fn let_stmt(x: String, v: S<Expr>, rest: S<Expr>, l: usize, r: usize) -> S<E
 // path-update steps the brace form takes. Dotted (qualified) and uppercase
 // roots are constructor references, never assignable, so they return `None`.
 fn lvalue_path(e: &Expr) -> Option<(String, Vec<PathStep>)> {
-    match e {
+    match lvalue_root(e) {
         Expr::Var(x) if !x.contains('.') && !x.starts_with(char::is_uppercase) => {
-            Some((x.clone(), Vec::new()))
-        }
-        Expr::FieldAccess(base, f) => {
-            let (root, mut steps) = lvalue_path(&base.node)?;
-            steps.push(PathStep::Field(f.clone()));
-            Some((root, steps))
-        }
-        Expr::Index(base, key) => {
-            let (root, mut steps) = lvalue_path(&base.node)?;
-            steps.push(PathStep::Index((**key).clone()));
-            Some((root, steps))
+            Some((x.clone(), lvalue_steps(e)))
         }
         _ => None,
     }
+}
+
+// The expression a chain of field and index accesses hangs off.
+fn lvalue_root(mut e: &Expr) -> &Expr {
+    while let Expr::FieldAccess(base, _) | Expr::Index(base, _) = e {
+        e = &base.node;
+    }
+    e
+}
+
+// The field and index accesses of `e`, from its root outward.
+fn lvalue_steps(mut e: &Expr) -> Vec<PathStep> {
+    let mut steps = Vec::new();
+    loop {
+        match e {
+            Expr::FieldAccess(base, f) => {
+                steps.push(PathStep::Field(f.clone()));
+                e = &base.node;
+            }
+            Expr::Index(base, key) => {
+                steps.push(PathStep::Index((**key).clone()));
+                e = &base.node;
+            }
+            _ => break,
+        }
+    }
+    steps.reverse();
+    steps
 }
 
 // `x.a[i].b OP rhs`: the statement is the brace update it abbreviates,
@@ -812,21 +825,11 @@ fn has_field_step(steps: &[PathStep]) -> bool {
 // as in `get().metas.next += 1`. The root spells the effect operation actually
 // performed, so nothing implicit is invented.
 fn state_lvalue(e: &Expr) -> Option<Vec<PathStep>> {
-    match e {
+    match lvalue_root(e) {
         Expr::Call(f, args)
             if args.is_empty() && matches!(&f.node, Expr::Var(n) if n == names::STATE_GET) =>
         {
-            Some(Vec::new())
-        }
-        Expr::FieldAccess(base, f) => {
-            let mut steps = state_lvalue(&base.node)?;
-            steps.push(PathStep::Field(f.clone()));
-            Some(steps)
-        }
-        Expr::Index(base, key) => {
-            let mut steps = state_lvalue(&base.node)?;
-            steps.push(PathStep::Index((**key).clone()));
-            Some(steps)
+            Some(lvalue_steps(e))
         }
         _ => None,
     }
@@ -848,6 +851,10 @@ fn state_assign(steps: Vec<PathStep>, op: PathOp, l: usize, r: usize) -> S<Expr>
     call(evar(names::STATE_PUT, span), vec![update], span)
 }
 
+fn take_box(e: &mut Box<S<Expr>>) -> Box<S<Expr>> {
+    std::mem::replace(e, Box::new(sp(Expr::Unit, e.span)))
+}
+
 const ASSIGN_LHS_MSG: &str =
     "the left side of `:=` must be a variable, an index `a[i]`, or a field path rooted at a \
      variable (`x.a[i].b`)";
@@ -862,7 +869,7 @@ const COMPOUND_LHS_MSG: &str =
 /// # Errors
 /// Fails when the left side is none of those shapes.
 pub fn assign_stmt(
-    lhs: S<Expr>,
+    mut lhs: S<Expr>,
     value: S<Expr>,
     l: usize,
     r: usize,
@@ -878,10 +885,17 @@ pub fn assign_stmt(
             return Ok(state_assign(steps, PathOp::Set(value), l, r));
         }
     }
-    match lhs.node {
-        Expr::Var(name) => Ok(sp(Expr::Sugar(Sugar::Assign(name, Box::new(value))), span)),
+    match &mut lhs.node {
+        Expr::Var(name) => Ok(sp(
+            Expr::Sugar(Sugar::Assign(std::mem::take(name), Box::new(value))),
+            span,
+        )),
         Expr::Index(recv, key) => Ok(sp(
-            Expr::Sugar(Sugar::IndexAssign(recv, key, Box::new(value))),
+            Expr::Sugar(Sugar::IndexAssign(
+                take_box(recv),
+                take_box(key),
+                Box::new(value),
+            )),
             span,
         )),
         _ => Err((lhs.span, ASSIGN_LHS_MSG.into())),
@@ -894,7 +908,7 @@ pub fn assign_stmt(
 /// # Errors
 /// Fails when the left side is none of those shapes.
 pub fn compound_stmt(
-    lhs: S<Expr>,
+    mut lhs: S<Expr>,
     op: BinOp,
     value: S<Expr>,
     l: usize,
@@ -933,8 +947,8 @@ pub fn compound_stmt(
             return Ok(state_assign(steps, PathOp::Set(rhs), l, r));
         }
     }
-    match lhs.node {
-        Expr::Var(name) => Ok(compound_assign(name, op, value, l, r)),
+    match &mut lhs.node {
+        Expr::Var(name) => Ok(compound_assign(std::mem::take(name), op, value, l, r)),
         Expr::Index(recv, key) => {
             let read = Spanned {
                 id: NodeId::DUMMY,
@@ -949,7 +963,11 @@ pub fn compound_stmt(
                 span,
             };
             Ok(sp(
-                Expr::Sugar(Sugar::IndexAssign(recv, key, Box::new(rhs))),
+                Expr::Sugar(Sugar::IndexAssign(
+                    take_box(recv),
+                    take_box(key),
+                    Box::new(rhs),
+                )),
                 span,
             ))
         }

@@ -65,6 +65,7 @@ pub type VTy
   | VBool
   | VUnit
   | VString
+  | VNat(Int)
   | VCon(String, List(VTy))
   | VApp(VTy, List(VTy))
   | VTuple(List(VTy))
@@ -148,7 +149,7 @@ pub type Sol
   deriving (Eq, Show)
 
 -- | Run a checking computation against a fresh solver, catching refusals.
-pub fn run_tc(action : () -> a ! {Solve(Sol), TcFail | e}) : Result(a, TcError) ! { | e} =
+pub fn run_tc(action : () -> a ! {Solve(Sol), TcFail | _}) : Result(a, TcError) ! {| _} =
   run_tc_with(merge_sol, action)
 
 -- | `run_tc` with an explicit join policy: the solver strategy is the
@@ -156,8 +157,8 @@ pub fn run_tc(action : () -> a ! {Solve(Sol), TcFail | e}) : Result(a, TcError) 
 -- single rule.
 pub fn run_tc_with(
   combine : (Sol, Sol) -> Sol,
-  action : () -> a ! {Solve(Sol), TcFail | e}
-) : Result(a, TcError) ! { | e} =
+  action : () -> a ! {Solve(Sol), TcFail | _}
+) : Result(a, TcError) ! {| _} =
   handle eval_solve(combine, action) with
     never tc_abort(err) => Err(err)
     return v => Ok(v)
@@ -557,6 +558,11 @@ pub fn unify_v(left : VTy, right : VTy) : Unit ! {Solve(Sol), TcFail} =
     (VMeta(x), t) => solve_ty(x, t)
     (t, VMeta(x)) => solve_ty(x, t)
     (VInt, VInt) => ()
+    (VNat(x), VNat(y)) =>
+      if x == y then
+        ()
+      else
+        mismatch(a, b)
     (VFloat, VFloat) => ()
     (VBool, VBool) => ()
     (VUnit, VUnit) => ()
@@ -915,6 +921,7 @@ fn inst_tys(
 pub fn show_vty(ty : VTy) : String =
   match ty of
     VInt => "Int"
+    VNat(n) => "{n}"
     VFloat => "Float"
     VBool => "Bool"
     VUnit => "Unit"

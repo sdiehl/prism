@@ -335,7 +335,7 @@ fn map_fill(f, bi : FloatBuf, out : FloatBuf, p : Int, n : Int) : FloatBuf =
 -- ```output
 -- 32
 -- ```
-pub fn map_tensor(f, t : Tensor) : Tensor ! {Fail} =
+pub fn map_tensor(f, t : Tensor) : Tensor ! {Fail | _} =
   if is_contig(t) then
     let sh = shape(t)
     contig_tensor(sh, map_fill(f, buf(t), tbuf_new(prod(sh), 0.0), 0, prod(sh)))
@@ -375,7 +375,7 @@ fn zip_fill(
 -- ```output
 -- 10
 -- ```
-pub fn zip_with_tensor(f, a : Tensor, b : Tensor) : Tensor ! {Fail} =
+pub fn zip_with_tensor(f, a : Tensor, b : Tensor) : Tensor ! {Fail | _} =
   let sh = shape(a)
   if sh == shape(b) && is_contig(a) && is_contig(b) then
     contig_tensor(

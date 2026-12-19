@@ -162,6 +162,9 @@ tests/cases/run/class_context.pr	2286	105
 tests/cases/run/class_effects.pr	101	1
 tests/cases/run/class_named.pr	847	18
 tests/cases/run/classes.pr	103	0
+tests/cases/run/cleanup_outer_abort.pr	163	54
+tests/cases/run/cleanup_parameter.pr	85	46
+tests/cases/run/cleanup_parameter_once.pr	24	26
 tests/cases/run/combine_effects.pr	345	125
 tests/cases/run/comp_guard_dispatch.pr	1246	70
 tests/cases/run/comp_guards.pr	3462	117
@@ -328,6 +331,7 @@ tests/cases/run/sequence_with_handler.pr	2481	57
 tests/cases/run/set_ops.pr	16148	217
 tests/cases/run/shadow_prelude.pr	19	0
 tests/cases/run/shadowed_field_binder.pr	369	22
+tests/cases/run/shared_answer.pr	296	3
 tests/cases/run/show.pr	103	0
 tests/cases/run/show_mangle_clash.pr	59	0
 tests/cases/run/simd4_edge.pr	307	45

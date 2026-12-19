@@ -48,9 +48,13 @@ impl<'a, P: TypedCorePhase> Checker<'a, P> {
         });
     }
 
-    pub(super) fn at(&mut self, segment: impl Into<Cow<'static, str>>, f: impl FnOnce(&mut Self)) {
+    pub(super) async fn at(
+        &mut self,
+        segment: impl Into<Cow<'static, str>>,
+        f: impl AsyncFnOnce(&mut Self),
+    ) {
         self.path.push(segment.into());
-        f(self);
+        f(self).await;
         self.path.pop();
     }
 
@@ -72,7 +76,7 @@ impl<'a, P: TypedCorePhase> Checker<'a, P> {
             .push((binder.ty().clone(), self.thunk_depth));
     }
 
-    fn unbind(&mut self, name: Sym) {
+    pub(super) fn unbind(&mut self, name: Sym) {
         if let Some(stack) = self.locals.get_mut(&name) {
             stack.pop();
             if stack.is_empty() {
@@ -98,7 +102,11 @@ impl<'a, P: TypedCorePhase> Checker<'a, P> {
             .is_some_and(|(_, depth)| *depth < self.thunk_depth)
     }
 
-    pub(super) fn scoped_binders(&mut self, binders: &[&TypedBinder], f: impl FnOnce(&mut Self)) {
+    pub(super) async fn scoped_binders(
+        &mut self,
+        binders: &[&TypedBinder],
+        f: impl AsyncFnOnce(&mut Self),
+    ) {
         let mut names = BTreeSet::new();
         for binder in binders {
             if !names.insert(binder.name()) {
@@ -108,7 +116,7 @@ impl<'a, P: TypedCorePhase> Checker<'a, P> {
             }
             self.bind(binder);
         }
-        f(self);
+        f(self).await;
         for binder in binders.iter().rev() {
             self.unbind(binder.name());
         }
@@ -155,10 +163,10 @@ impl<'a, P: TypedCorePhase> Checker<'a, P> {
         Ok(shell.capacity)
     }
 
-    pub(super) fn scoped_quantifiers(
+    pub(super) async fn scoped_quantifiers(
         &mut self,
         quantifiers: &[CoreQuantifier],
-        f: impl FnOnce(&mut Self),
+        f: impl AsyncFnOnce(&mut Self),
     ) {
         let old_types = self.allowed_types.clone();
         let old_rows = self.allowed_rows.clone();
@@ -172,7 +180,7 @@ impl<'a, P: TypedCorePhase> Checker<'a, P> {
                 }
             }
         }
-        f(self);
+        f(self).await;
         self.allowed_types = old_types;
         self.allowed_rows = old_rows;
     }

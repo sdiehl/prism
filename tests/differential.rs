@@ -8,6 +8,8 @@ mod support;
 mod determinism;
 #[path = "opt_equiv/gate.rs"]
 mod gate;
+#[path = "differential/interchange.rs"]
+mod interchange;
 #[path = "differential/lean_fuzz.rs"]
 mod lean_fuzz;
 #[path = "tier_equiv/gate.rs"]

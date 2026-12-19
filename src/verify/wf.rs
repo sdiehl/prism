@@ -1,3 +1,6 @@
+// These continuations borrow the current worker's heap stack and never migrate.
+#![allow(clippy::future_not_send)]
+
 //! The independent well-formedness verifier for internal Logic IR. It proves an
 //! [`Obligation`] is well-sorted: every variable and function reference resolves,
 //! every builtin is applied at its arity and argument sorts, and every assumption
@@ -12,6 +15,7 @@ use crate::verify::registry::LogicBuiltin::{
     Add, And, Eq, Ge, Gt, Implies, Ite, Le, Lt, Neg, Not, Or, Sub,
 };
 use crate::verify::registry::{Arity, LogicBuiltin};
+use prism_common::worklist::{Descend, Stack, Stk};
 
 /// A well-formedness failure. All variants carry [`SMT_LOGIC_WELLFORMED`].
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -108,6 +112,11 @@ pub(crate) fn check_contract(c: &Contract) -> Result<(), WfError> {
 
 /// Infer the sort of a well-formed term, or report the first offending node.
 fn sort_of(env: &Env<'_>, e: &LogicExpr) -> Result<LogicSort, WfError> {
+    Stack::new().enter(|stk| sort_at(stk, env, e)).finish()
+}
+
+// Subterms are sorted through `stk`, so a deep term nests on the heap.
+async fn sort_at(stk: &mut Stk, env: &Env<'_>, e: &LogicExpr) -> Result<LogicSort, WfError> {
     match e {
         LogicExpr::Var(v) => env
             .vars
@@ -116,7 +125,7 @@ fn sort_of(env: &Env<'_>, e: &LogicExpr) -> Result<LogicSort, WfError> {
             .ok_or(WfError::UnknownVar(*v)),
         LogicExpr::Bool(_) => Ok(LogicSort::Bool),
         LogicExpr::Int(_) => Ok(LogicSort::Int),
-        LogicExpr::Builtin(b, args) => builtin_sort(env, *b, args),
+        LogicExpr::Builtin(b, args) => builtin_sort(stk, env, *b, args).await,
         LogicExpr::App(f, args) => {
             let decl = env
                 .funcs
@@ -130,7 +139,7 @@ fn sort_of(env: &Env<'_>, e: &LogicExpr) -> Result<LogicSort, WfError> {
                 });
             }
             for (arg, &want) in args.iter().zip(&decl.params) {
-                expect(env, arg, want, "function argument")?;
+                expect(stk, env, arg, want, "function argument").await?;
             }
             Ok(decl.result)
         }
@@ -138,13 +147,14 @@ fn sort_of(env: &Env<'_>, e: &LogicExpr) -> Result<LogicSort, WfError> {
 }
 
 /// Check `e` has exactly sort `want`.
-fn expect(
+async fn expect(
+    stk: &mut Stk,
     env: &Env<'_>,
     e: &LogicExpr,
     want: LogicSort,
     context: &'static str,
 ) -> Result<(), WfError> {
-    let got = sort_of(env, e)?;
+    let got = stk.descend(|stk| sort_at(stk, env, e)).await?;
     if got == want {
         Ok(())
     } else {
@@ -174,53 +184,58 @@ const fn check_arity(b: LogicBuiltin, n: usize) -> Result<(), WfError> {
 /// The sort rules for the builtin operators. This is the canonical home for
 /// "which arguments must be what sort, and what does the result become"; the
 /// registry owns tags/symbols/arity, this owns sorts.
-fn builtin_sort(env: &Env<'_>, b: LogicBuiltin, args: &[LogicExpr]) -> Result<LogicSort, WfError> {
+async fn builtin_sort(
+    stk: &mut Stk,
+    env: &Env<'_>,
+    b: LogicBuiltin,
+    args: &[LogicExpr],
+) -> Result<LogicSort, WfError> {
     check_arity(b, args.len())?;
     match b {
         Not => {
-            expect(env, &args[0], LogicSort::Bool, "not")?;
+            expect(stk, env, &args[0], LogicSort::Bool, "not").await?;
             Ok(LogicSort::Bool)
         }
         And | Or => {
             for a in args {
-                expect(env, a, LogicSort::Bool, b.symbol())?;
+                expect(stk, env, a, LogicSort::Bool, b.symbol()).await?;
             }
             Ok(LogicSort::Bool)
         }
         Implies => {
-            expect(env, &args[0], LogicSort::Bool, "=>")?;
-            expect(env, &args[1], LogicSort::Bool, "=>")?;
+            expect(stk, env, &args[0], LogicSort::Bool, "=>").await?;
+            expect(stk, env, &args[1], LogicSort::Bool, "=>").await?;
             Ok(LogicSort::Bool)
         }
         Ite => {
-            expect(env, &args[0], LogicSort::Bool, "ite condition")?;
-            let t = sort_of(env, &args[1])?;
-            expect(env, &args[2], t, "ite branches")?;
+            expect(stk, env, &args[0], LogicSort::Bool, "ite condition").await?;
+            let t = stk.descend(|stk| sort_at(stk, env, &args[1])).await?;
+            expect(stk, env, &args[2], t, "ite branches").await?;
             Ok(t)
         }
         Eq => {
-            let l = sort_of(env, &args[0])?;
-            expect(env, &args[1], l, "=")?;
+            let l = stk.descend(|stk| sort_at(stk, env, &args[0])).await?;
+            expect(stk, env, &args[1], l, "=").await?;
             Ok(LogicSort::Bool)
         }
         Lt | Le | Gt | Ge => {
-            expect(env, &args[0], LogicSort::Int, b.symbol())?;
-            expect(env, &args[1], LogicSort::Int, b.symbol())?;
+            expect(stk, env, &args[0], LogicSort::Int, b.symbol()).await?;
+            expect(stk, env, &args[1], LogicSort::Int, b.symbol()).await?;
             Ok(LogicSort::Bool)
         }
         Add => {
             for a in args {
-                expect(env, a, LogicSort::Int, "+")?;
+                expect(stk, env, a, LogicSort::Int, "+").await?;
             }
             Ok(LogicSort::Int)
         }
         Sub => {
-            expect(env, &args[0], LogicSort::Int, "-")?;
-            expect(env, &args[1], LogicSort::Int, "-")?;
+            expect(stk, env, &args[0], LogicSort::Int, "-").await?;
+            expect(stk, env, &args[1], LogicSort::Int, "-").await?;
             Ok(LogicSort::Int)
         }
         Neg => {
-            expect(env, &args[0], LogicSort::Int, "-")?;
+            expect(stk, env, &args[0], LogicSort::Int, "-").await?;
             Ok(LogicSort::Int)
         }
     }

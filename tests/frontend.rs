@@ -153,6 +153,8 @@ mod prelude_capture;
 mod row_laws;
 #[path = "frontend/semantic_patch.rs"]
 mod semantic_patch;
+#[path = "frontend/tc_trace.rs"]
+mod tc_trace;
 #[path = "frontend/totality.rs"]
 mod totality;
 #[path = "frontend/type_query.rs"]

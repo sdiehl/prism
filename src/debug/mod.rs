@@ -48,14 +48,14 @@ pub fn replay_to(core: &Core, frames: &[Obs], n: usize) -> Result<TracedRun, Str
 
 // A short, one-line description of one observation, tag and payload both.
 fn op_desc(o: &Obs) -> String {
-    match o {
+    // A capability observation describes the result it carries, which is never
+    // itself a capability or network observation.
+    let bound = o.bound_result();
+    match bound.as_ref().map_or(o, |(_, result)| result) {
         Obs::Int(n) => format!("read int {n}"),
         Obs::Str(s) => format!("read {s:?}"),
         Obs::Bool(b) => format!("read bool {b}"),
-        Obs::Capability(_) => o.bound_result().map_or_else(
-            || "invalid capability observation".into(),
-            |(_, result)| op_desc(&result),
-        ),
+        Obs::Capability(_) => "invalid capability observation".into(),
         Obs::Net(_) => "network observation".into(),
         Obs::Out => "output".into(),
     }

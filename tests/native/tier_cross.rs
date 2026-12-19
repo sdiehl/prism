@@ -1,19 +1,23 @@
 //! Compare native traces and leaks across distinct lowered programs.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::io::Cursor;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use prism::driver::effect_strategy_on;
+use prism::driver::{effect_strategy_on, observe_lowered_run_on, observe_run_on};
+use prism::error::{Error, TypedCoreEffectLoweringFailure};
+use prism::flags::EffectRoute;
 use prism::{
     build_on, default_roots, BackendOpt, Config, EffectStrategy, ObservationTrace, OptLevel, Root,
 };
 
 use crate::support::{
-    canonical_process_exit, check_native_parity, cleanup_bin, corpus_is_sharded,
-    heavy_corpus_delegated, leak_free, parallel_check, program_stderr, require_cc, sharded_corpus,
-    source, temp_bin, with_gate_cache, CHECK_LEAKS,
+    canonical_process_exit, check_native_parity, cleanup_bin, corpus, corpus_is_sharded,
+    heavy_corpus_delegated, label_of, leak_free, memo_reference, parallel_check, parallel_collect,
+    program_stderr, require_cc, sharded_corpus, source, temp_bin, with_gate_cache, CHECK_LEAKS,
 };
 use prism::{dump_on, DumpPhase};
 
@@ -71,31 +75,71 @@ const MIN_DISTINCT_TIER_PLANS: usize = 2;
 const MIN_MOVED_CORPUS_CASES: usize = 60;
 
 fn grid() -> Vec<(String, Config)> {
-    crate::LEVELS
-        .into_iter()
-        .map(|(name, opt)| (name.to_owned(), crate::configured(opt, true)))
-        .chain([(
-            "no-erasures".to_owned(),
-            crate::configured(OptLevel::O1, false),
-        )])
-        .collect()
+    let mut grid = crate::LEVELS
+        .map(|(label, opt)| (label.to_owned(), crate::configured(opt, true)))
+        .to_vec();
+    grid.push(("no-erasures".into(), crate::configured(OptLevel::O1, false)));
+    let mut cells = crate::configured(OptLevel::O1, false);
+    cells.update_flags(|flags| {
+        flags.effect_route = EffectRoute::Cells;
+        flags.thread_nontail = false;
+    });
+    grid.push(("cells".into(), cells));
+    grid
 }
 
-fn survivors<'g>(
-    full: &str,
-    roots: &[Root],
-    grid: &'g [(String, Config)],
-) -> Vec<(&'g str, &'g Config)> {
-    let mut seen = BTreeSet::new();
-    let mut out = Vec::new();
-    for (label, cfg) in grid {
-        let plan = dump_on(DumpPhase::Lowered, full, roots, cfg)
-            .unwrap_or_else(|error| format!("plan error: {error}"));
-        if seen.insert(plan) {
-            out.push((label.as_str(), cfg));
-        }
+const GOLDEN: &str = "tests/twin_traces.txt";
+const DECLINES: &str = include_str!("../twin_declines.txt");
+
+fn reference(full: &str) -> Result<ObservationTrace, String> {
+    let run = memo_reference(full, false)?;
+    Ok(ObservationTrace::from_process(
+        run.term.as_bytes(),
+        &[],
+        i32::from(run.exit),
+    ))
+}
+
+#[test]
+#[ignore = "regenerate after reviewing corpus or output changes"]
+fn accept_twin_traces() {
+    assert!(!corpus_is_sharded());
+    let (errors, mut rows) = parallel_collect(&corpus(), |case| {
+        let trace = reference(&source(case))?;
+        Ok(format!("{}\t{}\n", label_of(case), trace.digest))
+    });
+    assert!(errors.is_empty(), "{errors:?}");
+    assert!(!rows.is_empty());
+    rows.sort();
+    fs::write(GOLDEN, rows.concat()).unwrap();
+}
+
+type Declines<'a> = BTreeSet<(&'a str, &'a str)>;
+
+fn declines<'a>(
+    text: &'a str,
+    grid: &[(String, Config)],
+    cases: &BTreeMap<&str, &str>,
+) -> Declines<'a> {
+    let mut rows = BTreeSet::new();
+    for line in text
+        .lines()
+        .filter(|l| !l.starts_with('#') && !l.is_empty())
+    {
+        let mut fields = line.splitn(3, '\t');
+        let case = fields.next().unwrap();
+        let tier = fields.next().expect("missing tier");
+        assert!(
+            fields.next().is_some_and(|why| !why.trim().is_empty()),
+            "missing reason for {line}"
+        );
+        assert!(
+            cases.contains_key(case) && grid.iter().any(|(name, _)| name == tier),
+            "stale decline {line}"
+        );
+        assert!(rows.insert((case, tier)), "duplicate decline {line}");
     }
-    out
+    rows
 }
 
 /// Everything a tier run observes: the trace the contract pins plus the leak
@@ -195,19 +239,46 @@ fn check_case(
     roots: &[Root],
     grid: &[(String, Config)],
     exercised: &AtomicUsize,
+    golden: &BTreeMap<&str, &str>,
+    declines: &Declines<'_>,
 ) -> Result<(), String> {
     let full = source(case);
-    let points = survivors(&full, roots, grid);
-    if points.len() < MIN_DISTINCT_TIER_PLANS {
-        // Every grid point lowers this program identically, so the natural
-        // parity oracle already pins the one binary that exists.
-        return Ok(());
+    let name = label_of(case);
+    let expected = reference(&full)?;
+    if golden.get(name.as_str()).copied() != Some(expected.digest.as_str()) {
+        return Err(format!("{name}: interpreter trace changed or missing, review before running accept_twin_traces"));
     }
-    if points.len() >= MIN_DISTINCT_TIER_PLANS {
+    let mut plans = BTreeSet::new();
+    let mut points = Vec::new();
+    for (label, cfg) in grid {
+        let listed = declines.contains(&(name.as_str(), label.as_str()));
+        match dump_on(DumpPhase::Lowered, &full, roots, cfg) {
+            Err(Error::TypedCoreEffectLowering(TypedCoreEffectLoweringFailure::Unsupported {
+                ..
+            })) if listed => continue,
+            Err(err) => return Err(format!("{name} {label}: {err}")),
+            Ok(_) if listed => return Err(format!("stale decline: {name} {label}")),
+            Ok(plan) => {
+                plans.insert(plan);
+            }
+        }
+        points.push((label.as_str(), cfg));
+    }
+    if plans.len() >= MIN_DISTINCT_TIER_PLANS {
         exercised.fetch_add(1, Ordering::Relaxed);
     }
-    with_gate_cache(&full, CROSS_TAG, || {
-        diff_survivors(case, &full, roots, &points)
+    let tag = format!("{CROSS_TAG}:{}:{DECLINES}", expected.digest);
+    with_gate_cache(&full, &tag, || {
+        for (label, cfg) in points {
+            let run = tier_run(case, &full, roots, label, cfg)?;
+            if run.trace != expected || !run.leak_clean {
+                return Err(format!(
+                    "{name} {label}: expected {:?}, got {:?}, {}",
+                    expected.observations, run.trace.observations, run.leak_report
+                ));
+            }
+        }
+        Ok(())
     })
 }
 
@@ -218,10 +289,25 @@ fn tiers_match_each_other_on_the_corpus() {
     }
     require_cc();
     let roots = default_roots(Path::new("."));
-    let grid = grid();
+    let mut grid = grid();
+    let mut selective = crate::configured(OptLevel::O1, true);
+    selective.update_flags(|flags| flags.effect_route = EffectRoute::Selective);
+    grid.push(("selective".into(), selective));
     let cases = sharded_corpus();
     let exercised = AtomicUsize::new(0);
-    let fails = parallel_check(&cases, |case| check_case(case, &roots, &grid, &exercised));
+    let text = fs::read_to_string(GOLDEN).unwrap();
+    let golden: BTreeMap<_, _> = text
+        .lines()
+        .map(|line| line.split_once('\t').unwrap())
+        .collect();
+    assert_eq!(golden.len(), text.lines().count());
+    if !corpus_is_sharded() {
+        assert_eq!(golden.len(), cases.len(), "stale twin traces");
+    }
+    let declines = declines(DECLINES, &grid, &golden);
+    let fails = parallel_check(&cases, |case| {
+        check_case(case, &roots, &grid, &exercised, &golden, &declines)
+    });
     assert!(
         fails.is_empty(),
         "{} of {} cross-tier cases diverged:\n{}",
@@ -316,6 +402,53 @@ fn reified_forwarded_resumptions_run_in_constant_stack() {
             let run = tier_run(&case, &full, &roots, &label, &cfg).unwrap();
             assert_eq!(run.trace, expected, "{label}: wrong observation trace");
             assert!(run.leak_clean, "{label}: {}", run.leak_report);
+        }
+    }
+}
+
+#[test]
+fn handler_exit_and_shared_state_order() {
+    require_cc();
+    let roots = default_roots(Path::new("."));
+    for (name, output) in [
+        ("cleanup_outer_abort", "clause 1\ncleanup 1\n17\n"),
+        ("cleanup_parameter_once", "cleanup\ndiscarded\n"),
+        // Saving a continuation exits the handler. Applying it re-enters.
+        ("cleanup_parameter", "cleanup\napply\ncleanup\n7\n"),
+        ("shared_answer", "3\n10\n10\n"),
+    ] {
+        let case = Path::new("tests/cases/run").join(format!("{name}.pr"));
+        let full = source(&case);
+        let expected = ObservationTrace::from_process(output.as_bytes(), &[], 0);
+        let mut reference = None;
+        for opt in [OptLevel::O0, OptLevel::O1] {
+            for erasures in [false, true] {
+                let cfg = crate::configured(opt, erasures);
+                let label = format!("{name}-{opt:?}-{erasures}");
+                let run = observe_run_on(
+                    &full,
+                    &roots,
+                    &mut Vec::new(),
+                    &mut Cursor::new([]),
+                    &cfg,
+                    vec![],
+                )
+                .unwrap();
+                assert!(run.fault.is_none(), "{label}: {:?}", run.fault);
+                assert_eq!(
+                    run.canonical_trace
+                        .process_projection(run.exit.unwrap_or(0)),
+                    expected,
+                    "{label}"
+                );
+                let trace = reference.get_or_insert_with(|| run.canonical_trace.clone());
+                assert_eq!(&run.canonical_trace, trace, "{label}");
+                let (lowered, _) = observe_lowered_run_on(&full, &roots, &cfg).unwrap();
+                assert_eq!(&lowered, trace, "{label}");
+                let native = tier_run(&case, &full, &roots, &label, &cfg).unwrap();
+                assert!(native.leak_clean, "{label}: {}", native.leak_report);
+                assert_eq!(native.trace, expected, "{label}");
+            }
         }
     }
 }

@@ -1,7 +1,13 @@
+// Unifier steps borrow the current worker's heap stack and never migrate.
+#![allow(clippy::future_not_send)]
 use std::collections::BTreeSet;
+use std::future::Future;
 use std::mem;
+use std::pin::pin;
+use std::task::{Context, Poll, Waker};
 
 use marginalia::Span;
+use prism_common::worklist::{Descend, Stack, Stk};
 
 use super::context::ROW_ESCAPES_SCOPE;
 use super::session::{PendingResidual, RowScope};
@@ -43,22 +49,95 @@ enum Position {
     Exact,
 }
 
+// How many nested unifier goals run on the native stack before the rest of a
+// deep type moves to a heap stack.
+const UNIFY_NATIVE_DEPTH: u32 = 16;
+
+// Where nested goals run: natively with the remaining fuel, or on a heap stack.
+enum Go<'s> {
+    Native(u32),
+    Heap(&'s mut Stk),
+}
+
+#[derive(Clone, Copy)]
+enum Goal<'t> {
+    Sub(Position, &'t Type, &'t Type),
+    // The existential, the type it meets, and whether it is the subtype side.
+    Inst(u32, &'t Type, bool),
+    Equal(&'t Type, &'t Type),
+    Rows(&'t EffRow, &'t EffRow),
+}
+
+// Drive a unifier step that runs natively. Such a step reaches its nested
+// goals through `solve_goal`, so it finishes in a single poll.
+fn now<R>(step: impl Future<Output = R>) -> R {
+    match pin!(step).poll(&mut Context::from_waker(Waker::noop())) {
+        Poll::Ready(result) => result,
+        Poll::Pending => unreachable!("a native unifier step never suspends"),
+    }
+}
+
 impl Tc<'_> {
     pub(super) fn subtype(&mut self, a: &Type, b: &Type) -> Result<(), TcErr> {
-        self.subtype_in(Position::Boundary, a, b)
+        self.solve_goal(UNIFY_NATIVE_DEPTH, Goal::Sub(Position::Boundary, a, b))
     }
 
-    fn subtype_in(&mut self, position: Position, a: &Type, b: &Type) -> Result<(), TcErr> {
+    pub(super) fn equate(&mut self, a: &Type, b: &Type) -> Result<(), TcErr> {
+        self.solve_goal(UNIFY_NATIVE_DEPTH, Goal::Equal(a, b))
+    }
+
+    pub(super) fn unify_row(&mut self, a: &EffRow, b: &EffRow) -> Result<(), TcErr> {
+        self.solve_goal(UNIFY_NATIVE_DEPTH, Goal::Rows(a, b))
+    }
+
+    pub(super) fn rewrite_row(&mut self, row: &EffRow, label: &Label) -> Result<EffRow, TcErr> {
+        now(self.rewrite_row_on(&mut Go::Native(UNIFY_NATIVE_DEPTH), row, label))
+    }
+
+    // One goal on its own frame: a native call while fuel lasts, then a frame
+    // of one heap stack that every deeper goal shares.
+    fn solve_goal(&mut self, fuel: u32, goal: Goal<'_>) -> Result<(), TcErr> {
+        match fuel.checked_sub(1) {
+            Some(fuel) => now(self.goal(Go::Native(fuel), goal)),
+            None => Stack::new()
+                .enter(|stk| self.goal(Go::Heap(stk), goal))
+                .finish(),
+        }
+    }
+
+    async fn nest(&mut self, go: &mut Go<'_>, goal: Goal<'_>) -> Result<(), TcErr> {
+        match go {
+            Go::Native(fuel) => self.solve_goal(*fuel, goal),
+            Go::Heap(stk) => stk.descend(|stk| self.goal(Go::Heap(stk), goal)).await,
+        }
+    }
+
+    async fn goal(&mut self, mut go: Go<'_>, goal: Goal<'_>) -> Result<(), TcErr> {
+        match goal {
+            Goal::Sub(position, a, b) => self.subtype_in(&mut go, position, a, b).await,
+            Goal::Inst(ex, t, left) => self.inst(&mut go, ex, t, left).await,
+            Goal::Equal(a, b) => self.equate_on(&mut go, a, b).await,
+            Goal::Rows(a, b) => self.unify_row_on(&mut go, a, b).await,
+        }
+    }
+
+    async fn subtype_in(
+        &mut self,
+        go: &mut Go<'_>,
+        position: Position,
+        a: &Type,
+        b: &Type,
+    ) -> Result<(), TcErr> {
         if position != Position::Boundary {
             let permitted = match (a, b) {
                 // Preserve the complete inferred contract on pattern fields.
                 (Type::Exist(_), Type::Coeffect(..)) | (Type::Coeffect(..), Type::Exist(_)) => {
                     return match (a, b) {
                         (Type::Exist(id), t) if t.is_mono() && !occurs_ex(*id, t) => {
-                            self.inst_l(*id, t)
+                            self.nest(go, Goal::Inst(*id, t, true)).await
                         }
                         (t, Type::Exist(id)) if t.is_mono() && !occurs_ex(*id, t) => {
-                            self.inst_r(t, *id)
+                            self.nest(go, Goal::Inst(*id, t, false)).await
                         }
                         _ => Err(TcErr::Fail(
                             "cannot solve recursive callback contract".into(),
@@ -105,7 +184,7 @@ impl Tc<'_> {
                 for (x, y) in xs.iter().zip(ys) {
                     let x = self.apply(x);
                     let y = self.apply(y);
-                    self.subtype_in(position, &x, &y)?;
+                    self.nest(go, Goal::Sub(position, &x, &y)).await?;
                 }
                 Ok(())
             }
@@ -117,13 +196,14 @@ impl Tc<'_> {
                 for ((_, x), (_, y)) in xs.iter().zip(ys) {
                     let x = self.apply(x);
                     let y = self.apply(y);
-                    self.subtype_in(position, &x, &y)?;
+                    self.nest(go, Goal::Sub(position, &x, &y)).await?;
                 }
                 Ok(())
             }
             // Only the defining declaration can authorize a directional comparison.
             (Type::Con(n, xs), Type::Con(m, ys)) if n == m && xs.len() == ys.len() => {
                 let signs = self
+                    .session
                     .data
                     .get(n.as_str())
                     .map(|info| info.evidence.variance.as_slice());
@@ -136,9 +216,13 @@ impl Tc<'_> {
                         Variance::at(*n, signs, i)
                     };
                     let result = match sign {
-                        Variance::Covariant => self.subtype_in(Position::Stored, &x, &y),
-                        Variance::Contravariant => self.subtype_in(Position::Stored, &y, &x),
-                        _ => self.invariant_compat(&x, &y),
+                        Variance::Covariant => {
+                            self.nest(go, Goal::Sub(Position::Stored, &x, &y)).await
+                        }
+                        Variance::Contravariant => {
+                            self.nest(go, Goal::Sub(Position::Stored, &y, &x)).await
+                        }
+                        _ => self.invariant_compat(go, &x, &y).await,
                     };
                     result.map_err(|e| match e {
                         TcErr::Keep(reason)
@@ -164,7 +248,7 @@ impl Tc<'_> {
             (Type::OrNull(x), Type::OrNull(y)) => {
                 let x = self.apply(x);
                 let y = self.apply(y);
-                self.subtype_in(position, &x, &y)
+                self.nest(go, Goal::Sub(position, &x, &y)).await
             }
             // Usage-annotated types check by their inner type plus a contravariant
             // multiplicity: a value's usage must be no more permissive than its
@@ -174,17 +258,17 @@ impl Tc<'_> {
             (Type::Coeffect(a0, ra), Type::Coeffect(b0, rb)) => {
                 let a = self.apply(a0);
                 let b = self.apply(b0);
-                self.subtype_in(position, &a, &b)?;
+                self.nest(go, Goal::Sub(position, &a, &b)).await?;
                 check_mult(mult_level(ra), mult_level(rb))
             }
             (Type::Coeffect(a0, ra), _) => {
                 let a = self.apply(a0);
-                self.subtype_in(position, &a, b)?;
+                self.nest(go, Goal::Sub(position, &a, b)).await?;
                 check_mult(mult_level(ra), 0)
             }
             (_, Type::Coeffect(b0, _)) => {
                 let b = self.apply(b0);
-                self.subtype_in(position, a, &b)
+                self.nest(go, Goal::Sub(position, a, &b)).await
             }
             // Two application spines unify head-to-head; the argument is invariant.
             // The head is a flexible constructor (an existential or type variable),
@@ -194,10 +278,10 @@ impl Tc<'_> {
             (Type::App(h1, a1), Type::App(h2, a2)) => {
                 let h1 = self.apply(h1);
                 let h2 = self.apply(h2);
-                self.subtype_in(position, &h1, &h2)?;
+                self.nest(go, Goal::Sub(position, &h1, &h2)).await?;
                 let a1 = self.apply(a1);
                 let a2 = self.apply(a2);
-                self.invariant_compat(&a1, &a2)
+                self.invariant_compat(go, &a1, &a2).await
             }
             // Higher-kinded application versus a concrete constructor: peel the
             // last argument off the saturated side and match the (`* -> *`) head
@@ -208,24 +292,26 @@ impl Tc<'_> {
             (Type::App(h, a), Type::Con(m, ys)) if !ys.is_empty() => {
                 let (init, last) = ys.split_at(ys.len() - 1);
                 let h = self.apply(h);
-                self.subtype_in(position, &h, &Type::Con(*m, init.to_vec()))?;
+                self.nest(go, Goal::Sub(position, &h, &Type::Con(*m, init.to_vec())))
+                    .await?;
                 let a = self.apply(a);
                 let last = self.apply(&last[0]);
-                self.invariant_compat(&a, &last)
+                self.invariant_compat(go, &a, &last).await
             }
             (Type::Con(m, ys), Type::App(h, a)) if !ys.is_empty() => {
                 let (init, last) = ys.split_at(ys.len() - 1);
                 let h = self.apply(h);
-                self.subtype_in(position, &Type::Con(*m, init.to_vec()), &h)?;
+                self.nest(go, Goal::Sub(position, &Type::Con(*m, init.to_vec()), &h))
+                    .await?;
                 let a = self.apply(a);
                 let last = self.apply(&last[0]);
-                self.invariant_compat(&last, &a)
+                self.invariant_compat(go, &last, &a).await
             }
             (Type::Fun(a1, eff1, r1), Type::Fun(a2, eff2, r2)) if a1.len() == a2.len() => {
                 for (x, y) in a1.iter().zip(a2) {
                     let x = self.apply(x);
                     let y = self.apply(y);
-                    self.subtype_in(position, &y, &x)?;
+                    self.nest(go, Goal::Sub(position, &y, &x)).await?;
                 }
                 let e1 = self.apply_row(eff1);
                 let e2 = self.apply_row(eff2);
@@ -236,17 +322,17 @@ impl Tc<'_> {
                 // A pure function still fits an effectful context because its
                 // scheme quantifies that latent tail (`default_open_rows`), so the
                 // fit is a most-general substitution rather than a subtyping step.
-                self.unify_row(&e1, &e2)?;
+                self.unify_row_on(go, &e1, &e2).await?;
                 let r1 = self.apply(r1);
                 let r2 = self.apply(r2);
-                self.subtype_in(position, &r1, &r2)
+                self.nest(go, Goal::Sub(position, &r1, &r2)).await
             }
             (Type::Forall(n, a0), _) => {
                 let m = self.fresh_id();
-                self.ctx.push(Entry::Marker(m));
+                self.decl.ctx.push(Entry::Marker(m));
                 let ex = self.push_ex();
                 let a1 = a0.subst_var(*n, &Type::Exist(ex));
-                self.subtype_in(position, &a1, b)?;
+                self.nest(go, Goal::Sub(position, &a1, b)).await?;
                 self.drop_marker(m)?;
                 Ok(())
             }
@@ -255,21 +341,24 @@ impl Tc<'_> {
                 // two nested `forall a` cannot alias in the context.
                 let sk = Sym::fresh_named(*n);
                 let b1 = b0.subst_var(*n, &Type::Var(sk));
-                self.ctx.push(Entry::Uni(sk));
-                self.subtype_in(position, a, &b1)?;
+                self.decl.ctx.push(Entry::Uni(sk));
+                self.nest(go, Goal::Sub(position, a, &b1)).await?;
                 self.drop_uni(sk)?;
                 Ok(())
             }
             (Type::RowForall(n, a0), _) => {
+                let m = self.fresh_id();
+                self.decl.ctx.push(Entry::Marker(m));
                 let r = self.push_ex_row();
                 let a1 = a0.subst_row_var(*n, &EffRow::Exist(r));
-                self.subtype_in(position, &a1, b)
+                self.nest(go, Goal::Sub(position, &a1, b)).await?;
+                self.drop_marker(m)
             }
             (_, Type::RowForall(n, b0)) => {
                 let sk = Sym::fresh_named(*n);
                 let b1 = b0.subst_row_var(*n, &EffRow::Var(sk));
-                self.ctx.push(Entry::RowUni(sk));
-                self.subtype_in(position, a, &b1)?;
+                self.decl.ctx.push(Entry::RowUni(sk));
+                self.nest(go, Goal::Sub(position, a, &b1)).await?;
                 self.drop_row_uni(sk)?;
                 Ok(())
             }
@@ -277,7 +366,7 @@ impl Tc<'_> {
             (Type::Row(x), Type::Row(y)) => {
                 let x = self.apply_row(x);
                 let y = self.apply_row(y);
-                self.unify_row(&x, &y)
+                self.unify_row_on(go, &x, &y).await
             }
             // Dimension literals unify by equality only: no successor structure,
             // no arithmetic. A length clash names both dimensions plainly, the
@@ -293,8 +382,12 @@ impl Tc<'_> {
                     )))
                 }
             }
-            (Type::Exist(x), _) if !occurs_ex(*x, b) => self.inst_l(*x, b),
-            (_, Type::Exist(x)) if !occurs_ex(*x, a) => self.inst_r(a, *x),
+            (Type::Exist(x), _) if !occurs_ex(*x, b) => {
+                self.nest(go, Goal::Inst(*x, b, true)).await
+            }
+            (_, Type::Exist(x)) if !occurs_ex(*x, a) => {
+                self.nest(go, Goal::Inst(*x, a, false)).await
+            }
             (a, b) => Err(TcErr::Fail(format!(
                 "type mismatch: {} is not compatible with {}",
                 a.show(),
@@ -303,18 +396,10 @@ impl Tc<'_> {
         }
     }
 
-    fn inst_l(&mut self, a: u32, b: &Type) -> Result<(), TcErr> {
-        self.inst(a, b, true)
-    }
-
-    fn inst_r(&mut self, a: &Type, b: u32) -> Result<(), TcErr> {
-        self.inst(b, a, false)
-    }
-
     // InstL and InstR collapsed. `left` says the existential sits on the subtype
     // side. The rules mirror except under a binder (left keeps foralls rigid,
     // right opens them) and function arguments flip side.
-    fn inst(&mut self, ex: u32, t: &Type, left: bool) -> Result<(), TcErr> {
+    async fn inst(&mut self, go: &mut Go<'_>, ex: u32, t: &Type, left: bool) -> Result<(), TcErr> {
         // Callers may still hold an existential that an earlier sibling
         // constraint solved. Re-check that constraint against the installed
         // solution; never send the stale id back through `solve`, where it
@@ -323,9 +408,11 @@ impl Tc<'_> {
             let solved = self.apply(&solved);
             let t = self.apply(t);
             return if left {
-                self.subtype(&solved, &t)
+                self.nest(go, Goal::Sub(Position::Boundary, &solved, &t))
+                    .await
             } else {
-                self.subtype(&t, &solved)
+                self.nest(go, Goal::Sub(Position::Boundary, &t, &solved))
+                    .await
             };
         }
         let t = self.apply(t);
@@ -333,7 +420,7 @@ impl Tc<'_> {
             self.solve(ex, t)?;
             return Ok(());
         }
-        match t {
+        match &t {
             Type::Exist(other) => {
                 // Solve the younger existential (further right in the context)
                 // to the older one, so a solution only references entries to its
@@ -342,15 +429,15 @@ impl Tc<'_> {
                 // left-referencing solutions), so absence is a compiler bug, not
                 // user-reachable.
                 let oi = self
-                    .index_ex(other)
+                    .index_ex(*other)
                     .ok_or_else(|| TcErr::Ice(format!("inst: ^{other} escaped scope")))?;
                 let ei = self
                     .index_ex(ex)
                     .ok_or_else(|| TcErr::Ice(format!("inst: ^{ex} escaped scope")))?;
                 if oi > ei {
-                    self.solve(other, Type::Exist(ex))?;
+                    self.solve(*other, Type::Exist(ex))?;
                 } else {
-                    self.solve(ex, Type::Exist(other))?;
+                    self.solve(ex, Type::Exist(*other))?;
                 }
                 Ok(())
             }
@@ -359,22 +446,22 @@ impl Tc<'_> {
                 let row = self.fresh_id();
                 let arg_exs: Vec<u32> = args.iter().map(|_| self.fresh_id()).collect();
                 self.articulate(ex, &arg_exs, row, ret)?;
-                for (e, arg) in arg_exs.iter().zip(&args) {
+                for (e, arg) in arg_exs.iter().zip(args) {
                     let arg = self.apply(arg);
-                    self.inst(*e, &arg, !left)?;
+                    self.nest(go, Goal::Inst(*e, &arg, !left)).await?;
                 }
-                let eff2 = self.apply_row(&eff);
-                self.unify_row(&EffRow::Exist(row), &eff2)?;
-                let r2 = self.apply(&r);
-                self.inst(ret, &r2, left)
+                let eff2 = self.apply_row(eff);
+                self.unify_row_on(go, &EffRow::Exist(row), &eff2).await?;
+                let r2 = self.apply(r);
+                self.nest(go, Goal::Inst(ret, &r2, left)).await
             }
             Type::Con(name, args) => {
                 let arg_exs: Vec<u32> = args.iter().map(|_| self.fresh_id()).collect();
-                let con = Type::Con(name, arg_exs.iter().map(|e| Type::Exist(*e)).collect());
+                let con = Type::Con(*name, arg_exs.iter().map(|e| Type::Exist(*e)).collect());
                 self.splice_solved(ex, &arg_exs, con)?;
-                for (e, arg) in arg_exs.iter().zip(&args) {
+                for (e, arg) in arg_exs.iter().zip(args) {
                     let arg = self.apply(arg);
-                    self.inst(*e, &arg, left)?;
+                    self.nest(go, Goal::Inst(*e, &arg, left)).await?;
                 }
                 Ok(())
             }
@@ -386,18 +473,18 @@ impl Tc<'_> {
                 let ae = self.fresh_id();
                 let app = Type::App(Box::new(Type::Exist(he)), Box::new(Type::Exist(ae)));
                 self.splice_solved(ex, &[he, ae], app)?;
-                let h = self.apply(&h);
-                self.inst(he, &h, left)?;
-                let a = self.apply(&a);
-                self.inst(ae, &a, left)
+                let h = self.apply(h);
+                self.nest(go, Goal::Inst(he, &h, left)).await?;
+                let a = self.apply(a);
+                self.nest(go, Goal::Inst(ae, &a, left)).await
             }
             Type::Tuple(elems) => {
                 let elem_exs: Vec<u32> = elems.iter().map(|_| self.fresh_id()).collect();
                 let tup = Type::Tuple(elem_exs.iter().map(|e| Type::Exist(*e)).collect());
                 self.splice_solved(ex, &elem_exs, tup)?;
-                for (e, elem) in elem_exs.iter().zip(&elems) {
+                for (e, elem) in elem_exs.iter().zip(elems) {
                     let elem = self.apply(elem);
-                    self.inst(*e, &elem, left)?;
+                    self.nest(go, Goal::Inst(*e, &elem, left)).await?;
                 }
                 Ok(())
             }
@@ -410,9 +497,9 @@ impl Tc<'_> {
                 let elem_exs: Vec<u32> = elems.iter().map(|_| self.fresh_id()).collect();
                 let tup = Type::UnboxedTuple(elem_exs.iter().map(|e| Type::Exist(*e)).collect());
                 self.splice_solved(ex, &elem_exs, tup)?;
-                for (e, elem) in elem_exs.iter().zip(&elems) {
+                for (e, elem) in elem_exs.iter().zip(elems) {
                     let elem = self.apply(elem);
-                    self.inst(*e, &elem, left)?;
+                    self.nest(go, Goal::Inst(*e, &elem, left)).await?;
                 }
                 Ok(())
             }
@@ -426,9 +513,9 @@ impl Tc<'_> {
                         .collect(),
                 );
                 self.splice_solved(ex, &field_exs, rec)?;
-                for (e, (_, t)) in field_exs.iter().zip(&fields) {
+                for (e, (_, t)) in field_exs.iter().zip(fields) {
                     let t = self.apply(t);
-                    self.inst(*e, &t, left)?;
+                    self.nest(go, Goal::Inst(*e, &t, left)).await?;
                 }
                 Ok(())
             }
@@ -437,55 +524,55 @@ impl Tc<'_> {
                 let elem_ex = self.fresh_id();
                 let nul = Type::OrNull(Box::new(Type::Exist(elem_ex)));
                 self.splice_solved(ex, &[elem_ex], nul)?;
-                let elem = self.apply(&elem);
-                self.inst(elem_ex, &elem, left)
+                let elem = self.apply(elem);
+                self.nest(go, Goal::Inst(elem_ex, &elem, left)).await
             }
             Type::Coeffect(inner, row) => {
                 let inner_ex = self.fresh_id();
-                let coeffect = Type::Coeffect(Box::new(Type::Exist(inner_ex)), row);
+                let coeffect = Type::Coeffect(Box::new(Type::Exist(inner_ex)), row.clone());
                 self.splice_solved(ex, &[inner_ex], coeffect)?;
-                let inner = self.apply(&inner);
-                self.inst(inner_ex, &inner, left)
+                let inner = self.apply(inner);
+                self.nest(go, Goal::Inst(inner_ex, &inner, left)).await
             }
             Type::Row(row) => {
                 let row_ex = self.fresh_id();
                 self.articulate_row_type(ex, row_ex)?;
-                let row = self.apply_row(&row);
-                self.unify_row(&EffRow::Exist(row_ex), &row)
+                let row = self.apply_row(row);
+                self.unify_row_on(go, &EffRow::Exist(row_ex), &row).await
             }
             Type::Forall(n, body) if left => {
-                let sk = Sym::fresh_named(n);
-                let body = body.subst_var(n, &Type::Var(sk));
-                self.ctx.push(Entry::Uni(sk));
+                let sk = Sym::fresh_named(*n);
+                let body = body.subst_var(*n, &Type::Var(sk));
+                self.decl.ctx.push(Entry::Uni(sk));
                 let body2 = self.apply(&body);
-                self.inst(ex, &body2, true)?;
+                self.nest(go, Goal::Inst(ex, &body2, true)).await?;
                 self.drop_uni(sk)?;
                 Ok(())
             }
             Type::Forall(n, body) => {
                 let m = self.fresh_id();
-                self.ctx.push(Entry::Marker(m));
+                self.decl.ctx.push(Entry::Marker(m));
                 let e = self.push_ex();
-                let body = body.subst_var(n, &Type::Exist(e));
-                self.inst(ex, &body, false)?;
+                let body = body.subst_var(*n, &Type::Exist(e));
+                self.nest(go, Goal::Inst(ex, &body, false)).await?;
                 self.drop_marker(m)?;
                 Ok(())
             }
             Type::RowForall(n, body) if left => {
-                let sk = Sym::fresh_named(n);
-                let body = body.subst_row_var(n, &EffRow::Var(sk));
-                self.ctx.push(Entry::RowUni(sk));
+                let sk = Sym::fresh_named(*n);
+                let body = body.subst_row_var(*n, &EffRow::Var(sk));
+                self.decl.ctx.push(Entry::RowUni(sk));
                 let body2 = self.apply(&body);
-                self.inst(ex, &body2, true)?;
+                self.nest(go, Goal::Inst(ex, &body2, true)).await?;
                 self.drop_row_uni(sk)?;
                 Ok(())
             }
             Type::RowForall(n, body) => {
                 let m = self.fresh_id();
-                self.ctx.push(Entry::Marker(m));
+                self.decl.ctx.push(Entry::Marker(m));
                 let r = self.push_ex_row();
-                let body = body.subst_row_var(n, &EffRow::Exist(r));
-                self.inst(ex, &body, false)?;
+                let body = body.subst_row_var(*n, &EffRow::Exist(r));
+                self.nest(go, Goal::Inst(ex, &body, false)).await?;
                 self.drop_marker(m)?;
                 Ok(())
             }
@@ -499,72 +586,76 @@ impl Tc<'_> {
     // Scoped-label row unification. To unify `l | rest1` with
     // another row, rewrite that row to expose `l` at its head, then unify the
     // tails. A bare existential tail absorbs any missing label by extending.
-    pub(super) fn unify_row(&mut self, a: &EffRow, b: &EffRow) -> Result<(), TcErr> {
+    async fn unify_row_on(&mut self, go: &mut Go<'_>, a: &EffRow, b: &EffRow) -> Result<(), TcErr> {
         // Rows are multisets: a label may legitimately repeat (this is what makes
         // `mask<E>` a typing rule, adding a second `E` an extra handler must
         // discharge). `unify_row` must therefore NOT collapse repeats -- doing so
         // would silently erase a mask's tunnelled copy. Zonk both sides and unify
         // structurally; the (rare) mechanical coincidences that used to be swept
         // here are removed at their source instead (see `dedup_row`).
-        let a = self.apply_row(a);
-        let b = self.apply_row(b);
-        match (&a, &b) {
-            (EffRow::Empty, EffRow::Empty) => Ok(()),
-            (EffRow::Var(x), EffRow::Var(y)) if x == y => Ok(()),
-            (EffRow::Exist(x), EffRow::Exist(y)) if x == y => Ok(()),
-            // Two row existentials: solve the younger (further right in context)
-            // to the older, so a solution only references entries to its left and
-            // survives later truncation at a marker. Mirrors `inst`'s `Exist` arm.
-            (EffRow::Exist(x), EffRow::Exist(y)) => {
-                // A caller may still hold a raw row that an enclosing scope has
-                // closed. Surface that as a precise row-scope diagnostic rather
-                // than replacing it with a coarse expected/got mismatch.
-                let xi = self
-                    .index_ex_row(*x)
-                    .ok_or_else(|| TcErr::Keep(ROW_ESCAPES_SCOPE.into()))?;
-                let yi = self
-                    .index_ex_row(*y)
-                    .ok_or_else(|| TcErr::Keep(ROW_ESCAPES_SCOPE.into()))?;
-                if xi > yi {
-                    self.solve_row(*x, &EffRow::Exist(*y))
-                } else {
-                    self.solve_row(*y, &EffRow::Exist(*x))
+        let (mut a, mut b) = (self.apply_row(a), self.apply_row(b));
+        loop {
+            let rests = match (&a, &b) {
+                (EffRow::Empty, EffRow::Empty) => return Ok(()),
+                (EffRow::Var(x), EffRow::Var(y)) if x == y => return Ok(()),
+                (EffRow::Exist(x), EffRow::Exist(y)) if x == y => return Ok(()),
+                // Two row existentials: solve the younger (further right in context)
+                // to the older, so a solution only references entries to its left and
+                // survives later truncation at a marker. Mirrors `inst`'s `Exist` arm.
+                (EffRow::Exist(x), EffRow::Exist(y)) => {
+                    // A caller may still hold a raw row that an enclosing scope has
+                    // closed. Surface that as a precise row-scope diagnostic rather
+                    // than replacing it with a coarse expected/got mismatch.
+                    let xi = self
+                        .index_ex_row(*x)
+                        .ok_or_else(|| TcErr::Keep(ROW_ESCAPES_SCOPE.into()))?;
+                    let yi = self
+                        .index_ex_row(*y)
+                        .ok_or_else(|| TcErr::Keep(ROW_ESCAPES_SCOPE.into()))?;
+                    return if xi > yi {
+                        self.solve_row(*x, &EffRow::Exist(*y))
+                    } else {
+                        self.solve_row(*y, &EffRow::Exist(*x))
+                    };
                 }
-            }
-            (EffRow::Exist(x), other) | (other, EffRow::Exist(x)) => {
-                let mut fv = BTreeSet::new();
-                other.free_exist_row(&mut fv);
-                if fv.contains(x) {
-                    return Err(TcErr::Fail("recursive effect row".into()));
-                }
-                self.solve_row(*x, other)
-            }
-            (EffRow::Extend(l, rest1), _) => {
-                // Shared-tail guard: when both spines end in the same
-                // existential and `b` lacks `l` among its heads, no unifier
-                // exists; any solution of that one tail feeds the same labels
-                // to both sides, so the head difference can never be absorbed.
-                // Rewriting instead would splice `l` into the shared tail,
-                // regrow this row's own spine through it, and recurse forever
-                // on the same mismatch, minting a fresh existential each round.
-                if let (EffRow::Exist(x), EffRow::Exist(y)) = (a.tail(), b.tail()) {
-                    if x == y && !b.labels().iter().any(|w| w.name == l.name) {
-                        return Err(TcErr::Fail(self.missing_effect(l)));
+                (EffRow::Exist(x), other) | (other, EffRow::Exist(x)) => {
+                    let mut fv = BTreeSet::new();
+                    other.free_exist_row(&mut fv);
+                    if fv.contains(x) {
+                        return Err(TcErr::Fail("recursive effect row".into()));
                     }
+                    return self.solve_row(*x, other);
                 }
-                let rest2 = self.rewrite_row(&b, l)?;
-                let r1 = self.apply_row(rest1);
-                let r2 = self.apply_row(&rest2);
-                self.unify_row(&r1, &r2)
-            }
-            (EffRow::Empty | EffRow::Var(_), EffRow::Extend(l, _)) => {
-                Err(TcErr::Fail(self.missing_effect(l)))
-            }
-            (a, b) => Err(TcErr::Fail(format!(
-                "effect mismatch: {} is not compatible with {}",
-                a.show(),
-                b.show()
-            ))),
+                (EffRow::Extend(l, rest1), _) => {
+                    // Shared-tail guard: when both spines end in the same
+                    // existential and `b` lacks `l` among its heads, no unifier
+                    // exists; any solution of that one tail feeds the same labels
+                    // to both sides, so the head difference can never be absorbed.
+                    // Rewriting instead would splice `l` into the shared tail,
+                    // regrow this row's own spine through it, and loop forever
+                    // on the same mismatch, minting a fresh existential each round.
+                    if let (EffRow::Exist(x), EffRow::Exist(y)) = (a.tail(), b.tail()) {
+                        if x == y && !b.labels().iter().any(|w| w.name == l.name) {
+                            return Err(TcErr::Fail(self.missing_effect(l)));
+                        }
+                    }
+                    let rest2 = self.rewrite_row_on(go, &b, l).await?;
+                    let r1 = self.apply_row(rest1);
+                    let r2 = self.apply_row(&rest2);
+                    (self.apply_row(&r1), self.apply_row(&r2))
+                }
+                (EffRow::Empty | EffRow::Var(_), EffRow::Extend(l, _)) => {
+                    return Err(TcErr::Fail(self.missing_effect(l)));
+                }
+                (a, b) => {
+                    return Err(TcErr::Fail(format!(
+                        "effect mismatch: {} is not compatible with {}",
+                        a.show(),
+                        b.show()
+                    )));
+                }
+            };
+            (a, b) = rests;
         }
     }
 
@@ -572,48 +663,61 @@ impl Tc<'_> {
     // match by effect name, then their instantiation arguments must unify, so
     // `Emit(Int)` never silently passes for `Emit(String)`. An existential
     // tail is solved to `label | fresh`, returning the fresh tail.
-    pub(super) fn rewrite_row(&mut self, row: &EffRow, label: &Label) -> Result<EffRow, TcErr> {
-        match row {
-            EffRow::Extend(l, rest) if l.name == label.name => {
-                if l.args.len() != label.args.len() {
-                    return Err(TcErr::Fail(format!(
-                        "effect `{}` is not compatible with `{}`",
-                        self.show_label(label),
-                        self.show_label(l)
-                    )));
+    async fn rewrite_row_on(
+        &mut self,
+        go: &mut Go<'_>,
+        row: &EffRow,
+        label: &Label,
+    ) -> Result<EffRow, TcErr> {
+        let (mut skipped, mut at) = (Vec::new(), row);
+        let rest = loop {
+            match at {
+                EffRow::Extend(l, rest) if l.name == label.name => {
+                    if l.args.len() != label.args.len() {
+                        return Err(TcErr::Fail(format!(
+                            "effect `{}` is not compatible with `{}`",
+                            self.show_label(label),
+                            self.show_label(l)
+                        )));
+                    }
+                    for (x, y) in label.args.iter().zip(&l.args) {
+                        let equated = self.equate_on(go, x, y).await;
+                        equated.map_err(|e| self.instantiation_mismatch(e, label, l))?;
+                    }
+                    break (**rest).clone();
                 }
-                for (x, y) in label.args.iter().zip(&l.args) {
-                    let (lx, ly) = (label.clone(), l.clone());
-                    self.equate(x, y).map_err(|e| {
-                        e.or_fail(format!(
-                            "effect instantiation mismatch: `{}` is not compatible with `{}`",
-                            self.show_label(&lx),
-                            self.show_label(&ly)
-                        ))
-                    })?;
+                EffRow::Extend(l, rest) => {
+                    skipped.push(l);
+                    at = rest;
                 }
-                Ok((**rest).clone())
+                EffRow::Exist(alpha) => {
+                    // Open the existential tail to `label | beta`, splicing the fresh
+                    // `beta` in at `alpha`'s position so the solution references only
+                    // entries to its left (mirrors `splice_solved` for type vars);
+                    // appending `beta` would make `alpha` point right and strand it on
+                    // a later truncation.
+                    let beta = self.fresh_id();
+                    self.splice_solved_row(
+                        *alpha,
+                        &[beta],
+                        &EffRow::Extend(label.clone(), Box::new(EffRow::Exist(beta))),
+                    )?;
+                    break EffRow::Exist(beta);
+                }
+                EffRow::Empty | EffRow::Var(_) => {
+                    return Err(TcErr::Fail(self.missing_effect(label)));
+                }
             }
-            EffRow::Extend(l, rest) => Ok(EffRow::Extend(
-                l.clone(),
-                Box::new(self.rewrite_row(rest, label)?),
-            )),
-            EffRow::Exist(alpha) => {
-                // Open the existential tail to `label | beta`, splicing the fresh
-                // `beta` in at `alpha`'s position so the solution references only
-                // entries to its left (mirrors `splice_solved` for type vars);
-                // appending `beta` would make `alpha` point right and strand it on
-                // a later truncation.
-                let beta = self.fresh_id();
-                self.splice_solved_row(
-                    *alpha,
-                    &[beta],
-                    &EffRow::Extend(label.clone(), Box::new(EffRow::Exist(beta))),
-                )?;
-                Ok(EffRow::Exist(beta))
-            }
-            EffRow::Empty | EffRow::Var(_) => Err(TcErr::Fail(self.missing_effect(label))),
-        }
+        };
+        Ok(EffRow::over(&skipped, rest))
+    }
+
+    fn instantiation_mismatch(&self, e: TcErr, wanted: &Label, found: &Label) -> TcErr {
+        e.or_fail(format!(
+            "effect instantiation mismatch: `{}` is not compatible with `{}`",
+            self.show_label(wanted),
+            self.show_label(found)
+        ))
     }
 
     // Add the effects of `eff` into the ambient obligation `cur_row` without
@@ -622,14 +726,14 @@ impl Tc<'_> {
     // label rather than duplicating it; a flexible tail links into the ambient,
     // so a parameter's row variable propagates into the caller's row.
     pub(super) fn absorb_row(&mut self, eff: &EffRow) -> Result<(), TcErr> {
-        let Some(scope) = &self.cur_row else {
+        let Some(scope) = &self.expr.cur_row else {
             return Ok(());
         };
         let cur_row = scope.tail;
         let prefix = scope.prefix.clone();
         let eff = self.apply_row(eff);
-        if self.track_tooltips && !matches!(eff, EffRow::Empty) {
-            self.touched_tooltip_rows.insert(cur_row);
+        if self.session.track_tooltips && !matches!(eff, EffRow::Empty) {
+            self.decl.touched_tooltip_rows.insert(cur_row);
         }
         // A row that already refers to the ambient (a recursive self-call, or a
         // row already folded in) adds nothing and would only form a cycle.
@@ -647,8 +751,8 @@ impl Tc<'_> {
         let eff = self.strip_prefix(&eff, &prefix)?;
         let opened = if matches!(eff.tail(), EffRow::Empty) {
             let fresh = self.push_ex_row();
-            if self.track_tooltips {
-                self.tooltip_row_scaffolds.insert(fresh);
+            if self.session.track_tooltips {
+                self.decl.tooltip_row_scaffolds.insert(fresh);
             }
             replace_tail(&eff, EffRow::Exist(fresh))
         } else {
@@ -662,27 +766,21 @@ impl Tc<'_> {
     // label's type arguments against the prefix's instantiation (first
     // name-match wins, mirroring `rewrite_row`). Labels not in the prefix pass
     // through for the tail unification in `absorb_row`.
+    // The innermost label is equated first.
     fn strip_prefix(&mut self, r: &EffRow, prefix: &[Label]) -> Result<EffRow, TcErr> {
-        match r {
-            EffRow::Extend(l, rest) => {
-                let rest = self.strip_prefix(rest, prefix)?;
-                let Some(p) = prefix.iter().find(|p| p.name == l.name) else {
-                    return Ok(EffRow::Extend(l.clone(), Box::new(rest)));
-                };
-                for (x, y) in l.args.iter().zip(&p.args) {
-                    let (lx, ly) = (l.clone(), p.clone());
-                    self.equate(x, y).map_err(|e| {
-                        e.or_fail(format!(
-                            "effect instantiation mismatch: `{}` is not compatible with `{}`",
-                            self.show_label(&lx),
-                            self.show_label(&ly)
-                        ))
-                    })?;
-                }
-                Ok(rest)
+        let mut kept = Vec::new();
+        for l in r.labels().into_iter().rev() {
+            let Some(p) = prefix.iter().find(|p| p.name == l.name) else {
+                kept.push(l);
+                continue;
+            };
+            for (x, y) in l.args.iter().zip(&p.args) {
+                self.equate(x, y)
+                    .map_err(|e| self.instantiation_mismatch(e, l, p))?;
             }
-            other => Ok(other.clone()),
         }
+        kept.reverse();
+        Ok(EffRow::over(&kept, r.tail().clone()))
     }
 
     // After a handler body accumulated into `body_row`, fold its row minus the
@@ -719,8 +817,8 @@ impl Tc<'_> {
         let row = self.apply_row(&EffRow::Exist(body_row));
         let resid = without_labels_once(&row, handled);
         let live = resid.label_names();
-        if let Some(scope) = &self.cur_row {
-            self.pending_residuals.push(PendingResidual {
+        if let Some(scope) = &self.expr.cur_row {
+            self.decl.pending_residuals.push(PendingResidual {
                 row: resid.clone(),
                 tail: scope.tail,
                 prefix: scope.prefix.clone(),
@@ -736,7 +834,7 @@ impl Tc<'_> {
     // carries, which is what an annotated `! {X | e}` gives it. One that gained
     // labels meanwhile is absorbed as any other row is.
     pub(super) fn settle_residuals(&mut self) -> Result<(), TypeError> {
-        for pending in mem::take(&mut self.pending_residuals) {
+        for pending in mem::take(&mut self.decl.pending_residuals) {
             let row = self.apply_row(&pending.row);
             let ambient = self.apply_row(&EffRow::Exist(pending.tail));
             let joined = match (&row, ambient.tail()) {
@@ -746,14 +844,14 @@ impl Tc<'_> {
                     self.unify_row(&row, &tail)
                 }
                 _ => {
-                    let saved = self.cur_row.replace(RowScope {
+                    let saved = self.expr.cur_row.replace(RowScope {
                         tail: pending.tail,
                         prefix: pending.prefix,
                         expected: EffRow::Exist(pending.tail),
                         outer: Vec::new(),
                     });
                     let absorbed = self.absorb_row(&row);
-                    self.cur_row = saved;
+                    self.expr.cur_row = saved;
                     absorbed
                 }
             };
@@ -803,54 +901,63 @@ impl Tc<'_> {
     // miscompile; the rollback keeps a rejection observationally clean. On
     // success both directions held, so the retained context is the same one a
     // single symmetric unification would have produced.
-    pub(super) fn invariant_compat(&mut self, a: &Type, b: &Type) -> Result<(), TcErr> {
+    async fn invariant_compat(&mut self, go: &mut Go<'_>, a: &Type, b: &Type) -> Result<(), TcErr> {
         let a = self.apply(a);
         let b = self.apply(b);
-        match (&a, &b) {
-            (Type::Exist(x), Type::Exist(y)) if x == y => return Ok(()),
-            (Type::Exist(x), t) if t.is_mono() && !occurs_ex(*x, t) => return self.inst_l(*x, t),
-            (t, Type::Exist(x)) if t.is_mono() && !occurs_ex(*x, t) => return self.inst_r(t, *x),
-            _ => {}
+        if let Some(settled) = self.direct_inst(go, &a, &b).await {
+            return settled;
         }
         // `next` (the fresh-id counter) is deliberately not restored: ids are
         // globally unique and monotonic, so skipping the ones a rolled-back
         // attempt minted strands nothing. Only the context entries carry solver
         // state that a failed direction could corrupt.
-        let ctx = self.ctx.clone();
-        let row_ctx = self.row_ctx.clone();
-        let result = self.subtype_in(Position::Exact, &a, &b).and_then(|()| {
+        let ctx = self.decl.ctx.clone();
+        let row_ctx = self.expr.row_ctx.clone();
+        let mut result = self.nest(go, Goal::Sub(Position::Exact, &a, &b)).await;
+        if result.is_ok() {
             let a = self.apply(&a);
             let b = self.apply(&b);
-            self.subtype_in(Position::Exact, &b, &a)
-        });
+            result = self.nest(go, Goal::Sub(Position::Exact, &b, &a)).await;
+        }
         if result.is_err() {
-            self.ctx = ctx;
-            self.row_ctx = row_ctx;
+            self.decl.ctx = ctx;
+            self.expr.row_ctx = row_ctx;
         }
         result
+    }
+
+    // The pairs equality settles without mutual subsumption: one existential
+    // twice (nothing to do), or an existential against a monotype it does not
+    // occur in (one instantiation).
+    async fn direct_inst(
+        &mut self,
+        go: &mut Go<'_>,
+        a: &Type,
+        b: &Type,
+    ) -> Option<Result<(), TcErr>> {
+        let goal = match (a, b) {
+            (Type::Exist(x), Type::Exist(y)) if x == y => return Some(Ok(())),
+            (Type::Exist(x), t) if t.is_mono() && !occurs_ex(*x, t) => Goal::Inst(*x, t, true),
+            (t, Type::Exist(x)) if t.is_mono() && !occurs_ex(*x, t) => Goal::Inst(*x, t, false),
+            _ => return None,
+        };
+        Some(self.nest(go, goal).await)
     }
 
     // Equality. Existential vs monotype unifies directly through inst, so the
     // solution direction is deterministic (younger existential solves toward the
     // older, as in inst). Polytypes keep mutual subsumption, the only definition
     // of type equality under DK.
-    pub(super) fn equate(&mut self, a: &Type, b: &Type) -> Result<(), TcErr> {
+    async fn equate_on(&mut self, go: &mut Go<'_>, a: &Type, b: &Type) -> Result<(), TcErr> {
         let a = self.apply(a);
         let b = self.apply(b);
-        match (&a, &b) {
-            (Type::Exist(x), Type::Exist(y)) if x == y => return Ok(()),
-            (Type::Exist(x), t) if t.is_mono() && !occurs_ex(*x, t) => {
-                return self.inst_l(*x, t);
-            }
-            (t, Type::Exist(x)) if t.is_mono() && !occurs_ex(*x, t) => {
-                return self.inst_r(t, *x);
-            }
-            _ => {}
+        if let Some(settled) = self.direct_inst(go, &a, &b).await {
+            return settled;
         }
-        self.subtype(&a, &b)?;
+        self.nest(go, Goal::Sub(Position::Boundary, &a, &b)).await?;
         let a = self.apply(&a);
         let b = self.apply(&b);
-        self.subtype(&b, &a)
+        self.nest(go, Goal::Sub(Position::Boundary, &b, &a)).await
     }
 }
 
@@ -862,10 +969,7 @@ fn occurs_ex(v: u32, t: &Type) -> bool {
 
 // Rebuild a row's label chain over a new tail (replacing whatever tail it had).
 fn replace_tail(r: &EffRow, t: EffRow) -> EffRow {
-    match r {
-        EffRow::Extend(l, rest) => EffRow::Extend(l.clone(), Box::new(replace_tail(rest, t))),
-        _ => t,
-    }
+    EffRow::over(&r.labels(), t)
 }
 
 // Collapse mechanically-coincident labels. Rows are multisets in general -- a
@@ -881,17 +985,13 @@ fn replace_tail(r: &EffRow, t: EffRow) -> EffRow {
 // is kept, so a genuine two-instantiation reconciliation still routes through
 // `rewrite_row`.
 pub(super) fn dedup_row(r: &EffRow) -> EffRow {
-    fn go(r: &EffRow, seen: &mut Vec<Label>) -> EffRow {
-        match r {
-            EffRow::Extend(l, rest) if seen.contains(l) => go(rest, seen),
-            EffRow::Extend(l, rest) => {
-                seen.push(l.clone());
-                EffRow::Extend(l.clone(), Box::new(go(rest, seen)))
-            }
-            other => other.clone(),
+    let mut kept: Vec<&Label> = Vec::new();
+    for l in r.labels() {
+        if !kept.contains(&l) {
+            kept.push(l);
         }
     }
-    go(r, &mut Vec::new())
+    EffRow::over(&kept, r.tail().clone())
 }
 
 // Drop at most ONE occurrence of each name in `names`, keeping every later copy
@@ -901,14 +1001,10 @@ pub(super) fn dedup_row(r: &EffRow) -> EffRow {
 // so the removed occurrence is the outermost; order is immaterial once the row
 // is re-canonicalised.
 pub(super) fn without_labels_once(r: &EffRow, names: &BTreeSet<Sym>) -> EffRow {
-    fn go(r: &EffRow, remaining: &mut BTreeSet<Sym>) -> EffRow {
-        match r {
-            EffRow::Extend(l, rest) if remaining.remove(&l.name) => go(rest, remaining),
-            EffRow::Extend(l, rest) => EffRow::Extend(l.clone(), Box::new(go(rest, remaining))),
-            other => other.clone(),
-        }
-    }
-    go(r, &mut names.clone())
+    let mut remaining = names.clone();
+    let mut kept = r.labels();
+    kept.retain(|l| !remaining.remove(&l.name));
+    EffRow::over(&kept, r.tail().clone())
 }
 
 #[cfg(test)]
@@ -919,10 +1015,11 @@ mod tests {
     use crate::error::TypeError;
     use crate::parse::parse;
     use crate::resolve::resolve;
+    use crate::stack_gate::{run, DEPTH};
     use crate::syntax::ast::{Core, Program};
     use crate::syntax::desugar::desugar;
-    use crate::tc::session::Context;
-    use crate::tc::{PathRes, Tc};
+    use crate::tc::session::Session;
+    use crate::tc::Tc;
 
     // A bare Tc with empty environments, enough to drive row rewriting.
     fn tc<'a>(
@@ -934,54 +1031,21 @@ mod tests {
         inst_keys: &'a super::super::InstKeys,
         canonical: &'a super::super::Canon,
     ) -> Tc<'a> {
-        Tc {
-            ctx: Context::default(),
-            next: 0,
-            seeds: 0,
-            ctors,
-            data,
-            eff_ops,
-            field_res: BTreeMap::new(),
-            body_witness: BTreeMap::new(),
-            unboxed_field: BTreeMap::new(),
-            shape_indexed: BTreeMap::new(),
-            path_res: PathRes::new(),
-            fixed: BTreeMap::new(),
-            span_types: BTreeMap::new(),
-            track_tooltips: false,
-            pending_tooltip_rows: Vec::new(),
-            tooltip_rows: BTreeMap::new(),
-            method_effects: BTreeMap::new(),
-            touched_tooltip_rows: BTreeSet::new(),
-            tooltip_row_scaffolds: BTreeSet::new(),
-            pending: Vec::new(),
-            decl_renames: None,
-            decl_rows: None,
-            deferred_spans: std::collections::VecDeque::new(),
-            hole_sites: Vec::new(),
-            holes: Vec::new(),
-            or_null_sites: Vec::new(),
-            classes,
-            instances,
-            inst_keys,
-            canonical,
-            constrained: BTreeMap::new(),
-            cur_self: None,
-            wanted: Vec::new(),
-            num_default: Vec::new(),
-            neg_default: Vec::new(),
-            index_ops: Vec::new(),
-            dicts: BTreeMap::new(),
-            row_ctx: Vec::new(),
-            cur_row: None,
-            handler_stack: Vec::new(),
-            pending_residuals: Vec::new(),
-            operation_uses: super::super::OperationUses::default(),
-            precise_calls: BTreeMap::new(),
-            handler_nodes: BTreeSet::new(),
-            handler_residuals: BTreeMap::new(),
-            generalized_lets: BTreeSet::new(),
-        }
+        Tc::new(
+            Session {
+                ctors,
+                data,
+                eff_ops,
+                classes,
+                instances,
+                inst_keys,
+                canonical,
+                seeds: 0,
+                track_tooltips: false,
+                trace: None,
+            },
+            BTreeMap::new(),
+        )
     }
 
     #[test]
@@ -999,21 +1063,28 @@ mod tests {
 
         assert!(matches!(t.solve(41, Type::Int), Err(TcErr::Ice(_))));
 
-        t.ctx.push(Entry::Ex(1));
-        t.ctx.push(Entry::Ex(2));
+        t.decl.ctx.push(Entry::Ex(1));
+        t.decl.ctx.push(Entry::Ex(2));
         assert!(matches!(t.solve(1, Type::Exist(2)), Err(TcErr::Ice(_))));
-        assert!(matches!(t.ctx.first(), Some(Entry::Ex(1))));
+        assert!(matches!(t.decl.ctx.first(), Some(Entry::Ex(1))));
 
         assert!(t.solve(1, Type::Int).is_ok(), "first solution is installed");
         assert!(matches!(t.solve(1, Type::Bool), Err(TcErr::Ice(_))));
-        assert!(matches!(t.ctx.first(), Some(Entry::Solved(1, Type::Int))));
+        assert!(matches!(
+            t.decl.ctx.first(),
+            Some(Entry::Solved(1, Type::Int))
+        ));
         assert!(
-            t.inst_l(1, &Type::Int).is_ok(),
+            t.solve_goal(UNIFY_NATIVE_DEPTH, Goal::Inst(1, &Type::Int, true))
+                .is_ok(),
             "a stale constraint is checked against the installed solution"
         );
-        assert!(matches!(t.inst_l(1, &Type::Bool), Err(TcErr::Fail(_))));
+        assert!(matches!(
+            t.solve_goal(UNIFY_NATIVE_DEPTH, Goal::Inst(1, &Type::Bool, true)),
+            Err(TcErr::Fail(_))
+        ));
 
-        t.ctx.push(Entry::ExRow(3));
+        t.decl.ctx.push(Entry::ExRow(3));
         assert!(
             t.solve_row(3, &EffRow::Empty).is_ok(),
             "first row solution is installed"
@@ -1023,7 +1094,7 @@ mod tests {
             Err(TcErr::Ice(_))
         ));
         assert!(matches!(
-            t.ctx.last(),
+            t.decl.ctx.last(),
             Some(Entry::SolvedRow(3, EffRow::Empty))
         ));
     }
@@ -1043,7 +1114,7 @@ mod tests {
 
         let owner = t.push_ex_row();
         let marker = t.fresh_id();
-        t.ctx.push(Entry::Marker(marker));
+        t.decl.ctx.push(Entry::Marker(marker));
         let young = t.push_ex();
         let cell = |arg| {
             EffRow::Extend(
@@ -1083,11 +1154,11 @@ mod tests {
 
         // Repeated occurrences preserve sharing: one young id becomes one older
         // representative even when two labels mention it.
-        t.ctx.clear();
+        t.decl.ctx.clear();
         t.next = 0;
         let owner = t.push_ex_row();
         let marker = t.fresh_id();
-        t.ctx.push(Entry::Marker(marker));
+        t.decl.ctx.push(Entry::Marker(marker));
         let young = t.push_ex();
         let repeated = EffRow::Extend(
             Label {
@@ -1136,7 +1207,7 @@ mod tests {
         );
         assert!(t.solve_row(owner, &cell).is_ok());
         let marker = t.fresh_id();
-        t.ctx.push(Entry::Marker(marker));
+        t.decl.ctx.push(Entry::Marker(marker));
         let young_row = t.push_ex_row();
         let callback = Type::Fun(Vec::new(), EffRow::Exist(young_row), Box::new(Type::Unit));
         assert!(t.equate(&Type::Exist(proxy), &callback).is_ok());
@@ -1151,11 +1222,11 @@ mod tests {
         // Direct row types and rows nested under coeffects need their own
         // structural articulation paths once the mono fast path rejects a
         // forward row reference.
-        t.ctx.clear();
+        t.decl.ctx.clear();
         t.next = 0;
         let value = t.push_ex();
         let marker = t.fresh_id();
-        t.ctx.push(Entry::Marker(marker));
+        t.decl.ctx.push(Entry::Marker(marker));
         let young_row = t.push_ex_row();
         assert!(t
             .equate(&Type::Exist(value), &Type::Row(EffRow::Exist(young_row)),)
@@ -1167,11 +1238,11 @@ mod tests {
         assert!(!rows.contains(&young_row));
         assert!(rows.iter().all(|row| t.index_ex_row(*row).is_some()));
 
-        t.ctx.clear();
+        t.decl.ctx.clear();
         t.next = 0;
         let value = t.push_ex();
         let marker = t.fresh_id();
-        t.ctx.push(Entry::Marker(marker));
+        t.decl.ctx.push(Entry::Marker(marker));
         let young_row = t.push_ex_row();
         let once = CoeffectRow::new(&["once"]).unwrap();
         let coeffect = Type::Coeffect(
@@ -1206,7 +1277,7 @@ mod tests {
 
         let owner = t.push_ex_row();
         let marker = t.fresh_id();
-        t.ctx.push(Entry::Marker(marker));
+        t.decl.ctx.push(Entry::Marker(marker));
         let young_ty = t.push_ex();
         let young_row = t.push_ex_row();
         let once = CoeffectRow::new(&["once"]).unwrap();
@@ -1241,11 +1312,11 @@ mod tests {
 
         // Rigid variables and recursive owner occurrences cannot be lowered to
         // flexible proxies, and every refusal happens before the owner mutates.
-        t.ctx.clear();
+        t.decl.ctx.clear();
         t.next = 0;
         let owner = t.push_ex_row();
         let sk = Sym::fresh_named("a".into());
-        t.ctx.push(Entry::Uni(sk));
+        t.decl.ctx.push(Entry::Uni(sk));
         let captures_type = EffRow::Extend(
             Label {
                 name: "Capture".into(),
@@ -1257,13 +1328,13 @@ mod tests {
             t.solve_row(owner, &captures_type),
             Err(TcErr::Keep(_))
         ));
-        assert!(matches!(t.ctx.first(), Some(Entry::ExRow(v)) if *v == owner));
+        assert!(matches!(t.decl.ctx.first(), Some(Entry::ExRow(v)) if *v == owner));
 
-        t.ctx.clear();
+        t.decl.ctx.clear();
         t.next = 0;
         let owner = t.push_ex_row();
         let sk = Sym::fresh_named("e".into());
-        t.ctx.push(Entry::RowUni(sk));
+        t.decl.ctx.push(Entry::RowUni(sk));
         let captures_row = EffRow::Extend(
             Label {
                 name: "Capture".into(),
@@ -1275,9 +1346,9 @@ mod tests {
             t.solve_row(owner, &captures_row),
             Err(TcErr::Keep(_))
         ));
-        assert!(matches!(t.ctx.first(), Some(Entry::ExRow(v)) if *v == owner));
+        assert!(matches!(t.decl.ctx.first(), Some(Entry::ExRow(v)) if *v == owner));
 
-        t.ctx.clear();
+        t.decl.ctx.clear();
         t.next = 0;
         let owner = t.push_ex_row();
         let recursive = EffRow::Extend(
@@ -1294,13 +1365,13 @@ mod tests {
 
         // The release-active marker audit catches a corrupt work-doer at the
         // boundary, rather than allowing a later lookup to report E9998.
-        t.ctx.clear();
+        t.decl.ctx.clear();
         t.next = 0;
         let owner = t.push_ex_row();
         let marker = t.fresh_id();
-        t.ctx.push(Entry::Marker(marker));
+        t.decl.ctx.push(Entry::Marker(marker));
         let young = t.push_ex();
-        t.ctx.solve(
+        t.decl.ctx.solve(
             0,
             Entry::SolvedRow(
                 owner,
@@ -1399,6 +1470,59 @@ mod tests {
         let many = CoeffectRow::new(&["many"]).unwrap();
         assert_eq!(mult_level(&once), 1);
         assert_eq!(mult_level(&many), 0);
+    }
+
+    // Every level of a comparison keeps a resolved copy of its own subtree, so
+    // the nesting is far past what the native stack held and no further.
+    const UNIFIED_DEPTH: usize = DEPTH / 16;
+
+    // Nests through every position the unifier descends: a nullable element,
+    // a tuple field, a function result and a function parameter.
+    fn deep(leaf: Type) -> Type {
+        (0..UNIFIED_DEPTH).fold(leaf, |inner, level| match level % 4 {
+            0 => Type::OrNull(Box::new(inner)),
+            1 => Type::Tuple(vec![Type::Int, inner]),
+            2 => Type::Fun(vec![Type::Bool], EffRow::Empty, Box::new(inner)),
+            _ => Type::Fun(vec![inner], EffRow::Empty, Box::new(Type::Unit)),
+        })
+    }
+
+    #[test]
+    fn deep_types_unify_on_a_small_stack() {
+        run(|| {
+            let ctors = BTreeMap::new();
+            let data = BTreeMap::new();
+            let eff_ops = BTreeMap::new();
+            let classes = BTreeMap::new();
+            let instances = BTreeMap::new();
+            let inst_keys = BTreeMap::new();
+            let canonical = BTreeMap::new();
+            let mut t = tc(
+                &ctors, &data, &eff_ops, &classes, &instances, &inst_keys, &canonical,
+            );
+            let state = |arg| {
+                let args = vec![arg];
+                let name = Sym::from("State");
+                Type::Row(EffRow::Extend(
+                    Label { name, args },
+                    Box::new(EffRow::Empty),
+                ))
+            };
+            let (element, whole) = (t.push_ex(), t.push_ex());
+            let solved = deep(state(Type::Int));
+            assert!(t
+                .equate(&deep(state(Type::Exist(element))), &solved)
+                .is_ok());
+            assert_eq!(t.apply(&Type::Exist(element)), Type::Int);
+            // A polytype leaf sends the existential through every articulation
+            // before the rigid variable is refused.
+            let binder = Sym::from("a");
+            let poly = deep(Type::Forall(binder, Box::new(Type::Var(binder))));
+            assert!(matches!(
+                t.subtype(&Type::Exist(whole), &poly),
+                Err(TcErr::Fail(_))
+            ));
+        });
     }
 
     fn desugared(src: &str) -> Result<Program<Core>, TypeError> {

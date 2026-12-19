@@ -8,33 +8,31 @@ use prism_common::sym::Sym;
 use prism_syntax::names::{LocalIds, WILD};
 
 use super::traverse::{Rewrite, Visit};
-use super::{on_core_stack, TypedBinder, UncheckedTypedCore};
+use super::{TypedBinder, UncheckedTypedCore};
 
 /// Uniquify local declarations in lexical order.
 ///
 /// Rebuild only functions with collisions. The result still needs verification.
 #[must_use]
 pub fn uniquify<P>(core: UncheckedTypedCore<P>) -> UncheckedTypedCore<P> {
-    on_core_stack(|| {
-        let mut functions = core.into_functions();
-        let globals = functions.iter().map(|f| f.name).collect::<BTreeSet<_>>();
-        for function in &mut functions {
-            let mut scan = Collisions {
-                globals: &globals,
-                ids: LocalIds::default(),
-                repeated: BTreeSet::new(),
+    let mut functions = core.into_functions();
+    let globals = functions.iter().map(|f| f.name).collect::<BTreeSet<_>>();
+    for function in &mut functions {
+        let mut scan = Collisions {
+            globals: &globals,
+            ids: LocalIds::default(),
+            repeated: BTreeSet::new(),
+        };
+        scan.walk_function(function);
+        if !scan.repeated.is_empty() {
+            let mut rename = Rename {
+                scan,
+                seen: BTreeSet::new(),
             };
-            scan.walk_function(function);
-            if !scan.repeated.is_empty() {
-                let mut rename = Rename {
-                    scan,
-                    seen: BTreeSet::new(),
-                };
-                *function = rename.function(function, &OrdMap::new());
-            }
+            *function = rename.rewrite_function_from_hooks(function, &OrdMap::new());
         }
-        UncheckedTypedCore::new(functions)
-    })
+    }
+    UncheckedTypedCore::new(functions)
 }
 
 struct Collisions<'a> {

@@ -40,6 +40,7 @@ use crate::types::{show_effects, Checked, Dict, Type};
 use crate::verify::{check_program, ranking, totality, vc};
 use prism_common::format::FormatTag;
 use serde::Serialize;
+use serde_json::value::RawValue;
 
 #[cfg(feature = "mlir")]
 use prism_native::emit_mlir;
@@ -50,6 +51,7 @@ use prism_native::{emit_llvm_with_native_kont_table, native_kont_state_map};
 use super::build::compiled;
 #[cfg(feature = "native")]
 use super::cache::SummaryCache;
+use super::dump_syntax::Layout;
 use super::front::{run_front, FrontRequest};
 use super::identity::{module_interface, namespace_root_of};
 #[cfg(feature = "native")]
@@ -1111,10 +1113,19 @@ impl Visit for OptimizerCounts {
 // fact would improve on, so every `unknown:` names the construct a smarter
 // domain would have to see through.
 fn tail_result(c: &Comp, params: &[Sym]) -> String {
-    match c {
-        Comp::Bind(_, _, k) => tail_result(k, params),
-        Comp::Mask(_, b) => tail_result(b, params),
-        Comp::WithReuse { body, .. } => tail_result(body, params),
+    let mut tail = c;
+    loop {
+        tail = match tail {
+            Comp::Bind(_, _, k) => k,
+            Comp::Mask(_, b) => b,
+            Comp::WithReuse { body, .. } => body,
+            // A single-arm case is a projection, not a join: descend into the
+            // arm the way a binder chain is descended (still zero dataflow).
+            Comp::Case(_, arms) if arms.len() == 1 => &arms[0].1,
+            _ => break,
+        };
+    }
+    match tail {
         Comp::Lam(..) => "closure: returns a function".to_string(),
         Comp::Return(v) => match v {
             Value::Var(x) if params.contains(x) => {
@@ -1140,9 +1151,6 @@ fn tail_result(c: &Comp, params: &[Sym]) -> String {
             "scalar: returns a primitive arithmetic result".to_string()
         }
         Comp::If(..) => "unknown: joins over 2 branches".to_string(),
-        // A single-arm case is a projection, not a join: descend into the arm
-        // the way a binder chain is descended (still zero dataflow).
-        Comp::Case(_, arms) if arms.len() == 1 => tail_result(&arms[0].1, params),
         Comp::Case(_, arms) => format!("unknown: joins over {} branches", arms.len()),
         Comp::Call(f, _) => format!("unknown: tail calls `{}`", f.as_str()),
         Comp::App(..) => "unknown: tail applies a computed function".to_string(),
@@ -1441,6 +1449,20 @@ fn render_res(res: &NodeRes) -> HirRes {
                 .collect(),
         },
     }
+}
+
+/// Render the dictionary evidence in a checked program using the same
+/// node identities and spelling as the tc-facts dump.
+#[must_use]
+pub fn node_evidence(checked: &Checked) -> BTreeMap<u32, Vec<String>> {
+    checked
+        .facts
+        .iter()
+        .filter_map(|(id, refs)| {
+            refs.evidence
+                .map(|ds| (id, ds.iter().map(render_dict).collect()))
+        })
+        .collect()
 }
 
 // A dictionary as compact deterministic text, e.g. `Global(showOrd, [Param(0)])`.
@@ -1883,7 +1905,7 @@ struct ResolvedSyntax {
 struct ResolvedFunction {
     name: String,
     params: Vec<TcParam>,
-    body: ResolvedNode,
+    body: Box<RawValue>,
 }
 
 const TC_REJECTION_SCHEMA: FormatTag = FormatTag::new("prism-tc-rejection-v1");
@@ -1935,24 +1957,6 @@ fn rejection_row(error: &Error, base: usize) -> RejectionRow {
     }
 }
 
-// One node of a resolved expression tree: its NodeId (the join key into
-// `tc-facts`), its expression-form kind, its user-relative span, and its
-// immediate children in source order. The tree is the resolved Core-phase
-// program (post-resolution, so references are resolved; pre-elaboration, so it
-// is still surface-shaped and traversable), which the surface sugar forms have
-// already been desugared out of.
-#[derive(Serialize)]
-struct ResolvedNode {
-    id: u32,
-    kind: &'static str,
-    // A `[start, end]` array span, matching the syntax-family artifacts
-    // (tokens/surface/diagnostics) and the Prism `Syntax.Source` span codec,
-    // not the `{start, end}` object form the tc-* seams use.
-    span: [usize; 2],
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    children: Vec<Self>,
-}
-
 // The resolved Core-phase expression forms, as the stable kind strings a Prism
 // consumer matches on. Sugar and Marker are `Never` in the Core phase (desugar
 // removed them), so their arms are vacuous.
@@ -1998,22 +2002,70 @@ const fn resolved_kind(e: &Expr<CorePhase>) -> &'static str {
     }
 }
 
-// Walk one resolved expression node into its serializable tree, recursively.
-// Children come from the AST's own child enumeration, so a new expression form
-// is reached automatically without a second traversal to maintain.
-fn resolved_node(e: &S<Expr<CorePhase>>, user_start: usize) -> ResolvedNode {
-    let mut children = Vec::new();
-    e.node
-        .each_child(&mut |child| children.push(resolved_node(child, user_start)));
-    ResolvedNode {
-        id: e.id.0,
-        kind: resolved_kind(&e.node),
-        span: [
-            e.span.start.saturating_sub(user_start),
-            e.span.end.saturating_sub(user_start),
-        ],
-        children,
+// A function body sits inside the envelope object, its `functions` array and
+// the function's own object.
+const RESOLVED_BODY_DEPTH: usize = 3;
+
+// What is left to write of the resolved tree: a node (the root, or a child
+// flagged when it is its parent's first), or the end of a node's children.
+enum Emit<'a> {
+    Root(&'a S<Expr<CorePhase>>),
+    Child(&'a S<Expr<CorePhase>>, bool),
+    Close,
+}
+
+// The resolved expression tree under `e` as JSON text. Each node is an object
+// carrying its NodeId (the join key into `tc-facts`), its expression-form
+// kind, its user-relative span as a `[start, end]` array (matching the
+// syntax-family artifacts and the Prism `Syntax.Source` span codec, not the
+// `{start, end}` object form the tc-* seams use), and its immediate children
+// in source order, omitted when there are none. The tree is the resolved
+// Core-phase program (post-resolution, so references are resolved;
+// pre-elaboration, so it is still surface-shaped and traversable), which the
+// surface sugar forms have already been desugared out of. Children come from
+// the AST's own child enumeration, so a new expression form is reached
+// automatically without a second traversal to maintain.
+fn resolved_node(e: &S<Expr<CorePhase>>, user_start: usize) -> Box<RawValue> {
+    let mut text = Layout::at(RESOLVED_BODY_DEPTH);
+    let mut pending = vec![Emit::Root(e)];
+    while let Some(emit) = pending.pop() {
+        let e = match emit {
+            Emit::Root(e) => e,
+            Emit::Child(e, first) => {
+                text.member(first);
+                e
+            }
+            Emit::Close => {
+                text.close(']');
+                text.close('}');
+                continue;
+            }
+        };
+        text.open('{');
+        text.key(true, "id");
+        text.scalar(&e.id.0);
+        text.key(false, "kind");
+        text.scalar(resolved_kind(&e.node));
+        text.key(false, "span");
+        text.open('[');
+        for (first, at) in [(true, e.span.start), (false, e.span.end)] {
+            text.member(first);
+            text.scalar(&at.saturating_sub(user_start));
+        }
+        text.close(']');
+        let start = pending.len();
+        e.node
+            .each_child(&mut |child| pending.push(Emit::Child(child, pending.len() == start)));
+        if pending.len() == start {
+            text.close('}');
+        } else {
+            text.key(false, "children");
+            text.open('[');
+            pending.insert(start, Emit::Close);
+            pending[start + 1..].reverse();
+        }
     }
+    text.finish()
 }
 
 fn resolved_syntax_body(program: &Program<CorePhase>, src: &str) -> Vec<ResolvedFunction> {

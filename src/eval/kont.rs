@@ -100,6 +100,7 @@
 //! boundary (a graph nested past the suspendable depth, the fingerprint of an
 //! unserializable capture or a cycle) is refused by name rather than encoded.
 
+use prism_common::limits::MAX_SUSPEND_DEPTH;
 use std::collections::{BTreeMap, HashMap};
 use std::rc::Rc;
 
@@ -114,7 +115,6 @@ use crate::driver::WireKind;
 use crate::lineage::provenance::Observation;
 use prism_common::binary::{
     from_wire, put_indices, put_str, put_svarint, put_uvarint, to_wire, Reader, MAX_EXPANSION,
-    MAX_NODES,
 };
 // The op-family tables are numbered once in the `def` codec; the `kont` wire draws
 // the same numbering so an operator means one thing on both wires.
@@ -125,21 +125,6 @@ use crate::types::properties::Properties;
 use crate::types::ty::Type;
 
 use super::{Atom, Cmp, Env, Frame, HandleInfo, Node, Obs, Rv};
-
-// The deepest value graph a single suspend may serialize, and the deepest a
-// decode will reconstruct. Realistic continuation state (a physics vector, a
-// small record, a counter, a modest queue) nests far below this. The bound is
-// what keeps both the recursive encoder and the recursive decoder inside the
-// native stack on hostile input: a value deeper than this is refused by name at
-// suspend time, and a hostile envelope claiming a deeper chain is rejected
-// (`DepthLimit`) rather than allowed to overflow the stack. It is deliberately
-// conservative: the smallest thread stack we run on is ~2 MiB and an unoptimized
-// recursive frame here runs a few KiB, so this leaves a wide margin. The frame
-// *stack* is encoded iteratively, so this bounds nested runtime data (a cons-list,
-// a tree) and the source-bounded computation depth, not the count of pending
-// frames. Carrying mobile state deeper than a source program can build is the
-// typed-envelope codec's job, not this dynamic one.
-const MAX_SUSPEND_DEPTH: usize = 256;
 
 /// What the sealing side proved about the computation in an envelope, carried
 /// so the landing side reads a claim rather than trusting the sender.
@@ -974,6 +959,13 @@ impl Encoder {
             Frame::Unwind(..) | Frame::Trigger(..) | Frame::Held(..) => {
                 return Err(SuspendError::PendingCleanup);
             }
+            // A landed suffix is live machine state on its host: the machine
+            // refuses to pause inside one, so its floor never reaches the wire.
+            Frame::Landed => {
+                return Err(SuspendError::NonSerializable(
+                    "a landing in progress".into(),
+                ));
+            }
         }
         self.leave();
         Ok(self.push(out))
@@ -1393,7 +1385,10 @@ struct Builder<'a> {
 
 impl Builder<'_> {
     fn spend(&mut self) -> Result<(), CodecError> {
-        self.budget = self.budget.checked_sub(1).ok_or(CodecError::DepthLimit)?;
+        self.budget = self
+            .budget
+            .checked_sub(1)
+            .ok_or(CodecError::ExpansionLimit)?;
         Ok(())
     }
 
@@ -1406,7 +1401,7 @@ impl Builder<'_> {
         self.spend()?;
         self.depth += 1;
         if self.depth > MAX_SUSPEND_DEPTH {
-            return Err(CodecError::DepthLimit);
+            return Err(CodecError::SuspendDepthLimit);
         }
         Ok(())
     }
@@ -1671,11 +1666,7 @@ pub fn decode_kont(bytes: &[u8]) -> Result<Kont, CodecError> {
         })
         .collect::<Result<Vec<_>, _>>()?;
 
-    let node_count = r.uvarint()?;
-    if node_count > MAX_NODES {
-        return Err(CodecError::TooLarge);
-    }
-    let node_count = usize::try_from(node_count).map_err(|_| CodecError::TooLarge)?;
+    let node_count = r.node_count()?;
     let mut nodes = Vec::with_capacity(node_count.min(1024));
     for i in 0..node_count {
         nodes.push(parse_node(
@@ -2124,8 +2115,19 @@ mod tests {
                 &body
             ))
             .unwrap_err(),
-            CodecError::TooLarge
+            CodecError::NodeLimit
         );
+    }
+
+    #[test]
+    fn suspended_depth_and_expansion_are_distinct() {
+        let mut builder = super::Builder {
+            nodes: &[],
+            depth: super::MAX_SUSPEND_DEPTH,
+            budget: 1,
+        };
+        assert_eq!(builder.descend(), Err(super::CodecError::SuspendDepthLimit));
+        assert_eq!(builder.spend(), Err(super::CodecError::ExpansionLimit));
     }
 
     #[test]

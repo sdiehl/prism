@@ -53,8 +53,8 @@ fn same_row_one(f : (Int) -> Int ! {| e}, x : Int) : Int = f(x)
 fn same_row_two(f : (Int) -> Int ! {| e}, x : Int) : Int = f(x)
 
 -- Calling the callback and performing another effect widens the callback and
--- ambient rows together. A rigid inference-time tail would reject this case.
-fn widened(f : (Int) -> Int ! {Tick | e}, x : Int) : Int =
+-- ambient rows together. The wildcard permits this widening.
+fn widened(f : (Int) -> Int ! {Tick | _}, x : Int) : Int =
   let _said = say(x)
   f(x)
 

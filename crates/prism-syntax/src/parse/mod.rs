@@ -1,3 +1,4 @@
+pub use prism_common::limits::MAX_NESTING;
 use std::collections::{BTreeMap, BTreeSet};
 
 use lalrpop_util::ParseError::{
@@ -18,13 +19,6 @@ pub struct ParseResult {
 
 // Cap on how many expected tokens a syntax error lists before eliding the rest.
 const MAX_EXPECTED_SHOWN: usize = 8;
-
-/// The structural nesting a compilation unit may reach before the parse refuses it.
-///
-/// Brackets, layout blocks, and string interpolations each open one level.
-/// Deliberately the stdlib parser's `depth_budget`, so both parsers refuse the
-/// same hostile shapes with the same code (`E7102`).
-pub const MAX_NESTING: usize = 2048;
 
 // Refuse hostile nesting before the parser builds any tree: one linear pass
 // over the token stream, refusing at the first token that crosses the budget.

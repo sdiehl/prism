@@ -6,6 +6,7 @@
 //! parent module; the body-bearing printers here are methods on `Fmt` so they
 //! can call back into them, while the purely structural printers stay free.
 
+use prism_common::worklist::{self, Descend, Stack, Stk};
 use std::fmt::Write as _;
 
 use super::breaks::{block_trailing_call, forces_break};
@@ -17,6 +18,7 @@ use crate::ast::{
 };
 use crate::coeffect::CoeffectRow;
 use crate::kw;
+use crate::names;
 // The empty-effect-row switch lives with the type printer it also governs; the
 // source formatter reuses that one global rather than declaring a second.
 use crate::ast::SHOW_EMPTY_EFFECT_ROW;
@@ -69,17 +71,22 @@ pub fn fmt_effect(e: &EffectDecl) -> String {
     format!("{} {}{}\n{}", kw::EFFECT, e.name, params, ops.join("\n"))
 }
 
-pub(super) fn fmt_label(l: &EffLabel) -> String {
+async fn fmt_label_step(stk: &mut Stk, l: &EffLabel) -> String {
     if l.args.is_empty() {
         l.name.clone()
     } else {
-        let args: Vec<String> = l.args.iter().map(fmt_ty).collect();
+        let args: Vec<String> = worklist::map(&l.args, async |t| type_child(stk, t).await).await;
         format!("{}({})", l.name, args.join(", "))
     }
 }
 
+#[must_use]
 pub fn fmt_labels(ls: &[EffLabel]) -> String {
-    let parts: Vec<String> = ls.iter().map(fmt_label).collect();
+    Stack::new().enter(|stk| fmt_labels_step(stk, ls)).finish()
+}
+
+async fn fmt_labels_step(stk: &mut Stk, ls: &[EffLabel]) -> String {
+    let parts: Vec<String> = worklist::map(ls, async |l| fmt_label_step(stk, l).await).await;
     parts.join(", ")
 }
 
@@ -240,7 +247,12 @@ pub(super) fn fmt_ctor(c: &Ctor) -> String {
     )
 }
 
+#[must_use]
 pub fn fmt_ty(t: &Ty) -> String {
+    Stack::new().enter(|stk| fmt_ty_step(stk, t)).finish()
+}
+
+async fn fmt_ty_step(stk: &mut Stk, t: &Ty) -> String {
     match t {
         Ty::Int => kw::TY_INT.into(),
         Ty::I64 => kw::TY_I64.into(),
@@ -252,7 +264,7 @@ pub fn fmt_ty(t: &Ty) -> String {
         Ty::Str => kw::TY_STRING.into(),
         Ty::Var(x) => x.clone(),
         Ty::App(v, args) => {
-            let args: Vec<String> = args.iter().map(fmt_ty).collect();
+            let args: Vec<String> = worklist::map(args, async |t| type_child(stk, t).await).await;
             format!("{v}({})", args.join(", "))
         }
         Ty::Forall(vs, t) => {
@@ -262,21 +274,26 @@ pub fn fmt_ty(t: &Ty) -> String {
                 vs.extend(more.iter().cloned());
                 cur = inner;
             }
-            format!("{} {}. {}", kw::FORALL, vs.join(" "), fmt_ty(cur))
+            format!(
+                "{} {}. {}",
+                kw::FORALL,
+                vs.join(" "),
+                type_child(stk, cur).await
+            )
         }
         Ty::Fun(args, row, ret) => {
-            let args: Vec<String> = args.iter().map(fmt_ty).collect();
+            let args: Vec<String> = worklist::map(args, async |t| type_child(stk, t).await).await;
             format!(
                 "({}) {} {}{}",
                 args.join(", "),
                 kw::ARROW,
-                fmt_ty(ret),
-                fmt_row(row)
+                type_child(stk, ret).await,
+                fmt_row_step(stk, row).await
             )
         }
         Ty::Con(name, args) if args.is_empty() => name.clone(),
         Ty::Con(name, args) => {
-            let args: Vec<String> = args.iter().map(fmt_ty).collect();
+            let args: Vec<String> = worklist::map(args, async |t| type_child(stk, t).await).await;
             format!("{}({})", name, args.join(", "))
         }
         // A usage row prints through the canonical `CoeffectRow` display
@@ -284,22 +301,22 @@ pub fn fmt_ty(t: &Ty) -> String {
         // re-parenthesized: the row attaches to atoms only, so the parens are
         // what parsing required and round-tripping must restore.
         Ty::Coeffect(inner, row) => match inner.as_ref() {
-            t @ (Ty::Fun(..) | Ty::Forall(..)) => format!("({}) {row}", fmt_ty(t)),
-            t => format!("{} {row}", fmt_ty(t)),
+            t @ (Ty::Fun(..) | Ty::Forall(..)) => format!("({}) {row}", type_child(stk, t).await),
+            t => format!("{} {row}", type_child(stk, t).await),
         },
         Ty::Tuple(ts) => {
-            let ts: Vec<String> = ts.iter().map(fmt_ty).collect();
+            let ts: Vec<String> = worklist::map(ts, async |t| type_child(stk, t).await).await;
             tuple_parens(&ts)
         }
         Ty::UnboxedTuple(ts) => {
-            let ts: Vec<String> = ts.iter().map(fmt_ty).collect();
+            let ts: Vec<String> = worklist::map(ts, async |t| type_child(stk, t).await).await;
             format!("#({})", ts.join(", "))
         }
         Ty::UnboxedRecord(fs) => {
-            let fs: Vec<String> = fs
-                .iter()
-                .map(|(n, t)| format!("{n} : {}", fmt_ty(t)))
-                .collect();
+            let fs: Vec<String> = worklist::map(fs, async |(n, t)| {
+                format!("{n} : {}", type_child(stk, t).await)
+            })
+            .await;
             format!("#{{ {} }}", fs.join(", "))
         }
         // A row literal in argument position prints as `{ .. }` (no leading `!`,
@@ -307,8 +324,8 @@ pub fn fmt_ty(t: &Ty) -> String {
         Ty::RowLit(Row::Cons(ls, tl)) => {
             let body = match tl {
                 Some(v) if ls.is_empty() => format!("| {v}"),
-                Some(v) => format!("{} | {v}", fmt_labels(ls)),
-                None => fmt_labels(ls),
+                Some(v) => format!("{} | {v}", fmt_labels_step(stk, ls).await),
+                None => fmt_labels_step(stk, ls).await,
             };
             format!("{{{body}}}")
         }
@@ -321,7 +338,7 @@ pub fn fmt_ty(t: &Ty) -> String {
     }
 }
 
-pub(super) fn fmt_row(r: &Row) -> String {
+async fn fmt_row_step(stk: &mut Stk, r: &Row) -> String {
     match r {
         Row::Empty => String::new(),
         // An explicit empty row (`! {}`) is pure; print it like `Row::Empty` unless
@@ -336,8 +353,8 @@ pub(super) fn fmt_row(r: &Row) -> String {
         Row::Cons(ls, tl) => {
             let body = match tl {
                 Some(v) if ls.is_empty() => format!("| {v}"),
-                Some(v) => format!("{} | {v}", fmt_labels(ls)),
-                None => fmt_labels(ls),
+                Some(v) => format!("{} | {v}", fmt_labels_step(stk, ls).await),
+                None => fmt_labels_step(stk, ls).await,
             };
             format!(" ! {{{body}}}")
         }
@@ -395,6 +412,14 @@ impl Fmt<'_> {
     }
 
     pub(super) fn fmt_param(&self, p: &Param) -> String {
+        Stack::new()
+            .enter(|stk| self.fmt_param_step(stk, p))
+            .finish()
+    }
+    pub(super) async fn fmt_param_child(&self, stk: &mut Stk, p: &Param) -> String {
+        stk.descend(|stk| self.fmt_param_step(stk, p)).await
+    }
+    pub(super) async fn fmt_param_step(&self, stk: &mut Stk, p: &Param) -> String {
         let pre = if p.borrow {
             format!("{} ", kw::BORROW)
         } else {
@@ -414,7 +439,7 @@ impl Fmt<'_> {
             Some(d) => format!(
                 "{base} {} {}",
                 kw::COLON_EQ,
-                self.fmt_expr(d, 0, Mode::Flat)
+                self.fmt_expr_child(stk, d, 0, Mode::Flat).await
             ),
             None => base,
         }
@@ -472,10 +497,13 @@ impl Fmt<'_> {
         let eff_suffix = |effs: &[EffLabel]| {
             // An open declaration row forwards a signature row variable, printed
             // as its tail: `! {A | e}` (or `! {| e}` when it names only the tail).
-            let tail = d
-                .eff_tail
-                .as_deref()
-                .map_or_else(String::new, |t| format!(" | {t}"));
+            let tail = d.eff_tail.as_deref().map_or_else(String::new, |t| {
+                if effs.is_empty() && t.starts_with(names::WILD) {
+                    format!("| {t}")
+                } else {
+                    format!(" | {t}")
+                }
+            });
             if effs.is_empty() && d.eff_tail.is_none() {
                 // An explicit empty declaration row is pure; omit it unless the
                 // printer is configured to surface the empty row.
@@ -677,4 +705,8 @@ impl Fmt<'_> {
         }
         s
     }
+}
+
+async fn type_child(stk: &mut Stk, t: &Ty) -> String {
+    stk.descend(|stk| fmt_ty_step(stk, t)).await
 }

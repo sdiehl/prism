@@ -1,6 +1,6 @@
 [package]
 name = "prism"
-version = "0.30.0"
+version = "0.31.0"
 authors = ["Stephen Diehl <stephen.m.diehl@gmail.com>"]
 categories = ["compilers"]
 default-run = "prism"
@@ -36,7 +36,7 @@ num-bigint = "0.5.0"
 prism-common = { path = "crates/prism-common" }
 prism-core = { path = "crates/prism-core", features = ["test-hooks"] }
 prism-syntax = { path = "crates/prism-syntax" }
-rstest = "0.27.0"
+rstest = "0.29.1"
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["unbounded_depth"] }
 
@@ -170,7 +170,7 @@ exclude = ["tools/prismup"]
 resolver = "2"
 
 [workspace.package]
-version = "0.30.0"
+version = "0.31.0"
 authors = ["Stephen Diehl <stephen.m.diehl@gmail.com>"]
 edition = "2021"
 license = "MIT"

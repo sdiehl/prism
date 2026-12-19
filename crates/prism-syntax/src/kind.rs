@@ -14,7 +14,7 @@
 // Type` is `Fun(Type, Fun(Nat, Type))`. HKT of a variable head (`f(a)`) is still
 // handled structurally by `App`/`Con` unification; an unannotated parameter
 // defaults to `Type` so the whole existing corpus is unchanged.
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Default)]
+#[derive(Debug, Default)]
 pub enum Kind {
     #[default]
     Type,
@@ -37,13 +37,92 @@ impl Kind {
         })
     }
 
+    /// The ground kinds at the leaves, left to right, joined by arrows.
     #[must_use]
     pub fn show(&self) -> String {
+        let mut out = String::new();
+        let mut pending = vec![self];
+        while let Some(kind) = pending.pop() {
+            let leaf = match kind {
+                Self::Type => "Type",
+                Self::Row => "Row",
+                Self::Nat => "Nat",
+                Self::Fun(a, b) => {
+                    pending.extend([&**b, &**a]);
+                    continue;
+                }
+            };
+            if !out.is_empty() {
+                out.push_str(" -> ");
+            }
+            out.push_str(leaf);
+        }
+        out
+    }
+
+    // A ground kind copies itself, an arrow leaves a shell whose sides the
+    // caller fills in.
+    fn shell(&self) -> Self {
         match self {
-            Self::Type => "Type".into(),
-            Self::Row => "Row".into(),
-            Self::Nat => "Nat".into(),
-            Self::Fun(a, b) => format!("{} -> {}", a.show(), b.show()),
+            Self::Type => Self::Type,
+            Self::Row => Self::Row,
+            Self::Nat => Self::Nat,
+            Self::Fun(..) => Self::Fun(Box::default(), Box::default()),
+        }
+    }
+}
+
+// An arrow is as long as a constructor's parameter list, so copying, comparing
+// and freeing one walk a heap work list rather than the native stack.
+impl Clone for Kind {
+    fn clone(&self) -> Self {
+        let mut out = self.shell();
+        if let Self::Fun(..) = self {
+            let mut pending = vec![(self, &mut out)];
+            while let Some(pair) = pending.pop() {
+                if let (Self::Fun(a, b), Self::Fun(x, y)) = pair {
+                    (**x, **y) = (a.shell(), b.shell());
+                    pending.extend([(&**a, &mut **x), (&**b, &mut **y)]);
+                }
+            }
+        }
+        out
+    }
+}
+
+impl PartialEq for Kind {
+    fn eq(&self, other: &Self) -> bool {
+        let mut pending = Vec::new();
+        let mut pair = (self, other);
+        loop {
+            match pair {
+                (Self::Fun(a, b), Self::Fun(x, y)) => pending.extend([(&**a, &**x), (&**b, &**y)]),
+                (a, b) if std::mem::discriminant(a) == std::mem::discriminant(b) => {}
+                _ => return false,
+            }
+            let Some(next) = pending.pop() else {
+                return true;
+            };
+            pair = next;
+        }
+    }
+}
+
+impl Eq for Kind {}
+
+impl Drop for Kind {
+    fn drop(&mut self) {
+        // A kind with no arrow below it has nothing nested to take apart, which
+        // is also what ends the teardown of each emptied arrow below.
+        let Self::Fun(a, b) = self else { return };
+        if !matches!((&**a, &**b), (Self::Fun(..), _) | (_, Self::Fun(..))) {
+            return;
+        }
+        let mut pending = vec![std::mem::take(&mut **a), std::mem::take(&mut **b)];
+        while let Some(mut kind) = pending.pop() {
+            if let Self::Fun(a, b) = &mut kind {
+                pending.extend([std::mem::take(&mut **a), std::mem::take(&mut **b)]);
+            }
         }
     }
 }

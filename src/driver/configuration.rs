@@ -1,6 +1,7 @@
 //! Checked configuration. Identity and admissibility use the original program.
 //! A separate checked function specializes the library codecs to the entry type.
 
+pub use prism_common::limits::DEFAULT_STEPS;
 use std::collections::BTreeSet;
 use std::io;
 
@@ -22,7 +23,6 @@ const RECIPE_DOMAIN: &str = "prism-config-recipe-v1";
 const WIRE: &str = "Wire";
 const JSON: &str = "Json";
 const CODEC: &str = "prism_config_materialize";
-pub const DEFAULT_STEPS: usize = 1_000_000;
 
 #[derive(Debug)]
 pub struct Profile {

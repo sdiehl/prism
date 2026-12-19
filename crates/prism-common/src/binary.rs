@@ -14,6 +14,8 @@
 //! unbounded work. The schemas that ride this substrate, their tag values, and
 //! their envelope layouts stay 100% in the two codecs.
 
+pub use crate::limits::{MAX_EXPANSION, MAX_NODES, WIRE_LEN_MAX};
+
 /// The parse failures a hostile or stale `def` frame can produce.
 ///
 /// Decode is total: every malformed input lands on one of these rather than a
@@ -32,9 +34,14 @@ pub enum CodecError {
     Malformed,
     /// A node or dependency index pointed outside its table.
     BadReference,
-    /// Reconstruction crossed a budget: the node-expansion count, or the
-    /// nesting-depth watermark that bounds one spine of the rebuilt tree.
+    /// A definition exceeded its nesting depth.
     DepthLimit,
+    /// A suspended value exceeded its nesting depth.
+    SuspendDepthLimit,
+    /// The reconstructed tree exceeded its expansion budget.
+    ExpansionLimit,
+    /// The encoded node table exceeded its entry limit.
+    NodeLimit,
     /// Bytes remained after the frame was fully decoded.
     TrailingBytes,
     /// A string field held bytes that were not valid UTF-8.
@@ -64,7 +71,10 @@ impl std::fmt::Display for CodecError {
             Self::TooLarge => "a length prefix exceeded its bound",
             Self::Malformed => "a tag or discriminant had no valid interpretation",
             Self::BadReference => "a node or dependency index was out of range",
-            Self::DepthLimit => "the reconstructed graph exceeded an expansion or depth budget",
+            Self::DepthLimit => "definition nesting exceeds MAX_DECODE_DEPTH",
+            Self::SuspendDepthLimit => "suspended value nesting exceeds MAX_SUSPEND_DEPTH",
+            Self::ExpansionLimit => "the reconstructed tree exceeds MAX_EXPANSION",
+            Self::NodeLimit => "the node table exceeds MAX_NODES",
             Self::TrailingBytes => "trailing bytes after the decoded frame",
             Self::Utf8 => "a string field was not valid UTF-8",
             Self::Digest => "a content-hash field was not a well-formed digest",
@@ -80,15 +90,6 @@ impl std::error::Error for CodecError {}
 pub const VARINT_MAX_BYTES: usize = 10;
 const VARINT_CONT: u8 = 0x80;
 const VARINT_LOW: u64 = 0x7f;
-pub const WIRE_LEN_MAX: u64 = 1 << 20;
-
-// The node table and the reconstructed graph are both bounded: a table larger than
-// this, or a reconstruction that expands past this many nodes (a shared-DAG
-// blow-up), is rejected rather than allowed to exhaust memory. Both codecs size
-// their node tables and reconstruction budgets from here.
-pub const MAX_NODES: u64 = 1 << 20;
-pub const MAX_EXPANSION: usize = 1 << 22;
-
 // ------------------------------- writing ----------------------------------
 
 pub fn put_uvarint(out: &mut Vec<u8>, mut n: u64) {
@@ -243,6 +244,18 @@ impl<'a> Reader<'a> {
         usize::try_from(n).map_err(|_| CodecError::TooLarge)
     }
 
+    /// Read the node-table size before allocating any entries.
+    ///
+    /// # Errors
+    /// Returns the varint error or [`CodecError::NodeLimit`] for oversized tables.
+    pub fn node_count(&mut self) -> Result<usize, CodecError> {
+        let count = self.uvarint()?;
+        if count > MAX_NODES {
+            return Err(CodecError::NodeLimit);
+        }
+        usize::try_from(count).map_err(|_| CodecError::NodeLimit)
+    }
+
     /// # Errors
     /// [`CodecError::Truncated`] when fewer than `n` bytes remain.
     pub fn bytes(&mut self, n: usize) -> Result<&'a [u8], CodecError> {
@@ -347,6 +360,13 @@ mod tests {
             Reader::new(&[0x80]).uvarint().unwrap_err(),
             CodecError::Truncated
         );
+    }
+
+    #[test]
+    fn node_table_limit_is_distinct_from_field_length() {
+        let mut buf = Vec::new();
+        put_uvarint(&mut buf, super::MAX_NODES + 1);
+        assert_eq!(Reader::new(&buf).node_count(), Err(CodecError::NodeLimit));
     }
 
     #[test]

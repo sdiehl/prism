@@ -9,19 +9,19 @@ effect Ask
 effect Tell
   tell() : Int
 
-fn direct(action : () -> Int ! {Ask | e}) : Int =
+fn direct(action : () -> Int ! {Ask, Tell | e}) : Int =
   handle action() with
     ask() resume k => k(tell() + 1)
     return r => r
 
-fn through_thunk(action : () -> Int ! {Ask | e}) : Int =
+fn through_thunk(action : () -> Int ! {Ask, Tell | e}) : Int =
   handle action() with
     ask() resume k =>
       let th = \() -> k(tell() + 1)
       th()
     return r => r
 
-fn multishot(action : () -> Int ! {Ask | e}) : Int =
+fn multishot(action : () -> Int ! {Ask, Tell | e}) : Int =
   handle action() with
     ask() resume k => k(tell() + 1) + k(0)
     return r => r

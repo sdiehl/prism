@@ -26,6 +26,9 @@
 //!   fully instantiated seed call-site signature, so the emitted loop verifies
 //!   before erasure.
 
+use prism_common::limits::{SIZE_BUDGET, UNFOLD_BUDGET};
+use prism_common::worklist;
+use prism_common::worklist::{Descend, Stack, Stk};
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::types::ty::EffRow;
@@ -42,9 +45,8 @@ use super::specialize_support::{
 use super::traverse::Visit;
 use super::verify::substitute_core_type;
 use super::{
-    on_core_stack, CompSig, CoreFnSig, CoreInstantiation, CoreType, TypedBinder, TypedComp,
-    TypedCompKind, TypedCore, TypedCoreFn, TypedPattern, TypedValue, TypedValueKind,
-    UncheckedTypedCore,
+    CompSig, CoreFnSig, CoreInstantiation, CoreType, TypedBinder, TypedComp, TypedCompKind,
+    TypedCore, TypedCoreFn, TypedPattern, TypedValue, TypedValueKind, UncheckedTypedCore,
 };
 
 mod cleanup;
@@ -58,13 +60,6 @@ use plan::{classify, join_is_closed, stream_eq};
 use recognize::{comp_pure, resolve_consumer, resolve_stream, stream_pure, stream_role, Consumer};
 #[cfg(test)]
 use recognize::{fn_pure, forced_params, value_pure, value_thunks_pure};
-
-// A seed whose symbolic driving takes more than this many reduction steps aborts
-// to not-fusing. Matches the legacy budget exactly.
-const UNFOLD_BUDGET: u32 = 4000;
-// A driven `Step` tree larger than this many nodes aborts to not-fusing.
-// Matches the legacy budget exactly.
-const SIZE_BUDGET: usize = 20_000;
 
 /// Rewrite counts for typed stream fusion.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -92,7 +87,7 @@ struct StepCtors {
 /// with the single stream-typed argument recursively a nested pipeline. The
 /// explicit instantiation from the resolved call travels with the node so a
 /// rebuilt tail call keeps its witnesses.
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 struct StreamExpr {
     comb: Sym,
     instantiation: Vec<CoreInstantiation>,
@@ -105,6 +100,45 @@ enum Arg {
     Val(TypedValue),
     /// The stream-typed argument: the inner pipeline this combinator consumes.
     Stream(Box<StreamExpr>),
+}
+
+impl StreamExpr {
+    fn copy_head(&self) -> Self {
+        Self {
+            comb: self.comb,
+            instantiation: self.instantiation.clone(),
+            args: Vec::with_capacity(self.args.len()),
+        }
+    }
+}
+
+impl Clone for StreamExpr {
+    fn clone(&self) -> Self {
+        let mut root = self.copy_head();
+        worklist::visit((self, &mut root), |(source, target), work| {
+            target.args.extend(source.args.iter().map(|arg| match arg {
+                Arg::Val(value) => Arg::Val(value.clone()),
+                Arg::Stream(inner) => Arg::Stream(Box::new(inner.copy_head())),
+            }));
+            for (from, to) in source.args.iter().zip(&mut target.args) {
+                if let (Arg::Stream(from), Arg::Stream(to)) = (from, to) {
+                    work.push((from.as_ref(), to.as_mut()));
+                }
+            }
+        });
+        root
+    }
+}
+
+impl Drop for StreamExpr {
+    fn drop(&mut self) {
+        let mut args = std::mem::take(&mut self.args);
+        while let Some(arg) = args.pop() {
+            if let Arg::Stream(mut inner) = arg {
+                args.append(&mut inner.args);
+            }
+        }
+    }
 }
 
 /// A combinator's role in a pipeline: a producer forces no stream parameter, a
@@ -145,6 +179,36 @@ enum Step {
     },
 }
 
+impl Step {
+    /// Move every sub-step that has sub-steps of its own out to `out`, leaving
+    /// an exhausted step in its place.
+    fn detach_nested(&mut self, out: &mut Vec<Self>) {
+        let mut detach = |step: &mut Self| {
+            if matches!(step, Self::Branch { .. } | Self::Let { .. }) {
+                out.push(std::mem::replace(step, Self::Done));
+            }
+        };
+        match self {
+            Self::Branch { then, els, .. } => {
+                detach(then);
+                detach(els);
+            }
+            Self::Let { body, .. } => detach(body),
+            Self::Done | Self::Yield { .. } | Self::Skip { .. } => {}
+        }
+    }
+}
+
+impl Drop for Step {
+    fn drop(&mut self) {
+        let mut nested = Vec::new();
+        self.detach_nested(&mut nested);
+        while let Some(mut step) = nested.pop() {
+            step.detach_nested(&mut nested);
+        }
+    }
+}
+
 /// The context threaded through recognition and driving: the program's
 /// functions by name, a purity memo, and the deterministic fresh-name and join
 /// counters.
@@ -164,10 +228,10 @@ struct Cx {
 /// rewrite).
 #[must_use]
 pub fn fuse<P>(core: TypedCore<P>) -> (UncheckedTypedCore<P>, FuseStats) {
-    on_core_stack(|| fuse_on_core_stack(core))
+    fuse_functions(core)
 }
 
-fn fuse_on_core_stack<P>(core: TypedCore<P>) -> (UncheckedTypedCore<P>, FuseStats) {
+fn fuse_functions<P>(core: TypedCore<P>) -> (UncheckedTypedCore<P>, FuseStats) {
     let source_functions = core.into_unchecked().into_functions();
     let mut cx = Cx {
         fns: source_functions
@@ -237,17 +301,33 @@ fn binder_var(binder: &TypedBinder) -> TypedValue {
 // argument (a `Var` bound upstream to a combinator call) can be resolved.
 fn rewrite_body(body: &TypedComp, cx: &mut Cx) -> TypedComp {
     let mut env: BTreeMap<Sym, TypedComp> = BTreeMap::new();
-    rewrite_in(body, &mut env, cx)
+    // Only a bind or a call can be or open a seed scope at the root; any other
+    // root is rebuilt from its rewritten children.
+    if matches!(
+        body.kind(),
+        TypedCompKind::Bind(..) | TypedCompKind::Call { .. }
+    ) {
+        Stack::new()
+            .enter(|stk| rewrite_in(stk, body, &mut env, cx))
+            .finish()
+    } else {
+        SeedScope { env: &mut env, cx }.descend_comp(body, &())
+    }
 }
 
-fn rewrite_in(c: &TypedComp, env: &mut BTreeMap<Sym, TypedComp>, cx: &mut Cx) -> TypedComp {
+async fn rewrite_in(
+    stk: &mut Stk,
+    c: &TypedComp,
+    env: &mut BTreeMap<Sym, TypedComp>,
+    cx: &mut Cx,
+) -> TypedComp {
     match c.kind() {
         TypedCompKind::Bind(first, binder, rest) => {
-            let first2 = rewrite_in(first, env, cx);
+            let first2 = stk.descend(|stk| rewrite_in(stk, first, env, cx)).await;
             // Record the binding so a later seed can resolve it to its
             // definition.
             env.insert(binder.name(), first.as_ref().clone());
-            let rest2 = rewrite_in(rest, env, cx);
+            let rest2 = stk.descend(|stk| rewrite_in(stk, rest, env, cx)).await;
             env.remove(&binder.name());
             TypedComp::new(
                 c.sig().clone(),
@@ -255,29 +335,28 @@ fn rewrite_in(c: &TypedComp, env: &mut BTreeMap<Sym, TypedComp>, cx: &mut Cx) ->
             )
         }
         TypedCompKind::Call { .. } => try_fuse_call(c, env, cx).unwrap_or_else(|| c.clone()),
-        _ => descend_rewrite(c, env, cx),
+        _ => SeedScope { env, cx }.descend_comp_step(stk, c, &()).await,
     }
 }
 
 // Structural recursion for the non-seed-bearing cases, tracking no new bindings
 // (only `Bind` introduces the let scope a seed needs).
-fn descend_rewrite(c: &TypedComp, env: &mut BTreeMap<Sym, TypedComp>, cx: &mut Cx) -> TypedComp {
-    struct R<'a> {
-        env: &'a mut BTreeMap<Sym, TypedComp>,
-        cx: &'a mut Cx,
-    }
-    impl Rewrite for R<'_> {
-        type Ctx = ();
-        fn comp(&mut self, c: &TypedComp, (): &()) -> TypedComp {
-            match c.kind() {
-                TypedCompKind::Bind(..) | TypedCompKind::Call { .. } => {
-                    rewrite_in(c, self.env, self.cx)
-                }
-                _ => self.descend_comp(c, &()),
+struct SeedScope<'a> {
+    env: &'a mut BTreeMap<Sym, TypedComp>,
+    cx: &'a mut Cx,
+}
+
+impl Rewrite for SeedScope<'_> {
+    type Ctx = ();
+    async fn comp_step(&mut self, stk: &mut Stk, c: &TypedComp, (): &()) -> TypedComp {
+        match c.kind() {
+            TypedCompKind::Bind(..) | TypedCompKind::Call { .. } => {
+                stk.descend(|stk| rewrite_in(stk, c, self.env, self.cx))
+                    .await
             }
+            _ => self.descend_comp_step(stk, c, &()).await,
         }
     }
-    R { env, cx }.descend_comp(c, &())
 }
 
 // Try to recognize and fuse a seed call. Returns the redirected call (to a
@@ -313,6 +392,18 @@ fn try_fuse_call(
 // kept symbolic. Returns the fused `Step` tree, or `None` on any unrecognized
 // shape or budget overrun.
 fn drive(s: &StreamExpr, ctors: StepCtors, cx: &mut Cx, budget: &mut u32) -> Option<Step> {
+    Stack::new()
+        .enter(|stk| drive_step(stk, s, ctors, cx, budget))
+        .finish()
+}
+
+async fn drive_step(
+    stk: &mut Stk,
+    s: &StreamExpr,
+    ctors: StepCtors,
+    cx: &mut Cx,
+    budget: &mut u32,
+) -> Option<Step> {
     if *budget == 0 {
         return None;
     }
@@ -320,7 +411,7 @@ fn drive(s: &StreamExpr, ctors: StepCtors, cx: &mut Cx, budget: &mut u32) -> Opt
     let def = cx.fns.get(&s.comb)?.clone();
     match stream_role(s.comb, cx)? {
         Role::Producer => drive_producer(&def, s, ctors, cx),
-        Role::Transformer(i) => drive_transformer(&def, s, i, ctors, cx, budget),
+        Role::Transformer(i) => drive_transformer(stk, &def, s, i, ctors, cx, budget).await,
     }
 }
 
@@ -339,7 +430,8 @@ fn drive_producer(
 
 // A transformer: drive its inner stream, then push its match through the inner
 // step's leaves (case-of-case), fusing away the intermediate constructor.
-fn drive_transformer(
+async fn drive_transformer(
+    stk: &mut Stk,
     def: &TypedCoreFn,
     s: &StreamExpr,
     idx: usize,
@@ -350,7 +442,9 @@ fn drive_transformer(
     let Arg::Stream(inner) = &s.args[idx] else {
         return None;
     };
-    let inner_step = drive(inner, ctors, cx, budget)?;
+    let inner_step = stk
+        .descend(|stk| drive_step(stk, inner, ctors, cx, budget))
+        .await?;
     // Inline the transformer's step body with its value arguments bound; the
     // stream parameter is left free (its forcing site is where the inner step
     // plugs in).
@@ -358,11 +452,12 @@ fn drive_transformer(
     let step = step_body_of(def, &s.instantiation, &sub, cx)?;
     // `step` is `Bind(force(seqparam)(()), st, Case st arms)`; compose.
     let (_st, arms) = force_case_of(&step, def.params()[idx].name())?;
-    compose(&inner_step, &arms, s, idx, ctors, cx)
+    compose(stk, &inner_step, &arms, s, idx, ctors, cx).await
 }
 
 // Push the transformer's match `Case st arms` through the inner step's leaves.
-fn compose(
+async fn compose(
+    stk: &mut Stk,
     inner: &Step,
     arms: &[Arm],
     s: &StreamExpr,
@@ -379,8 +474,12 @@ fn compose(
             next: replace_stream(s, idx, next.clone()),
         }),
         Step::Branch { cond, then, els } => {
-            let t = compose(then, arms, s, idx, ctors, cx)?;
-            let e = compose(els, arms, s, idx, ctors, cx)?;
+            let t = stk
+                .descend(|stk| compose(stk, then, arms, s, idx, ctors, cx))
+                .await?;
+            let e = stk
+                .descend(|stk| compose(stk, els, arms, s, idx, ctors, cx))
+                .await?;
             Some(Step::Branch {
                 cond: cond.clone(),
                 then: Box::new(t),
@@ -388,7 +487,9 @@ fn compose(
             })
         }
         Step::Let { binder, comp, body } => {
-            let b = compose(body, arms, s, idx, ctors, cx)?;
+            let b = stk
+                .descend(|stk| compose(stk, body, arms, s, idx, ctors, cx))
+                .await?;
             Some(Step::Let {
                 binder: binder.clone(),
                 comp: comp.clone(),
@@ -457,13 +558,16 @@ fn reduce_leaf(
     cx: &mut Cx,
 ) -> Option<Step> {
     let mut env: BTreeMap<Sym, StreamExpr> = BTreeMap::new();
-    reduce_leaf_env(c, tail, ctors, &mut env, cx)
+    Stack::new()
+        .enter(|stk| reduce_leaf_env(stk, c, tail, ctors, &mut env, cx))
+        .finish()
 }
 
 // The recursive worker: `env` maps the leaf's intermediate binders (producer
 // self-tails and this stage's rebuilt tails) to their pipeline trees, so a
 // constructed cons tail resolves to a `StreamExpr` rather than a live call.
-fn reduce_leaf_env(
+async fn reduce_leaf_env(
+    stk: &mut Stk,
     c: &TypedComp,
     tail: Option<&(Sym, StreamExpr)>,
     ctors: StepCtors,
@@ -488,8 +592,14 @@ fn reduce_leaf_env(
             _ => None,
         },
         TypedCompKind::If(cond, yes, no) => {
-            let then = reduce_leaf_env(yes, tail, ctors, &mut env.clone(), cx)?;
-            let els = reduce_leaf_env(no, tail, ctors, &mut env.clone(), cx)?;
+            let mut scope = env.clone();
+            let then = stk
+                .descend(|stk| reduce_leaf_env(stk, yes, tail, ctors, &mut scope, cx))
+                .await?;
+            let mut scope = env.clone();
+            let els = stk
+                .descend(|stk| reduce_leaf_env(stk, no, tail, ctors, &mut scope, cx))
+                .await?;
             Some(Step::Branch {
                 cond: cond.clone(),
                 then: Box::new(then),
@@ -523,13 +633,17 @@ fn reduce_leaf_env(
                 if is_stream_comb(*callee, cx) {
                     let se = stream_from_tailcall(*callee, instantiation, args, tail, env, cx)?;
                     env.insert(binder.name(), se);
-                    return reduce_leaf_env(rest, tail, ctors, env, cx);
+                    return stk
+                        .descend(|stk| reduce_leaf_env(stk, rest, tail, ctors, env, cx))
+                        .await;
                 }
             }
             // Otherwise a pure head computation (a reduced mapper/predicate
             // application) scoped over the rest of the leaf.
             if comp_pure(first, cx) {
-                let body = reduce_leaf_env(rest, tail, ctors, env, cx)?;
+                let body = stk
+                    .descend(|stk| reduce_leaf_env(stk, rest, tail, ctors, env, cx))
+                    .await?;
                 return Some(Step::Let {
                     binder: binder.clone(),
                     comp: first.clone(),
@@ -707,22 +821,31 @@ fn force_case_of(step: &TypedComp, seqparam: Sym) -> Option<(Sym, Vec<Arm>)> {
 // collapsing to a literal. Returns `None` on budget overrun.
 fn normalize(c: &TypedComp, cx: &mut Cx) -> Option<TypedComp> {
     let mut steps = UNFOLD_BUDGET;
-    normalize_go(c, cx, &mut steps)
+    Stack::new()
+        .enter(|stk| normalize_go(stk, c, cx, &mut steps))
+        .finish()
 }
 
-fn normalize_go(c: &TypedComp, cx: &mut Cx, steps: &mut u32) -> Option<TypedComp> {
+async fn normalize_go(
+    stk: &mut Stk,
+    c: &TypedComp,
+    cx: &mut Cx,
+    steps: &mut u32,
+) -> Option<TypedComp> {
     if *steps == 0 {
         return None;
     }
     *steps -= 1;
     match c.kind() {
         TypedCompKind::Bind(first, binder, rest) => {
-            let first = normalize_go(first, cx, steps)?;
+            let first = stk
+                .descend(|stk| normalize_go(stk, first, cx, steps))
+                .await?;
             if let TypedCompKind::Return(value) = first.kind() {
                 let mut sub = BTreeMap::new();
                 sub.insert(binder.name(), value.clone());
                 let rest = subst(rest, &sub, cx);
-                return normalize_go(&rest, cx, steps);
+                return stk.descend(|stk| normalize_go(stk, &rest, cx, steps)).await;
             }
             Some(TypedComp::new(
                 c.sig().clone(),
@@ -730,7 +853,9 @@ fn normalize_go(c: &TypedComp, cx: &mut Cx, steps: &mut u32) -> Option<TypedComp
             ))
         }
         TypedCompKind::Force(value) => match &peel(value).kind {
-            TypedValueKind::Thunk(inner) => normalize_go(inner, cx, steps),
+            TypedValueKind::Thunk(inner) => {
+                stk.descend(|stk| normalize_go(stk, inner, cx, steps)).await
+            }
             _ => Some(c.clone()),
         },
         TypedCompKind::App {
@@ -738,7 +863,9 @@ fn normalize_go(c: &TypedComp, cx: &mut Cx, steps: &mut u32) -> Option<TypedComp
             instantiation,
             args,
         } => {
-            let head = normalize_go(callee, cx, steps)?;
+            let head = stk
+                .descend(|stk| normalize_go(stk, callee, cx, steps))
+                .await?;
             if let TypedCompKind::Lam(params, body) = head.kind() {
                 if params.len() == args.len() {
                     let sub: BTreeMap<Sym, TypedValue> = params
@@ -747,7 +874,7 @@ fn normalize_go(c: &TypedComp, cx: &mut Cx, steps: &mut u32) -> Option<TypedComp
                         .zip(args.iter().cloned())
                         .collect();
                     let body = subst(body, &sub, cx);
-                    return normalize_go(&body, cx, steps);
+                    return stk.descend(|stk| normalize_go(stk, &body, cx, steps)).await;
                 }
             }
             Some(TypedComp::new(
@@ -762,7 +889,8 @@ fn normalize_go(c: &TypedComp, cx: &mut Cx, steps: &mut u32) -> Option<TypedComp
         TypedCompKind::If(cond, yes, no) => match &peel(cond).kind {
             TypedValueKind::Bool(b) => {
                 let branch = if *b { yes } else { no };
-                normalize_go(branch, cx, steps)
+                stk.descend(|stk| normalize_go(stk, branch, cx, steps))
+                    .await
             }
             _ => Some(c.clone()),
         },
@@ -783,7 +911,7 @@ fn normalize_go(c: &TypedComp, cx: &mut Cx, steps: &mut u32) -> Option<TypedComp
                                 }
                             }
                             let body = subst(body, &sub, cx);
-                            return normalize_go(&body, cx, steps);
+                            return stk.descend(|stk| normalize_go(stk, &body, cx, steps)).await;
                         }
                     }
                 }

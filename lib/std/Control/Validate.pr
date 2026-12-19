@@ -73,7 +73,7 @@ pub fn disputes(errs : List(e)) : Unit ! {Validate(e)} =
 -- ```output
 -- [bad field]
 -- ```
-pub fn tolerate(action : () -> a ! {Validate(e) | r}) : Option(a) ! {Validate(e) | r} =
+pub fn tolerate(action : () -> a ! {Validate(e) | _}) : Option(a) ! {Validate(e) | _} =
   match capture_validate(action) of
     (value, errs) =>
       disputes(errs)

@@ -13,14 +13,15 @@ use prism_common::format::FormatTag;
 use serde::{Deserialize, Serialize};
 
 use super::{file_name, resolve_input, tool_package_source, CmdError, CmdResult};
-use crate::driver::PRELUDE;
+use crate::driver::{check_on_in, node_evidence, PRELUDE};
 use crate::error::{Error, SourceMap};
 use crate::lex::{lex_raw, Token};
 use crate::names::bare_name;
 use crate::parse::parse;
 use crate::resolve::{module_source, resolve_modules_seeing};
-use crate::scheme_canon::{canonical_scheme, SCHEME_CANON_CONTRACT};
+use crate::scheme_canon::{decode_scheme, display_scheme, schemes_agree, SCHEME_CANON_CONTRACT};
 use crate::syntax::ast::{Decl, ImportDecl, Ty};
+use crate::types::ty::Type;
 use crate::{dump_on, with_prelude, Config, OptLevel, Root};
 
 const NATIVE_CHECKER: &str = "prism-bootstrap";
@@ -87,18 +88,14 @@ const SHADOW_NAME: &str = "prism-t1";
 const AUTHORITY: &str = "rust";
 const STATUS_PARITY: &str = "parity";
 const STATUS_DISAGREEMENT: &str = "disagreement";
-const PROTOCOL_VERSION: &str = "3";
+const PROTOCOL_VERSION: &str = "4";
 const RECORD_HEADER: &str = "BOOTSTRAP";
 const RECORD_COVERAGE: &str = "COVERAGE";
 const RECORD_UNSUPPORTED: &str = "UNSUPPORTED";
 const RECORD_USE: &str = "USE";
 const RECORD_FACT: &str = "FACT";
-const RECORD_DIFF: &str = "DIFF";
+const RECORD_END: &str = "END";
 const RECORD_ERROR: &str = "ERROR";
-const DIFF_NONE: &str = "NONE";
-const DIFF_AT: &str = "AT";
-const DIFF_LEFT_END: &str = "LEFT_END";
-const DIFF_RIGHT_END: &str = "RIGHT_END";
 const PERCENT_SCALE: f64 = 100.0;
 const BUNDLE_LABEL: &str = "bootstrap checker";
 const TOOL_PACKAGE: &str = "tc";
@@ -107,13 +104,11 @@ const TC_MODULE: &str = "Tc";
 const CHECKER_SRC: &str = include_str!("../../../../packages/tc/src/Bootstrap.pr");
 const TC_SRC: &str = include_str!("../../../../packages/tc/src/Tc.pr");
 
-#[derive(Deserialize)]
+#[derive(Default)]
 struct RustFacts {
-    decls: Vec<RustDecl>,
-    nodes: HashMap<u32, NodeFacts>,
-    #[serde(skip)]
+    types: HashMap<String, Type>,
+    nodes: BTreeMap<u32, Vec<String>>,
     references: HashMap<String, Vec<Reference>>,
-    #[serde(skip)]
     constraints: HashMap<String, Vec<String>>,
 }
 
@@ -137,12 +132,6 @@ struct Node {
     children: Vec<Self>,
 }
 
-#[derive(Deserialize)]
-struct NodeFacts {
-    #[serde(default)]
-    evidence: Vec<String>,
-}
-
 #[derive(Debug, PartialEq, Serialize)]
 struct Reference {
     at: usize,
@@ -152,34 +141,33 @@ struct Reference {
 
 impl Node {
     fn collect(&self, facts: &RustFacts, out: &mut Vec<Reference>) {
-        let dictionaries = facts
-            .nodes
-            .get(&self.id)
-            .map_or_default(|f| f.evidence.clone());
-        if (self.kind == "var" && self.span[0] < self.span[1]) || !dictionaries.is_empty() {
-            out.push(Reference {
-                at: self.span[0],
-                target: if self.kind == "var" {
-                    String::new()
-                } else {
-                    format!("<{}>", self.kind)
-                },
-                dictionaries,
-            });
-        }
-        for child in &self.children {
-            child.collect(facts, out);
+        let mut pending = vec![self];
+        while let Some(node) = pending.pop() {
+            let dictionaries = facts.nodes.get(&node.id).cloned().unwrap_or_default();
+            if (node.kind == "var" && node.span[0] < node.span[1]) || !dictionaries.is_empty() {
+                out.push(Reference {
+                    at: node.span[0],
+                    target: if node.kind == "var" {
+                        String::new()
+                    } else {
+                        format!("<{}>", node.kind)
+                    },
+                    dictionaries,
+                });
+            }
+            pending.extend(node.children.iter().rev());
         }
     }
 }
 
 fn signature_vars(ty: &Ty, vars: &mut Vec<String>) {
-    if let Ty::Var(name) | Ty::App(name, _) = ty {
-        if !vars.contains(name) {
-            vars.push(name.clone());
+    for ty in ty.walk() {
+        if let Ty::Var(name) | Ty::App(name, _) = ty {
+            if !vars.contains(name) {
+                vars.push(name.clone());
+            }
         }
     }
-    ty.each_child(&mut |child| signature_vars(child, vars));
 }
 
 fn constraints(d: &Decl) -> Vec<String> {
@@ -262,12 +250,6 @@ fn references(
     Ok(result)
 }
 
-#[derive(Deserialize)]
-struct RustDecl {
-    name: String,
-    scheme: String,
-}
-
 #[derive(Debug, Serialize)]
 struct BootstrapReport {
     schema: FormatTag,
@@ -300,10 +282,12 @@ struct Unsupported {
 
 #[derive(Debug, Serialize)]
 struct ShadowFact {
+    #[serde(skip)]
+    ty: Option<Type>,
     constraints: Vec<String>,
     uses: Vec<Reference>,
     name: String,
-    scheme: String,
+    error: String,
 }
 
 #[derive(Debug, Serialize)]
@@ -330,7 +314,6 @@ struct Protocol {
     total_nodes: u32,
     unsupported: Vec<Unsupported>,
     facts: Vec<ShadowFact>,
-    first: Option<Divergence>,
 }
 
 struct TargetEvidence {
@@ -584,28 +567,25 @@ fn target_evidence(file: &Path, cfg: &Config) -> Result<TargetEvidence, CmdError
         .map_err(|error| (error, src.clone(), name.clone()))?;
     let surface = dump_on(DumpPhase::SurfaceSyntax, &src, &roots, cfg)
         .map_err(|error| (error, src.clone(), name.clone()))?;
-    let facts_text = dump_on(DumpPhase::TcFacts, &src, &roots, cfg)
-        .map_err(|error| (error, src.clone(), name.clone()))?;
-    let mut rust_facts: RustFacts = serde_json::from_str(&facts_text).map_err(|error| {
-        command_error(
-            format!("invalid Rust tc-facts artifact: {error}"),
-            &src,
-            &name,
-        )
-    })?;
+    let checked =
+        check_on_in(&src, &roots, cfg).map_err(|error| (error, src.clone(), name.clone()))?;
+    let mut rust_facts = RustFacts {
+        types: checked
+            .defs
+            .decls
+            .iter()
+            .map(|d| (d.name.clone(), d.ty.clone()))
+            .collect(),
+        nodes: node_evidence(&checked),
+        ..RustFacts::default()
+    };
     let tree = serde_json::from_str(&resolved)
         .map_err(|e| command_error(format!("invalid resolved syntax: {e}"), &src, &name))?;
     rust_facts.references = references(&src, &roots, tree, &mut rust_facts)
         .map_err(|error| (error, src.clone(), name.clone()))?;
     let support = support_declarations(&src, &roots, cfg)
         .map_err(|error| (error, src.clone(), name.clone()))?;
-    let oracle = rust_facts
-        .decls
-        .iter()
-        .map(|decl| format!("{} :: {}", decl.name, canonical_scheme(&decl.scheme)))
-        .collect::<Vec<_>>()
-        .join("\n");
-    let mut args = vec![tc_input, resolved, surface, oracle];
+    let mut args = vec![tc_input, resolved, surface];
     args.extend(support);
     Ok(TargetEvidence {
         src,
@@ -646,7 +626,7 @@ fn run_target(
     })?;
     let protocol =
         parse_protocol(&protocol_text).map_err(|message| command_error(message, &src, &name))?;
-    Ok(report_for(report_source, rust_facts, protocol))
+    Ok(report_for(report_source, &rust_facts, protocol))
 }
 
 fn checker_input(cfg: &Config) -> Result<(String, Vec<Root>), Error> {
@@ -666,19 +646,23 @@ fn checker_input(cfg: &Config) -> Result<(String, Vec<Root>), Error> {
     ))
 }
 
-fn report_for(report_source: String, rust_facts: RustFacts, protocol: Protocol) -> BootstrapReport {
-    let rust_by_name: HashMap<_, _> = rust_facts
-        .decls
-        .into_iter()
-        .map(|decl| (decl.name, canonical_scheme(&decl.scheme)))
-        .collect();
-    let mut first = protocol.first;
+fn report_for(
+    report_source: String,
+    rust_facts: &RustFacts,
+    protocol: Protocol,
+) -> BootstrapReport {
+    let mut first = None;
     let fact_reports = protocol
         .facts
         .into_iter()
         .enumerate()
         .map(|(index, mut fact)| {
-            let rust = rust_by_name.get(&fact.name).cloned();
+            let authority = rust_facts.types.get(&fact.name);
+            let rust = authority.map(display_scheme);
+            let prism = fact
+                .ty
+                .as_ref()
+                .map_or_else(|| fact.error.clone(), display_scheme);
             fact.uses.sort_by_key(|r| r.at);
             let expected = rust_facts
                 .references
@@ -686,12 +670,14 @@ fn report_for(report_source: String, rust_facts: RustFacts, protocol: Protocol) 
                 .map_or_default(Vec::as_slice);
             let constraints = rust_facts.constraints.get(&fact.name);
             fact.constraints.sort_unstable();
-            let agrees = rust.as_deref() == Some(fact.scheme.as_str())
-                && fact.uses == expected
-                && constraints == Some(&fact.constraints);
+            let structural = authority
+                .zip(fact.ty.as_ref())
+                .is_some_and(|(a, b)| schemes_agree(a, b));
+            let agrees =
+                structural && fact.uses == expected && constraints == Some(&fact.constraints);
             if !agrees && first.is_none() {
-                let (kind, left, right) = if rust.as_deref() != Some(fact.scheme.as_str()) {
-                    ("scheme", rust.clone(), Some(fact.scheme.clone()))
+                let (kind, left, right) = if !structural {
+                    ("scheme", rust.clone(), Some(prism.clone()))
                 } else if constraints != Some(&fact.constraints) {
                     (
                         "constraints",
@@ -722,7 +708,7 @@ fn report_for(report_source: String, rust_facts: RustFacts, protocol: Protocol) 
                 uses: fact.uses,
                 name: fact.name,
                 rust,
-                prism: fact.scheme,
+                prism,
                 agrees,
             }
         })
@@ -775,7 +761,7 @@ fn parse_protocol(text: &str) -> Result<Protocol, String> {
     let mut report = Protocol::default();
     let mut saw_header = false;
     let mut saw_coverage = false;
-    let mut saw_diff = false;
+    let mut saw_end = false;
     for line in text.lines() {
         let fields: Vec<_> = line.split('\t').collect();
         match fields.as_slice() {
@@ -819,24 +805,20 @@ fn parse_protocol(text: &str) -> Result<Protocol, String> {
                     dictionaries: ds.split_terminator(';').map(str::to_owned).collect(),
                 });
             }
-            [RECORD_FACT, name, scheme, goals] => report.facts.push(ShadowFact {
-                constraints: goals.split_terminator(';').map(str::to_owned).collect(),
-                uses: Vec::new(),
-                name: (*name).to_owned(),
-                scheme: (*scheme).to_owned(),
-            }),
-            [RECORD_DIFF, DIFF_NONE] if !saw_diff => saw_diff = true,
-            [RECORD_DIFF, kind, index, rust, prism]
-                if !saw_diff && matches!(*kind, DIFF_AT | DIFF_LEFT_END | DIFF_RIGHT_END) =>
-            {
-                saw_diff = true;
-                report.first = Some(Divergence {
-                    index: parse_usize(index, "divergence index")?,
-                    kind: kind.to_ascii_lowercase().replace('_', "-"),
-                    rust: (!rust.is_empty()).then(|| (*rust).to_owned()),
-                    prism: (!prism.is_empty()).then(|| (*prism).to_owned()),
+            [RECORD_FACT, name, error, wire, goals] => {
+                let ty = decode_scheme(wire)?;
+                if ty.is_some() != error.is_empty() {
+                    return Err("expected one shadow scheme or checker error".into());
+                }
+                report.facts.push(ShadowFact {
+                    ty,
+                    constraints: goals.split_terminator(';').map(str::to_owned).collect(),
+                    uses: Vec::new(),
+                    name: (*name).to_owned(),
+                    error: (*error).to_owned(),
                 });
             }
+            [RECORD_END] if !saw_end => saw_end = true,
             [RECORD_ERROR, message] => {
                 return Err(format!("Prism T1 artifact decode failed: {message}"));
             }
@@ -844,7 +826,7 @@ fn parse_protocol(text: &str) -> Result<Protocol, String> {
             _ => return Err(format!("invalid Prism T1 protocol line: {line}")),
         }
     }
-    if !saw_header || !saw_coverage || !saw_diff {
+    if !saw_header || !saw_coverage || !saw_end {
         return Err("incomplete Prism T1 protocol".into());
     }
     if report.supported_nodes > report.total_nodes {
@@ -890,7 +872,7 @@ fn render_text(report: &BootstrapReport) {
 #[cfg(test)]
 mod tests {
     use super::{
-        fs, parse_protocol, report_for, target_evidence, Config, Path, RustFacts,
+        fs, parse_protocol, report_for, target_evidence, Config, Path, RustFacts, Type,
         STATUS_DISAGREEMENT,
     };
 
@@ -908,51 +890,49 @@ mod tests {
         }
     }
 
-    const HEADER: &str = "BOOTSTRAP\t3\tprism-scheme-canon-v2";
+    const HEADER: &str = "BOOTSTRAP\t4\tprism-scheme-structural-v3";
 
     #[test]
     fn protocol_requires_and_decodes_every_singleton_record() {
         let protocol = parse_protocol(&format!(
-            "{HEADER}\nCOVERAGE\t7\t9\nFACT\tmain\tInt\t\nDIFF\tAT\t2\tInt\tBool\n"
+            "{HEADER}\nCOVERAGE\t7\t9\nFACT\tmain\t\t[[],[],\"Int\"]\t\nEND\n"
         ))
         .expect("complete protocol");
         assert_eq!(protocol.supported_nodes, 7);
         assert_eq!(protocol.total_nodes, 9);
         assert_eq!(protocol.facts.len(), 1);
-        let first = protocol.first.expect("divergence");
-        assert_eq!(first.index, 2);
-        assert_eq!(first.kind, "at");
+        assert_eq!(protocol.facts[0].ty, Some(Type::Int));
     }
 
     #[test]
     fn matching_scheme_cannot_mask_missing_evidence() {
-        let mut facts: RustFacts =
-            serde_json::from_str(r#"{"decls":[{"name":"f","scheme":"Int"}],"nodes":{}}"#).unwrap();
+        let mut facts = RustFacts::default();
+        facts.types.insert("f".into(), Type::Int);
         facts.constraints.insert("f".into(), Vec::new());
         facts.references.insert("f".into(), Vec::new());
         let output = format!(
-            "{HEADER}\nCOVERAGE\t1\t1\nFACT\tf\tInt\t\nUSE\tf\t0\tcmp\tParam(0)\nDIFF\tNONE\n"
+            "{HEADER}\nCOVERAGE\t1\t1\nFACT\tf\t\t[[],[],\"Int\"]\t\nUSE\tf\t0\tcmp\tParam(0)\nEND\n"
         );
-        let report = report_for(String::new(), facts, parse_protocol(&output).unwrap());
+        let report = report_for(String::new(), &facts, parse_protocol(&output).unwrap());
         assert_eq!(report.status, STATUS_DISAGREEMENT);
         assert!(!report.facts[0].agrees);
     }
 
     #[test]
     fn protocol_rejects_missing_or_duplicate_singleton_records() {
-        let missing_coverage = format!("{HEADER}\nDIFF\tNONE\n");
+        let missing_coverage = format!("{HEADER}\nEND\n");
         assert!(parse_protocol(&missing_coverage).is_err());
 
-        let duplicate_diff = format!("{HEADER}\nCOVERAGE\t1\t1\nDIFF\tNONE\nDIFF\tNONE\n");
-        assert!(parse_protocol(&duplicate_diff).is_err());
+        let duplicate_end = format!("{HEADER}\nCOVERAGE\t1\t1\nEND\nEND\n");
+        assert!(parse_protocol(&duplicate_end).is_err());
 
-        let impossible_coverage = format!("{HEADER}\nCOVERAGE\t2\t1\nDIFF\tNONE\n");
+        let impossible_coverage = format!("{HEADER}\nCOVERAGE\t2\t1\nEND\n");
         assert!(parse_protocol(&impossible_coverage).is_err());
     }
 
     #[test]
     fn protocol_rejects_a_foreign_scheme_contract() {
-        let foreign = "BOOTSTRAP\t3\tprism-scheme-canon-v0\nCOVERAGE\t1\t1\nDIFF\tNONE\n";
+        let foreign = "BOOTSTRAP\t4\tprism-scheme-canon-v0\nCOVERAGE\t1\t1\nEND\n";
         let Err(error) = parse_protocol(foreign) else {
             panic!("mismatched contract must refuse");
         };

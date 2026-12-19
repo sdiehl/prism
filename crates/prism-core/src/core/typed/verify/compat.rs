@@ -1,5 +1,6 @@
 use std::collections::BTreeMap;
 
+use crate::core::typed::{run_native, Depth};
 use crate::types::coeffect::CoeffectFact;
 use crate::types::variance::{Variance, Variances};
 use prism_common::sym::Sym;
@@ -85,6 +86,23 @@ pub(super) fn core_subtype_at(
     bound: usize,
     signs: Option<&Variances>,
 ) -> bool {
+    actual == expected
+        || run_native(core_subtype_step(
+            &mut Depth::native(),
+            actual,
+            expected,
+            bound,
+            signs,
+        ))
+}
+
+async fn core_subtype_step(
+    depth: &mut Depth<'_>,
+    actual: &CoreType,
+    expected: &CoreType,
+    bound: usize,
+    signs: Option<&Variances>,
+) -> bool {
     if actual == expected {
         return true;
     }
@@ -93,10 +111,10 @@ pub(super) fn core_subtype_at(
             source_subtype(actual, expected, signs)
         }
         (CoreType::Thunk(actual), CoreType::Thunk(expected)) => {
-            sig_subtype(actual, expected, bound, signs)
+            sig_subtype_step(depth, actual, expected, bound, signs).await
         }
         (CoreType::Function(actual), CoreType::Function(expected)) => {
-            fn_sig_subtype(actual, expected, bound, signs)
+            fn_sig_subtype_step(depth, actual, expected, bound, signs).await
         }
         // Mutable cells and reuse tokens are invariant in their payload.
         (CoreType::Ref(actual), CoreType::Ref(expected))
@@ -214,7 +232,8 @@ fn row_reinterpretable(actual: &EffRow, expected: &EffRow) -> bool {
     row_included(&closed, expected)
 }
 
-fn fn_sig_subtype(
+async fn fn_sig_subtype_step(
+    depth: &mut Depth<'_>,
     actual: &CoreFnSig,
     expected: &CoreFnSig,
     bound: usize,
@@ -226,8 +245,8 @@ fn fn_sig_subtype(
         return false;
     };
     let nested = bound + expected.quantifiers().len();
-    params_eq(&actual, &expected, nested)
-        && sig_subtype(actual.body(), expected.body(), nested, signs)
+    params_eq_step(depth, &actual, &expected, nested).await
+        && sig_subtype_step(depth, actual.body(), expected.body(), nested, signs).await
 }
 
 /// A function polymorphic in the row its body runs at is a subtype of that
@@ -296,44 +315,89 @@ pub fn core_type_eq(actual: &CoreType, expected: &CoreType) -> bool {
 }
 
 fn core_type_eq_at(actual: &CoreType, expected: &CoreType, bound: usize) -> bool {
+    actual == expected
+        || run_native(core_type_eq_step(
+            &mut Depth::native(),
+            actual,
+            expected,
+            bound,
+        ))
+}
+
+async fn core_type_eq_step(
+    depth: &mut Depth<'_>,
+    actual: &CoreType,
+    expected: &CoreType,
+    bound: usize,
+) -> bool {
     if actual == expected {
         return true;
     }
     match (actual, expected) {
-        (CoreType::Thunk(actual), CoreType::Thunk(expected)) => sig_eq(actual, expected, bound),
+        (CoreType::Thunk(actual), CoreType::Thunk(expected)) => {
+            sig_eq_step(depth, actual, expected, bound).await
+        }
         (CoreType::Function(actual), CoreType::Function(expected)) => {
-            fn_sig_eq(actual, expected, bound)
+            fn_sig_eq_step(depth, actual, expected, bound).await
         }
         (CoreType::Ref(actual), CoreType::Ref(expected))
         | (CoreType::ReuseToken(actual), CoreType::ReuseToken(expected)) => {
-            core_type_eq_at(actual, expected, bound)
+            depth
+                .descend(async |depth| core_type_eq_step(depth, actual, expected, bound).await)
+                .await
         }
         _ => false,
     }
 }
 
-fn sig_eq(actual: &CompSig, expected: &CompSig, bound: usize) -> bool {
-    core_type_eq_at(actual.result(), expected.result(), bound)
+async fn sig_eq_step(
+    depth: &mut Depth<'_>,
+    actual: &CompSig,
+    expected: &CompSig,
+    bound: usize,
+) -> bool {
+    depth
+        .descend(async |depth| {
+            core_type_eq_step(depth, actual.result(), expected.result(), bound).await
+        })
+        .await
         && actual.effects() == expected.effects()
 }
 
-fn fn_sig_eq(actual: &CoreFnSig, expected: &CoreFnSig, bound: usize) -> bool {
+async fn fn_sig_eq_step(
+    depth: &mut Depth<'_>,
+    actual: &CoreFnSig,
+    expected: &CoreFnSig,
+    bound: usize,
+) -> bool {
     let Some((actual, expected)) = alpha_align_fn_sigs(actual, expected, bound) else {
         return false;
     };
     let nested = bound + expected.quantifiers().len();
-    params_eq(&actual, &expected, nested) && sig_eq(actual.body(), expected.body(), nested)
+    params_eq_step(depth, &actual, &expected, nested).await
+        && sig_eq_step(depth, actual.body(), expected.body(), nested).await
 }
 
 // Parameters remain invariant. Only bound names may differ, including
 // inside a polymorphic thunk passed as evidence.
-fn params_eq(actual: &CoreFnSig, expected: &CoreFnSig, bound: usize) -> bool {
-    actual.params().len() == expected.params().len()
-        && actual
-            .params()
-            .iter()
-            .zip(expected.params())
-            .all(|(actual, expected)| core_type_eq_at(actual, expected, bound))
+async fn params_eq_step(
+    depth: &mut Depth<'_>,
+    actual: &CoreFnSig,
+    expected: &CoreFnSig,
+    bound: usize,
+) -> bool {
+    if actual.params().len() != expected.params().len() {
+        return false;
+    }
+    for (actual, expected) in actual.params().iter().zip(expected.params()) {
+        if !depth
+            .descend(async |depth| core_type_eq_step(depth, actual, expected, bound).await)
+            .await
+        {
+            return false;
+        }
+    }
+    true
 }
 
 /// Rename corresponding function quantifiers to shared names before a structural
@@ -382,52 +446,141 @@ fn alpha_align_fn_sigs(
 }
 
 fn source_subtype(actual: &Type, expected: &Type, signs: Option<&Variances>) -> bool {
+    actual == expected
+        || run_native(source_subtype_step(
+            &mut Depth::native(),
+            actual,
+            expected,
+            signs,
+        ))
+}
+
+// Pointwise subtyping of two field lists of one length.
+async fn source_subtypes_step(
+    depth: &mut Depth<'_>,
+    actual: &[Type],
+    expected: &[Type],
+    signs: Option<&Variances>,
+) -> bool {
+    if actual.len() != expected.len() {
+        return false;
+    }
+    for (actual, expected) in actual.iter().zip(expected) {
+        if !depth
+            .descend(async |depth| source_subtype_step(depth, actual, expected, signs).await)
+            .await
+        {
+            return false;
+        }
+    }
+    true
+}
+
+async fn source_subtype_step(
+    depth: &mut Depth<'_>,
+    actual: &Type,
+    expected: &Type,
+    signs: Option<&Variances>,
+) -> bool {
     if actual == expected {
         return true;
     }
     match (actual, expected) {
         (Type::Con(n, xs), Type::Con(m, ys)) if n == m && xs.len() == ys.len() => {
             let vs = signs.and_then(|m| m.get(n)).map(Vec::as_slice);
-            xs.iter()
-                .zip(ys)
-                .enumerate()
-                .all(|(i, (a, b))| match Variance::at(*n, vs, i) {
-                    Variance::Covariant => source_subtype(a, b, signs),
-                    Variance::Contravariant => source_subtype(b, a, signs),
+            for (i, (a, b)) in xs.iter().zip(ys).enumerate() {
+                let holds = match Variance::at(*n, vs, i) {
+                    Variance::Covariant => {
+                        depth
+                            .descend(async |depth| source_subtype_step(depth, a, b, signs).await)
+                            .await
+                    }
+                    Variance::Contravariant => {
+                        depth
+                            .descend(async |depth| source_subtype_step(depth, b, a, signs).await)
+                            .await
+                    }
                     _ => source_repr_eq(a, b),
-                })
+                };
+                if !holds {
+                    return false;
+                }
+            }
+            true
         }
-        (Type::Coeffect(a, x), Type::Coeffect(b, y)) if x == y => source_subtype(a, b, signs),
+        (Type::Coeffect(a, x), Type::Coeffect(b, y)) if x == y => {
+            depth
+                .descend(async |depth| source_subtype_step(depth, a, b, signs).await)
+                .await
+        }
         (_, Type::Coeffect(b, row)) if row.is_multiplicity_only() => {
-            source_subtype(actual, b, signs)
+            depth
+                .descend(async |depth| source_subtype_step(depth, actual, b, signs).await)
+                .await
         }
         (Type::Coeffect(a, row), _)
             if row.is_multiplicity_only() && row.multiplicity() != Some(CoeffectFact::Once) =>
         {
-            source_subtype(a, expected, signs)
+            depth
+                .descend(async |depth| source_subtype_step(depth, a, expected, signs).await)
+                .await
         }
         (Type::Fun(xs, r, x), Type::Fun(ys, s, y)) => {
             xs.len() == ys.len()
                 && row_repr_eq(r, s)
-                && xs.iter().zip(ys).all(|(a, b)| source_subtype(b, a, signs))
-                && source_subtype(x, y, signs)
+                && source_subtypes_step(depth, ys, xs, signs).await
+                && depth
+                    .descend(async |depth| source_subtype_step(depth, x, y, signs).await)
+                    .await
         }
         (Type::Tuple(xs), Type::Tuple(ys)) | (Type::UnboxedTuple(xs), Type::UnboxedTuple(ys)) => {
-            xs.len() == ys.len() && xs.iter().zip(ys).all(|(a, b)| source_subtype(a, b, signs))
+            source_subtypes_step(depth, xs, ys, signs).await
         }
         (Type::UnboxedRecord(xs), Type::UnboxedRecord(ys)) => {
-            xs.len() == ys.len()
-                && xs
-                    .iter()
-                    .zip(ys)
-                    .all(|((n, a), (m, b))| n == m && source_subtype(a, b, signs))
+            if xs.len() != ys.len() {
+                return false;
+            }
+            for ((n, a), (m, b)) in xs.iter().zip(ys) {
+                if n != m
+                    || !depth
+                        .descend(async |depth| source_subtype_step(depth, a, b, signs).await)
+                        .await
+                {
+                    return false;
+                }
+            }
+            true
         }
-        (Type::OrNull(a), Type::OrNull(b)) => source_subtype(a, b, signs),
+        (Type::OrNull(a), Type::OrNull(b)) => {
+            depth
+                .descend(async |depth| source_subtype_step(depth, a, b, signs).await)
+                .await
+        }
         _ => source_repr_eq(actual, expected),
     }
 }
 
 fn source_repr_eq(actual: &Type, expected: &Type) -> bool {
+    actual == expected || run_native(source_repr_eq_step(&mut Depth::native(), actual, expected))
+}
+
+// Pointwise representation equality of two field lists of one length.
+async fn source_repr_eqs_step(depth: &mut Depth<'_>, actual: &[Type], expected: &[Type]) -> bool {
+    if actual.len() != expected.len() {
+        return false;
+    }
+    for (actual, expected) in actual.iter().zip(expected) {
+        if !depth
+            .descend(async |depth| source_repr_eq_step(depth, actual, expected).await)
+            .await
+        {
+            return false;
+        }
+    }
+    true
+}
+
+async fn source_repr_eq_step(depth: &mut Depth<'_>, actual: &Type, expected: &Type) -> bool {
     if actual == expected
         || matches!(
             (actual, expected),
@@ -438,57 +591,96 @@ fn source_repr_eq(actual: &Type, expected: &Type) -> bool {
     }
     match (actual, expected) {
         (Type::Fun(ap, ae, ar), Type::Fun(ep, ee, er)) => {
-            ap.len() == ep.len()
-                && ap.iter().zip(ep).all(|(a, e)| source_repr_eq(a, e))
-                && row_repr_eq(ae, ee)
-                && source_repr_eq(ar, er)
+            source_repr_eqs_step(depth, ap, ep).await
+                && row_repr_eq_step(depth, ae, ee).await
+                && depth
+                    .descend(async |depth| source_repr_eq_step(depth, ar, er).await)
+                    .await
         }
-        (Type::Con(an, aa), Type::Con(en, ea)) if an == en && aa.len() == ea.len() => {
-            aa.iter().zip(ea).all(|(a, e)| source_repr_eq(a, e))
+        (Type::Con(an, aa), Type::Con(en, ea)) if an == en => {
+            source_repr_eqs_step(depth, aa, ea).await
         }
-        (Type::App(ah, aa), Type::App(eh, ea)) => source_repr_eq(ah, eh) && source_repr_eq(aa, ea),
-        (Type::Tuple(af), Type::Tuple(ef)) | (Type::UnboxedTuple(af), Type::UnboxedTuple(ef))
-            if af.len() == ef.len() =>
-        {
-            af.iter().zip(ef).all(|(a, e)| source_repr_eq(a, e))
+        (Type::App(ah, aa), Type::App(eh, ea)) => {
+            depth
+                .descend(async |depth| source_repr_eq_step(depth, ah, eh).await)
+                .await
+                && depth
+                    .descend(async |depth| source_repr_eq_step(depth, aa, ea).await)
+                    .await
         }
-        (Type::UnboxedRecord(af), Type::UnboxedRecord(ef)) if af.len() == ef.len() => af
-            .iter()
-            .zip(ef)
-            .all(|((an, a), (en, e))| an == en && source_repr_eq(a, e)),
-        (Type::OrNull(a), Type::OrNull(e)) => source_repr_eq(a, e),
-        (Type::Row(a), Type::Row(e)) => row_repr_eq(a, e),
-        (Type::Coeffect(a, ar), Type::Coeffect(e, er)) if ar == er => source_repr_eq(a, e),
+        (Type::Tuple(af), Type::Tuple(ef)) | (Type::UnboxedTuple(af), Type::UnboxedTuple(ef)) => {
+            source_repr_eqs_step(depth, af, ef).await
+        }
+        (Type::UnboxedRecord(af), Type::UnboxedRecord(ef)) => {
+            if af.len() != ef.len() {
+                return false;
+            }
+            for ((an, a), (en, e)) in af.iter().zip(ef) {
+                if an != en
+                    || !depth
+                        .descend(async |depth| source_repr_eq_step(depth, a, e).await)
+                        .await
+                {
+                    return false;
+                }
+            }
+            true
+        }
+        (Type::OrNull(a), Type::OrNull(e)) => {
+            depth
+                .descend(async |depth| source_repr_eq_step(depth, a, e).await)
+                .await
+        }
+        (Type::Row(a), Type::Row(e)) => row_repr_eq_step(depth, a, e).await,
+        (Type::Coeffect(a, ar), Type::Coeffect(e, er)) if ar == er => {
+            depth
+                .descend(async |depth| source_repr_eq_step(depth, a, e).await)
+                .await
+        }
         (Type::Forall(an, a), Type::Forall(en, e))
         | (Type::RowForall(an, a), Type::RowForall(en, e))
             if an == en =>
         {
-            source_repr_eq(a, e)
+            depth
+                .descend(async |depth| source_repr_eq_step(depth, a, e).await)
+                .await
         }
         _ => false,
     }
 }
 
 fn row_repr_eq(actual: &EffRow, expected: &EffRow) -> bool {
-    actual.tail() == expected.tail()
-        && actual.labels().len() == expected.labels().len()
-        && actual.labels().iter().zip(expected.labels()).all(|(a, e)| {
-            a.name == e.name
-                && a.args.len() == e.args.len()
-                && a.args
-                    .iter()
-                    .zip(&e.args)
-                    .all(|(a, e)| source_repr_eq(a, e))
-        })
+    run_native(row_repr_eq_step(&mut Depth::native(), actual, expected))
 }
 
-fn sig_subtype(
+async fn row_repr_eq_step(depth: &mut Depth<'_>, actual: &EffRow, expected: &EffRow) -> bool {
+    if actual.tail() != expected.tail() {
+        return false;
+    }
+    let (actual, expected) = (actual.labels(), expected.labels());
+    if actual.len() != expected.len() {
+        return false;
+    }
+    for (a, e) in actual.iter().zip(expected) {
+        if a.name != e.name || !source_repr_eqs_step(depth, &a.args, &e.args).await {
+            return false;
+        }
+    }
+    true
+}
+
+async fn sig_subtype_step(
+    depth: &mut Depth<'_>,
     actual: &CompSig,
     expected: &CompSig,
     bound: usize,
     signs: Option<&Variances>,
 ) -> bool {
-    core_subtype_at(actual.result(), expected.result(), bound, signs)
+    depth
+        .descend(async |depth| {
+            core_subtype_step(depth, actual.result(), expected.result(), bound, signs).await
+        })
+        .await
         && row_included(actual.effects(), expected.effects())
 }
 

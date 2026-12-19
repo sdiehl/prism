@@ -542,15 +542,14 @@ struct ReplayShared {
 impl Rewrite for ReplayShared {
     type Ctx = ();
 
-    fn leave_comp(&mut self, _source: &Comp, rewritten: Comp, _cx: &()) -> Comp {
-        match rewritten {
-            Comp::Bind(bound, binder, body) if announces_shared(&bound) => {
+    fn leave_comp(&mut self, _source: &Comp, mut rewritten: Comp, _cx: &()) -> Comp {
+        if let Comp::Bind(bound, binder, body) = &mut rewritten {
+            if announces_shared(bound) {
                 self.planted += 1;
-                let again = Comp::Bind(bound.clone(), binder, body);
-                Comp::Bind(bound, binder, Box::new(again))
+                **body = Comp::Bind(bound.clone(), *binder, Box::new(body.take()));
             }
-            other => other,
         }
+        rewritten
     }
 }
 

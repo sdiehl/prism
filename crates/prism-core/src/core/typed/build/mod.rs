@@ -18,6 +18,7 @@ use prism_syntax::error::{Error, TypedCoreConstructionFailure};
 use crate::core::Core;
 use crate::types::Type;
 
+pub(crate) use env::take_quantifier;
 pub use env::{build_verify_env, core_fn_sig, dict_type};
 pub(crate) use env::{lower_owned_value_type, lower_value_type, source_type};
 
@@ -25,7 +26,6 @@ use env::{core_row_vars, row_vars};
 use solve::{free_core_vars, free_row_vars};
 use walk::Builder;
 
-use super::on_core_stack;
 use super::verify::row_included;
 use super::{
     CompSig, CoreFnSig, CoreQuantifier, CoreType, Elaborated, TypedCoreFn, UncheckedTypedCore,
@@ -92,7 +92,7 @@ pub fn build_typed(
     signatures: &BTreeMap<Sym, CoreFnSig>,
     verify_env: &VerifyEnv,
 ) -> Result<UncheckedTypedCore<Elaborated>, Error> {
-    on_core_stack(|| build_typed_on_grown_stack(core, signatures.clone(), verify_env))
+    build_typed_owned(core, signatures.clone(), verify_env)
 }
 
 /// Build checked witnesses, reusing the elaborator's signature table.
@@ -100,14 +100,6 @@ pub fn build_typed(
 /// # Errors
 /// Returns the same construction and environment failures as [`build_typed`].
 pub fn build_typed_owned(
-    core: Core,
-    signatures: BTreeMap<Sym, CoreFnSig>,
-    verify_env: &VerifyEnv,
-) -> Result<UncheckedTypedCore<Elaborated>, Error> {
-    on_core_stack(|| build_typed_on_grown_stack(core, signatures, verify_env))
-}
-
-fn build_typed_on_grown_stack(
     core: Core,
     mut signatures: BTreeMap<Sym, CoreFnSig>,
     verify_env: &VerifyEnv,

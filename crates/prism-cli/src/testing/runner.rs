@@ -11,6 +11,7 @@
 // Both write traits are in scope: `io::Write` for the byte sinks (stdout, the
 // event buffer) and `fmt::Write` (anonymously, to avoid the name clash) so
 // `writeln!` can render the `--list` output into a `String`.
+use prism_common::limits::DEFAULT_TEST_STEPS;
 use std::fmt::Write as _;
 use std::io::{self, Cursor, Write};
 use std::panic::{catch_unwind, AssertUnwindSafe};
@@ -469,7 +470,6 @@ pub(crate) fn event_bytes(
 }
 
 // Run one test in a fresh world and classify the outcome.
-const DEFAULT_TEST_STEPS: usize = 10_000_000;
 
 fn run_one(target: &TestTarget, cfg: &Config, options: &TestOptions) -> Outcome {
     catch_unwind(AssertUnwindSafe(|| execute_one(target, cfg, options))).unwrap_or_else(|_| {

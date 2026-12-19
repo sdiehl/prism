@@ -1,0 +1,9 @@
+effect Tick
+  tick() : Unit
+
+fn consume(g : () -> Unit ! {| e}) : Unit ! { | e} =
+  handle g() with
+    tick() resume k =>
+      println(1)
+      k(())
+    return r => r

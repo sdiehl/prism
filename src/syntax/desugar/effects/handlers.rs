@@ -7,7 +7,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use marginalia::Span;
 
 use super::escape::{escapes, free_resume};
-use super::{rw, Binding, InstanceOps, Vars};
+use super::{Binding, InstanceOps, Vars};
 use crate::error::{suggest, ErrKind, TypeError};
 use crate::names::{self, CONT};
 use crate::syntax::ast::{
@@ -18,14 +18,13 @@ use crate::syntax::desugar::{call, evar, sp, Cx};
 pub(super) type Vals = Vec<(String, S<Expr<Core>>)>;
 
 fn ty_vars(t: &Ty, out: &mut BTreeSet<String>) {
-    if let Ty::Var(n) = t {
-        out.insert(n.clone());
-        return;
+    // The walk reaches App args, row-literal labels, and a function's
+    // effect-row label arguments.
+    for t in t.walk() {
+        if let Ty::Var(n) = t {
+            out.insert(n.clone());
+        }
     }
-    // Every other variant just recurses; the spine reaches App args, row-literal
-    // labels, and a function's effect-row label arguments that the old hand-match
-    // skipped.
-    t.each_child(&mut |c| ty_vars(c, out));
 }
 
 // A var in the return type but no parameter and no effect parameter: fresh
@@ -87,81 +86,37 @@ fn check_grade(op: &str, clause: Grade, span: Span, cx: &Cx) -> Result<(), TypeE
 // single tail resume is `Many` and a stricter declared grade rejects it. The
 // clause body starts in tail position.
 fn bare_ctl_grade(body: &S<Expr<Core>>, k: &str) -> Grade {
-    let mut direct = 0usize;
-    let mut escaped = false;
-    scan_k(body, k, false, true, &mut direct, &mut escaped);
-    if escaped || direct > 1 {
-        Grade::Many
-    } else if direct == 1 {
-        Grade::Once
-    } else {
-        Grade::Never
-    }
-}
-
-// Classify every occurrence of `k` in `e`: a direct call head at lambda depth
-// zero in tail position is a tail resume (counted); anything else is an escape.
-// `under` tracks whether the subtree sits inside a lambda, where the call count
-// is unknown. `tail` tracks whether the subtree sits in tail position, since
-// `once` promises exactly-one resume in tail position: a resume that is an
-// operand of some enclosing computation (non-tail) is not that single tail
-// resume and forces `Many`. Core phase carries no `Sugar`, so this covers every
-// residual `Expr` variant.
-fn scan_k(
-    e: &S<Expr<Core>>,
-    k: &str,
-    under: bool,
-    tail: bool,
-    direct: &mut usize,
-    escaped: &mut bool,
-) {
-    match &e.node {
-        Expr::Var(n) if n == k => *escaped = true,
-        Expr::Call(h, args) => {
-            if matches!(&h.node, Expr::Var(n) if n == k) {
-                // Under a lambda the call count is unknown; in non-tail position
-                // the resume is not the single tail resume `once` promises.
-                // Either way it escapes the counted-tail-resume case.
-                if under || !tail {
-                    *escaped = true;
-                } else {
-                    *direct += 1;
+    // Only a single direct call in tail position qualifies. Descending
+    // under a lambda (or into an argument) permanently loses tail position.
+    let mut grade = Grade::Never;
+    let mut pending = vec![(body, true)];
+    while let Some((expr, tail)) = pending.pop() {
+        match &expr.node {
+            Expr::Var(n) if n == k => return Grade::Many,
+            Expr::Call(head, args) if matches!(&head.node,Expr::Var(n) if n==k) => {
+                if !tail || grade == Grade::Once {
+                    return Grade::Many;
                 }
-            } else {
-                scan_k(h, k, under, false, direct, escaped);
+                grade = Grade::Once;
+                pending.extend(args.iter().map(|a| (a, false)));
             }
-            for a in args {
-                scan_k(a, k, under, false, direct, escaped);
+            Expr::If(c, t, f) => {
+                pending.extend([(c.as_ref(), false), (t.as_ref(), tail), (f.as_ref(), tail)]);
             }
-        }
-        Expr::Lam(_, b) => scan_k(b, k, true, false, direct, escaped),
-        // Tail position flows to the branch results; the scrutinee/condition and
-        // the let-bound value are always non-tail.
-        Expr::If(c, t, el) => {
-            scan_k(c, k, under, false, direct, escaped);
-            scan_k(t, k, under, tail, direct, escaped);
-            scan_k(el, k, under, tail, direct, escaped);
-        }
-        Expr::Let(_, v, b) => {
-            scan_k(v, k, under, false, direct, escaped);
-            scan_k(b, k, under, tail, direct, escaped);
-        }
-        Expr::Match(scrut, arms) => {
-            scan_k(scrut, k, under, false, direct, escaped);
-            for a in arms {
-                if let Some(g) = &a.guard {
-                    scan_k(g, k, under, false, direct, escaped);
+            Expr::Let(_, v, b) => pending.extend([(v.as_ref(), false), (b.as_ref(), tail)]),
+            Expr::Match(scrut, arms) => {
+                pending.push((scrut, false));
+                for arm in arms {
+                    if let Some(g) = &arm.guard {
+                        pending.push((g, false));
+                    }
+                    pending.push((&arm.body, tail));
                 }
-                scan_k(&a.body, k, under, tail, direct, escaped);
             }
+            node => node.each_child(&mut |child| pending.push((child, false))),
         }
-        // Every other form (Bin, Neg, Tuple, records, index, ...) puts its
-        // children in non-tail position: a resume there is an operand, not a
-        // tail call.
-        _ => e
-            .node
-            .each_child(&mut |child| scan_k(child, k, under, false, direct, escaped)),
     }
+    grade
 }
 
 fn check_resumable(op: &str, span: Span, cx: &Cx) -> Result<(), TypeError> {
@@ -180,82 +135,119 @@ fn check_resumable(op: &str, span: Span, cx: &Cx) -> Result<(), TypeError> {
 // in the handled block resumes with it. `never op(ps) => e` never resumes,
 // so a free `resume` is a targeted error and the hygienic CONT binder goes
 // unused, discarding the captured continuation.
-pub(super) fn rw_arms(
-    arms: &[HandlerArm],
-    env: &Vars,
-    cx: &mut Cx,
-) -> Result<(Vec<HandlerArm<Core>>, Vals), TypeError> {
-    let mut vals = Vec::new();
-    let mut arms2 = Vec::new();
-    let has_cleanup = arms.iter().any(|a| matches!(a, HandlerArm::Finally(_)));
-    for a in arms {
-        arms2.push(match a {
-            HandlerArm::Return(x, body) => {
-                let mut env2 = env.clone();
-                env2.insert(x.clone(), Binding::Local);
-                HandlerArm::Return(x.clone(), rw(body, &env2, cx)?)
+pub(super) struct Clauses<'a> {
+    remaining: &'a [HandlerArm],
+    cleanup: bool,
+    out: Vec<HandlerArm<Core>>,
+    vals: Vals,
+}
+
+impl<'a> Clauses<'a> {
+    pub(super) fn new(arms: &'a [HandlerArm]) -> Self {
+        Self {
+            remaining: arms,
+            cleanup: arms.iter().any(|a| matches!(a, HandlerArm::Finally(_))),
+            out: Vec::with_capacity(arms.len()),
+            vals: Vec::new(),
+        }
+    }
+
+    // Validate and enter exactly one clause. Earlier bodies must finish
+    // before later diagnostics or fresh names are produced.
+    pub(super) fn next(
+        &self,
+        env: &Vars,
+        cx: &Cx,
+    ) -> Result<Option<(&'a S<Expr>, Vars)>, TypeError> {
+        let Some(arm) = self.remaining.first() else {
+            return Ok(None);
+        };
+        let mut scope = env.clone();
+        let mut bind = |p: &String| {
+            scope.insert(p.clone(), Binding::Local);
+        };
+        let body = match arm {
+            HandlerArm::Return(name, body) => {
+                bind(name);
+                body
             }
-            // The cleanup clause binds nothing and sees the handler's outer
-            // scope.
-            HandlerArm::Finally(body) => HandlerArm::Finally(rw(body, env, cx)?),
+            HandlerArm::Finally(body) => body,
             HandlerArm::Op(op, ps, k, body) => {
                 check_resumable(op, body.span, cx)?;
-                let mut env2 = env.clone();
                 for p in ps {
-                    env2.insert(p.clone(), Binding::Local);
+                    bind(p);
                 }
-                env2.insert(k.clone(), Binding::Local);
-                let body2 = rw(body, &env2, cx)?;
-                // A bare (keyword-free) clause's grade is read from how it uses `k`.
-                let grade = bare_ctl_grade(&body2, k);
-                check_grade(op, grade, body.span, cx)?;
-                // A handler with a cleanup clause is left exactly once, so a
-                // clause that may resume more than once is refused whatever
-                // the operation's declared grade allows.
-                if has_cleanup && grade > Grade::Once {
-                    return Err(ErrKind::CleanupHandlerClauseMany { op: op.clone() }.at(body.span));
-                }
-                HandlerArm::Op(op.clone(), ps.clone(), k.clone(), body2)
+                bind(k);
+                body
             }
             HandlerArm::Sugar(SugarArm::Once(op, ps, body)) => {
                 check_resumable(op, body.span, cx)?;
-                // `once` resumes exactly once, in tail position: grade Once.
                 check_grade(op, Grade::Once, body.span, cx)?;
-                let mut env2 = env.clone();
                 for p in ps {
-                    env2.insert(p.clone(), Binding::Local);
+                    bind(p);
                 }
-                let body2 = rw(body, &env2, cx)?;
-                let bs = body2.span;
-                let resume = call(evar(CONT, Span::empty(bs.start)), vec![body2], bs);
-                HandlerArm::Op(op.clone(), ps.clone(), CONT.into(), resume)
+                body
             }
-            HandlerArm::Sugar(SugarArm::Val(v, init)) => {
-                check_resumable(v, init.span, cx)?;
-                // `val` resumes once with an install-time constant: grade One.
-                check_grade(v, Grade::Once, init.span, cx)?;
-                let init2 = rw(init, env, cx)?;
-                let tmp = names::val_tmp(cx.next.bump());
-                let is = init2.span;
-                vals.push((tmp.clone(), init2));
-                let resume = call(evar(CONT, Span::empty(is.start)), vec![evar(&tmp, is)], is);
-                HandlerArm::Op(v.clone(), Vec::new(), CONT.into(), resume)
+            HandlerArm::Sugar(SugarArm::Val(op, body)) => {
+                check_resumable(op, body.span, cx)?;
+                check_grade(op, Grade::Once, body.span, cx)?;
+                body
             }
-            HandlerArm::Sugar(SugarArm::Never(op, ps, body)) => {
+            HandlerArm::Sugar(SugarArm::Never(_, ps, body)) => {
                 if let Some(bad) = free_resume(body, false) {
                     return Err(ErrKind::NeverClauseResumes.at(bad));
                 }
-                // `never` never resumes (grade Never), the least grade, so it
-                // satisfies any declared grade with no further check.
-                let mut env2 = env.clone();
                 for p in ps {
-                    env2.insert(p.clone(), Binding::Local);
+                    bind(p);
                 }
-                HandlerArm::Op(op.clone(), ps.clone(), CONT.into(), rw(body, &env2, cx)?)
+                body
+            }
+        };
+        Ok(Some((body, scope)))
+    }
+
+    pub(super) fn accept(&mut self, body: S<Expr<Core>>, cx: &mut Cx) -> Result<(), TypeError> {
+        let (arm, rest) = self.remaining.split_first().expect("pending clause");
+        self.remaining = rest;
+        self.out.push(match arm {
+            HandlerArm::Return(x, _) => HandlerArm::Return(x.clone(), body),
+            HandlerArm::Finally(_) => HandlerArm::Finally(body),
+            HandlerArm::Op(op, ps, k, source) => {
+                let grade = bare_ctl_grade(&body, k);
+                check_grade(op, grade, source.span, cx)?;
+                if self.cleanup && grade > Grade::Once {
+                    return Err(
+                        ErrKind::CleanupHandlerClauseMany { op: op.clone() }.at(source.span)
+                    );
+                }
+                HandlerArm::Op(op.clone(), ps.clone(), k.clone(), body)
+            }
+            HandlerArm::Sugar(SugarArm::Once(op, ps, _)) => {
+                let span = body.span;
+                let resume = call(evar(CONT, Span::empty(span.start)), vec![body], span);
+                HandlerArm::Op(op.clone(), ps.clone(), CONT.into(), resume)
+            }
+            HandlerArm::Sugar(SugarArm::Val(v, _)) => {
+                let tmp = names::val_tmp(cx.next.bump());
+                let span = body.span;
+                self.vals.push((tmp.clone(), body));
+                let resume = call(
+                    evar(CONT, Span::empty(span.start)),
+                    vec![evar(&tmp, span)],
+                    span,
+                );
+                HandlerArm::Op(v.clone(), Vec::new(), CONT.into(), resume)
+            }
+            HandlerArm::Sugar(SugarArm::Never(op, ps, _)) => {
+                HandlerArm::Op(op.clone(), ps.clone(), CONT.into(), body)
             }
         });
+        Ok(())
     }
-    Ok((arms2, vals))
+    pub(super) fn finish(self) -> (Vec<HandlerArm<Core>>, Vals) {
+        debug_assert!(self.remaining.is_empty());
+        (self.out, self.vals)
+    }
 }
 
 pub(super) fn wrap_vals(vals: Vals, handled: S<Expr<Core>>, span: Span) -> S<Expr<Core>> {
@@ -295,14 +287,19 @@ fn rename_arm(a: HandlerArm, ops: &BTreeMap<String, String>) -> HandlerArm {
 // appear in source identifiers), `f.op(args)` dispatches to it, the handle here
 // discharges it, and the escape analysis keeps the instance from outliving its
 // handler.
-pub(super) fn rw_named(
+pub(super) struct Named {
+    pub(super) renamed: Vec<HandlerArm>,
+    pub(super) scope: Vars,
+    pub(super) ops: BTreeSet<String>,
+}
+
+pub(super) fn named(
     f: &str,
-    body: &S<Expr>,
     arms: &[HandlerArm],
     span: Span,
     env: &Vars,
     cx: &mut Cx,
-) -> Result<S<Expr<Core>>, TypeError> {
+) -> Result<Named, TypeError> {
     let n = cx.next.bump();
     let mut ops = BTreeMap::new();
     let mut eff = None;
@@ -370,12 +367,25 @@ pub(super) fn rw_named(
         span,
     });
     let renamed: Vec<HandlerArm> = arms.iter().cloned().map(|a| rename_arm(a, &ops)).collect();
-    let (arms2, vals) = rw_arms(&renamed, env, cx)?;
-    let mut env2 = env.clone();
-    env2.insert(f.into(), Binding::Instance(InstanceOps::from_names(&ops)));
-    let body2 = rw(body, &env2, cx)?;
-    let opset: BTreeSet<String> = ops.into_values().collect();
-    if let Some(bad) = escapes(&body2, &opset, &cx.ctors, &mut BTreeSet::new()) {
+    let mut scope = env.clone();
+    scope.insert(f.into(), Binding::Instance(InstanceOps::from_names(&ops)));
+    Ok(Named {
+        renamed,
+        scope,
+        ops: ops.into_values().collect(),
+    })
+}
+
+pub(super) fn finish_named(
+    f: &str,
+    span: Span,
+    opset: &BTreeSet<String>,
+    body2: S<Expr<Core>>,
+    clauses: Clauses<'_>,
+    cx: &Cx,
+) -> Result<S<Expr<Core>>, TypeError> {
+    let (arms2, vals) = clauses.finish();
+    if let Some(bad) = escapes(&body2, opset, &cx.ctors) {
         return Err(ErrKind::HandlerEscapes {
             handler: f.to_string(),
         }

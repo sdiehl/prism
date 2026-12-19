@@ -6,16 +6,17 @@
 //! immediate words but only `Unit` is zero, while an unboxed product is
 //! multiword locally and boxed when it crosses the current native ABI.
 
+use std::cmp::Ordering;
 use std::fmt;
+use std::mem;
 
 use super::ty::Type;
 use prism_common::sym::Sym;
 
-const REPR_MIN_STACK: usize = 64 * 1024;
-const REPR_GROW_STACK: usize = 2 * 1024 * 1024;
+use prism_common::worklist;
 
 /// How a value is stored in its local representation.
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Eq)]
 pub enum Repr {
     /// An ordinary runtime value word whose nullability is not known from the
     /// storage class alone.
@@ -36,7 +37,166 @@ pub enum Repr {
     Any,
 }
 
+/// A tree whose leaves carry no data and whose only interior node is a
+/// product of fields. Copying, comparing and releasing such a tree keeps the
+/// pending fields on the heap, so a deeply nested product costs no native
+/// stack.
+pub(crate) trait ProductTree: Sized {
+    /// The fields of a product, `None` for a leaf.
+    fn product(&self) -> Option<&Vec<Self>>;
+
+    fn product_mut(&mut self) -> Option<&mut Vec<Self>>;
+
+    /// A copy of a leaf, or a product that has room for the fields of this
+    /// one and holds none yet.
+    fn shell(&self) -> Self;
+}
+
+pub(crate) fn copy_product_tree<T: ProductTree>(root: &T) -> T {
+    let mut copy = root.shell();
+    if root.product().is_some() {
+        let mut pending = vec![(root, &mut copy)];
+        while let Some((source, target)) = pending.pop() {
+            if let (Some(fields), Some(copies)) = (source.product(), target.product_mut()) {
+                copies.extend(fields.iter().map(T::shell));
+                pending.extend(fields.iter().zip(copies));
+            }
+        }
+    }
+    copy
+}
+
+pub(crate) fn same_product_tree<T: ProductTree>(left: &T, right: &T) -> bool {
+    let mut pending = Vec::new();
+    let mut pair = Some((left, right));
+    while let Some((left, right)) = pair {
+        match (left.product(), right.product()) {
+            (Some(left), Some(right)) if left.len() == right.len() => {
+                pending.extend(left.iter().zip(right));
+            }
+            (None, None) if mem::discriminant(left) == mem::discriminant(right) => {}
+            _ => return false,
+        }
+        pair = pending.pop();
+    }
+    true
+}
+
+pub(crate) fn release_product_tree<T: ProductTree>(root: &mut T) {
+    if let Some(fields) = root.product_mut() {
+        let mut pending = mem::take(fields);
+        while let Some(mut child) = pending.pop() {
+            if let Some(children) = child.product_mut() {
+                pending.append(children);
+            }
+        }
+    }
+}
+
+impl ProductTree for Repr {
+    fn product(&self) -> Option<&Vec<Self>> {
+        match self {
+            Self::Product(fields) => Some(fields),
+            _ => None,
+        }
+    }
+
+    fn product_mut(&mut self) -> Option<&mut Vec<Self>> {
+        match self {
+            Self::Product(fields) => Some(fields),
+            _ => None,
+        }
+    }
+
+    fn shell(&self) -> Self {
+        match self {
+            Self::Value => Self::Value,
+            Self::NonNullValue => Self::NonNullValue,
+            Self::Immediate => Self::Immediate,
+            Self::Bits64 => Self::Bits64,
+            Self::Float64 => Self::Float64,
+            Self::Vec128 => Self::Vec128,
+            Self::Product(fields) => Self::Product(Vec::with_capacity(fields.len())),
+            Self::Any => Self::Any,
+        }
+    }
+}
+
+impl Clone for Repr {
+    fn clone(&self) -> Self {
+        copy_product_tree(self)
+    }
+}
+
+impl PartialEq for Repr {
+    fn eq(&self, other: &Self) -> bool {
+        same_product_tree(self, other)
+    }
+}
+
+impl PartialOrd for Repr {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+// Variants order by declaration and products by their fields in turn, a
+// shorter product first when it is a prefix of the longer one. The field
+// cursors of the open products wait on the heap.
+impl Ord for Repr {
+    fn cmp(&self, other: &Self) -> Ordering {
+        let mut open = Vec::new();
+        let mut pair = (self, other);
+        loop {
+            match pair {
+                (Self::Product(left), Self::Product(right)) => {
+                    open.push((left.iter(), right.iter()));
+                }
+                (left, right) => {
+                    let order = left.rank().cmp(&right.rank());
+                    if order != Ordering::Equal {
+                        return order;
+                    }
+                }
+            }
+            pair = loop {
+                let Some((left, right)) = open.last_mut() else {
+                    return Ordering::Equal;
+                };
+                match (left.next(), right.next()) {
+                    (Some(left), Some(right)) => break (left, right),
+                    (None, None) => {
+                        open.pop();
+                    }
+                    (None, Some(_)) => return Ordering::Less,
+                    (Some(_), None) => return Ordering::Greater,
+                }
+            };
+        }
+    }
+}
+
+impl Drop for Repr {
+    fn drop(&mut self) {
+        release_product_tree(self);
+    }
+}
+
 impl Repr {
+    // The position of the variant in the declaration.
+    const fn rank(&self) -> u8 {
+        match self {
+            Self::Value => 0,
+            Self::NonNullValue => 1,
+            Self::Immediate => 2,
+            Self::Bits64 => 3,
+            Self::Float64 => 4,
+            Self::Vec128 => 5,
+            Self::Product(_) => 6,
+            Self::Any => 7,
+        }
+    }
+
     /// Whether this representation occupies one ordinary runtime value word.
     #[must_use]
     pub const fn is_gc_value(&self) -> bool {
@@ -236,9 +396,17 @@ fn direct(local: Repr, zero: ZeroPossibility, rc: RcBehavior, literal: LiteralCe
     }
 }
 
-fn product_layout(fields: Vec<Repr>) -> TypeLayout {
-    let local = Repr::Product(fields);
-    let concrete = local.is_representable();
+fn product_layout(fields: impl Iterator<Item = TypeLayout>) -> TypeLayout {
+    // Each child already knows whether its entire subtree is concrete.
+    let mut concrete = true;
+    let local = Repr::Product(
+        fields
+            .map(|field| {
+                concrete &= matches!(field.abi, AbiLayout::Direct(_) | AbiLayout::BoxedProduct);
+                field.local
+            })
+            .collect(),
+    );
     TypeLayout {
         local,
         abi: if concrete {
@@ -256,7 +424,7 @@ fn product_layout(fields: Vec<Repr>) -> TypeLayout {
     }
 }
 
-fn layout_inner(ty: &Type) -> TypeLayout {
+fn leaf(ty: &Type, nominal_is_boxed: &impl Fn(Sym) -> bool) -> TypeLayout {
     match ty {
         Type::Unit => direct(
             Repr::Immediate,
@@ -294,6 +462,12 @@ fn layout_inner(ty: &Type) -> TypeLayout {
             RcBehavior::RuntimeWord,
             LiteralCell::NoCell,
         ),
+        Type::Con(name, _) if nominal_is_boxed(*name) => direct(
+            Repr::NonNullValue,
+            ZeroPossibility::Never,
+            RcBehavior::Managed,
+            LiteralCell::Unknown,
+        ),
         // A nominal source type may become representation-transparent during
         // mandatory newtype erasure. Type syntax alone cannot distinguish that
         // from an allocated datatype, so its ABI is deferred until declaration
@@ -319,21 +493,11 @@ fn layout_inner(ty: &Type) -> TypeLayout {
             RcBehavior::RuntimeWord,
             LiteralCell::Unknown,
         ),
-        Type::Forall(_, inner) | Type::RowForall(_, inner) | Type::Coeffect(inner, _) => {
-            layout_of_type(inner)
-        }
-        Type::UnboxedTuple(fields) => product_layout(
-            fields
-                .iter()
-                .map(|field| layout_of_type(field).local)
-                .collect(),
-        ),
-        Type::UnboxedRecord(fields) => product_layout(
-            fields
-                .iter()
-                .map(|(_, field)| layout_of_type(field).local)
-                .collect(),
-        ),
+        Type::Forall(..)
+        | Type::RowForall(..)
+        | Type::Coeffect(..)
+        | Type::UnboxedTuple(_)
+        | Type::UnboxedRecord(_) => unreachable!("compound layout"),
         // A flexible head might later become a multiword unboxed product. The
         // local layout therefore stays unknown; a boundary may use a boxed-word
         // convention only as an explicit ABI decision.
@@ -348,12 +512,21 @@ fn layout_inner(ty: &Type) -> TypeLayout {
 }
 
 /// Compute the authoritative representation facts for `ty`.
-///
-/// Recursive type syntax re-enters through this grown-stack boundary, while
-/// width and alignment queries use iterative walks.
 #[must_use]
 pub fn layout_of_type(ty: &Type) -> TypeLayout {
-    stacker::maybe_grow(REPR_MIN_STACK, REPR_GROW_STACK, || layout_inner(ty))
+    layout_of_type_in(ty, |_| false)
+}
+
+enum Task<'a> {
+    Field(&'a Type),
+    Product(usize),
+}
+
+fn underlying(mut ty: &Type) -> &Type {
+    while let Type::Forall(_, inner) | Type::RowForall(_, inner) | Type::Coeffect(inner, _) = ty {
+        ty = inner;
+    }
+    ty
 }
 
 /// Compute representation facts with declaration evidence for nominal types.
@@ -364,39 +537,32 @@ pub fn layout_of_type(ty: &Type) -> TypeLayout {
 /// coeffects, and product fields rather than being consulted only at the head.
 #[must_use]
 pub fn layout_of_type_in(ty: &Type, nominal_is_boxed: impl Fn(Sym) -> bool) -> TypeLayout {
-    fn with_evidence<F>(ty: &Type, nominal_is_boxed: &F) -> TypeLayout
-    where
-        F: Fn(Sym) -> bool,
-    {
-        stacker::maybe_grow(REPR_MIN_STACK, REPR_GROW_STACK, || match ty {
-            // A nominal type has no scalar literal, so no literal-cell fact is
-            // claimed even once the wrapper is known to be boxed.
-            Type::Con(name, _) if nominal_is_boxed(*name) => direct(
-                Repr::NonNullValue,
-                ZeroPossibility::Never,
-                RcBehavior::Managed,
-                LiteralCell::Unknown,
-            ),
-            Type::Forall(_, inner) | Type::RowForall(_, inner) | Type::Coeffect(inner, _) => {
-                with_evidence(inner, nominal_is_boxed)
-            }
-            Type::UnboxedTuple(fields) => product_layout(
-                fields
-                    .iter()
-                    .map(|field| with_evidence(field, nominal_is_boxed).local)
-                    .collect(),
-            ),
-            Type::UnboxedRecord(fields) => product_layout(
-                fields
-                    .iter()
-                    .map(|(_, field)| with_evidence(field, nominal_is_boxed).local)
-                    .collect(),
-            ),
-            _ => layout_inner(ty),
-        })
-    }
+    layout(ty, &nominal_is_boxed)
+}
 
-    with_evidence(ty, &nominal_is_boxed)
+fn layout(ty: &Type, nominal_is_boxed: &impl Fn(Sym) -> bool) -> TypeLayout {
+    let ty = underlying(ty);
+    if !matches!(ty, Type::UnboxedTuple(_) | Type::UnboxedRecord(_)) {
+        return leaf(ty, nominal_is_boxed);
+    }
+    let mut results = worklist::run(Task::Field(ty), |task, pending, results| match task {
+        Task::Field(field) => match underlying(field) {
+            Type::UnboxedTuple(fields) => {
+                pending.push(Task::Product(results.len()));
+                pending.extend(fields.iter().rev().map(Task::Field));
+            }
+            Type::UnboxedRecord(fields) => {
+                pending.push(Task::Product(results.len()));
+                pending.extend(fields.iter().rev().map(|(_, ty)| Task::Field(ty)));
+            }
+            field => results.push(leaf(field, nominal_is_boxed)),
+        },
+        Task::Product(start) => {
+            let product = product_layout(results.drain(start..));
+            results.push(product);
+        }
+    });
+    results.pop().expect("a root layout")
 }
 
 /// Local runtime representation of a type.

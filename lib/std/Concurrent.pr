@@ -159,8 +159,8 @@ pub fn await_ready(key : Int) : Bool ! {Async(a)} =
 -- deterministic no-progress failure; a cleanup that keeps producing work may
 -- diverge like any other computation.
 pub fn on_cancel(
-  cleanup : () -> Unit ! {| e},
-  body : () -> r ! {Async(a) | e}
+  cleanup : () -> Unit ! {| _e},
+  body : () -> r ! {Async(a) | _e}
 ) : r =
   handle body() with
     fork(child) resume k => k(fork(child))
@@ -577,7 +577,7 @@ fn remove(x : Int, xs : List(Int)) : List(Int) =
 -- One arm per scheduler command, and each arm has to see the whole scheduler
 -- state; splitting it would thread that state through helpers by hand.
 -- lint: allow(L0102)
-fn drive(me : Int, cmd : Cmd(a, e), s : Sched(a, e)) : a =
+fn drive(me : Int, cmd : Cmd(a, _e), s : Sched(a, _e)) : a =
   match cmd of
     Forked(parent, child) =>
       let cid = s.next
@@ -784,7 +784,7 @@ fn abort_idle(s : Sched(a, e)) : Sched(a, e) =
 
 -- Resume only one reader per observation. A read can consume the entire
 -- readiness of a socket, including for other waiters on the same key.
-fn idle_step(s : Sched(a, e)) : a =
+fn idle_step(s : Sched(a, _e)) : a =
   match s.parked of
     [] =>
       match s.closing of
@@ -814,7 +814,7 @@ fn idle_step(s : Sched(a, e)) : a =
 -- its cancellation unwind, while its ordinary continuation re-raises failure.
 -- This failed-main branch intentionally precedes the generic cancelled branch:
 -- even a requested main stop rotates until all other ready cleanup has run.
-fn run_next(s : Sched(a, e)) : a =
+fn run_next(s : Sched(a, _e)) : a =
   match s.queue of
     [] => idle_step(s)
     Ready(id, go, stop) :: rest =>
@@ -887,7 +887,7 @@ fn fresh(enq : (List(Ready(a, e)), Ready(a, e)) -> List(Ready(a, e))) : Sched(a,
 -- ```output
 -- 42
 -- ```
-pub fn run_async(main : () -> a ! {Async(a) | e}) : a =
+pub fn run_async(main : () -> a ! {Async(a), Fail | e}) : a =
   drive(0, step(main), fresh(\(q, r) -> append(q, [r])))
 
 -- | An idle handler selects one pending index, expires the waiting group
@@ -897,8 +897,8 @@ pub type Idle = Selected(Int) | Expired | PollError deriving (Eq, Show)
 -- | FIFO with an idle handler. On root return, unwind outstanding children
 -- before returning to the resource owner.
 pub fn run_waiting(
-  main : () -> a ! {Async(a) | e},
-  wait : (List(Int)) -> Idle ! {| e}
+  main : () -> a ! {Async(a), Fail | e},
+  wait : (List(Int)) -> Idle ! {Fail | e}
 ) : a =
   let initial = fresh(\(q, r) -> append(q, [r]))
   drive(0, step(main), Sched { ..initial, idle = Some(wait) })
@@ -909,7 +909,7 @@ pub fn run_waiting(
 -- `run_lifo` with no source change, because the scheduler is only a handler for
 -- `Async` and swapping it never touches the fibers. Call this when you want the
 -- configured default; call `run_async` or `run_lifo` directly to pin a policy.
-pub fn run_cooperative(main : () -> a ! {Async(a) | e}) : a = run_async(main)
+pub fn run_cooperative(main : () -> a ! {Async(a), Fail | e}) : a = run_async(main)
 
 -- | A second scheduling policy over the same `Async` effect: LIFO (depth-first),
 -- which runs the most-recently-forked or most-recently-woken fiber next by pushing
@@ -918,7 +918,7 @@ pub fn run_cooperative(main : () -> a ! {Async(a) | e}) : a = run_async(main)
 -- computation; only the interleaving (and so the order of observable effects like
 -- prints) differs. This is the concrete proof that policy is a handler: the fibers
 -- are unchanged, only the run function is swapped.
-pub fn run_lifo(main : () -> a ! {Async(a) | e}) : a =
+pub fn run_lifo(main : () -> a ! {Async(a), Fail | e}) : a =
   drive(0, step(main), fresh(\(q, r) -> Cons(r, q)))
 
 -- Fork every task, returning the fiber handles in order.

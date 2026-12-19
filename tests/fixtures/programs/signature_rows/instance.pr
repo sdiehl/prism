@@ -1,0 +1,5 @@
+class Act(a)
+  act : (a, () -> Unit ! {| e}) -> Unit ! {| e}
+
+instance actInt : Act(Int)
+  fn act(x, g) = g()

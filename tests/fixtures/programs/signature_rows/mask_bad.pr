@@ -1,0 +1,9 @@
+effect Tick
+  tick() : Unit
+
+fn consume(g : () -> Unit ! {Tick | e}) : Unit ! { | e} =
+  handle g() with
+    tick() resume k => k(())
+    return r => r
+
+fn forward(g : () -> Unit ! {Tick | e}) : Unit ! {Tick | e} = mask<Tick>(g())

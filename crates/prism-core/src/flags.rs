@@ -48,6 +48,38 @@ fn default_query_threads() -> usize {
     })
 }
 
+/// Optional budget for a single compilation. A finite run emits one line
+/// per admitted pass for the differential runner.
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+pub struct PassFuel(pub Option<usize>);
+
+impl PassFuel {
+    /// Charge one pass, returning false at the cutoff.
+    pub fn spend(&mut self, pass: &str) -> bool {
+        match &mut self.0 {
+            None => true,
+            Some(0) => false,
+            Some(left) => {
+                *left -= 1;
+                eprintln!("prism-fuel\t{pass}");
+                true
+            }
+        }
+    }
+}
+
+/// Restrict the available construction attempts for differential testing.
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+pub enum EffectRoute {
+    /// Prefer selective reification and retry with cells when necessary.
+    #[default]
+    Auto,
+    /// Report a declined selective construction instead of retrying.
+    Selective,
+    /// Reify all operations.
+    Cells,
+}
+
 /// The complete behavior and diagnostic policy observable by typed effect
 /// lowering.
 ///
@@ -56,6 +88,8 @@ fn default_query_threads() -> usize {
 /// CLI/environment precedence has been resolved.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct EffectLowerOptions {
+    pub(crate) fuel: PassFuel,
+    pub(crate) effect_route: EffectRoute,
     quiet: bool,
     erasures: bool,
     thread_nontail: bool,
@@ -64,6 +98,8 @@ pub struct EffectLowerOptions {
 impl Default for EffectLowerOptions {
     fn default() -> Self {
         Self {
+            fuel: PassFuel::default(),
+            effect_route: EffectRoute::Auto,
             quiet: false,
             erasures: true,
             thread_nontail: true,
@@ -101,6 +137,8 @@ impl EffectLowerOptions {
 impl From<&DynFlags> for EffectLowerOptions {
     fn from(flags: &DynFlags) -> Self {
         Self {
+            fuel: flags.pass_fuel,
+            effect_route: flags.effect_route,
             quiet: flags.quiet,
             erasures: flags.erasures,
             thread_nontail: flags.thread_nontail,
@@ -214,6 +252,10 @@ impl WarnDupes {
 #[allow(clippy::struct_excessive_bools)]
 #[derive(Clone, Debug)]
 pub struct DynFlags {
+    /// `PRISM_PASS_FUEL` limits optional optimizer and effect lowering passes.
+    pub pass_fuel: PassFuel,
+    /// Restrict lowering for the differential oracle.
+    pub effect_route: EffectRoute,
     /// `PRISM_CORE_LINT` (default off): run Core Lint between optimization passes,
     /// panicking (naming the pass) if one produces ill-formed Core.
     ///
@@ -243,6 +285,9 @@ pub struct DynFlags {
     /// `false`, `off`, `no`, empty) disables the dump; any other value is a base
     /// directory of one file per pass.
     pub dump_core: Option<OsString>,
+    /// `PRISM_DUMP_TC_TRACE` (default none): file the checker appends one JSON
+    /// line to per inference rule it applies.
+    pub dump_tc_trace: Option<OsString>,
     /// `PRISM_OPT_STATS` (default off): dump per-pass rewrite tick counts to
     /// stderr after the pipeline runs.
     pub opt_stats: bool,
@@ -414,6 +459,7 @@ impl Default for DynFlags {
             rt_checks: false,
             native_kont_frames: false,
             dump_core: None,
+            dump_tc_trace: None,
             opt_stats: false,
             compiler_stats: false,
             explain_cache: false,
@@ -433,6 +479,8 @@ impl Default for DynFlags {
             borrow_infer: true,
             scheduler: Scheduler::default(),
             erasures: true,
+            pass_fuel: PassFuel::default(),
+            effect_route: EffectRoute::Auto,
             thread_nontail: true,
             compiler_cache: true,
             prepared_prelude: true,
@@ -476,6 +524,8 @@ impl DynFlags {
             native_kont_frames: base.native_kont_frames || env_present("PRISM_NATIVE_KONT_FRAMES"),
             dump_core: env::var_os("PRISM_DUMP_CORE")
                 .map_or_else(|| base.dump_core.clone(), dump_sink),
+            dump_tc_trace: env::var_os("PRISM_DUMP_TC_TRACE")
+                .or_else(|| base.dump_tc_trace.clone()),
             opt_stats: base.opt_stats || env_present("PRISM_OPT_STATS"),
             compiler_stats: base.compiler_stats || env_present("PRISM_COMPILER_STATS"),
             explain_cache: base.explain_cache || env_present("PRISM_EXPLAIN_CACHE"),
@@ -501,6 +551,13 @@ impl DynFlags {
                 .and_then(|s| Scheduler::parse(&s))
                 .unwrap_or(base.scheduler),
             erasures: env_bool("PRISM_ERASURES", base.erasures),
+            pass_fuel: PassFuel(
+                env::var("PRISM_PASS_FUEL")
+                    .ok()
+                    .and_then(|v| v.parse().ok())
+                    .or(base.pass_fuel.0),
+            ),
+            effect_route: base.effect_route,
             thread_nontail: env_bool("PRISM_THREAD_NONTAIL", base.thread_nontail),
             compiler_cache: env_bool("PRISM_COMPILER_CACHE", base.compiler_cache),
             prepared_prelude: env_bool("PRISM_PREPARED_PRELUDE", base.prepared_prelude),

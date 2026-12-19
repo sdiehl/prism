@@ -97,27 +97,28 @@ pub(super) fn attach_types(defs: &mut [Def], production: &AddressableSurface) ->
 /// A declaration's scheme with its quantifiers stripped, so a polymorphic function
 /// yields the same arrow a monomorphic one does. The variables inside are the
 /// generalized ones a reader sees in the signature.
-fn bare(ty: &Type) -> &Type {
-    match ty {
-        Type::Forall(_, inner) | Type::RowForall(_, inner) => bare(inner),
-        other => other,
+fn bare(mut ty: &Type) -> &Type {
+    while let Type::Forall(_, inner) | Type::RowForall(_, inner) = ty {
+        ty = inner;
     }
+    ty
 }
 
 /// Every variable in an expression tree, with the type the checker synthesized.
 fn variables(e: &S<Expr<Core>>, hir: &crate::hir::CheckedHir<'_>, out: &mut Vec<Typed>) {
-    if matches!(e.node, Expr::Var(_)) {
-        // Prefer the presentable tooltip over the raw node type, which may contain
-        // unstable inference variables. The fallback omits unsolved existentials.
-        out.extend(typed_at(e.id, e.span, hir));
-    }
-    // Patterns are not expressions, so the structural walk does not reach them.
-    if let Expr::Match(_, arms) = &e.node {
-        for arm in arms {
-            binders(&arm.pat, hir, out);
+    for e in Expr::walk(e) {
+        if matches!(e.node, Expr::Var(_)) {
+            // Prefer the presentable tooltip over the raw node type, which may contain
+            // unstable inference variables. The fallback omits unsolved existentials.
+            out.extend(typed_at(e.id, e.span, hir));
+        }
+        // Patterns are not expressions, so the structural walk does not reach them.
+        if let Expr::Match(_, arms) = &e.node {
+            for arm in arms {
+                binders(&arm.pat, hir, out);
+            }
         }
     }
-    e.node.each_child(&mut |child| variables(child, hir, out));
 }
 
 /// Every name a pattern binds, with the type the checker gave the binding site.
@@ -125,10 +126,11 @@ fn variables(e: &S<Expr<Core>>, hir: &crate::hir::CheckedHir<'_>, out: &mut Vec<
 /// Only `Var` carries a name a reader can hover; the rest are structure, walked
 /// through to reach the binders nested inside them.
 fn binders(p: &S<Pattern>, hir: &crate::hir::CheckedHir<'_>, out: &mut Vec<Typed>) {
-    if matches!(p.node, Pattern::Var(_)) {
-        out.extend(typed_at(p.id, p.span, hir));
+    for p in Pattern::walk(p) {
+        if matches!(p.node, Pattern::Var(_)) {
+            out.extend(typed_at(p.id, p.span, hir));
+        }
     }
-    p.node.each_child(&mut |sub| binders(sub, hir, out));
 }
 
 /// The type to show for one node, if the checker left a presentable one.

@@ -5,14 +5,16 @@ use super::{
     Error, Expr, FieldRef, Locals, NodeId, NodeRes, PathOp, PathStep, PathTerm, Span, Sym, Value,
     S,
 };
+use prism_common::worklist::{Descend, Stk};
 
 type Fields = [(String, S<Expr<CorePhase>>)];
 
 impl Elab<'_> {
     // Generate names in source order. Construction binds in declaration order,
     // while updates evaluate the base first and bind replacements in source order.
-    fn record_fields(
+    async fn record_fields(
         &mut self,
+        stk: &mut Stk,
         info: &CtorInfo,
         fields: &Fields,
         locals: &Locals,
@@ -20,15 +22,16 @@ impl Elab<'_> {
     ) -> Result<(), Error> {
         for (name, expr) in fields {
             if let Some(index) = info.fields.iter().position(|field| field.as_str() == name) {
-                let value = self.elab(expr, locals)?;
+                let value = self.elab_child(stk, expr, locals).await?;
                 bind(index, value, self.fresh());
             }
         }
         Ok(())
     }
 
-    pub(super) fn elab_record(
+    pub(super) async fn elab_record(
         &mut self,
+        stk: &mut Stk,
         name: &str,
         fields: &Fields,
         locals: &Locals,
@@ -37,9 +40,10 @@ impl Elab<'_> {
             return Ok(Comp::Error(Value::Str(format!("unknown record {name}"))));
         };
         let mut ordered = vec![None; info.args.len()];
-        self.record_fields(info, fields, locals, |index, value, var| {
+        self.record_fields(stk, info, fields, locals, |index, value, var| {
             ordered[index] = Some((value, var));
-        })?;
+        })
+        .await?;
         let mut binds = Vec::new();
         let mut arguments = Vec::new();
         for field in ordered {
@@ -55,8 +59,9 @@ impl Elab<'_> {
         ))
     }
 
-    pub(super) fn elab_record_update(
+    pub(super) async fn elab_record_update(
         &mut self,
+        stk: &mut Stk,
         base: &S<Expr<CorePhase>>,
         name: &str,
         fields: &Fields,
@@ -65,7 +70,7 @@ impl Elab<'_> {
         let Some(info) = self.ctors.get(name) else {
             return Ok(Comp::Error(Value::Str(format!("unknown record {name}"))));
         };
-        let base = self.elab(base, locals)?;
+        let base = self.elab_child(stk, base, locals).await?;
         let scrut = Sym::from(self.fresh());
         let arity = info.args.len();
         let mut vars: Vec<_> = (0..arity).map(|_| self.fresh()).collect();
@@ -75,10 +80,11 @@ impl Elab<'_> {
                 Self::extract_field_of(Value::Var(scrut), name, index, arity, var.clone());
             binds.push((extract, var.clone()));
         }
-        self.record_fields(info, fields, locals, |index, value, var| {
+        self.record_fields(stk, info, fields, locals, |index, value, var| {
             vars[index].clone_from(&var);
             binds.push((value, var));
-        })?;
+        })
+        .await?;
         let arguments = vars.into_iter().map(|v| Value::Var(v.into())).collect();
         let body = Comp::Return(Value::Ctor(name.into(), info.tag, arguments));
         Ok(Comp::Bind(
@@ -94,14 +100,15 @@ impl Elab<'_> {
         Comp::Case(scrut, vec![(pat, Comp::Return(Value::Var(out.into())))])
     }
 
-    pub(super) fn field_access(
+    pub(super) async fn field_access(
         &mut self,
+        stk: &mut Stk,
         id: NodeId,
         recv: &S<Expr<CorePhase>>,
         field: &str,
         locals: &Locals,
     ) -> Result<Comp, Error> {
-        let ce = self.elab(recv, locals)?;
+        let ce = self.elab_child(stk, recv, locals).await?;
         let ve = self.fresh();
         let vf = self.fresh();
         let Some(NodeRes::Field(field_ref)) = self.hir.res(id) else {
@@ -135,15 +142,16 @@ impl Elab<'_> {
     // order (which its value always matches, since record types unify only at the
     // same field order). Field names are erased into positions; projection
     // recovers them by index.
-    pub(super) fn elab_unboxed_record(
+    pub(super) async fn elab_unboxed_record(
         &mut self,
+        stk: &mut Stk,
         fields: &[(String, S<Expr<CorePhase>>)],
         locals: &Locals,
     ) -> Result<Comp, Error> {
         let mut binds = Vec::new();
         let mut arguments = Vec::new();
         for (_, elem) in fields {
-            let c = self.elab(elem, locals)?;
+            let c = self.elab_child(stk, elem, locals).await?;
             let v = self.fresh();
             binds.push((c, v.clone()));
             arguments.push(Value::Var(v.into()));
@@ -157,8 +165,9 @@ impl Elab<'_> {
     // Field projection is a positional tuple `Case`: the type checker resolved the
     // field to its index (the HIR's recorded resolution), so this reuses product
     // destructuring and its refcount handling.
-    pub(super) fn elab_unboxed_field(
+    pub(super) async fn elab_unboxed_field(
         &mut self,
+        stk: &mut Stk,
         id: NodeId,
         recv: &S<Expr<CorePhase>>,
         span: Span,
@@ -167,7 +176,7 @@ impl Elab<'_> {
         let Some(&NodeRes::UnboxedField(fi, n)) = self.hir.res(id) else {
             return Err(unboxed_unsupported(span));
         };
-        let ce = self.elab(recv, locals)?;
+        let ce = self.elab_child(stk, recv, locals).await?;
         let ve = self.fresh();
         let vf = self.fresh();
         let extract = Self::extract_tuple_field_of(Value::Var(ve.clone().into()), fi, n, vf);
@@ -177,8 +186,9 @@ impl Elab<'_> {
     // Nested rebuild along each path: one single-arm Case per level, each arm
     // ending in Return(Ctor), the exact shape the reuse analysis rewrites to
     // in-place mutation when the spine is uniquely owned.
-    pub(super) fn elab_update_path(
+    pub(super) async fn elab_update_path(
         &mut self,
+        stk: &mut Stk,
         id: NodeId,
         base_expr: &S<Expr<CorePhase>>,
         ups: &[(Vec<PathStep<CorePhase>>, PathOp<CorePhase>)],
@@ -191,12 +201,12 @@ impl Elab<'_> {
             )));
         };
         let chains = chains.clone();
-        let base_comp = self.elab(base_expr, locals)?;
+        let base_comp = self.elab_child(stk, base_expr, locals).await?;
         let bv = self.fresh();
         let mut binds = Vec::new();
         let mut items = Vec::new();
         for ((_, op), chain) in ups.iter().zip(chains) {
-            let c = self.elab(op.expr(), locals)?;
+            let c = self.elab_child(stk, op.expr(), locals).await?;
             let v = self.fresh();
             binds.push((c, v.clone()));
             let val = Value::Var(v.into());
@@ -206,7 +216,7 @@ impl Elab<'_> {
             };
             items.push((chain, term));
         }
-        let rebuilt = wrap_binds(binds, self.rebuild_path(&bv, items)?);
+        let rebuilt = wrap_binds(binds, self.rebuild_path(stk, &bv, items).await?);
         Ok(Comp::Bind(
             Box::new(base_comp),
             bv.into(),
@@ -215,9 +225,14 @@ impl Elab<'_> {
     }
 
     // One Case per level: bind every field, rebuild the constructor with the
-    // updated slots, recurse for paths that go deeper. Items at one level
+    // updated slots, descend for paths that go deeper. Items at one level
     // share the level's single constructor.
-    fn rebuild_path(&mut self, scrut: &str, items: Vec<(Chain, PathTerm)>) -> Result<Comp, Error> {
+    async fn rebuild_path(
+        &mut self,
+        stk: &mut Stk,
+        scrut: &str,
+        items: Vec<(Chain, PathTerm)>,
+    ) -> Result<Comp, Error> {
         let FieldRef {
             ctor: cname,
             arity: n,
@@ -269,7 +284,9 @@ impl Elab<'_> {
                         (ch, v)
                     })
                     .collect();
-                let inner = self.rebuild_path(&fields[fi], sub)?;
+                let inner = stk
+                    .descend(|stk| self.rebuild_path(stk, &fields[fi], sub))
+                    .await?;
                 let nv = self.fresh();
                 binds.push((inner, nv.clone()));
                 arguments[fi] = Value::Var(nv.into());

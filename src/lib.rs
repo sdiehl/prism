@@ -35,6 +35,10 @@ extern crate libmimalloc_sys as _;
 
 #[cfg(feature = "native")]
 pub use prism_native as codegen;
+#[cfg(test)]
+#[path = "../tests/support/stack_gate.rs"]
+mod stack_gate;
+
 pub mod core;
 pub mod debug;
 pub(crate) mod docs;
@@ -57,7 +61,7 @@ pub use prism_syntax::parse;
 pub mod patch;
 pub mod resolve;
 pub mod scheme_canon;
-pub use scheme_canon::{canonical_scheme, SCHEME_CANON_CONTRACT};
+pub use scheme_canon::{display_scheme, SCHEME_CANON_CONTRACT};
 pub mod stable;
 pub use stable::lock as stable_lock;
 pub mod stdlib;

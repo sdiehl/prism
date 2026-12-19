@@ -5,17 +5,17 @@ use std::sync::OnceLock;
 
 use crate::core::fbip::{borrow_sigs, check_borrow_sigs, infer_borrow_sigs, Fips, Sigs};
 use crate::core::opt::PassStage;
+use crate::core::traverse::Visit;
 use crate::core::typed::effect_lower::{FinishedLowering, TypedLoweringTransitionError};
 use crate::core::typed::{
-    explain_effect_tiers, explain_suspension, insert_rc as insert_typed_rc,
-    lower_effects as lower_typed_effects, prepare_effects, reuse as reuse_typed, source_ownership,
-    EffectPlan, TypedLowering,
+    explain_effect_tiers, explain_suspension, insert_rc as insert_typed_rc, prepare_effects,
+    reuse as reuse_typed, source_ownership, EffectPlan, TypedLowering,
 };
 use crate::core::{
     balanced, fip_annots, hash_program, hash_root, pp_core_pretty, reachable_fns,
     typed_verification_error, verify_typed_core, Comp, Core, DepGraph, Digest, EffectStrategy,
     ElaboratedCore, Hashes, LoweredCore, OpGrades, TypedCore, TypedCoreFn, TypedEffectLowered,
-    TypedElaborated, TypedReuseLowered, Value, VerifyEnv,
+    TypedElaborated, TypedReuseLowered, VerifyEnv,
 };
 use crate::error::{render_warning, Error, SourceMap, TypeError};
 use crate::names::ENTRY_POINT;
@@ -87,7 +87,7 @@ pub use diff::{
     diff_on, source_diff_on, DiffChangedDef, DiffNamedDef, SourceDiff, SOURCE_DIFF_FORMAT,
 };
 pub use diff::{diff_on_roots, render_source_diff, source_diff_on_roots};
-pub use dump::{dump, dump_at, dump_on, DumpPhase, UnknownPhase};
+pub use dump::{dump, dump_at, dump_on, node_evidence, DumpPhase, UnknownPhase};
 pub use execution::{
     debug_on, durable_run_on, interpret, interpret_at, interpret_deferred_holes, interpret_io_at,
     interpret_io_on, interpret_io_on_with_args, interpret_io_on_with_args_deferred_holes,
@@ -676,13 +676,16 @@ fn lower_opt(
     grades: &OpGrades,
     cfg: &Config,
 ) -> Result<TypedLowering, Error> {
-    let mut typed_flags = cfg.flags().clone();
-    typed_flags.quiet = true;
-    let lowering = timing::timed_res(
+    let typed_flags = downstream::lowering_flags(cfg);
+    let (lowering, fuel) = timing::timed_res(
         cfg.timing(),
         timing::Phase::LowerEffects,
         "",
-        || lower_typed_effects(typed, verify_env, ctors, &typed_flags, grades).map_err(Error::from),
+        || {
+            prepare_effects(typed, verify_env, ctors, &typed_flags, grades)?
+                .lower_counted()
+                .map_err(Error::from)
+        },
         |_| timing::RowExtras::default(),
     )?;
     timing::timed_res(
@@ -698,6 +701,7 @@ fn lower_opt(
                         &BTreeSet::new(),
                         PassStage::Late,
                         cfg,
+                        fuel,
                     )
                 })
                 .map_err(lowering_transition_error)
@@ -869,7 +873,7 @@ fn inspect_effects<T>(
         typed,
         &verify_env,
         &checked.defs.ctors,
-        cfg.flags(),
+        &downstream::lowering_flags(&cfg),
         &checked.op_grades(),
     )?;
     Ok(prepared.inspect(render)?)
@@ -965,106 +969,26 @@ pub fn off_platform_builtins(full: &str, roots: &[Root]) -> Result<Vec<&'static 
     // handler. Detect that usage from the surface wrapper a program reaches.
     const INPUT_WRAPPERS: &[&str] = &["read_file", "file_exists", "getenv", "args_count", "arg"];
 
-    fn scan_val(v: &Value, out: &mut Vec<&'static str>) {
-        match v {
-            Value::Thunk(c) => scan_comp(c, out),
-            Value::Ctor(_, _, fs) | Value::Tuple(fs) | Value::UnboxedTuple(fs) => {
-                for f in fs {
-                    scan_val(f, out);
-                }
-            }
-            Value::UnboxedRecord(fs) => {
-                for (_, f) in fs {
-                    scan_val(f, out);
-                }
-            }
-            _ => {}
-        }
-    }
+    struct OffPlatform(Vec<&'static str>);
 
-    fn scan_comp(c: &Comp, out: &mut Vec<&'static str>) {
-        if let Comp::StrBuiltin(b, _) = c {
-            if b.off_platform() && !out.contains(&b.name()) {
-                out.push(b.name());
-            }
-        }
-        match c {
-            Comp::Return(v)
-            | Comp::Force(v)
-            | Comp::Error(v)
-            | Comp::FloatBuiltin(_, v)
-            | Comp::Neg(_, v)
-            | Comp::UnboxedProject(v, _)
-            | Comp::Dup(v)
-            | Comp::Drop(v)
-            | Comp::Reuse(_, v)
-            | Comp::RefNew(v)
-            | Comp::RefGet(v) => scan_val(v, out),
-            Comp::RefSet(c, v) | Comp::InitAt(c, v) => {
-                scan_val(c, out);
-                scan_val(v, out);
-            }
-            Comp::WithReuse { freed, body, .. } => {
-                scan_val(freed, out);
-                scan_comp(body, out);
-            }
-            Comp::Prim(_, a, b) => {
-                scan_val(a, out);
-                scan_val(b, out);
-            }
-            Comp::Bind(m, _, n) => {
-                scan_comp(m, out);
-                scan_comp(n, out);
-            }
-            Comp::App(f, args) => {
-                scan_comp(f, out);
-                for a in args {
-                    scan_val(a, out);
+    impl Visit for OffPlatform {
+        fn comp(&mut self, c: &Comp) -> bool {
+            if let Comp::StrBuiltin(b, _) = c {
+                if b.off_platform() && !self.0.contains(&b.name()) {
+                    self.0.push(b.name());
                 }
             }
-            Comp::If(v, t, e) => {
-                scan_val(v, out);
-                scan_comp(t, out);
-                scan_comp(e, out);
-            }
-            Comp::Call(_, args)
-            | Comp::Do(_, args)
-            | Comp::StrBuiltin(_, args)
-            | Comp::Io(_, args) => {
-                for a in args {
-                    scan_val(a, out);
-                }
-            }
-            Comp::Lam(_, b) | Comp::Mask(_, b) => scan_comp(b, out),
-            Comp::Case(v, arms) => {
-                scan_val(v, out);
-                for (_, body) in arms {
-                    scan_comp(body, out);
-                }
-            }
-            Comp::Handle {
-                body,
-                return_body,
-                ops,
-                ..
-            } => {
-                scan_comp(body, out);
-                if let Some(rb) = return_body {
-                    scan_comp(rb, out);
-                }
-                for op in ops {
-                    scan_comp(&op.body, out);
-                }
-            }
+            true
         }
     }
 
     let (_, _, core) = frontend(full, roots, &Config::from_env())?;
     let reachable = reachable_fns(&core);
-    let mut out = Vec::new();
+    let mut scan = OffPlatform(Vec::new());
     for f in core.fns.iter().filter(|f| reachable.contains(&f.name)) {
-        scan_comp(&f.body, &mut out);
+        scan.walk_comp(&f.body);
     }
+    let mut out = scan.0;
     for w in INPUT_WRAPPERS {
         if reachable.contains(&Sym::new(w)) && !out.contains(w) {
             out.push(w);

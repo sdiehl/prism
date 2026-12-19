@@ -416,7 +416,7 @@ fn an_unlabelled_forwarded_thunk_does_not_guess_from_a_same_spelled_binder() {
 
     let threaded = threaded_thunk_type(&declared, &plan.ops, &plan, &ids, &env, None, None, None)
         .expect("the forwarded thunk has a threaded type");
-    let CoreType::Thunk(thunk) = threaded else {
+    let CoreType::Thunk(thunk) = &threaded else {
         panic!("the result remains a thunk: {threaded:?}");
     };
     let CoreType::Function(function) = thunk.result() else {

@@ -1,5 +1,7 @@
 //! Deriving Eq, Ord, and Show instances.
 
+use prism_common::limits::PLATE_MAX_SHAPES;
+use prism_common::worklist::{Descend, Stack, Stk};
 use std::collections::{BTreeMap, BTreeSet};
 
 use marginalia::Span;
@@ -390,16 +392,17 @@ fn inst_skel(d: &DataDecl, class: &str, prefix: &str, methods: Vec<Decl>, z: Spa
 // bound by a nested `forall` counts too: the walk is deliberately syntactic, and
 // a shadowed name can only over-approximate, which is the conservative direction.
 fn ty_var_names(t: &Ty, out: &mut BTreeSet<String>) {
-    match t {
-        Ty::Var(n) | Ty::App(n, _) => {
-            out.insert(n.clone());
+    for t in t.walk() {
+        match t {
+            Ty::Var(n) | Ty::App(n, _) => {
+                out.insert(n.clone());
+            }
+            Ty::Fun(_, Row::Cons(_, Some(tail)), _) | Ty::RowLit(Row::Cons(_, Some(tail))) => {
+                out.insert(tail.clone());
+            }
+            _ => {}
         }
-        Ty::Fun(_, Row::Cons(_, Some(tail)), _) | Ty::RowLit(Row::Cons(_, Some(tail))) => {
-            out.insert(tail.clone());
-        }
-        _ => {}
     }
-    t.each_child(&mut |c| ty_var_names(c, out));
 }
 
 // The type parameters a derived instance constrains: those a constructor's field
@@ -816,25 +819,36 @@ fn ctor_apply(c: &Ctor, z: Span) -> S<Expr> {
 // from `cur`, binding its value `_a{i}` and the leftover `_r{i+1}` that the next
 // field reads from; the base case pairs the rebuilt constructor with the bytes
 // that follow it. Each `decode` resolves to the field type's own instance.
-fn decode_read(c: &Ctor, i: usize, cur: &str, z: Span) -> S<Expr> {
-    if i == c.args.len() {
-        return sp(Expr::Tuple(vec![ctor_apply(c, z), evar(cur, z)]), z);
-    }
-    let next = format!("_r{}", i + 1);
-    let dec = call(evar(DECODE_METHOD, z), vec![evar(cur, z)], z);
-    let arm = Arm {
-        pat: spat(
-            Pattern::Tuple(vec![
-                spat(Pattern::Var(format!("_a{i}")), z),
-                spat(Pattern::Var(next.clone()), z),
-            ]),
-            z,
-        ),
-        guard: None,
-        body: decode_read(c, i + 1, &next, z),
-        alt: false,
+fn decode_read(c: &Ctor, cur: &str, z: Span) -> S<Expr> {
+    let bytes = |i: usize| {
+        if i == 0 {
+            cur.to_string()
+        } else {
+            format!("_r{i}")
+        }
     };
-    sp(Expr::Match(Box::new(dec), vec![arm]), z)
+    let fields = c.args.len();
+    let mut body = sp(
+        Expr::Tuple(vec![ctor_apply(c, z), evar(&bytes(fields), z)]),
+        z,
+    );
+    for i in (0..fields).rev() {
+        let dec = call(evar(DECODE_METHOD, z), vec![evar(&bytes(i), z)], z);
+        let arm = Arm {
+            pat: spat(
+                Pattern::Tuple(vec![
+                    spat(Pattern::Var(format!("_a{i}")), z),
+                    spat(Pattern::Var(bytes(i + 1)), z),
+                ]),
+                z,
+            ),
+            guard: None,
+            body,
+            alt: false,
+        };
+        body = sp(Expr::Match(Box::new(dec), vec![arm]), z);
+    }
+    body
 }
 
 // Structural codec. A single-constructor product encodes/decodes its fields with
@@ -884,7 +898,7 @@ fn derive_serialize(d: &DataDecl, class: &str, lib: &impl Fn(&str) -> String) ->
                     z,
                 ),
                 guard: None,
-                body: decode_read(c, 0, "_r0", z),
+                body: decode_read(c, "_r0", z),
                 alt: false,
             })
             .collect();
@@ -910,7 +924,7 @@ fn derive_serialize(d: &DataDecl, class: &str, lib: &impl Fn(&str) -> String) ->
         let gettag = call(evar(&lib(WIRE_GET_TAG), z), vec![evar("_bs", z)], z);
         sp(Expr::Match(Box::new(gettag), vec![outer]), z)
     } else if let Some(c0) = d.ctors.first() {
-        decode_read(c0, 0, "_bs", z)
+        decode_read(c0, "_bs", z)
     } else {
         // An uninhabited type has no value to decode; failing is the only
         // honest reading of any input (never a panic in the compiler).
@@ -1165,27 +1179,35 @@ fn stable_type_set(prog: &Program) -> BTreeSet<String> {
 // parameter in its context; a product/named type is stable when its parts are.
 // A function, higher-kinded application, or quantified type is never
 // frozen-serializable.
-fn is_stable(t: &Ty, set: &BTreeSet<String>) -> bool {
-    match t {
-        Ty::Int
-        | Ty::I64
-        | Ty::U64
-        | Ty::Bool
-        | Ty::Unit
-        | Ty::Float
-        | Ty::Char
-        | Ty::Str
-        | Ty::Var(_)
-        // A dimension index is erased and carries no serialized component, so it
-        // imposes no `Stable` obligation on the enclosing type.
-        | Ty::Nat(_) => true,
-        Ty::Tuple(ts) => ts.iter().all(|x| is_stable(x, set)),
-        Ty::Con(n, args) => set.contains(n) && args.iter().all(|x| is_stable(x, set)),
-        // A usage row is rejected in desugar before deriving; a type carrying
-        // one is never frozen-serializable. Unboxed products have no derived
-        // instances, so they are not frozen-serializable either.
-        Ty::App(..) | Ty::Fun(..) | Ty::Forall(..) | Ty::State(_) | Ty::RowLit(_)
-        | Ty::Coeffect(..) | Ty::UnboxedTuple(_) | Ty::UnboxedRecord(_) => false,
+fn is_stable(mut t: &Ty, set: &BTreeSet<String>) -> bool {
+    let mut pending = Vec::new();
+    loop {
+        match t {
+            Ty::Int
+            | Ty::I64
+            | Ty::U64
+            | Ty::Bool
+            | Ty::Unit
+            | Ty::Float
+            | Ty::Char
+            | Ty::Str
+            | Ty::Var(_)
+            // A dimension index is erased and carries no serialized component, so it
+            // imposes no `Stable` obligation on the enclosing type.
+            | Ty::Nat(_) => {}
+            Ty::Tuple(ts) => pending.extend(ts),
+            Ty::Con(n, args) if set.contains(n) => pending.extend(args),
+            // A usage row is rejected in desugar before deriving; a type carrying
+            // one is never frozen-serializable. Unboxed products have no derived
+            // instances, so they are not frozen-serializable either.
+            Ty::Con(..) | Ty::App(..) | Ty::Fun(..) | Ty::Forall(..) | Ty::State(_)
+            | Ty::RowLit(_) | Ty::Coeffect(..) | Ty::UnboxedTuple(_)
+            | Ty::UnboxedRecord(_) => return false,
+        }
+        let Some(next) = pending.pop() else {
+            return true;
+        };
+        t = next;
     }
 }
 
@@ -1235,16 +1257,8 @@ fn field_label(c: &Ctor, i: usize) -> String {
 // Whether a type expression mentions the type being derived, so a recursive
 // constructor can be told from a base one.
 fn ty_mentions(t: &Ty, name: &str) -> bool {
-    match t {
-        Ty::Con(n, args) | Ty::App(n, args) => {
-            n == name || args.iter().any(|a| ty_mentions(a, name))
-        }
-        _ => {
-            let mut found = false;
-            t.each_child(&mut |c| found |= ty_mentions(c, name));
-            found
-        }
-    }
+    t.walk()
+        .any(|t| matches!(t, Ty::Con(n, _) | Ty::App(n, _) if n == name))
 }
 
 const MIN_GENERATOR_SIZE: usize = 0;
@@ -1376,10 +1390,6 @@ fn derive_arbitrary(d: &DataDecl, class: &str, lib: &impl Fn(&str) -> String) ->
 // `rebuild` consumes replacements in the same shape order. A length mismatch
 // performs `Fail`.
 
-// The number of distinct field shapes one derivation may walk into. Only a
-// non-regular recursion (a `T(a)` reached through `C(T(List(a)))`) can expand
-// without bound; the cap turns that into a diagnostic instead of a hang.
-const PLATE_MAX_SHAPES: usize = 512;
 // Binders of a derived traversal: the children accumulated so far, and a list
 // tail.
 const PLATE_ACC: &str = "_acc";
@@ -1479,6 +1489,13 @@ impl Plate<'_> {
     // into. `Err` carries the printed type that could not be traversed, which the
     // caller reports against the field the descent started from.
     fn intern(&mut self, t: &Ty) -> Result<Option<Comp>, String> {
+        Stack::new().enter(|stk| self.intern_node(stk, t)).finish()
+    }
+
+    // One component type per heap frame: a shape's components are classified
+    // on the work stack, so a long chain of distinct shapes costs heap only.
+    #[allow(clippy::future_not_send)] // borrows the current worker\'s heap stack
+    async fn intern_node(&mut self, stk: &mut Stk, t: &Ty) -> Result<Option<Comp>, String> {
         if self.is_self(t) {
             return Ok(Some(Comp::Node));
         }
@@ -1546,7 +1563,7 @@ impl Plate<'_> {
         for g in &groups {
             let mut row = Vec::with_capacity(g.len());
             for c in g {
-                row.push(self.intern(c)?);
+                row.push(stk.descend(|stk| self.intern_node(stk, c)).await?);
             }
             kids.push(row);
         }

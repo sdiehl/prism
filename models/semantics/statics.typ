@@ -117,6 +117,12 @@ one containing itself; the unification occurs check enforces this.
 
 == Row unification
 
+A named signature tail `e` is universally quantified. The body must work for
+every row substituted for `e`. It cannot close the row, add a required label
+to it or equate it with another signature variable. Each `_` introduces a
+fresh inferred row. Repeated uses of `_e` share one inferred row within the
+signature.
+
 Unification first rewrites both rows to the canonical form (labels sorted,
 duplicates refused) and splits the shared labels, whose arguments unify
 pairwise. What remains is each side's leftover labels against the other

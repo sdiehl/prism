@@ -8,7 +8,6 @@
 examples/boids.pr
 examples/chaos_swarm.pr
 examples/clock.pr
-examples/collatz.pr
 examples/condition.pr
 examples/deep_tco.pr
 examples/delim.pr
@@ -37,6 +36,7 @@ examples/trmc.pr
 examples/world.pr
 tests/cases/run/big_drop.pr
 tests/cases/run/big_show_overflow.pr
+tests/cases/run/cleanup_outer_abort.pr
 tests/cases/run/combine_effects.pr
 tests/cases/run/constrained_mutual.pr
 tests/cases/run/deep_effect_recursion.pr

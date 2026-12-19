@@ -8,6 +8,7 @@
 //! whose arguments may themselves be parameters, so the two are solved
 //! together as one fixpoint.
 
+use prism_common::worklist::{Descend, Stack, Stk};
 use std::collections::{BTreeMap, BTreeSet};
 
 use imbl::OrdMap;
@@ -251,17 +252,22 @@ pub fn escaping_fns(fns: &[TypedCoreFn], lat: &Latent, flow: &ThunkFlow) -> BTre
 // An effectful thunk buried inside a constructor or tuple (a top-level thunk
 // value is not buried: it is tracked wherever it flows).
 fn buried(v: &TypedValue, loc: &Loc, lat: &Latent) -> bool {
-    match &peel(v).kind {
-        TypedValueKind::Ctor { fields, .. }
-        | TypedValueKind::Tuple(fields)
-        | TypedValueKind::UnboxedTuple(fields) => fields.iter().any(|f| {
-            declared_thunk_escape(f) || !value_sig(f, loc, lat).is_empty() || buried(f, loc, lat)
-        }),
-        TypedValueKind::UnboxedRecord(fields) => fields.iter().any(|(_, f)| {
-            declared_thunk_escape(f) || !value_sig(f, loc, lat).is_empty() || buried(f, loc, lat)
-        }),
-        _ => false,
+    let mut pending = vec![v];
+    while let Some(value) = pending.pop() {
+        if !std::ptr::eq(v, value)
+            && (declared_thunk_escape(value) || !value_sig(value, loc, lat).is_empty())
+        {
+            return true;
+        }
+        match &peel(value).kind {
+            TypedValueKind::Ctor { fields, .. }
+            | TypedValueKind::Tuple(fields)
+            | TypedValueKind::UnboxedTuple(fields) => pending.extend(fields),
+            TypedValueKind::UnboxedRecord(fields) => pending.extend(fields.iter().map(|(_, v)| v)),
+            _ => {}
+        }
     }
+    false
 }
 
 // A callback hidden in data can later be recovered only through a pattern, and
@@ -273,13 +279,17 @@ fn buried(v: &TypedValue, loc: &Loc, lat: &Latent) -> bool {
 // operands. A free open row stays opaque for the same reason: it stands for
 // effects chosen elsewhere. Only a row the stored function itself quantifies
 // is transparent, because each force site instantiates it in the open.
-fn declared_thunk_escape(value: &TypedValue) -> bool {
-    effectful_thunk_type(value.ty())
-        || match value.kind() {
-            TypedValueKind::Reinterpret(inner)
-            | TypedValueKind::NewtypeRepr { value: inner, .. } => declared_thunk_escape(inner),
-            _ => false,
+fn declared_thunk_escape(mut value: &TypedValue) -> bool {
+    loop {
+        if effectful_thunk_type(value.ty()) {
+            return true;
         }
+        match value.kind() {
+            TypedValueKind::Reinterpret(inner)
+            | TypedValueKind::NewtypeRepr { value: inner, .. } => value = inner,
+            _ => return false,
+        }
+    }
 }
 
 fn effectful_thunk_type(ty: &CoreType) -> bool {
@@ -312,91 +322,92 @@ fn row_claims_effects(row: &EffRow, quantifiers: &[CoreQuantifier]) -> bool {
 }
 
 fn esc(c: &TypedComp, loc: &Loc, lat: &Latent, flow: &ThunkFlow) -> Option<&'static str> {
-    match c.kind() {
-        TypedCompKind::Return(v) => buried(v, loc, lat)
-            .then_some("returns a thunk buried in data")
-            .or_else(|| in_thunk(v, loc, lat, flow)),
-        TypedCompKind::Call { args, .. } => args.iter().find_map(|a| {
-            buried(a, loc, lat)
-                .then_some("passes a thunk buried in data")
-                .or_else(|| in_thunk(a, loc, lat, flow))
-        }),
-        TypedCompKind::App { args, .. } | TypedCompKind::Do { args, .. } => {
-            args.iter().find_map(|a| {
-                (declared_thunk_escape(a) || !value_sig(a, loc, lat).is_empty())
-                    .then_some("hands an effectful thunk to a call it cannot follow")
-                    .or_else(|| {
-                        buried(a, loc, lat).then_some("hands a thunk buried in data to a call")
-                    })
-            })
-        }
-        TypedCompKind::Bind(m, x, n) => esc(m, loc, lat, flow).or_else(|| {
-            let mut loc2 = loc.clone();
-            loc2.insert(x.name(), result_sig(m, loc, lat, flow));
-            esc(n, &loc2, lat, flow)
-        }),
-        TypedCompKind::If(_, t, e) => esc(t, loc, lat, flow).or_else(|| esc(e, loc, lat, flow)),
-        TypedCompKind::Case(_, arms) => arms.iter().find_map(|(_, b)| esc(b, loc, lat, flow)),
-        TypedCompKind::Lam(ps, b) => {
-            let mut loc2 = loc.clone();
-            for p in ps {
-                loc2.insert(p.name(), Sig::new());
-            }
-            esc(b, &loc2, lat, flow)
-        }
-        TypedCompKind::Mask(_, b) => esc(b, loc, lat, flow),
-        TypedCompKind::Handle {
-            body,
-            return_body,
-            finally_body,
-            ops,
-            ..
-        } => esc(body, loc, lat, flow)
-            .or_else(|| {
-                finally_body
-                    .as_ref()
-                    .and_then(|fin| esc(fin, loc, lat, flow))
-            })
-            .or_else(|| return_body.as_ref().and_then(|rb| esc(rb, loc, lat, flow)))
-            .or_else(|| {
-                ops.arms()
-                    .iter()
-                    .find_map(|op| esc(op.body(), loc, lat, flow))
-            }),
-        _ => {
-            let mut found = None;
-            each_value(c, &mut |v| {
-                found = found.or_else(|| in_thunk(v, loc, lat, flow));
-            });
-            found
-        }
+    enum Task<'a> {
+        Term(&'a TypedComp, Loc),
+        Value(&'a TypedValue, Loc, &'static str),
     }
-}
-
-// Recurse into a thunk's own body looking for escapes there.
-fn in_thunk(v: &TypedValue, loc: &Loc, lat: &Latent, flow: &ThunkFlow) -> Option<&'static str> {
-    match &peel(v).kind {
-        TypedValueKind::Thunk(c) => {
-            if let TypedCompKind::Lam(ps, b) = c.kind() {
-                let mut loc2 = loc.clone();
-                for p in ps {
-                    loc2.insert(p.name(), Sig::new());
+    let mut pending = vec![Task::Term(c, loc.clone())];
+    while let Some(task) = pending.pop() {
+        let (c, loc) = match task {
+            Task::Term(c, loc) => (c, loc),
+            Task::Value(v, loc, message) => {
+                if buried(v, &loc, lat) {
+                    return Some(message);
                 }
-                esc(b, &loc2, lat, flow)
-            } else {
-                esc(c, loc, lat, flow)
+                let mut bodies = Vec::new();
+                super::walk::top_thunks_in_value(v, &mut bodies);
+                pending.extend(bodies.into_iter().rev().map(|b| Task::Term(b, loc.clone())));
+                continue;
+            }
+        };
+        match c.kind() {
+            TypedCompKind::Return(v) => {
+                pending.push(Task::Value(v, loc, "returns a thunk buried in data"));
+            }
+            TypedCompKind::Call { args, .. } => pending.extend(
+                args.iter()
+                    .rev()
+                    .map(|v| Task::Value(v, loc.clone(), "passes a thunk buried in data")),
+            ),
+            TypedCompKind::App { args, .. } | TypedCompKind::Do { args, .. } => {
+                for a in args {
+                    if declared_thunk_escape(a) || !value_sig(a, &loc, lat).is_empty() {
+                        return Some("hands an effectful thunk to a call it cannot follow");
+                    }
+                    if buried(a, &loc, lat) {
+                        return Some("hands a thunk buried in data to a call");
+                    }
+                }
+            }
+            TypedCompKind::Bind(m, x, n) => {
+                let next = loc.update(x.name(), result_sig(m, &loc, lat, flow));
+                pending.push(Task::Term(n, next));
+                pending.push(Task::Term(m, loc));
+            }
+            TypedCompKind::If(_, yes, no) => {
+                pending.push(Task::Term(no, loc.clone()));
+                pending.push(Task::Term(yes, loc));
+            }
+            TypedCompKind::Case(_, arms) => {
+                pending.extend(arms.iter().rev().map(|(_, b)| Task::Term(b, loc.clone())));
+            }
+            TypedCompKind::Lam(params, b) => {
+                let mut next = loc;
+                for param in params {
+                    next.insert(param.name(), Sig::new());
+                }
+                pending.push(Task::Term(b, next));
+            }
+            TypedCompKind::Mask(_, b) => pending.push(Task::Term(b, loc)),
+            TypedCompKind::Handle {
+                body,
+                return_body,
+                finally_body,
+                ops,
+                ..
+            } => {
+                pending.extend(
+                    ops.arms()
+                        .iter()
+                        .rev()
+                        .map(|op| Task::Term(op.body(), loc.clone())),
+                );
+                if let Some(b) = return_body {
+                    pending.push(Task::Term(b, loc.clone()));
+                }
+                if let Some(b) = finally_body {
+                    pending.push(Task::Term(b, loc.clone()));
+                }
+                pending.push(Task::Term(body, loc));
+            }
+            _ => {
+                let mut bodies = Vec::new();
+                each_value(c, &mut |v| super::walk::top_thunks_in_value(v, &mut bodies));
+                pending.extend(bodies.into_iter().rev().map(|b| Task::Term(b, loc.clone())));
             }
         }
-        TypedValueKind::Ctor { fields, .. }
-        | TypedValueKind::Tuple(fields)
-        | TypedValueKind::UnboxedTuple(fields) => {
-            fields.iter().find_map(|f| in_thunk(f, loc, lat, flow))
-        }
-        TypedValueKind::UnboxedRecord(fields) => {
-            fields.iter().find_map(|(_, f)| in_thunk(f, loc, lat, flow))
-        }
-        _ => None,
     }
+    None
 }
 
 /// The signature of the thunk a computation returns, in a context where `loc`
@@ -406,24 +417,48 @@ fn in_thunk(v: &TypedValue, loc: &Loc, lat: &Latent, flow: &ThunkFlow) -> Option
 /// let-bound thunks.
 #[must_use]
 pub fn result_sig(c: &TypedComp, loc: &Loc, lat: &Latent, flow: &ThunkFlow) -> Sig {
+    Stack::new()
+        .enter(|stk| result_sig_step(stk, c, loc, lat, flow))
+        .finish()
+}
+async fn result_sig_step(
+    stk: &mut Stk,
+    c: &TypedComp,
+    loc: &Loc,
+    lat: &Latent,
+    flow: &ThunkFlow,
+) -> Sig {
     match c.kind() {
         TypedCompKind::Return(v) => value_sig(v, loc, lat),
         TypedCompKind::Call { callee, .. } => flow.ret.get(callee).cloned().unwrap_or_default(),
         TypedCompKind::Bind(m, x, n) => {
-            let rm = result_sig(m, loc, lat, flow);
+            let rm = stk
+                .descend(|stk| result_sig_step(stk, m, loc, lat, flow))
+                .await;
             let mut loc2 = loc.clone();
             loc2.insert(x.name(), rm);
-            result_sig(n, &loc2, lat, flow)
+            stk.descend(|stk| result_sig_step(stk, n, &loc2, lat, flow))
+                .await
         }
         TypedCompKind::If(_, t, e) => {
-            let mut s = result_sig(t, loc, lat, flow);
-            merge(&mut s, &result_sig(e, loc, lat, flow));
+            let mut s = stk
+                .descend(|stk| result_sig_step(stk, t, loc, lat, flow))
+                .await;
+            merge(
+                &mut s,
+                &stk.descend(|stk| result_sig_step(stk, e, loc, lat, flow))
+                    .await,
+            );
             s
         }
         TypedCompKind::Case(_, arms) => {
             let mut s = Sig::new();
             for (_, b) in arms {
-                merge(&mut s, &result_sig(b, loc, lat, flow));
+                merge(
+                    &mut s,
+                    &stk.descend(|stk| result_sig_step(stk, b, loc, lat, flow))
+                        .await,
+                );
             }
             s
         }
@@ -439,6 +474,17 @@ pub fn result_sig(c: &TypedComp, loc: &Loc, lat: &Latent, flow: &ThunkFlow) -> S
 /// evidence through exactly such locals, reads signatures through this pair.
 #[must_use]
 pub fn value_sig_in(v: &TypedValue, loc: &Loc, lat: &Latent, flow: &ThunkFlow) -> Sig {
+    Stack::new()
+        .enter(|stk| value_sig_in_step(stk, v, loc, lat, flow))
+        .finish()
+}
+async fn value_sig_in_step(
+    stk: &mut Stk,
+    v: &TypedValue,
+    loc: &Loc,
+    lat: &Latent,
+    flow: &ThunkFlow,
+) -> Sig {
     let v = bridged(v);
     // A newtype's field read back out of it is recovered from data the flow
     // does not follow, as a pattern recovers one: only the field's type says
@@ -461,7 +507,8 @@ pub fn value_sig_in(v: &TypedValue, loc: &Loc, lat: &Latent, flow: &ThunkFlow) -
                 }
                 _ => (c.as_ref(), loc.clone()),
             };
-            performed(body, &loc2, lat, flow, &mut s);
+            stk.descend(|stk| performed_step(stk, body, &loc2, lat, flow, &mut s))
+                .await;
             s
         }
         // A name the flow reached has a flowed signature, and that answer is
@@ -495,32 +542,75 @@ pub(super) fn bind_loc(
     lat: &Latent,
     flow: &ThunkFlow,
 ) -> Loc {
-    loc.update(binder.name(), result_sig_in(head, loc, lat, flow))
+    Stack::new()
+        .enter(|stk| bind_loc_step(stk, head, binder, loc, lat, flow))
+        .finish()
+}
+async fn bind_loc_step(
+    stk: &mut Stk,
+    head: &TypedComp,
+    binder: &TypedBinder,
+    loc: &Loc,
+    lat: &Latent,
+    flow: &ThunkFlow,
+) -> Loc {
+    loc.update(
+        binder.name(),
+        stk.descend(|stk| result_sig_in_step(stk, head, loc, lat, flow))
+            .await,
+    )
 }
 
 /// [`result_sig`] read through [`value_sig_in`].
 #[must_use]
 pub fn result_sig_in(c: &TypedComp, loc: &Loc, lat: &Latent, flow: &ThunkFlow) -> Sig {
+    Stack::new()
+        .enter(|stk| result_sig_in_step(stk, c, loc, lat, flow))
+        .finish()
+}
+async fn result_sig_in_step(
+    stk: &mut Stk,
+    c: &TypedComp,
+    loc: &Loc,
+    lat: &Latent,
+    flow: &ThunkFlow,
+) -> Sig {
     match c.kind() {
-        TypedCompKind::Return(v) => value_sig_in(v, loc, lat, flow),
+        TypedCompKind::Return(v) => {
+            stk.descend(|stk| value_sig_in_step(stk, v, loc, lat, flow))
+                .await
+        }
         TypedCompKind::Call { callee, .. } => flow.ret.get(callee).cloned().unwrap_or_default(),
         // What an application answers with, the flow never followed: a
         // continuation answering with the next step's thunk hands it over
         // as data does, so only its type says what forcing it performs.
         TypedCompKind::App { .. } => flow.carriers.sig(c.sig().result()),
         TypedCompKind::Bind(m, x, n) => {
-            let loc2 = bind_loc(m, x, loc, lat, flow);
-            result_sig_in(n, &loc2, lat, flow)
+            let loc2 = stk
+                .descend(|stk| bind_loc_step(stk, m, x, loc, lat, flow))
+                .await;
+            stk.descend(|stk| result_sig_in_step(stk, n, &loc2, lat, flow))
+                .await
         }
         TypedCompKind::If(_, t, e) => {
-            let mut s = result_sig_in(t, loc, lat, flow);
-            merge(&mut s, &result_sig_in(e, loc, lat, flow));
+            let mut s = stk
+                .descend(|stk| result_sig_in_step(stk, t, loc, lat, flow))
+                .await;
+            merge(
+                &mut s,
+                &stk.descend(|stk| result_sig_in_step(stk, e, loc, lat, flow))
+                    .await,
+            );
             s
         }
         TypedCompKind::Case(_, arms) => {
             let mut s = Sig::new();
             for (_, b) in arms {
-                merge(&mut s, &result_sig_in(b, loc, lat, flow));
+                merge(
+                    &mut s,
+                    &stk.descend(|stk| result_sig_in_step(stk, b, loc, lat, flow))
+                        .await,
+                );
             }
             s
         }
@@ -534,24 +624,47 @@ pub fn result_sig_in(c: &TypedComp, loc: &Loc, lat: &Latent, flow: &ThunkFlow) -
 /// the latent map's business; handlers and masks shape the answer as they
 /// shape [`latent`]'s.
 pub fn performed(c: &TypedComp, loc: &Loc, lat: &Latent, flow: &ThunkFlow, out: &mut Sig) {
+    Stack::new()
+        .enter(|stk| performed_step(stk, c, loc, lat, flow, out))
+        .finish();
+}
+async fn performed_step(
+    stk: &mut Stk,
+    c: &TypedComp,
+    loc: &Loc,
+    lat: &Latent,
+    flow: &ThunkFlow,
+    out: &mut Sig,
+) {
     match c.kind() {
         TypedCompKind::App { callee, .. } => {
             if let TypedCompKind::Force(v) = callee.kind() {
-                merge(out, &value_sig_in(v, loc, lat, flow));
+                merge(
+                    out,
+                    &stk.descend(|stk| value_sig_in_step(stk, v, loc, lat, flow))
+                        .await,
+                );
             }
         }
         TypedCompKind::Bind(m, x, n) => {
-            performed(m, loc, lat, flow, out);
-            let loc2 = bind_loc(m, x, loc, lat, flow);
-            performed(n, &loc2, lat, flow, out);
+            stk.descend(|stk| performed_step(stk, m, loc, lat, flow, out))
+                .await;
+            let loc2 = stk
+                .descend(|stk| bind_loc_step(stk, m, x, loc, lat, flow))
+                .await;
+            stk.descend(|stk| performed_step(stk, n, &loc2, lat, flow, out))
+                .await;
         }
         TypedCompKind::If(_, t, e) => {
-            performed(t, loc, lat, flow, out);
-            performed(e, loc, lat, flow, out);
+            stk.descend(|stk| performed_step(stk, t, loc, lat, flow, out))
+                .await;
+            stk.descend(|stk| performed_step(stk, e, loc, lat, flow, out))
+                .await;
         }
         TypedCompKind::Case(_, arms) => {
             for (_, b) in arms {
-                performed(b, loc, lat, flow, out);
+                stk.descend(|stk| performed_step(stk, b, loc, lat, flow, out))
+                    .await;
             }
         }
         TypedCompKind::Handle {
@@ -562,7 +675,8 @@ pub fn performed(c: &TypedComp, loc: &Loc, lat: &Latent, flow: &ThunkFlow, out: 
             ..
         } => {
             let mut inner = Sig::new();
-            performed(body, loc, lat, flow, &mut inner);
+            stk.descend(|stk| performed_step(stk, body, loc, lat, flow, &mut inner))
+                .await;
             let handled = |id: Sym| ops.arms().iter().any(|op| op.name() == id);
             out.extend(
                 inner
@@ -577,15 +691,18 @@ pub fn performed(c: &TypedComp, loc: &Loc, lat: &Latent, flow: &ThunkFlow, out: 
                     }),
             );
             if let Some(r) = return_body {
-                performed(r, loc, lat, flow, out);
+                stk.descend(|stk| performed_step(stk, r, loc, lat, flow, out))
+                    .await;
             }
             if let Some(fin) = finally_body {
-                performed(fin, loc, lat, flow, out);
+                stk.descend(|stk| performed_step(stk, fin, loc, lat, flow, out))
+                    .await;
             }
         }
         TypedCompKind::Mask(ops, body) => {
             let mut inner = Sig::new();
-            performed(body, loc, lat, flow, &mut inner);
+            stk.descend(|stk| performed_step(stk, body, loc, lat, flow, &mut inner))
+                .await;
             out.extend(inner.into_iter().map(|m| MaskOp {
                 id: m.id,
                 depth: m.depth + u32::from(ops.contains(&m.id)),
@@ -606,44 +723,73 @@ fn props(
     deep: bool,
     upd: &mut BTreeMap<Sym, Vec<Sig>>,
 ) -> Sig {
-    let sig = |v: &TypedValue, loc: &Loc| {
+    Stack::new()
+        .enter(|stk| props_step(stk, c, loc, lat, flow, deep, upd))
+        .finish()
+}
+async fn props_step(
+    stk: &mut Stk,
+    c: &TypedComp,
+    loc: &Loc,
+    lat: &Latent,
+    flow: &ThunkFlow,
+    deep: bool,
+    upd: &mut BTreeMap<Sym, Vec<Sig>>,
+) -> Sig {
+    let sig = async |stk: &mut Stk, v: &TypedValue, loc: &Loc| {
         if deep {
-            value_sig_in(v, loc, lat, flow)
+            stk.descend(|stk| value_sig_in_step(stk, v, loc, lat, flow))
+                .await
         } else {
             value_sig(v, loc, lat)
         }
     };
     match c.kind() {
         TypedCompKind::Return(v) => {
-            visit_value(v, loc, lat, flow, deep, upd);
-            sig(v, loc)
+            stk.descend(|stk| visit_value_step(stk, v, loc, lat, flow, deep, upd))
+                .await;
+            sig(stk, v, loc).await
         }
         TypedCompKind::Call { callee, args, .. } => {
             for (i, a) in args.iter().enumerate() {
-                visit_value(a, loc, lat, flow, deep, upd);
+                stk.descend(|stk| visit_value_step(stk, a, loc, lat, flow, deep, upd))
+                    .await;
                 if let Some(slots) = upd.get_mut(callee) {
                     if let Some(slot) = slots.get_mut(i) {
-                        merge(slot, &sig(a, loc));
+                        merge(slot, &sig(stk, a, loc).await);
                     }
                 }
             }
             flow.ret.get(callee).cloned().unwrap_or_default()
         }
         TypedCompKind::Bind(m, x, n) => {
-            let rm = props(m, loc, lat, flow, deep, upd);
+            let rm = stk
+                .descend(|stk| props_step(stk, m, loc, lat, flow, deep, upd))
+                .await;
             let mut loc2 = loc.clone();
             loc2.insert(x.name(), rm);
-            props(n, &loc2, lat, flow, deep, upd)
+            stk.descend(|stk| props_step(stk, n, &loc2, lat, flow, deep, upd))
+                .await
         }
         TypedCompKind::If(_, t, e) => {
-            let mut s = props(t, loc, lat, flow, deep, upd);
-            merge(&mut s, &props(e, loc, lat, flow, deep, upd));
+            let mut s = stk
+                .descend(|stk| props_step(stk, t, loc, lat, flow, deep, upd))
+                .await;
+            merge(
+                &mut s,
+                &stk.descend(|stk| props_step(stk, e, loc, lat, flow, deep, upd))
+                    .await,
+            );
             s
         }
         TypedCompKind::Case(_, arms) => {
             let mut s = Sig::new();
             for (_, b) in arms {
-                merge(&mut s, &props(b, loc, lat, flow, deep, upd));
+                merge(
+                    &mut s,
+                    &stk.descend(|stk| props_step(stk, b, loc, lat, flow, deep, upd))
+                        .await,
+                );
             }
             s
         }
@@ -652,17 +798,23 @@ fn props(
             for p in ps {
                 loc2.insert(p.name(), Sig::new());
             }
-            props(b, &loc2, lat, flow, deep, upd);
+            stk.descend(|stk| props_step(stk, b, &loc2, lat, flow, deep, upd))
+                .await;
             Sig::new()
         }
         TypedCompKind::App { callee, args, .. } => {
-            props(callee, loc, lat, flow, deep, upd);
+            stk.descend(|stk| props_step(stk, callee, loc, lat, flow, deep, upd))
+                .await;
             for a in args {
-                visit_value(a, loc, lat, flow, deep, upd);
+                stk.descend(|stk| visit_value_step(stk, a, loc, lat, flow, deep, upd))
+                    .await;
             }
             Sig::new()
         }
-        TypedCompKind::Mask(_, b) => props(b, loc, lat, flow, deep, upd),
+        TypedCompKind::Mask(_, b) => {
+            stk.descend(|stk| props_step(stk, b, loc, lat, flow, deep, upd))
+                .await
+        }
         TypedCompKind::Handle {
             body,
             return_body,
@@ -670,26 +822,36 @@ fn props(
             ops,
             ..
         } => {
-            props(body, loc, lat, flow, deep, upd);
+            stk.descend(|stk| props_step(stk, body, loc, lat, flow, deep, upd))
+                .await;
             if let Some(fin) = finally_body {
-                props(fin, loc, lat, flow, deep, upd);
+                stk.descend(|stk| props_step(stk, fin, loc, lat, flow, deep, upd))
+                    .await;
             }
             if let Some(rb) = return_body {
-                props(rb, loc, lat, flow, deep, upd);
+                stk.descend(|stk| props_step(stk, rb, loc, lat, flow, deep, upd))
+                    .await;
             }
             for op in ops.arms() {
-                props(op.body(), loc, lat, flow, deep, upd);
+                stk.descend(|stk| props_step(stk, op.body(), loc, lat, flow, deep, upd))
+                    .await;
             }
             Sig::new()
         }
         _ => {
-            each_value(c, &mut |v| visit_value(v, loc, lat, flow, deep, upd));
+            let mut values = Vec::new();
+            each_value(c, &mut |v| values.push(v));
+            for v in values {
+                stk.descend(|stk| visit_value_step(stk, v, loc, lat, flow, deep, upd))
+                    .await;
+            }
             Sig::new()
         }
     }
 }
 
-fn visit_value(
+async fn visit_value_step(
+    stk: &mut Stk,
     v: &TypedValue,
     loc: &Loc,
     lat: &Latent,
@@ -704,21 +866,25 @@ fn visit_value(
                 for p in ps {
                     loc2.insert(p.name(), Sig::new());
                 }
-                props(b, &loc2, lat, flow, deep, upd);
+                stk.descend(|stk| props_step(stk, b, &loc2, lat, flow, deep, upd))
+                    .await;
             } else {
-                props(c, loc, lat, flow, deep, upd);
+                stk.descend(|stk| props_step(stk, c, loc, lat, flow, deep, upd))
+                    .await;
             }
         }
         TypedValueKind::Ctor { fields, .. }
         | TypedValueKind::Tuple(fields)
         | TypedValueKind::UnboxedTuple(fields) => {
             for f in fields {
-                visit_value(f, loc, lat, flow, deep, upd);
+                stk.descend(|stk| visit_value_step(stk, f, loc, lat, flow, deep, upd))
+                    .await;
             }
         }
         TypedValueKind::UnboxedRecord(fields) => {
             for (_, f) in fields {
-                visit_value(f, loc, lat, flow, deep, upd);
+                stk.descend(|stk| visit_value_step(stk, f, loc, lat, flow, deep, upd))
+                    .await;
             }
         }
         _ => {}

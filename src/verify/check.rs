@@ -1,3 +1,6 @@
+// These continuations borrow the current worker's heap stack and never migrate.
+#![allow(clippy::future_not_send)]
+
 //! The logical checker: the dedicated sort/scope/eligibility
 //! check for `logic fn` declarations and `requires`/`ensures` contract clauses.
 //!
@@ -23,6 +26,7 @@ use crate::fmt::decl::fmt_ty;
 use crate::syntax::ast::{BinOp, Decl, Expr, Program, Span, Suffix, Ty, S};
 use crate::verify::logic::{Contract, LogicExpr, LogicSort, VarId};
 use crate::verify::{interface::VerificationInterface, normalize, wf};
+use prism_common::worklist::{Descend, Stack, Stk};
 
 /// A checked logical declaration: its parameter sorts, result sort, and body
 /// elaborated over the parameter binders `VarId(0..params.len())`. The body is
@@ -278,7 +282,20 @@ impl Checker {
     /// Elaborate a surface expression into a logical term and its sort, recording
     /// its source range and sort when the checker is in tooltip mode.
     fn elab(&self, scope: &Scope, e: &S<Expr>) -> Result<(LogicExpr, LogicSort), TypeError> {
-        let result = self.elab_inner(scope, e)?;
+        Stack::new()
+            .enter(|stk| self.elab_at(stk, scope, e))
+            .finish()
+    }
+
+    // Subexpressions are elaborated through `stk`, so a deep contract nests on
+    // the heap.
+    async fn elab_at(
+        &self,
+        stk: &mut Stk,
+        scope: &Scope,
+        e: &S<Expr>,
+    ) -> Result<(LogicExpr, LogicSort), TypeError> {
+        let result = self.elab_inner(stk, scope, e).await?;
         if let Some(record) = &self.record {
             record
                 .borrow_mut()
@@ -287,7 +304,12 @@ impl Checker {
         Ok(result)
     }
 
-    fn elab_inner(&self, scope: &Scope, e: &S<Expr>) -> Result<(LogicExpr, LogicSort), TypeError> {
+    async fn elab_inner(
+        &self,
+        stk: &mut Stk,
+        scope: &Scope,
+        e: &S<Expr>,
+    ) -> Result<(LogicExpr, LogicSort), TypeError> {
         let span = e.span;
         match &e.node {
             Expr::Int(lit) => match lit.suffix {
@@ -299,21 +321,21 @@ impl Checker {
             },
             Expr::Bool(b) => Ok((LogicExpr::boolean(*b), LogicSort::Bool)),
             Expr::Neg(x) => Ok((
-                LogicExpr::neg(self.expect(scope, x, LogicSort::Int)?),
+                LogicExpr::neg(self.expect(stk, scope, x, LogicSort::Int).await?),
                 LogicSort::Int,
             )),
-            Expr::Bin(op, l, r) => self.bin(scope, *op, l, r, span),
+            Expr::Bin(op, l, r) => self.bin(stk, scope, *op, l, r, span).await,
             Expr::If(c, t, e2) => {
-                let cond = self.expect(scope, c, LogicSort::Bool)?;
-                let (then, sort) = self.elab(scope, t)?;
-                let els = self.expect(scope, e2, sort)?;
+                let cond = self.expect(stk, scope, c, LogicSort::Bool).await?;
+                let (then, sort) = stk.descend(|stk| self.elab_at(stk, scope, t)).await?;
+                let els = self.expect(stk, scope, e2, sort).await?;
                 Ok((LogicExpr::ite(cond, then, els), sort))
             }
             Expr::Var(name) => self.var(scope, name, span),
-            Expr::Call(f, args) => self.call(scope, f, args, span),
+            Expr::Call(f, args) => self.call(stk, scope, f, args, span).await,
             // A redundant type annotation on a contract subterm is harmless; the
             // sort comes from the term, and the annotation is ignored.
-            Expr::Ann(inner, _) => self.elab(scope, inner),
+            Expr::Ann(inner, _) => stk.descend(|stk| self.elab_at(stk, scope, inner)).await,
             other => Err(ErrKind::LogicUnsupported {
                 detail: describe(other).to_string(),
             }
@@ -321,8 +343,14 @@ impl Checker {
         }
     }
 
-    fn expect(&self, scope: &Scope, e: &S<Expr>, want: LogicSort) -> Result<LogicExpr, TypeError> {
-        let (logic, got) = self.elab(scope, e)?;
+    async fn expect(
+        &self,
+        stk: &mut Stk,
+        scope: &Scope,
+        e: &S<Expr>,
+        want: LogicSort,
+    ) -> Result<LogicExpr, TypeError> {
+        let (logic, got) = stk.descend(|stk| self.elab_at(stk, scope, e)).await?;
         if got == want {
             Ok(logic)
         } else {
@@ -330,8 +358,9 @@ impl Checker {
         }
     }
 
-    fn bin(
+    async fn bin(
         &self,
+        stk: &mut Stk,
         scope: &Scope,
         op: BinOp,
         l: &S<Expr>,
@@ -339,27 +368,27 @@ impl Checker {
         span: Span,
     ) -> Result<(LogicExpr, LogicSort), TypeError> {
         match op {
-            BinOp::And => Ok((self.both_bool(scope, l, r, true)?, LogicSort::Bool)),
-            BinOp::Or => Ok((self.both_bool(scope, l, r, false)?, LogicSort::Bool)),
+            BinOp::And => Ok((self.both_bool(stk, scope, l, r, true).await?, LogicSort::Bool)),
+            BinOp::Or => Ok((self.both_bool(stk, scope, l, r, false).await?, LogicSort::Bool)),
             BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => {
-                let a = self.expect(scope, l, LogicSort::Int)?;
-                let b = self.expect(scope, r, LogicSort::Int)?;
+                let a = self.expect(stk, scope, l, LogicSort::Int).await?;
+                let b = self.expect(stk, scope, r, LogicSort::Int).await?;
                 Ok((compare(op, a, b), LogicSort::Bool))
             }
             BinOp::Eq | BinOp::Ne => {
-                let (a, sort) = self.elab(scope, l)?;
-                let b = self.expect(scope, r, sort)?;
+                let (a, sort) = stk.descend(|stk| self.elab_at(stk, scope, l)).await?;
+                let b = self.expect(stk, scope, r, sort).await?;
                 let eq = LogicExpr::eq(a, b);
                 Ok((if op == BinOp::Ne { LogicExpr::not(eq) } else { eq }, LogicSort::Bool))
             }
             BinOp::Add => {
-                let a = self.expect(scope, l, LogicSort::Int)?;
-                let b = self.expect(scope, r, LogicSort::Int)?;
+                let a = self.expect(stk, scope, l, LogicSort::Int).await?;
+                let b = self.expect(stk, scope, r, LogicSort::Int).await?;
                 Ok((LogicExpr::add(vec![a, b]), LogicSort::Int))
             }
             BinOp::Sub => {
-                let a = self.expect(scope, l, LogicSort::Int)?;
-                let b = self.expect(scope, r, LogicSort::Int)?;
+                let a = self.expect(stk, scope, l, LogicSort::Int).await?;
+                let b = self.expect(stk, scope, r, LogicSort::Int).await?;
                 Ok((LogicExpr::sub(a, b), LogicSort::Int))
             }
             BinOp::Mul | BinOp::Div | BinOp::Rem | BinOp::Pow => Err(ErrKind::LogicUnsupported {
@@ -372,15 +401,16 @@ impl Checker {
         }
     }
 
-    fn both_bool(
+    async fn both_bool(
         &self,
+        stk: &mut Stk,
         scope: &Scope,
         l: &S<Expr>,
         r: &S<Expr>,
         and: bool,
     ) -> Result<LogicExpr, TypeError> {
-        let a = self.expect(scope, l, LogicSort::Bool)?;
-        let b = self.expect(scope, r, LogicSort::Bool)?;
+        let a = self.expect(stk, scope, l, LogicSort::Bool).await?;
+        let b = self.expect(stk, scope, r, LogicSort::Bool).await?;
         Ok(if and {
             LogicExpr::and(vec![a, b])
         } else {
@@ -411,8 +441,9 @@ impl Checker {
         Err(self.unbound(name, span))
     }
 
-    fn call(
+    async fn call(
         &self,
+        stk: &mut Stk,
         scope: &Scope,
         f: &S<Expr>,
         args: &[S<Expr>],
@@ -443,7 +474,7 @@ impl Checker {
         }
         let mut logic_args = Vec::with_capacity(args.len());
         for (arg, &want) in args.iter().zip(&def.params) {
-            logic_args.push(self.expect(scope, arg, want)?);
+            logic_args.push(self.expect(stk, scope, arg, want).await?);
         }
         Ok((subst(&def.body, &logic_args), def.result))
     }
@@ -470,36 +501,23 @@ impl Checker {
 /// precondition at a call site: `args[i]` is the term passed in parameter
 /// position `i`, so `subst(measure, call_args)` is the measure at the callee.
 pub(crate) fn subst(e: &LogicExpr, args: &[LogicExpr]) -> LogicExpr {
-    match e {
-        LogicExpr::Var(v) => args[v.0 as usize].clone(),
-        LogicExpr::Builtin(b, xs) => {
-            LogicExpr::Builtin(*b, xs.iter().map(|x| subst(x, args)).collect())
-        }
-        LogicExpr::App(f, xs) => LogicExpr::App(*f, xs.iter().map(|x| subst(x, args)).collect()),
-        LogicExpr::Bool(_) | LogicExpr::Int(_) => e.clone(),
-    }
+    e.rebuild(|v| args[v.0 as usize].clone(), |f| f)
 }
 
 /// Replace one binder (the `ensures` result binder) with a term, leaving every
 /// other variable untouched. Used by VC generation to substitute a function's
 /// return value for `result`.
 pub(crate) fn subst_var(e: &LogicExpr, target: VarId, replacement: &LogicExpr) -> LogicExpr {
-    match e {
-        LogicExpr::Var(v) if *v == target => replacement.clone(),
-        LogicExpr::Var(_) | LogicExpr::Bool(_) | LogicExpr::Int(_) => e.clone(),
-        LogicExpr::Builtin(b, xs) => LogicExpr::Builtin(
-            *b,
-            xs.iter()
-                .map(|x| subst_var(x, target, replacement))
-                .collect(),
-        ),
-        LogicExpr::App(f, xs) => LogicExpr::App(
-            *f,
-            xs.iter()
-                .map(|x| subst_var(x, target, replacement))
-                .collect(),
-        ),
-    }
+    e.rebuild(
+        |v| {
+            if v == target {
+                replacement.clone()
+            } else {
+                LogicExpr::Var(v)
+            }
+        },
+        |f| f,
+    )
 }
 
 fn compare(op: BinOp, a: LogicExpr, b: LogicExpr) -> LogicExpr {

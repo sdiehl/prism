@@ -26,6 +26,7 @@
 //! in whichever pass happened to introduce it.
 
 use std::fmt;
+use std::mem;
 
 use prism_common::sym::Sym;
 
@@ -1210,6 +1211,33 @@ impl SolveError {
     }
 }
 
+impl SolveError {
+    // What a link holds once its tail has been detached for release.
+    const fn hollow() -> Self {
+        Self::Occurs {
+            meta: MetaVar {
+                kind: MetaKind::Core,
+                id: 0,
+            },
+            within: Within::Core(CoreType::Lowered(LoweredType::Word)),
+        }
+    }
+}
+
+// A chain of positions is as long as the witness is deep, so it is unlinked
+// one failure at a time instead of freed by nested drop glue.
+impl Drop for SolveError {
+    fn drop(&mut self) {
+        let Self::In { error, .. } = self else {
+            return;
+        };
+        let mut link = mem::replace(&mut **error, Self::hollow());
+        while let Self::In { error, .. } = &mut link {
+            link = mem::replace(&mut **error, Self::hollow());
+        }
+    }
+}
+
 impl fmt::Display for SolveError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -1481,6 +1509,20 @@ impl BuildError {
         Self::In {
             context: context.into(),
             error: Box::new(self),
+        }
+    }
+}
+
+// A chain of contexts is as long as the term is deep, so it is unlinked one
+// failure at a time instead of freed by nested drop glue.
+impl Drop for BuildError {
+    fn drop(&mut self) {
+        let Self::In { error, .. } = self else {
+            return;
+        };
+        let mut link = mem::replace(&mut **error, Self::CaseWithoutArms);
+        while let Self::In { error, .. } = &mut link {
+            link = mem::replace(&mut **error, Self::CaseWithoutArms);
         }
     }
 }

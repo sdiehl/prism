@@ -19,6 +19,7 @@
 use std::rc::Rc;
 
 use prism_common::sym::Sym;
+use prism_common::worklist;
 
 use super::cbpv::{Comp, CorePat, HandleOp, Value};
 use super::work;
@@ -68,7 +69,7 @@ pub trait Rewrite {
             depth: 1,
             run_hook: true,
         };
-        expect_comp(rewrite(self, root))
+        expect_comp(rewrite::<false, _>(self, root))
     }
 
     fn rewrite_value(&mut self, value: &Value, cx: &Self::Ctx) -> Value
@@ -81,7 +82,7 @@ pub trait Rewrite {
             depth: 1,
             run_hook: true,
         };
-        expect_value(rewrite(self, root))
+        expect_value(rewrite::<false, _>(self, root))
     }
 }
 
@@ -98,7 +99,65 @@ pub fn map_children<G: FnMut(&Comp) -> Comp>(c: &Comp, g: &mut G) -> Comp {
         depth: 1,
         run_hook: false,
     };
-    expect_comp(rewrite(&mut Kids(g), root))
+    expect_comp(rewrite::<false, _>(&mut Kids(g), root))
+}
+
+// Clone shares reconstruction but is not a compiler pass. It must not
+// contribute visits or reclassify unchanged handler clauses.
+struct CopyTerm;
+impl Rewrite for CopyTerm {
+    type Ctx = ();
+}
+
+impl Clone for Comp {
+    fn clone(&self) -> Self {
+        if let Self::Return(value) = self {
+            return Self::Return(value.clone());
+        }
+        let root = RebuildFrame::Comp {
+            source: self,
+            cx: Rc::new(()),
+            depth: 1,
+            run_hook: false,
+        };
+        expect_comp(rewrite::<true, _>(&mut CopyTerm, root))
+    }
+}
+impl Clone for Value {
+    fn clone(&self) -> Self {
+        self.leaf().unwrap_or_else(|| {
+            let root = RebuildFrame::Value {
+                source: self,
+                cx: Rc::new(()),
+                depth: 1,
+                run_hook: false,
+            };
+            expect_value(rewrite::<true, _>(&mut CopyTerm, root))
+        })
+    }
+}
+
+impl Value {
+    // A copy of a childless value, or `None` for one that owns subterms. The
+    // rebuild copies leaves through this rather than through `clone`, which
+    // starts a rebuild of its own.
+    fn leaf(&self) -> Option<Self> {
+        Some(match self {
+            Self::Var(n) => Self::Var(*n),
+            Self::Int(n) => Self::Int(*n),
+            Self::I64(n) => Self::I64(*n),
+            Self::U64(n) => Self::U64(*n),
+            Self::Float(n) => Self::Float(*n),
+            Self::Bool(n) => Self::Bool(*n),
+            Self::Unit => Self::Unit,
+            Self::Str(s) => Self::Str(s.clone()),
+            Self::Ctor(..)
+            | Self::Tuple(_)
+            | Self::UnboxedTuple(_)
+            | Self::UnboxedRecord(_)
+            | Self::Thunk(_) => return None,
+        })
+    }
 }
 
 struct Kids<'a, G>(&'a mut G);
@@ -147,91 +206,94 @@ enum RebuildFrame<'a, C> {
     },
 }
 
-fn rewrite<R: Rewrite>(rewriter: &mut R, root: RebuildFrame<'_, R::Ctx>) -> Rebuilt {
-    let mut frames = vec![root];
-    let mut rebuilt = Vec::new();
-    while let Some(frame) = frames.pop() {
-        match frame {
-            RebuildFrame::Comp {
-                source,
-                cx,
-                depth,
-                run_hook,
-            } => {
-                if run_hook {
-                    if let RewriteControl::Replace(replacement) =
-                        rewriter.enter_comp(source, Rc::as_ref(&cx))
-                    {
-                        rebuilt.push(Rebuilt::Comp(replacement));
-                        continue;
-                    }
+fn rewrite<const CLONING: bool, R: Rewrite>(
+    rewriter: &mut R,
+    root: RebuildFrame<'_, R::Ctx>,
+) -> Rebuilt {
+    let mut rebuilt = worklist::run(root, |frame, frames, rebuilt| match frame {
+        RebuildFrame::Comp {
+            source,
+            cx,
+            depth,
+            run_hook,
+        } => {
+            if run_hook {
+                if let RewriteControl::Replace(replacement) =
+                    rewriter.enter_comp(source, Rc::as_ref(&cx))
+                {
+                    rebuilt.push(Rebuilt::Comp(replacement));
+                    return;
                 }
+            }
+            if !CLONING {
                 work::rebuild_at_depth(depth);
-                let mark = rebuilt.len();
-                frames.push(RebuildFrame::LeaveComp {
-                    source,
-                    cx: Rc::clone(&cx),
-                    mark,
-                });
-                push_rebuild_comp_children(&mut frames, source, &cx, depth + 1);
             }
-            RebuildFrame::Value {
+            let mark = rebuilt.len();
+            frames.push(RebuildFrame::LeaveComp {
                 source,
-                cx,
-                depth,
-                run_hook,
-            } => {
-                if run_hook {
-                    if let RewriteControl::Replace(replacement) =
-                        rewriter.enter_value(source, Rc::as_ref(&cx))
-                    {
-                        rebuilt.push(Rebuilt::Value(replacement));
-                        continue;
-                    }
-                }
-                work::rebuild_at_depth(depth);
-                let mark = rebuilt.len();
-                frames.push(RebuildFrame::LeaveValue {
-                    source,
-                    cx: Rc::clone(&cx),
-                    mark,
-                });
-                push_rebuild_value_children(&mut frames, source, cx, depth + 1);
-            }
-            RebuildFrame::ScopedComp {
-                binders,
-                source,
-                cx,
-                depth,
-            } => {
-                let child_cx = rewriter.under_scope(&binders, Rc::as_ref(&cx));
-                frames.push(RebuildFrame::Comp {
-                    source,
-                    cx: Rc::new(child_cx),
-                    depth,
-                    run_hook: true,
-                });
-            }
-            RebuildFrame::LeaveComp { source, cx, mark } => {
-                let node = rebuild_comp(source, &mut rebuilt);
-                debug_assert_eq!(rebuilt.len(), mark);
-                rebuilt.push(Rebuilt::Comp(rewriter.leave_comp(
-                    source,
-                    node,
-                    Rc::as_ref(&cx),
-                )));
-            }
-            RebuildFrame::LeaveValue { source, cx, mark } => {
-                let node = rebuild_value(source, &mut rebuilt);
-                debug_assert_eq!(rebuilt.len(), mark);
-                rebuilt.push(Rebuilt::Value(rewriter.leave_value(
-                    source,
-                    node,
-                    Rc::as_ref(&cx),
-                )));
-            }
+                cx: Rc::clone(&cx),
+                mark,
+            });
+            push_rebuild_comp_children(frames, source, &cx, depth + 1);
         }
-    }
+        RebuildFrame::Value {
+            source,
+            cx,
+            depth,
+            run_hook,
+        } => {
+            if run_hook {
+                if let RewriteControl::Replace(replacement) =
+                    rewriter.enter_value(source, Rc::as_ref(&cx))
+                {
+                    rebuilt.push(Rebuilt::Value(replacement));
+                    return;
+                }
+            }
+            if !CLONING {
+                work::rebuild_at_depth(depth);
+            }
+            let mark = rebuilt.len();
+            frames.push(RebuildFrame::LeaveValue {
+                source,
+                cx: Rc::clone(&cx),
+                mark,
+            });
+            push_rebuild_value_children(frames, source, cx, depth + 1);
+        }
+        RebuildFrame::ScopedComp {
+            binders,
+            source,
+            cx,
+            depth,
+        } => {
+            let child_cx = rewriter.under_scope(&binders, Rc::as_ref(&cx));
+            frames.push(RebuildFrame::Comp {
+                source,
+                cx: Rc::new(child_cx),
+                depth,
+                run_hook: true,
+            });
+        }
+        RebuildFrame::LeaveComp { source, cx, mark } => {
+            let node = rebuild_comp(source, rebuilt, CLONING);
+            debug_assert_eq!(rebuilt.len(), mark);
+            rebuilt.push(Rebuilt::Comp(rewriter.leave_comp(
+                source,
+                node,
+                Rc::as_ref(&cx),
+            )));
+        }
+        RebuildFrame::LeaveValue { source, cx, mark } => {
+            let node = rebuild_value(source, rebuilt);
+            debug_assert_eq!(rebuilt.len(), mark);
+            rebuilt.push(Rebuilt::Value(rewriter.leave_value(
+                source,
+                node,
+                Rc::as_ref(&cx),
+            )));
+        }
+    });
     assert_eq!(rebuilt.len(), 1, "a rewrite produces exactly one root");
     rebuilt.pop().expect("the rewritten root exists")
 }
@@ -404,7 +466,7 @@ fn push_rebuild_value_children<'a, C>(
     }
 }
 
-fn rebuild_comp(source: &Comp, rebuilt: &mut Vec<Rebuilt>) -> Comp {
+fn rebuild_comp(source: &Comp, rebuilt: &mut Vec<Rebuilt>, cloning: bool) -> Comp {
     match source {
         Comp::Return(_) => Comp::Return(pop_value(rebuilt)),
         Comp::Bind(_, binder, _) => {
@@ -457,12 +519,17 @@ fn rebuild_comp(source: &Comp, rebuilt: &mut Vec<Rebuilt>) -> Comp {
             let return_body = return_body.as_ref().map(|_| Box::new(pop_comp(rebuilt)));
             let body = Box::new(pop_comp(rebuilt));
             let mut bodies = bodies.into_iter();
-            let ops = ops.rebuild(|op| HandleOp {
+            let make_arm = |op: &HandleOp| HandleOp {
                 name: op.name,
                 params: op.params.clone(),
                 resume: op.resume,
                 body: bodies.next().expect("each handler arm has one body"),
-            });
+            };
+            let ops = if cloning {
+                ops.clone_with_bodies(make_arm)
+            } else {
+                ops.rebuild(make_arm)
+            };
             let extra_body = bodies.next();
             debug_assert!(extra_body.is_none());
             Comp::Handle {
@@ -524,7 +591,7 @@ fn rebuild_value(source: &Value, rebuilt: &mut Vec<Rebuilt>) -> Value {
         | Value::Float(_)
         | Value::Bool(_)
         | Value::Unit
-        | Value::Str(_) => source.clone(),
+        | Value::Str(_) => source.leaf().expect("a childless value copies as a leaf"),
     }
 }
 
@@ -631,49 +698,44 @@ fn push_scope<'a>(stack: &mut Vec<Frame<'a>>, binders: Scope, body: &'a Comp, de
 }
 
 fn walk<V: Visit>(visitor: &mut V, root: Frame<'_>) {
-    let mut stack = vec![root];
-    while let Some(frame) = stack.pop() {
-        match frame {
-            Frame::EnterScope(binders) => visitor.enter_scope(&binders),
-            Frame::ExitScope(binders) => visitor.exit_scope(&binders),
-            Frame::Value(value, depth) => {
-                work::visit_at_depth(depth);
-                if !visitor.value(value) {
-                    continue;
-                }
-                match value {
-                    Value::Thunk(body) => stack.push(Frame::Comp(body, depth + 1)),
-                    Value::UnboxedRecord(fields) => {
-                        for (_, field) in fields.iter().rev() {
-                            stack.push(Frame::Value(field, depth + 1));
-                        }
-                    }
-                    Value::Ctor(_, _, fields)
-                    | Value::Tuple(fields)
-                    | Value::UnboxedTuple(fields) => {
-                        for field in fields.iter().rev() {
-                            stack.push(Frame::Value(field, depth + 1));
-                        }
-                    }
-                    Value::Var(_)
-                    | Value::Int(_)
-                    | Value::I64(_)
-                    | Value::U64(_)
-                    | Value::Float(_)
-                    | Value::Bool(_)
-                    | Value::Unit
-                    | Value::Str(_) => {}
-                }
+    worklist::visit(root, |frame, stack| match frame {
+        Frame::EnterScope(binders) => visitor.enter_scope(&binders),
+        Frame::ExitScope(binders) => visitor.exit_scope(&binders),
+        Frame::Value(value, depth) => {
+            work::visit_at_depth(depth);
+            if !visitor.value(value) {
+                return;
             }
-            Frame::Comp(comp, depth) => {
-                work::visit_at_depth(depth);
-                if !visitor.comp(comp) {
-                    continue;
+            match value {
+                Value::Thunk(body) => stack.push(Frame::Comp(body, depth + 1)),
+                Value::UnboxedRecord(fields) => {
+                    for (_, field) in fields.iter().rev() {
+                        stack.push(Frame::Value(field, depth + 1));
+                    }
                 }
-                push_comp_children(&mut stack, comp, depth + 1);
+                Value::Ctor(_, _, fields) | Value::Tuple(fields) | Value::UnboxedTuple(fields) => {
+                    for field in fields.iter().rev() {
+                        stack.push(Frame::Value(field, depth + 1));
+                    }
+                }
+                Value::Var(_)
+                | Value::Int(_)
+                | Value::I64(_)
+                | Value::U64(_)
+                | Value::Float(_)
+                | Value::Bool(_)
+                | Value::Unit
+                | Value::Str(_) => {}
             }
         }
-    }
+        Frame::Comp(comp, depth) => {
+            work::visit_at_depth(depth);
+            if !visitor.comp(comp) {
+                return;
+            }
+            push_comp_children(stack, comp, depth + 1);
+        }
+    });
 }
 
 fn push_comp_children<'a>(stack: &mut Vec<Frame<'a>>, comp: &'a Comp, depth: u64) {
@@ -763,7 +825,6 @@ mod tests {
 
     const DEEP_TRAVERSAL_DEPTH: usize = 20_000;
     const DEEP_REWRITE_DEPTH: usize = 50_000;
-    const ORDINARY_TEST_STACK: usize = 2 * 1024 * 1024;
 
     fn deep_bind_chain() -> Comp {
         let mut body = Comp::Return(Value::Int(0));
@@ -830,56 +891,34 @@ mod tests {
 
     fn consume_rename_chain(mut comp: Comp, expected: Sym, binder: Sym) {
         for _ in 0..DEEP_REWRITE_DEPTH {
-            let Comp::Bind(first, actual_binder, rest) = comp else {
+            let Comp::Bind(first, actual_binder, rest) = &mut comp else {
                 panic!("deep rewrite must preserve every bind");
             };
-            assert_eq!(actual_binder, binder);
-            assert!(matches!(*first, Comp::Return(Value::Var(name)) if name == expected));
-            comp = *rest;
+            assert_eq!(*actual_binder, binder);
+            assert!(matches!(**first, Comp::Return(Value::Var(name)) if name == expected));
+            comp = rest.take();
         }
         assert!(matches!(comp, Comp::Return(Value::Var(name)) if name == expected));
     }
 
     #[test]
     fn raw_visit_handles_deep_binds_on_an_ordinary_stack() {
-        let result = std::thread::Builder::new()
-            .name("deep-raw-traversal".into())
-            .stack_size(ORDINARY_TEST_STACK)
-            .spawn(|| {
-                let input = deep_bind_chain();
-                let mut counter = Counter::default();
-                counter.walk_comp(&input);
-                assert_eq!(counter.comps, 2 * DEEP_TRAVERSAL_DEPTH + 1);
-                assert_eq!(counter.values, DEEP_TRAVERSAL_DEPTH + 1);
-                std::mem::forget(input);
-            })
-            .expect("spawning deep raw-traversal test")
-            .join();
-        if let Err(payload) = result {
-            std::panic::resume_unwind(payload);
-        }
+        let input = deep_bind_chain();
+        let mut counter = Counter::default();
+        counter.walk_comp(&input);
+        assert_eq!(counter.comps, 2 * DEEP_TRAVERSAL_DEPTH + 1);
+        assert_eq!(counter.values, DEEP_TRAVERSAL_DEPTH + 1);
     }
 
     #[test]
     fn raw_rewrite_handles_deep_scopes_on_an_ordinary_stack() {
-        let result = std::thread::Builder::new()
-            .name("deep-raw-rewrite".into())
-            .stack_size(ORDINARY_TEST_STACK)
-            .spawn(|| {
-                let from = Sym::new("from");
-                let to = Sym::new("to");
-                let binder = Sym::new("binder");
-                let input = deep_rename_chain(from, binder);
-                let output = Rename { from, to }.rewrite_comp(&input, &true);
-
-                consume_rename_chain(output, to, binder);
-                consume_rename_chain(input, from, binder);
-            })
-            .expect("spawning deep raw-rewrite test")
-            .join();
-        if let Err(payload) = result {
-            std::panic::resume_unwind(payload);
-        }
+        let from = Sym::new("from");
+        let to = Sym::new("to");
+        let binder = Sym::new("binder");
+        let input = deep_rename_chain(from, binder);
+        let output = Rename { from, to }.rewrite_comp(&input, &true);
+        consume_rename_chain(output, to, binder);
+        consume_rename_chain(input, from, binder);
     }
 
     #[test]
@@ -896,9 +935,9 @@ mod tests {
 
         assert_eq!(seen, ["Return", "Return"]);
         assert!(matches!(
-            output,
+            &output,
             Comp::App(callee, args)
-                if matches!(*callee, Comp::Error(Value::Int(2)))
+                if matches!(**callee, Comp::Error(Value::Int(2)))
                     && matches!(args.as_slice(), [Value::Thunk(body)]
                         if matches!(**body, Comp::Error(Value::Int(2))))
         ));

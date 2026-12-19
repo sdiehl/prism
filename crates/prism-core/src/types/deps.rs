@@ -6,6 +6,7 @@
 //! rows are discovered by principal inference over the components this module
 //! orders.
 
+use prism_common::worklist::{Descend, Stack, Stk};
 use std::collections::{BTreeMap, BTreeSet};
 use std::iter;
 
@@ -84,6 +85,19 @@ fn collect_refs<'a>(
     bound: &mut Vec<&'a str>,
     out: &mut BTreeSet<usize>,
 ) {
+    Stack::new()
+        .enter(|stk| refs_step(stk, e, names, bound, out))
+        .finish();
+}
+// Dependency collection borrows a worker-local stack.
+#[allow(clippy::future_not_send)]
+async fn refs_step<'a>(
+    stk: &mut Stk,
+    e: &'a S<Expr<Core>>,
+    names: &BTreeMap<&str, usize>,
+    bound: &mut Vec<&'a str>,
+    out: &mut BTreeSet<usize>,
+) {
     match &e.node {
         Expr::Var(n) => {
             if !bound.contains(&n.as_str()) {
@@ -100,25 +114,33 @@ fn collect_refs<'a>(
         | Expr::Str(_)
         | Expr::Hole(_) => {}
         Expr::Bin(_, a, b) | Expr::Index(a, b) | Expr::Pipe(a, b) => {
-            collect_refs(a, names, bound, out);
-            collect_refs(b, names, bound, out);
+            stk.descend(|stk| refs_step(stk, a, names, bound, out))
+                .await;
+            stk.descend(|stk| refs_step(stk, b, names, bound, out))
+                .await;
         }
         Expr::If(c, t, e2) => {
-            collect_refs(c, names, bound, out);
-            collect_refs(t, names, bound, out);
-            collect_refs(e2, names, bound, out);
+            stk.descend(|stk| refs_step(stk, c, names, bound, out))
+                .await;
+            stk.descend(|stk| refs_step(stk, t, names, bound, out))
+                .await;
+            stk.descend(|stk| refs_step(stk, e2, names, bound, out))
+                .await;
         }
         // Non-recursive `let`: the binder scopes over the body only, not its value.
         Expr::Let(name, v, b) => {
-            collect_refs(v, names, bound, out);
+            stk.descend(|stk| refs_step(stk, v, names, bound, out))
+                .await;
             bound.push(name.as_str());
-            collect_refs(b, names, bound, out);
+            stk.descend(|stk| refs_step(stk, b, names, bound, out))
+                .await;
             bound.pop();
         }
         Expr::Lam(params, b) => {
             let base = bound.len();
             bound.extend(params.iter().map(|p| p.name.as_str()));
-            collect_refs(b, names, bound, out);
+            stk.descend(|stk| refs_step(stk, b, names, bound, out))
+                .await;
             bound.truncate(base);
         }
         Expr::FieldAccess(b, _)
@@ -127,55 +149,71 @@ fn collect_refs<'a>(
         | Expr::Ann(b, _)
         | Expr::Mask(_, b)
         | Expr::Neg(b) => {
-            collect_refs(b, names, bound, out);
+            stk.descend(|stk| refs_step(stk, b, names, bound, out))
+                .await;
         }
         Expr::Call(f, args) => {
-            collect_refs(f, names, bound, out);
+            stk.descend(|stk| refs_step(stk, f, names, bound, out))
+                .await;
             for a in args {
-                collect_refs(a, names, bound, out);
+                stk.descend(|stk| refs_step(stk, a, names, bound, out))
+                    .await;
             }
         }
         Expr::Match(s, arms) => {
-            collect_refs(s, names, bound, out);
+            stk.descend(|stk| refs_step(stk, s, names, bound, out))
+                .await;
             for arm in arms {
                 let base = bound.len();
                 collect_pat_binders(&arm.pat, bound);
                 if let Some(g) = &arm.guard {
-                    collect_refs(g, names, bound, out);
+                    stk.descend(|stk| refs_step(stk, g, names, bound, out))
+                        .await;
                 }
-                collect_refs(&arm.body, names, bound, out);
+                stk.descend(|stk| refs_step(stk, &arm.body, names, bound, out))
+                    .await;
                 bound.truncate(base);
             }
         }
         Expr::List(xs) | Expr::Tuple(xs) | Expr::UnboxedTuple(xs) => {
             for x in xs {
-                collect_refs(x, names, bound, out);
+                stk.descend(|stk| refs_step(stk, x, names, bound, out))
+                    .await;
             }
         }
         Expr::IndexSet(a, b, c) => {
-            collect_refs(a, names, bound, out);
-            collect_refs(b, names, bound, out);
-            collect_refs(c, names, bound, out);
+            stk.descend(|stk| refs_step(stk, a, names, bound, out))
+                .await;
+            stk.descend(|stk| refs_step(stk, b, names, bound, out))
+                .await;
+            stk.descend(|stk| refs_step(stk, c, names, bound, out))
+                .await;
         }
         Expr::RecordCreate(_, fields) | Expr::UnboxedRecord(fields) => {
             for (_, v) in fields {
-                collect_refs(v, names, bound, out);
+                stk.descend(|stk| refs_step(stk, v, names, bound, out))
+                    .await;
             }
         }
         Expr::RecordUpdate(base, _, fields) => {
-            collect_refs(base, names, bound, out);
+            stk.descend(|stk| refs_step(stk, base, names, bound, out))
+                .await;
             for (_, v) in fields {
-                collect_refs(v, names, bound, out);
+                stk.descend(|stk| refs_step(stk, v, names, bound, out))
+                    .await;
             }
         }
         Expr::RecordUpdatePath(base, ups) => {
-            collect_refs(base, names, bound, out);
+            stk.descend(|stk| refs_step(stk, base, names, bound, out))
+                .await;
             for (_, op) in ups {
-                collect_refs(op.expr(), names, bound, out);
+                stk.descend(|stk| refs_step(stk, op.expr(), names, bound, out))
+                    .await;
             }
         }
         Expr::Handle(body, arms, _) => {
-            collect_refs(body, names, bound, out);
+            stk.descend(|stk| refs_step(stk, body, names, bound, out))
+                .await;
             for arm in arms {
                 let base = bound.len();
                 let sub = match arm {
@@ -199,7 +237,8 @@ fn collect_refs<'a>(
                     )]
                     HandlerArm::Sugar(never) => match *never {},
                 };
-                collect_refs(sub, names, bound, out);
+                stk.descend(|stk| refs_step(stk, sub, names, bound, out))
+                    .await;
                 bound.truncate(base);
             }
         }
@@ -214,30 +253,12 @@ fn collect_refs<'a>(
 // Push every variable a pattern binds onto `bound`. Constructor and record names
 // are not binders; only `Var` and the variables of nested sub-patterns are.
 fn collect_pat_binders<'a>(p: &'a S<Pattern>, bound: &mut Vec<&'a str>) {
-    match &p.node {
-        Pattern::Var(n) => bound.push(n.as_str()),
-        Pattern::Ctor(_, args) | Pattern::Tuple(args) => {
-            for a in args {
-                collect_pat_binders(a, bound);
-            }
+    let mut pending = vec![p];
+    while let Some(p) = pending.pop() {
+        match &p.node {
+            Pattern::Var(n) => bound.push(n.as_str()),
+            Pattern::Or(alts) => pending.extend(alts.first()),
+            _ => p.node.each_child(&mut |c| pending.push(c)),
         }
-        Pattern::Record(_, fields, _) => {
-            for (_, sub) in fields {
-                collect_pat_binders(sub, bound);
-            }
-        }
-        // Every alternative binds the same names, so the first one names them
-        // all. (Desugaring splits alternation into separate arms, so this arm
-        // is only reached by a caller walking a surface pattern.)
-        Pattern::Or(alts) => {
-            if let Some(first) = alts.first() {
-                collect_pat_binders(first, bound);
-            }
-        }
-        Pattern::Wild
-        | Pattern::Int(_)
-        | Pattern::Float(_)
-        | Pattern::Char(_)
-        | Pattern::Bool(_) => {}
     }
 }

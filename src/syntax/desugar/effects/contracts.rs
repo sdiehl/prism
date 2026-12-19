@@ -1,3 +1,6 @@
+// These continuations borrow the current worker's heap stack and never migrate.
+#![allow(clippy::future_not_send)]
+
 //! Keep scoped callback obligations attached to lexical bindings until
 //! application. A partial application shifts the next domain to check.
 
@@ -7,6 +10,7 @@ use super::escape::token_escapes;
 use super::pat_vars;
 use crate::error::{ErrKind, TypeError};
 use crate::syntax::ast::{Core, Decl, Expr, HandlerArm, Param, Program, Ty, S};
+use prism_common::worklist::{Descend, Stack, Stk};
 
 pub(super) fn noescape_domains(p: &Param<Core>) -> Vec<usize> {
     let Some(Ty::Fun(doms, _, _)) = &p.ty else {
@@ -82,7 +86,9 @@ pub(in crate::syntax::desugar) fn check_noescape_contracts(
     for d in &prog.fns {
         let mut locals = Locals::new();
         bind_params(&mut locals, &d.params);
-        contracts.check(&d.body, &locals)?;
+        Stack::new()
+            .enter(|stk| contracts.check(stk, &d.body, &locals))
+            .finish()?;
     }
     Ok(())
 }
@@ -91,8 +97,13 @@ impl<'a> Contracts<'a> {
     // Only a lexical alias or another application may receive a function
     // with outstanding scoped domains. Erasing it to an ordinary value
     // would let an unchecked callback cross the boundary.
-    fn check(&self, e: &S<Expr<Core>>, locals: &Locals<'a>) -> Result<Binding<'a>, TypeError> {
-        let binding = self.value(e, locals)?;
+    async fn check(
+        &self,
+        stk: &mut Stk,
+        e: &S<Expr<Core>>,
+        locals: &Locals<'a>,
+    ) -> Result<Binding<'a>, TypeError> {
+        let binding = self.value_in(stk, e, locals).await?;
         if let Binding::Known(d, supplied) = binding {
             if d.params[supplied..]
                 .iter()
@@ -113,39 +124,66 @@ impl<'a> Contracts<'a> {
         Ok(binding)
     }
 
-    fn value(&self, e: &S<Expr<Core>>, locals: &Locals<'a>) -> Result<Binding<'a>, TypeError> {
+    fn var(&self, name: &str, locals: &Locals<'a>) -> Binding<'a> {
+        if let Some(binding) = locals.get(name) {
+            return binding.clone();
+        }
+        self.fns
+            .get(name)
+            .map_or_else(|| Binding::Local(Vec::new()), |d| Binding::Known(d, 0))
+    }
+
+    // A variable is answered in place; every other form gets its own heap
+    // frame, so expression depth costs no native stack.
+    async fn value_in(
+        &self,
+        stk: &mut Stk,
+        e: &S<Expr<Core>>,
+        locals: &Locals<'a>,
+    ) -> Result<Binding<'a>, TypeError> {
+        if let Expr::Var(name) = &e.node {
+            return Ok(self.var(name, locals));
+        }
+        stk.descend(|stk| self.value(stk, e, locals)).await
+    }
+
+    async fn value(
+        &self,
+        stk: &mut Stk,
+        e: &S<Expr<Core>>,
+        locals: &Locals<'a>,
+    ) -> Result<Binding<'a>, TypeError> {
         match &e.node {
-            Expr::Var(name) => {
-                if let Some(binding) = locals.get(name) {
-                    return Ok(binding.clone());
-                }
-                if let Some(d) = self.fns.get(name.as_str()) {
-                    return Ok(Binding::Known(d, 0));
-                }
+            Expr::Var(name) => return Ok(self.var(name, locals)),
+            Expr::Ann(inner, _) | Expr::Inst(inner, _) => {
+                return self.value_in(stk, inner, locals).await;
             }
-            Expr::Ann(inner, _) | Expr::Inst(inner, _) => return self.value(inner, locals),
             Expr::Let(name, value, body) => {
-                let binding = self.value(value, locals)?;
+                let binding = self.value_in(stk, value, locals).await?;
                 // Ordinary lets which shadow no callable need no environment entry.
                 if matches!(&binding, Binding::Local(domains) if domains.is_empty())
                     && !self.fns.contains_key(name.as_str())
                     && !locals.contains_key(name)
                 {
-                    return self.value(body, locals);
+                    return self.value_in(stk, body, locals).await;
                 }
                 let mut inner = locals.clone();
                 inner.insert(name.clone(), binding);
-                return self.value(body, &inner);
+                return self.value_in(stk, body, &inner).await;
             }
             Expr::Lam(params, body) => {
                 let mut inner = locals.clone();
                 bind_params(&mut inner, params);
-                self.check(body, &inner)?;
+                self.check(stk, body, &inner).await?;
             }
-            Expr::Call(head, args) => return self.apply(head, args, locals),
-            Expr::Pipe(arg, head) => return self.apply(head, std::slice::from_ref(arg), locals),
+            Expr::Call(head, args) => return self.apply(stk, head, args, locals).await,
+            Expr::Pipe(arg, head) => {
+                return self
+                    .apply(stk, head, std::slice::from_ref(arg), locals)
+                    .await;
+            }
             Expr::Match(scrutinee, arms) => {
-                self.check(scrutinee, locals)?;
+                self.check(stk, scrutinee, locals).await?;
                 for arm in arms {
                     let mut inner = locals.clone();
                     let mut names = BTreeSet::new();
@@ -154,43 +192,42 @@ impl<'a> Contracts<'a> {
                         inner.insert(name, Binding::Local(Vec::new()));
                     }
                     if let Some(guard) = &arm.guard {
-                        self.check(guard, &inner)?;
+                        self.check(stk, guard, &inner).await?;
                     }
-                    self.check(&arm.body, &inner)?;
+                    self.check(stk, &arm.body, &inner).await?;
                 }
             }
             Expr::Handle(body, arms, _) => {
-                self.check(body, locals)?;
+                self.check(stk, body, locals).await?;
                 for arm in arms {
                     let mut inner = locals.clone();
                     let clause = clause(arm, |name| {
                         inner.insert(name.to_owned(), Binding::Local(Vec::new()));
                     });
-                    self.check(clause, &inner)?;
+                    self.check(stk, clause, &inner).await?;
                 }
             }
             _ => {
-                let mut out = Ok(());
-                e.node.each_child(&mut |child| {
-                    if out.is_ok() {
-                        out = self.check(child, locals).map(|_| ());
-                    }
-                });
-                out?;
+                let mut children = Vec::new();
+                e.node.each_child(&mut |child| children.push(child));
+                for child in children {
+                    self.check(stk, child, locals).await?;
+                }
             }
         }
         Ok(Binding::Local(Vec::new()))
     }
 
-    fn apply(
+    async fn apply(
         &self,
+        stk: &mut Stk,
         head: &S<Expr<Core>>,
         args: &[S<Expr<Core>>],
         locals: &Locals<'a>,
     ) -> Result<Binding<'a>, TypeError> {
-        let callee = self.value(head, locals)?;
+        let callee = self.value_in(stk, head, locals).await?;
         for (i, arg) in args.iter().enumerate() {
-            let actual = self.check(arg, locals)?;
+            let actual = self.check(stk, arg, locals).await?;
             if let Binding::Known(d, offset) = callee {
                 if let Some(p) = d.params.get(offset + i) {
                     for domain in noescape_domains(p) {

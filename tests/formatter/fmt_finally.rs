@@ -84,7 +84,7 @@ fn block_cleanup_body_lays_out_offside() {
 #[test]
 fn cleanup_clause_parses_as_its_own_arm() {
     let parsed = parse(BRACED).expect("must parse");
-    let body = parsed.program.fns[0].body.node.clone();
+    let body = &parsed.program.fns[0].body.node;
     let Expr::Handle(_, arms, _) = body else {
         panic!("expected a handler body");
     };

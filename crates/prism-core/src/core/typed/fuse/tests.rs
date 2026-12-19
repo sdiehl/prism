@@ -655,9 +655,6 @@ fn deep_forced_parameter_scan_uses_the_bounded_typed_walk() {
     }
 
     assert_eq!(forced_params(&body, &[sym("stream")]), vec![0]);
-    // Typed Core owns recursive boxes; keep the assertion about the analysis,
-    // not the standard recursive destructor for this synthetic hostile tree.
-    std::mem::forget(body);
 }
 
 #[test]
@@ -669,7 +666,6 @@ fn deep_pure_bind_chain_uses_the_bounded_typed_walk() {
     let mut cx = purity_cx(Vec::new());
 
     assert!(comp_pure(&body, &mut cx));
-    std::mem::forget(body);
 }
 
 #[test]
@@ -682,7 +678,6 @@ fn deep_nested_value_uses_the_bounded_typed_walk() {
 
     assert!(value_pure(&value, &mut cx));
     assert!(value_thunks_pure(&value, &mut cx));
-    std::mem::forget(value);
 }
 
 #[test]
@@ -698,7 +693,6 @@ fn deep_latent_effect_type_uses_an_explicit_chain_walk() {
     let mut cx = purity_cx(Vec::new());
 
     assert!(!value_thunks_pure(&value, &mut cx));
-    std::mem::forget(value);
 }
 
 #[test]
@@ -725,8 +719,16 @@ fn deep_stream_pipeline_uses_an_explicit_worklist() {
     }
     let mut cx = purity_cx(vec![function]);
 
+    let copy = stream.clone();
     assert!(stream_pure(&stream, &mut cx));
-    std::mem::forget(stream);
+    let mut tail = &copy;
+    for _ in 0..DEEP_TYPED_TRAVERSAL_DEPTH {
+        let [Arg::Stream(inner)] = tail.args.as_slice() else {
+            panic!("missing stream layer")
+        };
+        tail = inner;
+    }
+    assert!(matches!(tail.args.as_slice(), [Arg::Val(_)]));
 }
 
 // Defense-in-depth guard, tested directly because no curated pipeline can

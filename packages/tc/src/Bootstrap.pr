@@ -2,25 +2,24 @@
 --
 -- The Rust compiler exports the authoritative artifacts. This module decodes
 -- their declaration, resolved-tree, and rich surface views, checks the pure
--- first-order subset with `Tc`, and uses `Data.Diff` to report the first fact
--- that diverges. Unsupported forms are coverage, never disagreements.
+-- first-order subset with `Tc`, and exports its own quantified type trees.
 
 import Control.Fresh (Fresh, gensym, run_fresh)
 import Control.Writer (Writer, run_writer, tell)
 import Control.Solve (Solve)
-import Data.Char (is_upper, is_digit)
+import Data.Char (is_upper)
 import Test (expect_equal)
-import Data.Diff (Divergence, DiffAt, DiffLeftEnd, DiffRightEnd, first_diff)
 import Data.Foldable (length)
 import Data.List (..)
 import Data.Name (Binder, fresh_binder, bound_name, name_id)
-import Data.String (str_join, index_of_go, starts_with, str_slice)
+import Data.String (str_join)
 import Syntax.Ast (..)
 import Syntax.Codec (decode_resolved, decode_surface, decode_tc_input, codec_error_message)
 import Syntax.Resolved (ResolvedDoc, RFunction, rnode_count)
 import Syntax.Source (Span)
 import Syntax.TcInput (TcInputDoc)
 import Tc (..)
+import Json (Json, JInt, JNull, JArr, JObj, JStr, encode)
 
 -- The argument slots the Rust CLI fills with each exported artifact.
 let arg_tc_input : Int = 0
@@ -29,9 +28,7 @@ let arg_resolved : Int = 1
 
 let arg_surface : Int = 2
 
-let arg_oracle : Int = 3
-
-let arg_prelude : Int = 4
+let arg_prelude : Int = 3
 
 -- The refusals the checker raises as a `Mismatch` whose expected side names a
 -- subset boundary rather than a type. `unsupported_tc_error` reads them back
@@ -88,7 +85,8 @@ type Unsupported = Unsupported {
 
 type ShadowFact = ShadowFact {
   name: String,
-  scheme: String,
+  problem: String,
+  wire: String,
   constraints: List(String),
   proofs: List(Proof)
 }
@@ -97,8 +95,7 @@ type Workbench = Workbench {
   facts: List(ShadowFact),
   unsupported: List(Unsupported),
   supported_nodes: Int,
-  total_nodes: Int,
-  first: Option(Divergence(String))
+  total_nodes: Int
 }
 
 -- A declaration's type variables are rigid while its written row names stay
@@ -385,7 +382,7 @@ fn ty_of(ty : Ty, names : List((String, VTy))) : VTy =
       ty_of(body, append(map(\(v) -> (v, VCon(v, [])), vars), names))
     TyUsage(body, _uses) => ty_of(body, names)
     TyState(n) => VCon("State", [VCon("{n}", [])])
-    TyNat(n) => VCon("{n}", [])
+    TyNat(n) => VNat(n)
     TyRowLit(_row) => VCon("Row", [])
     TyUnboxedTuple(items) => VCon("#Tuple", map(\(t) -> ty_of(t, names), items))
     TyUnboxedRecord(fields) =>
@@ -441,7 +438,7 @@ fn annot_ty_of(
         )
     TyUsage(body, _uses) => annot_ty_of(body, names, rows)
     TyState(n) => VCon("State", [VCon("{n}", [])])
-    TyNat(n) => VCon("{n}", [])
+    TyNat(n) => VNat(n)
     TyRowLit(_row) => VCon("Row", [])
     TyUnboxedTuple(items) =>
       VCon("#Tuple", map(\(t) -> annot_ty_of(t, names, rows), items))
@@ -2795,7 +2792,12 @@ fn goal_of(c : Constraint, names : List((String, VTy))) : Goal =
 -- Declaration variables are numbered by first use in the written types.
 -- Keep parameter order for dispatch even though the comparison sorts the set.
 fn constraint_key(goal : Goal, vars : List(Binder(TyVarSpace))) : String =
-  "{goal.cls}({canon_v(goal.arg, vars, [], [])})"
+  match goal.arg of
+    VVar(v) =>
+      match binder_index(name_id(v), vars, 0) of
+        Some(i) => "{goal.cls}(${i})"
+        None => tc_fail(Mismatch("bound constraint variable", goal.cls))
+    _ => tc_fail(Mismatch("variable constraint", goal.cls))
 
 fn supported_constraints(cs : List(Constraint)) : Bool =
   match cs of
@@ -3144,7 +3146,9 @@ fn infer_decl_action(
   check_declared_row(decl, annotation.tys, annotation.rows, ambient)
   let written = written_row_residuals(annotation.rows)
   let callbacks = free_row_metas_v(zonk_v(VTuple(params)))
-  let keep = append(written, callbacks)
+  -- Keep the latent row even when it will be hidden in the report.
+  let latent = free_row_metas_row(zonk_row(ambient))
+  let keep = append(written, append(callbacks, latent))
   let inferred = generalize([], [], close_rows_v_except(keep, self_ty))
   let vars =
     append(inferred.tyvars, used_binders(annotation.tyvars, inferred.body))
@@ -3181,6 +3185,52 @@ fn close_ambient_tail(row : Tc.Row) : Tc.Row ! {Solve(Sol)} =
   let zonked = zonk_row(row)
   row_closed(zonked.labels)
 
+-- Preserve every binder, including a latent tail omitted by the printer.
+fn wire_scheme(s : Scheme) : String =
+  encode(JArr([
+      JArr(map(\(b) -> JInt(name_id(bound_name(b))), s.tyvars)),
+      JArr(map(\(b) -> JInt(name_id(bound_name(b))), s.rowvars)),
+      wire_type(s.body),
+    ]))
+
+fn wire_type(t : VTy) : Json =
+  match t of
+    VInt => JStr("Int")
+    VNat(n) => JObj([("Nat", JInt(n))])
+    VFloat => JStr("Float")
+    VBool => JStr("Bool")
+    VUnit => JStr("Unit")
+    VString => JStr("Str")
+    VCon(name, args) =>
+      JObj([("Con", JArr([JStr(name), JArr(map(wire_type, args))]))])
+    VApp(head, args) =>
+      JObj([("App", JArr([wire_type(head), JArr(map(wire_type, args))]))])
+    VTuple(items) => JObj([("Tuple", JArr(map(wire_type, items)))])
+    VVar(v) => JObj([("Var", JInt(name_id(v)))])
+    VThunk(CFun(params, CRet(result, row))) =>
+      let tail =
+        match row.tail of
+          TailClosed => JNull
+          TailVar(v) => JInt(name_id(v))
+          TailMeta(_) => JStr("unsolved row")
+      let labels = map(
+          \(l) -> JArr([JStr(l.name), JArr(map(wire_type, l.args))]),
+          row.labels,
+        )
+      JObj([
+          (
+              "Fun",
+              JArr([
+                  JArr(map(wire_type, params)),
+                  JArr(labels),
+                  tail,
+                  wire_type(result),
+                ]),
+            ),
+        ])
+    VThunk(_) => JStr("unsupported computation")
+    VMeta(_) => JStr("unsolved type")
+
 fn binder_index(
   name : Int,
   binders : List(Binder(TyVarSpace)),
@@ -3194,262 +3244,7 @@ fn binder_index(
       else
         binder_index(name, rest, i + 1)
 
-fn row_binder_index(
-  name : Int,
-  binders : List(Binder(RowVarSpace)),
-  i : Int
-) : Option(Int) =
-  match binders of
-    [] => None
-    b :: rest =>
-      if name_id(bound_name(b)) == name then
-        Some(i)
-      else
-        row_binder_index(name, rest, i + 1)
-
-fn row_binder_member(name : Int, binders : List(Binder(RowVarSpace))) : Bool =
-  match row_binder_index(name, binders, 0) of
-    Some(_) => true
-    None => false
-
-fn row_occurrences_v(ty : VTy, wanted : Int) : Int =
-  match ty of
-    VApp(h, args) => row_occurrences_vs(Cons(h, args), wanted)
-    VCon(_, args) | VTuple(args) => row_occurrences_vs(args, wanted)
-    VThunk(c) => row_occurrences_c(c, wanted)
-    _ => 0
-
-fn row_occurrences_vs(tys : List(VTy), wanted : Int) : Int =
-  match tys of
-    [] => 0
-    ty :: rest =>
-      row_occurrences_v(ty, wanted) + row_occurrences_vs(rest, wanted)
-
-fn row_occurrences_c(c : CTy, wanted : Int) : Int =
-  match c of
-    CRet(value, row) =>
-      row_occurrences_v(value, wanted) + row_occurrences_row(row, wanted)
-    CFun(params, body) =>
-      row_occurrences_vs(params, wanted) + row_occurrences_c(body, wanted)
-
-fn row_occurrences_row(row : Tc.Row, wanted : Int) : Int =
-  let nested = row_occurrences_labels(row.labels, wanted)
-  match row.tail of
-    TailVar(name) =>
-      if name_id(name) == wanted then
-        nested + 1
-      else
-        nested
-    _ => nested
-
-fn row_occurrences_labels(labels : List(Label), wanted : Int) : Int =
-  match labels of
-    [] => 0
-    label :: rest =>
-      row_occurrences_vs(label.args, wanted)
-        + row_occurrences_labels(rest, wanted)
-
-fn phantom_row_binders(
-  binders : List(Binder(RowVarSpace)),
-  body : VTy
-) : List(Binder(RowVarSpace)) =
-  filter(
-      \(binder) -> row_occurrences_v(body, name_id(bound_name(binder))) == 1,
-      binders,
-    )
-
-fn visible_row_binders(
-  binders : List(Binder(RowVarSpace)),
-  phantom : List(Binder(RowVarSpace))
-) : List(Binder(RowVarSpace)) =
-  filter(
-      \(binder) -> not(row_binder_member(name_id(bound_name(binder)), phantom)),
-      binders,
-    )
-
-fn canon_v(
-  ty : VTy,
-  binders : List(Binder(TyVarSpace)),
-  rows : List(Binder(RowVarSpace)),
-  phantom : List(Binder(RowVarSpace))
-) : String =
-  match ty of
-    VInt => "Int"
-    VFloat => "Float"
-    VBool => "Bool"
-    VUnit => "Unit"
-    VString => "String"
-    VApp(h, args) =>
-      "{canon_v(h, binders, rows, phantom)}({canon_join(args, binders, rows, phantom)})"
-    VCon(name, []) => name
-    VCon(name, args) => "{name}({canon_join(args, binders, rows, phantom)})"
-    VTuple(items) => "({canon_join(items, binders, rows, phantom)})"
-    VThunk(c) => canon_c(c, binders, rows, phantom)
-    VVar(v) =>
-      match binder_index(name_id(v), binders, 0) of
-        Some(i) => "${length(rows) + i}"
-        None => "$rigid{name_id(v)}"
-    VMeta(_) => "?"
-
-fn canon_join(
-  tys : List(VTy),
-  binders : List(Binder(TyVarSpace)),
-  rows : List(Binder(RowVarSpace)),
-  phantom : List(Binder(RowVarSpace))
-) : String =
-  match tys of
-    [] => ""
-    [ty] => canon_v(ty, binders, rows, phantom)
-    ty :: rest =>
-      "{canon_v(ty, binders, rows, phantom)}, {canon_join(rest, binders, rows, phantom)}"
-
-fn canon_c(
-  c : CTy,
-  binders : List(Binder(TyVarSpace)),
-  rows : List(Binder(RowVarSpace)),
-  phantom : List(Binder(RowVarSpace))
-) : String =
-  match c of
-    CRet(value, row) =>
-      -- The labels are sorted here rather than at inference: a row's identity
-      -- is its label set, so the one place order can be observed is the
-      -- spelling, and that is the place to fix it.
-      let sorted = row_sorted(row)
-      if not(canon_row_visible(sorted, phantom)) then
-        canon_v(value, binders, rows, phantom)
-      else
-        "{canon_v(value, binders, rows, phantom)} ! {canon_row(sorted, binders, rows, phantom)}"
-    CFun(params, body) =>
-      "({canon_join(params, binders, rows, phantom)}) -> {canon_c(body, binders, rows, phantom)}"
-
-fn canon_row_visible(row : Tc.Row, phantom : List(Binder(RowVarSpace))) : Bool =
-  if length(row.labels) > 0 then
-    true
-  else
-    match row.tail of
-      TailClosed => false
-      TailVar(name) => not(row_binder_member(name_id(name), phantom))
-      TailMeta(_) => true
-
--- A row is spelled here rather than through `show_row` for the reason
--- `canon_v` exists at all: label arguments and row tails share one positional
--- binder namespace. Concrete labels sort first and a visible tail is appended
--- last with comma syntax, matching the authority's `Type::show`.
-fn canon_row(
-  r : Tc.Row,
-  binders : List(Binder(TyVarSpace)),
-  rows : List(Binder(RowVarSpace)),
-  phantom : List(Binder(RowVarSpace))
-) : String =
-  let inner = canon_labels(r.labels, binders, rows, phantom)
-  match r.tail of
-    TailClosed => "\{{inner}\}"
-    TailVar(v) =>
-      if row_binder_member(name_id(v), phantom) then
-        "\{{inner}\}"
-      else
-        match row_binder_index(name_id(v), rows, 0) of
-          Some(i) => canon_row_with_tail(inner, "${i}")
-          None => canon_row_with_tail(inner, "$rowrigid{name_id(v)}")
-    TailMeta(a) => canon_row_with_tail(inner, "?{a}")
-
-fn canon_row_with_tail(inner : String, tail : String) : String =
-  if inner == "" then
-    "\{{tail}\}"
-  else
-    "\{{inner}, {tail}\}"
-
-fn canon_labels(
-  ls : List(Label),
-  binders : List(Binder(TyVarSpace)),
-  rows : List(Binder(RowVarSpace)),
-  phantom : List(Binder(RowVarSpace))
-) : String =
-  match ls of
-    [] => ""
-    [l] => canon_label(l, binders, rows, phantom)
-    l :: rest =>
-      "{canon_label(l, binders, rows, phantom)}, {canon_labels(rest, binders, rows, phantom)}"
-
-fn canon_label(
-  l : Label,
-  binders : List(Binder(TyVarSpace)),
-  rows : List(Binder(RowVarSpace)),
-  phantom : List(Binder(RowVarSpace))
-) : String =
-  match l.args of
-    [] => l.name
-    args => "{l.name}({canon_join(args, binders, rows, phantom)})"
-
--- The version of the canonical scheme spelling this checker emits. The Rust
--- side pins the same identifier and refuses a mismatched header, so a change
--- to canon_v/canon_scheme output must bump both sides in one commit.
-fn scheme_contract() : String = "prism-scheme-canon-v2"
-
-fn canon_scheme(scheme : Scheme) : String =
-  let phantom = phantom_row_binders(scheme.rowvars, scheme.body)
-  let rows = visible_row_binders(scheme.rowvars, phantom)
-  let body = canon_v(scheme.body, scheme.tyvars, rows, phantom)
-  let n = length(rows) + length(scheme.tyvars)
-  if n == 0 then
-    body
-  else
-    "forall {canon_binders(n, 0)}. {number_uses(body, 0, 0, [])}"
-
--- Number references by first use. The leading binder count still includes
--- unused binders. Read the entire decimal index so $1 cannot capture $10.
-fn binder_end(body : String, i : Int) : Int =
-  if i >= byte_len(body) || not(is_digit(byte_at(body, i))) then
-    i
-  else
-    binder_end(body, i + 1)
-
-fn number_uses(
-  body : String,
-  start : Int,
-  i : Int,
-  seen : List(String)
-) : String =
-  if i >= byte_len(body) then
-    str_slice(body, start, i)
-  elif (byte_at(body, i) == byte_at("$", 0) && binder_end(body, i + 1) > i + 1) then
-    let end = binder_end(body, i + 1)
-    let key = str_slice(body, i, end)
-    let (index, next) =
-      match position(\(x) -> x == key, seen) of
-        Some(j) => (j, seen)
-        None => (length(seen), append(seen, [key]))
-    "{str_slice(body, start, i)}${index}{number_uses(body, end, end, next)}"
-  else
-    number_uses(body, start, i + 1, seen)
-
-fn canon_binders(n : Int, i : Int) : String =
-  if i >= n then
-    ""
-  elif i + 1 == n then
-    "${i}"
-  else
-    "${i} {canon_binders(n, i + 1)}"
-
-fn fact_line(fact : ShadowFact) : String = "{fact.name} :: {fact.scheme}"
-
--- LF is one byte and cannot occur inside a UTF-8 continuation.
--- Advance through the original text so each byte is visited only once.
-fn scan_lines(text : String, start : Int) : List(String) =
-  let end = index_of_go("\n", text, start)
-  if end < 0 then
-    [str_slice(text, start, byte_len(text))]
-  else
-    Cons(str_slice(text, start, end), scan_lines(text, end + 1))
-
-fn expected_lines(text : String) : List(String) =
-  filter(\(line) -> not(line == ""), scan_lines(text, 0))
-
-fn expected_for(names : List(String), lines : List(String)) : List(String) =
-  concat_map(
-      \(name) -> filter(\(line) -> starts_with("{name} :: ", line), lines),
-      names,
-    )
+fn scheme_contract() : String = "prism-scheme-structural-v3"
 
 -- A forward reference may use a later independently inferable definition.
 -- Remove each dependency from the candidate set before descending so mutual
@@ -3616,12 +3411,14 @@ fn check_decls(
                             total_nodes + nodes,
                           )
                       None =>
-                        let fact = ShadowFact {
-                          name = decl.name,
-                          scheme = "<checker-error {err}>",
-                          constraints = [],
-                          proofs = []
-                        }
+                        let fact =
+                          ShadowFact {
+                            name = decl.name,
+                            problem = "<checker-error {err}>",
+                            wire = "null",
+                            constraints = [],
+                            proofs = []
+                          }
                         check_decls(
                             rest,
                             resolved,
@@ -3636,12 +3433,14 @@ fn check_decls(
                             total_nodes + nodes,
                           )
                   Ok(scheme) =>
-                    let fact = ShadowFact {
-                      name = decl.name,
-                      scheme = canon_scheme(scheme.scheme),
-                      constraints = scheme.constraints,
-                      proofs = scheme.proofs
-                    }
+                    let fact =
+                      ShadowFact {
+                        name = decl.name,
+                        problem = "",
+                        wire = wire_scheme(scheme.scheme),
+                        constraints = scheme.constraints,
+                        proofs = scheme.proofs
+                      }
                     check_decls(
                         rest,
                         resolved,
@@ -3764,8 +3563,7 @@ fn check_artifacts(
   tc_input_text : String,
   resolved_text : String,
   surface_text : String,
-  support : (String, List(ModuleSource)),
-  oracle_text : String
+  support : (String, List(ModuleSource))
 ) : Result(Workbench, String) =
   let (prelude_text, modules) = support
   match decode_tc_input(tc_input_text) of
@@ -3785,7 +3583,7 @@ fn check_artifacts(
                   Ok(prelude) =>
                     Ok(
                         run_fresh(
-                            \() -> build_workbench(surface.items, (prelude.items, modules), resolved, input, oracle_text),
+                            \() -> build_workbench(surface.items, (prelude.items, modules), resolved, input),
                           ),
                       )
 
@@ -3847,8 +3645,7 @@ fn build_workbench(
   items : List(Item),
   support : (List(Item), List(ModuleSource)),
   resolved : ResolvedDoc,
-  input : TcInputDoc,
-  oracle_text : String
+  input : TcInputDoc
 ) : Workbench ! {Fresh} =
   let (prelude, modules) = support
   let row_data = row_kind_data_names(items)
@@ -3878,15 +3675,11 @@ fn build_workbench(
       0,
       0,
     )
-  let actual = map(fact_line, facts)
-  let selected =
-    expected_for(map(\(fact) -> fact.name, facts), expected_lines(oracle_text))
   Workbench {
     facts = facts,
     unsupported = unsupported,
     supported_nodes = supported_nodes,
-    total_nodes = total_nodes,
-    first = first_diff(selected, actual)
+    total_nodes = total_nodes
   }
 
 fn print_unsupported(rows : List(Unsupported)) : Unit ! {IO} =
@@ -3912,30 +3705,14 @@ fn print_facts(facts : List(ShadowFact)) : Unit ! {IO} =
     [] => ()
     fact :: rest =>
       println(
-          "FACT\t{fact.name}\t{fact.scheme}\t{str_join(";", fact.constraints)}",
+          "FACT\t{fact.name}\t{fact.problem}\t{fact.wire}\t{str_join(";", fact.constraints)}",
         )
       print_proofs(fact.name, fact.proofs)
       print_facts(rest)
 
-fn print_diff(first : Option(Divergence(String))) : Unit ! {IO} =
-  match first of
-    None => println("DIFF\tNONE")
-    Some(DiffAt(i, rust, shadow)) => println("DIFF\tAT\t{i}\t{rust}\t{shadow}")
-    Some(DiffLeftEnd(i, shadow)) => println("DIFF\tLEFT_END\t{i}\t\t{shadow}")
-    Some(DiffRightEnd(i, rust)) => println("DIFF\tRIGHT_END\t{i}\t{rust}\t")
-
 -- The negative cannot enter the authority-report fixture because Rust rejects
 -- the source before exporting artifacts. Drive the real named-dispatch helper
 -- twice instead: both calls must reuse the one stored argument vector.
-test fn oracle_lines_preserve_utf8_and_skip_empty_lines() =
-  expect_equal([], expected_lines(""))
-  expect_equal(
-      ["α :: Int", "β :: Bool"],
-      expected_lines("\nα :: Int\n\nβ :: Bool\n"),
-    )
-  expect_equal(["λ :: String"], expected_lines("λ :: String"))
-  expect_equal([], expected_for(["x"], expected_lines("xx :: Int\nx: Bool\n")))
-
 test fn named_dispatch_reuses_effect_arguments() =
   let outcome = run_fresh(
       \() -> run_tc(\() -> fst(run_writer(\() -> contradictory_named_dispatch()))),
@@ -3992,17 +3769,14 @@ fn main() =
     Ok(modules) => check_target(modules)
 
 fn check_target(modules : List(ModuleSource)) =
-  match (check_artifacts(
-        artifact(arg_tc_input),
-        artifact(arg_resolved),
-        artifact(arg_surface),
-        (artifact(arg_prelude), modules),
-        artifact(arg_oracle),
-      )) of
+  match (check_artifacts(artifact(arg_tc_input), artifact(arg_resolved), artifact(arg_surface), (
+        artifact(arg_prelude),
+        modules,
+      ))) of
     Err(message) => println("ERROR\t{message}")
     Ok(report) =>
-      println("BOOTSTRAP\t3\t{scheme_contract()}")
+      println("BOOTSTRAP\t4\t{scheme_contract()}")
       println("COVERAGE\t{report.supported_nodes}\t{report.total_nodes}")
       print_unsupported(report.unsupported)
       print_facts(report.facts)
-      print_diff(report.first)
+      println("END")

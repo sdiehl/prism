@@ -52,6 +52,7 @@ type VTy
   | VBool
   | VUnit
   | VString
+  | VNat(Int)
   | VCon(String, List(VTy))
   | VApp(VTy, List(VTy))
   | VTuple(List(VTy))

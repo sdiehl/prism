@@ -4,6 +4,8 @@
 //! built through the constructors here and trusted only after `wf::check` proves
 //! the whole obligation well-sorted.
 
+use std::mem;
+
 use num_bigint::BigInt;
 
 use crate::verify::registry::LogicBuiltin;
@@ -45,8 +47,9 @@ pub(crate) struct VarId(pub(crate) u32);
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Hash, PartialOrd, Ord)]
 pub(crate) struct FuncId(pub(crate) u32);
 
-/// A first-order logical term.
-#[derive(Clone, PartialEq, Eq, Debug)]
+/// A first-order logical term. Terms nest as deep as the contract they come
+/// from, so copying, dropping and every walk run on heap work stacks.
+#[derive(PartialEq, Eq, Debug)]
 pub(crate) enum LogicExpr {
     Var(VarId),
     Bool(bool),
@@ -106,6 +109,113 @@ impl LogicExpr {
     }
     pub(crate) fn neg(a: Self) -> Self {
         Self::Builtin(LogicBuiltin::Neg, vec![a])
+    }
+
+    /// Every node of the term, parents before children and arguments left to
+    /// right.
+    pub(crate) fn preorder(&self) -> Preorder<'_> {
+        Preorder {
+            pending: vec![self],
+        }
+    }
+
+    /// Rebuild the term bottom up: `var` supplies the term standing in for each
+    /// variable and `func` the head of each application; literals and builtin
+    /// heads are copied.
+    pub(crate) fn rebuild(
+        &self,
+        mut var: impl FnMut(VarId) -> Self,
+        mut func: impl FnMut(FuncId) -> FuncId,
+    ) -> Self {
+        let (head, args) = match self.shallow(&mut var) {
+            Ok(leaf) => return leaf,
+            Err(node) => node,
+        };
+        let mut work = vec![Rebuild::Close(head, args.len())];
+        work.extend(args.iter().rev().map(Rebuild::Open));
+        let mut done: Vec<Self> = Vec::new();
+        while let Some(step) = work.pop() {
+            match step {
+                Rebuild::Open(e) => match e.shallow(&mut var) {
+                    Ok(leaf) => done.push(leaf),
+                    Err((head, args)) => {
+                        work.push(Rebuild::Close(head, args.len()));
+                        work.extend(args.iter().rev().map(Rebuild::Open));
+                    }
+                },
+                Rebuild::Close(head, arity) => {
+                    let args = done.split_off(done.len() - arity);
+                    done.push(match head {
+                        Head::Builtin(b) => Self::Builtin(b, args),
+                        Head::App(f) => Self::App(func(f), args),
+                    });
+                }
+            }
+        }
+        done.pop().expect("a rebuilt term leaves exactly its root")
+    }
+
+    // A leaf rebuilt in place, or the head and arguments of an interior node.
+    fn shallow(&self, var: &mut impl FnMut(VarId) -> Self) -> Result<Self, (Head, &[Self])> {
+        match self {
+            Self::Var(v) => Ok(var(*v)),
+            Self::Bool(b) => Ok(Self::Bool(*b)),
+            Self::Int(n) => Ok(Self::Int(n.clone())),
+            Self::Builtin(b, args) => Err((Head::Builtin(*b), args)),
+            Self::App(f, args) => Err((Head::App(*f), args)),
+        }
+    }
+
+    fn take_args(&mut self) -> Vec<Self> {
+        match self {
+            Self::Builtin(_, args) | Self::App(_, args) => mem::take(args),
+            Self::Var(_) | Self::Bool(_) | Self::Int(_) => Vec::new(),
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Head {
+    Builtin(LogicBuiltin),
+    App(FuncId),
+}
+
+enum Rebuild<'a> {
+    Open(&'a LogicExpr),
+    Close(Head, usize),
+}
+
+/// The iterator behind [`LogicExpr::preorder`].
+pub(crate) struct Preorder<'a> {
+    pending: Vec<&'a LogicExpr>,
+}
+
+impl<'a> Iterator for Preorder<'a> {
+    type Item = &'a LogicExpr;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let e = self.pending.pop()?;
+        if let LogicExpr::Builtin(_, args) | LogicExpr::App(_, args) = e {
+            self.pending.extend(args.iter().rev());
+        }
+        Some(e)
+    }
+}
+
+impl Clone for LogicExpr {
+    fn clone(&self) -> Self {
+        self.rebuild(Self::Var, |f| f)
+    }
+}
+
+// Arguments move to a heap queue before their parent is released, so dropping
+// a term never nests deeper than one node.
+impl Drop for LogicExpr {
+    fn drop(&mut self) {
+        let mut pending = self.take_args();
+        while let Some(mut e) = pending.pop() {
+            pending.append(&mut e.take_args());
+        }
     }
 }
 

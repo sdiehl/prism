@@ -1,0 +1,11 @@
+fn pure_only(g : () -> Unit) : Unit = g()
+
+fn io_only(g : () -> Unit ! {IO}) : Unit ! {IO} = g()
+
+fn independent(f : () -> Unit ! {| _}, g : () -> Unit ! {| _}) : Unit ! {| _} =
+  pure_only(f)
+  io_only(g)
+
+fn shared(f : () -> Unit ! {| _e}, g : () -> Unit ! {| _e}) : Unit =
+  pure_only(f)
+  g()

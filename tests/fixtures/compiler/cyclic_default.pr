@@ -1,0 +1,5 @@
+fn left(a, b := right(0)) = b
+
+fn right(a, b := left(0)) = b
+
+fn main() = left(0)

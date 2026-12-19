@@ -1,3 +1,4 @@
+use super::super::build::take_quantifier;
 use crate::types::Type;
 
 use super::super::build::lower_value_type;
@@ -16,26 +17,17 @@ pub(super) use super::env::{MonoConstructor, MonoOperation};
 /// function type.
 pub fn scheme_to_fn_sig(mut ty: Type) -> Result<CoreFnSig, SchemeError> {
     let mut quantifiers = Vec::new();
-    loop {
-        match ty {
-            Type::Forall(name, body) => {
-                quantifiers.push(CoreQuantifier::Type(name));
-                ty = *body;
-            }
-            Type::RowForall(name, body) => {
-                quantifiers.push(CoreQuantifier::Row(name));
-                ty = *body;
-            }
-            Type::Fun(params, effects, result) => {
-                return Ok(CoreFnSig::new(
-                    quantifiers,
-                    params.iter().map(lower_value_type).collect(),
-                    CompSig::new(lower_value_type(&result), effects),
-                ));
-            }
-            other => return Err(SchemeError { found: other }),
-        }
+    while let Some(q) = take_quantifier(&mut ty) {
+        quantifiers.push(q);
     }
+    let Type::Fun(params, effects, result) = &mut ty else {
+        return Err(SchemeError { found: ty });
+    };
+    Ok(CoreFnSig::new(
+        quantifiers,
+        params.iter().map(lower_value_type).collect(),
+        CompSig::new(lower_value_type(result), effects.take()),
+    ))
 }
 
 /// Substitute `arguments` through a function signature, yielding the

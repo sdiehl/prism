@@ -21,6 +21,7 @@
 //! parameter can hide the same row behind a constructor argument such as
 //! St(e), including when the state itself escapes in the result.
 
+use prism_common::worklist::{self, Stk};
 use std::collections::{BTreeMap, BTreeSet};
 
 use prism_common::sym::Sym;
@@ -126,17 +127,17 @@ struct Instances {
 impl Rewrite for Instances {
     type Ctx = ();
 
-    fn comp(&mut self, comp: &TypedComp, cx: &Self::Ctx) -> TypedComp {
+    async fn comp_step(&mut self, stk: &mut Stk, comp: &TypedComp, cx: &Self::Ctx) -> TypedComp {
         let TypedCompKind::Call {
             callee,
             instantiation,
             args,
         } = comp.kind()
         else {
-            return self.descend_comp(comp, cx);
+            return self.descend_comp_step(stk, comp, cx).await;
         };
-        let Some((instance, rest)) = self.request(*callee, instantiation) else {
-            return self.descend_comp(comp, cx);
+        let Some((instance, rest)) = self.request(stk, *callee, instantiation).await else {
+            return self.descend_comp_step(stk, comp, cx).await;
         };
         // The call's own signature is untouched: the instance instantiated at
         // the remaining tail has the type the original had at the whole row.
@@ -145,7 +146,10 @@ impl Rewrite for Instances {
             TypedCompKind::Call {
                 callee: instance,
                 instantiation: rest,
-                args: args.iter().map(|arg| self.value(arg, cx)).collect(),
+                args: worklist::map(args.iter(), async |arg| {
+                    self.value_child(stk, arg, cx).await
+                })
+                .await,
             },
         )
     }
@@ -153,8 +157,9 @@ impl Rewrite for Instances {
 
 impl Instances {
     /// The instance this call wants, and the instantiation it passes instead.
-    fn request(
+    async fn request(
         &mut self,
+        stk: &mut Stk,
         callee: Sym,
         instantiation: &[CoreInstantiation],
     ) -> Option<(Sym, Vec<CoreInstantiation>)> {
@@ -219,12 +224,18 @@ impl Instances {
         // instance resolves to the instance instead of requesting another.
         self.memo.insert(key, instance);
         self.sources.insert(callee);
-        self.build(&original, instance, &pushed);
+        self.build(stk, &original, instance, &pushed).await;
         Some((instance, rest))
     }
 
     /// Clone `original` with its carrier rows fixed to the pushed ones.
-    fn build(&mut self, original: &TypedCoreFn, instance: Sym, pushed: &[Push]) {
+    async fn build(
+        &mut self,
+        stk: &mut Stk,
+        original: &TypedCoreFn,
+        instance: Sym,
+        pushed: &[Push],
+    ) {
         let (names, arguments): (Vec<_>, Vec<_>) = pushed
             .iter()
             .map(|(_, name, row)| {
@@ -264,7 +275,7 @@ impl Instances {
             })
             .collect();
         let body = substitute_witnesses(original.body(), &names, &arguments);
-        let body = self.comp(&body, &());
+        let body = self.comp_child(stk, &body, &()).await;
         self.built.push(TypedCoreFn::new(
             instance,
             params,
@@ -310,24 +321,50 @@ fn buries_row(ty: &CoreType, name: Sym, include_data_rows: bool) -> bool {
     let CoreType::Source(source) = ty else {
         return false;
     };
-    let mut found = false;
-    source
-        .each_child(&mut |child| contains_carrier_row(child, name, include_data_rows, &mut found));
-    found
+    let mut pending = Vec::new();
+    push_children(source, &mut pending);
+    while let Some(ty) = pending.pop() {
+        let row = match ty {
+            Type::Fun(_, row, _) => Some(row),
+            Type::Row(row) if include_data_rows => Some(row),
+            _ => None,
+        };
+        if matches!(row.map(EffRow::tail), Some(EffRow::Var(tail)) if *tail == name) {
+            return true;
+        }
+        push_children(ty, &mut pending);
+    }
+    false
 }
 
-fn contains_carrier_row(ty: &Type, name: Sym, include_data_rows: bool, found: &mut bool) {
-    if *found {
-        return;
+/// The structural children of a type, borrowed for as long as the type is so
+/// a search can hold them on its own stack. Written without a catch-all arm:
+/// a new variant has to say here what it contains.
+fn push_children<'a>(ty: &'a Type, out: &mut Vec<&'a Type>) {
+    match ty {
+        Type::Con(_, args) | Type::Tuple(args) | Type::UnboxedTuple(args) => out.extend(args),
+        Type::Fun(params, row, ret) => {
+            out.extend(params);
+            row.for_each_arg(&mut |arg| out.push(arg));
+            out.push(ret);
+        }
+        Type::UnboxedRecord(fields) => out.extend(fields.iter().map(|(_, field)| field)),
+        Type::App(head, arg) => out.extend([&**head, &**arg]),
+        Type::Forall(_, inner)
+        | Type::RowForall(_, inner)
+        | Type::OrNull(inner)
+        | Type::Coeffect(inner, _) => out.push(inner),
+        Type::Row(row) => row.for_each_arg(&mut |arg| out.push(arg)),
+        Type::Unit
+        | Type::Int
+        | Type::I64
+        | Type::U64
+        | Type::Bool
+        | Type::Float
+        | Type::Char
+        | Type::Str
+        | Type::Var(_)
+        | Type::Exist(_)
+        | Type::Nat(_) => {}
     }
-    let row = match ty {
-        Type::Fun(_, row, _) => Some(row),
-        Type::Row(row) if include_data_rows => Some(row),
-        _ => None,
-    };
-    if matches!(row.map(EffRow::tail), Some(EffRow::Var(tail)) if *tail == name) {
-        *found = true;
-        return;
-    }
-    ty.each_child(&mut |child| contains_carrier_row(child, name, include_data_rows, found));
 }

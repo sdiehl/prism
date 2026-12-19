@@ -67,7 +67,6 @@ def build():
             "--",
             "--ignored",
         ],
-        env={**os.environ, "RUST_MIN_STACK": str(64 * 1024 * 1024)},
         check=True,
     )
     if inputs() != pinned:

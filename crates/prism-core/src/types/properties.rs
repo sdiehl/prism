@@ -1,3 +1,6 @@
+// These continuations borrow the current worker's heap stack and never migrate.
+#![allow(clippy::future_not_send)]
+
 //! Structural facts about stored data.
 //!
 //! A summary accumulates hazards and the
@@ -8,6 +11,7 @@ use std::fmt::Write as _;
 
 use prism_common::fixpoint::stabilize;
 use prism_common::scc::tarjan_scc;
+use prism_common::worklist::{Descend, Stack, Stk};
 use prism_syntax::ast::{DataDecl, Phase, Program, Row, Ty};
 
 use super::ty::{Type, ARRAY, BUF, FLOAT_BUF, INT_BUF};
@@ -187,12 +191,13 @@ fn fields(decl: &DataDecl) -> impl Iterator<Item = &Ty> {
 }
 
 fn dependencies(ty: &Ty, indices: &BTreeMap<&str, usize>, out: &mut BTreeSet<usize>) {
-    if let Ty::Con(n, _) = ty {
-        if let Some(i) = indices.get(n.as_str()) {
-            out.insert(*i);
+    for ty in ty.walk() {
+        if let Ty::Con(n, _) = ty {
+            if let Some(i) = indices.get(n.as_str()) {
+                out.insert(*i);
+            }
         }
     }
-    ty.each_child(&mut |t| dependencies(t, indices, out));
 }
 
 #[must_use]
@@ -344,26 +349,39 @@ impl Properties {
     }
 
     fn query(&self, ty: &Ty, q: Question, params: &[String]) -> Condition {
+        leaf_query(ty, q, params).unwrap_or_else(|| {
+            Stack::new()
+                .enter(|stk| self.query_node(stk, ty, q, params))
+                .finish()
+        })
+    }
+
+    async fn query_in(&self, stk: &mut Stk, ty: &Ty, q: Question, params: &[String]) -> Condition {
+        match leaf_query(ty, q, params) {
+            Some(leaf) => leaf,
+            None => stk.descend(|stk| self.query_node(stk, ty, q, params)).await,
+        }
+    }
+
+    // One aggregate or constructor application per heap frame.
+    async fn query_node(
+        &self,
+        stk: &mut Stk,
+        ty: &Ty,
+        q: Question,
+        params: &[String],
+    ) -> Condition {
         let mut result = Condition::default();
         match ty {
-            Ty::Int | Ty::I64 | Ty::U64 | Ty::Bool | Ty::Unit | Ty::Float | Ty::Char | Ty::Str => {}
-            Ty::Fun(..) => {
-                return if q == Question::Closure {
-                    Condition::obstacle("function field", true)
-                } else {
-                    Condition::obstacle(FUNCTION_ENV, false)
+            Ty::Tuple(ts) | Ty::UnboxedTuple(ts) => {
+                for t in ts {
+                    result.join(self.query_in(stk, t, q, params).await, "");
                 }
             }
-            Ty::Var(n) => {
-                let Some(i) = params.iter().position(|p| p == n) else {
-                    return Condition::obstacle(UNRESOLVED, false);
-                };
-                result.params.insert(i, String::new());
-            }
-            Ty::Tuple(_) | Ty::UnboxedTuple(_) | Ty::UnboxedRecord(_) => {
-                ty.each_child(&mut |t| {
-                    result.join(self.query(t, q, params), "");
-                });
+            Ty::UnboxedRecord(fs) => {
+                for (_, t) in fs {
+                    result.join(self.query_in(stk, t, q, params).await, "");
+                }
             }
             Ty::Con(n, args) => {
                 if let Some(summary) = self.declarations.get(n) {
@@ -375,12 +393,13 @@ impl Properties {
                             result = Condition::obstacle(&path(n, reason), fact.certain);
                         }
                         for (&i, via) in &fact.params {
-                            result.join(self.query(&args[i], q, params), &path(n, via));
+                            let arg = self.query_in(stk, &args[i], q, params).await;
+                            result.join(arg, &path(n, via));
                         }
                     }
                 } else {
                     match (n.as_str(), args.as_slice()) {
-                        (ARRAY, [element]) => return self.query(element, q, params),
+                        (ARRAY, [element]) => return self.query_in(stk, element, q, params).await,
                         (FLOAT_BUF | INT_BUF, [])
                             if q == Question::Codec || q == Question::Portable =>
                         {
@@ -391,7 +410,8 @@ impl Properties {
                     }
                 }
             }
-            _ => return Condition::obstacle(UNRESOLVED, false),
+            // Leaves are answered by `leaf_query` before a frame is scheduled.
+            leaf => return leaf_query(leaf, q, params).unwrap_or_default(),
         }
         result
     }
@@ -421,19 +441,24 @@ impl Properties {
     /// An internal reference binds its contents to a local cell. A thunk's
     /// result signature alone says nothing about its captured environment.
     #[must_use]
-    pub fn core_fact(&self, ty: &CoreType, q: Question) -> Answer {
-        match ty {
-            CoreType::Source(source) => self.query(&written_type(source), q, &[]).answer(q),
-            CoreType::Ref(inner) => match q {
-                Question::Cell | Question::Scoped => Answer::Yes,
-                Question::Closure => self.core_fact(inner, q),
-                Question::Immutable | Question::Portable | Question::Codec => Answer::No,
-            },
-            CoreType::Thunk(_) | CoreType::Function(_) if q == Question::Closure => Answer::Yes,
-            CoreType::Thunk(_)
-            | CoreType::Function(_)
-            | CoreType::ReuseToken(_)
-            | CoreType::Lowered(_) => Answer::Unknown,
+    pub fn core_fact(&self, mut ty: &CoreType, q: Question) -> Answer {
+        loop {
+            return match ty {
+                CoreType::Source(source) => self.query(&written_type(source), q, &[]).answer(q),
+                CoreType::Ref(inner) => match q {
+                    Question::Cell | Question::Scoped => Answer::Yes,
+                    Question::Closure => {
+                        ty = inner;
+                        continue;
+                    }
+                    Question::Immutable | Question::Portable | Question::Codec => Answer::No,
+                },
+                CoreType::Thunk(_) | CoreType::Function(_) if q == Question::Closure => Answer::Yes,
+                CoreType::Thunk(_)
+                | CoreType::Function(_)
+                | CoreType::ReuseToken(_)
+                | CoreType::Lowered(_) => Answer::Unknown,
+            };
         }
     }
 
@@ -469,10 +494,34 @@ impl Properties {
     }
 }
 
+// The answer for a type that stores no component to ask about.
+fn leaf_query(ty: &Ty, q: Question, params: &[String]) -> Option<Condition> {
+    Some(match ty {
+        Ty::Int | Ty::I64 | Ty::U64 | Ty::Bool | Ty::Unit | Ty::Float | Ty::Char | Ty::Str => {
+            Condition::default()
+        }
+        Ty::Fun(..) if q == Question::Closure => Condition::obstacle("function field", true),
+        Ty::Fun(..) => Condition::obstacle(FUNCTION_ENV, false),
+        Ty::Var(n) => {
+            let Some(i) = params.iter().position(|p| p == n) else {
+                return Some(Condition::obstacle(UNRESOLVED, false));
+            };
+            let mut result = Condition::default();
+            result.params.insert(i, String::new());
+            result
+        }
+        Ty::Tuple(_) | Ty::UnboxedTuple(_) | Ty::UnboxedRecord(_) | Ty::Con(..) => return None,
+        _ => Condition::obstacle(UNRESOLVED, false),
+    })
+}
+
 // Project only stored data. The signature of a function says nothing about its environment.
 fn written_type(t: &Type) -> Ty {
-    let all = |ts: &[Type]| ts.iter().map(written_type).collect();
-    match t {
+    written_leaf(t).unwrap_or_else(|| Stack::new().enter(|stk| written_node(stk, t)).finish())
+}
+
+fn written_leaf(t: &Type) -> Option<Ty> {
+    Some(match t {
         Type::Fun(..) => Ty::Fun(Vec::new(), Row::Empty, Box::new(Ty::Unit)),
         Type::Int => Ty::Int,
         Type::I64 => Ty::I64,
@@ -482,15 +531,43 @@ fn written_type(t: &Type) -> Ty {
         Type::Float => Ty::Float,
         Type::Char => Ty::Char,
         Type::Str => Ty::Str,
-        Type::Con(n, args) => Ty::Con(n.as_str().to_string(), all(args)),
-        Type::Tuple(ts) => Ty::Tuple(all(ts)),
-        Type::UnboxedTuple(ts) => Ty::UnboxedTuple(all(ts)),
-        Type::UnboxedRecord(fs) => Ty::UnboxedRecord(
-            fs.iter()
-                .map(|(n, a)| (n.as_str().to_string(), written_type(a)))
-                .collect(),
-        ),
+        Type::Con(..) | Type::Tuple(_) | Type::UnboxedTuple(_) | Type::UnboxedRecord(_) => {
+            return None
+        }
         _ => Ty::Var(String::new()),
+    })
+}
+
+async fn written_all(stk: &mut Stk, ts: &[Type]) -> Vec<Ty> {
+    let mut out = Vec::with_capacity(ts.len());
+    for t in ts {
+        out.push(match written_leaf(t) {
+            Some(leaf) => leaf,
+            None => stk.descend(|stk| written_node(stk, t)).await,
+        });
+    }
+    out
+}
+
+// One stored aggregate per heap frame.
+async fn written_node(stk: &mut Stk, t: &Type) -> Ty {
+    match t {
+        Type::Con(n, args) => Ty::Con(n.as_str().to_string(), written_all(stk, args).await),
+        Type::Tuple(ts) => Ty::Tuple(written_all(stk, ts).await),
+        Type::UnboxedTuple(ts) => Ty::UnboxedTuple(written_all(stk, ts).await),
+        Type::UnboxedRecord(fs) => {
+            let mut fields = Vec::with_capacity(fs.len());
+            for (n, a) in fs {
+                let field = match written_leaf(a) {
+                    Some(leaf) => leaf,
+                    None => stk.descend(|stk| written_node(stk, a)).await,
+                };
+                fields.push((n.as_str().to_string(), field));
+            }
+            Ty::UnboxedRecord(fields)
+        }
+        // Leaves are answered by `written_leaf` before a frame is scheduled.
+        leaf => written_leaf(leaf).unwrap_or(Ty::Unit),
     }
 }
 

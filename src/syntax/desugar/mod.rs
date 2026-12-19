@@ -22,6 +22,7 @@ use crate::types::coeffect::CoeffectFact;
 use crate::types::properties::{declaration_params, Properties, FUNCTION_ENV};
 use crate::types::{Checked, Type, TypecheckSeed};
 use prism_common::fresh::Fresh;
+use prism_common::worklist::{Descend, Stack, Stk};
 
 mod aliases;
 mod derive;
@@ -320,13 +321,13 @@ fn fold_wheres(d: &mut Decl) {
 // rather than reaching the constructor blindly.
 fn lift_lam(
     name: String,
-    lam: S<Expr>,
+    mut lam: S<Expr>,
     span: Span,
     clause: &str,
     pat: &str,
 ) -> Result<Decl, TypeError> {
     let clause_span = lam.span;
-    let Expr::Lam(params, body) = lam.node else {
+    let Expr::Lam(params, body) = &mut lam.node else {
         return Err(ErrKind::PatternClauseNotLambda {
             clause: clause.to_string(),
             pat: pat.to_string(),
@@ -335,12 +336,12 @@ fn lift_lam(
     };
     Ok(Decl {
         name,
-        params,
+        params: mem::take(params),
         ret: None,
         eff: None,
         eff_tail: None,
         constraints: Vec::new(),
-        body: *body,
+        body: mem::replace(body, sp(Expr::Unit, clause_span)),
         wheres: Vec::new(),
         requires: Vec::new(),
         ensures: Vec::new(),
@@ -445,71 +446,70 @@ fn check_effect_dups(prog: &Program) -> Result<(), TypeError> {
 // aliases), one diagnostic shape, so no reserved fact can acquire a meaning by
 // slipping through a position this pass does not visit.
 fn reject_coeffect_tys(prog: &Program) -> Result<(), TypeError> {
+    // Preorder over an explicit stack, so the first offending position in
+    // source order is the one reported.
     fn check(t: &Ty, span: Span) -> Result<(), TypeError> {
-        if let Ty::Coeffect(inner, row) = t {
-            // An unwired fact is always the reserved-fact error.
-            if let Some(f) = row.first_unwired() {
-                return Err(ErrKind::CoeffectFactUnimplemented {
-                    fact: f.to_string(),
-                }
-                .at(span));
-            }
-            // A wired callable-contract row (`@ once` / `@ many` / `@ portable`,
-            // optionally joined by the `@ noalloc` certificate) on a function
-            // type is a valid contract; it flows to the type checker, and the
-            // allocation certificate is proved or demanded at the claim-check
-            // seam. Anything else is misplaced, with the fix chosen by what the
-            // row is: a closure contract on a non-function type has no closure
-            // boundary to constrain, while a declaration claim on a
-            // non-function type (`@ noalloc` / `@ bounded_stack` / `@ linear`)
-            // belongs at the fn root and `@ noescape` is admitted only on a
-            // function domain (below).
-            if row.is_callable_contract() && matches!(**inner, Ty::Fun(..)) {
-                return check(inner, span);
-            }
-            if row.is_closure_contract() {
-                return Err(ErrKind::CoeffectUsageRowMisplaced {
-                    row: row.to_string(),
-                }
-                .at(span));
-            }
-            return Err(ErrKind::CoeffectRowMisplaced {
-                row: row.to_string(),
-            }
-            .at(span));
-        }
-        // A function type's domain may carry the scoped-token contract
-        // (`(Builder @ noescape) -> a`): the callback promises that argument does
-        // not outlive the call. Admitted here, positionally, and nowhere else;
-        // the manual walk mirrors `each_child` for `Fun` (domains, row label
-        // arguments, return) so no position is skipped.
-        if let Ty::Fun(doms, row, ret) = t {
-            for d in doms {
-                match d {
-                    Ty::Coeffect(inner, drow)
-                        if drow.first_unwired().is_none() && drow.is_noescape_only() =>
-                    {
-                        check(inner, span)?;
+        let mut root = Some(t);
+        let mut pending = Vec::new();
+        while let Some(t) = root.take().or_else(|| pending.pop()) {
+            let start = pending.len();
+            match t {
+                Ty::Coeffect(inner, row) => {
+                    // An unwired fact is always the reserved-fact error.
+                    if let Some(f) = row.first_unwired() {
+                        return Err(ErrKind::CoeffectFactUnimplemented {
+                            fact: f.to_string(),
+                        }
+                        .at(span));
                     }
-                    other => check(other, span)?,
-                }
-            }
-            if let Row::Cons(labels, _) = row {
-                for l in labels {
-                    for a in &l.args {
-                        check(a, span)?;
+                    // A wired callable-contract row (`@ once` / `@ many` / `@ portable`,
+                    // optionally joined by the `@ noalloc` certificate) on a function
+                    // type is a valid contract; it flows to the type checker, and the
+                    // allocation certificate is proved or demanded at the claim-check
+                    // seam. Anything else is misplaced, with the fix chosen by what the
+                    // row is: a closure contract on a non-function type has no closure
+                    // boundary to constrain, while a declaration claim on a
+                    // non-function type (`@ noalloc` / `@ bounded_stack` / `@ linear`)
+                    // belongs at the fn root and `@ noescape` is admitted only on a
+                    // function domain (below).
+                    if row.is_callable_contract() && matches!(**inner, Ty::Fun(..)) {
+                        pending.push(inner.as_ref());
+                    } else if row.is_closure_contract() {
+                        return Err(ErrKind::CoeffectUsageRowMisplaced {
+                            row: row.to_string(),
+                        }
+                        .at(span));
+                    } else {
+                        return Err(ErrKind::CoeffectRowMisplaced {
+                            row: row.to_string(),
+                        }
+                        .at(span));
                     }
                 }
+                // A function type's domain may carry the scoped-token contract
+                // (`(Builder @ noescape) -> a`): the callback promises that argument
+                // does not outlive the call. Admitted here, positionally, and nowhere
+                // else; the manual walk mirrors `each_child` for `Fun` (domains, row
+                // label arguments, return) so no position is skipped.
+                Ty::Fun(doms, row, ret) => {
+                    pending.extend(doms.iter().map(|d| match d {
+                        Ty::Coeffect(inner, drow)
+                            if drow.first_unwired().is_none() && drow.is_noescape_only() =>
+                        {
+                            inner.as_ref()
+                        }
+                        other => other,
+                    }));
+                    if let Row::Cons(labels, _) = row {
+                        pending.extend(labels.iter().flat_map(|l| &l.args));
+                    }
+                    pending.push(ret.as_ref());
+                }
+                _ => t.each_child(&mut |c| pending.push(c)),
             }
-            return check(ret, span);
+            pending[start..].reverse();
         }
-        let mut out = Ok(());
-        t.each_child(&mut |c| {
-            if out.is_ok() {
-                out = check(c, span);
-            }
-        });
-        out
+        Ok(())
     }
     let check_decl = |d: &Decl| -> Result<(), TypeError> {
         for p in &d.params {
@@ -607,6 +607,16 @@ fn check_once_linearity(prog: &Program) -> Result<(), TypeError> {
 // argument; any other occurrence returns 2 (an escape). Sequenced positions sum
 // (clamped), branches take the max.
 fn once_uses(e: &S<Expr>, name: &str) -> usize {
+    Stack::new()
+        .enter(|stk| once_uses_at(stk, e, name))
+        .finish()
+}
+
+#[allow(
+    clippy::future_not_send,
+    reason = "the future runs to completion on the thread that created it"
+)]
+async fn once_uses_at(stk: &mut Stk, e: &S<Expr>, name: &str) -> usize {
     let cap = |n: usize| n.min(2);
     match &e.node {
         // A bare occurrence not consumed as a call head or direct argument below:
@@ -615,12 +625,12 @@ fn once_uses(e: &S<Expr>, name: &str) -> usize {
         Expr::Call(f, args) => {
             let mut total = match &f.node {
                 Expr::Var(n) if n == name => 1,
-                _ => once_uses(f, name),
+                _ => stk.descend(|stk| once_uses_at(stk, f, name)).await,
             };
             for a in args {
                 let u = match &a.node {
                     Expr::Var(n) if n == name => 1,
-                    _ => once_uses(a, name),
+                    _ => stk.descend(|stk| once_uses_at(stk, a, name)).await,
                 };
                 total = cap(total + u);
             }
@@ -633,43 +643,49 @@ fn once_uses(e: &S<Expr>, name: &str) -> usize {
             if params.iter().any(|p| p.name == name) {
                 0
             } else {
-                usize::from(once_uses(b, name) > 0) * 2
+                usize::from(stk.descend(|stk| once_uses_at(stk, b, name)).await > 0) * 2
             }
         }
-        Expr::If(c, t, el) => cap(once_uses(c, name) + once_uses(t, name).max(once_uses(el, name))),
+        Expr::If(c, t, el) => cap(stk.descend(|stk| once_uses_at(stk, c, name)).await
+            + stk
+                .descend(|stk| once_uses_at(stk, t, name))
+                .await
+                .max(stk.descend(|stk| once_uses_at(stk, el, name)).await)),
         // The bound value is in the outer scope; the body sees `name` only when the
         // let binder does not shadow it.
         Expr::Let(binder, v, b) => {
             let body = if binder.as_str() == name {
                 0
             } else {
-                once_uses(b, name)
+                stk.descend(|stk| once_uses_at(stk, b, name)).await
             };
-            cap(once_uses(v, name) + body)
+            cap(stk.descend(|stk| once_uses_at(stk, v, name)).await + body)
         }
         Expr::Match(s, arms) => {
-            let branch = arms
-                .iter()
-                .map(|a| {
-                    let mut binds = Vec::new();
-                    pat_binds(&a.pat, &mut binds);
-                    if binds.iter().any(|b| b == name) {
-                        // The arm pattern rebinds `name`; guard and body refer to
-                        // the fresh binding.
-                        0
-                    } else {
-                        cap(a.guard.as_ref().map_or(0, |g| once_uses(g, name))
-                            + once_uses(&a.body, name))
-                    }
-                })
-                .max()
-                .unwrap_or(0);
-            cap(once_uses(s, name) + branch)
+            let mut branch = 0;
+            for a in arms {
+                let mut binds = Vec::new();
+                pat_binds(&a.pat, &mut binds);
+                // An arm pattern that rebinds `name` makes guard and body refer
+                // to the fresh binding.
+                if binds.iter().any(|b| b == name) {
+                    continue;
+                }
+                let mut uses = stk.descend(|stk| once_uses_at(stk, &a.body, name)).await;
+                if let Some(g) = &a.guard {
+                    uses += stk.descend(|stk| once_uses_at(stk, g, name)).await;
+                }
+                branch = branch.max(cap(uses));
+            }
+            cap(stk.descend(|stk| once_uses_at(stk, s, name)).await + branch)
         }
         _ => {
+            let mut children = Vec::new();
+            e.node.each_child(&mut |c| children.push(c));
             let mut total = 0;
-            e.node
-                .each_child(&mut |c| total = cap(total + once_uses(c, name)));
+            for c in children {
+                total = cap(total + stk.descend(|stk| once_uses_at(stk, c, name)).await);
+            }
             total
         }
     }
@@ -686,61 +702,77 @@ fn is_portable_param<P: Phase>(p: &Param<P>) -> bool {
 // scope, so a name it cannot prove bound is reported free (a false capture only
 // costs a diagnostic).
 fn free_names<P: Phase>(e: &S<Expr<P>>, bound: &mut Vec<String>, out: &mut BTreeSet<String>) {
-    match &e.node {
-        Expr::Var(n) => {
-            if !bound.contains(n) {
-                out.insert(n.clone());
+    let mut pending = vec![Scoped::Expr(e)];
+    while let Some(task) = pending.pop() {
+        let e = match task {
+            Scoped::Expr(e) => e,
+            Scoped::Bind(name) => {
+                bound.push(name.clone());
+                continue;
             }
-        }
-        Expr::Lam(params, body) => {
-            let base = bound.len();
-            bound.extend(params.iter().map(|p| p.name.clone()));
-            free_names(body, bound, out);
-            bound.truncate(base);
-        }
-        Expr::Let(name, v, b) => {
-            free_names(v, bound, out);
-            bound.push(name.clone());
-            free_names(b, bound, out);
-            bound.pop();
-        }
-        Expr::Match(scrut, arms) => {
-            free_names(scrut, bound, out);
-            for a in arms {
-                let base = bound.len();
+            Scoped::Arm(a) => {
+                pending.push(Scoped::Leave(bound.len()));
                 pat_binds(&a.pat, bound);
-                if let Some(g) = &a.guard {
-                    free_names(g, bound, out);
-                }
-                free_names(&a.body, bound, out);
-                bound.truncate(base);
+                pending.push(Scoped::Expr(&a.body));
+                pending.extend(a.guard.as_ref().map(Scoped::Expr));
+                continue;
             }
+            Scoped::Leave(base) => {
+                bound.truncate(base);
+                continue;
+            }
+        };
+        let start = pending.len();
+        match &e.node {
+            Expr::Var(n) => {
+                if !bound.contains(n) {
+                    out.insert(n.clone());
+                }
+            }
+            Expr::Lam(params, body) => {
+                pending.extend([Scoped::Expr(body), Scoped::Leave(bound.len())]);
+                bound.extend(params.iter().map(|p| p.name.clone()));
+            }
+            Expr::Let(name, v, b) => pending.extend([
+                Scoped::Expr(v),
+                Scoped::Bind(name),
+                Scoped::Expr(b),
+                Scoped::Leave(bound.len()),
+            ]),
+            Expr::Match(scrut, arms) => {
+                pending.push(Scoped::Expr(scrut));
+                pending.extend(arms.iter().map(Scoped::Arm));
+            }
+            other => other.each_child(&mut |c| pending.push(Scoped::Expr(c))),
         }
-        _ => e.node.each_child(&mut |c| free_names(c, bound, out)),
+        pending[start..].reverse();
     }
+}
+
+// One step of the free-name walk: visit a subtree, bring a binder into scope,
+// or drop back to the scope depth recorded where a binding form was entered.
+enum Scoped<'a, P: Phase> {
+    Expr(&'a S<Expr<P>>),
+    Bind(&'a String),
+    Arm(&'a Arm<P>),
+    Leave(usize),
 }
 
 // The names a pattern binds, appended to `out`.
 fn pat_binds(p: &S<Pattern>, out: &mut Vec<String>) {
-    match &p.node {
-        Pattern::Var(n) => out.push(n.clone()),
-        Pattern::Ctor(_, subs) | Pattern::Tuple(subs) => {
-            for s in subs {
-                pat_binds(s, out);
+    let mut root = Some(p);
+    let mut pending = Vec::new();
+    while let Some(p) = root.take().or_else(|| pending.pop()) {
+        match &p.node {
+            Pattern::Var(n) => out.push(n.clone()),
+            // Alternatives bind the same names, so the first one names them all.
+            Pattern::Or(alts) => pending.extend(alts.first()),
+            other => {
+                let start = pending.len();
+                other.each_child(&mut |s| pending.push(s));
+                pending[start..].reverse();
             }
         }
-        Pattern::Record(_, fields, _) => {
-            for (_, s) in fields {
-                pat_binds(s, out);
-            }
-        }
-        // Alternatives bind the same names, so the first one names them all.
-        Pattern::Or(alts) => {
-            if let Some(first) = alts.first() {
-                pat_binds(first, out);
-            }
-        }
-        _ => {}
     }
 }
 
@@ -905,31 +937,51 @@ impl<F> PortableWalk<'_, F> {
     {
         // A `let` scopes its name over the body: admitted when its value is
         // portable data, and withdrawn when it shadows an admitted name with
-        // anything else.
-        if let Expr::Let(name, v, body) = &e.node {
-            self.calls(v, ok)?;
-            let mut inner = ok.clone();
-            inner.insert(name.clone(), (self.let_reason)(&self.portable, v));
-            return self.calls(body, &inner);
-        }
-        if let Expr::Call(f, args) = &e.node {
-            if let Expr::Var(name) = &f.node {
-                if let Some(idxs) = self.portable_params.get(name.as_str()) {
-                    for &i in idxs {
-                        if let Some(arg) = args.get(i) {
-                            self.arg(arg, ok)?;
+        // anything else. `scopes` holds the admissions of every `let` body the
+        // walk is inside, innermost last.
+        let mut scopes: Vec<BTreeMap<String, Option<String>>> = Vec::new();
+        let mut pending = vec![Capture::Visit(e)];
+        while let Some(task) = pending.pop() {
+            let ok = scopes.last().unwrap_or(ok);
+            let e = match task {
+                Capture::Visit(e) => e,
+                Capture::Enter(name, v) => {
+                    let mut inner = ok.clone();
+                    inner.insert(name.clone(), (self.let_reason)(&self.portable, v));
+                    scopes.push(inner);
+                    continue;
+                }
+                Capture::Leave => {
+                    scopes.pop();
+                    continue;
+                }
+            };
+            let start = pending.len();
+            match &e.node {
+                Expr::Let(name, v, body) => pending.extend([
+                    Capture::Visit(v),
+                    Capture::Enter(name, v),
+                    Capture::Visit(body),
+                    Capture::Leave,
+                ]),
+                node => {
+                    if let Expr::Call(f, args) = node {
+                        if let Expr::Var(name) = &f.node {
+                            if let Some(idxs) = self.portable_params.get(name.as_str()) {
+                                for &i in idxs {
+                                    if let Some(arg) = args.get(i) {
+                                        self.arg(arg, ok)?;
+                                    }
+                                }
+                            }
                         }
                     }
+                    node.each_child(&mut |c| pending.push(Capture::Visit(c)));
                 }
             }
+            pending[start..].reverse();
         }
-        let mut out = Ok(());
-        e.node.each_child(&mut |c| {
-            if out.is_ok() {
-                out = self.calls(c, ok);
-            }
-        });
-        out
+        Ok(())
     }
 
     // A single argument flowing into a `@ portable` parameter.
@@ -970,6 +1022,14 @@ impl<F> PortableWalk<'_, F> {
             _ => bad("a computed closure".into()),
         }
     }
+}
+
+// One step of the portable-capture walk: visit a subtree, or enter or leave the
+// scope of a `let` body once its value has been walked.
+enum Capture<'a, P: Phase> {
+    Visit(&'a S<Expr<P>>),
+    Enter(&'a String, &'a S<Expr<P>>),
+    Leave,
 }
 
 // A wired-in declaration or effect that later passes assume is already on the
@@ -1410,29 +1470,20 @@ pub(super) fn lam1<P: Phase>(p: &str, body: S<Expr<P>>, span: Span) -> S<Expr<P>
 // type-directed `show` (identity on String) and the pieces fold into
 // right-nested concat, so holes evaluate left to right.
 pub(in crate::syntax::desugar) fn expand_interp(
-    args: &[S<Expr>],
+    args: impl Iterator<Item = S<Expr<Core>>>,
     span: Span,
-    env: &Vars,
-    cx: &mut Cx,
 ) -> Result<S<Expr<Core>>, TypeError> {
     let mut pieces = Vec::new();
-    for (i, a) in args.iter().enumerate() {
+    for (i, h) in args.enumerate() {
         if i % 2 == 0 {
-            if !matches!(&a.node, Expr::Str(s) if s.is_empty()) {
-                pieces.push(rw(a, env, cx)?);
+            if !matches!(&h.node, Expr::Str(s) if s.is_empty()) {
+                pieces.push(h);
             }
         } else {
-            let h = rw(a, env, cx)?;
-            let z = Span::new(h.span.end, h.span.end);
-            // An interpolated hole displays its value (raw for a string), so it
-            // lowers to the internal display printer, not the quoting `show`.
-            let display = evar(names::DISPLAY_FN, z);
-            pieces.push(call(display, vec![h], z));
+            let z = Span::empty(h.span.end);
+            pieces.push(call(evar(names::DISPLAY_FN, z), vec![h], z));
         }
     }
-    // `interp_lit` always emits at least one hole, so `pieces` is non-empty by
-    // construction; surface a structured error rather than panic if a malformed
-    // `Interp` slice ever reaches here.
     let Some(last) = pieces.pop() else {
         return Err(ErrKind::EmptyInterpolation.at(span));
     };

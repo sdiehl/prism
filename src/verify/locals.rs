@@ -91,77 +91,102 @@ impl Locals<'_> {
     }
 
     fn expr(&mut self, expr: &mut S<Expr>) {
-        match &mut expr.node {
-            Expr::Call(callee, args) => {
-                if let Expr::Var(name) = &callee.node {
-                    let name = Sym::new(name);
-                    if self.active.contains_key(&name) {
-                        self.local_call.get_or_insert(name);
-                    }
+        let mut pending = vec![Visit::Expr(expr)];
+        while let Some(task) = pending.pop() {
+            let expr = match task {
+                Visit::Expr(expr) => expr,
+                Visit::Bind(name, body) => {
+                    pending.push(Visit::Restore(vec![self.bind(name)]));
+                    pending.push(Visit::Expr(body));
+                    continue;
                 }
-                self.expr(callee);
-                for argument in args {
-                    self.expr(argument);
-                }
-            }
-            Expr::Var(name) => {
-                if let Some(id) = self.active.get(&Sym::new(name)) {
-                    *name = id.to_string();
-                }
-            }
-            Expr::Let(name, rhs, body) => {
-                self.expr(rhs);
-                let saved = self.bind(name);
-                self.expr(body);
-                self.restore(saved);
-            }
-            Expr::Match(scrutinee, arms) => {
-                self.expr(scrutinee);
-                for arm in arms {
+                Visit::Arm(pat, guard, body) => {
                     let mut saved = BTreeMap::new();
-                    self.pattern(&mut arm.pat.node, &mut saved);
-                    if let Some(guard) = &mut arm.guard {
-                        self.expr(guard);
-                    }
-                    self.expr(&mut arm.body);
+                    self.pattern(pat, &mut saved);
+                    pending.push(Visit::Restore(saved.into_iter().collect()));
+                    pending.push(Visit::Expr(body));
+                    pending.extend(guard.map(Visit::Expr));
+                    continue;
+                }
+                Visit::Restore(saved) => {
                     for binding in saved {
                         self.restore(binding);
                     }
+                    continue;
                 }
+            };
+            let start = pending.len();
+            match &mut expr.node {
+                Expr::Call(callee, args) => {
+                    if let Expr::Var(name) = &callee.node {
+                        let name = Sym::new(name);
+                        if self.active.contains_key(&name) {
+                            self.local_call.get_or_insert(name);
+                        }
+                    }
+                    pending.push(Visit::Expr(callee));
+                    pending.extend(args.iter_mut().map(Visit::Expr));
+                }
+                Expr::Var(name) => {
+                    if let Some(id) = self.active.get(&Sym::new(name)) {
+                        *name = id.to_string();
+                    }
+                }
+                Expr::Let(name, rhs, body) => {
+                    pending.push(Visit::Expr(rhs));
+                    pending.push(Visit::Bind(name, body));
+                }
+                Expr::Match(scrutinee, arms) => {
+                    pending.push(Visit::Expr(scrutinee));
+                    pending.extend(arms.iter_mut().map(|arm| {
+                        Visit::Arm(&mut arm.pat.node, arm.guard.as_mut(), &mut arm.body)
+                    }));
+                }
+                // Unsupported binding forms are rejected by both proof engines.
+                Expr::Sugar(_) | Expr::Handle(..) | Expr::Lam(..) => {}
+                other => other.each_child_mut(&mut |child| pending.push(Visit::Expr(child))),
             }
-            // Unsupported binding forms are rejected by both proof engines.
-            Expr::Sugar(_) | Expr::Handle(..) | Expr::Lam(..) => {}
-            _ => expr.node.each_child_mut(&mut |child| self.expr(child)),
+            pending[start..].reverse();
         }
     }
 
     fn pattern(&mut self, pat: &mut Pattern, saved: &mut BTreeMap<Sym, Option<Sym>>) {
-        match pat {
-            Pattern::Var(name) => {
-                // Alternatives share a single set of arm binders.
-                let key = Sym::new(name);
-                if saved.contains_key(&key) {
-                    *name = self.active[&key].to_string();
-                } else {
-                    let (name, previous) = self.bind(name);
-                    saved.insert(name, previous);
+        let mut pending = vec![pat];
+        while let Some(pat) = pending.pop() {
+            let start = pending.len();
+            match pat {
+                Pattern::Var(name) => {
+                    // Alternatives share a single set of arm binders.
+                    let key = Sym::new(name);
+                    if saved.contains_key(&key) {
+                        *name = self.active[&key].to_string();
+                    } else {
+                        let (name, previous) = self.bind(name);
+                        saved.insert(name, previous);
+                    }
                 }
-            }
-            Pattern::Ctor(_, fields) | Pattern::Tuple(fields) | Pattern::Or(fields) => {
-                for field in fields {
-                    self.pattern(&mut field.node, saved);
+                Pattern::Ctor(_, fields) | Pattern::Tuple(fields) | Pattern::Or(fields) => {
+                    pending.extend(fields.iter_mut().map(|field| &mut field.node));
                 }
-            }
-            Pattern::Record(_, fields, _) => {
-                for (_, field) in fields {
-                    self.pattern(&mut field.node, saved);
+                Pattern::Record(_, fields, _) => {
+                    pending.extend(fields.iter_mut().map(|(_, field)| &mut field.node));
                 }
+                Pattern::Wild
+                | Pattern::Int(_)
+                | Pattern::Float(_)
+                | Pattern::Char(_)
+                | Pattern::Bool(_) => {}
             }
-            Pattern::Wild
-            | Pattern::Int(_)
-            | Pattern::Float(_)
-            | Pattern::Char(_)
-            | Pattern::Bool(_) => {}
+            pending[start..].reverse();
         }
     }
+}
+
+// One step of the renaming walk. A scope opens when its binder is reached and
+// closes after everything scheduled above its `Restore`.
+enum Visit<'a> {
+    Expr(&'a mut S<Expr>),
+    Bind(&'a mut String, &'a mut S<Expr>),
+    Arm(&'a mut Pattern, Option<&'a mut S<Expr>>, &'a mut S<Expr>),
+    Restore(Vec<Saved>),
 }

@@ -327,27 +327,25 @@ fn analyze(
 /// Lexical resolution already identified named local calls. Also reject
 /// dynamic callees and unsupported constructs that can hide recursion.
 fn first_order_body(e: &S<Expr>) -> Result<(), String> {
-    match &e.node {
-        Expr::Sugar(_) | Expr::Handle(..) => {
-            return Err("the body contains unsupported binding or control flow".into());
+    for e in Expr::walk(e) {
+        match &e.node {
+            Expr::Sugar(_) | Expr::Handle(..) => {
+                return Err("the body contains unsupported binding or control flow".into());
+            }
+            Expr::Lam(..) => {
+                return Err(
+                    "the body contains a lambda; hidden recursion is not supported".to_string(),
+                )
+            }
+            Expr::Call(f, _) if !matches!(f.node, Expr::Var(_)) => {
+                return Err(
+                    "the body has an indirect call; hidden recursion is not supported".to_string(),
+                );
+            }
+            _ => {}
         }
-        Expr::Lam(..) => {
-            return Err("the body contains a lambda; hidden recursion is not supported".to_string())
-        }
-        Expr::Call(f, _) if !matches!(f.node, Expr::Var(_)) => {
-            return Err(
-                "the body has an indirect call; hidden recursion is not supported".to_string(),
-            );
-        }
-        _ => {}
     }
-    let mut result = Ok(());
-    e.node.each_child(&mut |c| {
-        if result.is_ok() {
-            result = first_order_body(c);
-        }
-    });
-    result
+    Ok(())
 }
 
 /// `m >= 0`.
@@ -456,44 +454,61 @@ struct Site {
 /// weakens the antecedent, which keeps an unprovable obligation *pending* rather
 /// than falsely discharged.
 fn collect_sites(e: &S<Expr>, path: &mut Vec<(S<Expr>, bool)>, out: &mut Vec<Site>) {
-    match &e.node {
-        Expr::If(c, t, els) => {
-            collect_sites(c, path, out);
-            path.push(((**c).clone(), false));
-            collect_sites(t, path, out);
-            path.pop();
-            path.push(((**c).clone(), true));
-            collect_sites(els, path, out);
-            path.pop();
-        }
-        Expr::Call(f, args) => {
-            if let Expr::Var(callee) = &f.node {
-                out.push(Site {
-                    callee: callee.clone(),
-                    conds: path.clone(),
-                    args: args.clone(),
-                });
+    let mut pending = vec![Step::Visit(e)];
+    while let Some(step) = pending.pop() {
+        let e = match step {
+            Step::Visit(e) => e,
+            Step::Assume(cond, negated) => {
+                path.push((cond.clone(), negated));
+                continue;
             }
-            for a in args {
-                collect_sites(a, path, out);
+            Step::Forget => {
+                path.pop();
+                continue;
             }
-            collect_sites(f, path, out);
-        }
-        Expr::Match(scrut, arms) => {
-            collect_sites(scrut, path, out);
-            for arm in arms {
-                if let Some(g) = &arm.guard {
-                    collect_sites(g, path, out);
+        };
+        let start = pending.len();
+        match &e.node {
+            Expr::If(c, t, els) => pending.extend([
+                Step::Visit(c),
+                Step::Assume(c, false),
+                Step::Visit(t),
+                Step::Forget,
+                Step::Assume(c, true),
+                Step::Visit(els),
+                Step::Forget,
+            ]),
+            Expr::Call(f, args) => {
+                if let Expr::Var(callee) = &f.node {
+                    out.push(Site {
+                        callee: callee.clone(),
+                        conds: path.clone(),
+                        args: args.clone(),
+                    });
                 }
-                collect_sites(&arm.body, path, out);
+                pending.extend(args.iter().map(Step::Visit));
+                pending.push(Step::Visit(f));
             }
+            Expr::Match(scrut, arms) => {
+                pending.push(Step::Visit(scrut));
+                for arm in arms {
+                    pending.extend(arm.guard.as_ref().map(Step::Visit));
+                    pending.push(Step::Visit(&arm.body));
+                }
+            }
+            Expr::Let(_, v, b) => pending.extend([Step::Visit(v), Step::Visit(b)]),
+            other => other.each_child(&mut |c| pending.push(Step::Visit(c))),
         }
-        Expr::Let(_, v, b) => {
-            collect_sites(v, path, out);
-            collect_sites(b, path, out);
-        }
-        _ => e.node.each_child(&mut |c| collect_sites(c, path, out)),
+        pending[start..].reverse();
     }
+}
+
+// One step of the call-site walk: visit a subtree, or enter or leave the branch
+// of a conditional by pushing or popping its path condition.
+enum Step<'a> {
+    Visit(&'a S<Expr>),
+    Assume(&'a S<Expr>, bool),
+    Forget,
 }
 
 /// The `dump smt` termination section: one canonical query artifact per ranking

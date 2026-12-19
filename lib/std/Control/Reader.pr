@@ -34,5 +34,5 @@ pub fn asks(f : (r) -> a) : a ! {Reader(r)} = f(ask())
 -- ```output
 -- [10, 15, 10]
 -- ```
-pub fn local(f : (r) -> r, action : () -> a ! {Reader(r) | e}) : a =
+pub fn local(f : (r) -> r, action : () -> a ! {Reader(r) | _}) : a =
   run_reader(f(ask()), action)

@@ -109,7 +109,7 @@ pub fn fix_budget(seed : Map(k, a), uses : Map(k, List(k))) : Int =
 pub fn fix_least(
   seed : Map(k, a),
   uses : Map(k, List(k)),
-  step : (k, Map(k, a)) -> a ! {| e}
+  step : (k, Map(k, a)) -> a ! {Fail | e}
 ) : Map(k, a) ! {Fail | e} given Ord(k), Semilattice(a) =
   fix_least_within(fix_budget(seed, uses), seed, uses, step)
 
@@ -135,7 +135,7 @@ pub fn fix_least_within(
   budget : Int,
   seed : Map(k, a),
   uses : Map(k, List(k)),
-  step : (k, Map(k, a)) -> a ! {| e}
+  step : (k, Map(k, a)) -> a ! {Fail | e}
 ) : Map(k, a) ! {Fail | e} given Ord(k), Semilattice(a) =
   let start = map_keys(seed)
   let nodes = set_from_list(start)
@@ -148,7 +148,7 @@ pub fn fix_least_within(
 -- appends the nodes that read it.
 fn fix_go(
   dependents : Map(k, List(k)),
-  step : (k, Map(k, a)) -> a ! {| e},
+  step : (k, Map(k, a)) -> a ! {Fail | e},
   st : (Map(k, a), List(k), Map(k, Unit), Int)
 ) : Map(k, a) ! {Fail | e} given Ord(k), Semilattice(a) =
   match st of

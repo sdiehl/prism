@@ -1,3 +1,5 @@
+// The encoder borrows a thread-local stack for scoped traversal.
+#![allow(clippy::future_not_send)]
 //! The `def`-kind wire codec: the reversible bytes between one elaborated
 //! anonymous definition and the compact frame the store persists.
 //!
@@ -57,6 +59,8 @@
 //! reconstruction runs against an expansion budget (so a shared-DAG bomb cannot
 //! blow up), and trailing bytes are rejected.
 
+use prism_common::limits::MAX_DECODE_DEPTH;
+use prism_common::worklist::{self, Descend, Stack, Stk};
 use std::collections::{BTreeMap, HashMap};
 
 // The byte substrate (varints, bounded blobs/strings, table numbering, the
@@ -64,9 +68,7 @@ use std::collections::{BTreeMap, HashMap};
 // below is local. `put_str`/`put_uvarint`/`Reader` are re-exported so `store::cert`
 // serializes its own small envelopes through the same discipline.
 use crate::core::builtins::{Builtin, FloatOp};
-use prism_common::binary::{
-    from_wire, put_indices, put_svarint, to_wire, MAX_EXPANSION, MAX_NODES,
-};
+use prism_common::binary::{from_wire, put_indices, put_svarint, to_wire, MAX_EXPANSION};
 pub(crate) use prism_common::binary::{put_str, put_uvarint, Reader};
 // Builtins and float ops are numbered by their per-row wire index, defined once
 // in `crate::core::builtins`. Re-exported here so the kont codec
@@ -75,13 +77,14 @@ pub(crate) use crate::core::builtins::{
     BUILTINS_BY_WIRE as BUILTINS, FLOAT_OPS_BY_WIRE as FLOAT_OPS,
 };
 use crate::core::{
-    hash_group, CheckedHandler, Comp, CoreFn, CoreOp, CorePat, Digest, HandleOp, Hashes, IoOp,
-    NegLane, Value,
+    hash_group, Comp, CoreFn, CoreOp, CorePat, Digest, HandleOp, Hashes, IoOp, NegLane, Value,
 };
 use crate::driver::WireKind;
 use crate::sym::Sym;
 
 use super::CodecError;
+
+mod rebuild;
 
 /// Everything the anonymous encoding of one stored object draws on. The store
 /// layer builds this from the pipeline it already runs; the codec never performs
@@ -421,14 +424,14 @@ impl<'a> Encoder<'a> {
         }
     }
 
-    fn scoped<R>(&mut self, binders: &[Sym], body: impl FnOnce(&mut Self) -> R) -> R {
+    async fn scoped(&mut self, stk: &mut Stk, binders: &[Sym], body: &Comp) -> u32 {
         self.env.extend_from_slice(binders);
-        let r = body(self);
+        let r = stk.descend(|stk| self.comp(stk, body)).await;
         self.env.truncate(self.env.len() - binders.len());
         r
     }
 
-    fn value(&mut self, v: &Value) -> u32 {
+    async fn value(&mut self, stk: &mut Stk, v: &Value) -> u32 {
         let mut out = Vec::new();
         match v {
             Value::Var(x) => {
@@ -461,31 +464,34 @@ impl<'a> Encoder<'a> {
                 put_str(&mut out, s);
             }
             Value::Thunk(c) => {
-                let ci = self.comp(c);
+                let ci = stk.descend(|stk| self.comp(stk, c)).await;
                 put_tag(&mut out, Tag::VThunk);
                 put_uvarint(&mut out, u64::from(ci));
             }
             Value::Ctor(n, t, args) => {
-                let idxs = self.values(args);
+                let idxs = self.values(stk, args).await;
                 put_tag(&mut out, Tag::VCtor);
                 put_str(&mut out, n.as_str());
                 put_uvarint(&mut out, *t as u64);
                 put_indices(&mut out, &idxs);
             }
             Value::Tuple(args) => {
-                let idxs = self.values(args);
+                let idxs = self.values(stk, args).await;
                 put_tag(&mut out, Tag::VTuple);
                 put_indices(&mut out, &idxs);
             }
             Value::UnboxedTuple(args) => {
-                let idxs = self.values(args);
+                let idxs = self.values(stk, args).await;
                 put_tag(&mut out, Tag::VUnboxedTuple);
                 put_indices(&mut out, &idxs);
             }
             // A named product: the field order is part of the value, so the
             // names are written beside their indices rather than derived.
             Value::UnboxedRecord(fields) => {
-                let idxs = self.values(&fields.iter().map(|(_, v)| v.clone()).collect::<Vec<_>>());
+                let idxs = worklist::map(fields, async |(_, v)| {
+                    stk.descend(|stk| self.value(stk, v)).await
+                })
+                .await;
                 put_tag(&mut out, Tag::VUnboxedRecord);
                 put_uvarint(&mut out, fields.len() as u64);
                 for ((name, _), i) in fields.iter().zip(&idxs) {
@@ -497,8 +503,8 @@ impl<'a> Encoder<'a> {
         self.push(out)
     }
 
-    fn values(&mut self, vs: &[Value]) -> Vec<u32> {
-        vs.iter().map(|v| self.value(v)).collect()
+    async fn values(&mut self, stk: &mut Stk, vs: &[Value]) -> Vec<u32> {
+        worklist::map(vs, async |v| stk.descend(|stk| self.value(stk, v)).await).await
     }
 
     fn write_pat(out: &mut Vec<u8>, p: &CorePat) {
@@ -533,109 +539,110 @@ impl<'a> Encoder<'a> {
         }
     }
 
-    fn comp(&mut self, c: &Comp) -> u32 {
+    async fn comp(&mut self, stk: &mut Stk, c: &Comp) -> u32 {
         let mut out = Vec::new();
         match c {
-            Comp::Return(v) => self.unary(&mut out, Tag::CReturn, v),
-            Comp::Force(v) => self.unary(&mut out, Tag::CForce, v),
-            Comp::Error(v) => self.unary(&mut out, Tag::CError, v),
-            Comp::Dup(v) => self.unary(&mut out, Tag::CDup, v),
-            Comp::Drop(v) => self.unary(&mut out, Tag::CDrop, v),
-            Comp::RefNew(v) => self.unary(&mut out, Tag::CRefNew, v),
-            Comp::RefGet(v) => self.unary(&mut out, Tag::CRefGet, v),
+            Comp::Return(v) => self.unary(stk, &mut out, Tag::CReturn, v).await,
+            Comp::Force(v) => self.unary(stk, &mut out, Tag::CForce, v).await,
+            Comp::Error(v) => self.unary(stk, &mut out, Tag::CError, v).await,
+            Comp::Dup(v) => self.unary(stk, &mut out, Tag::CDup, v).await,
+            Comp::Drop(v) => self.unary(stk, &mut out, Tag::CDrop, v).await,
+            Comp::RefNew(v) => self.unary(stk, &mut out, Tag::CRefNew, v).await,
+            Comp::RefGet(v) => self.unary(stk, &mut out, Tag::CRefGet, v).await,
             Comp::RefSet(a, b) => {
-                let (ai, bi) = (self.value(a), self.value(b));
+                let (ai, bi) = (self.value(stk, a).await, self.value(stk, b).await);
                 put_tag(&mut out, Tag::CRefSet);
                 put_uvarint(&mut out, u64::from(ai));
                 put_uvarint(&mut out, u64::from(bi));
             }
             Comp::Bind(m, x, n) => {
-                let mi = self.comp(m);
-                let ni = self.scoped(&[*x], |e| e.comp(n));
+                let mi = stk.descend(|stk| self.comp(stk, m)).await;
+                let ni = self.scoped(stk, &[*x], n).await;
                 put_tag(&mut out, Tag::CBind);
                 put_uvarint(&mut out, u64::from(mi));
                 put_uvarint(&mut out, u64::from(ni));
             }
             Comp::Lam(xs, b) => {
-                let bi = self.scoped(xs, |e| e.comp(b));
+                let bi = self.scoped(stk, xs, b).await;
                 put_tag(&mut out, Tag::CLam);
                 put_uvarint(&mut out, xs.len() as u64);
                 put_uvarint(&mut out, u64::from(bi));
             }
             Comp::App(f, args) => {
-                let fi = self.comp(f);
-                let idxs = self.values(args);
+                let fi = stk.descend(|stk| self.comp(stk, f)).await;
+                let idxs = self.values(stk, args).await;
                 put_tag(&mut out, Tag::CApp);
                 put_uvarint(&mut out, u64::from(fi));
                 put_indices(&mut out, &idxs);
             }
             Comp::If(v, t, e) => {
-                let vi = self.value(v);
-                let (ti, ei) = (self.comp(t), self.comp(e));
+                let vi = self.value(stk, v).await;
+                let (ti, ei) = (
+                    stk.descend(|stk| self.comp(stk, t)).await,
+                    stk.descend(|stk| self.comp(stk, e)).await,
+                );
                 put_tag(&mut out, Tag::CIf);
                 put_uvarint(&mut out, u64::from(vi));
                 put_uvarint(&mut out, u64::from(ti));
                 put_uvarint(&mut out, u64::from(ei));
             }
             Comp::Prim(op, a, b) => {
-                let (ai, bi) = (self.value(a), self.value(b));
+                let (ai, bi) = (self.value(stk, a).await, self.value(stk, b).await);
                 put_tag(&mut out, Tag::CPrim);
                 put_uvarint(&mut out, to_wire(CORE_OPS, *op));
                 put_uvarint(&mut out, u64::from(ai));
                 put_uvarint(&mut out, u64::from(bi));
             }
             Comp::Call(name, args) => {
-                let idxs = self.values(args);
+                let idxs = self.values(stk, args).await;
                 put_tag(&mut out, Tag::CCall);
                 self.refer(&mut out, *name);
                 put_indices(&mut out, &idxs);
             }
             Comp::Io(op, args) => {
-                let idxs = self.values(args);
+                let idxs = self.values(stk, args).await;
                 put_tag(&mut out, Tag::CIo);
                 put_uvarint(&mut out, to_wire(IO_OPS, *op));
                 put_indices(&mut out, &idxs);
             }
             Comp::FloatBuiltin(op, v) => {
-                let vi = self.value(v);
+                let vi = self.value(stk, v).await;
                 put_tag(&mut out, Tag::CFloat);
                 put_uvarint(&mut out, to_wire(FLOAT_OPS, *op));
                 put_uvarint(&mut out, u64::from(vi));
             }
             Comp::Neg(lane, v) => {
-                let vi = self.value(v);
+                let vi = self.value(stk, v).await;
                 put_tag(&mut out, Tag::CNeg);
                 put_uvarint(&mut out, to_wire(NEG_LANES, *lane));
                 put_uvarint(&mut out, u64::from(vi));
             }
             Comp::UnboxedProject(v, field) => {
-                let vi = self.value(v);
+                let vi = self.value(stk, v).await;
                 put_tag(&mut out, Tag::CUnboxedProject);
                 put_uvarint(&mut out, u64::from(vi));
                 put_str(&mut out, field.as_str());
             }
             Comp::Do(op, args) => {
-                let idxs = self.values(args);
+                let idxs = self.values(stk, args).await;
                 put_tag(&mut out, Tag::CDo);
                 put_str(&mut out, op.as_str());
                 put_indices(&mut out, &idxs);
             }
             Comp::StrBuiltin(b, args) => {
-                let idxs = self.values(args);
+                let idxs = self.values(stk, args).await;
                 put_tag(&mut out, Tag::CStr);
                 put_uvarint(&mut out, to_wire(BUILTINS, *b));
                 put_indices(&mut out, &idxs);
             }
             Comp::Case(v, arms) => {
-                let vi = self.value(v);
-                let arm_idxs: Vec<(&CorePat, u32)> = arms
-                    .iter()
-                    .map(|(p, body)| {
-                        let binders = Self::pat_binders(p);
-                        let bi = self.scoped(&binders, |e| e.comp(body));
-                        (p, bi)
-                    })
-                    .collect();
+                let vi = self.value(stk, v).await;
+                let arm_idxs: Vec<(&CorePat, u32)> = worklist::map(arms, async |(p, body)| {
+                    let binders = Self::pat_binders(p);
+                    let bi = self.scoped(stk, &binders, body).await;
+                    (p, bi)
+                })
+                .await;
                 put_tag(&mut out, Tag::CCase);
                 put_uvarint(&mut out, u64::from(vi));
                 put_uvarint(&mut out, arm_idxs.len() as u64);
@@ -651,23 +658,27 @@ impl<'a> Encoder<'a> {
                 finally_body,
                 ops,
             } => {
-                let bi = self.comp(body);
-                let rbi = return_body.as_ref().map(|rb| {
+                let bi = stk.descend(|stk| self.comp(stk, body)).await;
+                let rbi = if let Some(rb) = return_body {
                     let binders: Vec<Sym> = return_var.iter().copied().collect();
-                    self.scoped(&binders, |e| e.comp(rb))
-                });
+                    Some(self.scoped(stk, &binders, rb).await)
+                } else {
+                    None
+                };
                 // The cleanup clause binds nothing, so it encodes in the
                 // handler's own scope.
-                let fbi = finally_body.as_ref().map(|fb| self.comp(fb));
-                let op_idxs: Vec<(&HandleOp, u32)> = ops
-                    .iter()
-                    .map(|op| {
-                        let mut binders = op.params.clone();
-                        binders.push(op.resume);
-                        let oi = self.scoped(&binders, |e| e.comp(&op.body));
-                        (op, oi)
-                    })
-                    .collect();
+                let fbi = if let Some(fb) = finally_body {
+                    Some(stk.descend(|stk| self.comp(stk, fb)).await)
+                } else {
+                    None
+                };
+                let op_idxs: Vec<(&HandleOp, u32)> = worklist::map(ops.iter(), async |op| {
+                    let mut binders = op.params.clone();
+                    binders.push(op.resume);
+                    let oi = self.scoped(stk, &binders, &op.body).await;
+                    (op, oi)
+                })
+                .await;
                 let tag = if fbi.is_some() {
                     Tag::CHandleFinally
                 } else {
@@ -694,7 +705,7 @@ impl<'a> Encoder<'a> {
                 }
             }
             Comp::Mask(ops, b) => {
-                let bi = self.comp(b);
+                let bi = stk.descend(|stk| self.comp(stk, b)).await;
                 put_tag(&mut out, Tag::CMask);
                 put_uvarint(&mut out, ops.len() as u64);
                 for o in ops {
@@ -703,14 +714,14 @@ impl<'a> Encoder<'a> {
                 put_uvarint(&mut out, u64::from(bi));
             }
             Comp::WithReuse { token, freed, body } => {
-                let fi = self.value(freed);
-                let bi = self.scoped(&[*token], |e| e.comp(body));
+                let fi = self.value(stk, freed).await;
+                let bi = self.scoped(stk, &[*token], body).await;
                 put_tag(&mut out, Tag::CWithReuse);
                 put_uvarint(&mut out, u64::from(fi));
                 put_uvarint(&mut out, u64::from(bi));
             }
             Comp::Reuse(token, v) => {
-                let vi = self.value(v);
+                let vi = self.value(stk, v).await;
                 put_tag(&mut out, Tag::CReuse);
                 self.refer(&mut out, *token);
                 put_uvarint(&mut out, u64::from(vi));
@@ -724,8 +735,8 @@ impl<'a> Encoder<'a> {
         self.push(out)
     }
 
-    fn unary(&mut self, out: &mut Vec<u8>, t: Tag, v: &Value) {
-        let vi = self.value(v);
+    async fn unary(&mut self, stk: &mut Stk, out: &mut Vec<u8>, t: Tag, v: &Value) {
+        let vi = self.value(stk, v).await;
         put_tag(out, t);
         put_uvarint(out, u64::from(vi));
     }
@@ -753,8 +764,9 @@ pub fn encode_def(entry: &AnonEntry<'_>) -> Vec<u8> {
         .group
         .iter()
         .map(|f| {
-            let params = f.params.clone();
-            let root = enc.scoped(&params, |e| e.comp(&f.body));
+            let root = Stack::new()
+                .enter(|stk| enc.scoped(stk, &f.params, &f.body))
+                .finish();
             let meta = entry.meta.get(&f.name).map_or("", String::as_str);
             (f.params.len(), f.dict_arity, meta, root)
         })
@@ -1015,27 +1027,6 @@ fn parse_node(
     Ok(node)
 }
 
-/// How deep a decoded term may nest before the decoder refuses the frame.
-///
-/// The expansion budget bounds how many nodes reconstruction may build, but a
-/// hostile frame can spend a small count on one pathologically deep spine. The
-/// builder's own recursion grows stack segments per node (the same discipline
-/// as the checker and desugar), so the depth this bound protects is what the
-/// guard cannot reach: the reconstructed tree's recursive `Drop`, which runs
-/// on whatever ordinary thread stack the caller holds. The bound is calibrated
-/// so a just-under-budget tree destructs on a 2 MiB stack in a debug build,
-/// and it sits orders of magnitude above the spine depth of realistic stored
-/// bodies (one definition's ANF chain, a statement per link). The encoder
-/// recurses only on compiler-built trees, never on wire input, which is why
-/// the bound guards decoding alone.
-const MAX_DECODE_DEPTH: usize = 2048;
-
-// Red zone / segment size for the builder's per-node recursion, matching the
-// checker and desugar guards.
-const MEBIBYTE: usize = 1024 * 1024;
-const DECODE_MIN_STACK: usize = 4 * MEBIBYTE;
-const DECODE_GROW_STACK: usize = 8 * MEBIBYTE;
-
 // Reconstruction state: the parsed table, the fresh symbols the dependencies and
 // the sole member are called through, the expansion budget that bounds a
 // shared-DAG blow-up, and the depth watermark that bounds one spine.
@@ -1049,15 +1040,14 @@ struct Builder<'a> {
 
 impl Builder<'_> {
     fn spend(&mut self) -> Result<(), CodecError> {
-        self.budget = self.budget.checked_sub(1).ok_or(CodecError::DepthLimit)?;
+        self.budget = self
+            .budget
+            .checked_sub(1)
+            .ok_or(CodecError::ExpansionLimit)?;
         Ok(())
     }
 
-    // Entry accounting for `value`/`comp`: one budget node and one depth level.
-    // `budget` bounds total nodes (a wide DAG), this bounds one spine (a deep
-    // chain); a hostile frame needs both. The matching depth decrement sits on
-    // their success paths only; an error abandons the whole decode, so the
-    // counter need not survive it.
+    // Charge the expanded tree, including every use of a shared node.
     fn descend(&mut self) -> Result<(), CodecError> {
         self.spend()?;
         self.depth += 1;
@@ -1069,13 +1059,9 @@ impl Builder<'_> {
 
     fn binder_count(&self, n: u64) -> Result<usize, CodecError> {
         if n > self.budget as u64 {
-            return Err(CodecError::DepthLimit);
+            return Err(CodecError::ExpansionLimit);
         }
         usize::try_from(n).map_err(|_| CodecError::TooLarge)
-    }
-
-    fn node(&self, i: u32) -> Result<&Node, CodecError> {
-        self.nodes.get(i as usize).ok_or(CodecError::BadReference)
     }
 
     fn resolve(&self, r: &Ref, binders: &[Sym]) -> Result<Sym, CodecError> {
@@ -1101,64 +1087,6 @@ impl Builder<'_> {
                 .ok_or(CodecError::BadReference),
             Ref::Global(name) => Ok(Sym::new(name)),
         }
-    }
-
-    fn value(&mut self, i: u32, binders: &mut Vec<Sym>) -> Result<Value, CodecError> {
-        self.descend()?;
-        // Reconstruction recurses per node, so a deep stored spine (an ANF
-        // chain, a statement per link) is deep recursion; grow stack segments
-        // inside it, same discipline as the checker and desugar.
-        let v = stacker::maybe_grow(DECODE_MIN_STACK, DECODE_GROW_STACK, || {
-            Ok(match self.node(i)?.clone() {
-                Node::Var(r) => Value::Var(self.resolve(&r, binders)?),
-                Node::Int(n) => Value::Int(n),
-                Node::I64(n) => Value::I64(n),
-                Node::U64(n) => Value::U64(n),
-                Node::Float(f) => Value::Float(f),
-                Node::Bool(b) => Value::Bool(b),
-                Node::Unit => Value::Unit,
-                Node::Str(s) => Value::Str(s),
-                Node::Thunk(c) => Value::Thunk(Box::new(self.comp(c, binders)?)),
-                Node::Ctor(n, t, args) => Value::Ctor(
-                    Sym::new(&n),
-                    usize::try_from(t).map_err(|_| CodecError::Malformed)?,
-                    self.values(&args, binders)?,
-                ),
-                Node::Tuple(args) => Value::Tuple(self.values(&args, binders)?),
-                Node::UnboxedTuple(args) => Value::UnboxedTuple(self.values(&args, binders)?),
-                Node::UnboxedRecord(fields) => {
-                    let mut out = Vec::with_capacity(fields.len());
-                    for (name, i) in fields {
-                        out.push((Sym::new(&name), self.value(i, binders)?));
-                    }
-                    Value::UnboxedRecord(out)
-                }
-                _ => return Err(CodecError::Malformed),
-            })
-        })?;
-        self.depth -= 1;
-        Ok(v)
-    }
-
-    fn values(&mut self, idxs: &[u32], binders: &mut Vec<Sym>) -> Result<Vec<Value>, CodecError> {
-        idxs.iter().map(|i| self.value(*i, binders)).collect()
-    }
-
-    // Run `body` with `n` fresh binders pushed, returning both its result and the
-    // fresh symbols so the caller can place them (as lambda params, a let binder,
-    // handler params, ...).
-    fn scoped<R>(
-        &mut self,
-        binders: &mut Vec<Sym>,
-        n: usize,
-        body: impl FnOnce(&mut Self, &mut Vec<Sym>) -> Result<R, CodecError>,
-    ) -> Result<(R, Vec<Sym>), CodecError> {
-        self.budget = self.budget.checked_sub(n).ok_or(CodecError::DepthLimit)?;
-        let fresh: Vec<Sym> = (0..n).map(|_| Sym::fresh()).collect();
-        binders.extend_from_slice(&fresh);
-        let r = body(self, binders);
-        binders.truncate(binders.len() - n);
-        Ok((r?, fresh))
     }
 
     fn build_pat(p: &RawPat) -> (CorePat, Vec<Sym>) {
@@ -1189,138 +1117,6 @@ impl Builder<'_> {
                 (pat, binders)
             }
         }
-    }
-
-    fn comp(&mut self, i: u32, binders: &mut Vec<Sym>) -> Result<Comp, CodecError> {
-        self.descend()?;
-        // See `value`: the same per-node recursion depth applies here.
-        let c = stacker::maybe_grow(DECODE_MIN_STACK, DECODE_GROW_STACK, || {
-            Ok(match self.node(i)?.clone() {
-                Node::Return(v) => Comp::Return(self.value(v, binders)?),
-                Node::Force(v) => Comp::Force(self.value(v, binders)?),
-                Node::Error(v) => Comp::Error(self.value(v, binders)?),
-                Node::Dup(v) => Comp::Dup(self.value(v, binders)?),
-                Node::Drop(v) => Comp::Drop(self.value(v, binders)?),
-                Node::RefNew(v) => Comp::RefNew(self.value(v, binders)?),
-                Node::RefGet(v) => Comp::RefGet(self.value(v, binders)?),
-                Node::RefSet(a, b) => {
-                    Comp::RefSet(self.value(a, binders)?, self.value(b, binders)?)
-                }
-                Node::Bind(m, n) => {
-                    let mc = self.comp(m, binders)?;
-                    let (nc, fresh) = self.scoped(binders, 1, |s, b| s.comp(n, b))?;
-                    Comp::Bind(Box::new(mc), fresh[0], Box::new(nc))
-                }
-                Node::Lam(nparams, body) => {
-                    let nparams = self.binder_count(nparams)?;
-                    let (bc, fresh) = self.scoped(binders, nparams, |s, b| s.comp(body, b))?;
-                    Comp::Lam(fresh, Box::new(bc))
-                }
-                Node::App(f, args) => Comp::App(
-                    Box::new(self.comp(f, binders)?),
-                    self.values(&args, binders)?,
-                ),
-                Node::If(v, t, e) => Comp::If(
-                    self.value(v, binders)?,
-                    Box::new(self.comp(t, binders)?),
-                    Box::new(self.comp(e, binders)?),
-                ),
-                Node::Prim(op, a, b) => {
-                    Comp::Prim(op, self.value(a, binders)?, self.value(b, binders)?)
-                }
-                Node::Call(head, args) => {
-                    Comp::Call(self.resolve(&head, binders)?, self.values(&args, binders)?)
-                }
-                Node::Io(op, args) => Comp::Io(op, self.values(&args, binders)?),
-                Node::FloatOp(op, v) => Comp::FloatBuiltin(op, self.value(v, binders)?),
-                Node::Neg(lane, v) => Comp::Neg(lane, self.value(v, binders)?),
-                Node::UnboxedProject(v, field) => {
-                    Comp::UnboxedProject(self.value(v, binders)?, Sym::new(&field))
-                }
-                Node::Do(op, args) => Comp::Do(Sym::new(&op), self.values(&args, binders)?),
-                Node::StrOp(b, args) => Comp::StrBuiltin(b, self.values(&args, binders)?),
-                Node::Case(scrut, arms) => {
-                    let sv = self.value(scrut, binders)?;
-                    let arms = arms
-                        .iter()
-                        .map(|(rp, body)| {
-                            let (pat, pbinders) = Self::build_pat(rp);
-                            binders.extend_from_slice(&pbinders);
-                            let body = self.comp(*body, binders);
-                            binders.truncate(binders.len() - pbinders.len());
-                            Ok((pat, body?))
-                        })
-                        .collect::<Result<Vec<_>, CodecError>>()?;
-                    Comp::Case(sv, arms)
-                }
-                Node::Handle {
-                    body,
-                    ret_var,
-                    ret_body,
-                    ops,
-                    fin_body,
-                } => {
-                    let bc = self.comp(body, binders)?;
-                    let fc = match fin_body {
-                        Some(idx) => Some(Box::new(self.comp(idx, binders)?)),
-                        None => None,
-                    };
-                    let n_ret = usize::from(ret_var);
-                    let (rb, ret_fresh) = self.scoped(binders, n_ret, |s, b| match ret_body {
-                        Some(idx) => Ok(Some(s.comp(idx, b)?)),
-                        None => Ok(None),
-                    })?;
-                    let handle_ops = ops
-                        .iter()
-                        .map(|(name, nparams, obody)| {
-                            let nbinders_u64 =
-                                nparams.checked_add(1).ok_or(CodecError::Malformed)?;
-                            let nbinders = self.binder_count(nbinders_u64)?;
-                            let nparams =
-                                usize::try_from(*nparams).map_err(|_| CodecError::TooLarge)?;
-                            let (oc, fresh) =
-                                self.scoped(binders, nbinders, |s, b| s.comp(*obody, b))?;
-                            let (params, resume) = fresh.split_at(nparams);
-                            Ok(HandleOp {
-                                name: Sym::new(name),
-                                params: params.to_vec(),
-                                resume: resume[0],
-                                body: oc,
-                            })
-                        })
-                        .collect::<Result<Vec<_>, CodecError>>()?;
-                    Comp::Handle {
-                        body: Box::new(bc),
-                        return_var: ret_fresh.first().copied(),
-                        return_body: rb.map(Box::new),
-                        finally_body: fc,
-                        // A stored handler was validated at commit, but decode still
-                        // enforces uniqueness so a corrupt frame cannot reconstruct a
-                        // handler with duplicate operation clauses.
-                        ops: CheckedHandler::new(handle_ops).map_err(|_| CodecError::Malformed)?,
-                    }
-                }
-                Node::Mask(names, b) => Comp::Mask(
-                    names.iter().map(|n| Sym::new(n)).collect(),
-                    Box::new(self.comp(b, binders)?),
-                ),
-                Node::WithReuse(freed, body) => {
-                    let fv = self.value(freed, binders)?;
-                    let (bc, fresh) = self.scoped(binders, 1, |s, b| s.comp(body, b))?;
-                    Comp::WithReuse {
-                        token: fresh[0],
-                        freed: fv,
-                        body: Box::new(bc),
-                    }
-                }
-                Node::Reuse(token, v) => {
-                    Comp::Reuse(self.resolve(&token, binders)?, self.value(v, binders)?)
-                }
-                _ => return Err(CodecError::Malformed),
-            })
-        })?;
-        self.depth -= 1;
-        Ok(c)
     }
 }
 
@@ -1366,11 +1162,7 @@ pub fn decode_def(bytes: &[u8]) -> Result<Decoded, CodecError> {
         .map(|_| Ok(Digest::parse(r.string()?)?))
         .collect::<Result<Vec<_>, CodecError>>()?;
 
-    let node_count = r.uvarint()?;
-    if node_count > MAX_NODES {
-        return Err(CodecError::TooLarge);
-    }
-    let node_count = usize::try_from(node_count).map_err(|_| CodecError::TooLarge)?;
+    let node_count = r.node_count()?;
     let mut nodes = Vec::with_capacity(node_count.min(1024));
     for i in 0..node_count {
         nodes.push(parse_node(
@@ -1460,6 +1252,7 @@ mod table_tests {
     };
     use crate::core::builtins::{Builtin, FloatOp};
     use crate::driver::WireKind;
+    use crate::stack_gate;
 
     fn def_frame(nodes: impl IntoIterator<Item = Vec<u8>>, root: u32) -> Vec<u8> {
         let nodes: Vec<Vec<u8>> = nodes.into_iter().collect();
@@ -1515,7 +1308,7 @@ mod table_tests {
 
         assert_eq!(
             decode_def(&def_frame([unit_node(), lam], 1)).unwrap_err(),
-            crate::store::CodecError::DepthLimit,
+            crate::store::CodecError::ExpansionLimit,
         );
     }
 
@@ -1544,7 +1337,7 @@ mod table_tests {
                 2
             ))
             .unwrap_err(),
-            crate::store::CodecError::DepthLimit,
+            crate::store::CodecError::ExpansionLimit,
         );
     }
 
@@ -1586,30 +1379,23 @@ mod table_tests {
     // budget alone would admit this frame with millions of levels to spare.
     #[test]
     fn hostile_nesting_depth_is_refused() {
-        assert_eq!(
-            decode_def(&mask_chain_frame(MAX_DECODE_DEPTH + 1)).unwrap_err(),
-            crate::store::CodecError::DepthLimit,
-        );
+        stack_gate::run(|| {
+            for depth in [MAX_DECODE_DEPTH + 1, stack_gate::DEPTH] {
+                assert_eq!(
+                    decode_def(&mask_chain_frame(depth)).unwrap_err(),
+                    crate::store::CodecError::DepthLimit,
+                );
+            }
+        });
     }
 
-    // Calibration for `MAX_DECODE_DEPTH`: a frame just under the budget must
-    // decode (the builder grows stack segments per node) and, with no guard
-    // available to `Drop`, its reconstructed tree must destruct on an ordinary
-    // 2 MiB thread stack in a debug build. If destruction overflows here,
-    // lower the budget; the refusal above is only safe because everything it
-    // admits can also be torn down.
+    // Include teardown at the limit, where the decoded spine is deepest.
     #[test]
     fn nesting_under_the_depth_budget_decodes_on_an_ordinary_stack() {
         let frame = mask_chain_frame(MAX_DECODE_DEPTH - 2);
-        std::thread::Builder::new()
-            .stack_size(2 * 1024 * 1024)
-            .spawn(move || {
-                let decoded = decode_def(&frame).expect("a frame inside the budget decodes");
-                drop(decoded);
-            })
-            .expect("spawn calibration thread")
-            .join()
-            .expect("decode and destruction stay inside an ordinary stack");
+        stack_gate::run(move || {
+            drop(decode_def(&frame).expect("a frame inside the budget decodes"));
+        });
     }
 }
 

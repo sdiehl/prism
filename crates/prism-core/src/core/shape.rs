@@ -204,7 +204,9 @@ fn encode_class(c: &ClassDecl) -> String {
 // Free type variables of a head type, in first-seen order, for alpha-normalizing
 // an instance head. A `Con` name is a type constructor (a leaf), not a variable.
 fn free_vars(t: &Ty) -> Vec<String> {
-    fn go(t: &Ty, acc: &mut Vec<String>) {
+    let mut acc = Vec::new();
+    let mut pending = vec![t];
+    while let Some(t) = pending.pop() {
         match t {
             Ty::Var(x) => {
                 if !acc.contains(x) {
@@ -215,28 +217,32 @@ fn free_vars(t: &Ty) -> Vec<String> {
                 if !acc.contains(head) {
                     acc.push(head.clone());
                 }
-                for a in args {
-                    go(a, acc);
-                }
+                pending.extend(args.iter().rev());
             }
-            Ty::Con(_, args) | Ty::Tuple(args) => {
-                for a in args {
-                    go(a, acc);
-                }
-            }
+            Ty::Con(_, args) | Ty::Tuple(args) => pending.extend(args.iter().rev()),
             Ty::Fun(ps, _, r) => {
-                for p in ps {
-                    go(p, acc);
-                }
-                go(r, acc);
+                pending.push(r);
+                pending.extend(ps.iter().rev());
             }
-            Ty::Forall(_, b) => go(b, acc),
+            Ty::Forall(_, b) => pending.push(b),
             _ => {}
         }
     }
-    let mut acc = Vec::new();
-    go(t, &mut acc);
     acc
+}
+
+// One piece of a type's encoding that is still to be written. A node writes
+// its own tag and schedules its parts in reverse, so the pieces come off the
+// work stack in written order.
+enum Piece<'a> {
+    Ty(&'a Ty),
+    Tys(&'a [Ty]),
+    Row(&'a Row),
+    Tok(&'a str),
+    RowTail(Option<&'a String>),
+    CloseTys,
+    // Leave a quantifier: forget the parameters bound past this length.
+    Unbind(usize),
 }
 
 struct Enc {
@@ -293,19 +299,46 @@ impl Enc {
     }
 
     fn kind(&mut self, k: &Kind) {
-        match k {
-            Kind::Type => self.out.push_str("kt"),
-            Kind::Row => self.out.push_str("kr"),
-            Kind::Nat => self.out.push_str("kn"),
-            Kind::Fun(a, b) => {
-                self.out.push_str("kf");
-                self.kind(a);
-                self.kind(b);
+        let mut pending = vec![k];
+        while let Some(k) = pending.pop() {
+            match k {
+                Kind::Type => self.out.push_str("kt"),
+                Kind::Row => self.out.push_str("kr"),
+                Kind::Nat => self.out.push_str("kn"),
+                Kind::Fun(a, b) => {
+                    self.out.push_str("kf");
+                    pending.push(b);
+                    pending.push(a);
+                }
             }
         }
     }
 
     fn ty(&mut self, t: &Ty) {
+        let mut pending = Vec::new();
+        self.ty_node(t, &mut pending);
+        while let Some(piece) = pending.pop() {
+            match piece {
+                Piece::Ty(t) => self.ty_node(t, &mut pending),
+                Piece::Tys(ts) => {
+                    self.out.push('[');
+                    pending.push(Piece::CloseTys);
+                    pending.extend(ts.iter().rev().map(Piece::Ty));
+                }
+                Piece::Row(r) => self.row(r, &mut pending),
+                Piece::Tok(s) => self.tok(s),
+                Piece::RowTail(Some(v)) => {
+                    self.out.push('|');
+                    self.name_ref(v);
+                }
+                Piece::RowTail(None) => self.out.push('.'),
+                Piece::CloseTys => self.out.push(']'),
+                Piece::Unbind(base) => self.params.truncate(base),
+            }
+        }
+    }
+
+    fn ty_node<'a>(&mut self, t: &'a Ty, pending: &mut Vec<Piece<'a>>) {
         match t {
             Ty::Int => self.out.push_str("<i>"),
             Ty::I64 => self.out.push_str("<j>"),
@@ -322,45 +355,44 @@ impl Enc {
             Ty::App(head, args) => {
                 self.out.push_str("<A>");
                 self.name_ref(head);
-                self.tys(args);
+                pending.push(Piece::Tys(args));
             }
             Ty::Con(name, args) => {
                 self.out.push_str("<C>");
                 self.name_ref(name);
-                self.tys(args);
+                pending.push(Piece::Tys(args));
             }
             Ty::Tuple(args) => {
                 self.out.push_str("<T>");
-                self.tys(args);
+                pending.push(Piece::Tys(args));
             }
             Ty::UnboxedTuple(args) => {
                 self.out.push_str("<UT>");
-                self.tys(args);
+                pending.push(Piece::Tys(args));
             }
             Ty::UnboxedRecord(fs) => {
                 self.out.push_str("<UR>");
-                for (n, t) in fs {
-                    self.tok(n);
-                    self.ty(t);
+                for (n, t) in fs.iter().rev() {
+                    pending.push(Piece::Ty(t));
+                    pending.push(Piece::Tok(n));
                 }
             }
             Ty::Fun(params, row, ret) => {
                 self.out.push_str("<F>");
-                self.tys(params);
-                self.row(row);
-                self.ty(ret);
+                pending.push(Piece::Ty(ret));
+                pending.push(Piece::Row(row));
+                pending.push(Piece::Tys(params));
             }
             // Bound variables are positional; extend the parameter map for the body.
             Ty::Forall(vars, body) => {
                 self.out.push_str("<Q>");
-                let base = self.params.len();
+                pending.push(Piece::Unbind(self.params.len()));
                 self.params.extend(vars.iter().cloned());
-                self.ty(body);
-                self.params.truncate(base);
+                pending.push(Piece::Ty(body));
             }
             Ty::RowLit(row) => {
                 self.out.push_str("<R>");
-                self.row(row);
+                pending.push(Piece::Row(row));
             }
             // Desugar-only; never in a surviving annotation, but encode defensively.
             Ty::State(n) => {
@@ -378,20 +410,12 @@ impl Enc {
                 for f in row.facts() {
                     let _ = write!(self.out, "{f};");
                 }
-                self.ty(inner);
+                pending.push(Piece::Ty(inner));
             }
         }
     }
 
-    fn tys(&mut self, ts: &[Ty]) {
-        self.out.push('[');
-        for t in ts {
-            self.ty(t);
-        }
-        self.out.push(']');
-    }
-
-    fn row(&mut self, r: &Row) {
+    fn row<'a>(&mut self, r: &'a Row, pending: &mut Vec<Piece<'a>>) {
         match r {
             Row::Empty => self.out.push_str("re"),
             // Effect labels form a set: sort by name so order does not matter.
@@ -399,16 +423,10 @@ impl Enc {
                 self.out.push_str("rc");
                 let mut ls: Vec<&EffLabel> = labels.iter().collect();
                 ls.sort_by(|a, b| a.name.cmp(&b.name));
-                for l in ls {
-                    self.tok(&l.name);
-                    self.tys(&l.args);
-                }
-                match tail {
-                    Some(v) => {
-                        self.out.push('|');
-                        self.name_ref(v);
-                    }
-                    None => self.out.push('.'),
+                pending.push(Piece::RowTail(tail.as_ref()));
+                for l in ls.into_iter().rev() {
+                    pending.push(Piece::Tys(&l.args));
+                    pending.push(Piece::Tok(&l.name));
                 }
             }
         }

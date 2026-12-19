@@ -1,3 +1,5 @@
+// Resolution continuations borrow the current worker’s local stack.
+#![allow(clippy::future_not_send)]
 //! Name resolution: canonicalizes references to globally unique symbols.
 //!
 //! A program with no imports is a single module (the user's source plus the
@@ -10,6 +12,7 @@
 //! globally unique symbols. Two modules may export the same short name and
 //! coexist, since references reach the disjoint canonical symbols.
 
+use prism_common::worklist::{Descend, Stack, Stk};
 use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet};
 use std::mem;
@@ -1217,48 +1220,56 @@ impl<'a> Rw<'a> {
     }
 
     fn ty(&mut self, t: &mut Ty) {
-        // Only two shapes carry a name of their own: a constructor head, and the
-        // effect labels of a function type or row literal. A higher-kinded
-        // application `f(a, ..)` has a bound type variable at its head, never a
-        // top-level name, so its head is left alone.
-        match t {
-            Ty::Con(name, _) => *name = self.value(name, Span::empty(0)),
-            Ty::Fun(_, Row::Cons(labels, _), _) | Ty::RowLit(Row::Cons(labels, _)) => {
-                // The label carries the span of its own name, so this is one of
-                // the sites whose position is exact enough to record as an
-                // occurrence.
-                for l in labels {
-                    l.name = self.value_ref(&l.name, l.span);
+        let mut pending = vec![t];
+        while let Some(t) = pending.pop() {
+            // Only two shapes carry a name of their own: a constructor head, and the
+            // effect labels of a function type or row literal. A higher-kinded
+            // application `f(a, ..)` has a bound type variable at its head, never a
+            // top-level name, so its head is left alone.
+            match t {
+                Ty::Con(name, _) => *name = self.value(name, Span::empty(0)),
+                Ty::Fun(_, Row::Cons(labels, _), _) | Ty::RowLit(Row::Cons(labels, _)) => {
+                    // The label carries the span of its own name, so this is one of
+                    // the sites whose position is exact enough to record as an
+                    // occurrence.
+                    for l in labels {
+                        l.name = self.value_ref(&l.name, l.span);
+                    }
                 }
+                _ => {}
             }
-            _ => {}
+            // Structural recursion goes through the one exhaustive statement of
+            // `Ty`'s children, so a type nested under a variant this match does not
+            // mention (a coeffect-annotated domain, an unboxed field) still gets its
+            // constructor names canonicalized.
+            let start = pending.len();
+            t.each_child_mut(&mut |c| pending.push(c));
+            pending[start..].reverse();
         }
-        // Structural recursion goes through the one exhaustive statement of
-        // `Ty`'s children, so a type nested under a variant this match does not
-        // mention (a coeffect-annotated domain, an unboxed field) still gets its
-        // constructor names canonicalized.
-        t.each_child_mut(&mut |c| self.ty(c));
     }
 
     fn expr(&mut self, e: &mut S<Expr>) {
+        Stack::new().enter(|stk| self.expr_step(stk, e)).finish();
+    }
+    async fn expr_step(&mut self, stk: &mut Stk, e: &mut S<Expr>) {
         let span = e.span;
         match &mut e.node {
             // The one site whose span is the identifier and nothing else.
             Expr::Var(n) => *n = self.value_ref(n, span),
             Expr::Bin(_, a, b) | Expr::Pipe(a, b) => {
-                self.expr(a);
-                self.expr(b);
+                stk.descend(|stk| self.expr_step(stk, a)).await;
+                stk.descend(|stk| self.expr_step(stk, b)).await;
             }
             Expr::If(c, t, f) => {
-                self.expr(c);
-                self.expr(t);
-                self.expr(f);
+                stk.descend(|stk| self.expr_step(stk, c)).await;
+                stk.descend(|stk| self.expr_step(stk, t)).await;
+                stk.descend(|stk| self.expr_step(stk, f)).await;
             }
             Expr::Let(x, v, body) => {
-                self.expr(v);
+                stk.descend(|stk| self.expr_step(stk, v)).await;
                 let base = self.locals.len();
                 self.bind_in(x, &mut (span.start..v.span.end));
-                self.expr(body);
+                stk.descend(|stk| self.expr_step(stk, body)).await;
                 self.locals.truncate(base);
             }
             Expr::Lam(params, body) => {
@@ -1269,93 +1280,96 @@ impl<'a> Rw<'a> {
                     }
                 }
                 self.params(params, &mut (span.start..body.span.start));
-                self.expr(body);
+                stk.descend(|stk| self.expr_step(stk, body)).await;
                 self.locals.truncate(base);
             }
             Expr::Call(f, args) => {
-                self.expr(f);
+                stk.descend(|stk| self.expr_step(stk, f)).await;
                 for a in args {
-                    self.expr(a);
+                    stk.descend(|stk| self.expr_step(stk, a)).await;
                 }
             }
             Expr::Match(s, arms) => {
-                self.expr(s);
+                stk.descend(|stk| self.expr_step(stk, s)).await;
                 for arm in arms {
                     let base = self.locals.len();
-                    self.pat(&mut arm.pat);
+                    stk.descend(|stk| self.pat_step(stk, &mut arm.pat)).await;
                     if let Some(g) = &mut arm.guard {
-                        self.expr(g);
+                        stk.descend(|stk| self.expr_step(stk, g)).await;
                     }
-                    self.expr(&mut arm.body);
+                    stk.descend(|stk| self.expr_step(stk, &mut arm.body)).await;
                     self.locals.truncate(base);
                 }
             }
             Expr::List(xs) | Expr::Tuple(xs) | Expr::UnboxedTuple(xs) => {
                 for x in xs {
-                    self.expr(x);
+                    stk.descend(|stk| self.expr_step(stk, x)).await;
                 }
             }
-            Expr::FieldAccess(x, _) | Expr::UnboxedField(x, _) | Expr::Neg(x) => self.expr(x),
+            Expr::FieldAccess(x, _) | Expr::UnboxedField(x, _) | Expr::Neg(x) => {
+                stk.descend(|stk| self.expr_step(stk, x)).await;
+            }
             Expr::UnboxedRecord(fields) => {
                 for (_, v) in fields {
-                    self.expr(v);
+                    stk.descend(|stk| self.expr_step(stk, v)).await;
                 }
             }
             Expr::RecordCreate(name, fields) => {
                 *name = self.value(name, span);
                 for (_, v) in fields {
-                    self.expr(v);
+                    stk.descend(|stk| self.expr_step(stk, v)).await;
                 }
             }
             Expr::RecordUpdate(x, name, fields) => {
-                self.expr(x);
+                stk.descend(|stk| self.expr_step(stk, x)).await;
                 *name = self.value(name, span);
                 for (_, v) in fields {
-                    self.expr(v);
+                    stk.descend(|stk| self.expr_step(stk, v)).await;
                 }
             }
             Expr::RecordUpdatePath(x, paths) => {
-                self.expr(x);
+                stk.descend(|stk| self.expr_step(stk, x)).await;
                 for (steps, op) in paths {
                     for s in steps.iter_mut() {
                         if let Some(e) = s.sub_expr_mut() {
-                            self.expr(e);
+                            stk.descend(|stk| self.expr_step(stk, e)).await;
                         }
                     }
-                    self.expr(op.expr_mut());
+                    stk.descend(|stk| self.expr_step(stk, op.expr_mut())).await;
                 }
             }
             Expr::Handle(body, arms, _) => {
-                self.expr(body);
+                stk.descend(|stk| self.expr_step(stk, body)).await;
                 let mut at = body.span.end..span.end;
                 for arm in arms {
-                    self.handler_arm(arm, span, &mut at);
+                    stk.descend(|stk| self.handler_arm_step(stk, arm, span, &mut at))
+                        .await;
                 }
             }
             Expr::Mask(label, body) => {
                 *label = self.value(label, span);
-                self.expr(body);
+                stk.descend(|stk| self.expr_step(stk, body)).await;
             }
             Expr::Inst(x, tys) => {
-                self.expr(x);
+                stk.descend(|stk| self.expr_step(stk, x)).await;
                 for t in tys {
                     *t = self.value(t, span);
                 }
             }
             Expr::Index(recv, key) => {
-                self.expr(recv);
-                self.expr(key);
+                stk.descend(|stk| self.expr_step(stk, recv)).await;
+                stk.descend(|stk| self.expr_step(stk, key)).await;
             }
             Expr::IndexSet(recv, key, val) => {
-                self.expr(recv);
-                self.expr(key);
-                self.expr(val);
+                stk.descend(|stk| self.expr_step(stk, recv)).await;
+                stk.descend(|stk| self.expr_step(stk, key)).await;
+                stk.descend(|stk| self.expr_step(stk, val)).await;
             }
             Expr::Ann(x, t) => {
-                self.expr(x);
+                stk.descend(|stk| self.expr_step(stk, x)).await;
                 self.ty(t);
             }
-            Expr::Sugar(s) => self.sugar(s, span),
+            Expr::Sugar(s) => stk.descend(|stk| self.sugar_step(stk, s, span)).await,
             // A parse-time marker carries no name to resolve; its operands (the
             // wrapped `e?` expr, interpolation holes) ride in the enclosing
             // `Call` and are resolved there.
@@ -1370,29 +1384,29 @@ impl<'a> Rw<'a> {
         }
     }
 
-    fn sugar(&mut self, s: &mut Sugar<Surface>, span: Span) {
+    async fn sugar_step(&mut self, stk: &mut Stk, s: &mut Sugar<Surface>, span: Span) {
         match s {
             Sugar::Default(a, b)
             | Sugar::Transact(a, b)
             | Sugar::Compose(_, a, b)
             | Sugar::Cons(a, b)
             | Sugar::PathJoin(a, b) => {
-                self.expr(a);
-                self.expr(b);
+                stk.descend(|stk| self.expr_step(stk, a)).await;
+                stk.descend(|stk| self.expr_step(stk, b)).await;
             }
             Sugar::VarDecl(x, v, body) => {
-                self.expr(v);
+                stk.descend(|stk| self.expr_step(stk, v)).await;
                 let base = self.locals.len();
                 self.bind_in(x, &mut (span.start..v.span.end));
-                self.expr(body);
+                stk.descend(|stk| self.expr_step(stk, body)).await;
                 self.locals.truncate(base);
             }
-            Sugar::OptChain(x, _) => self.expr(x),
+            Sugar::OptChain(x, _) => stk.descend(|stk| self.expr_step(stk, x)).await,
             Sugar::ReadPath(b, steps) => {
-                self.expr(b);
+                stk.descend(|stk| self.expr_step(stk, b)).await;
                 for s in steps.iter_mut() {
                     if let Some(e) = s.sub_expr_mut() {
-                        self.expr(e);
+                        stk.descend(|stk| self.expr_step(stk, e)).await;
                     }
                 }
             }
@@ -1402,10 +1416,11 @@ impl<'a> Rw<'a> {
                 // and the scope they handle.
                 let mut at = span.start..body.span.start;
                 self.bind_in(name, &mut at);
-                self.expr(body);
+                stk.descend(|stk| self.expr_step(stk, body)).await;
                 self.locals.truncate(base);
                 for arm in arms {
-                    self.handler_arm(arm, span, &mut at);
+                    stk.descend(|stk| self.handler_arm_step(stk, arm, span, &mut at))
+                        .await;
                 }
             }
             Sugar::Assign(x, v) => {
@@ -1413,21 +1428,21 @@ impl<'a> Rw<'a> {
                 if self.local(x).is_some() {
                     self.value_ref(x, span);
                 }
-                self.expr(v);
+                stk.descend(|stk| self.expr_step(stk, v)).await;
             }
             Sugar::IndexAssign(recv, key, v) => {
-                self.expr(recv);
-                self.expr(key);
-                self.expr(v);
+                stk.descend(|stk| self.expr_step(stk, recv)).await;
+                stk.descend(|stk| self.expr_step(stk, key)).await;
+                stk.descend(|stk| self.expr_step(stk, v)).await;
             }
             Sugar::Throw(name, args) => {
                 *name = self.value(name, span);
                 for a in args {
-                    self.expr(a);
+                    stk.descend(|stk| self.expr_step(stk, a)).await;
                 }
             }
             Sugar::TryCatch(body, arms) => {
-                self.expr(body);
+                stk.descend(|stk| self.expr_step(stk, body)).await;
                 for arm in arms {
                     arm.name = self.value(&arm.name, arm.span);
                     let base = self.locals.len();
@@ -1438,58 +1453,62 @@ impl<'a> Rw<'a> {
                     for x in &arm.binders {
                         self.bind_in(x, &mut at);
                     }
-                    self.expr(&mut arm.body);
+                    stk.descend(|stk| self.expr_step(stk, &mut arm.body)).await;
                     self.locals.truncate(base);
                 }
             }
             Sugar::For(x, iter, quals, body) => {
-                self.expr(iter);
+                stk.descend(|stk| self.expr_step(stk, iter)).await;
                 let base = self.locals.len();
                 self.bind_in(x, &mut (span.start..iter.span.start));
-                self.quals(quals, iter.span.end..body.span.start);
-                self.expr(body);
+                stk.descend(|stk| self.quals_step(stk, quals, iter.span.end..body.span.start))
+                    .await;
+                stk.descend(|stk| self.expr_step(stk, body)).await;
                 self.locals.truncate(base);
             }
             Sugar::Comp(head, x, source, quals) => {
-                self.expr(source);
+                stk.descend(|stk| self.expr_step(stk, source)).await;
                 let base = self.locals.len();
                 self.bind_in(x, &mut (head.span.end..source.span.start));
-                self.quals(quals, source.span.end..span.end);
-                self.expr(head);
+                stk.descend(|stk| self.quals_step(stk, quals, source.span.end..span.end))
+                    .await;
+                stk.descend(|stk| self.expr_step(stk, head)).await;
                 self.locals.truncate(base);
             }
             Sugar::Range(pre, hi) => {
                 for e in pre {
-                    self.expr(e);
+                    stk.descend(|stk| self.expr_step(stk, e)).await;
                 }
-                self.expr(hi);
+                stk.descend(|stk| self.expr_step(stk, hi)).await;
             }
             Sugar::While(cond, body) => {
                 if let Some(c) = cond {
-                    self.expr(c);
+                    stk.descend(|stk| self.expr_step(stk, c)).await;
                 }
-                self.expr(body);
+                stk.descend(|stk| self.expr_step(stk, body)).await;
             }
             // Nothing to resolve. A quotation in particular is spliced into a
             // string literal against the unit's own unresolved text, before this
             // pass runs, so its target name is never canonicalized: what it
             // quotes is what its author wrote.
             Sugar::Break | Sugar::Continue | Sugar::Reflect(..) => {}
-            Sugar::Return(e) | Sugar::Probe(_, e) => self.expr(e),
+            Sugar::Return(e) | Sugar::Probe(_, e) => {
+                stk.descend(|stk| self.expr_step(stk, e)).await;
+            }
         }
     }
 
     // `at` is the text the qualifiers are written in; each binder precedes its
     // own source expression.
-    fn quals(&mut self, quals: &mut [Qualifier], mut at: Range<usize>) {
+    async fn quals_step(&mut self, stk: &mut Stk, quals: &mut [Qualifier], mut at: Range<usize>) {
         for q in quals {
             match q {
                 Qualifier::Guard(g) => {
-                    self.expr(g);
+                    stk.descend(|stk| self.expr_step(stk, g)).await;
                     at.start = at.start.max(g.span.end);
                 }
                 Qualifier::Bind(y, e) => {
-                    self.expr(e);
+                    stk.descend(|stk| self.expr_step(stk, e)).await;
                     self.bind_in(y, &mut (at.start..e.span.start));
                     at.start = at.start.max(e.span.end);
                 }
@@ -1505,12 +1524,18 @@ impl<'a> Rw<'a> {
     // An arm has no span of its own, so `at` is the text from the end of the
     // previous arm (or the handled body) to the end of the handler, and its
     // binders are found between there and the arm's body.
-    fn handler_arm(&mut self, arm: &mut HandlerArm, span: Span, at: &mut Range<usize>) {
+    async fn handler_arm_step(
+        &mut self,
+        stk: &mut Stk,
+        arm: &mut HandlerArm,
+        span: Span,
+        at: &mut Range<usize>,
+    ) {
         let base = self.locals.len();
         match arm {
             HandlerArm::Return(x, body) | HandlerArm::Sugar(SugarArm::Val(x, body)) => {
                 self.bind_in(x, &mut (at.start..body.span.start));
-                self.expr(body);
+                stk.descend(|stk| self.expr_step(stk, body)).await;
                 at.start = at.start.max(body.span.end);
             }
             HandlerArm::Op(name, params, k, body) => {
@@ -1521,7 +1546,7 @@ impl<'a> Rw<'a> {
                     self.bind_in(x, &mut here);
                 }
                 self.bind_in(k, &mut here);
-                self.expr(body);
+                stk.descend(|stk| self.expr_step(stk, body)).await;
                 at.start = at.start.max(body.span.end);
             }
             HandlerArm::Sugar(
@@ -1533,11 +1558,11 @@ impl<'a> Rw<'a> {
                 for x in params.iter() {
                     self.bind_in(x, &mut here);
                 }
-                self.expr(body);
+                stk.descend(|stk| self.expr_step(stk, body)).await;
                 at.start = at.start.max(body.span.end);
             }
             HandlerArm::Finally(body) => {
-                self.expr(body);
+                stk.descend(|stk| self.expr_step(stk, body)).await;
                 at.start = at.start.max(body.span.end);
             }
         }
@@ -1562,11 +1587,12 @@ impl<'a> Rw<'a> {
     }
 
     fn pat_binders(&mut self, p: &S<Pattern>) {
-        if let Pattern::Var(n) = &p.node {
-            let at = self.pat_binder(n, p.span);
-            self.bind(n, at);
+        for p in Pattern::walk(p) {
+            if let Pattern::Var(n) = &p.node {
+                let at = self.pat_binder(n, p.span);
+                self.bind(n, at);
+            }
         }
-        p.node.each_child(&mut |c| self.pat_binders(c));
     }
 
     // A declaration's parameters are written after its name, inside the first
@@ -1651,7 +1677,7 @@ impl<'a> Rw<'a> {
         self.locals.iter().rev().find(|l| l.name == name)
     }
 
-    fn pat(&mut self, p: &mut S<Pattern>) {
+    async fn pat_step(&mut self, stk: &mut Stk, p: &mut S<Pattern>) {
         match &mut p.node {
             Pattern::Var(n) => {
                 let at = self.pat_binder(n, p.span);
@@ -1660,18 +1686,18 @@ impl<'a> Rw<'a> {
             Pattern::Ctor(name, args) => {
                 *name = self.value(name, p.span);
                 for a in args {
-                    self.pat(a);
+                    stk.descend(|stk| self.pat_step(stk, a)).await;
                 }
             }
             Pattern::Record(name, fields, _) => {
                 *name = self.value(name, p.span);
                 for (_, sp) in fields {
-                    self.pat(sp);
+                    stk.descend(|stk| self.pat_step(stk, sp)).await;
                 }
             }
             Pattern::Tuple(items) => {
                 for it in items {
-                    self.pat(it);
+                    stk.descend(|stk| self.pat_step(stk, it)).await;
                 }
             }
             // Constructor names inside every alternative need qualifying. The
@@ -1679,7 +1705,7 @@ impl<'a> Rw<'a> {
             // are duplicates of one set, which the scope walk tolerates.
             Pattern::Or(alts) => {
                 for alt in alts {
-                    self.pat(alt);
+                    stk.descend(|stk| self.pat_step(stk, alt)).await;
                 }
             }
             Pattern::Wild

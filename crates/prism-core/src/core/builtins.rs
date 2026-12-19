@@ -743,10 +743,15 @@ impl Builtin {
             Self::IbufGet => "prism_tbuf_get".into(),
             Self::IbufSet => "prism_tbuf_set".into(),
             Self::IbufBlit => "prism_tbuf_blit".into(),
-            Self::IbufLoad2 => Self::TbufLoad2.sym(),
-            Self::IbufStore2 => Self::TbufStore2.sym(),
-            _ => format!("prism_{}", self.name()),
+            Self::IbufLoad2 => Self::TbufLoad2.prefixed(),
+            Self::IbufStore2 => Self::TbufStore2.prefixed(),
+            _ => self.prefixed(),
         }
+    }
+
+    // The default runtime symbol: the surface name under the runtime prefix.
+    fn prefixed(self) -> String {
+        format!("prism_{}", self.name())
     }
 
     #[must_use]

@@ -327,9 +327,9 @@ Program {
 
 == types ==
 [E5004] Type Error: in `bridged`: effect `KvV1` not declared in annotation
-    ╭─[ <source>:27:31 ]
+    ╭─[ <source>:27:1 ]
     │
  27 │ fn bridged() : Int ! {KvV2} = adapt_backwards(client_v1)
-    │                               ─────────────┬────────────  
-    │                                            ╰────────────── in `bridged`: effect `KvV1` not declared in annotation
+    │ ────────────────────────────┬───────────────────────────  
+    │                             ╰───────────────────────────── in `bridged`: effect `KvV1` not declared in annotation
 ────╯

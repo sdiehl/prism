@@ -5,18 +5,18 @@
 //! [`vars`] (`var` cells), [`handlers`] (arm sugar + named instances),
 //! [`views`] (view patterns), [`defaults`] (named-arg/default filling).
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 use marginalia::Span;
 
-use super::orpat::expand_arms;
+use super::orpat::{expand_arms, pat_vars};
 use super::{call, evar, lam1, sp, wrap_param_pats, Cx};
 use super::{eint, expand_interp};
 use crate::error::{ErrKind, TypeError};
 use crate::names::{self, COMPOSE, RET, UNIT_ARG};
 use crate::syntax::ast::{
-    Arm, BinOp, Core, Expr, HandlerArm, HandlerMode, Marker, Param, PathOp, PathStep, Pattern,
-    Qualifier, Sugar, SugarArm, Surface, Ty, S,
+    BinOp, Core, Expr, HandlerArm, HandlerMode, Marker, Param, Qualifier, Sugar, SugarArm, Surface,
+    Ty, S,
 };
 
 mod contracts;
@@ -28,13 +28,11 @@ mod vars;
 mod views;
 
 pub(in crate::syntax::desugar) use contracts::check_noescape_contracts;
-use defaults::fill_call;
-pub(crate) use escape::referenced_names;
-use handlers::{rw_arms, rw_named, wrap_vals};
-use vars::rw_var_decl;
-use views::{check_views, pat_vars, rw_view_match};
 
-const MEBIBYTE: usize = 1024 * 1024;
+pub(crate) use escape::referenced_names;
+use handlers::wrap_vals;
+
+use views::{check_views, rw_view_match};
 
 // Lambda parameters carry no defaults in source (only top-level `fn`s do), so a
 // surface lambda param maps to a core one unchanged but for the dropped slot.
@@ -105,28 +103,10 @@ fn bind_local<T: Clone>(env: &Vars<T>, name: String, binding: T) -> Vars<T> {
     child
 }
 
-// The scope-directed surface rewrite: walks an expression carrying `env` (the
-// in-scope `var` cells and named handler instances) and rewrites their uses into
-// ordinary effect operations (a `var` read becomes `get(())`, an assign becomes
-// `put(v)`, an instance op becomes its private op call), so later passes see
-// plain effects. Also home to the misuse diagnostics (a bare instance or pattern
-// name as a value, a trailing `with`, assigning a non-var).
-pub(super) fn rw(e: &S<Expr>, env: &Vars, cx: &mut Cx) -> Result<S<Expr<Core>>, TypeError> {
-    // The desugar rewrite recurses per surface node with fat frames, so a long
-    // statement block (which parses into a right-nested `Let` chain) is deep
-    // recursion: ~1000 sequential `let`s overflowed the default stack. Grow
-    // segments on demand, same discipline as the typed-Core builder.
-    stacker::maybe_grow(DESUGAR_MIN_STACK, DESUGAR_GROW_STACK, || {
-        rw_inner(e, env, cx)
-    })
-}
+mod walk;
+pub(super) use walk::rw;
 
-// Red zone / segment size for the desugar recursion, matching the typed-Core
-// builder's constants (`core/typed/build.rs`).
-const DESUGAR_MIN_STACK: usize = 4 * MEBIBYTE;
-const DESUGAR_GROW_STACK: usize = 8 * MEBIBYTE;
-
-fn rw_inner(e: &S<Expr>, env: &Vars, cx: &mut Cx) -> Result<S<Expr<Core>>, TypeError> {
+fn expand(e: &S<Expr>, env: &Vars, cx: &Cx) -> Result<S<Expr<Core>>, TypeError> {
     let span = e.span;
     let node: Expr<Core> = match &e.node {
         Expr::Marker(Marker::With) => {
@@ -165,234 +145,13 @@ fn rw_inner(e: &S<Expr>, env: &Vars, cx: &mut Cx) -> Result<S<Expr<Core>>, TypeE
             }
         },
         Expr::Hole(name) => Expr::Hole(name.clone()),
-        Expr::Let(x, v, b) => {
-            let v2 = rw(v, env, cx)?;
-            let env2 = bind_local(env, x.clone(), Binding::Local);
-            Expr::Let(x.clone(), Box::new(v2), Box::new(rw(b, &env2, cx)?))
-        }
-        Expr::Lam(ps, b) => {
-            let mut env2 = env.clone();
-            for p in ps {
-                env2.insert(p.name.clone(), Binding::Local);
-            }
-            let ps2 = ps.iter().map(core_param).collect();
-            // Cloning the body to wrap it is worth it only when there is a
-            // pattern to wrap it in.
-            let inner = if ps.iter().any(|p| p.pat.is_some()) {
-                rw(&wrap_param_pats(ps, (**b).clone()), &env2, cx)?
-            } else {
-                rw(b, &env2, cx)?
-            };
-            Expr::Lam(ps2, Box::new(inner))
-        }
-        Expr::Match(s, arms) => {
-            // Before expansion, so a view pattern written as one alternative of
-            // an alternation is refused as nested rather than silently promoted
-            // to a top-of-arm view by the split.
-            for a in arms {
-                check_views(&a.pat, true, cx)?;
-            }
-            // Alternation is gone from here on: the checker, the match compiler,
-            // and Core only ever see one pattern per arm.
-            let expanded = expand_arms(arms)?;
-            let arms: &[Arm] = &expanded;
-            if let Some(idx) = arms.iter().position(
-                |a| matches!(&a.pat.node, Pattern::Ctor(n, _) if cx.patterns.contains_key(n)),
-            ) {
-                return rw_view_match(s, arms, idx, span, env, cx);
-            }
-            let s2 = rw(s, env, cx)?;
-            let mut arms2 = Vec::new();
-            for a in arms {
-                let mut env2 = env.clone();
-                let mut bound = BTreeSet::new();
-                pat_vars(&a.pat, &mut bound);
-                for n in &bound {
-                    env2.insert(n.clone(), Binding::Local);
-                }
-                let guard = match &a.guard {
-                    Some(g) => Some(rw(g, &env2, cx)?),
-                    None => None,
-                };
-                arms2.push(Arm {
-                    pat: a.pat.clone(),
-                    guard,
-                    body: rw(&a.body, &env2, cx)?,
-                    alt: a.alt,
-                });
-            }
-            Expr::Match(Box::new(s2), arms2)
-        }
-        Expr::Handle(b, arms, mode) => {
-            let b2 = rw(b, env, cx)?;
-            let (arms2, vals) = rw_arms(arms, env, cx)?;
-            let handled = sp(Expr::Handle(Box::new(b2), arms2, *mode), span);
-            return Ok(wrap_vals(vals, handled, span));
-        }
-        // `a ^ b` is sugar for the `Pow` class method `pow(a, b)`. The head is a
-        // synthesized node, so its dictionary keys on its own `NodeId` and never
-        // aliases a real dispatch site (see `synth_span`). Lowering through the
-        // class keeps int exponentiation bignum-correct (its `Int` instance
-        // multiplies) and float exponentiation a `pow_float` call.
-        Expr::Bin(BinOp::Pow, a, b) => {
-            let head = evar(names::POW_METHOD, synth_span(cx));
-            return rw(
-                &call(head, vec![(**a).clone(), (**b).clone()], span),
-                env,
-                cx,
-            );
-        }
-        Expr::Bin(op, a, b) => Expr::Bin(*op, Box::new(rw(a, env, cx)?), Box::new(rw(b, env, cx)?)),
-        Expr::Neg(a) => Expr::Neg(Box::new(rw(a, env, cx)?)),
-        Expr::If(c, t, f) => Expr::If(
-            Box::new(rw(c, env, cx)?),
-            Box::new(rw(t, env, cx)?),
-            Box::new(rw(f, env, cx)?),
-        ),
-        Expr::Call(f, args) if matches!(&f.node, Expr::Marker(Marker::Interp)) => {
-            return expand_interp(args, span, env, cx);
-        }
-        Expr::Call(f, _) if matches!(&f.node, Expr::Marker(Marker::Try)) => {
-            return Err(ErrKind::TryNotWholeStatement.at(span));
-        }
-        // `f.op(args)` parses as `op(f, args)`; when the receiver is a handler
-        // instance in scope, the call dispatches to its private op instead.
-        Expr::Call(f, args) => {
-            // A pattern in expression position constructs through its `make`.
-            if let Expr::Var(n) = &f.node {
-                if let Some(&(arity, has_make)) = cx.patterns.get(n) {
-                    if !has_make {
-                        return Err(ErrKind::PatternNoMake { name: n.clone() }.at(span));
-                    }
-                    if args.len() != arity {
-                        return Err(ErrKind::PatternArity {
-                            name: n.clone(),
-                            arity,
-                            got: args.len(),
-                        }
-                        .at(span));
-                    }
-                    let args2: Result<Vec<_>, _> = args.iter().map(|a| rw(a, env, cx)).collect();
-                    return Ok(call(evar(&names::pat_make(n), f.span), args2?, span));
-                }
-            }
-            if let (Expr::Var(m), Some(Expr::Var(r))) = (&f.node, args.first().map(|a| &a.node)) {
-                if let Some(Binding::Instance(ops)) = env.get(r) {
-                    let Some(mangled) = ops.get(m) else {
-                        return Err(ErrKind::InstanceNoOp {
-                            instance: r.clone(),
-                            op: m.clone(),
-                        }
-                        .at(span));
-                    };
-                    let rest: Result<Vec<_>, _> =
-                        args[1..].iter().map(|a| rw(a, env, cx)).collect();
-                    return Ok(call(evar(mangled, f.span), rest?, span));
-                }
-            }
-            // A call of a top-level fn (not locally shadowed) may carry named
-            // arguments or omit trailing defaulted ones; fill it to a plain
-            // positional call. Partial applications fall through unchanged.
-            if let Expr::Var(name) = &f.node {
-                if env.get(name).is_none() {
-                    if let Some(sig) = cx.fn_sigs.get(name) {
-                        let named = args
-                            .iter()
-                            .any(|a| matches!(&a.node, Expr::Sugar(Sugar::Assign(..))));
-                        if named || args.len() < sig.len() {
-                            let sig = sig.clone();
-                            return fill_call(name, &sig, args, f.span, span, env, cx);
-                        }
-                    }
-                }
-            }
-            let f2 = rw(f, env, cx)?;
-            let args2: Result<Vec<_>, _> = args.iter().map(|a| rw(a, env, cx)).collect();
-            Expr::Call(Box::new(f2), args2?)
-        }
-        Expr::Pipe(a, b) => Expr::Pipe(Box::new(rw(a, env, cx)?), Box::new(rw(b, env, cx)?)),
-        Expr::List(es) => {
-            let es2: Result<Vec<_>, _> = es.iter().map(|a| rw(a, env, cx)).collect();
-            Expr::List(es2?)
-        }
-        Expr::Tuple(es) => {
-            let es2: Result<Vec<_>, _> = es.iter().map(|a| rw(a, env, cx)).collect();
-            Expr::Tuple(es2?)
-        }
-        Expr::FieldAccess(b, f) => Expr::FieldAccess(Box::new(rw(b, env, cx)?), f.clone()),
-        Expr::UnboxedField(b, f) => Expr::UnboxedField(Box::new(rw(b, env, cx)?), f.clone()),
-        Expr::UnboxedTuple(es) => {
-            let es2: Result<Vec<_>, _> = es.iter().map(|a| rw(a, env, cx)).collect();
-            Expr::UnboxedTuple(es2?)
-        }
-        Expr::UnboxedRecord(fs) => {
-            let fs2: Result<Vec<_>, _> = fs
-                .iter()
-                .map(|(f, v)| rw(v, env, cx).map(|v2| (f.clone(), v2)))
-                .collect();
-            Expr::UnboxedRecord(fs2?)
-        }
-        Expr::RecordCreate(n, fs) => {
-            let fs2: Result<Vec<_>, _> = fs
-                .iter()
-                .map(|(f, v)| rw(v, env, cx).map(|v2| (f.clone(), v2)))
-                .collect();
-            Expr::RecordCreate(n.clone(), fs2?)
-        }
-        Expr::RecordUpdate(b, n, fs) => {
-            let b2 = rw(b, env, cx)?;
-            let fs2: Result<Vec<_>, _> = fs
-                .iter()
-                .map(|(f, v)| rw(v, env, cx).map(|v2| (f.clone(), v2)))
-                .collect();
-            Expr::RecordUpdate(Box::new(b2), n.clone(), fs2?)
-        }
-        Expr::RecordUpdatePath(b, ups) => {
-            // An `each`/`?Ctor` step lowers to `fmap`/`match` here, before tc;
-            // what remains is a `Field`-only path the checker and elaborator
-            // rebuild directly.
-            if paths::has_optic(ups) {
-                return paths::lower_optics(b, ups, env, cx, span);
-            }
-            let b2 = rw(b, env, cx)?;
-            let ups2: Result<Vec<_>, _> = ups
-                .iter()
-                .map(|(p, op)| {
-                    let op2 = match op {
-                        PathOp::Set(v) => PathOp::Set(rw(v, env, cx)?),
-                        PathOp::Modify(v) => PathOp::Modify(rw(v, env, cx)?),
-                    };
-                    // `has_optic` was false, so every step is a `Field`.
-                    let p2 = p
-                        .iter()
-                        .map(|s| match s {
-                            PathStep::Field(f) => PathStep::Field(f.clone()),
-                            _ => unreachable!("optic step in a non-optic path"),
-                        })
-                        .collect();
-                    Ok((p2, op2))
-                })
-                .collect();
-            Expr::RecordUpdatePath(Box::new(b2), ups2?)
-        }
-        Expr::Inst(f, ns) => Expr::Inst(Box::new(rw(f, env, cx)?), ns.clone()),
-        Expr::Index(recv, key) => {
-            Expr::Index(Box::new(rw(recv, env, cx)?), Box::new(rw(key, env, cx)?))
-        }
-        Expr::IndexSet(recv, key, val) => Expr::IndexSet(
-            Box::new(rw(recv, env, cx)?),
-            Box::new(rw(key, env, cx)?),
-            Box::new(rw(val, env, cx)?),
-        ),
-        Expr::Ann(a, t) => Expr::Ann(Box::new(rw(a, env, cx)?), t.clone()),
-        Expr::Mask(eff, b) => Expr::Mask(eff.clone(), Box::new(rw(b, env, cx)?)),
-        Expr::Sugar(s) => return rw_sugar(s, span, env, cx),
         Expr::Int(i) => Expr::Int(i.clone()),
         Expr::Float(x) => Expr::Float(*x),
         Expr::Char(c) => Expr::Char(*c),
         Expr::Bool(b) => Expr::Bool(*b),
         Expr::Unit => Expr::Unit,
         Expr::Str(s) => Expr::Str(s.clone()),
+        _ => unreachable!("structural node reached surface expansion"),
     };
     Ok(sp(node, span))
 }
@@ -403,66 +162,48 @@ fn rw_inner(e: &S<Expr>, env: &Vars, cx: &mut Cx) -> Result<S<Expr<Core>>, TypeE
 // `recv[key] := value` rebinds the root variable as `root := index_set(..)`,
 // nesting one `IndexSet` per level for `grid[i][j] := v`. The base must be a
 // variable; returns the equivalent `Sugar::Assign` surface expr to rewrite.
-fn index_to_var_set(
-    recv: &S<Expr>,
-    key: &S<Expr>,
-    value: S<Expr>,
+fn index_to_var_set<'a>(
+    mut recv: &'a S<Expr>,
+    mut key: &'a S<Expr>,
+    mut value: S<Expr>,
     span: Span,
 ) -> Result<S<Expr>, TypeError> {
-    let set = sp(
-        Expr::IndexSet(
-            Box::new(recv.clone()),
-            Box::new(key.clone()),
-            Box::new(value),
-        ),
-        span,
-    );
-    match &recv.node {
-        Expr::Var(name) => Ok(sp(
-            Expr::Sugar(Sugar::Assign(name.clone(), Box::new(set))),
+    loop {
+        let set = sp(
+            Expr::IndexSet(
+                Box::new(recv.clone()),
+                Box::new(key.clone()),
+                Box::new(value),
+            ),
             span,
-        )),
-        Expr::Index(inner_recv, inner_key) => index_to_var_set(inner_recv, inner_key, set, span),
-        _ => Err(ErrKind::IndexAssignBaseNotVar.at(recv.span)),
+        );
+        match &recv.node {
+            Expr::Var(name) => {
+                return Ok(sp(
+                    Expr::Sugar(Sugar::Assign(name.clone(), Box::new(set))),
+                    span,
+                ));
+            }
+            Expr::Index(inner_recv, inner_key) => {
+                (recv, key, value) = (inner_recv, inner_key, set);
+            }
+            _ => return Err(ErrKind::IndexAssignBaseNotVar.at(recv.span)),
+        }
     }
 }
 
-fn rw_sugar(
-    s: &Sugar<Surface>,
-    span: Span,
-    env: &Vars,
-    cx: &mut Cx,
-) -> Result<S<Expr<Core>>, TypeError> {
+fn rw_sugar(s: &Sugar<Surface>, span: Span, env: &Vars, cx: &mut Cx) -> Result<S<Expr>, TypeError> {
     match s {
-        Sugar::NamedHandle(f, body, arms) => rw_named(f, body, arms, span, env, cx),
-        Sugar::ReadPath(base, steps) => paths::read_path(base, steps, env, cx, span),
-        Sugar::VarDecl(x, init, rest) => rw_var_decl(x, init, rest, span, env, cx),
-        Sugar::Assign(x, v) => {
-            let v2 = rw(v, env, cx)?;
-            match env.get(x) {
-                // Zero-width callee: the put call alone carries the
-                // assignment's span (its `Unit` is the honest hover).
-                Some(Binding::Var(ops)) => Ok(call(
-                    evar(&ops.put, Span::empty(span.start)),
-                    vec![v2],
-                    span,
-                )),
-                _ => Err(ErrKind::CannotAssign { name: x.clone() }.at(span)),
-            }
+        Sugar::NamedHandle(..) | Sugar::VarDecl(..) | Sugar::Assign(..) | Sugar::Throw(..) => {
+            unreachable!("handled in the scope walker")
         }
+        Sugar::ReadPath(base, steps) => paths::read_path(base, steps, cx, span),
         // `recv[key] := value` rebinds the root `var`; recover the equivalent
         // `root := index_set(..)` surface form and rewrite that, so var-read
         // rewriting and the `put` emission go through the `Assign` path above.
         Sugar::IndexAssign(recv, key, value) => {
             let assign = index_to_var_set(recv, key, (**value).clone(), span)?;
-            rw(&assign, env, cx)
-        }
-        Sugar::Throw(name, args) => {
-            if !cx.errors.contains(name) {
-                return Err(ErrKind::NotDeclaredError { name: name.clone() }.at(span));
-            }
-            let args2: Result<Vec<_>, _> = args.iter().map(|a| rw(a, env, cx)).collect();
-            Ok(call(evar(&names::throw_op(name), span), args2?, span))
+            Ok(assign)
         }
         // One nested handle per catch arm, first arm innermost. Each level is
         // a `never` clause for that error's throw op plus an identity
@@ -497,7 +238,7 @@ fn rw_sugar(
                     a.span,
                 );
             }
-            rw(&acc, env, cx)
+            Ok(acc)
         }
         // `for x in s, <quals> do body`: install a consumer handler over the
         // producer, run the qualifier-folded body per element via a tail-
@@ -528,7 +269,7 @@ fn rw_sugar(
                 && !env.contains_key(names::SRANGE)
             {
                 if let Some(range) = counted_loop(x, s, body, span, cx) {
-                    return rw(&range, env, cx);
+                    return Ok(range);
                 }
             }
             let inner = fold_quals(quals, (**body).clone(), span, cx);
@@ -543,28 +284,20 @@ fn rw_sugar(
                 span,
             );
             let full = wrap_if(has_break, names::BREAK_OP, consumer, span);
-            rw(&full, env, cx)
+            Ok(full)
         }
-        Sugar::While(cond, body) => rw_while(cond.as_deref(), body, span, env, cx),
+        Sugar::While(cond, body) => Ok(rw_while(cond.as_deref(), body, span, cx)),
         // `break` / `continue`: non-resumable performs of the internal loop-control
         // effects, caught by the handlers `rw_while` installs around the loop.
-        Sugar::Break => rw(
-            &call(evar(names::BREAK_OP, span), Vec::new(), span),
-            env,
-            cx,
-        ),
-        Sugar::Continue => rw(
-            &call(evar(names::CONTINUE_OP, span), Vec::new(), span),
-            env,
-            cx,
-        ),
+        Sugar::Break => Ok(call(evar(names::BREAK_OP, span), Vec::new(), span)),
+        Sugar::Continue => Ok(call(evar(names::CONTINUE_OP, span), Vec::new(), span)),
         // `return e`: perform the internal `Return` op carrying `e`, caught by the
         // handler `wrap_return` installs around the enclosing function body.
-        Sugar::Return(e) => rw(
-            &call(evar(names::RETURN_OP, span), vec![(**e).clone()], span),
-            env,
-            cx,
-        ),
+        Sugar::Return(e) => Ok(call(
+            evar(names::RETURN_OP, span),
+            vec![(**e).clone()],
+            span,
+        )),
         // `[ head for x in s ]` with no qualifiers is exactly a mapped stream, so
         // lower it to `scollect(smap(s, \x -> head))`: the head map is a stream
         // combinator that fuses with the collecting fold. The general form below
@@ -579,11 +312,7 @@ fn rw_sugar(
             let anchor = Span::empty(span.start);
             let f = lam1(x, (**head).clone(), Span::empty(head.span.start));
             let mapped = call(evar(names::SMAP_FN, anchor), vec![(**s).clone(), f], anchor);
-            rw(
-                &call(evar(names::SCOLLECT_FN, anchor), vec![mapped], span),
-                env,
-                cx,
-            )
+            Ok(call(evar(names::SCOLLECT_FN, anchor), vec![mapped], span))
         }
         // `[ head for x in s, <quals> ]`: re-emit the head from a thunk-stream
         // and collect the emits into a list with `scollect`. The guards and binds
@@ -604,21 +333,16 @@ fn rw_sugar(
                 span,
             );
             let thunk = lam1(UNIT_ARG, body, span);
-            rw(
-                &call(evar(names::SCOLLECT_FN, span), vec![thunk], span),
-                env,
-                cx,
-            )
+            Ok(call(evar(names::SCOLLECT_FN, span), vec![thunk], span))
         }
         // `a ?? b`: a `Fail`-discarding handler over `a` that returns `b` on
         // failure; a `Fail` raised by `b` itself escapes to the outer context.
         Sugar::Default(a, b) => {
             let arms = final_handler(names::FAIL_OP.into(), Vec::new(), (**b).clone(), span);
-            rw(
-                &sp(Expr::Handle(a.clone(), arms, HandlerMode::Exhaustive), span),
-                env,
-                cx,
-            )
+            Ok(sp(
+                Expr::Handle(a.clone(), arms, HandlerMode::Exhaustive),
+                span,
+            ))
         }
         // `transact body else fallback`: snapshot every live `var` with its get
         // op, run body in a `Fail`-discarding handler, and on failure restore
@@ -659,7 +383,7 @@ fn rw_sugar(
                     span,
                 );
             }
-            rw(&handled, env, cx)
+            Ok(handled)
         }
         // A quotation is spliced into a string literal against its own unit's
         // text, before name resolution. One reaching here means the unit was
@@ -682,7 +406,7 @@ fn rw_sugar(
                 ),
                 span,
             );
-            rw(&branch, env, cx)
+            Ok(branch)
         }
         // `a?.b` is `force(a).b`: a `None` makes `force` raise `Fail`, so the
         // access is failable and chains short-circuit to the nearest handler.
@@ -692,23 +416,10 @@ fn rw_sugar(
             let anchor = Span::empty(span.start);
             let forced = call(evar(names::FORCE_FN, anchor), vec![(**a).clone()], anchor);
             let access = sp(Expr::FieldAccess(Box::new(forced), field.clone()), span);
-            rw(&access, env, cx)
+            Ok(access)
         }
-        // `x :: xs` is the constructor call `Cons(x, xs)`. Zero-width callee: the
-        // call alone carries the operator's span, so it hovers as the list type.
-        Sugar::Cons(h, t) => {
-            let ctor = evar(names::CONS, Span::empty(span.start));
-            rw(
-                &call(ctor, vec![(**h).clone(), (**t).clone()], span),
-                env,
-                cx,
-            )
-        }
-        // `a </> b` is the `PathJoin` method call `path_append(a, b)`, with the
-        // same zero-width callee as `::`.
-        Sugar::PathJoin(a, b) => {
-            let f = evar(names::PATH_APPEND_METHOD, Span::empty(span.start));
-            rw(&call(f, vec![(**a).clone(), (**b).clone()], span), env, cx)
+        Sugar::Cons(..) | Sugar::PathJoin(..) => {
+            unreachable!("binary operators scheduled as calls")
         }
         // `[a..z]` / `[a, b..z]`: the prefix sets the start, and its first two
         // (when present) the step; the rest of the prefix is redundant.
@@ -721,7 +432,7 @@ fn rw_sugar(
             args.push((**hi).clone());
             // Zero-width callee: the enum call alone carries the range's span,
             // so `[a..z]` hovers as its list type.
-            rw(&call(evar(f, Span::empty(span.start)), args, span), env, cx)
+            Ok(call(evar(f, Span::empty(span.start)), args, span))
         }
         // `f >> g` lowers to `\x -> g(f(x))`, `f << g` to `\x -> f(g(x))`. The
         // bound name is unforgeable, so the synthesized lambda cannot capture.
@@ -740,7 +451,7 @@ fn rw_sugar(
                 pat: None,
                 default: None,
             };
-            rw(&sp(Expr::Lam(vec![param], Box::new(body)), span), env, cx)
+            Ok(sp(Expr::Lam(vec![param], Box::new(body)), span))
         }
     }
 }
@@ -768,11 +479,15 @@ fn counted_loop(
     cx: &mut Cx,
 ) -> Option<S<Expr>> {
     fn plain(e: &S<Expr>) -> bool {
-        match &e.node {
-            Expr::Int(_) | Expr::Var(_) => true,
-            Expr::Bin(BinOp::Add | BinOp::Sub, a, b) => plain(a) && plain(b),
-            _ => false,
+        let mut work = vec![e];
+        while let Some(node) = work.pop() {
+            match &node.node {
+                Expr::Int(_) | Expr::Var(_) => {}
+                Expr::Bin(BinOp::Add | BinOp::Sub, a, b) => work.extend([a.as_ref(), b.as_ref()]),
+                _ => return false,
+            }
         }
+        true
     }
     let Expr::Call(f, args) = &seq.node else {
         return None;
@@ -823,13 +538,7 @@ fn counted_loop(
 // `while_loop` is unconstrained and effect-polymorphic, a break/continue-free loop
 // adds no effect of its own (pay-as-you-go). The call head is a synthesized node,
 // keyed for dispatch by its own `NodeId`, so it never aliases a real dispatch site.
-fn rw_while(
-    cond: Option<&S<Expr>>,
-    body: &S<Expr>,
-    span: Span,
-    env: &Vars,
-    cx: &mut Cx,
-) -> Result<S<Expr<Core>>, TypeError> {
+fn rw_while(cond: Option<&S<Expr>>, body: &S<Expr>, span: Span, cx: &mut Cx) -> S<Expr> {
     // Pay-as-you-go: a loop adds a control handler only for the keyword it uses.
     // `continue` ends the current iteration, so its handler wraps each body run;
     // `break` exits the loop, so its handler wraps the whole driver call. `break`
@@ -854,8 +563,7 @@ fn rw_while(
         let head = evar(names::REPEAT_WHILE, synth_span(cx));
         call(head, vec![cond_thunk, body_thunk], span)
     };
-    let full = wrap_if(has_break, names::BREAK_OP, driver, span);
-    rw(&full, env, cx)
+    wrap_if(has_break, names::BREAK_OP, driver, span)
 }
 
 // A `never` handler that catches one loop-control op and yields `()`: as a
@@ -929,225 +637,32 @@ fn loop_ctl_used(e: &S<Expr>) -> (bool, bool) {
 // stops at a nested lambda (a new function) but enters loops. Everything else (the
 // other sugar, `if`, `match`, handler arms) is always entered, matching the
 // dynamic scope of the handler the desugar installs.
-struct CtlScan {
-    descend_loops: bool,
-    descend_lambdas: bool,
-    found: (bool, bool, bool),
-}
+struct CtlScan;
 
 impl CtlScan {
     fn scan(e: &S<Expr>, descend_loops: bool, descend_lambdas: bool) -> (bool, bool, bool) {
-        let mut s = Self {
-            descend_loops,
-            descend_lambdas,
-            found: (false, false, false),
-        };
-        s.go(e);
-        s.found
+        let mut found = (false, false, false);
+        let mut work = vec![e];
+        while let Some(node) = work.pop() {
+            match &node.node {
+                Expr::Lam(..) if !descend_lambdas => continue,
+                Expr::Sugar(Sugar::While(..) | Sugar::For(..) | Sugar::Comp(..))
+                    if !descend_loops =>
+                {
+                    continue
+                }
+                Expr::Sugar(Sugar::Break) => found.0 = true,
+                Expr::Sugar(Sugar::Continue) => found.1 = true,
+                Expr::Sugar(Sugar::Return(_)) => found.2 = true,
+                _ => {}
+            }
+            node.node.each_child(&mut |child| work.push(child));
+        }
+        found
     }
 
     fn returns(e: &S<Expr>) -> bool {
         Self::scan(e, true, false).2
-    }
-
-    fn arm(&mut self, a: &HandlerArm) {
-        match a {
-            HandlerArm::Return(_, b)
-            | HandlerArm::Op(_, _, _, b)
-            | HandlerArm::Finally(b)
-            | HandlerArm::Sugar(
-                SugarArm::Once(_, _, b) | SugarArm::Never(_, _, b) | SugarArm::Val(_, b),
-            ) => self.go(b),
-        }
-    }
-
-    fn quals(&mut self, quals: &[Qualifier]) {
-        for q in quals {
-            match q {
-                Qualifier::Guard(g) => self.go(g),
-                Qualifier::Bind(_, e) => self.go(e),
-            }
-        }
-    }
-
-    fn sugar(&mut self, s: &Sugar<Surface>) {
-        match s {
-            Sugar::Break => self.found.0 = true,
-            Sugar::Continue => self.found.1 = true,
-            Sugar::Return(e) => {
-                self.found.2 = true;
-                self.go(e);
-            }
-            // A probe body is transparent to control flow: a `break`/`continue`/
-            // `return` inside it belongs to the enclosing loop or function, so
-            // scan through it to install those handlers.
-            Sugar::Probe(_, body) => self.go(body),
-            Sugar::While(c, b) if self.descend_loops => {
-                if let Some(c) = c {
-                    self.go(c);
-                }
-                self.go(b);
-            }
-            Sugar::For(_, s, quals, b) if self.descend_loops => {
-                self.go(s);
-                self.quals(quals);
-                self.go(b);
-            }
-            Sugar::Comp(h, _, s, quals) if self.descend_loops => {
-                self.go(h);
-                self.go(s);
-                self.quals(quals);
-            }
-            // A nested loop/comprehension captures its own break/continue, and a
-            // quotation is a string literal by now: neither roots a handler.
-            Sugar::While(..) | Sugar::For(..) | Sugar::Comp(..) | Sugar::Reflect(..) => {}
-            Sugar::VarDecl(_, v, b) => {
-                self.go(v);
-                self.go(b);
-            }
-            Sugar::Assign(_, v) | Sugar::OptChain(v, _) => self.go(v),
-            Sugar::IndexAssign(recv, key, v) => {
-                self.go(recv);
-                self.go(key);
-                self.go(v);
-            }
-            Sugar::NamedHandle(_, b, arms) => {
-                self.go(b);
-                for a in arms {
-                    self.arm(a);
-                }
-            }
-            Sugar::Throw(_, args) => {
-                for a in args {
-                    self.go(a);
-                }
-            }
-            Sugar::TryCatch(b, arms) => {
-                self.go(b);
-                for a in arms {
-                    self.go(&a.body);
-                }
-            }
-            Sugar::Default(a, b)
-            | Sugar::Transact(a, b)
-            | Sugar::Compose(_, a, b)
-            | Sugar::Cons(a, b)
-            | Sugar::PathJoin(a, b) => {
-                self.go(a);
-                self.go(b);
-            }
-            Sugar::Range(pre, hi) => {
-                for x in pre {
-                    self.go(x);
-                }
-                self.go(hi);
-            }
-            Sugar::ReadPath(b, steps) => {
-                self.go(b);
-                for s in steps {
-                    if let Some(e) = s.sub_expr() {
-                        self.go(e);
-                    }
-                }
-            }
-        }
-    }
-
-    fn go(&mut self, e: &S<Expr>) {
-        match &e.node {
-            Expr::Sugar(s) => self.sugar(s),
-            Expr::Bin(_, a, b) | Expr::Pipe(a, b) => {
-                self.go(a);
-                self.go(b);
-            }
-            Expr::If(c, t, f) => {
-                self.go(c);
-                self.go(t);
-                self.go(f);
-            }
-            Expr::Let(_, v, b) => {
-                self.go(v);
-                self.go(b);
-            }
-            Expr::Lam(_, b) if self.descend_lambdas => self.go(b),
-            Expr::Call(f, args) => {
-                self.go(f);
-                for a in args {
-                    self.go(a);
-                }
-            }
-            Expr::Match(s, arms) => {
-                self.go(s);
-                for a in arms {
-                    if let Some(g) = &a.guard {
-                        self.go(g);
-                    }
-                    self.go(&a.body);
-                }
-            }
-            Expr::List(es) | Expr::Tuple(es) | Expr::UnboxedTuple(es) => {
-                for x in es {
-                    self.go(x);
-                }
-            }
-            Expr::FieldAccess(b, _)
-            | Expr::UnboxedField(b, _)
-            | Expr::Inst(b, _)
-            | Expr::Ann(b, _)
-            | Expr::Mask(_, b)
-            | Expr::Neg(b) => {
-                self.go(b);
-            }
-            Expr::Index(recv, key) => {
-                self.go(recv);
-                self.go(key);
-            }
-            Expr::IndexSet(recv, key, val) => {
-                self.go(recv);
-                self.go(key);
-                self.go(val);
-            }
-            Expr::RecordCreate(_, fs) | Expr::UnboxedRecord(fs) => {
-                for (_, v) in fs {
-                    self.go(v);
-                }
-            }
-            Expr::RecordUpdate(b, _, fs) => {
-                self.go(b);
-                for (_, v) in fs {
-                    self.go(v);
-                }
-            }
-            Expr::RecordUpdatePath(b, ups) => {
-                self.go(b);
-                for (steps, op) in ups {
-                    for s in steps {
-                        if let Some(e) = s.sub_expr() {
-                            self.go(e);
-                        }
-                    }
-                    self.go(op.expr());
-                }
-            }
-            Expr::Handle(b, arms, _) => {
-                self.go(b);
-                for a in arms {
-                    self.arm(a);
-                }
-            }
-            // A lambda whose body is not descended into (return stops at a nested
-            // function), the leaves, and markers carry no control keyword.
-            Expr::Lam(..)
-            | Expr::Int(_)
-            | Expr::Float(_)
-            | Expr::Char(_)
-            | Expr::Bool(_)
-            | Expr::Unit
-            | Expr::Str(_)
-            | Expr::Var(_)
-            | Expr::Hole(_)
-            | Expr::Marker(_) => {}
-        }
     }
 }
 

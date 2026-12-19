@@ -5,8 +5,10 @@
 //! to the legacy pass: partial witness substitution, term-variable substitution,
 //! free-variable collection, and deterministic binder freshening.
 
+use prism_common::worklist::Stk;
 use std::collections::{BTreeMap, BTreeSet};
 
+use imbl::OrdMap;
 use prism_common::sym::Sym;
 use prism_syntax::names;
 
@@ -68,7 +70,7 @@ struct TypeSubstitution<'a> {
 impl Rewrite for TypeSubstitution<'_> {
     type Ctx = ();
 
-    fn comp(&mut self, comp: &TypedComp, cx: &Self::Ctx) -> TypedComp {
+    async fn comp_step(&mut self, stk: &mut Stk, comp: &TypedComp, cx: &Self::Ctx) -> TypedComp {
         // A lambda that re-quantifies a name the substitution names binds it
         // afresh: the type-level substitution stops at that binder, and so
         // must the witnesses in the lambda's parameters and body.
@@ -97,12 +99,12 @@ impl Rewrite for TypeSubstitution<'_> {
                     self.comp_sig(&comp.sig, cx),
                     TypedCompKind::Lam(
                         params.iter().map(|p| inner.binder(p, cx)).collect(),
-                        Box::new(inner.comp(body, cx)),
+                        inner.boxed_comp_child(stk, body, cx).await,
                     ),
                 );
             }
         }
-        self.descend_comp(comp, cx)
+        self.descend_comp_step(stk, comp, cx).await
     }
 
     fn core_type(&mut self, ty: &CoreType, _cx: &Self::Ctx) -> CoreType {
@@ -153,7 +155,7 @@ pub(crate) fn substitute_terms(
     counter: &mut u32,
     prefix: &'static str,
 ) -> TypedComp {
-    TermSubstitution { counter, prefix }.comp(
+    TermSubstitution { counter, prefix }.rewrite_comp_from_hooks(
         comp,
         &TermContext {
             values: substitution.clone(),
@@ -201,13 +203,11 @@ impl Rewrite for TermSubstitution<'_> {
         cx.renames.get(&name).copied().unwrap_or(name)
     }
 
-    fn value(&mut self, value: &TypedValue, cx: &Self::Ctx) -> TypedValue {
-        if let TypedValueKind::Var { name, .. } = &value.kind {
-            if let Some(replacement) = cx.values.get(name) {
-                return replacement.clone();
-            }
-        }
-        self.descend_value(value, cx)
+    fn replace_value(&mut self, value: &TypedValue, cx: &Self::Ctx) -> Option<TypedValue> {
+        let TypedValueKind::Var { name, .. } = &value.kind else {
+            return None;
+        };
+        cx.values.get(name).cloned()
     }
 }
 
@@ -229,7 +229,8 @@ pub(crate) fn freshen_with(
     counter: &mut u32,
     prefix: &'static str,
 ) -> TypedComp {
-    Freshen { counter, prefix }.comp(comp, renames)
+    let seed = renames.iter().map(|(&from, &to)| (from, to)).collect();
+    Freshen { counter, prefix }.rewrite_comp_from_hooks(comp, &seed)
 }
 
 pub(crate) fn next_fresh(counter: &mut u32, prefix: &'static str) -> Sym {
@@ -244,7 +245,7 @@ struct Freshen<'a> {
 }
 
 impl Rewrite for Freshen<'_> {
-    type Ctx = BTreeMap<Sym, Sym>;
+    type Ctx = OrdMap<Sym, Sym>;
 
     fn scope_context<'a>(
         &mut self,
@@ -265,7 +266,7 @@ impl Rewrite for Freshen<'_> {
 
 #[cfg(test)]
 mod tests {
-    use std::{collections::BTreeMap, iter, mem, thread};
+    use std::{collections::BTreeMap, iter};
 
     use crate::core::fv;
     use crate::core::typed::{
@@ -279,7 +280,6 @@ mod tests {
     use super::*;
 
     const DEEP_REWRITE_LAYER_COUNT: usize = 5_000;
-    const ORDINARY_TEST_STACK: usize = 2 * 1024 * 1024;
 
     fn sym(name: &str) -> Sym {
         Sym::new(name)
@@ -515,204 +515,178 @@ mod tests {
             );
         }
         assert_eq!(free_comp_vars(&typed), iter::once(sym("outside")).collect());
-        // Recursive destruction of this deliberately adversarial fixture is
-        // unrelated to the traversal property under test.
-        mem::forget(typed);
     }
 
     #[test]
     fn typed_rewrite_handles_deep_mixed_terms_on_an_ordinary_stack() {
-        thread::Builder::new()
-            .name("deep-typed-rewrite".into())
-            .stack_size(ORDINARY_TEST_STACK)
-            .spawn(|| {
-                let type_variable = sym("a");
-                let row_variable = sym("e");
-                let quantifiers = [
-                    CoreQuantifier::Type(type_variable),
-                    CoreQuantifier::Row(row_variable),
-                ];
-                let arguments = [
-                    CoreInstantiation::Type(Type::Int),
-                    CoreInstantiation::Row(EffRow::singleton("IO")),
-                ];
-                let variable_type = source(Type::Var(type_variable));
-                let variable_sig = CompSig::new(variable_type.clone(), EffRow::Var(row_variable));
-                let instantiation = vec![
-                    CoreInstantiation::Type(Type::Var(type_variable)),
-                    CoreInstantiation::Row(EffRow::Var(row_variable)),
-                ];
-                let polymorphic_value = || {
-                    TypedValue::new(
+        let type_variable = sym("a");
+        let row_variable = sym("e");
+        let quantifiers = [
+            CoreQuantifier::Type(type_variable),
+            CoreQuantifier::Row(row_variable),
+        ];
+        let arguments = [
+            CoreInstantiation::Type(Type::Int),
+            CoreInstantiation::Row(EffRow::singleton("IO")),
+        ];
+        let variable_type = source(Type::Var(type_variable));
+        let variable_sig = CompSig::new(variable_type.clone(), EffRow::Var(row_variable));
+        let instantiation = vec![
+            CoreInstantiation::Type(Type::Var(type_variable)),
+            CoreInstantiation::Row(EffRow::Var(row_variable)),
+        ];
+        let polymorphic_value = || {
+            TypedValue::new(
+                variable_type.clone(),
+                TypedValueKind::Var {
+                    name: sym("value"),
+                    instantiation: instantiation.clone(),
+                },
+            )
+        };
+        let mut typed = TypedComp::new(
+            variable_sig.clone(),
+            TypedCompKind::Return(polymorphic_value()),
+        );
+        for _ in 0..DEEP_REWRITE_LAYER_COUNT {
+            let wrapped = TypedValue::new(
+                variable_type.clone(),
+                TypedValueKind::NewtypeRepr {
+                    constructor: sym("Box"),
+                    instantiation: instantiation.clone(),
+                    value: Box::new(TypedValue::new(
                         variable_type.clone(),
-                        TypedValueKind::Var {
-                            name: sym("value"),
-                            instantiation: instantiation.clone(),
-                        },
-                    )
-                };
-                let mut typed = TypedComp::new(
-                    variable_sig.clone(),
-                    TypedCompKind::Return(polymorphic_value()),
-                );
-                for _ in 0..DEEP_REWRITE_LAYER_COUNT {
-                    let wrapped = TypedValue::new(
-                        variable_type.clone(),
-                        TypedValueKind::NewtypeRepr {
-                            constructor: sym("Box"),
-                            instantiation: instantiation.clone(),
-                            value: Box::new(TypedValue::new(
-                                variable_type.clone(),
-                                TypedValueKind::Reinterpret(Box::new(polymorphic_value())),
-                            )),
-                        },
-                    );
-                    let first =
-                        TypedComp::new(variable_sig.clone(), TypedCompKind::Return(wrapped));
-                    typed = TypedComp::new(
+                        TypedValueKind::Reinterpret(Box::new(polymorphic_value())),
+                    )),
+                },
+            );
+            let first = TypedComp::new(variable_sig.clone(), TypedCompKind::Return(wrapped));
+            typed = TypedComp::new(
+                variable_sig.clone(),
+                TypedCompKind::Bind(
+                    Box::new(first),
+                    TypedBinder::new(sym("bound"), variable_type.clone()),
+                    Box::new(typed),
+                ),
+            );
+            typed = TypedComp::new(
+                variable_sig.clone(),
+                TypedCompKind::If(
+                    TypedValue::new(source(Type::Bool), TypedValueKind::Bool(true)),
+                    Box::new(typed),
+                    Box::new(TypedComp::new(
                         variable_sig.clone(),
-                        TypedCompKind::Bind(
-                            Box::new(first),
-                            TypedBinder::new(sym("bound"), variable_type.clone()),
-                            Box::new(typed),
-                        ),
-                    );
-                    typed = TypedComp::new(
-                        variable_sig.clone(),
-                        TypedCompKind::If(
-                            TypedValue::new(source(Type::Bool), TypedValueKind::Bool(true)),
-                            Box::new(typed),
-                            Box::new(TypedComp::new(
-                                variable_sig.clone(),
-                                TypedCompKind::Return(polymorphic_value()),
-                            )),
-                        ),
-                    );
-                    typed = TypedComp::new(
-                        variable_sig.clone(),
-                        TypedCompKind::Mask(vec![sym("masked")], Box::new(typed)),
-                    );
-                }
-
-                let rewritten = substitute_witnesses(&typed, &quantifiers, &arguments);
-                let expected_sig = CompSig::new(source(Type::Int), EffRow::singleton("IO"));
-                let expected_instantiation = vec![
-                    CoreInstantiation::Type(Type::Int),
-                    CoreInstantiation::Row(EffRow::singleton("IO")),
-                ];
-                let mut cursor = &rewritten;
-                for _ in 0..DEEP_REWRITE_LAYER_COUNT {
-                    assert_eq!(cursor.sig(), &expected_sig);
-                    let TypedCompKind::Mask(_, masked) = cursor.kind() else {
-                        panic!("expected mask")
-                    };
-                    let TypedCompKind::If(_, yes, _) = masked.kind() else {
-                        panic!("expected conditional")
-                    };
-                    let TypedCompKind::Bind(first, binder, rest) = yes.kind() else {
-                        panic!("expected bind")
-                    };
-                    assert_eq!(binder.ty(), expected_sig.result());
-                    let TypedCompKind::Return(wrapped) = first.kind() else {
-                        panic!("expected wrapped return")
-                    };
-                    let TypedValueKind::NewtypeRepr {
-                        instantiation,
-                        value,
-                        ..
-                    } = wrapped.kind()
-                    else {
-                        panic!("expected newtype wrapper")
-                    };
-                    assert_eq!(instantiation, &expected_instantiation);
-                    let TypedValueKind::Reinterpret(value) = value.kind() else {
-                        panic!("expected representation wrapper")
-                    };
-                    let TypedValueKind::Var { instantiation, .. } = value.kind() else {
-                        panic!("expected polymorphic value")
-                    };
-                    assert_eq!(instantiation, &expected_instantiation);
-                    cursor = rest;
-                }
-                assert_eq!(cursor.sig(), &expected_sig);
-                let TypedCompKind::Return(value) = cursor.kind() else {
-                    panic!("expected tail return")
-                };
-                let TypedValueKind::Var { instantiation, .. } = value.kind() else {
-                    panic!("expected tail value")
-                };
-                assert_eq!(instantiation, &expected_instantiation);
-
-                mem::forget(typed);
-                mem::forget(rewritten);
-            })
-            .expect("spawn deep typed-rewrite test")
-            .join()
-            .expect("deep typed-rewrite test panicked");
+                        TypedCompKind::Return(polymorphic_value()),
+                    )),
+                ),
+            );
+            typed = TypedComp::new(
+                variable_sig.clone(),
+                TypedCompKind::Mask(vec![sym("masked")], Box::new(typed)),
+            );
+        }
+        let rewritten = substitute_witnesses(&typed, &quantifiers, &arguments);
+        let expected_sig = CompSig::new(source(Type::Int), EffRow::singleton("IO"));
+        let expected_instantiation = vec![
+            CoreInstantiation::Type(Type::Int),
+            CoreInstantiation::Row(EffRow::singleton("IO")),
+        ];
+        let mut cursor = &rewritten;
+        for _ in 0..DEEP_REWRITE_LAYER_COUNT {
+            assert_eq!(cursor.sig(), &expected_sig);
+            let TypedCompKind::Mask(_, masked) = cursor.kind() else {
+                panic!("expected mask")
+            };
+            let TypedCompKind::If(_, yes, _) = masked.kind() else {
+                panic!("expected conditional")
+            };
+            let TypedCompKind::Bind(first, binder, rest) = yes.kind() else {
+                panic!("expected bind")
+            };
+            assert_eq!(binder.ty(), expected_sig.result());
+            let TypedCompKind::Return(wrapped) = first.kind() else {
+                panic!("expected wrapped return")
+            };
+            let TypedValueKind::NewtypeRepr {
+                instantiation,
+                value,
+                ..
+            } = wrapped.kind()
+            else {
+                panic!("expected newtype wrapper")
+            };
+            assert_eq!(instantiation, &expected_instantiation);
+            let TypedValueKind::Reinterpret(value) = value.kind() else {
+                panic!("expected representation wrapper")
+            };
+            let TypedValueKind::Var { instantiation, .. } = value.kind() else {
+                panic!("expected polymorphic value")
+            };
+            assert_eq!(instantiation, &expected_instantiation);
+            cursor = rest;
+        }
+        assert_eq!(cursor.sig(), &expected_sig);
+        let TypedCompKind::Return(value) = cursor.kind() else {
+            panic!("expected tail return")
+        };
+        let TypedValueKind::Var { instantiation, .. } = value.kind() else {
+            panic!("expected tail value")
+        };
+        assert_eq!(instantiation, &expected_instantiation);
     }
 
     #[test]
     fn typed_pass_pipeline_handles_deep_spines_on_an_ordinary_stack() {
         use crate::core::typed::{cse, simplify, Elaborated, UncheckedTypedCore};
 
-        thread::Builder::new()
-            .name("deep-typed-passes".into())
-            .stack_size(ORDINARY_TEST_STACK)
-            .spawn(|| {
-                // Each layer scrutinizes its own condition: a shared variable
-                // would let branch refinement constant-fold every nested If,
-                // and the fold's whole-subtree clone (recursive derived
-                // Clone) is a data operation the construction-time depth
-                // budget bounds, not the walks under test here.
-                let condition = |layer: usize| {
-                    TypedValue::new(
-                        source(Type::Bool),
-                        TypedValueKind::Var {
-                            name: sym(&format!("condition_{layer}")),
-                            instantiation: Vec::new(),
-                        },
-                    )
-                };
-                let mut typed = ret(var("input"));
-                for layer in 0..DEEP_REWRITE_LAYER_COUNT {
-                    typed = TypedComp::new(
-                        sig(int_type()),
-                        TypedCompKind::Bind(
-                            Box::new(ret(var("input"))),
-                            binder("bound"),
-                            Box::new(typed),
-                        ),
-                    );
-                    typed = TypedComp::new(
-                        sig(int_type()),
-                        TypedCompKind::If(
-                            condition(layer),
-                            Box::new(typed),
-                            Box::new(ret(var("input"))),
-                        ),
-                    );
-                }
-                let mut params = vec![binder("input")];
-                params.extend((0..DEEP_REWRITE_LAYER_COUNT).map(|layer| {
-                    TypedBinder::new(sym(&format!("condition_{layer}")), source(Type::Bool))
-                }));
-                let signature = CoreFnSig::new(
-                    Vec::new(),
-                    params.iter().map(|binder| binder.ty.clone()).collect(),
-                    typed.sig.clone(),
-                );
-                let function = TypedCoreFn::new(sym("main"), params, typed, signature, 0);
-                let core = UncheckedTypedCore::<Elaborated>::new(vec![function]);
-                let (core, _) = simplify(core).expect("the deep spine converges");
-                let (core, _) = cse(core);
-                // Recursive destruction of the adversarial fixture is a
-                // separate concern; the property under test is the passes'
-                // control-sensitive walks.
-                mem::forget(core);
-            })
-            .expect("spawn deep-typed-passes test")
-            .join()
-            .expect("deep pass pipeline panicked on an ordinary stack");
+        // Each layer scrutinizes its own condition: a shared variable
+        // would let branch refinement constant-fold every nested If,
+        // and the fold's whole-subtree clone (recursive derived
+        // Clone) is a data operation the construction-time depth
+        // budget bounds, not the walks under test here.
+        let condition = |layer: usize| {
+            TypedValue::new(
+                source(Type::Bool),
+                TypedValueKind::Var {
+                    name: sym(&format!("condition_{layer}")),
+                    instantiation: Vec::new(),
+                },
+            )
+        };
+        let mut typed = ret(var("input"));
+        for layer in 0..DEEP_REWRITE_LAYER_COUNT {
+            typed = TypedComp::new(
+                sig(int_type()),
+                TypedCompKind::Bind(
+                    Box::new(ret(var("input"))),
+                    binder("bound"),
+                    Box::new(typed),
+                ),
+            );
+            typed = TypedComp::new(
+                sig(int_type()),
+                TypedCompKind::If(
+                    condition(layer),
+                    Box::new(typed),
+                    Box::new(ret(var("input"))),
+                ),
+            );
+        }
+        let mut params = vec![binder("input")];
+        params.extend(
+            (0..DEEP_REWRITE_LAYER_COUNT).map(|layer| {
+                TypedBinder::new(sym(&format!("condition_{layer}")), source(Type::Bool))
+            }),
+        );
+        let signature = CoreFnSig::new(
+            Vec::new(),
+            params.iter().map(|binder| binder.ty.clone()).collect(),
+            typed.sig.clone(),
+        );
+        let function = TypedCoreFn::new(sym("main"), params, typed, signature, 0);
+        let core = UncheckedTypedCore::<Elaborated>::new(vec![function]);
+        let (core, _) = simplify(core).expect("the deep spine converges");
+        drop(cse(core));
     }
 
     #[test]
@@ -866,7 +840,7 @@ mod tests {
             return_binder,
             ops,
             ..
-        } = substituted.kind
+        } = substituted.into_parts().1
         else {
             panic!("expected handler")
         };
@@ -886,7 +860,7 @@ mod tests {
                 CoreInstantiation::Row(EffRow::singleton("IO")),
             ]
         );
-        let TypedCompKind::Case(scrutinee, arms) = body.kind else {
+        let TypedCompKind::Case(scrutinee, arms) = body.into_parts().1 else {
             panic!("expected case")
         };
         assert_eq!(scrutinee.ty, source(Type::Int));
@@ -970,19 +944,19 @@ mod tests {
 
         let substituted = substitute_witnesses(&typed, &quantifiers, &arguments);
         assert_eq!(substituted.sig, sig(source(Type::Int)));
-        let TypedCompKind::Bind(head, binder, rest) = substituted.kind else {
+        let TypedCompKind::Bind(head, binder, rest) = substituted.into_parts().1 else {
             panic!("expected bind")
         };
         assert_eq!(binder.ty, thunk_type);
         assert_eq!(rest.sig, sig(source(Type::Int)));
-        let TypedCompKind::Return(returned) = head.kind else {
+        let TypedCompKind::Return(returned) = head.into_parts().1 else {
             panic!("expected returned thunk")
         };
-        let TypedValueKind::Thunk(lambda) = returned.kind else {
+        let TypedValueKind::Thunk(lambda) = returned.into_parts().1 else {
             panic!("expected thunk")
         };
         assert_eq!(lambda.sig, sig(identity));
-        let TypedCompKind::Lam(params, body) = lambda.kind else {
+        let TypedCompKind::Lam(params, body) = lambda.into_parts().1 else {
             panic!("expected lambda")
         };
         assert_eq!(params[0].ty, generic);

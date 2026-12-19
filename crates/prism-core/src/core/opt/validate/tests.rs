@@ -1,3 +1,6 @@
+#[path = "../../../../../../tests/support/stack_gate.rs"]
+mod gate;
+
 use super::*;
 use Comp::{Bind, Call, Force, Io, Prim, Return};
 use CorePass::{Cse, Inline, Simplify};
@@ -157,7 +160,7 @@ fn cache_scopes_success_to_configuration_and_callees() {
     let before = program(1);
     let check = |passes: &[CorePass], after: &Core| {
         let mut r = Report::default();
-        on_core_stack(|| r.check(Inline, passes, &before, after)).unwrap();
+        r.check(Inline, passes, &before, after).unwrap();
         r
     };
     let first = check(&[Inline], &before);
@@ -179,6 +182,25 @@ fn growing_terms_exhaust_the_arena() {
         (0..=NODES).map(|n| Value::U64(n as u64)).collect(),
     ));
     assert_eq!(check(Simplify, body.clone(), body), Verdict::Limited);
+}
+
+#[test]
+fn nesting_past_the_limit_stops_within_a_small_stack() {
+    gate::run(|| {
+        let rhs_spine = (0..gate::DEPTH).fold(read(), |rhs, _| bind(rhs, "x", Return(var("x"))));
+        assert_eq!(
+            check(Simplify, rhs_spine.clone(), rhs_spine),
+            Verdict::Limited
+        );
+        let body_spine = (0..gate::DEPTH).fold(Return(var("x")), |body, _| bind(read(), "x", body));
+        assert_eq!(
+            check(Simplify, body_spine.clone(), body_spine),
+            Verdict::Limited
+        );
+        let nested = (0..gate::DEPTH).fold(var("x"), |v, _| Value::Tuple(vec![v]));
+        let nested = Return(nested);
+        assert_eq!(check(Simplify, nested.clone(), nested), Verdict::Limited);
+    });
 }
 
 fn branch(cond: Value, yes: Comp, no: Comp) -> Comp {

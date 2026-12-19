@@ -397,51 +397,31 @@ fn classify_op(op: Sym) -> (Sym, Option<Type>, CaptureKind, Portability) {
 // top-level function reference is only ever a `Call` head or (used first-class) an
 // eta-thunk, never a bare `Value`, so operand values need no descent.
 fn direct_calls(c: &Comp, own: &BTreeSet<Sym>, acc: &mut BTreeSet<Sym>) {
-    match c {
-        Comp::Call(f, _) => {
-            if own.contains(f) {
-                acc.insert(*f);
-            }
-        }
-        Comp::Bind(a, _, b) => {
-            direct_calls(a, own, acc);
-            direct_calls(b, own, acc);
-        }
-        Comp::App(f, _) => direct_calls(f, own, acc),
-        Comp::If(_, t, e) => {
-            direct_calls(t, own, acc);
-            direct_calls(e, own, acc);
-        }
-        Comp::Mask(_, b) => direct_calls(b, own, acc),
-        Comp::Case(_, arms) => {
-            for (_, b) in arms {
-                direct_calls(b, own, acc);
-            }
-        }
-        Comp::WithReuse { body, .. } => direct_calls(body, own, acc),
-        Comp::Handle {
-            body,
-            return_body,
-            finally_body,
-            ops,
-            ..
-        } => {
-            direct_calls(body, own, acc);
-            if let Some(rb) = return_body {
-                direct_calls(rb, own, acc);
-            }
-            if let Some(fb) = finally_body {
-                direct_calls(fb, own, acc);
-            }
-            for o in ops {
-                direct_calls(&o.body, own, acc);
-            }
-        }
-        // A nested closure (`Lam`) is a separate site and is not descended into;
-        // every remaining computation holds its operands as values, which cannot
-        // be a direct call head, so none is walked.
-        _ => {}
+    struct DirectCalls<'a> {
+        own: &'a BTreeSet<Sym>,
+        acc: &'a mut BTreeSet<Sym>,
     }
+
+    impl Visit for DirectCalls<'_> {
+        fn comp(&mut self, c: &Comp) -> bool {
+            if let Comp::Call(f, _) = c {
+                if self.own.contains(f) {
+                    self.acc.insert(*f);
+                }
+            }
+            // A nested closure (`Lam`) is a separate site and is not descended
+            // into.
+            !matches!(c, Comp::Lam(..))
+        }
+
+        // Every computation holds its operands as values, which cannot be a
+        // direct call head, so none is walked.
+        fn value(&mut self, _: &Value) -> bool {
+            false
+        }
+    }
+
+    DirectCalls { own, acc }.walk_comp(c);
 }
 
 // The operations a closure body performs whose discharging handler lies outside
@@ -455,108 +435,102 @@ fn escaping_ops(body: &Comp) -> Vec<Sym> {
     acc.into_iter().collect()
 }
 
-fn collect_ops(c: &Comp, handled: &mut Vec<Sym>, acc: &mut BTreeSet<Sym>) {
-    match c {
-        Comp::Do(op, args) => {
-            if !handled.contains(op) {
-                acc.insert(*op);
-            }
-            for a in args {
-                collect_ops_value(a, handled, acc);
-            }
-        }
-        Comp::Handle {
-            body,
-            return_body,
-            finally_body,
-            ops,
-            ..
-        } => {
-            let names: Vec<Sym> = ops.iter().map(|o| o.name).collect();
-            let depth = handled.len();
-            handled.extend(&names);
-            collect_ops(body, handled, acc);
-            if let Some(rb) = return_body {
-                collect_ops(rb, handled, acc);
-            }
-            handled.truncate(depth);
-            // An op-clause body and the cleanup clause run against the outer
-            // handlers, not this one, so their own performed ops are not
-            // discharged by these arms.
-            for o in ops {
-                collect_ops(&o.body, handled, acc);
-            }
-            if let Some(fb) = finally_body {
-                collect_ops(fb, handled, acc);
-            }
-        }
-        _ => descend_ops(c, handled, acc),
-    }
+// One pending step of the escaping-op walk: a subterm to scan, or the point
+// where a handler's arms stop discharging and `handled` shrinks back.
+enum OpWork<'a> {
+    Comp(&'a Comp),
+    Value(&'a Value),
+    Leave(usize),
 }
 
-// Structural recursion into every subterm, collecting nested closures' ops too
+// Structural descent into every subterm, collecting nested closures' ops too
 // (a closure that forces an inner thunk needs the inner thunk's handlers in
 // scope, so counting them for the outer closure stays conservative).
-fn descend_ops(c: &Comp, handled: &mut Vec<Sym>, acc: &mut BTreeSet<Sym>) {
-    match c {
-        Comp::Return(v)
-        | Comp::Force(v)
-        | Comp::Error(v)
-        | Comp::FloatBuiltin(_, v)
-        | Comp::Neg(_, v)
-        | Comp::UnboxedProject(v, _)
-        | Comp::Dup(v)
-        | Comp::Drop(v)
-        | Comp::Reuse(_, v)
-        | Comp::RefNew(v)
-        | Comp::RefGet(v) => collect_ops_value(v, handled, acc),
-        Comp::RefSet(a, b) | Comp::Prim(_, a, b) | Comp::InitAt(a, b) => {
-            collect_ops_value(a, handled, acc);
-            collect_ops_value(b, handled, acc);
-        }
-        Comp::Bind(a, _, b) => {
-            collect_ops(a, handled, acc);
-            collect_ops(b, handled, acc);
-        }
-        Comp::App(f, args) => {
-            collect_ops(f, handled, acc);
-            for a in args {
-                collect_ops_value(a, handled, acc);
+fn collect_ops(root: &Comp, handled: &mut Vec<Sym>, acc: &mut BTreeSet<Sym>) {
+    let mut work = vec![OpWork::Comp(root)];
+    while let Some(item) = work.pop() {
+        let c = match item {
+            OpWork::Comp(c) => c,
+            OpWork::Value(v) => {
+                match v {
+                    Value::Thunk(c) => work.push(OpWork::Comp(c)),
+                    Value::Ctor(_, _, fs) | Value::Tuple(fs) => {
+                        work.extend(fs.iter().map(OpWork::Value));
+                    }
+                    _ => {}
+                }
+                continue;
+            }
+            OpWork::Leave(depth) => {
+                handled.truncate(depth);
+                continue;
+            }
+        };
+        match c {
+            Comp::Do(op, args) => {
+                if !handled.contains(op) {
+                    acc.insert(*op);
+                }
+                work.extend(args.iter().map(OpWork::Value));
+            }
+            Comp::Handle {
+                body,
+                return_body,
+                finally_body,
+                ops,
+                ..
+            } => {
+                // An op-clause body and the cleanup clause run against the outer
+                // handlers, not this one, so they are scanned after `handled`
+                // shrinks back: their own performed ops are not discharged by
+                // these arms.
+                work.extend(ops.iter().map(|o| OpWork::Comp(&o.body)));
+                work.extend(finally_body.as_deref().map(OpWork::Comp));
+                work.push(OpWork::Leave(handled.len()));
+                work.extend(return_body.as_deref().map(OpWork::Comp));
+                work.push(OpWork::Comp(body));
+                handled.extend(ops.iter().map(|o| o.name));
+            }
+            Comp::Return(v)
+            | Comp::Force(v)
+            | Comp::Error(v)
+            | Comp::FloatBuiltin(_, v)
+            | Comp::Neg(_, v)
+            | Comp::UnboxedProject(v, _)
+            | Comp::Dup(v)
+            | Comp::Drop(v)
+            | Comp::Reuse(_, v)
+            | Comp::RefNew(v)
+            | Comp::RefGet(v) => work.push(OpWork::Value(v)),
+            Comp::RefSet(a, b) | Comp::Prim(_, a, b) | Comp::InitAt(a, b) => {
+                work.push(OpWork::Value(a));
+                work.push(OpWork::Value(b));
+            }
+            Comp::Bind(a, _, b) => {
+                work.push(OpWork::Comp(a));
+                work.push(OpWork::Comp(b));
+            }
+            Comp::App(f, args) => {
+                work.push(OpWork::Comp(f));
+                work.extend(args.iter().map(OpWork::Value));
+            }
+            Comp::If(v, t, e) => {
+                work.push(OpWork::Value(v));
+                work.push(OpWork::Comp(t));
+                work.push(OpWork::Comp(e));
+            }
+            Comp::Call(_, args) | Comp::StrBuiltin(_, args) | Comp::Io(_, args) => {
+                work.extend(args.iter().map(OpWork::Value));
+            }
+            Comp::Lam(_, b) | Comp::Mask(_, b) => work.push(OpWork::Comp(b)),
+            Comp::Case(v, arms) => {
+                work.push(OpWork::Value(v));
+                work.extend(arms.iter().map(|(_, b)| OpWork::Comp(b)));
+            }
+            Comp::WithReuse { freed, body, .. } => {
+                work.push(OpWork::Value(freed));
+                work.push(OpWork::Comp(body));
             }
         }
-        Comp::If(v, t, e) => {
-            collect_ops_value(v, handled, acc);
-            collect_ops(t, handled, acc);
-            collect_ops(e, handled, acc);
-        }
-        Comp::Call(_, args) | Comp::StrBuiltin(_, args) | Comp::Io(_, args) => {
-            for a in args {
-                collect_ops_value(a, handled, acc);
-            }
-        }
-        Comp::Lam(_, b) | Comp::Mask(_, b) => collect_ops(b, handled, acc),
-        Comp::Case(v, arms) => {
-            collect_ops_value(v, handled, acc);
-            for (_, b) in arms {
-                collect_ops(b, handled, acc);
-            }
-        }
-        Comp::WithReuse { freed, body, .. } => {
-            collect_ops_value(freed, handled, acc);
-            collect_ops(body, handled, acc);
-        }
-        Comp::Do(..) | Comp::Handle { .. } => unreachable!("handled in collect_ops"),
-    }
-}
-
-fn collect_ops_value(v: &Value, handled: &mut Vec<Sym>, acc: &mut BTreeSet<Sym>) {
-    match v {
-        Value::Thunk(c) => collect_ops(c, handled, acc),
-        Value::Ctor(_, _, fs) | Value::Tuple(fs) => {
-            for f in fs {
-                collect_ops_value(f, handled, acc);
-            }
-        }
-        _ => {}
     }
 }

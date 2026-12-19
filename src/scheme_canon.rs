@@ -1,164 +1,458 @@
-//! Versioned canonical spelling used to compare checker output.
-//!
-//! Rust and the self-hosted checker compare schemes as strings under this
-//! contract:
-//!
-//! - Input is the stable `tc-facts` scheme spelling.
-//! - A single leading `forall` is alpha-normalized by renaming its binders to
-//!   `$0`, `$1`, and so on in first-use order at identifier boundaries.
-//! - A spelling with no leading `forall` is already canonical.
-//!
-//! The bootstrap protocol and parity fixture pin both implementations. Changes
-//! require a [`SCHEME_CANON_CONTRACT`] bump in both checkers.
+//! Compare checked schemes under paired binder scopes. Printing is display only.
 
-use std::collections::HashMap;
-
+use crate::kw;
+use crate::sym::Sym;
+use crate::types::ty::{EffRow, Label, Type};
 use prism_common::format::FormatTag;
+use serde::Deserialize;
 
-/// Version identifier for the canonical scheme spelling.
+/// Structural wire contract shared with the bootstrap checker.
+pub const SCHEME_CANON_CONTRACT: FormatTag = FormatTag::new("prism-scheme-structural-v3");
+
+// The interchange has no printed binders. Numeric references belong to one
+// packet and one sort only. Reject an escaped variable or unsolved meta.
+// The JSON reader refuses a packet nested past its own fixed container limit,
+// so a decoded `WireType` is never deep enough to matter to the walks below.
+#[derive(Deserialize)]
+struct Packet(Vec<u64>, Vec<u64>, WireType);
+
+#[derive(Deserialize)]
+enum WireType {
+    Int,
+    Nat(u64),
+    Float,
+    Bool,
+    Unit,
+    Str,
+    Con(String, Vec<Self>),
+    App(Box<Self>, Vec<Self>),
+    Tuple(Vec<Self>),
+    Var(u64),
+    Fun(Vec<Self>, Vec<(String, Vec<Self>)>, Option<u64>, Box<Self>),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Sort {
+    Value,
+    Row,
+}
+
+type Binder = (Sort, Sym);
+
+struct Names(Vec<(Sort, u64, Sym)>);
+
+impl Names {
+    fn resolve(&self, sort: Sort, id: u64) -> Result<Sym, String> {
+        self.0
+            .iter()
+            .find(|(s, n, _)| *s == sort && *n == id)
+            .map(|(_, _, sym)| *sym)
+            .ok_or_else(|| format!("unbound {sort:?} variable {id}"))
+    }
+
+    fn types(&self, types: Vec<WireType>) -> Result<Vec<Type>, String> {
+        types.into_iter().map(|t| self.ty(t)).collect()
+    }
+
+    fn ty(&self, t: WireType) -> Result<Type, String> {
+        Ok(match t {
+            WireType::Int => Type::Int,
+            WireType::Nat(n) => Type::Nat(n),
+            WireType::Float => Type::Float,
+            WireType::Bool => Type::Bool,
+            WireType::Unit => Type::Unit,
+            WireType::Str => Type::Str,
+            WireType::Con(n, args) => match (n.as_str(), args.is_empty()) {
+                (kw::TY_CHAR, true) => Type::Char,
+                (kw::TY_I64, true) => Type::I64,
+                (kw::TY_U64, true) => Type::U64,
+                _ => Type::Con(Sym::from(n), self.types(args)?),
+            },
+            WireType::App(h, args) => Type::apps(self.ty(*h)?, self.types(args)?),
+            WireType::Tuple(ts) => Type::Tuple(self.types(ts)?),
+            WireType::Var(id) => Type::Var(self.resolve(Sort::Value, id)?),
+            WireType::Fun(ps, labels, tail, ret) => {
+                let tail = match tail {
+                    Some(id) => EffRow::Var(self.resolve(Sort::Row, id)?),
+                    None => EffRow::Empty,
+                };
+                let labels = labels
+                    .into_iter()
+                    .map(|(n, args)| {
+                        Ok(Label {
+                            name: Sym::from(n),
+                            args: self.types(args)?,
+                        })
+                    })
+                    .collect::<Result<Vec<_>, String>>()?;
+                Type::fun_eff(
+                    self.types(ps)?,
+                    EffRow::canonical(labels, tail),
+                    self.ty(*ret)?,
+                )
+            }
+        })
+    }
+}
+
+/// Decode one shadow scheme, including latent rows hidden by type display.
 ///
-/// Stamped into the bootstrap report and demanded of the shadow checker's
-/// protocol header, so a drifted normalization is rejected.
-pub const SCHEME_CANON_CONTRACT: FormatTag = FormatTag::new("prism-scheme-canon-v2");
-
-const FORALL_PREFIX: &str = "forall ";
-const BINDER_BODY_SEPARATOR: &str = ". ";
-
-/// Normalize a stable type spelling to the canonical scheme contract.
-#[must_use]
-pub fn canonical_scheme(scheme: &str) -> String {
-    let Some(rest) = scheme.strip_prefix(FORALL_PREFIX) else {
-        return scheme.to_owned();
+/// # Errors
+/// Reject malformed packets and unbound or repeated binder identities.
+pub fn decode_scheme(text: &str) -> Result<Option<Type>, String> {
+    let Some(Packet(types, rows, body)) =
+        serde_json::from_str(text).map_err(|e| format!("invalid shadow scheme: {e}"))?
+    else {
+        return Ok(None);
     };
-    let Some((binders, body)) = rest.split_once(BINDER_BODY_SEPARATOR) else {
-        return scheme.to_owned();
-    };
-    // Allocation order differs across solvers. Preserve sharing and unused
-    // binders while numbering each reference on its first occurrence.
-    let mut names: HashMap<_, Option<String>> = binders
-        .split_whitespace()
-        .map(|name| (name, None))
-        .collect();
-    let mut next = 0;
-    let mut normalized = String::with_capacity(body.len());
-    let mut start = 0;
-    for (end, separator) in body
-        .char_indices()
-        .filter(|(_, ch)| !(ch.is_ascii_alphanumeric() || matches!(ch, '_' | '$')))
-        .chain(std::iter::once((body.len(), '\0')))
-    {
-        let token = &body[start..end];
-        if let Some(slot) = names.get_mut(token) {
-            let reference = slot.get_or_insert_with(|| {
-                let label = format!("${next}");
-                next += 1;
-                label
-            });
-            normalized.push_str(reference);
-        } else {
-            normalized.push_str(token);
-        }
-        if end < body.len() {
-            normalized.push(separator);
-            start = end + separator.len_utf8();
+    let mut env = Names(Vec::new());
+    for (sort, ids) in [(Sort::Row, rows), (Sort::Value, types)] {
+        for id in ids {
+            if env.resolve(sort, id).is_ok() {
+                return Err(format!("duplicate {sort:?} binder {id}"));
+            }
+            env.0.push((sort, id, Sym::fresh()));
         }
     }
-    let canonical_binders = (0..names.len())
-        .map(|index| format!("${index}"))
-        .collect::<Vec<_>>()
-        .join(" ");
-    format!("forall {canonical_binders}. {normalized}")
+    let mut ty = env.ty(body)?;
+    for (sort, _, name) in env.0.into_iter().rev() {
+        ty = bind((sort, name), ty);
+    }
+    Ok(Some(ty))
+}
+
+fn bind((sort, name): Binder, body: Type) -> Type {
+    match sort {
+        Sort::Value => Type::Forall(name, Box::new(body)),
+        Sort::Row => Type::RowForall(name, Box::new(body)),
+    }
+}
+
+fn prefix(mut ty: &Type) -> (Vec<Binder>, &Type) {
+    let mut vars = Vec::new();
+    loop {
+        let (binder, body) = match ty {
+            Type::Forall(n, b) => ((Sort::Value, *n), b),
+            Type::RowForall(n, b) => ((Sort::Row, *n), b),
+            _ => break,
+        };
+        vars.push(binder);
+        ty = body;
+    }
+    (vars, ty)
+}
+
+// Each quantifier block introduces a new scope. Solvers may generalize
+// independent variables in different orders. Pair references bijectively
+// within the same block and sort on first use, retaining unused binders.
+#[derive(Clone)]
+struct Frame {
+    left: Vec<Binder>,
+    right: Vec<Binder>,
+    pairs: Vec<(usize, usize)>,
+}
+
+fn paired(scopes: &mut [Frame], left: Binder, right: Binder) -> bool {
+    for frame in scopes.iter_mut().rev() {
+        let l = frame.left.iter().rposition(|b| *b == left);
+        let r = frame.right.iter().rposition(|b| *b == right);
+        match (l, r) {
+            (None, None) => (),
+            (Some(i), Some(j)) => {
+                if let Some(pair) = frame.pairs.iter().find(|&&(a, b)| a == i || b == j) {
+                    return *pair == (i, j);
+                }
+                frame.pairs.push((i, j));
+                return true;
+            }
+            _ => return false,
+        }
+    }
+    left == right
+}
+
+#[derive(Clone)]
+enum Task<'a> {
+    Types(&'a Type, &'a Type),
+    Rows(&'a EffRow, &'a EffRow),
+    Labels(Vec<&'a Label>, Vec<&'a Label>),
+    Leave,
+}
+
+/// Compare quantified types modulo alpha conversion and row permutation.
+#[must_use]
+pub fn schemes_agree(left: &Type, right: &Type) -> bool {
+    let mut choices = vec![(vec![Task::Types(left, right)], Vec::new())];
+    'choice: while let Some((mut work, mut scopes)) = choices.pop() {
+        while let Some(task) = work.pop() {
+            match task {
+                Task::Leave => {
+                    scopes.pop();
+                }
+                Task::Types(a, b) => match (a, b) {
+                    (Type::Forall(..) | Type::RowForall(..), _) => {
+                        let (left, x) = prefix(a);
+                        let (right, y) = prefix(b);
+                        let rows =
+                            |vars: &[Binder]| vars.iter().filter(|(s, _)| *s == Sort::Row).count();
+                        if left.len() != right.len() || rows(&left) != rows(&right) {
+                            continue 'choice;
+                        }
+                        scopes.push(Frame {
+                            left,
+                            right,
+                            pairs: Vec::new(),
+                        });
+                        work.extend([Task::Leave, Task::Types(x, y)]);
+                    }
+                    (Type::Var(x), Type::Var(y)) => {
+                        if !paired(&mut scopes, (Sort::Value, *x), (Sort::Value, *y)) {
+                            continue 'choice;
+                        }
+                    }
+                    (Type::Fun(ps, r, x), Type::Fun(qs, s, y)) if ps.len() == qs.len() => {
+                        work.extend([Task::Rows(r, s), Task::Types(x, y)]);
+                        work.extend(ps.iter().zip(qs).map(|(x, y)| Task::Types(x, y)));
+                    }
+                    (Type::Row(r), Type::Row(s)) => work.push(Task::Rows(r, s)),
+                    (Type::App(x, a), Type::App(y, b)) => {
+                        work.extend([Task::Types(x, y), Task::Types(a, b)]);
+                    }
+                    (Type::OrNull(x), Type::OrNull(y)) => work.push(Task::Types(x, y)),
+                    (Type::Coeffect(x, c), Type::Coeffect(y, d)) if c == d => {
+                        work.push(Task::Types(x, y));
+                    }
+                    (Type::Con(n, _), Type::Con(m, _)) if n != m => continue 'choice,
+                    (Type::Con(_, xs), Type::Con(_, ys))
+                    | (Type::Tuple(xs), Type::Tuple(ys))
+                    | (Type::UnboxedTuple(xs), Type::UnboxedTuple(ys))
+                        if xs.len() == ys.len() =>
+                    {
+                        work.extend(xs.iter().zip(ys).map(|(x, y)| Task::Types(x, y)));
+                    }
+                    (Type::UnboxedRecord(xs), Type::UnboxedRecord(ys)) if xs.len() == ys.len() => {
+                        for ((n, x), (m, y)) in xs.iter().zip(ys) {
+                            if n != m {
+                                continue 'choice;
+                            }
+                            work.push(Task::Types(x, y));
+                        }
+                    }
+                    _ if a == b => {}
+                    _ => continue 'choice,
+                },
+                Task::Rows(a, b) => {
+                    match (a.tail(), b.tail()) {
+                        (EffRow::Var(x), EffRow::Var(y))
+                            if paired(&mut scopes, (Sort::Row, *x), (Sort::Row, *y)) => {}
+                        (EffRow::Empty, EffRow::Empty) => {}
+                        (EffRow::Exist(x), EffRow::Exist(y)) if x == y => {}
+                        _ => continue 'choice,
+                    }
+                    let (xs, ys) = (a.labels(), b.labels());
+                    if xs.len() != ys.len() {
+                        continue 'choice;
+                    }
+                    work.push(Task::Labels(xs, ys));
+                }
+                Task::Labels(mut xs, ys) => {
+                    let Some(x) = xs.pop() else { continue };
+                    // Duplicated labels can have different arguments. Keep
+                    // alternatives until all later uses of the binders agree.
+                    let mut previous = None;
+                    for (i, y) in ys.iter().enumerate() {
+                        if x.name != y.name || x.args.len() != y.args.len() || previous == Some(*y)
+                        {
+                            continue;
+                        }
+                        previous = Some(*y);
+                        let mut rest = ys.clone();
+                        rest.remove(i);
+                        let mut branch = work.clone();
+                        branch.push(Task::Labels(xs.clone(), rest));
+                        branch.extend(x.args.iter().zip(&y.args).map(|(a, b)| Task::Types(a, b)));
+                        choices.push((branch, scopes.clone()));
+                    }
+                    continue 'choice;
+                }
+            }
+        }
+        return true;
+    }
+    false
+}
+
+// Display follows the existing report's first-use numbering. It never
+// participates in equality. Walk result types before effects, as printed.
+fn uses(ty: &Type, bound: &[Binder], order: &mut Vec<Binder>) {
+    let (mut work, mut hidden) = (vec![Use::Type(ty)], Vec::new());
+    while let Some(task) = work.pop() {
+        let used = match task {
+            Use::Leave(visible) => {
+                hidden.truncate(visible);
+                None
+            }
+            Use::Tail(EffRow::Var(n)) => Some((Sort::Row, *n)),
+            Use::Tail(_) => None,
+            Use::Type(Type::Var(n)) => Some((Sort::Value, *n)),
+            Use::Type(ty @ (Type::Forall(..) | Type::RowForall(..))) => {
+                let (local, body) = prefix(ty);
+                work.extend([Use::Leave(hidden.len()), Use::Type(body)]);
+                hidden.extend(local);
+                None
+            }
+            Use::Type(ty) => {
+                let first = work.len();
+                let row = match ty {
+                    Type::Fun(ps, row, r) => {
+                        work.extend(ps.iter().chain([&**r]).map(Use::Type));
+                        Some(row)
+                    }
+                    Type::Row(row) => Some(row),
+                    _ => {
+                        ty.each_child(&mut |t| work.push(Use::Type(t)));
+                        None
+                    }
+                };
+                if let Some(row) = row {
+                    row.for_each_arg(&mut |t| work.push(Use::Type(t)));
+                    work.push(Use::Tail(row.tail()));
+                }
+                work[first..].reverse();
+                None
+            }
+        };
+        let fresh =
+            |key: &Binder| bound.contains(key) && !hidden.contains(key) && !order.contains(key);
+        order.extend(used.filter(fresh));
+    }
+}
+
+// A pending step of `uses`: a type, the tail of a row whose label arguments
+// came first, or the end of a quantifier block that hid some binders.
+enum Use<'a> {
+    Type(&'a Type),
+    Tail(&'a EffRow),
+    Leave(usize),
+}
+
+/// Format a scheme for bootstrap reports, numbering visible outer binders by use.
+#[must_use]
+pub fn display_scheme(ty: &Type) -> String {
+    let (bound, body) = prefix(ty);
+    let hidden = ty.phantom_rows();
+    let mut order = Vec::new();
+    uses(body, &bound, &mut order);
+    for key in bound {
+        if !order.contains(&key) {
+            order.push(key);
+        }
+    }
+    order.sort_by_key(|(s, n)| *s == Sort::Row && hidden.contains(n));
+    let mut result = body.clone();
+    let mut names = Vec::new();
+    for (i, (sort, n)) in order.into_iter().enumerate() {
+        let name = Sym::from(format!("${i}"));
+        result = match sort {
+            Sort::Value => result.subst_var(n, &Type::Var(name)),
+            Sort::Row => result.subst_row_var(n, &EffRow::Var(name)),
+        };
+        names.push((sort, name));
+    }
+    for binder in names.into_iter().rev() {
+        result = bind(binder, result);
+    }
+    result.show()
 }
 
 #[cfg(test)]
 mod tests {
-    use super::canonical_scheme;
+    use super::{decode_scheme, display_scheme, schemes_agree, EffRow, Sym, Type};
+    use crate::stack_gate::{run, DEPTH};
 
-    // The committed golden for contract v2: representative spellings and their
-    // exact canonical forms. A diff here is a contract change and requires a
-    // version bump on both the Rust and shadow-checker sides.
-    #[test]
-    fn golden_canonical_spellings() {
-        let golden = [
-            ("Int", "Int"),
-            ("(Int) -> Bool", "(Int) -> Bool"),
-            ("forall a. (a) -> a", "forall $0. ($0) -> $0"),
-            (
-                "forall a b. (a, Maybe(b)) -> a",
-                "forall $0 $1. ($0, Maybe($1)) -> $0",
-            ),
-            (
-                "forall a e. (a) -> Unit ! {IO | e}",
-                "forall $0 $1. ($0) -> Unit ! {IO | $1}",
-            ),
-            (
-                "forall e a. ((a) -> a ! {Tick, e}, a) -> a ! {Tick, e}",
-                "forall $0 $1. (($0) -> $0 ! {Tick, $1}, $0) -> $0 ! {Tick, $1}",
-            ),
-            (
-                "forall a. (List(a), (a) -> Bool) -> List(a)",
-                "forall $0. (List($0), ($0) -> Bool) -> List($0)",
-            ),
-        ];
-        for (input, expected) in golden {
-            assert_eq!(canonical_scheme(input), expected, "for input {input:?}");
-        }
-    }
-
-    // Canonicalization is a projection: applying it twice is applying it once.
-    // The live-report counterpart (every `rust` fact in a bootstrap report is
-    // its own canonical form) rides `tests/bootstrap.rs`.
-    #[test]
-    fn canonicalization_is_idempotent() {
-        let spellings = [
-            "Int",
-            "(Int) -> Bool",
-            "forall a b. (a, Maybe(b)) -> a",
-            "forall a e. (a) -> Unit ! {IO | e}",
-            "forall e a. ((a) -> a ! {Tick, e}, a) -> a ! {Tick, e}",
-            "forall $0. ($0) -> $0",
-        ];
-        for spelling in spellings {
-            let once = canonical_scheme(spelling);
-            assert_eq!(canonical_scheme(&once), once, "for input {spelling:?}");
-        }
-    }
-
-    // Alpha-variant inputs collapse to one canonical form; binder names cannot
-    // leak into the contract.
-    #[test]
-    fn binder_names_are_erased() {
-        let variants = [
-            "forall a b. (a, Maybe(b)) -> a",
-            "forall x y. (x, Maybe(y)) -> x",
-            "forall y x. (x, Maybe(y)) -> x",
-            "forall t0 t1. (t0, Maybe(t1)) -> t0",
-        ];
-        let expected = "forall $0 $1. ($0, Maybe($1)) -> $0";
-        for variant in variants {
-            assert_eq!(canonical_scheme(variant), expected, "for input {variant:?}");
-        }
+    fn scheme(packet: &str) -> Type {
+        decode_scheme(packet).unwrap().unwrap()
     }
 
     #[test]
-    fn first_use_preserves_sharing_and_unused_binders() {
-        assert_ne!(
-            canonical_scheme("forall a b. (a, b) -> a"),
-            canonical_scheme("forall a b. (a, b) -> b")
+    fn a_nested_binder_cannot_capture_the_outer_variable() {
+        let nested = |outer, inner, used| {
+            Type::Forall(
+                outer,
+                Box::new(Type::Tuple(vec![
+                    Type::Var(outer),
+                    Type::Forall(inner, Box::new(Type::Var(used))),
+                ])),
+            )
+        };
+        let (a, b, c) = (Sym::fresh(), Sym::fresh(), Sym::fresh());
+        let shadow = nested(a, a, a);
+        assert!(schemes_agree(&shadow, &nested(b, c, c)));
+        assert!(!schemes_agree(&shadow, &nested(b, c, b)));
+        assert!(!schemes_agree(&shadow, &nested(b, c, a)));
+    }
+
+    #[test]
+    fn row_scopes_and_sharing_are_structural() {
+        let nested = |outer, inner, used| {
+            Type::RowForall(
+                outer,
+                Box::new(Type::Tuple(vec![
+                    Type::Row(EffRow::Var(outer)),
+                    Type::RowForall(inner, Box::new(Type::Row(EffRow::Var(used)))),
+                ])),
+            )
+        };
+        let (a, b, c) = (Sym::fresh(), Sym::fresh(), Sym::fresh());
+        assert!(schemes_agree(&nested(a, a, a), &nested(b, c, c)));
+        assert!(!schemes_agree(&nested(a, a, a), &nested(b, c, b)));
+        let latent = scheme(r#"[[],[1],{"Fun":[[],[],1,"Int"]}]"#);
+        let closed = scheme(r#"[[],[],{"Fun":[[],[],null,"Int"]}]"#);
+        assert_eq!(display_scheme(&latent), display_scheme(&closed));
+        assert!(!schemes_agree(&latent, &closed));
+    }
+
+    #[test]
+    fn pair_binders_bijectively_across_effect_arguments_and_results() {
+        let a = scheme(
+            r#"[[1,2],[1],{"Fun":[[{"Var":1}],[["Cell",[{"Var":2}]],["Cell",[{"Var":1}]]],1,{"Var":2}]}]"#,
         );
-        assert_ne!(
-            canonical_scheme("forall a b. (a) -> a"),
-            canonical_scheme("forall a. (a) -> a")
+        let b = scheme(
+            r#"[[3,4],[5],{"Fun":[[{"Var":4}],[["Cell",[{"Var":4}]],["Cell",[{"Var":3}]]],5,{"Var":3}]}]"#,
         );
+        let wrong = scheme(
+            r#"[[3,4],[5],{"Fun":[[{"Var":4}],[["Cell",[{"Var":4}]],["Cell",[{"Var":3}]]],5,{"Var":4}]}]"#,
+        );
+        assert!(schemes_agree(&a, &b));
+        assert!(!schemes_agree(&a, &wrong));
+        assert!(!schemes_agree(&scheme(r#"[[1],[],"Int"]"#), &Type::Int));
     }
 
-    // Replacement happens only at identifier-token boundaries: a binder that is
-    // a prefix, suffix, or infix of another token never rewrites it.
     #[test]
-    fn replacement_respects_token_boundaries() {
-        assert_eq!(
-            canonical_scheme("forall a. (Va, aV, a_a, a1) -> a"),
-            "forall $0. (Va, aV, a_a, a1) -> $0"
-        );
+    fn a_deeply_nested_packet_is_refused_and_a_deep_scheme_displays() {
+        run(|| {
+            let packet = format!(
+                r#"[[],[],{}"Int"{}]"#,
+                r#"{"Tuple":["#.repeat(DEPTH),
+                "]}".repeat(DEPTH)
+            );
+            assert!(decode_scheme(&packet).is_err());
+            let a = Sym::fresh();
+            let nested = (0..DEPTH).fold(Type::Var(a), |inner, _| Type::Tuple(vec![inner]));
+            let shown = display_scheme(&Type::Forall(a, Box::new(nested)));
+            assert!(shown.contains("$0"));
+        });
+    }
+
+    #[test]
+    fn reject_duplicate_dangling_and_wrong_sort_ids() {
+        for packet in [
+            r#"[[1,1],[],"Int"]"#,
+            r#"[[],[],{"Var":1}]"#,
+            r#"[[],[1],{"Var":1}]"#,
+            r#"[[1],[],{"Fun":[[],[],1,"Int"]}]"#,
+        ] {
+            assert!(decode_scheme(packet).is_err());
+        }
     }
 }

@@ -6,21 +6,13 @@ use std::collections::BTreeSet;
 use marginalia::Span;
 
 use super::escape::escapes;
-use super::{rw, Binding, VarOps, Vars};
+use super::{Binding, VarOps, Vars};
 use crate::error::{ErrKind, TypeError};
 use crate::names::{self, CONT, RET, STATE, UNIT_ARG, VAL};
 use crate::syntax::ast::{Core, EffOp, EffectDecl, Expr, Grade, HandlerArm, HandlerMode, Ty, S};
 use crate::syntax::desugar::{call, evar, lam1, sp, Cx};
 
-pub(super) fn rw_var_decl(
-    x: &str,
-    init: &S<Expr>,
-    rest: &S<Expr>,
-    span: Span,
-    env: &Vars,
-    cx: &mut Cx,
-) -> Result<S<Expr<Core>>, TypeError> {
-    let init2 = rw(init, env, cx)?;
+pub(super) fn declare(x: &str, init: &S<Expr>, span: Span, env: &Vars, cx: &mut Cx) -> (u32, Vars) {
     let n = cx.next.bump();
     let get = names::var_get(x, n);
     let put = names::var_set(x, n);
@@ -57,16 +49,22 @@ pub(super) fn rw_var_decl(
         span,
     });
     let mut env2 = env.clone();
-    env2.insert(
-        x.into(),
-        Binding::Var(VarOps {
-            get: get.clone(),
-            put: put.clone(),
-        }),
-    );
-    let rest2 = rw(rest, &env2, cx)?;
+    env2.insert(x.into(), Binding::Var(VarOps { get, put }));
+    (n, env2)
+}
+
+pub(super) fn finish(
+    x: &str,
+    n: u32,
+    span: Span,
+    init2: S<Expr<Core>>,
+    rest2: S<Expr<Core>>,
+    cx: &Cx,
+) -> Result<S<Expr<Core>>, TypeError> {
+    let get = names::var_get(x, n);
+    let put = names::var_set(x, n);
     let ops: BTreeSet<String> = [get.clone(), put.clone()].into();
-    if let Some(bad) = escapes(&rest2, &ops, &cx.ctors, &mut BTreeSet::new()) {
+    if let Some(bad) = escapes(&rest2, &ops, &cx.ctors) {
         return Err(ErrKind::VarEscapes { var: x.to_string() }.at(bad));
     }
     // \(s) -> k(s)(s) | \(s) -> k(())(v) | \(s) -> r

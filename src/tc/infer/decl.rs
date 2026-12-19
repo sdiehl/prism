@@ -2,9 +2,11 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::mem;
 
 use super::super::context::collect_row_names;
-use super::defaulting::default_open_rows;
+use super::super::subsume::without_labels_once;
+use super::defaulting::{default_except, default_open_rows};
 use super::diagnostics::{forall_ty_binders, poly_recursion_hint};
 use crate::error::{ErrKind, TypeError};
+use crate::names;
 use crate::sym::Sym;
 use crate::syntax::ast::{self, Core, Decl};
 use crate::types::deps;
@@ -46,20 +48,22 @@ struct DeclSeed {
 // Core, producing a false "never performed" warning followed by E9996. Type
 // recursion stays polymorphic: the quantified type variables refresh per
 // instantiation; the effect rows are shared across the group.
-fn recursive_scheme(scheme: Type, seed: &DeclSeed) -> Type {
-    match scheme {
-        Type::Forall(v, b) => Type::Forall(v, Box::new(recursive_scheme(*b, seed))),
-        Type::RowForall(v, b) => {
-            // A signature row is flexible in the body. Recursive calls
-            // must see its solution, including any purity constraint.
-            let Some(id) = seed.signature_rows.get(v.as_str()) else {
-                return Type::RowForall(v, Box::new(recursive_scheme(*b, seed)));
-            };
-            recursive_scheme(b.subst_row_var(v, &EffRow::Exist(*id)), seed)
+fn recursive_scheme(mut scheme: Type, seed: &DeclSeed) -> Type {
+    // Keep type quantifiers. Reuse the seeded rows and anonymous holes
+    // so recursive calls see the same residuals as the declaration.
+    let mut current = &mut scheme;
+    loop {
+        match current {
+            Type::Forall(_, body) => current = body,
+            Type::RowForall(_, body) => *current = body.take(),
+            Type::Fun(..) => {
+                *current = seed.self_ty.clone();
+                break;
+            }
+            _ => break,
         }
-        Type::Fun(ps, _, r) => Type::Fun(ps, EffRow::Exist(seed.mu), r),
-        other => other,
     }
+    scheme
 }
 
 impl Tc<'_> {
@@ -73,14 +77,14 @@ impl Tc<'_> {
         signature_rows: BTreeSet<u32>,
         f: impl FnOnce(&mut Self) -> R,
     ) -> R {
-        let prev = self.cur_self.replace(SelfRef {
+        let prev = self.decl.cur_self.replace(SelfRef {
             name,
             self_ty: ty,
             constraints: cs,
             signature_rows,
         });
         let r = f(self);
-        self.cur_self = prev;
+        self.decl.cur_self = prev;
         r
     }
 
@@ -88,11 +92,11 @@ impl Tc<'_> {
     // out of the shared buffers is what keeps a group's members separable: each is
     // rendered under its own naming, and the buffers are refilled by the next body.
     fn defer_spans(&mut self) {
-        let spans = mem::take(&mut self.pending);
-        let rows = mem::take(&mut self.pending_tooltip_rows);
-        self.deferred_spans.push_back((spans, rows));
-        self.touched_tooltip_rows.clear();
-        self.tooltip_row_scaffolds.clear();
+        let spans = mem::take(&mut self.decl.pending);
+        let rows = mem::take(&mut self.decl.pending_tooltip_rows);
+        self.decl.deferred_spans.push_back((spans, rows));
+        self.decl.touched_tooltip_rows.clear();
+        self.decl.tooltip_row_scaffolds.clear();
     }
 
     // Zonk the spans of the declaration whose scheme has just been built, and render
@@ -103,42 +107,42 @@ impl Tc<'_> {
     // naming. `renames` is also carried by the exported scheme, so body and
     // signature render with the same variable names.
     fn flush_deferred(&mut self, renames: &Renames) {
-        let Some((spans, rows)) = self.deferred_spans.pop_front() else {
+        let Some((spans, rows)) = self.decl.deferred_spans.pop_front() else {
             return;
         };
         for (id, t) in spans {
             let t = self.apply(&t);
-            self.span_types.insert(id, t);
+            self.module.span_types.insert(id, t);
         }
-        self.decl_renames = Some(renames.clone());
+        self.decl.renames = Some(renames.clone());
         // Collapsed by id first: a node pushed twice renders once, and in id order.
         let rows: BTreeMap<_, _> = rows.into_iter().collect();
         for (id, row) in rows {
-            if let Some(ty) = self.span_types.get(&id).cloned() {
+            if let Some(ty) = self.module.span_types.get(&id).cloned() {
                 let rendered = self.report_tooltip(&ty, &row);
-                self.tooltip_rows.insert(id, rendered);
+                self.module.tooltip_rows.insert(id, rendered);
             }
         }
-        self.decl_renames = None;
+        self.decl.renames = None;
     }
 
     // Zonk after resolve_all, while this declaration's solutions are still in ctx.
     fn flush_spans(&mut self) {
-        for (id, t) in mem::take(&mut self.pending) {
+        for (id, t) in mem::take(&mut self.decl.pending) {
             let t = self.apply(&t);
-            self.span_types.insert(id, t);
+            self.module.span_types.insert(id, t);
         }
-        let pending: BTreeMap<_, _> = mem::take(&mut self.pending_tooltip_rows)
+        let pending: BTreeMap<_, _> = mem::take(&mut self.decl.pending_tooltip_rows)
             .into_iter()
             .collect();
         for (id, row) in pending {
-            if let Some(ty) = self.span_types.get(&id).cloned() {
+            if let Some(ty) = self.module.span_types.get(&id).cloned() {
                 let rendered = self.report_tooltip(&ty, &row);
-                self.tooltip_rows.insert(id, rendered);
+                self.module.tooltip_rows.insert(id, rendered);
             }
         }
-        self.touched_tooltip_rows.clear();
-        self.tooltip_row_scaffolds.clear();
+        self.decl.touched_tooltip_rows.clear();
+        self.decl.tooltip_row_scaffolds.clear();
     }
 
     // Turn inference-time hole sites into stable public reports while their
@@ -146,7 +150,7 @@ impl Tc<'_> {
     // subsumption relation in a rolled-back context, so ranking cannot constrain
     // either the hole or a later candidate.
     pub(in crate::tc) fn flush_holes(&mut self) {
-        for site in mem::take(&mut self.hole_sites) {
+        for site in mem::take(&mut self.decl.hole_sites) {
             let expected = self.apply(&site.expected);
             let expected_s = self.report_type(&expected);
             let effects = self.report_row(&site.effects);
@@ -168,10 +172,10 @@ impl Tc<'_> {
                 };
                 let candidate = self.apply(&candidate);
                 let exact = candidate == expected;
-                let saved_ctx = self.ctx.clone();
+                let saved_ctx = self.decl.ctx.clone();
                 let saved_next = self.next;
                 let fits = self.subtype(&candidate, &expected).is_ok();
-                self.ctx = saved_ctx;
+                self.decl.ctx = saved_ctx;
                 self.next = saved_next;
                 if fits {
                     candidates.push(HoleCandidate {
@@ -182,7 +186,7 @@ impl Tc<'_> {
                 }
             }
             candidates.sort_by(|a, b| (!a.exact, &a.name).cmp(&(!b.exact, &b.name)));
-            self.holes.push(HoleReport {
+            self.module.holes.push(HoleReport {
                 name: site.name,
                 start: site.span.start,
                 end: site.span.end,
@@ -217,7 +221,7 @@ impl Tc<'_> {
         let pair = Type::Tuple(vec![self.apply(ty), Type::Row(self.apply_row(row))]);
         // Under the enclosing declaration's own naming where there is one, so a
         // variable shared with the signature keeps the signature's letter.
-        let shown = self.decl_renames.as_ref().map_or_else(
+        let shown = self.decl.renames.as_ref().map_or_else(
             || self.generalize(&Env::new(), &pair),
             |seed| self.generalize_seeded(&Env::new(), &pair, seed),
         );
@@ -235,14 +239,15 @@ impl Tc<'_> {
                 // still prints, since it names the caller's effects.
                 Type::Row(row) => {
                     let shown_row = Self::show_report_row(row);
-                    let silent_tail = match (row.labels().is_empty(), row.tail(), &self.decl_rows) {
-                        (true, EffRow::Var(v), Some(visible)) => {
-                            let mut in_value = BTreeSet::new();
-                            collect_row_names(&parts[0], &mut in_value);
-                            !visible.contains(v.as_str()) && !in_value.contains(v.as_str())
-                        }
-                        _ => false,
-                    };
+                    let silent_tail =
+                        match (row.labels().is_empty(), row.tail(), &self.decl.visible_rows) {
+                            (true, EffRow::Var(v), Some(visible)) => {
+                                let mut in_value = BTreeSet::new();
+                                collect_row_names(&parts[0], &mut in_value);
+                                !visible.contains(v.as_str()) && !in_value.contains(v.as_str())
+                            }
+                            _ => false,
+                        };
                     if shown_row == "{}" || silent_tail {
                         parts[0].show()
                     } else {
@@ -328,7 +333,7 @@ impl Tc<'_> {
             // self-type (shared existentials let a sibling unify structure); a
             // fully annotated function exposes its generalized annotation scheme
             // (a sibling call checks against it, supporting polymorphic recursion).
-            let visible = annotation_scheme(d, self.data)
+            let visible = annotation_scheme(d, self.session.data)
                 .map_or_else(|| seed.self_ty.clone(), |s| recursive_scheme(s, &seed));
             env.insert(Sym::from(&d.name), visible);
             seeds.push(seed);
@@ -370,12 +375,12 @@ impl Tc<'_> {
         for p in &d.params {
             if let Some(ann) = &p.ty {
                 self.check_annot_rows(ann, d.span)?;
-                demand_var_kinds(ann, self.data, &mut var_kinds, d.span)?;
+                demand_var_kinds(ann, self.session.data, &mut var_kinds, d.span)?;
             }
         }
         if let Some(ann) = &d.ret {
             self.check_annot_rows(ann, d.span)?;
-            demand_var_kinds(ann, self.data, &mut var_kinds, d.span)?;
+            demand_var_kinds(ann, self.session.data, &mut var_kinds, d.span)?;
         }
         if let Some(ls) = &d.eff {
             self.check_labels(ls, d.span)?;
@@ -396,7 +401,7 @@ impl Tc<'_> {
         // narrow `a` to `Int` is a type error rather than a silent specialization;
         // `finish_decl` re-quantifies these into the exported polymorphic scheme.
         // Row variables stay flexible (effect inference is principal).
-        let rigid_ty = signature_ty_vars(d, self.data);
+        let rigid_ty = signature_ty_vars(d, self.session.data);
         let no_rigid = BTreeSet::new();
         let mut doms = Vec::new();
         for p in &d.params {
@@ -454,6 +459,14 @@ impl Tc<'_> {
                 });
             }
         }
+        for (name, &id) in &row_ex {
+            if !name.starts_with(names::WILD) {
+                self.decl
+                    .ctx
+                    .signature_rigids
+                    .insert(id, (Sym::from(&d.name), Sym::from(name)));
+            }
+        }
         let mu = self.push_ex_row();
         let expected_row = if d.eff.is_some() {
             EffRow::canonical(expected_labels, EffRow::Empty)
@@ -479,12 +492,7 @@ impl Tc<'_> {
     // the shared seed shape and carries no label, so it defaults to empty.
     fn seed_konst(&mut self, d: &Decl<Core>) -> Result<DeclSeed, TypeError> {
         let val = match &d.ret {
-            Some(ann) => {
-                self.check_annot_rows(ann, d.span)?;
-                let mut var_kinds = BTreeMap::new();
-                demand_var_kinds(ann, self.data, &mut var_kinds, d.span)?;
-                self.convert_annot_fresh(ann)
-            }
+            Some(ann) => self.annot(ann, d.span)?,
             None => Type::Exist(self.push_ex()),
         };
         let mu = self.push_ex_row();
@@ -519,18 +527,18 @@ impl Tc<'_> {
     // program-wide, but no in-progress use or continuation summary may cross a
     // declaration/SCC-member boundary.
     fn clear_obligations(&mut self) -> Result<(), TypeError> {
-        if !self.handler_stack.is_empty() {
+        if !self.expr.handler_stack.is_empty() {
             return Err(TypeError::InternalInvariant {
                 msg: "handler scope escaped its declaration boundary".into(),
             });
         }
         self.settle_residuals()?;
-        self.wanted.clear();
-        self.num_default.clear();
-        self.neg_default.clear();
-        self.index_ops.clear();
-        self.operation_uses = OperationUses::default();
-        self.precise_calls.clear();
+        self.decl.wanted.clear();
+        self.decl.num_default.clear();
+        self.decl.neg_default.clear();
+        self.decl.index_ops.clear();
+        self.expr.operation_uses = OperationUses::default();
+        self.decl.precise_calls.clear();
         Ok(())
     }
 
@@ -541,24 +549,29 @@ impl Tc<'_> {
             env2.insert_local(Sym::from(&p.name), t.clone());
         }
         let self_entry = if d.constraints.is_empty() {
-            annotation_scheme(d, self.data)
+            annotation_scheme(d, self.session.data)
                 .map_or_else(|| seed.self_ty.clone(), |s| recursive_scheme(s, seed))
         } else {
             seed.self_ty.clone()
         };
         env2.insert(Sym::from(&d.name), self_entry);
-        let saved_row = self.cur_row.replace(RowScope {
+        let saved_row = self.expr.cur_row.replace(RowScope {
             tail: seed.mu,
             prefix: Vec::new(),
             expected: seed.expected_row.clone(),
             outer: self.enclosing_tails(),
         });
         let checked = self.in_row_scope(&seed.scope, |tc| {
+            let mut signature_rows = BTreeSet::new();
+            for ty in seed.doms.iter().chain([&seed.ret]) {
+                ty.free_exist_row(&mut signature_rows);
+            }
+            signature_rows.extend(seed.signature_rows.values().copied());
             tc.with_self(
                 d.name.clone(),
                 seed.self_ty.clone(),
                 seed.cur.clone(),
-                seed.signature_rows.values().copied().collect(),
+                signature_rows,
                 |tc| {
                     tc.check(&env2, &d.body, &seed.ret)?;
                     tc.settle_residuals()?;
@@ -566,7 +579,7 @@ impl Tc<'_> {
                 },
             )
         });
-        self.cur_row = saved_row;
+        self.expr.cur_row = saved_row;
         checked?;
         // Held, not read. This declaration's own constraints are settled here, but a
         // mutually recursive sibling's are not. In `Cli@lex_go`, the later
@@ -587,6 +600,18 @@ impl Tc<'_> {
         // existential also reachable from the parameter or return types means
         // the body forwards interface effects (a higher-order argument's, or a
         // returned computation's), which can suspend.
+        // A named inference hole in the declaration row shares the
+        // residual after removing each written occurrence exactly once.
+        if let Some(name) = d.eff_tail.as_ref().filter(|v| v.starts_with(names::WILD)) {
+            if let Some(&id) = seed.signature_rows.get(name) {
+                let mut residual = self.apply_row(&EffRow::Exist(seed.mu));
+                for label in seed.expected_row.labels() {
+                    residual = without_labels_once(&residual, &BTreeSet::from([label.name]));
+                }
+                self.unify_row(&EffRow::Exist(id), &residual)
+                    .map_err(|e| e.at(d.span))?;
+            }
+        }
         let row = self.apply_row(&EffRow::Exist(seed.mu));
         let closed = match row.tail() {
             EffRow::Empty => true,
@@ -603,7 +628,33 @@ impl Tc<'_> {
             }
             EffRow::Extend(..) => false,
         };
-        self.body_witness.insert(
+        if !closed
+            && d.eff.is_some()
+            && !d
+                .eff_tail
+                .as_deref()
+                .is_some_and(|v| v.starts_with(names::WILD))
+        {
+            let promised = d
+                .eff_tail
+                .as_ref()
+                .and_then(|n| seed.signature_rows.get(n))
+                .map_or(EffRow::Empty, |id| self.apply_row(&EffRow::Exist(*id)));
+            if row.tail() != promised.tail() {
+                // An unannotated callback can supply the unused portion of
+                // the declared row. The solver rejects specializing a named
+                // signature row or equating two distinct rigid tails.
+                let mut available =
+                    EffRow::canonical(seed.expected_row.labels().into_iter().cloned(), promised);
+                for label in row.labels() {
+                    available = without_labels_once(&available, &BTreeSet::from([label.name]));
+                }
+                self.unify_row(row.tail(), &available)
+                    .map_err(|e| e.at(d.span))?;
+            }
+        }
+        let row = self.apply_row(&row);
+        self.module.body_witness.insert(
             d.name.clone(),
             BodyWitness {
                 effects: row.label_names(),
@@ -626,11 +677,18 @@ impl Tc<'_> {
         // a parameter's row variable survive as effect polymorphism. A function
         // additionally keeps its own latent row open so it fits an effectful
         // context by solving that variable under row unification.
-        let self_ty = default_open_rows(&self.apply(&seed.self_ty));
+        let mut keep = BTreeSet::new();
+        for id in seed.signature_rows.values() {
+            if self.decl.ctx.signature_rigids.contains_key(id) {
+                self.apply_row(&EffRow::Exist(*id))
+                    .free_exist_row(&mut keep);
+            }
+        }
+        let self_ty = default_except(&self.apply(&seed.self_ty), keep);
         let (g, renames) = self.generalize_decl_map(env, &self_ty);
-        self.decl_rows = Some(visible_rows(&g));
+        self.decl.visible_rows = Some(visible_rows(&g));
         self.flush_deferred(&renames);
-        self.decl_rows = None;
+        self.decl.visible_rows = None;
         if !d.constraints.is_empty() {
             // The scheme's quantified type variables; a constraint may mention only
             // these. A rigid signature variable that no parameter or result uses is
@@ -664,7 +722,7 @@ impl Tc<'_> {
                     head: t2,
                 });
             }
-            self.constrained.insert(
+            self.module.constrained.insert(
                 Sym::from(&d.name),
                 ConstrainedScheme {
                     scheme: g.clone(),
@@ -737,10 +795,7 @@ impl Tc<'_> {
         self.clear_obligations()?;
         let (ty, effs) = self.scoped_effects_expected(EffRow::Empty, |tc| {
             let ty = if let Some(ann) = &d.ret {
-                tc.check_annot_rows(ann, d.span)?;
-                let mut var_kinds = BTreeMap::new();
-                demand_var_kinds(ann, tc.data, &mut var_kinds, d.span)?;
-                let t = tc.convert_annot_fresh(ann);
+                let t = tc.annot(ann, d.span)?;
                 tc.check(env, &d.body, &t)?;
                 Ok(t)
             } else {
@@ -756,12 +811,12 @@ impl Tc<'_> {
         // scheme it returns exactly the one this returned when it ran last.
         let t = default_open_rows(&self.apply(&ty));
         let (scheme, renames) = self.generalize_decl_map(env, &t);
-        self.decl_renames = Some(renames);
-        self.decl_rows = Some(visible_rows(&scheme));
+        self.decl.renames = Some(renames);
+        self.decl.visible_rows = Some(visible_rows(&scheme));
         self.flush_spans();
         self.flush_holes();
-        self.decl_renames = None;
-        self.decl_rows = None;
+        self.decl.renames = None;
+        self.decl.visible_rows = None;
         Ok((scheme, effs))
     }
 
@@ -828,7 +883,7 @@ impl Tc<'_> {
             // Recorded before the check below consumes it: this row is the only
             // account of what an instance method performs, since a method is
             // checked from inside its instance and never becomes a `DeclInfo`.
-            self.method_effects.insert(
+            self.module.method_effects.insert(
                 Sym::from(crate::names::instance_method(&inst.name, &m.name)),
                 effs.clone(),
             );

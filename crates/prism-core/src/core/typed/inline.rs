@@ -17,6 +17,7 @@
 //! whole-program: it does not confine itself to one strongly connected
 //! component.
 
+use prism_common::worklist::{self, Stk};
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::types::ty::EffRow;
@@ -31,8 +32,8 @@ use super::summary::{summarize, AllocBound, CaptureState, FunctionSummary, Resul
 use super::traverse::{bind_value, Visit};
 use super::verify::{representation_preserving_stable, substitute_core_type};
 use super::{
-    on_core_stack, CoreInstantiation, TypedBinder, TypedComp, TypedCompKind, TypedCore,
-    TypedCoreFn, TypedValue, TypedValueKind, UncheckedTypedCore,
+    CoreInstantiation, TypedBinder, TypedComp, TypedCompKind, TypedCore, TypedCoreFn, TypedValue,
+    TypedValueKind, UncheckedTypedCore,
 };
 
 // The node budget for summary-admitted multi-site bodies. Splicing duplicates
@@ -57,10 +58,10 @@ impl InlineStats {
 /// Inline single-call-site non-recursive functions, preserving every witness.
 #[must_use]
 pub fn inline<P>(core: TypedCore<P>) -> (UncheckedTypedCore<P>, InlineStats) {
-    on_core_stack(|| inline_on_core_stack(core))
+    inline_functions(core)
 }
 
-fn inline_on_core_stack<P>(core: TypedCore<P>) -> (UncheckedTypedCore<P>, InlineStats) {
+fn inline_functions<P>(core: TypedCore<P>) -> (UncheckedTypedCore<P>, InlineStats) {
     let names: BTreeSet<Sym> = core
         .functions()
         .iter()
@@ -254,47 +255,45 @@ struct Inliner<'a> {
 impl Rewrite for Inliner<'_> {
     type Ctx = ();
 
-    fn comp(&mut self, comp: &TypedComp, cx: &()) -> TypedComp {
-        // Spliced-chain inlining recurses per call site; grow stack segments
-        // inside the recursion, same discipline as `descend_comp`.
-        on_core_stack(|| {
-            if let TypedCompKind::Call {
-                callee,
-                instantiation,
-                args,
-            } = &comp.kind
-            {
-                if let Some(&function) = self.fns.get(callee) {
-                    let row_neutral =
-                        !self.multi_site.contains(callee) || comp.sig.effects() == &EffRow::Empty;
-                    if function.params.len() == args.len() {
-                        let args: Vec<TypedValue> =
-                            args.iter().map(|arg| self.value(arg, cx)).collect();
-                        if row_neutral && arguments_admissible(function, instantiation, &args) {
-                            if let Some(spliced) =
-                                inline_call(function, instantiation, &args, &mut self.counter)
-                            {
-                                self.ticks += 1;
-                                // Recurse into the spliced body: a single-call-site
-                                // callee it in turn calls is still single-site (its
-                                // one site just moved here), so one sweep inlines
-                                // the whole chain.
-                                return self.comp(&spliced, cx);
-                            }
+    async fn comp_step(&mut self, stk: &mut Stk, comp: &TypedComp, cx: &()) -> TypedComp {
+        if let TypedCompKind::Call {
+            callee,
+            instantiation,
+            args,
+        } = &comp.kind
+        {
+            if let Some(&function) = self.fns.get(callee) {
+                let row_neutral =
+                    !self.multi_site.contains(callee) || comp.sig.effects() == &EffRow::Empty;
+                if function.params.len() == args.len() {
+                    let args: Vec<TypedValue> = worklist::map(args.iter(), async |arg| {
+                        self.value_child(stk, arg, cx).await
+                    })
+                    .await;
+                    if row_neutral && arguments_admissible(function, instantiation, &args) {
+                        if let Some(spliced) =
+                            inline_call(function, instantiation, &args, &mut self.counter)
+                        {
+                            self.ticks += 1;
+                            // Recurse into the spliced body: a single-call-site
+                            // callee it in turn calls is still single-site (its
+                            // one site just moved here), so one sweep inlines
+                            // the whole chain.
+                            return self.comp_child(stk, &spliced, cx).await;
                         }
-                        return TypedComp::new(
-                            comp.sig.clone(),
-                            TypedCompKind::Call {
-                                callee: *callee,
-                                instantiation: instantiation.clone(),
-                                args,
-                            },
-                        );
                     }
+                    return TypedComp::new(
+                        comp.sig.clone(),
+                        TypedCompKind::Call {
+                            callee: *callee,
+                            instantiation: instantiation.clone(),
+                            args,
+                        },
+                    );
                 }
             }
-            self.descend_comp(comp, cx)
-        })
+        }
+        self.descend_comp_step(stk, comp, cx).await
     }
 }
 
@@ -398,7 +397,7 @@ fn inline_call(
 #[cfg(test)]
 mod tests {
     use super::super::CompSig;
-    use std::{collections::BTreeMap, mem, thread};
+    use std::collections::BTreeMap;
 
     use crate::core::{CoreOp, EffectStrategy, OpGrades};
     use crate::flags::DynFlags;
@@ -411,7 +410,6 @@ mod tests {
     use super::*;
 
     const DEEP_INLINE_QUERY_NODE_COUNT: usize = 50_000;
-    const ORDINARY_TEST_STACK: usize = 2 * 1024 * 1024;
 
     fn sym(name: &str) -> Sym {
         Sym::new(name)
@@ -441,32 +439,22 @@ mod tests {
 
     #[test]
     fn inline_queries_handle_deep_terms_on_an_ordinary_stack() {
-        thread::Builder::new()
-            .name("deep-inline-queries".into())
-            .stack_size(ORDINARY_TEST_STACK)
-            .spawn(|| {
-                let mut value = TypedValue::new(source(Type::Int), TypedValueKind::Int(0));
-                for index in 0..DEEP_INLINE_QUERY_NODE_COUNT {
-                    let ty = if index % 2 == 0 {
-                        source(Type::Char)
-                    } else {
-                        source(Type::Int)
-                    };
-                    value = TypedValue::new(ty, TypedValueKind::Reinterpret(Box::new(value)));
-                }
-                let mut body = ret(value);
-                for _ in 0..DEEP_INLINE_QUERY_NODE_COUNT {
-                    let sig = body.sig().clone();
-                    body = TypedComp::new(sig, TypedCompKind::Mask(Vec::new(), Box::new(body)));
-                }
-
-                assert_eq!(body_size(&body), DEEP_INLINE_QUERY_NODE_COUNT + 1);
-                assert!(casts_verify(&body));
-                mem::forget(body);
-            })
-            .expect("spawn deep inline-query test")
-            .join()
-            .expect("deep inline-query test panicked");
+        let mut value = TypedValue::new(source(Type::Int), TypedValueKind::Int(0));
+        for index in 0..DEEP_INLINE_QUERY_NODE_COUNT {
+            let ty = if index % 2 == 0 {
+                source(Type::Char)
+            } else {
+                source(Type::Int)
+            };
+            value = TypedValue::new(ty, TypedValueKind::Reinterpret(Box::new(value)));
+        }
+        let mut body = ret(value);
+        for _ in 0..DEEP_INLINE_QUERY_NODE_COUNT {
+            let sig = body.sig().clone();
+            body = TypedComp::new(sig, TypedCompKind::Mask(Vec::new(), Box::new(body)));
+        }
+        assert_eq!(body_size(&body), DEEP_INLINE_QUERY_NODE_COUNT + 1);
+        assert!(casts_verify(&body));
     }
 
     // `g(z) = z`, an Int -> Int leaf callee referenced by several fixtures below.

@@ -1,0 +1,3 @@
+fn both(f : () -> Unit ! {| e}, g : () -> Unit ! {| r}) : Unit =
+  f()
+  g()

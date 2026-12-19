@@ -53,6 +53,8 @@ jobs:
       - run: python3 scripts/test_shard_assignment.py
       - run: python3 scripts/test_line_budget.py
       - run: python3 scripts/line_budget.py
+      - run: python3 scripts/check_stack.py
+      - run: python3 -m unittest scripts/test_bisect_passes.py
       - run: python3 scripts/test_check_test_programs.py
       - run: python3 scripts/check_test_programs.py
 

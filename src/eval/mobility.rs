@@ -24,7 +24,7 @@
 use std::rc::Rc;
 
 use super::kont::{decode_kont, encode_kont, Kont, KontState, Portability, SuspendError};
-use super::{Frame, Machine, Outcome, Rv, State};
+use super::{Frame, Machine, Rv, State};
 
 // The classification codes, in step with the `#define`s in
 // `runtime/prism_mobility.c` and with the `MoveError` constructors in
@@ -143,41 +143,47 @@ pub(super) fn seal(m: &mut Machine<'_>, work: &Rv) -> Result<Rv, String> {
 /// Propagates an evaluation fault raised after the landing point. A malformed
 /// envelope, a foreign one, an uncertified one, and a host with no mobility are
 /// classified answers rather than faults.
-pub(super) fn land(m: &mut Machine<'_>, envelope: &Rv) -> Result<Rv, String> {
+pub(super) fn land(
+    m: &mut Machine<'_>,
+    stack: &mut Vec<Frame>,
+    envelope: &Rv,
+) -> Result<State, String> {
+    let refused = |code| Ok(State::Ret(err(code)));
     let Rv::Buf(bytes) = envelope else {
-        return Ok(err(MALFORMED));
+        return refused(MALFORMED);
     };
     let Some(bundle) = m.execution_identity()? else {
-        return Ok(err(UNSUPPORTED));
+        return refused(UNSUPPORTED);
     };
     let Ok(kont) = decode_kont(bytes) else {
-        return Ok(err(MALFORMED));
+        return refused(MALFORMED);
     };
     if kont.bundle != bundle {
-        return Ok(err(FOREIGN));
+        return refused(FOREIGN);
     }
     if kont.portable != Portability::Checked {
-        return Ok(err(UNCERTIFIED));
+        return refused(UNCERTIFIED);
     }
     // The registers the cut threads: the landed suffix continues the sealing
-    // run's random stream and observation count, not this host's.
-    let caller = m.fn_name;
+    // run's random stream and observation count, not this host's. The host's
+    // own name comes back when the suffix returns through its floor frame; the
+    // random stream and observation count stay where the suffix left them,
+    // because those did advance.
+    m.landings.push(m.fn_name);
     m.rng = kont.rng;
     m.fn_name = kont.fn_name;
     m.observed = kont.observed;
-    let state = match kont.state {
+    // The suffix runs on the host's own loop, above a floor frame, so landings
+    // nested inside landings cost heap frames and no native stack.
+    stack.push(Frame::Landed);
+    stack.extend(kont.stack);
+    Ok(match kont.state {
         KontState::Eval(c, env) => State::Eval(c, env),
         KontState::Ret(v) => State::Ret(v),
-    };
-    let outcome = m.run_loop(kont.stack, state);
-    // The landing host's own continuation resumes under its own name; the random
-    // stream and observation count stay where the landed suffix left them,
-    // because those did advance.
-    m.fn_name = caller;
-    match outcome? {
-        Outcome::Done(_) => Ok(ok(Rv::Unit)),
-        // No step budget is set on this machine's landing, so the loop cannot
-        // pause inside one.
-        Outcome::Suspended { .. } => Err("landed continuation paused unexpectedly".into()),
-    }
+    })
+}
+
+/// What a landing answers once its suffix has run to completion.
+pub(super) fn landed() -> Rv {
+    ok(Rv::Unit)
 }

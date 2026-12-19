@@ -1071,4 +1071,12 @@ pub(super) const ENTRIES: &[Explanation] = &[
         example: "effect Ask\n  ask() : Int\n\nfn go() =\n  handle ask() with\n    finally => println(\"a\")\n    finally => println(\"b\")\n    ask() resume k => k(1)",
         fix: "Merge the two bodies into one `finally` clause.",
     },
+    Explanation {
+        code: "E6091",
+        title: "a default argument depends on itself",
+        prose: "The compiler fills omitted arguments at the call site. Expanding this \
+                default leads back to the same missing argument, so expansion cannot finish.",
+        example: "fn f(x, y := f(0)) = y\n\nfn main() = println(f(1))",
+        fix: "Supply the missing argument in the nested call or use a nonrecursive default.",
+    },
 ];

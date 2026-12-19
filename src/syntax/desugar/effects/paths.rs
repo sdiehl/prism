@@ -1,3 +1,6 @@
+// These continuations borrow the current worker's heap stack and never migrate.
+#![allow(clippy::future_not_send)]
+
 //! Lowering of the optic path steps (`each`, `?Ctor`) to ordinary core.
 //!
 //! `each` becomes an `fmap` over a functor; `?Ctor` becomes a `match` that
@@ -22,11 +25,12 @@ use std::collections::BTreeMap;
 
 use marginalia::Span;
 
-use super::{rw, synth_span, Cx, Vars};
+use super::{synth_span, Cx};
 use crate::error::{ErrKind, TypeError};
-use crate::syntax::ast::{Arm, Core, Expr, PathOp, PathStep, Pattern, Sugar, S};
+use crate::syntax::ast::{Arm, Expr, PathOp, PathStep, Pattern, Sugar, S};
 use crate::syntax::desugar::{call, evar, lam1, sp, spat};
 use crate::{kw, names};
+use prism_common::worklist::{Descend, Stack, Stk};
 
 type Path = (Vec<PathStep>, PathOp);
 
@@ -48,24 +52,27 @@ pub(super) fn has_optic(ups: &[Path]) -> bool {
 pub(super) fn lower_optics(
     base: &S<Expr>,
     ups: &[Path],
-    env: &Vars,
     cx: &mut Cx,
     span: Span,
-) -> Result<S<Expr<Core>>, TypeError> {
+) -> Result<S<Expr>, TypeError> {
     conflict_check(ups, span)?;
     let bname = names::path_base(cx.next.bump());
-    let body = build_update(&evar(&bname, synth_span(cx)), ups.to_vec(), cx, span)?;
+    let root = evar(&bname, synth_span(cx));
+    let body = Stack::new()
+        .enter(|stk| build_update(stk, &root, ups.to_vec(), cx, span))
+        .finish()?;
     let letted = sp(
         Expr::Let(bname, Box::new(base.clone()), Box::new(body)),
         synth_span(cx),
     );
-    rw(&letted, env, cx)
+    Ok(letted)
 }
 
 // The surface update for `{ base | paths }`, where `base` is a bound variable.
 // When a path starts with an optic step the base is the optic target; otherwise
 // it is a record, and `optic`-bearing fields are set to the lowered traversal.
-fn build_update(
+async fn build_update(
+    stk: &mut Stk,
     base: &S<Expr>,
     paths: Vec<Path>,
     cx: &mut Cx,
@@ -75,7 +82,7 @@ fn build_update(
         .iter()
         .any(|(steps, _)| steps.first().is_some_and(|s| !is_field(s)))
     {
-        return dispatch(base.clone(), paths, cx, span);
+        return dispatch(stk, base.clone(), paths, cx, span).await;
     }
     let mut field_paths: Vec<Path> = Vec::new();
     let mut groups: BTreeMap<Vec<String>, Vec<Path>> = BTreeMap::new();
@@ -94,7 +101,7 @@ fn build_update(
     }
     for (prefix, rests) in groups {
         let container = field_chain(base, &prefix, cx);
-        let built = dispatch(container, rests, cx, span)?;
+        let built = dispatch(stk, container, rests, cx, span).await?;
         let prefix_steps = prefix.into_iter().map(PathStep::Field).collect();
         field_paths.push((prefix_steps, PathOp::Set(built)));
     }
@@ -106,7 +113,8 @@ fn build_update(
 
 // All paths' first step is an optic step (homogeneous in kind by the target's
 // type). `each` fans out with `fmap`; `?Ctor` narrows with a `match`.
-fn dispatch(
+async fn dispatch(
+    stk: &mut Stk,
     target: S<Expr>,
     paths: Vec<Path>,
     cx: &mut Cx,
@@ -118,11 +126,11 @@ fn dispatch(
                 .into_iter()
                 .map(|(s, op)| (s[1..].to_vec(), op))
                 .collect();
-            map_over(target, rests, cx, span)
+            map_over(stk, target, rests, cx, span).await
         }
-        PathStep::Case(_) => case_over(target, paths, cx, span),
-        PathStep::Index(_) => index_over(target, paths, cx, span),
-        PathStep::Where(_) => where_guard(target, paths, cx, span),
+        PathStep::Case(_) => case_over(stk, target, paths, cx, span).await,
+        PathStep::Index(_) => index_over(stk, target, paths, cx, span).await,
+        PathStep::Where(_) => where_guard(stk, target, paths, cx, span).await,
         PathStep::Field(_) => unreachable!("dispatch is only entered on an optic step"),
     }
 }
@@ -130,7 +138,8 @@ fn dispatch(
 // `if p(focus) then <rest> else focus`: apply the rest only to a focus the
 // predicate keeps, passing the rest through unchanged. The predicate is the one
 // the first path carries; sibling paths through the same filter share it.
-fn where_guard(
+async fn where_guard(
+    stk: &mut Stk,
     focus: S<Expr>,
     paths: Vec<Path>,
     cx: &mut Cx,
@@ -144,7 +153,7 @@ fn where_guard(
         .into_iter()
         .map(|(s, op)| (s[1..].to_vec(), op))
         .collect();
-    let kept = apply_paths(focus.clone(), stripped, cx, span)?;
+    let kept = apply_paths(stk, focus.clone(), stripped, cx, span).await?;
     let cond = call(pred, vec![focus.clone()], synth_span(cx));
     Ok(sp(
         Expr::If(Box::new(cond), Box::new(kept), Box::new(focus)),
@@ -157,7 +166,8 @@ fn where_guard(
 // (overlapping indices are last-wins, which sequencing gives for free). The
 // element is read once into a binder so an effectful/expensive index is not
 // re-evaluated.
-fn index_over(
+async fn index_over(
+    stk: &mut Stk,
     target: S<Expr>,
     paths: Vec<Path>,
     cx: &mut Cx,
@@ -191,7 +201,10 @@ fn index_over(
         } else {
             let e = names::path_each(cx.next.bump());
             let read = index_read(&v, idx.clone(), cx);
-            let new = build_update(&evar(&e, synth_span(cx)), vec![(rest, op)], cx, span)?;
+            let elem = evar(&e, synth_span(cx));
+            let new = stk
+                .descend(|stk| build_update(stk, &elem, vec![(rest, op)], cx, span))
+                .await?;
             let set = index_set(&v, idx, new, cx);
             let body = sp(Expr::Let(e, Box::new(read), Box::new(set)), synth_span(cx));
             default_to(&v, body, cx)
@@ -234,7 +247,8 @@ fn default_to(v: &str, body: S<Expr>, cx: &mut Cx) -> S<Expr> {
 
 // `fmap(.., container)` applying the per-element `rests` (the steps after the
 // `each`) to each element.
-fn map_over(
+async fn map_over(
+    stk: &mut Stk,
     container: S<Expr>,
     rests: Vec<Path>,
     cx: &mut Cx,
@@ -256,14 +270,18 @@ fn map_over(
         }
     }
     let ename = names::path_each(cx.next.bump());
-    let body = build_update(&evar(&ename, synth_span(cx)), rests, cx, span)?;
+    let elem = evar(&ename, synth_span(cx));
+    let body = stk
+        .descend(|stk| build_update(stk, &elem, rests, cx, span))
+        .await?;
     let lam = lam1(&ename, body, synth_span(cx));
     Ok(fmap_call(lam, container, cx))
 }
 
 // `match target of { C(fields) => C(updated); ..; _ => target }`: rebuild each
 // focused constructor, leaving the rest untouched (the prism law for update).
-fn case_over(
+async fn case_over(
+    stk: &mut Stk,
     target: S<Expr>,
     paths: Vec<Path>,
     cx: &mut Cx,
@@ -315,7 +333,8 @@ fn case_over(
             by_field.entry(idx).or_default().push((s[1..].to_vec(), op));
         }
         for (idx, fpaths) in by_field {
-            new_args[idx] = apply_paths(evar(&binders[idx], synth_span(cx)), fpaths, cx, span)?;
+            let field = evar(&binders[idx], synth_span(cx));
+            new_args[idx] = apply_paths(stk, field, fpaths, cx, span).await?;
         }
         let rebuilt = call(evar(&ctor, synth_span(cx)), new_args, synth_span(cx));
         let body = match whole {
@@ -355,8 +374,10 @@ fn case_over(
 }
 
 // Apply `paths` to a focus expression: a lone terminal applies the op directly
-// (`= v` is `v`, `~ f` is `f(focus)`); otherwise recurse through `build_update`.
-fn apply_paths(
+// (`= v` is `v`, `~ f` is `f(focus)`); otherwise recurse through `build_update`
+// on a fresh heap frame, so a long path costs no native stack.
+async fn apply_paths(
+    stk: &mut Stk,
     focus: S<Expr>,
     paths: Vec<Path>,
     cx: &mut Cx,
@@ -370,7 +391,8 @@ fn apply_paths(
             });
         }
     }
-    build_update(&focus, paths, cx, span)
+    stk.descend(|stk| build_update(stk, &focus, paths, cx, span))
+        .await
 }
 
 // `s.[path]`: the list of foci `path` selects, the read twin of the update. A
@@ -379,19 +401,21 @@ fn apply_paths(
 pub(super) fn read_path(
     base: &S<Expr>,
     steps: &[PathStep],
-    env: &Vars,
     cx: &mut Cx,
     span: Span,
-) -> Result<S<Expr<Core>>, TypeError> {
-    let body = to_list(base.clone(), steps, cx, span)?;
-    rw(&body, env, cx)
+) -> Result<S<Expr>, TypeError> {
+    let body = Stack::new()
+        .enter(|stk| to_list(stk, base.clone(), steps, cx, span))
+        .finish()?;
+    Ok(body)
 }
 
 const fn nil(cx: &mut Cx) -> S<Expr> {
     sp(Expr::List(Vec::new()), synth_span(cx))
 }
 
-fn to_list(
+async fn to_list(
+    stk: &mut Stk,
     focus: S<Expr>,
     steps: &[PathStep],
     cx: &mut Cx,
@@ -408,11 +432,14 @@ fn to_list(
                 Expr::FieldAccess(Box::new(focus), f.clone()),
                 synth_span(cx),
             );
-            to_list(inner, rest, cx, span)
+            stk.descend(|stk| to_list(stk, inner, rest, cx, span)).await
         }
         PathStep::Each => {
             let e = names::path_each(cx.next.bump());
-            let body = to_list(evar(&e, synth_span(cx)), rest, cx, span)?;
+            let elem = evar(&e, synth_span(cx));
+            let body = stk
+                .descend(|stk| to_list(stk, elem, rest, cx, span))
+                .await?;
             let lam = lam1(&e, body, synth_span(cx));
             // concat_map(\e -> <foci of e>, focus)
             Ok(call(
@@ -422,7 +449,9 @@ fn to_list(
             ))
         }
         PathStep::Where(pred) => {
-            let kept = to_list(focus.clone(), rest, cx, span)?;
+            let kept = stk
+                .descend(|stk| to_list(stk, focus.clone(), rest, cx, span))
+                .await?;
             let cond = call(pred.clone(), vec![focus], synth_span(cx));
             let none = nil(cx);
             Ok(sp(
@@ -435,7 +464,9 @@ fn to_list(
                 Expr::Index(Box::new(focus), Box::new(idx.clone())),
                 synth_span(cx),
             );
-            let inner = to_list(read, rest, cx, span)?;
+            let inner = stk
+                .descend(|stk| to_list(stk, read, rest, cx, span))
+                .await?;
             // An out-of-range index selects no focus.
             let none = nil(cx);
             Ok(sp(
@@ -443,12 +474,13 @@ fn to_list(
                 synth_span(cx),
             ))
         }
-        PathStep::Case(ctor) => to_list_case(focus, ctor, rest, cx, span),
+        PathStep::Case(ctor) => to_list_case(stk, focus, ctor, rest, cx, span).await,
     }
 }
 
 // `match focus of { C(fields) => <foci>; _ => [] }`: preview through a prism.
-fn to_list_case(
+async fn to_list_case(
+    stk: &mut Stk,
     focus: S<Expr>,
     ctor: &str,
     rest: &[PathStep],
@@ -472,7 +504,9 @@ fn to_list_case(
             }
             .at(span)
         })?;
-        to_list(evar(&binders[idx], synth_span(cx)), &rest[1..], cx, span)?
+        let field = evar(&binders[idx], synth_span(cx));
+        stk.descend(|stk| to_list(stk, field, &rest[1..], cx, span))
+            .await?
     } else if rest.is_empty() {
         // `?C` alone previews the whole matched constructor.
         let rebuilt = call(

@@ -418,40 +418,28 @@ fn pop_max(results: &mut Vec<usize>, count: usize) -> usize {
 
 #[cfg(test)]
 mod tests {
-    use std::{mem, thread};
 
     use super::*;
 
     const DEEP_BIND_COUNT: usize = 20_000;
-    const ORDINARY_TEST_STACK: usize = 2 * 1024 * 1024;
 
     #[test]
     fn lint_handles_deep_reuse_spines_on_an_ordinary_stack() {
-        thread::Builder::new()
-            .name("deep-core-lint".into())
-            .stack_size(ORDINARY_TEST_STACK)
-            .spawn(|| {
-                let token = Sym::new("reuse_token");
-                let mut body = Comp::Reuse(token, Value::Ctor("Cell".into(), 0, Vec::new()));
-                for _ in 0..DEEP_BIND_COUNT {
-                    body = Comp::Bind(
-                        Box::new(Comp::Return(Value::Int(0))),
-                        Sym::new("_"),
-                        Box::new(body),
-                    );
-                }
-                let core = program(Comp::WithReuse {
-                    token,
-                    freed: Value::Int(0),
-                    body: Box::new(body),
-                });
-
-                assert_eq!(lint(&core, PassStage::Late), Ok(()));
-                mem::forget(core);
-            })
-            .expect("spawn deep Core Lint test")
-            .join()
-            .expect("deep Core Lint test panicked");
+        let token = Sym::new("reuse_token");
+        let mut body = Comp::Reuse(token, Value::Ctor("Cell".into(), 0, Vec::new()));
+        for _ in 0..DEEP_BIND_COUNT {
+            body = Comp::Bind(
+                Box::new(Comp::Return(Value::Int(0))),
+                Sym::new("_"),
+                Box::new(body),
+            );
+        }
+        let core = program(Comp::WithReuse {
+            token,
+            freed: Value::Int(0),
+            body: Box::new(body),
+        });
+        assert_eq!(lint(&core, PassStage::Late), Ok(()));
     }
 
     #[test]

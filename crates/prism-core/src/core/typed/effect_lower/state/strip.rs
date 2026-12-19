@@ -1,5 +1,9 @@
 //! Witness-preserving fold-clause stripping.
 
+use std::borrow::Cow;
+
+use prism_common::worklist::{Descend, Stack, Stk};
+
 use super::super::as_var;
 use super::thread::{a_kind, resume_arg};
 use super::{
@@ -23,13 +27,17 @@ pub(super) fn strip_state(
     aliases: &BTreeSet<Sym>,
     acc: Sym,
 ) -> Option<(TypedComp, FoldAKind)> {
-    strip_state_go(c, aliases, acc, &BTreeMap::new())
+    let subst = BTreeMap::new();
+    Stack::new()
+        .enter(|stk| strip_state_go(stk, c, aliases, acc, &subst))
+        .finish()
 }
 
 /// `subst` accumulates the pure `return v to x` aliases seen so far, so a resume
 /// argument that is itself an A-normal-form binder (`return s to t; k(t)(..)`)
 /// resolves back to the accumulator before its kind is classified.
-fn strip_state_go(
+async fn strip_state_go(
+    stk: &mut Stk,
     c: &TypedComp,
     aliases: &BTreeSet<Sym>,
     acc: Sym,
@@ -42,7 +50,9 @@ fn strip_state_go(
                 if as_var(v).is_some_and(|v| aliases.contains(&v)) {
                     let mut a2 = aliases.clone();
                     a2.insert(x.name());
-                    return strip_state_go(n, &a2, acc, subst);
+                    return stk
+                        .descend(|stk| strip_state_go(stk, n, &a2, acc, subst))
+                        .await;
                 }
             }
             // The double application: `m` computes the resumption `k(A)` and binds
@@ -86,7 +96,9 @@ fn strip_state_go(
             if let TypedCompKind::Return(v) = m.kind() {
                 subst2.insert(x.name(), v.clone());
             }
-            let (tail, kind) = strip_state_go(n, aliases, acc, &subst2)?;
+            let (tail, kind) = stk
+                .descend(|stk| strip_state_go(stk, n, aliases, acc, &subst2))
+                .await?;
             Some((
                 TypedComp::new(
                     tail.sig().clone(),
@@ -99,8 +111,12 @@ fn strip_state_go(
             if !free_value_vars(v).is_disjoint(aliases) {
                 return None;
             }
-            let (tt, kt) = strip_state_go(t, aliases, acc, subst)?;
-            let (te, ke) = strip_state_go(e, aliases, acc, subst)?;
+            let (tt, kt) = stk
+                .descend(|stk| strip_state_go(stk, t, aliases, acc, subst))
+                .await?;
+            let (te, ke) = stk
+                .descend(|stk| strip_state_go(stk, e, aliases, acc, subst))
+                .await?;
             if kt != ke {
                 return None;
             }
@@ -119,7 +135,9 @@ fn strip_state_go(
             let mut kind: Option<FoldAKind> = None;
             let mut out = Vec::with_capacity(arms.len());
             for (p, b) in arms {
-                let (tb, kb) = strip_state_go(b, aliases, acc, subst)?;
+                let (tb, kb) = stk
+                    .descend(|stk| strip_state_go(stk, b, aliases, acc, subst))
+                    .await?;
                 match kind {
                     Some(k) if k != kb => return None,
                     _ => kind = Some(kb),
@@ -141,25 +159,28 @@ fn strip_state_go(
 /// where the pair reads it, and the resume rebindings it holds go the way they
 /// go everywhere else.
 fn yield_beside(m: &TypedComp, aliases: &BTreeSet<Sym>, pair: &TypedValue) -> Option<TypedComp> {
-    match m.kind() {
-        TypedCompKind::App { .. } => Some(TypedComp::new(
-            CompSig::new(pair.ty().clone(), EffRow::Empty),
-            TypedCompKind::Return(pair.clone()),
-        )),
-        TypedCompKind::Bind(h, x, n) => {
-            if let TypedCompKind::Return(v) = h.kind() {
-                if as_var(v).is_some_and(|v| aliases.contains(&v)) {
-                    let mut a2 = aliases.clone();
-                    a2.insert(x.name());
-                    return yield_beside(n, &a2, pair);
-                }
+    let (mut m, mut aliases) = (m, Cow::Borrowed(aliases));
+    let mut kept = Vec::new();
+    while let TypedCompKind::Bind(h, x, n) = m.kind() {
+        m = n;
+        match h.kind() {
+            TypedCompKind::Return(v) if as_var(v).is_some_and(|v| aliases.contains(&v)) => {
+                aliases.to_mut().insert(x.name());
             }
-            let tail = yield_beside(n, aliases, pair)?;
-            Some(TypedComp::new(
-                tail.sig().clone(),
-                TypedCompKind::Bind(h.clone(), x.clone(), Box::new(tail)),
-            ))
+            _ => kept.push((h, x)),
         }
-        _ => None,
     }
+    let TypedCompKind::App { .. } = m.kind() else {
+        return None;
+    };
+    let answer = TypedComp::new(
+        CompSig::new(pair.ty().clone(), EffRow::Empty),
+        TypedCompKind::Return(pair.clone()),
+    );
+    Some(kept.into_iter().rev().fold(answer, |tail, (h, x)| {
+        TypedComp::new(
+            tail.sig().clone(),
+            TypedCompKind::Bind(h.clone(), x.clone(), Box::new(tail)),
+        )
+    }))
 }

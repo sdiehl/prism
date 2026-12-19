@@ -10,9 +10,11 @@ pub mod digest;
 pub mod fixpoint;
 pub mod format;
 pub mod fresh;
+pub mod limits;
 pub mod record;
 pub mod scc;
 pub mod sym;
+pub mod worklist;
 
 /// Inclusive byte bounds of the printable ASCII range (`0x20..=0x7E`).
 ///

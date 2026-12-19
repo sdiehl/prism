@@ -1,3 +1,6 @@
+// These continuations borrow the current worker's heap stack and never migrate.
+#![allow(clippy::future_not_send)]
+
 //! Backend-neutral lowering walker. All semantic decisions (tagging, closure
 //! layout, case dispatch, RC, tail calls) live here. An `Isa` impl supplies
 //! only the instructions of its target (LLVM via inkwell or MLIR's llvm
@@ -40,6 +43,7 @@ use super::dispatch::partial_app_body;
 use super::isa::{Buf, Cmp, FloatBinOp, FloatIntrinsic, IntOp, Isa};
 use super::rt;
 use prism_common::sym::Sym;
+use prism_common::worklist::{Descend, Stack, Stk};
 #[cfg(feature = "mlir")]
 use prism_common::{ASCII_PRINTABLE_HI, ASCII_PRINTABLE_LO};
 
@@ -64,6 +68,22 @@ struct Regs {
     bindings: BTreeMap<Sym, (String, bool)>,
     // A verified dup immediately spent by one read-only instruction.
     loan: Option<Sym>,
+}
+
+// A form that holds computations of its own, as opposed to one whose operands
+// are all values.
+const fn nests(c: &Comp) -> bool {
+    matches!(
+        c,
+        Comp::Bind(..) | Comp::If(..) | Comp::App(..) | Comp::Case(..) | Comp::WithReuse { .. }
+    )
+}
+
+// One step of building an aggregate value: emit a value, or allocate the cell
+// for a value whose last `usize` field words are ready.
+enum Build<'v> {
+    Open(&'v Value),
+    Close(&'v Value, usize),
 }
 
 fn first_step(c: &Comp) -> &Comp {
@@ -501,6 +521,64 @@ impl<'a, I: Isa> Cg<'a, I> {
     // with the low bit set or equal to 0 (unit), so emitting refcount ops on a
     // non-cell is always harmless.
     fn value(&mut self, regs: &Regs, v: &Value) -> Result<String, String> {
+        if !matches!(
+            v,
+            Value::Tuple(_) | Value::UnboxedTuple(_) | Value::Ctor(..)
+        ) {
+            return self.scalar(regs, v);
+        }
+        // An aggregate builds bottom-up on a heap stack: its fields are emitted
+        // left to right, each one whole, then the cell that holds them.
+        let mut work = vec![Build::Open(v)];
+        let mut done = Vec::new();
+        while let Some(step) = work.pop() {
+            match step {
+                Build::Open(v) => match v {
+                    // The wired nullable carries no cell on the native tiers: `Null`
+                    // IS the null word and `This(v)` IS its element word, which the
+                    // element contract (`types::is_or_null_element`) guarantees is
+                    // never zero. The interpreter keeps the tagged form; parity pins
+                    // the two layouts to one observable behavior.
+                    Value::Ctor(name, _, _) if name.as_str() == kw::CTOR_NULL => {
+                        done.push(self.isa.const_int(&mut self.b, NULL_WORD));
+                    }
+                    Value::Ctor(name, _, fields) if name.as_str() == kw::CTOR_THIS => {
+                        let [elem] = fields.as_slice() else {
+                            return Err(format!("codegen: {name} expects exactly one field"));
+                        };
+                        work.push(Build::Open(elem));
+                    }
+                    Value::Tuple(fields)
+                    | Value::UnboxedTuple(fields)
+                    | Value::Ctor(_, _, fields) => {
+                        work.push(Build::Close(v, fields.len()));
+                        work.extend(fields.iter().rev().map(Build::Open));
+                    }
+                    _ => done.push(self.scalar(regs, v)?),
+                },
+                Build::Close(v, arity) => {
+                    let fvs = done.split_off(done.len() - arity);
+                    // The word entry materializes escaping products as tuples.
+                    // Direct aggregate calls use the separate verified lane plan.
+                    let Value::Ctor(name, tag, _) = v else {
+                        done.push(self.alloc_obj(0, &fvs));
+                        continue;
+                    };
+                    done.push(self.alloc_obj(idx64(*tag), &fvs));
+                    // Count the EOp cell each `do op` builds (stderr-only under
+                    // PRISM_EFFOP_STATS, so stdout is untouched).
+                    if name.as_str() == EOP {
+                        self.isa.call_void(&mut self.b, rt::EFFOP_ALLOC, &[]);
+                    }
+                }
+            }
+        }
+        done.pop()
+            .ok_or_else(|| "ICE: an aggregate value built no word".to_string())
+    }
+
+    // A value with no fields of its own: one word, emitted in place.
+    fn scalar(&mut self, regs: &Regs, v: &Value) -> Result<String, String> {
         match v {
             Value::Var(x) => regs
                 .get(x)
@@ -559,35 +637,8 @@ impl<'a, I: Isa> Cg<'a, I> {
                 Comp::Lam(params, body) => self.alloc_closure(regs, params, body),
                 _ => Err("unsupported thunk form (non-lam)".into()),
             },
-            // The word entry materializes escaping products as tuples.
-            // Direct aggregate calls use the separate verified lane plan.
-            Value::Tuple(fields) | Value::UnboxedTuple(fields) => {
-                let fvs = self.values(regs, fields)?;
-                Ok(self.alloc_obj(0, &fvs))
-            }
-            Value::Ctor(name, tag, fields) => {
-                // The wired nullable carries no cell on the native tiers: `Null`
-                // IS the null word and `This(v)` IS its element word, which the
-                // element contract (`types::is_or_null_element`) guarantees is
-                // never zero. The interpreter keeps the tagged form; parity pins
-                // the two layouts to one observable behavior.
-                if name.as_str() == kw::CTOR_NULL {
-                    return Ok(self.isa.const_int(&mut self.b, NULL_WORD));
-                }
-                if name.as_str() == kw::CTOR_THIS {
-                    let [elem] = fields.as_slice() else {
-                        return Err(format!("codegen: {name} expects exactly one field"));
-                    };
-                    return self.value(regs, elem);
-                }
-                let fvs = self.values(regs, fields)?;
-                let obj = self.alloc_obj(idx64(*tag), &fvs);
-                // Count the EOp cell each `do op` builds (stderr-only under
-                // PRISM_EFFOP_STATS, so stdout is untouched).
-                if name.as_str() == EOP {
-                    self.isa.call_void(&mut self.b, rt::EFFOP_ALLOC, &[]);
-                }
-                Ok(obj)
+            Value::Tuple(_) | Value::UnboxedTuple(_) | Value::Ctor(..) => {
+                unreachable!("aggregates build on the work stack")
             }
             Value::UnboxedRecord(_) => {
                 Err("unboxed record value reached codegen; records lower positionally".into())
@@ -642,8 +693,9 @@ impl<'a, I: Isa> Cg<'a, I> {
     // RC insertion has proved a live owner by emitting a dup. For an
     // adjacent non-capturing read the original token lasts through the
     // instruction. Cancel exactly one retain and its matching release.
-    fn lower_binding(
+    async fn lower_binding(
         &mut self,
+        stk: &mut Stk,
         regs: &Regs,
         head: &Comp,
         name: Sym,
@@ -672,12 +724,37 @@ impl<'a, I: Isa> Cg<'a, I> {
             return Ok(next);
         }
         let dst = overwrite_cell(name, rest).and_then(|cell| regs.get(&cell));
-        let r = self.lower_into(regs, head, dst.map(String::as_str))?;
+        let r = self
+            .lower_child(stk, regs, head, dst.map(String::as_str))
+            .await?;
         Ok(regs.bind(name, r, head))
     }
 
     fn lower(&mut self, regs: &Regs, c: &Comp) -> Result<String, String> {
-        self.lower_into(regs, c, None)
+        if nests(c) {
+            Stack::new()
+                .enter(|stk| self.lower_into(stk, regs, c, None))
+                .finish()
+        } else {
+            self.lower_step(regs, c, None)
+        }
+    }
+
+    // A subterm of a nesting form. One that nests further becomes its own heap
+    // task, so term depth never reaches the native stack; any other lowers in
+    // place.
+    async fn lower_child(
+        &mut self,
+        stk: &mut Stk,
+        regs: &Regs,
+        c: &Comp,
+        dst: Option<&str>,
+    ) -> Result<String, String> {
+        if nests(c) {
+            stk.descend(|stk| self.lower_into(stk, regs, c, dst)).await
+        } else {
+            self.lower_step(regs, c, dst)
+        }
     }
 
     fn lower_prim(
@@ -717,13 +794,66 @@ impl<'a, I: Isa> Cg<'a, I> {
 
     // Only the tail of the bind spine produces the stored value. Resolve
     // the destination in the outer scope before visiting any inner binders.
-    fn lower_into(&mut self, regs: &Regs, c: &Comp, dst: Option<&str>) -> Result<String, String> {
+    async fn lower_into(
+        &mut self,
+        stk: &mut Stk,
+        regs: &Regs,
+        c: &Comp,
+        dst: Option<&str>,
+    ) -> Result<String, String> {
+        let (mut c, mut dst) = (c, dst);
+        let mut inner: Option<Regs> = None;
+        loop {
+            let regs = inner.as_ref().unwrap_or(regs);
+            match c {
+                Comp::Bind(m, x, n) => {
+                    let bound = self.lower_binding(stk, regs, m, *x, n).await?;
+                    inner = Some(bound);
+                    c = n;
+                }
+                Comp::If(v, t, e) => return self.lower_if(stk, regs, v, t, e, false).await,
+                Comp::App(f_comp, args) => {
+                    let clos = self.lower_child(stk, regs, f_comp, None).await?;
+                    let mut avs = vec![clos.clone()];
+                    for a in args {
+                        avs.push(self.value(regs, a)?);
+                    }
+                    self.used_apply.insert(args.len());
+                    let f = super::apply_symbol(args.len());
+                    let t = self.dst(|i, b, d| i.call(b, d, &f, &avs));
+                    self.rc_dec(&clos);
+                    return Ok(t);
+                }
+                Comp::Case(val, arms) => return self.lower_case(stk, regs, val, arms, false).await,
+                Comp::WithReuse { token, freed, body } => {
+                    let scope = self.reuse_scope(regs, *token, freed)?;
+                    inner = Some(scope);
+                    (c, dst) = (body, None);
+                }
+                _ => return self.lower_step(regs, c, dst),
+            }
+        }
+    }
+
+    // Free the cell into a token and bind it for the body.
+    fn reuse_scope(&mut self, regs: &Regs, token: Sym, freed: &Value) -> Result<Regs, String> {
+        let r = self.value(regs, freed)?;
+        let t = self.dst(|i, b, d| i.call(b, d, rt::REUSE_TOKEN, slice::from_ref(&r)));
+        let mut scope = regs.clone();
+        scope.insert(token, t);
+        Ok(scope)
+    }
+
+    // Every form whose operands are values: one that holds no computation of
+    // its own to lower.
+    fn lower_step(&mut self, regs: &Regs, c: &Comp, dst: Option<&str>) -> Result<String, String> {
         match c {
             Comp::Return(v) | Comp::Force(v) => self.value(regs, v),
-            Comp::Bind(m, x, n) => {
-                let r2 = self.lower_binding(regs, m, *x, n)?;
-                self.lower_into(&r2, n, dst)
-            }
+            Comp::Bind(..)
+            | Comp::If(..)
+            | Comp::App(..)
+            | Comp::Case(..)
+            | Comp::WithReuse { .. } => unreachable!("nesting forms lower on the work stack"),
             Comp::Prim(op, a, b) => self.lower_prim(regs, *op, a, b),
             Comp::Call(name, args) => {
                 let arity = self.fn_arity(name.as_str())?;
@@ -760,21 +890,7 @@ impl<'a, I: Isa> Cg<'a, I> {
                 }
                 Ok(self.isa.const_int(&mut self.b, 0))
             }
-            Comp::If(v, t, e) => self.lower_if(regs, v, t, e, false),
             Comp::Lam(..) => Err("bare Lam in lower; should be inside Thunk".into()),
-            Comp::App(f_comp, args) => {
-                let clos = self.lower(regs, f_comp)?;
-                let mut avs = vec![clos.clone()];
-                for a in args {
-                    avs.push(self.value(regs, a)?);
-                }
-                self.used_apply.insert(args.len());
-                let f = super::apply_symbol(args.len());
-                let t = self.dst(|i, b, d| i.call(b, d, &f, &avs));
-                self.rc_dec(&clos);
-                Ok(t)
-            }
-            Comp::Case(val, arms) => self.lower_case(regs, val, arms, false),
             Comp::FloatBuiltin(op, v) => {
                 let a = self.value(regs, v)?;
                 let out = match op {
@@ -855,13 +971,10 @@ impl<'a, I: Isa> Cg<'a, I> {
                 self.rc_dec(&a);
                 Ok(out)
             }
-            Comp::Neg(NegLane::Int, v) => {
-                self.lower(regs, &Comp::Prim(CoreOp::Sub, Value::Int(0), v.clone()))
+            Comp::Neg(NegLane::Int, v) => self.lower_prim(regs, CoreOp::Sub, &Value::Int(0), v),
+            Comp::Neg(NegLane::I64, v) => {
+                self.lower_builtin(regs, Builtin::I64Sub, &[Value::I64(0), v.clone()], None)
             }
-            Comp::Neg(NegLane::I64, v) => self.lower(
-                regs,
-                &Comp::StrBuiltin(Builtin::I64Sub, vec![Value::I64(0), v.clone()]),
-            ),
             Comp::UnboxedProject(_, _) => Err(
                 "codegen: unboxed record projection is not implemented for the native ABI".into(),
             ),
@@ -880,88 +993,7 @@ impl<'a, I: Isa> Cg<'a, I> {
                  (see typed effect lowering)"
                     .into(),
             ),
-            Comp::StrBuiltin(b, args) => {
-                if b.native_deferred() {
-                    return Err(format!(
-                        "{}: the content-addressed store bridge is interpreter-only; \
-                         the native runtime has no C symbol for it yet",
-                        b.name()
-                    ));
-                }
-                let sym = b.sym();
-                if args.len() != b.runtime_arity() {
-                    return Err(format!(
-                        "invalid runtime call to {sym}: expected {} arguments, got {}",
-                        b.runtime_arity(),
-                        args.len()
-                    ));
-                }
-                if !matches!(builtin(b.name()), Some((_, BuiltinKind::Str))) {
-                    self.used_rt.insert(sym.clone());
-                }
-                let abi = b.abi();
-                let mut avs = Vec::new();
-                let mut owned = Vec::new();
-                for (i, a) in args.iter().enumerate() {
-                    if abi.arg(i) == AbiArg::BoxedFloat {
-                        if let Some(raw) = regs.float(a) {
-                            avs.push(self.dst(|isa, b, d| isa.cast_f2i(b, d, raw)));
-                            continue;
-                        }
-                    }
-                    let v = self.value(regs, a)?;
-                    avs.push(match abi.arg(i) {
-                        AbiArg::Immediate => self.untag(&v),
-                        AbiArg::BoxedFloat => self.unbox(&v),
-                        AbiArg::Raw => v.clone(),
-                    });
-                    if !regs.immediate(a) && !regs.loaned(a) {
-                        owned.push(v);
-                    }
-                }
-                // All reads and possible exits precede this point. Release
-                // the cell's owner just for a non-reentrant buffer update.
-                // The owned argument survives and real aliases still copy.
-                if let Some(cell) = dst.filter(|_| {
-                    matches!(
-                        b,
-                        Builtin::TbufSet
-                            | Builtin::IbufSet
-                            | Builtin::BufSet
-                            | Builtin::TbufStore2
-                            | Builtin::IbufStore2
-                            | Builtin::TbufBlit
-                            | Builtin::IbufBlit
-                    )
-                }) {
-                    let empty = self.isa.const_int(&mut self.b, NULL_WORD);
-                    self.isa
-                        .call_void(&mut self.b, rt::REF_SET, &[cell.to_owned(), empty]);
-                }
-                let t = match (b, avs.as_slice()) {
-                    (Builtin::TbufSet, [buffer, index, bits]) => {
-                        self.buffer_store(buffer, index, bits, &sym)
-                    }
-                    _ => self.dst(|i, b, d| i.call(b, d, &sym, &avs)),
-                };
-                let out = match abi.result() {
-                    AbiResult::Raw => t,
-                    AbiResult::RetagImmediate => self.retag(&t),
-                };
-                // Every builtin borrows its arguments, so the caller releases
-                // them after the call, with one exception: `arena_exit` consumes
-                // its value argument. That value may be an arena-owned cell
-                // whose region the call itself reclaims, so even the no-op
-                // release (a header read to see the arena bit) would touch
-                // freed memory here; the runtime performs the caller's release
-                // inside the call, while the region is still alive.
-                if *b != Builtin::ArenaExit {
-                    for v in owned {
-                        self.rc_dec(&v);
-                    }
-                }
-                Ok(out)
-            }
+            Comp::StrBuiltin(b, args) => self.lower_builtin(regs, *b, args, dst),
             Comp::Dup(v) | Comp::Drop(v) => {
                 let r = self.value(regs, v)?;
                 if !regs.immediate(v) {
@@ -973,13 +1005,6 @@ impl<'a, I: Isa> Cg<'a, I> {
                     self.isa.call_void(&mut self.b, sym, &[r]);
                 }
                 Ok(self.isa.fresh_zero(&mut self.b))
-            }
-            Comp::WithReuse { token, freed, body } => {
-                let r = self.value(regs, freed)?;
-                let t = self.dst(|i, b, d| i.call(b, d, rt::REUSE_TOKEN, slice::from_ref(&r)));
-                let mut r2 = regs.clone();
-                r2.insert(*token, t);
-                self.lower(&r2, body)
             }
             Comp::Reuse(tok, ctor) => {
                 let t = self.value(regs, &Value::Var(*tok))?;
@@ -1040,69 +1065,175 @@ impl<'a, I: Isa> Cg<'a, I> {
         }
     }
 
+    fn lower_builtin(
+        &mut self,
+        regs: &Regs,
+        b: Builtin,
+        args: &[Value],
+        dst: Option<&str>,
+    ) -> Result<String, String> {
+        if b.native_deferred() {
+            return Err(format!(
+                "{}: the content-addressed store bridge is interpreter-only; \
+                 the native runtime has no C symbol for it yet",
+                b.name()
+            ));
+        }
+        let sym = b.sym();
+        if args.len() != b.runtime_arity() {
+            return Err(format!(
+                "invalid runtime call to {sym}: expected {} arguments, got {}",
+                b.runtime_arity(),
+                args.len()
+            ));
+        }
+        if !matches!(builtin(b.name()), Some((_, BuiltinKind::Str))) {
+            self.used_rt.insert(sym.clone());
+        }
+        let abi = b.abi();
+        let mut avs = Vec::new();
+        let mut owned = Vec::new();
+        for (i, a) in args.iter().enumerate() {
+            if abi.arg(i) == AbiArg::BoxedFloat {
+                if let Some(raw) = regs.float(a) {
+                    avs.push(self.dst(|isa, b, d| isa.cast_f2i(b, d, raw)));
+                    continue;
+                }
+            }
+            let v = self.value(regs, a)?;
+            avs.push(match abi.arg(i) {
+                AbiArg::Immediate => self.untag(&v),
+                AbiArg::BoxedFloat => self.unbox(&v),
+                AbiArg::Raw => v.clone(),
+            });
+            if !regs.immediate(a) && !regs.loaned(a) {
+                owned.push(v);
+            }
+        }
+        // All reads and possible exits precede this point. Release
+        // the cell's owner just for a non-reentrant buffer update.
+        // The owned argument survives and real aliases still copy.
+        if let Some(cell) = dst.filter(|_| {
+            matches!(
+                b,
+                Builtin::TbufSet
+                    | Builtin::IbufSet
+                    | Builtin::BufSet
+                    | Builtin::TbufStore2
+                    | Builtin::IbufStore2
+                    | Builtin::TbufBlit
+                    | Builtin::IbufBlit
+            )
+        }) {
+            let empty = self.isa.const_int(&mut self.b, NULL_WORD);
+            self.isa
+                .call_void(&mut self.b, rt::REF_SET, &[cell.to_owned(), empty]);
+        }
+        let t = match (b, avs.as_slice()) {
+            (Builtin::TbufSet, [buffer, index, bits]) => {
+                self.buffer_store(buffer, index, bits, &sym)
+            }
+            _ => self.dst(|i, b, d| i.call(b, d, &sym, &avs)),
+        };
+        let out = match abi.result() {
+            AbiResult::Raw => t,
+            AbiResult::RetagImmediate => self.retag(&t),
+        };
+        // Every builtin borrows its arguments, so the caller releases
+        // them after the call, with one exception: `arena_exit` consumes
+        // its value argument. That value may be an arena-owned cell
+        // whose region the call itself reclaims, so even the no-op
+        // release (a header read to see the arena bit) would touch
+        // freed memory here; the runtime performs the caller's release
+        // inside the call, while the region is still alive.
+        if b != Builtin::ArenaExit {
+            for v in owned {
+                self.rc_dec(&v);
+            }
+        }
+        Ok(out)
+    }
+
     fn lower_tail(&mut self, regs: &Regs, c: &Comp) -> Result<(), String> {
-        match c {
-            Comp::Bind(m, x, n) => {
-                if let Comp::Call(g, args) = m.as_ref() {
-                    if let Some(t) = self.trmc.as_ref() {
-                        if *g == t.name && args.len() == t.arity {
-                            if let Some(shape) = trmc_shape(n, x.as_str()) {
-                                let t = t.clone();
-                                return self.trmc_step(regs, args, &shape, &t);
+        Stack::new()
+            .enter(|stk| self.lower_tail_on(stk, regs, c))
+            .finish()
+    }
+
+    async fn lower_tail_on(&mut self, stk: &mut Stk, regs: &Regs, c: &Comp) -> Result<(), String> {
+        let mut c = c;
+        let mut inner: Option<Regs> = None;
+        loop {
+            let regs = inner.as_ref().unwrap_or(regs);
+            match c {
+                Comp::Bind(m, x, n) => {
+                    if let Comp::Call(g, args) = m.as_ref() {
+                        if let Some(t) = self.trmc.as_ref() {
+                            if *g == t.name && args.len() == t.arity {
+                                if let Some(shape) = trmc_shape(n, x.as_str()) {
+                                    let t = t.clone();
+                                    return self.trmc_step(regs, args, &shape, &t);
+                                }
                             }
                         }
                     }
+                    let bound = self.lower_binding(stk, regs, m, *x, n).await?;
+                    inner = Some(bound);
+                    c = n;
                 }
-                let r2 = self.lower_binding(regs, m, *x, n)?;
-                self.lower_tail(&r2, n)
-            }
-            Comp::If(v, t, e) => self.lower_if(regs, v, t, e, true).map(|_| ()),
-            Comp::Case(val, arms) => self.lower_case(regs, val, arms, true).map(|_| ()),
-            // Free the cell into a token, bind it, then lower the body in tail
-            // position so a `Reuse`-shaped TRMC tail inside it still loops. Same
-            // instruction sequence the threaded `bind (reuse_token ..)` emitted.
-            Comp::WithReuse { token, freed, body } => {
-                let r = self.value(regs, freed)?;
-                let t = self.dst(|i, b, d| i.call(b, d, rt::REUSE_TOKEN, slice::from_ref(&r)));
-                let mut r2 = regs.clone();
-                r2.insert(*token, t);
-                self.lower_tail(&r2, body)
-            }
-            Comp::Call(name, args) => {
-                if let Some(t) = self.trmc.clone() {
-                    if *name == t.name && args.len() == t.arity {
-                        let mut avs = self.values(regs, args)?;
-                        avs.push(t.extra.clone());
-                        let r = self.dst(|i, b, d| i.musttail_call(b, d, &t.sym, &avs));
-                        self.isa.ret(&mut self.b, &r);
+                Comp::If(v, t, e) => {
+                    return self.lower_if(stk, regs, v, t, e, true).await.map(|_| ())
+                }
+                Comp::Case(val, arms) => {
+                    return self
+                        .lower_case(stk, regs, val, arms, true)
+                        .await
+                        .map(|_| ())
+                }
+                // Free the cell into a token, bind it, then lower the body in tail
+                // position so a `Reuse`-shaped TRMC tail inside it still loops. Same
+                // instruction sequence the threaded `bind (reuse_token ..)` emitted.
+                Comp::WithReuse { token, freed, body } => {
+                    let scope = self.reuse_scope(regs, *token, freed)?;
+                    inner = Some(scope);
+                    c = body;
+                }
+                Comp::Call(name, args) => {
+                    if let Some(t) = self.trmc.clone() {
+                        if *name == t.name && args.len() == t.arity {
+                            let mut avs = self.values(regs, args)?;
+                            avs.push(t.extra.clone());
+                            let r = self.dst(|i, b, d| i.musttail_call(b, d, &t.sym, &avs));
+                            self.isa.ret(&mut self.b, &r);
+                        } else {
+                            let r = self.lower_step(regs, c, None)?;
+                            self.trmc_finish(&r, &t);
+                        }
+                        return Ok(());
+                    }
+                    let arity = self.fn_arity(name.as_str())?;
+                    if loops_as_tail_call(args.len(), arity, self.cur_arity) {
+                        let avs: Vec<String> = args
+                            .iter()
+                            .map(|a| self.value(regs, a))
+                            .collect::<Result<_, _>>()?;
+                        let f = Self::sym(name.as_str());
+                        let t = self.dst(|i, b, d| i.musttail_call(b, d, &f, &avs));
+                        self.isa.ret(&mut self.b, &t);
                     } else {
-                        let r = self.lower(regs, c)?;
-                        self.trmc_finish(&r, &t);
+                        let r = self.lower_step(regs, c, None)?;
+                        self.isa.ret(&mut self.b, &r);
                     }
                     return Ok(());
                 }
-                let arity = self.fn_arity(name.as_str())?;
-                if loops_as_tail_call(args.len(), arity, self.cur_arity) {
-                    let avs: Vec<String> = args
-                        .iter()
-                        .map(|a| self.value(regs, a))
-                        .collect::<Result<_, _>>()?;
-                    let f = Self::sym(name.as_str());
-                    let t = self.dst(|i, b, d| i.musttail_call(b, d, &f, &avs));
-                    self.isa.ret(&mut self.b, &t);
-                } else {
-                    let r = self.lower(regs, c)?;
-                    self.isa.ret(&mut self.b, &r);
+                _ => {
+                    let r = self.lower_into(stk, regs, c, None).await?;
+                    match self.trmc.clone() {
+                        Some(t) => self.trmc_finish(&r, &t),
+                        None => self.isa.ret(&mut self.b, &r),
+                    }
+                    return Ok(());
                 }
-                Ok(())
-            }
-            _ => {
-                let r = self.lower(regs, c)?;
-                match self.trmc.clone() {
-                    Some(t) => self.trmc_finish(&r, &t),
-                    None => self.isa.ret(&mut self.b, &r),
-                }
-                Ok(())
             }
         }
     }
@@ -1176,8 +1307,9 @@ impl<'a, I: Isa> Cg<'a, I> {
         Ok(())
     }
 
-    fn lower_if(
+    async fn lower_if(
         &mut self,
+        stk: &mut Stk,
         regs: &Regs,
         v: &Value,
         t: &Comp,
@@ -1192,19 +1324,19 @@ impl<'a, I: Isa> Cg<'a, I> {
         if tail {
             self.isa.cond_br(&mut self.b, &c, &lt, &le);
             self.isa.open_block(&mut self.b, &lt);
-            self.lower_tail(regs, t)?;
+            stk.descend(|stk| self.lower_tail_on(stk, regs, t)).await?;
             self.isa.open_block(&mut self.b, &le);
-            self.lower_tail(regs, e)?;
+            stk.descend(|stk| self.lower_tail_on(stk, regs, e)).await?;
             return Ok(String::new());
         }
         let lm = self.b.label();
         self.isa.cond_br(&mut self.b, &c, &lt, &le);
         self.isa.open_block(&mut self.b, &lt);
-        let rt = self.lower(regs, t)?;
+        let rt = self.lower_child(stk, regs, t, None).await?;
         let pt = self.b.cur.clone();
         self.isa.jump_merge(&mut self.b, &lm, &rt);
         self.isa.open_block(&mut self.b, &le);
-        let re = self.lower(regs, e)?;
+        let re = self.lower_child(stk, regs, e, None).await?;
         let pe = self.b.cur.clone();
         self.isa.jump_merge(&mut self.b, &lm, &re);
         let r = self.b.tmp();
@@ -1213,8 +1345,9 @@ impl<'a, I: Isa> Cg<'a, I> {
         Ok(r)
     }
 
-    fn lower_case(
+    async fn lower_case(
         &mut self,
+        stk: &mut Stk,
         regs: &Regs,
         val: &Value,
         arms: &[(CorePat, Comp)],
@@ -1307,9 +1440,10 @@ impl<'a, I: Isa> Cg<'a, I> {
                 CorePat::Wild => {}
             }
             if tail {
-                self.lower_tail(&arm_regs, body)?;
+                stk.descend(|stk| self.lower_tail_on(stk, &arm_regs, body))
+                    .await?;
             } else {
-                let r = self.lower(&arm_regs, body)?;
+                let r = self.lower_child(stk, &arm_regs, body, None).await?;
                 let cur = self.b.cur.clone();
                 self.isa.jump_merge(&mut self.b, &merge_lbl, &r);
                 phis.push((r, cur));

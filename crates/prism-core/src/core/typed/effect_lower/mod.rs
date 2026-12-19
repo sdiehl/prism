@@ -32,7 +32,7 @@ use crate::core::effect_abi::{
     add_synthetic_ctor, EBOUNCE, EOP, EPURE, ERESUME, PEND, SDONE, SMORE, TQCONS, TQNIL,
 };
 use crate::core::{EffectStrategy, LoweredCore, NativeSignature, OpGrades};
-use crate::flags::{DynFlags, EffectLowerOptions};
+use crate::flags::{DynFlags, EffectLowerOptions, EffectRoute, PassFuel};
 use crate::types::ty::{EffRow, Label};
 use crate::types::{CtorInfo, Type};
 use prism_common::sym::Sym;
@@ -44,9 +44,9 @@ use super::specialize_support::free_comp_vars;
 use super::traverse::Visit;
 use super::verify::{union_rows, VerifyEnv};
 use super::{
-    audit, on_core_stack, verify, CompSig, CoreType, CoreViolation, EffectLowered, Elaborated,
-    ReuseLowered, TypedBinder, TypedComp, TypedCompKind, TypedCore, TypedCoreFn, TypedCorePhase,
-    TypedPattern, TypedValue, TypedValueKind, UncheckedTypedCore,
+    audit, verify, CompSig, CoreType, CoreViolation, EffectLowered, Elaborated, ReuseLowered,
+    TypedBinder, TypedComp, TypedCompKind, TypedCore, TypedCoreFn, TypedCorePhase, TypedPattern,
+    TypedValue, TypedValueKind, UncheckedTypedCore,
 };
 use diagnostics::DriftLog;
 pub use plan::{raw_effects, EffectPlan};
@@ -407,7 +407,9 @@ pub fn lower_effects_with_options(
     grades: &OpGrades,
 ) -> Result<TypedLowering, TypedCoreEffectLoweringFailure> {
     let prepared = prepare_with_options(core, env, ctors, options, grades)?;
-    prepared.lower_with(|_, _| ()).map(|(lowered, ())| lowered)
+    prepared
+        .lower_with(|_, _| ())
+        .map(|(lowered, (), _)| lowered)
 }
 
 /// Preparation determines which functions are reachable,
@@ -432,25 +434,35 @@ impl Prepared {
         self,
         render: impl FnOnce(&[TypedCoreFn], &TypedLowering) -> T,
     ) -> Result<T, TypedCoreEffectLoweringFailure> {
-        self.lower_with(render).map(|(_, report)| report)
+        self.lower_with(render).map(|(_, report, _)| report)
+    }
+
+    /// Lower and hand the remaining budget to the late optimizer.
+    ///
+    /// # Errors
+    /// Returns any construction or independent verification failure.
+    pub fn lower_counted(
+        self,
+    ) -> Result<(TypedLowering, PassFuel), TypedCoreEffectLoweringFailure> {
+        self.lower_with(|_, _| ())
+            .map(|(lowered, (), fuel)| (lowered, fuel))
     }
 
     fn lower_with<T>(
         self,
         render: impl FnOnce(&[TypedCoreFn], &TypedLowering) -> T,
-    ) -> Result<(TypedLowering, T), TypedCoreEffectLoweringFailure> {
-        on_core_stack(|| {
-            if self.fns.iter().any(|f| raw_effects(f.body())) {
-                let result = lower_effectful(&self)?;
-                let report = render(&self.fns, &result);
-                Ok((result, report))
-            } else {
-                // Pure lowering verifies the prepared functions without rewriting them.
-                let result = lowered(self.fns, self.env, self.ctors, EffectStrategy::Pure)?;
-                let report = render(result.core.functions(), &result);
-                Ok((result, report))
-            }
-        })
+    ) -> Result<(TypedLowering, T, PassFuel), TypedCoreEffectLoweringFailure> {
+        let mut fuel = self.options.fuel;
+        if self.fns.iter().any(|f| raw_effects(f.body())) {
+            let result = lower_effectful(&self, &mut fuel)?;
+            let report = render(&self.fns, &result);
+            Ok((result, report, fuel))
+        } else {
+            // Pure lowering verifies the prepared functions without rewriting them.
+            let result = lowered(self.fns, self.env, self.ctors, EffectStrategy::Pure)?;
+            let report = render(result.core.functions(), &result);
+            Ok((result, report, fuel))
+        }
     }
 
     /// Reachable functions after effect preparation.
@@ -500,14 +512,14 @@ pub fn prepare_with_options(
     options: &EffectLowerOptions,
     grades: &OpGrades,
 ) -> Result<Prepared, TypedCoreEffectLoweringFailure> {
-    on_core_stack(|| prepare_on_core_stack(core, env, ctors, *options, grades))
+    prepare_inner(core, env, ctors, *options, grades)
 }
 
-fn prepare_on_core_stack(
+fn prepare_inner(
     core: TypedCore<Elaborated>,
     env: &VerifyEnv,
     ctors: &BTreeMap<String, CtorInfo>,
-    options: EffectLowerOptions,
+    mut options: EffectLowerOptions,
     grades: &OpGrades,
 ) -> Result<Prepared, TypedCoreEffectLoweringFailure> {
     // Dead prelude code must not introduce unreachable operations.
@@ -530,13 +542,16 @@ fn prepare_on_core_stack(
     // `with_arena` is present, so the non-arena corpus stays byte-identical.
     let mut env = env.clone();
     arena::insert_builtin_sigs(&mut env);
+    // Arena and convention conversion are required to produce valid Core.
+    options.fuel.spend("arena");
     let arena = arena::prepare(fns, &env)?;
+    options.fuel.spend("convention");
     let fns = convention::split(arena, &env)?
         .into_unchecked()
         .into_functions();
 
     // Escape-checked local state becomes mutable cells before loop erasure.
-    let (fns, used_step) = if options.erasures() {
+    let (fns, used_step) = if options.erasures() && options.fuel.spend("erase-var") {
         let vars_gone = erase_var::erase_local_vars(
             &fns,
             grades,
@@ -548,17 +563,29 @@ fn prepare_on_core_stack(
         // about one tree, so this one is recomputed: on the vars-gone tree an
         // erased `var` no longer reads as a latent effect that would make an
         // otherwise pure loop body look foreign.
-        let erased =
-            erase_control::erase_control(&vars_gone, &EffectPlan::analyze(&vars_gone), grades);
-        (erased.fns, erased.used_step)
+        if options.fuel.spend("erase-control") {
+            let erased =
+                erase_control::erase_control(&vars_gone, &EffectPlan::analyze(&vars_gone), grades);
+            (erased.fns, erased.used_step)
+        } else {
+            (vars_gone, false)
+        }
     } else {
         (fns, false)
     };
     // A handler that catches nothing and owes no cleanup is plain sequencing,
     // and a program whose only remaining handlers are brackets around code that
     // performs nothing sequences them too, so it classifies pure.
-    let fns = bracket::sequence_transparent(&fns);
-    let fns = bracket::sequence_pure(&fns).unwrap_or(fns);
+    let fns = if options.fuel.spend("sequence-transparent") {
+        bracket::sequence_transparent(&fns)
+    } else {
+        fns
+    };
+    let fns = if options.fuel.spend("sequence-pure") {
+        bracket::sequence_pure(&fns).unwrap_or(fns)
+    } else {
+        fns
+    };
     // The `SMore`/`SDone` constructors a `return` erasure threads must be on
     // the tables for every path below, the verifier's included.
     let ctors = if used_step {
@@ -647,7 +674,10 @@ pub fn threaded_state_typed(
         .map_err(|violations| verification_failure(&violations))
 }
 
-fn lower_effectful(prepared: &Prepared) -> Result<TypedLowering, TypedCoreEffectLoweringFailure> {
+fn lower_effectful(
+    prepared: &Prepared,
+    fuel: &mut PassFuel,
+) -> Result<TypedLowering, TypedCoreEffectLoweringFailure> {
     let options = prepared.options;
     let fns = prepared.functions();
     let env = prepared.env();
@@ -662,14 +692,19 @@ fn lower_effectful(prepared: &Prepared) -> Result<TypedLowering, TypedCoreEffect
     // The work a clause does after resuming is a function of the handler's one
     // answer type, so it composes into an accumulator and the clause folds like
     // any other.
-    let nontail = options
-        .thread_nontail()
+    let nontail = (options.thread_nontail() && fuel.spend("erase-nontail"))
         .then(|| erase_nontail::erase_nontail_resumes(fns));
     let source = nontail.as_ref().map_or(fns, Vec::as_slice);
-    let instantiated = state::instantiate_carriers(source);
+    let instantiated = fuel
+        .spend("instantiate-carriers")
+        .then(|| state::instantiate_carriers(source))
+        .flatten();
     let base = instantiated.as_ref().map_or(source, Vec::as_slice);
     let (state_latent, state_flow) = flow::deep_latent(base, &carriers);
-    let discharged = state::discharge_entry(base, &state_latent, env);
+    let discharged = fuel
+        .spend("discharge-entry")
+        .then(|| state::discharge_entry(base, &state_latent, env))
+        .flatten();
     let state_fns = discharged.as_ref().map_or(base, |d| d.fns.as_slice());
     let entry = discharged
         .as_ref()
@@ -683,6 +718,17 @@ fn lower_effectful(prepared: &Prepared) -> Result<TypedLowering, TypedCoreEffect
     // parameter cannot cross a value boundary. Only construction can decline.
     // A verifier error is always final.
     for cells_only in [false, true] {
+        // Cells are the mandatory fallback when no optional rung remains.
+        if cells_only {
+            if options.effect_route == EffectRoute::Selective {
+                return Err(TypedCoreEffectLoweringFailure::Unsupported {
+                    shape: state_analysis.take_decline(),
+                });
+            }
+            fuel.spend("cells");
+        } else if options.effect_route == EffectRoute::Cells || !fuel.spend("thread-state") {
+            continue;
+        }
         let reason = cells_only.then(|| state_analysis.take_decline());
         let Some(plan) = state::fold_uniform(state_fns, &state_analysis, cells_only) else {
             continue;

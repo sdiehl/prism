@@ -47,19 +47,7 @@
       }
     },
     {
-      "id": "prism-core-hash-v2:1935b058fdb0c93b1959fd3bb7870da97fb8ace07bf09712ce0a7ad5e84d6521",
-      "kind": "source-root",
-      "payload": {
-        "role": "source",
-        "name": null,
-        "origin": null,
-        "artifact_kind": "namespace",
-        "scheme": "prism-core-hash-v2",
-        "root": "1935b058fdb0c93b1959fd3bb7870da97fb8ace07bf09712ce0a7ad5e84d6521"
-      }
-    },
-    {
-      "id": "prism-core-hash-v2:848451c9f4e3220e75be63a1e8feaba86552bf7cc5590b57a1d038af3e199acf",
+      "id": "prism-core-hash-v2:3299ef28ea78fb670d5b3b29d5ae98321bea0b684fa8aa183e8a9654bf9f6797",
       "kind": "stdlib-root",
       "payload": {
         "role": "stdlib",
@@ -67,7 +55,19 @@
         "origin": null,
         "artifact_kind": "embedded-stdlib",
         "scheme": "prism-core-hash-v2",
-        "root": "848451c9f4e3220e75be63a1e8feaba86552bf7cc5590b57a1d038af3e199acf"
+        "root": "3299ef28ea78fb670d5b3b29d5ae98321bea0b684fa8aa183e8a9654bf9f6797"
+      }
+    },
+    {
+      "id": "prism-core-hash-v2:7f2d44a078d2d867b84f21c74f458293e9bec26dd753b10fffc03be3b7c1fe60",
+      "kind": "source-root",
+      "payload": {
+        "role": "source",
+        "name": null,
+        "origin": null,
+        "artifact_kind": "namespace",
+        "scheme": "prism-core-hash-v2",
+        "root": "7f2d44a078d2d867b84f21c74f458293e9bec26dd753b10fffc03be3b7c1fe60"
       }
     },
     {
@@ -89,32 +89,14 @@
       }
     },
     {
-      "id": "sha256:7da22059c1ee7cf6e8340879204d4759800b6b6846ffccba0469112eee33daec",
-      "kind": "doctest",
-      "payload": {
-        "location": "Typst.Value::show_color",
-        "output_scheme": "sha256",
-        "output_digest": "0118f5185a560af6d9d8b7480282177457e5902c34780a839b07c76fa1c81a0e"
-      }
-    },
-    {
-      "id": "sha256:828c4ec20ae71e6cc9569ad89492c00da250bd37858852f34b32e1339c410d8f",
-      "kind": "request",
-      "payload": {
-        "kind": "docs",
-        "path": "packages/typst",
-        "entry": "packages/typst"
-      }
-    },
-    {
-      "id": "sha256:877dd5df83ffcb4ce92bd27b0e50fd82a7da817de3638c92963f00a2d5036851",
+      "id": "sha256:677fcbda978184c48984321ffb510d434e309067be0477f8400717b8984827bc",
       "kind": "compiler-identity",
       "payload": {
-        "fingerprint": "compiler=0.29.0;hash-scheme=prism-core-hash-v2;target=aarch64-apple-darwin;backend=docs;source-root=prism-core-hash-v2:1935b058fdb0c93b1959fd3bb7870da97fb8ace07bf09712ce0a7ad5e84d6521;stdlib-root=prism-core-hash-v2:848451c9f4e3220e75be63a1e8feaba86552bf7cc5590b57a1d038af3e199acf;opt=O1;passes=level-default;disabled=none;backend-opt=2;scheduler=cooperative;erasures=true;fuse=false;borrow-infer=true;rt-checks=false;native-kont-frames=false;",
+        "fingerprint": "compiler=0.31.0;hash-scheme=prism-core-hash-v2;target=aarch64-apple-darwin;backend=docs;source-root=prism-core-hash-v2:7f2d44a078d2d867b84f21c74f458293e9bec26dd753b10fffc03be3b7c1fe60;stdlib-root=prism-core-hash-v2:3299ef28ea78fb670d5b3b29d5ae98321bea0b684fa8aa183e8a9654bf9f6797;opt=O1;passes=level-default;disabled=none;backend-opt=2;scheduler=cooperative;erasures=true;fuse=false;borrow-infer=true;rt-checks=false;native-kont-frames=false;",
         "rows": [
           {
             "key": "compiler",
-            "value": "0.29.0"
+            "value": "0.31.0"
           },
           {
             "key": "hash-scheme",
@@ -130,11 +112,11 @@
           },
           {
             "key": "source-root",
-            "value": "prism-core-hash-v2:1935b058fdb0c93b1959fd3bb7870da97fb8ace07bf09712ce0a7ad5e84d6521"
+            "value": "prism-core-hash-v2:7f2d44a078d2d867b84f21c74f458293e9bec26dd753b10fffc03be3b7c1fe60"
           },
           {
             "key": "stdlib-root",
-            "value": "prism-core-hash-v2:848451c9f4e3220e75be63a1e8feaba86552bf7cc5590b57a1d038af3e199acf"
+            "value": "prism-core-hash-v2:3299ef28ea78fb670d5b3b29d5ae98321bea0b684fa8aa183e8a9654bf9f6797"
           },
           {
             "key": "opt",
@@ -177,6 +159,24 @@
             "value": "false"
           }
         ]
+      }
+    },
+    {
+      "id": "sha256:7da22059c1ee7cf6e8340879204d4759800b6b6846ffccba0469112eee33daec",
+      "kind": "doctest",
+      "payload": {
+        "location": "Typst.Value::show_color",
+        "output_scheme": "sha256",
+        "output_digest": "0118f5185a560af6d9d8b7480282177457e5902c34780a839b07c76fa1c81a0e"
+      }
+    },
+    {
+      "id": "sha256:828c4ec20ae71e6cc9569ad89492c00da250bd37858852f34b32e1339c410d8f",
+      "kind": "request",
+      "payload": {
+        "kind": "docs",
+        "path": "packages/typst",
+        "entry": "packages/typst"
       }
     },
     {
@@ -228,12 +228,12 @@
     },
     {
       "from": "sha256:828c4ec20ae71e6cc9569ad89492c00da250bd37858852f34b32e1339c410d8f",
-      "to": "prism-core-hash-v2:1935b058fdb0c93b1959fd3bb7870da97fb8ace07bf09712ce0a7ad5e84d6521",
+      "to": "prism-core-hash-v2:3299ef28ea78fb670d5b3b29d5ae98321bea0b684fa8aa183e8a9654bf9f6797",
       "kind": "input"
     },
     {
       "from": "sha256:828c4ec20ae71e6cc9569ad89492c00da250bd37858852f34b32e1339c410d8f",
-      "to": "prism-core-hash-v2:848451c9f4e3220e75be63a1e8feaba86552bf7cc5590b57a1d038af3e199acf",
+      "to": "prism-core-hash-v2:7f2d44a078d2d867b84f21c74f458293e9bec26dd753b10fffc03be3b7c1fe60",
       "kind": "input"
     },
     {
@@ -248,13 +248,13 @@
     },
     {
       "from": "sha256:828c4ec20ae71e6cc9569ad89492c00da250bd37858852f34b32e1339c410d8f",
-      "to": "sha256:7da22059c1ee7cf6e8340879204d4759800b6b6846ffccba0469112eee33daec",
-      "kind": "produced"
+      "to": "sha256:677fcbda978184c48984321ffb510d434e309067be0477f8400717b8984827bc",
+      "kind": "identified-by"
     },
     {
       "from": "sha256:828c4ec20ae71e6cc9569ad89492c00da250bd37858852f34b32e1339c410d8f",
-      "to": "sha256:877dd5df83ffcb4ce92bd27b0e50fd82a7da817de3638c92963f00a2d5036851",
-      "kind": "identified-by"
+      "to": "sha256:7da22059c1ee7cf6e8340879204d4759800b6b6846ffccba0469112eee33daec",
+      "kind": "produced"
     },
     {
       "from": "sha256:828c4ec20ae71e6cc9569ad89492c00da250bd37858852f34b32e1339c410d8f",

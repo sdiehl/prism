@@ -6,6 +6,7 @@
 //! abstract. Consequently the legacy memo key remains sufficient even when a
 //! polymorphic nullary builder is used at several concrete types.
 
+use prism_common::worklist::{self, Stk};
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::types::ty::{EffRow, Label};
@@ -21,9 +22,9 @@ use super::specialize_support::{
 };
 use super::verify::{substitute_core_type, substitute_sig};
 use super::{
-    instantiate_fn, on_core_stack, CompSig, CoreFnSig, CoreInstantiation, CoreQuantifier, CoreType,
-    LoweredType, TypedBinder, TypedComp, TypedCompKind, TypedCore, TypedCoreFn, TypedHandleOp,
-    TypedHandler, TypedPattern, TypedValue, TypedValueKind, UncheckedTypedCore,
+    instantiate_fn, CompSig, CoreFnSig, CoreInstantiation, CoreQuantifier, CoreType, TypedBinder,
+    TypedComp, TypedCompKind, TypedCore, TypedCoreFn, TypedHandleOp, TypedHandler, TypedPattern,
+    TypedValue, TypedValueKind, UncheckedTypedCore,
 };
 
 /// Rewrite counts for typed dictionary specialization.
@@ -50,10 +51,10 @@ impl SpecializeStats {
 pub fn specialize<P>(
     core: TypedCore<P>,
 ) -> Result<(UncheckedTypedCore<P>, SpecializeStats), TypedCoreSpecializationFailure> {
-    on_core_stack(|| specialize_on_core_stack(core))
+    specialize_functions(core)
 }
 
-fn specialize_on_core_stack<P>(
+fn specialize_functions<P>(
     core: TypedCore<P>,
 ) -> Result<(UncheckedTypedCore<P>, SpecializeStats), TypedCoreSpecializationFailure> {
     let builders = builders(&core);
@@ -169,7 +170,12 @@ impl Specializer {
         }
     }
 
-    fn request(&mut self, callee: Sym, insts: &[BuilderBinding]) -> Option<MemoEntry> {
+    async fn request(
+        &mut self,
+        stk: &mut Stk,
+        callee: Sym,
+        insts: &[BuilderBinding],
+    ) -> Option<MemoEntry> {
         let key = (
             callee,
             insts.iter().map(|binding| binding.name).collect::<Vec<_>>(),
@@ -244,7 +250,7 @@ impl Specializer {
                 ),
             );
         }
-        let body = self.comp(&body, &BTreeMap::new());
+        let body = self.comp_child(stk, &body, &BTreeMap::new()).await;
         let signature = CoreFnSig::new(
             plan.quantifiers.clone(),
             original.sig.params[insts.len()..]
@@ -269,8 +275,9 @@ impl Specializer {
         Some(entry)
     }
 
-    fn rewritten_call(
+    async fn rewritten_call(
         &mut self,
+        stk: &mut Stk,
         comp: &TypedComp,
         callee: Sym,
         instantiation: &[CoreInstantiation],
@@ -287,7 +294,7 @@ impl Specializer {
                     })
                     .collect();
                 if let Some(builders) = builders {
-                    if let Some(entry) = self.request(callee, &builders) {
+                    if let Some(entry) = self.request(stk, callee, &builders).await {
                         match entry.plan.call_instantiation(
                             callee,
                             instantiation,
@@ -300,10 +307,13 @@ impl Specializer {
                                     TypedCompKind::Call {
                                         callee: entry.clone,
                                         instantiation: clone_instantiation,
-                                        args: args[arity..]
-                                            .iter()
-                                            .map(|argument| self.value(argument, env))
-                                            .collect(),
+                                        args: worklist::map(
+                                            args[arity..].iter(),
+                                            async |argument| {
+                                                self.value_child(stk, argument, env).await
+                                            },
+                                        )
+                                        .await,
                                     },
                                 );
                             }
@@ -318,16 +328,17 @@ impl Specializer {
             TypedCompKind::Call {
                 callee,
                 instantiation: instantiation.to_vec(),
-                args: args
-                    .iter()
-                    .map(|argument| self.value(argument, env))
-                    .collect(),
+                args: worklist::map(args.iter(), async |argument| {
+                    self.value_child(stk, argument, env).await
+                })
+                .await,
             },
         )
     }
 
-    fn try_reduce_projection(
+    async fn try_reduce_projection(
         &mut self,
+        stk: &mut Stk,
         scrutinee: &TypedValue,
         arms: &[(TypedPattern, TypedComp)],
         env: &BTreeMap<Sym, BuilderBinding>,
@@ -382,19 +393,20 @@ impl Specializer {
         let TypedCompKind::Return(TypedValue {
             kind: TypedValueKind::Ctor { fields, .. },
             ..
-        }) = instantiated.kind
+        }) = &instantiated.kind
         else {
             return None;
         };
         let method_body = transparent_method_body(fields.get(field_index)?.clone())?;
-        let CoreType::Function(method_signature) = method_body.sig.result().clone() else {
+        let (sig, method) = method_body.into_parts();
+        let CoreType::Function(method_signature) = sig.result() else {
             return None;
         };
-        let Ok(instantiated_signature) = instantiate_fn(&method_signature, method_instantiation)
+        let Ok(instantiated_signature) = instantiate_fn(method_signature, method_instantiation)
         else {
             return None;
         };
-        let TypedCompKind::Lam(params, body) = method_body.kind else {
+        let TypedCompKind::Lam(params, body) = method else {
             return None;
         };
         if params.len() != args.len() || params.len() != instantiated_signature.params().len() {
@@ -407,10 +419,10 @@ impl Specializer {
         // schemes in the method body.
         let body =
             substitute_witnesses(&body, method_signature.quantifiers(), method_instantiation);
-        let values: Vec<_> = args
-            .iter()
-            .map(|argument| self.value(argument, env))
-            .collect();
+        let values: Vec<_> = worklist::map(args.iter(), async |argument| {
+            self.value_child(stk, argument, env).await
+        })
+        .await;
         let substitution = params
             .into_iter()
             .map(|binder| {
@@ -443,7 +455,7 @@ impl Specializer {
 // intact for scheme instantiation and verification.
 fn transparent_method_body(mut field: TypedValue) -> Option<TypedComp> {
     loop {
-        match field.kind {
+        match field.into_parts().1 {
             TypedValueKind::Reinterpret(inner)
             | TypedValueKind::NewtypeRepr { value: inner, .. } => field = *inner,
             TypedValueKind::Thunk(body) => return Some(*body),
@@ -455,13 +467,10 @@ fn transparent_method_body(mut field: TypedValue) -> Option<TypedComp> {
 impl Rewrite for Specializer {
     type Ctx = BTreeMap<Sym, BuilderBinding>;
 
-    fn comp(&mut self, comp: &TypedComp, env: &Self::Ctx) -> TypedComp {
-        // Bind spines recurse per node ahead of the shared descent; grow
-        // stack segments inside the recursion, same discipline as
-        // `descend_comp`.
-        on_core_stack(|| match &comp.kind {
+    async fn comp_step(&mut self, stk: &mut Stk, comp: &TypedComp, env: &Self::Ctx) -> TypedComp {
+        match &comp.kind {
             TypedCompKind::Bind(first, binder, rest) => {
-                let first = self.comp(first, env);
+                let first = self.comp_child(stk, first, env).await;
                 let mut next = env.clone();
                 match &first.kind {
                     TypedCompKind::Call {
@@ -486,7 +495,7 @@ impl Rewrite for Specializer {
                     TypedCompKind::Bind(
                         Box::new(first),
                         binder.clone(),
-                        Box::new(self.comp(rest, &next)),
+                        self.boxed_comp_child(stk, rest, &next).await,
                     ),
                 )
             }
@@ -494,12 +503,18 @@ impl Rewrite for Specializer {
                 callee,
                 instantiation,
                 args,
-            } => self.rewritten_call(comp, *callee, instantiation, args, env),
-            TypedCompKind::Case(scrutinee, arms) => self
-                .try_reduce_projection(scrutinee, arms, env)
-                .unwrap_or_else(|| self.descend_comp(comp, env)),
-            _ => self.descend_comp(comp, env),
-        })
+            } => {
+                self.rewritten_call(stk, comp, *callee, instantiation, args, env)
+                    .await
+            }
+            TypedCompKind::Case(scrutinee, arms) => {
+                match self.try_reduce_projection(stk, scrutinee, arms, env).await {
+                    Some(out) => out,
+                    None => self.descend_comp_step(stk, comp, env).await,
+                }
+            }
+            _ => self.descend_comp_step(stk, comp, env).await,
+        }
     }
 }
 
@@ -510,94 +525,100 @@ struct Dce<'a> {
 impl Rewrite for Dce<'_> {
     type Ctx = ();
 
-    fn comp(&mut self, comp: &TypedComp, _context: &Self::Ctx) -> TypedComp {
+    async fn comp_step(
+        &mut self,
+        stk: &mut Stk,
+        comp: &TypedComp,
+        _context: &Self::Ctx,
+    ) -> TypedComp {
         // Same growth discipline as the specializer's walk.
-        on_core_stack(|| {
-            let kind = match &comp.kind {
-                TypedCompKind::Bind(first, binder, rest) => {
-                    let rest = self.comp(rest, &());
-                    let dead = matches!(
-                        &first.kind,
-                        TypedCompKind::Call { callee, args, .. }
-                            if args.is_empty() && self.builders.contains_key(callee)
-                    ) && !free_comp_vars(&rest).contains(&binder.name);
-                    if dead {
-                        return rest;
-                    }
-                    TypedCompKind::Bind(
-                        Box::new(self.comp(first, &())),
-                        binder.clone(),
-                        Box::new(rest),
-                    )
+
+        let kind = match &comp.kind {
+            TypedCompKind::Bind(first, binder, rest) => {
+                let rest = self.comp_child(stk, rest, &()).await;
+                let dead = matches!(
+                    &first.kind,
+                    TypedCompKind::Call { callee, args, .. }
+                        if args.is_empty() && self.builders.contains_key(callee)
+                ) && !free_comp_vars(&rest).contains(&binder.name);
+                if dead {
+                    return rest;
                 }
-                TypedCompKind::Lam(params, body) => {
-                    TypedCompKind::Lam(params.clone(), Box::new(self.comp(body, &())))
-                }
-                TypedCompKind::App {
-                    callee,
-                    instantiation,
-                    args,
-                } => TypedCompKind::App {
-                    callee: Box::new(self.comp(callee, &())),
-                    instantiation: instantiation.clone(),
-                    args: args.clone(),
+                TypedCompKind::Bind(
+                    self.boxed_comp_child(stk, first, &()).await,
+                    binder.clone(),
+                    Box::new(rest),
+                )
+            }
+            TypedCompKind::Lam(params, body) => {
+                TypedCompKind::Lam(params.clone(), self.boxed_comp_child(stk, body, &()).await)
+            }
+            TypedCompKind::App {
+                callee,
+                instantiation,
+                args,
+            } => TypedCompKind::App {
+                callee: self.boxed_comp_child(stk, callee, &()).await,
+                instantiation: instantiation.clone(),
+                args: args.clone(),
+            },
+            TypedCompKind::If(condition, yes, no) => TypedCompKind::If(
+                condition.clone(),
+                self.boxed_comp_child(stk, yes, &()).await,
+                self.boxed_comp_child(stk, no, &()).await,
+            ),
+            TypedCompKind::Case(scrutinee, arms) => TypedCompKind::Case(
+                scrutinee.clone(),
+                worklist::map(arms.iter(), async |(pattern, body)| {
+                    (pattern.clone(), self.comp_child(stk, body, &()).await)
+                })
+                .await,
+            ),
+            TypedCompKind::Handle {
+                body,
+                return_binder,
+                return_body,
+                finally_body,
+                ops,
+            } => TypedCompKind::Handle {
+                body: self.boxed_comp_child(stk, body, &()).await,
+                return_binder: return_binder.clone(),
+                return_body: if let Some(body) = return_body.as_ref() {
+                    Some(self.boxed_comp_child(stk, body, &()).await)
+                } else {
+                    None
                 },
-                TypedCompKind::If(condition, yes, no) => TypedCompKind::If(
-                    condition.clone(),
-                    Box::new(self.comp(yes, &())),
-                    Box::new(self.comp(no, &())),
-                ),
-                TypedCompKind::Case(scrutinee, arms) => TypedCompKind::Case(
-                    scrutinee.clone(),
-                    arms.iter()
-                        .map(|(pattern, body)| (pattern.clone(), self.comp(body, &())))
-                        .collect(),
-                ),
-                TypedCompKind::Handle {
-                    body,
-                    return_binder,
-                    return_body,
-                    finally_body,
-                    ops,
-                } => TypedCompKind::Handle {
-                    body: Box::new(self.comp(body, &())),
-                    return_binder: return_binder.clone(),
-                    return_body: return_body
-                        .as_ref()
-                        .map(|body| Box::new(self.comp(body, &()))),
-                    finally_body: finally_body
-                        .as_ref()
-                        .map(|body| Box::new(self.comp(body, &()))),
-                    ops: TypedHandler {
-                        arms: ops
-                            .arms
-                            .iter()
-                            .map(|arm| TypedHandleOp {
-                                name: arm.name,
-                                instantiation: arm.instantiation.clone(),
-                                params: arm.params.clone(),
-                                resume: arm.resume.clone(),
-                                body: self.comp(&arm.body, &()),
-                            })
-                            .collect(),
-                        forwarded: ops.forwarded.clone(),
-                    },
+                finally_body: if let Some(body) = finally_body.as_ref() {
+                    Some(self.boxed_comp_child(stk, body, &()).await)
+                } else {
+                    None
                 },
-                TypedCompKind::Mask(effects, body) => {
-                    TypedCompKind::Mask(effects.clone(), Box::new(self.comp(body, &())))
-                }
-                TypedCompKind::WithReuse { token, freed, body } => TypedCompKind::WithReuse {
-                    token: token.clone(),
-                    freed: freed.clone(),
-                    body: Box::new(self.comp(body, &())),
+                ops: TypedHandler {
+                    arms: worklist::map(ops.arms.iter(), async |arm| TypedHandleOp {
+                        name: arm.name,
+                        instantiation: arm.instantiation.clone(),
+                        params: arm.params.clone(),
+                        resume: arm.resume.clone(),
+                        body: self.comp_child(stk, &arm.body, &()).await,
+                    })
+                    .await,
+                    forwarded: ops.forwarded.clone(),
                 },
-                // Legacy DCE treats every value position as opaque. In particular,
-                // it does not enter thunk bodies through Return or call arguments.
-                // Preserve that exact traversal boundary for erased-tree parity.
-                _ => return comp.clone(),
-            };
-            TypedComp::new(comp.sig.clone(), kind)
-        })
+            },
+            TypedCompKind::Mask(effects, body) => {
+                TypedCompKind::Mask(effects.clone(), self.boxed_comp_child(stk, body, &()).await)
+            }
+            TypedCompKind::WithReuse { token, freed, body } => TypedCompKind::WithReuse {
+                token: token.clone(),
+                freed: freed.clone(),
+                body: self.boxed_comp_child(stk, body, &()).await,
+            },
+            // Legacy DCE treats every value position as opaque. In particular,
+            // it does not enter thunk bodies through Return or call arguments.
+            // Preserve that exact traversal boundary for erased-tree parity.
+            _ => return comp.clone(),
+        };
+        TypedComp::new(comp.sig.clone(), kind)
     }
 }
 

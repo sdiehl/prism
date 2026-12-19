@@ -21,6 +21,7 @@
 
 mod local;
 
+use prism_common::worklist::{self, Descend, Stack, Stk};
 use std::collections::{BTreeMap, BTreeSet};
 use std::iter;
 
@@ -36,9 +37,9 @@ use prism_syntax::names::{self, FOREVER, REPEAT_WHILE};
 use super::super::specialize_support::free_comp_vars;
 use super::super::verify::{instantiate_value_scheme, ConstructorSig, VerifyEnv};
 use super::super::{
-    on_core_stack, CompSig, CoreFnSig, CoreInstantiation, CoreQuantifier, CoreType, LoweredType,
-    TypedBinder, TypedComp, TypedCompKind, TypedCoreFn, TypedHandleOp, TypedHandler, TypedPattern,
-    TypedValue, TypedValueKind,
+    CompSig, CoreFnSig, CoreInstantiation, CoreQuantifier, CoreType, LoweredType, TypedBinder,
+    TypedComp, TypedCompKind, TypedCoreFn, TypedHandleOp, TypedHandler, TypedPattern, TypedValue,
+    TypedValueKind,
 };
 use super::as_var;
 use super::plan::EffectPlan;
@@ -214,32 +215,33 @@ pub(crate) fn match_return(c: &TypedComp) -> Option<&TypedComp> {
 /// `return` crosses every loop to the function boundary, so this descends
 /// through loop handlers too.
 pub(crate) fn signals_return(c: &TypedComp) -> bool {
-    if matches!(c.kind(), TypedCompKind::Do { operation, .. } if names::is_return_op(operation.as_str()))
-    {
-        return true;
+    let mut pending = vec![c];
+    while let Some(node) = pending.pop() {
+        match node.kind() {
+            TypedCompKind::Do { operation, .. } if names::is_return_op(operation.as_str()) => {
+                return true
+            }
+
+            _ => super::walk::each_subterm(node, &mut |child| pending.push(child)),
+        }
     }
-    let mut found = false;
-    super::walk::each_subterm(c, &mut |sc| found |= signals_return(sc));
-    found
+    false
 }
 
 /// Whether a computation performs a `do break`/`do continue` this loop catches.
 /// A nested loop absorbs its body's control ops (they target the innermost
 /// loop), so a control-catching handle is opaque here.
 pub(crate) fn signals_ctl(c: &TypedComp) -> bool {
-    match c.kind() {
-        TypedCompKind::Do { operation, .. } => ctl_signal(*operation).is_some(),
-        TypedCompKind::Handle { ops, .. }
-            if ops.arms().iter().any(|o| ctl_signal(o.name()).is_some()) =>
-        {
-            false
-        }
-        _ => {
-            let mut found = false;
-            super::walk::each_subterm(c, &mut |sc| found |= signals_ctl(sc));
-            found
+    let mut pending = vec![c];
+    while let Some(node) = pending.pop() {
+        match node.kind() {
+            TypedCompKind::Do { operation, .. } if ctl_signal(*operation).is_some() => return true,
+            TypedCompKind::Handle { ops, .. }
+                if ops.arms().iter().any(|o| ctl_signal(o.name()).is_some()) => {}
+            _ => super::walk::each_subterm(node, &mut |child| pending.push(child)),
         }
     }
+    false
 }
 
 /// Whether a computation performs a control op a `return`-crossing loop must
@@ -254,12 +256,15 @@ pub(crate) fn signals_loop(c: &TypedComp) -> bool {
 // handler is declined, so erasing the condition cannot silently change its
 // Bool witness while the enclosing driver is being constructed.
 fn contains_control_signal(c: &TypedComp) -> bool {
-    if matches!(c.kind(), TypedCompKind::Do { operation, .. } if is_control_op(*operation)) {
-        return true;
+    let mut pending = vec![c];
+    while let Some(node) = pending.pop() {
+        match node.kind() {
+            TypedCompKind::Do { operation, .. } if is_control_op(*operation) => return true,
+
+            _ => super::walk::each_subterm(node, &mut |child| pending.push(child)),
+        }
     }
-    let mut found = false;
-    super::walk::each_subterm(c, &mut |sc| found |= contains_control_signal(sc));
-    found
+    false
 }
 
 /// Whether `name` is one of the prelude loop drivers a recognized spine calls.
@@ -428,7 +433,18 @@ impl Eraser<'_> {
     // Bool computation with no control signal anywhere below it. Checking
     // both before and after structural erasure makes the recursive Call row
     // self-defending against a future child rewrite that changes the witness.
+    #[cfg(test)]
     fn prepare_driver_condition(&mut self, c: &TypedComp, env: &mut TypeEnv) -> Option<TypedComp> {
+        Stack::new()
+            .enter(|stk| self.prepare_driver_condition_step(stk, c, env))
+            .finish()
+    }
+    async fn prepare_driver_condition_step(
+        &mut self,
+        stk: &mut Stk,
+        c: &TypedComp,
+        env: &mut TypeEnv,
+    ) -> Option<TypedComp> {
         let bool_ty = CoreType::Source(Type::Bool);
         if c.sig().result() != &bool_ty
             || c.sig().effects() != &EffRow::Empty
@@ -437,7 +453,7 @@ impl Eraser<'_> {
         {
             return None;
         }
-        let erased = self.erase(c, env);
+        let erased = stk.descend(|stk| self.erase_step(stk, c, env)).await;
         (erased.sig().result() == &bool_ty && erased.sig().effects() == &EffRow::Empty)
             .then_some(erased)
     }
@@ -448,12 +464,20 @@ impl Eraser<'_> {
     // loops included), so it is matched first; a `break` handler (wrapping the
     // driver call) before `continue` (whose handler nests inside the body).
     fn erase(&mut self, c: &TypedComp, env: &mut TypeEnv) -> TypedComp {
-        // A flat source block becomes a deep bind chain. Check the remaining
-        // stack at every descent, including nested control templates.
-        on_core_stack(|| self.erase_on_core_stack(c, env))
+        Stack::new()
+            .enter(|stk| self.erase_step(stk, c, env))
+            .finish()
+    }
+    async fn erase_step(&mut self, stk: &mut Stk, c: &TypedComp, env: &mut TypeEnv) -> TypedComp {
+        self.erase_node_step(stk, c, env).await
     }
 
-    fn erase_on_core_stack(&mut self, c: &TypedComp, env: &mut TypeEnv) -> TypedComp {
+    async fn erase_node_step(
+        &mut self,
+        stk: &mut Stk,
+        c: &TypedComp,
+        env: &mut TypeEnv,
+    ) -> TypedComp {
         if let Some(body) = match_return(c) {
             if let Some(result) = self.promote_block(body, env, true) {
                 return result;
@@ -462,7 +486,10 @@ impl Eraser<'_> {
                 let mark = self.generated.len();
                 let result = comp_result_type(c);
                 if let Some(done) = result.clone() {
-                    if let Some(threaded) = self.thread_fn_return(body, env, &done) {
+                    if let Some(threaded) = stk
+                        .descend(|stk| self.thread_fn_return_step(stk, body, env, &done))
+                        .await
+                    {
                         self.used_step = true;
                         return self.seed_unwrap(threaded, result.as_ref());
                     }
@@ -473,7 +500,10 @@ impl Eraser<'_> {
         }
         if let Some((cond, body)) = match_break(c) {
             if !self.has_foreign_effect(&body) {
-                if let Some(call) = self.build_driver(Some(&cond), &body, env, None) {
+                if let Some(call) = self
+                    .build_driver_step(stk, Some(&cond), &body, env, None)
+                    .await
+                {
                     return call;
                 }
             }
@@ -481,12 +511,15 @@ impl Eraser<'_> {
         if let Some(body) = match_continue(c) {
             if !self.has_foreign_effect(body) {
                 let body = body.clone();
-                if let Some(threaded) = self.thread_ctl(&body, env) {
+                if let Some(threaded) = stk
+                    .descend(|stk| self.thread_ctl_step(stk, &body, env))
+                    .await
+                {
                     return threaded;
                 }
             }
         }
-        self.descend(c, env)
+        self.descend_step(stk, c, env).await
     }
 
     // Rebuild `c`'s children under the extended context, exhaustively: every
@@ -506,10 +539,10 @@ impl Eraser<'_> {
     // otherwise the original stale sig is reused verbatim, exactly as an
     // untouched node would report it.
     #[allow(clippy::too_many_lines)]
-    fn descend(&mut self, c: &TypedComp, env: &mut TypeEnv) -> TypedComp {
+    async fn descend_step(&mut self, stk: &mut Stk, c: &TypedComp, env: &mut TypeEnv) -> TypedComp {
         match c.kind() {
             TypedCompKind::Return(v) => {
-                let v2 = self.erase_value(v, env);
+                let v2 = stk.descend(|stk| self.erase_value_step(stk, v, env)).await;
                 let sig = if v2.ty() == v.ty() {
                     c.sig().clone()
                 } else {
@@ -525,7 +558,7 @@ impl Eraser<'_> {
                         return result;
                     }
                 }
-                let m2 = self.erase(m, env);
+                let m2 = stk.descend(|stk| self.erase_step(stk, m, env)).await;
                 let m_changed = m2.sig() != m.sig();
                 let x2 = if m_changed {
                     TypedBinder::new(x.name(), m2.sig().result().clone())
@@ -533,7 +566,7 @@ impl Eraser<'_> {
                     x.clone()
                 };
                 let shadowed = env.insert(x2.name(), x2.ty().clone());
-                let n2 = self.erase(n, env);
+                let n2 = stk.descend(|stk| self.erase_step(stk, n, env)).await;
                 restore(env, x2.name(), shadowed);
                 if let TypedCompKind::RefNew(initial) = m2.kind() {
                     if let Some(promoted) = self.promote(initial, x2.name(), &n2, env, false) {
@@ -550,7 +583,7 @@ impl Eraser<'_> {
                 }
             }
             TypedCompKind::Force(v) => {
-                let v2 = self.erase_value(v, env);
+                let v2 = stk.descend(|stk| self.erase_value_step(stk, v, env)).await;
                 let sig = if v2.ty() == v.ty() {
                     c.sig().clone()
                 } else {
@@ -566,7 +599,7 @@ impl Eraser<'_> {
                     .iter()
                     .map(|p| (p.name(), env.insert(p.name(), p.ty().clone())))
                     .collect();
-                let b2 = self.erase(b, env);
+                let b2 = stk.descend(|stk| self.erase_step(stk, b, env)).await;
                 for (name, prev) in saved {
                     restore(env, name, prev);
                 }
@@ -591,9 +624,9 @@ impl Eraser<'_> {
                 }
             }
             TypedCompKind::If(v, t, e) => {
-                let v2 = self.erase_value(v, env);
-                let t2 = self.erase(t, env);
-                let e2 = self.erase(e, env);
+                let v2 = stk.descend(|stk| self.erase_value_step(stk, v, env)).await;
+                let t2 = stk.descend(|stk| self.erase_step(stk, t, env)).await;
+                let e2 = stk.descend(|stk| self.erase_step(stk, e, env)).await;
                 if v2.ty() == v.ty() && t2.sig() == t.sig() && e2.sig() == e.sig() {
                     TypedComp::new(
                         c.sig().clone(),
@@ -605,14 +638,21 @@ impl Eraser<'_> {
             }
             TypedCompKind::Prim(op, a, b) => TypedComp::new(
                 c.sig().clone(),
-                TypedCompKind::Prim(*op, self.erase_value(a, env), self.erase_value(b, env)),
+                TypedCompKind::Prim(
+                    *op,
+                    stk.descend(|stk| self.erase_value_step(stk, a, env)).await,
+                    stk.descend(|stk| self.erase_value_step(stk, b, env)).await,
+                ),
             ),
             TypedCompKind::Call {
                 callee,
                 instantiation,
                 args,
             } => {
-                let args2: Vec<_> = args.iter().map(|a| self.erase_value(a, env)).collect();
+                let args2: Vec<_> = worklist::map(args.iter(), async |a| {
+                    stk.descend(|stk| self.erase_value_step(stk, a, env)).await
+                })
+                .await;
                 let instantiation2 = retype_loop_instantiation(*callee, instantiation, &args2);
                 TypedComp::new(
                     c.sig().clone(),
@@ -625,23 +665,27 @@ impl Eraser<'_> {
             }
             TypedCompKind::Io(op, args) => TypedComp::new(
                 c.sig().clone(),
-                TypedCompKind::Io(*op, args.iter().map(|a| self.erase_value(a, env)).collect()),
+                TypedCompKind::Io(
+                    *op,
+                    worklist::map(args.iter(), async |a| {
+                        stk.descend(|stk| self.erase_value_step(stk, a, env)).await
+                    })
+                    .await,
+                ),
             ),
             TypedCompKind::Error(v) => TypedComp::new(
                 c.sig().clone(),
-                TypedCompKind::Error(self.erase_value(v, env)),
+                TypedCompKind::Error(stk.descend(|stk| self.erase_value_step(stk, v, env)).await),
             ),
             TypedCompKind::Case(v, arms) => {
-                let v2 = self.erase_value(v, env);
-                let arms2: Vec<_> = arms
-                    .iter()
-                    .map(|(p, b)| {
-                        let saved = bind_pattern(env, p);
-                        let b2 = self.erase(b, env);
-                        unbind_pattern(env, saved);
-                        (p.clone(), b2)
-                    })
-                    .collect();
+                let v2 = stk.descend(|stk| self.erase_value_step(stk, v, env)).await;
+                let arms2: Vec<_> = worklist::map(arms.iter(), async |(p, b)| {
+                    let saved = bind_pattern(env, p);
+                    let b2 = stk.descend(|stk| self.erase_step(stk, b, env)).await;
+                    unbind_pattern(env, saved);
+                    (p.clone(), b2)
+                })
+                .await;
                 let unchanged = v2.ty() == v.ty()
                     && arms2
                         .iter()
@@ -655,15 +699,24 @@ impl Eraser<'_> {
             }
             TypedCompKind::FloatBuiltin(op, v) => TypedComp::new(
                 c.sig().clone(),
-                TypedCompKind::FloatBuiltin(*op, self.erase_value(v, env)),
+                TypedCompKind::FloatBuiltin(
+                    *op,
+                    stk.descend(|stk| self.erase_value_step(stk, v, env)).await,
+                ),
             ),
             TypedCompKind::Neg(lane, v) => TypedComp::new(
                 c.sig().clone(),
-                TypedCompKind::Neg(*lane, self.erase_value(v, env)),
+                TypedCompKind::Neg(
+                    *lane,
+                    stk.descend(|stk| self.erase_value_step(stk, v, env)).await,
+                ),
             ),
             TypedCompKind::UnboxedProject(v, field) => TypedComp::new(
                 c.sig().clone(),
-                TypedCompKind::UnboxedProject(self.erase_value(v, env), *field),
+                TypedCompKind::UnboxedProject(
+                    stk.descend(|stk| self.erase_value_step(stk, v, env)).await,
+                    *field,
+                ),
             ),
             TypedCompKind::Do {
                 operation,
@@ -674,7 +727,10 @@ impl Eraser<'_> {
                 TypedCompKind::Do {
                     operation: *operation,
                     instantiation: instantiation.clone(),
-                    args: args.iter().map(|a| self.erase_value(a, env)).collect(),
+                    args: worklist::map(args.iter(), async |a| {
+                        stk.descend(|stk| self.erase_value_step(stk, a, env)).await
+                    })
+                    .await,
                 },
             ),
             TypedCompKind::Handle {
@@ -684,42 +740,45 @@ impl Eraser<'_> {
                 finally_body,
                 ops,
             } => {
-                let body2 = self.erase(body, env);
-                let finally_body2 = finally_body
-                    .as_ref()
-                    .map(|body| Box::new(self.erase(body, env)));
+                let body2 = stk.descend(|stk| self.erase_step(stk, body, env)).await;
+                let finally_body2 = if let Some(body) = finally_body.as_ref() {
+                    Some(Box::new(
+                        stk.descend(|stk| self.erase_step(stk, body, env)).await,
+                    ))
+                } else {
+                    None
+                };
                 let return_body2 = match (return_binder, return_body) {
                     (Some(rb), Some(rbody)) => {
                         let shadowed = env.insert(rb.name(), rb.ty().clone());
-                        let r2 = self.erase(rbody, env);
+                        let r2 = stk.descend(|stk| self.erase_step(stk, rbody, env)).await;
                         restore(env, rb.name(), shadowed);
                         Some(Box::new(r2))
                     }
                     _ => None,
                 };
-                let arms2: Vec<TypedHandleOp> = ops
-                    .arms()
-                    .iter()
-                    .map(|op| {
-                        let saved: Vec<_> = op
-                            .params()
-                            .iter()
-                            .chain(iter::once(op.resume()))
-                            .map(|p| (p.name(), env.insert(p.name(), p.ty().clone())))
-                            .collect();
-                        let op_body2 = self.erase(op.body(), env);
-                        for (name, prev) in saved {
-                            restore(env, name, prev);
-                        }
-                        TypedHandleOp::new(
-                            op.name(),
-                            op.instantiation().to_vec(),
-                            op.params().to_vec(),
-                            op.resume().clone(),
-                            op_body2,
-                        )
-                    })
-                    .collect();
+                let arms2: Vec<TypedHandleOp> = worklist::map(ops.arms().iter(), async |op| {
+                    let saved: Vec<_> = op
+                        .params()
+                        .iter()
+                        .chain(iter::once(op.resume()))
+                        .map(|p| (p.name(), env.insert(p.name(), p.ty().clone())))
+                        .collect();
+                    let op_body2 = stk
+                        .descend(|stk| self.erase_step(stk, op.body(), env))
+                        .await;
+                    for (name, prev) in saved {
+                        restore(env, name, prev);
+                    }
+                    TypedHandleOp::new(
+                        op.name(),
+                        op.instantiation().to_vec(),
+                        op.params().to_vec(),
+                        op.resume().clone(),
+                        op_body2,
+                    )
+                })
+                .await;
                 let ops2 = TypedHandler::new(arms2)
                     .expect("erasure preserves handler-arm name uniqueness")
                     .with_forwarded(ops.forwarded().to_vec());
@@ -736,7 +795,10 @@ impl Eraser<'_> {
             }
             TypedCompKind::Mask(ops, b) => TypedComp::new(
                 c.sig().clone(),
-                TypedCompKind::Mask(ops.clone(), Box::new(self.erase(b, env))),
+                TypedCompKind::Mask(
+                    ops.clone(),
+                    Box::new(stk.descend(|stk| self.erase_step(stk, b, env)).await),
+                ),
             ),
             TypedCompKind::StrBuiltin {
                 op,
@@ -747,21 +809,26 @@ impl Eraser<'_> {
                 TypedCompKind::StrBuiltin {
                     op: *op,
                     instantiation: instantiation.clone(),
-                    args: args.iter().map(|a| self.erase_value(a, env)).collect(),
+                    args: worklist::map(args.iter(), async |a| {
+                        stk.descend(|stk| self.erase_value_step(stk, a, env)).await
+                    })
+                    .await,
                 },
             ),
             TypedCompKind::Dup(v) => TypedComp::new(
                 c.sig().clone(),
-                TypedCompKind::Dup(self.erase_value(v, env)),
+                TypedCompKind::Dup(stk.descend(|stk| self.erase_value_step(stk, v, env)).await),
             ),
             TypedCompKind::Drop(v) => TypedComp::new(
                 c.sig().clone(),
-                TypedCompKind::Drop(self.erase_value(v, env)),
+                TypedCompKind::Drop(stk.descend(|stk| self.erase_value_step(stk, v, env)).await),
             ),
             TypedCompKind::WithReuse { token, freed, body } => {
-                let freed2 = self.erase_value(freed, env);
+                let freed2 = stk
+                    .descend(|stk| self.erase_value_step(stk, freed, env))
+                    .await;
                 let shadowed = env.insert(token.name(), token.ty().clone());
-                let body2 = self.erase(body, env);
+                let body2 = stk.descend(|stk| self.erase_step(stk, body, env)).await;
                 restore(env, token.name(), shadowed);
                 TypedComp::new(
                     c.sig().clone(),
@@ -774,31 +841,45 @@ impl Eraser<'_> {
             }
             TypedCompKind::Reuse(token, v) => TypedComp::new(
                 c.sig().clone(),
-                TypedCompKind::Reuse(token.clone(), self.erase_value(v, env)),
+                TypedCompKind::Reuse(
+                    token.clone(),
+                    stk.descend(|stk| self.erase_value_step(stk, v, env)).await,
+                ),
             ),
             TypedCompKind::InitAt(cell, v) => TypedComp::new(
                 c.sig().clone(),
-                TypedCompKind::InitAt(self.erase_value(cell, env), self.erase_value(v, env)),
+                TypedCompKind::InitAt(
+                    stk.descend(|stk| self.erase_value_step(stk, cell, env))
+                        .await,
+                    stk.descend(|stk| self.erase_value_step(stk, v, env)).await,
+                ),
             ),
             TypedCompKind::RefNew(v) => TypedComp::new(
                 c.sig().clone(),
-                TypedCompKind::RefNew(self.erase_value(v, env)),
+                TypedCompKind::RefNew(stk.descend(|stk| self.erase_value_step(stk, v, env)).await),
             ),
             TypedCompKind::RefGet(v) => TypedComp::new(
                 c.sig().clone(),
-                TypedCompKind::RefGet(self.erase_value(v, env)),
+                TypedCompKind::RefGet(stk.descend(|stk| self.erase_value_step(stk, v, env)).await),
             ),
             TypedCompKind::RefSet(cell, v) => TypedComp::new(
                 c.sig().clone(),
-                TypedCompKind::RefSet(self.erase_value(cell, env), self.erase_value(v, env)),
+                TypedCompKind::RefSet(
+                    stk.descend(|stk| self.erase_value_step(stk, cell, env))
+                        .await,
+                    stk.descend(|stk| self.erase_value_step(stk, v, env)).await,
+                ),
             ),
             TypedCompKind::App {
                 callee,
                 instantiation,
                 args,
             } => {
-                let callee2 = self.erase(callee, env);
-                let args2: Vec<_> = args.iter().map(|a| self.erase_value(a, env)).collect();
+                let callee2 = stk.descend(|stk| self.erase_step(stk, callee, env)).await;
+                let args2: Vec<_> = worklist::map(args.iter(), async |a| {
+                    stk.descend(|stk| self.erase_value_step(stk, a, env)).await
+                })
+                .await;
                 TypedComp::new(
                     c.sig().clone(),
                     TypedCompKind::App {
@@ -817,7 +898,18 @@ impl Eraser<'_> {
     // (re-witnessed from its rewritten body's actual sig, the same idiom
     // `arena.rs`'s widening uses) can change type here; every other form's
     // declared type is fixed by its own constructor scheme and is left as-is.
+    #[cfg(test)]
     fn erase_value(&mut self, v: &TypedValue, env: &mut TypeEnv) -> TypedValue {
+        Stack::new()
+            .enter(|stk| self.erase_value_step(stk, v, env))
+            .finish()
+    }
+    async fn erase_value_step(
+        &mut self,
+        stk: &mut Stk,
+        v: &TypedValue,
+        env: &mut TypeEnv,
+    ) -> TypedValue {
         match v.kind() {
             TypedValueKind::Var {
                 name,
@@ -864,7 +956,7 @@ impl Eraser<'_> {
                 )
             }
             TypedValueKind::Thunk(body) => {
-                let body2 = self.erase(body, env);
+                let body2 = stk.descend(|stk| self.erase_step(stk, body, env)).await;
                 let ty = if body2.sig() == body.sig() {
                     v.ty().clone()
                 } else {
@@ -873,7 +965,9 @@ impl Eraser<'_> {
                 TypedValue::new(ty, TypedValueKind::Thunk(Box::new(body2)))
             }
             TypedValueKind::Reinterpret(inner) => {
-                let inner2 = self.erase_value(inner, env);
+                let inner2 = stk
+                    .descend(|stk| self.erase_value_step(stk, inner, env))
+                    .await;
                 // A thunk-to-thunk reinterpret is only ever legal when both
                 // sides are exact witnesses of each other (verify's
                 // `representation_preserving` requires identical params,
@@ -893,7 +987,10 @@ impl Eraser<'_> {
             TypedValueKind::LoweredRepr { value, proof } => TypedValue::new(
                 v.ty().clone(),
                 TypedValueKind::LoweredRepr {
-                    value: Box::new(self.erase_value(value, env)),
+                    value: Box::new(
+                        stk.descend(|stk| self.erase_value_step(stk, value, env))
+                            .await,
+                    ),
                     proof: proof.clone(),
                 },
             ),
@@ -906,7 +1003,10 @@ impl Eraser<'_> {
                 TypedValueKind::NewtypeRepr {
                     constructor: *constructor,
                     instantiation: instantiation.clone(),
-                    value: Box::new(self.erase_value(value, env)),
+                    value: Box::new(
+                        stk.descend(|stk| self.erase_value_step(stk, value, env))
+                            .await,
+                    ),
                 },
             ),
             TypedValueKind::Ctor {
@@ -920,26 +1020,40 @@ impl Eraser<'_> {
                     name: *name,
                     tag: *tag,
                     instantiation: instantiation.clone(),
-                    fields: fields.iter().map(|f| self.erase_value(f, env)).collect(),
+                    fields: worklist::map(fields.iter(), async |f| {
+                        stk.descend(|stk| self.erase_value_step(stk, f, env)).await
+                    })
+                    .await,
                 },
             ),
             TypedValueKind::Tuple(fields) => TypedValue::new(
                 v.ty().clone(),
-                TypedValueKind::Tuple(fields.iter().map(|f| self.erase_value(f, env)).collect()),
+                TypedValueKind::Tuple(
+                    worklist::map(fields.iter(), async |f| {
+                        stk.descend(|stk| self.erase_value_step(stk, f, env)).await
+                    })
+                    .await,
+                ),
             ),
             TypedValueKind::UnboxedTuple(fields) => TypedValue::new(
                 v.ty().clone(),
                 TypedValueKind::UnboxedTuple(
-                    fields.iter().map(|f| self.erase_value(f, env)).collect(),
+                    worklist::map(fields.iter(), async |f| {
+                        stk.descend(|stk| self.erase_value_step(stk, f, env)).await
+                    })
+                    .await,
                 ),
             ),
             TypedValueKind::UnboxedRecord(fields) => TypedValue::new(
                 v.ty().clone(),
                 TypedValueKind::UnboxedRecord(
-                    fields
-                        .iter()
-                        .map(|(n, f)| (*n, self.erase_value(f, env)))
-                        .collect(),
+                    worklist::map(fields.iter(), async |(n, f)| {
+                        (
+                            *n,
+                            stk.descend(|stk| self.erase_value_step(stk, f, env)).await,
+                        )
+                    })
+                    .await,
                 ),
             ),
             TypedValueKind::Int(_)
@@ -976,13 +1090,15 @@ impl Eraser<'_> {
 // closed; a live `Var`/`Exist` would be orphaned by lifting the row into that
 // driver's signature.
 fn row_has_active_var(row: &EffRow) -> bool {
-    match row {
-        EffRow::Empty => false,
-        EffRow::Extend(label, tail) => {
-            label.args.iter().any(type_has_active_var) || row_has_active_var(tail)
-        }
-        EffRow::Var(_) | EffRow::Exist(_) => true,
-    }
+    let mut pending = Vec::new();
+    row_is_open(row, &mut pending) || any_active_var(pending)
+}
+
+// Whether a row ends in a quantifier, queueing the label arguments that still
+// have to be searched when it does not.
+fn row_is_open<'a>(row: &'a EffRow, pending: &mut Vec<&'a Type>) -> bool {
+    row.for_each_arg(&mut |arg| pending.push(arg));
+    !matches!(row.tail(), EffRow::Empty)
 }
 
 // Whether a type still mentions an unbound type quantifier, for the same
@@ -993,32 +1109,44 @@ fn row_has_active_var(row: &EffRow) -> bool {
 // (`App`, `Forall`, `RowForall`): treating it as active only costs a decline,
 // never a soundness gap.
 fn type_has_active_var(t: &Type) -> bool {
-    match t {
-        Type::Unit
-        | Type::Int
-        | Type::I64
-        | Type::U64
-        | Type::Bool
-        | Type::Float
-        | Type::Char
-        | Type::Str
-        | Type::Nat(_) => false,
-        Type::Var(_)
-        | Type::Exist(_)
-        | Type::App(_, _)
-        | Type::Forall(_, _)
-        | Type::RowForall(_, _) => true,
-        Type::Fun(params, row, ret) => {
-            params.iter().any(type_has_active_var)
-                || row_has_active_var(row)
-                || type_has_active_var(ret)
+    any_active_var(vec![t])
+}
+
+fn any_active_var(mut pending: Vec<&Type>) -> bool {
+    while let Some(t) = pending.pop() {
+        match t {
+            Type::Unit
+            | Type::Int
+            | Type::I64
+            | Type::U64
+            | Type::Bool
+            | Type::Float
+            | Type::Char
+            | Type::Str
+            | Type::Nat(_) => {}
+            Type::Var(_)
+            | Type::Exist(_)
+            | Type::App(_, _)
+            | Type::Forall(_, _)
+            | Type::RowForall(_, _) => return true,
+            Type::Fun(params, row, ret) => {
+                if row_is_open(row, &mut pending) {
+                    return true;
+                }
+                pending.extend(params);
+                pending.push(ret);
+            }
+            Type::Con(_, xs) | Type::Tuple(xs) | Type::UnboxedTuple(xs) => pending.extend(xs),
+            Type::UnboxedRecord(fields) => pending.extend(fields.iter().map(|(_, t)| t)),
+            Type::OrNull(inner) | Type::Coeffect(inner, _) => pending.push(inner),
+            Type::Row(row) => {
+                if row_is_open(row, &mut pending) {
+                    return true;
+                }
+            }
         }
-        Type::Con(_, args) => args.iter().any(type_has_active_var),
-        Type::Tuple(xs) | Type::UnboxedTuple(xs) => xs.iter().any(type_has_active_var),
-        Type::UnboxedRecord(fields) => fields.iter().any(|(_, t)| type_has_active_var(t)),
-        Type::OrNull(inner) | Type::Coeffect(inner, _) => type_has_active_var(inner),
-        Type::Row(row) => row_has_active_var(row),
     }
+    false
 }
 
 // The `CoreType`-level counterpart of `type_has_active_var`, for captured
@@ -1028,22 +1156,37 @@ fn type_has_active_var(t: &Type) -> bool {
 // or `EffRow` and defer to the two leaf checks above; a phase-private
 // `Lowered` representation carries no source quantifier to orphan.
 fn core_type_has_active_var(t: &CoreType) -> bool {
-    match t {
-        CoreType::Source(t) => type_has_active_var(t),
-        CoreType::Thunk(sig) => {
-            core_type_has_active_var(sig.result()) || row_has_active_var(sig.effects())
+    let mut witnesses = vec![t];
+    let mut sources = Vec::new();
+    while let Some(t) = witnesses.pop() {
+        let row = match t {
+            CoreType::Source(t) => {
+                sources.push(t);
+                continue;
+            }
+            CoreType::Thunk(sig) => {
+                witnesses.push(sig.result());
+                sig.effects()
+            }
+            CoreType::Function(fn_sig) => {
+                witnesses.extend(fn_sig.params());
+                witnesses.push(fn_sig.body().result());
+                fn_sig.body().effects()
+            }
+            CoreType::Ref(inner) | CoreType::ReuseToken(inner) => {
+                witnesses.push(inner);
+                continue;
+            }
+            CoreType::Lowered(LoweredType::Word) => continue,
+            CoreType::Lowered(
+                LoweredType::Eff(row) | LoweredType::Queue(row) | LoweredType::QueueView(row),
+            ) => row,
+        };
+        if row_is_open(row, &mut sources) {
+            return true;
         }
-        CoreType::Function(fn_sig) => {
-            fn_sig.params().iter().any(core_type_has_active_var)
-                || core_type_has_active_var(fn_sig.body().result())
-                || row_has_active_var(fn_sig.body().effects())
-        }
-        CoreType::Ref(inner) | CoreType::ReuseToken(inner) => core_type_has_active_var(inner),
-        CoreType::Lowered(LoweredType::Word) => false,
-        CoreType::Lowered(
-            LoweredType::Eff(row) | LoweredType::Queue(row) | LoweredType::QueueView(row),
-        ) => row_has_active_var(row),
     }
+    any_active_var(sources)
 }
 
 fn retype_loop_instantiation(
@@ -1144,8 +1287,10 @@ impl Eraser<'_> {
     // still carries the function's result, which is why `Step` is a
     // two-parameter family. A representation-only result cannot ride a
     // payload, so it is left for the general lowering.
-    fn thread_fn_return(
+
+    async fn thread_fn_return_step(
         &mut self,
+        stk: &mut Stk,
         c: &TypedComp,
         env: &mut TypeEnv,
         done: &Type,
@@ -1155,14 +1300,16 @@ impl Eraser<'_> {
         // propagates out. The source loop's own result type is not this
         // call's `Step` result, so this must run before `comp_result_type(c)`
         // is read below.
-        if let Some((call, rest)) = self.return_loop_call(c, env, done) {
+        if let Some((call, rest)) = self.return_loop_call_step(stk, c, env, done).await {
             return Some(match rest {
                 // The loop is the function tail: its `Step` is the result.
                 None => call,
                 // Code follows the loop: on normal/`break` exit (`SMore`) run
                 // it; an inner `SDone` propagates.
                 Some(r) => {
-                    let cont = self.thread_fn_return(&r, env, done)?;
+                    let cont = stk
+                        .descend(|stk| self.thread_fn_return_step(stk, &r, env, done))
+                        .await?;
                     // The call's own Step instantiation, not a hardcoded
                     // `Step(Unit, done)`: a condition-less driver witnesses
                     // `done` itself (see `build_driver`), so the "more"
@@ -1198,33 +1345,45 @@ impl Eraser<'_> {
                     // A compound head (an `if`/`match`) that may return: bind
                     // its normal value, propagate an `SDone`.
                     let m_at = StepAt::new(comp_result_type(m)?, done.clone());
-                    let mt = self.thread_fn_return(m, env, done)?;
+                    let mt = stk
+                        .descend(|stk| self.thread_fn_return_step(stk, m, env, done))
+                        .await?;
                     let shadowed = env.insert(x.name(), x.ty().clone());
-                    let cont = self.thread_fn_return(n, env, done);
+                    let cont = stk
+                        .descend(|stk| self.thread_fn_return_step(stk, n, env, done))
+                        .await;
                     restore(env, x.name(), shadowed);
                     let cont = cont?;
                     let s = self.fresh.binder("s", m_at.ty());
                     let guarded = self.guard_fn_return(&m_at, &s, x.clone(), cont)?;
                     Some(bind(mt, s, guarded))
                 } else {
-                    let m2 = self.erase(m, env);
+                    let m2 = stk.descend(|stk| self.erase_step(stk, m, env)).await;
                     let x2 = retype_bind_binder(&m2, x);
                     let shadowed = env.insert(x2.name(), x2.ty().clone());
-                    let n2 = self.thread_fn_return(n, env, done);
+                    let n2 = stk
+                        .descend(|stk| self.thread_fn_return_step(stk, n, env, done))
+                        .await;
                     restore(env, x2.name(), shadowed);
                     Some(bind(m2, x2, n2?))
                 }
             }
             TypedCompKind::If(v, t, e) => {
-                let t2 = self.thread_fn_return(t, env, done)?;
-                let e2 = self.thread_fn_return(e, env, done)?;
+                let t2 = stk
+                    .descend(|stk| self.thread_fn_return_step(stk, t, env, done))
+                    .await?;
+                let e2 = stk
+                    .descend(|stk| self.thread_fn_return_step(stk, e, env, done))
+                    .await?;
                 Some(if_then(v.clone(), t2, e2))
             }
             TypedCompKind::Case(v, arms) => {
                 let mut out = Vec::with_capacity(arms.len());
                 for (p, b) in arms {
                     let saved = bind_pattern(env, p);
-                    let b2 = self.thread_fn_return(b, env, done);
+                    let b2 = stk
+                        .descend(|stk| self.thread_fn_return_step(stk, b, env, done))
+                        .await;
                     unbind_pattern(env, saved);
                     out.push((p.clone(), b2?));
                 }
@@ -1232,7 +1391,7 @@ impl Eraser<'_> {
             }
             // A tail that cannot return: its value is the normal result.
             _ if !signals_return(c) => {
-                let c2 = self.erase(c, env);
+                let c2 = stk.descend(|stk| self.erase_step(stk, c, env)).await;
                 let r = self.fresh.binder("r", c2.sig().result().clone());
                 let more = at.smore(binder_value(&r));
                 Some(bind(c2, r, value_return(more)))
@@ -1297,21 +1456,24 @@ impl Eraser<'_> {
     // loop body that a `return` crosses: `break`/`continue` ride
     // `SMore(2)`/`SMore(1)`, a `return` becomes `SDone(v)`, a normal end is
     // `SMore(0)`. Every successful result has type `Step(Int, done)`.
-    fn thread_loop_combined(
+    async fn thread_loop_combined_step(
         &mut self,
+        stk: &mut Stk,
         c: &TypedComp,
         env: &mut TypeEnv,
         done: &Type,
     ) -> Option<TypedComp> {
         if let Some(inner) = match_continue(c) {
-            return self.thread_loop_combined(inner, env, done);
+            return stk
+                .descend(|stk| self.thread_loop_combined_step(stk, inner, env, done))
+                .await;
         }
         let body_at = StepAt::new(Type::Int, done.clone());
         // A nested loop the return crosses: its own `break`/`continue` are
         // absorbed by its own driver, so to the enclosing loop it is just a
         // head yielding `Step` (`SMore` = it finished, `SDone` = a `return`
         // is propagating out through it).
-        if let Some((call, rest)) = self.return_loop_call(c, env, done) {
+        if let Some((call, rest)) = self.return_loop_call_step(stk, c, env, done).await {
             // The call's own Step instantiation, not a hardcoded
             // `Step(Unit, done)`: a condition-less nested driver witnesses
             // `done` itself (see `build_driver`), so the "more" payload type
@@ -1347,7 +1509,9 @@ impl Eraser<'_> {
                     )
                 }
                 Some(r) => {
-                    let cont = self.thread_loop_combined(&r, env, done)?;
+                    let cont = stk
+                        .descend(|stk| self.thread_loop_combined_step(stk, &r, env, done))
+                        .await?;
                     let guarded = self.guard_fn_return(&driver_at, &s, w, cont)?;
                     bind(call, s, guarded)
                 }
@@ -1381,40 +1545,52 @@ impl Eraser<'_> {
                     if free_comp_vars(n).contains(&x.name()) {
                         return None;
                     }
-                    let mt = self.thread_loop_combined(m, env, done)?;
+                    let mt = stk
+                        .descend(|stk| self.thread_loop_combined_step(stk, m, env, done))
+                        .await?;
                     let shadowed = env.insert(x.name(), x.ty().clone());
-                    let rest = self.thread_loop_combined(n, env, done);
+                    let rest = stk
+                        .descend(|stk| self.thread_loop_combined_step(stk, n, env, done))
+                        .await;
                     restore(env, x.name(), shadowed);
                     let rest = rest?;
                     let s = self.fresh.binder("s", body_at.ty());
                     let guarded = self.step_guard_combined(&body_at, &s, rest);
                     Some(bind(mt, s, guarded))
                 } else {
-                    let m2 = self.erase(m, env);
+                    let m2 = stk.descend(|stk| self.erase_step(stk, m, env)).await;
                     let x2 = retype_bind_binder(&m2, x);
                     let shadowed = env.insert(x2.name(), x2.ty().clone());
-                    let n2 = self.thread_loop_combined(n, env, done);
+                    let n2 = stk
+                        .descend(|stk| self.thread_loop_combined_step(stk, n, env, done))
+                        .await;
                     restore(env, x2.name(), shadowed);
                     Some(bind(m2, x2, n2?))
                 }
             }
             TypedCompKind::If(v, t, e) => {
-                let t2 = self.thread_loop_combined(t, env, done)?;
-                let e2 = self.thread_loop_combined(e, env, done)?;
+                let t2 = stk
+                    .descend(|stk| self.thread_loop_combined_step(stk, t, env, done))
+                    .await?;
+                let e2 = stk
+                    .descend(|stk| self.thread_loop_combined_step(stk, e, env, done))
+                    .await?;
                 Some(if_then(v.clone(), t2, e2))
             }
             TypedCompKind::Case(v, arms) => {
                 let mut out = Vec::with_capacity(arms.len());
                 for (p, b) in arms {
                     let saved = bind_pattern(env, p);
-                    let b2 = self.thread_loop_combined(b, env, done);
+                    let b2 = stk
+                        .descend(|stk| self.thread_loop_combined_step(stk, b, env, done))
+                        .await;
                     unbind_pattern(env, saved);
                     out.push((p.clone(), b2?));
                 }
                 Some(case(v.clone(), out, &body_at))
             }
             _ if !signals_loop(c) => {
-                let c2 = self.erase(c, env);
+                let c2 = stk.descend(|stk| self.erase_step(stk, c, env)).await;
                 let u = self.fresh.binder("u", c2.sig().result().clone());
                 Some(bind(
                     c2,
@@ -1465,8 +1641,9 @@ impl Eraser<'_> {
     // a bare `repeat_while`/`forever` spine and a `break` loop (its handler
     // wrapping the driver call), as a tail or a statement head. Mints
     // nothing itself; every mint comes from the called `build_driver`.
-    fn return_loop_call(
+    async fn return_loop_call_step(
         &mut self,
+        stk: &mut Stk,
         c: &TypedComp,
         env: &mut TypeEnv,
         done: &Type,
@@ -1474,7 +1651,9 @@ impl Eraser<'_> {
         // A bare `repeat_while`/`forever` spine.
         if let Some((cond, body, rest)) = peel_loop_spine(c) {
             if signals_return(&body) {
-                let call = self.build_driver(cond.as_ref(), &body, env, Some(done))?;
+                let call = self
+                    .build_driver_step(stk, cond.as_ref(), &body, env, Some(done))
+                    .await?;
                 return Some((call, rest));
             }
         }
@@ -1487,7 +1666,9 @@ impl Eraser<'_> {
                     if free_comp_vars(rest).contains(&w.name()) {
                         return None;
                     }
-                    let call = self.build_driver(Some(&cond), &body, env, Some(done))?;
+                    let call = self
+                        .build_driver_step(stk, Some(&cond), &body, env, Some(done))
+                        .await?;
                     return Some((call, Some(rest.as_ref().clone())));
                 }
             }
@@ -1495,7 +1676,9 @@ impl Eraser<'_> {
         // A `break` loop as the tail.
         if let Some((cond, body)) = match_break(c) {
             if signals_return(&body) {
-                let call = self.build_driver(Some(&cond), &body, env, Some(done))?;
+                let call = self
+                    .build_driver_step(stk, Some(&cond), &body, env, Some(done))
+                    .await?;
                 return Some((call, None));
             }
         }
@@ -1590,9 +1773,17 @@ impl Eraser<'_> {
     // to the end), `1` (`continue`), or `2` (`break`). Each is an immediate,
     // so no per-iteration heap. `None` for a shape it cannot thread (control
     // captured in a closure, or whose discarded value is used).
-    fn thread_ctl(&mut self, c: &TypedComp, env: &mut TypeEnv) -> Option<TypedComp> {
+
+    async fn thread_ctl_step(
+        &mut self,
+        stk: &mut Stk,
+        c: &TypedComp,
+        env: &mut TypeEnv,
+    ) -> Option<TypedComp> {
         if let Some(inner) = match_continue(c) {
-            return self.thread_ctl(inner, env);
+            return stk
+                .descend(|stk| self.thread_ctl_step(stk, inner, env))
+                .await;
         }
         match c.kind() {
             TypedCompKind::Do { operation, .. } => ctl_signal(*operation).map(ctl_return),
@@ -1608,40 +1799,40 @@ impl Eraser<'_> {
                     if free_comp_vars(n).contains(&x.name()) {
                         return None;
                     }
-                    let mt = self.thread_ctl(m, env)?;
+                    let mt = stk.descend(|stk| self.thread_ctl_step(stk, m, env)).await?;
                     let shadowed = env.insert(x.name(), x.ty().clone());
-                    let rest = self.thread_ctl(n, env);
+                    let rest = stk.descend(|stk| self.thread_ctl_step(stk, n, env)).await;
                     restore(env, x.name(), shadowed);
                     let rest = rest?;
                     let ctl = self.fresh.binder("ctl", CoreType::Source(Type::Int));
                     let guarded = self.step_guard_int(&ctl, rest);
                     Some(bind(mt, ctl, guarded))
                 } else {
-                    let m2 = self.erase(m, env);
+                    let m2 = stk.descend(|stk| self.erase_step(stk, m, env)).await;
                     let x2 = retype_bind_binder(&m2, x);
                     let shadowed = env.insert(x2.name(), x2.ty().clone());
-                    let n2 = self.thread_ctl(n, env);
+                    let n2 = stk.descend(|stk| self.thread_ctl_step(stk, n, env)).await;
                     restore(env, x2.name(), shadowed);
                     Some(bind(m2, x2, n2?))
                 }
             }
             TypedCompKind::If(v, t, e) => {
-                let t2 = self.thread_ctl(t, env)?;
-                let e2 = self.thread_ctl(e, env)?;
+                let t2 = stk.descend(|stk| self.thread_ctl_step(stk, t, env)).await?;
+                let e2 = stk.descend(|stk| self.thread_ctl_step(stk, e, env)).await?;
                 Some(if_then(v.clone(), t2, e2))
             }
             TypedCompKind::Case(v, arms) => {
                 let mut out = Vec::with_capacity(arms.len());
                 for (p, b) in arms {
                     let saved = bind_pattern(env, p);
-                    let b2 = self.thread_ctl(b, env);
+                    let b2 = stk.descend(|stk| self.thread_ctl_step(stk, b, env)).await;
                     unbind_pattern(env, saved);
                     out.push((p.clone(), b2?));
                 }
                 Some(int_case(v.clone(), out))
             }
             _ if !signals_ctl(c) => {
-                let c2 = self.erase(c, env);
+                let c2 = stk.descend(|stk| self.erase_step(stk, c, env)).await;
                 let u = self.fresh.binder("u", c2.sig().result().clone());
                 Some(bind(c2, u, ctl_return(normal())))
             }
@@ -1792,8 +1983,9 @@ impl Eraser<'_> {
     // `cond.is_none()` (a bare `forever` spine, which only reaches here
     // unwrapped, so it provably has no `break`) uses `never_breaks_dispatch`
     // (result `Step(done, done)`, `exit` unused).
-    fn build_driver(
+    async fn build_driver_step(
         &mut self,
+        stk: &mut Stk,
         cond: Option<&TypedComp>,
         body: &TypedComp,
         env: &mut TypeEnv,
@@ -1804,7 +1996,7 @@ impl Eraser<'_> {
         let mark = self.generated.len();
         let condition = match cond {
             Some(c) => {
-                if let Some(c) = self.prepare_driver_condition(c, env) {
+                if let Some(c) = self.prepare_driver_condition_step(stk, c, env).await {
                     Some(c)
                 } else {
                     self.generated.truncate(mark);
@@ -1814,8 +2006,14 @@ impl Eraser<'_> {
             None => None,
         };
         let threaded = match return_done {
-            Some(done) => self.thread_loop_combined(body, env, done),
-            None => self.thread_ctl(body, env),
+            Some(done) => {
+                stk.descend(|stk| self.thread_loop_combined_step(stk, body, env, done))
+                    .await
+            }
+            None => {
+                stk.descend(|stk| self.thread_ctl_step(stk, body, env))
+                    .await
+            }
         };
         let Some(threaded) = threaded else {
             self.generated.truncate(mark);
@@ -2053,28 +2251,26 @@ mod tests {
 
     #[test]
     fn control_erasure_preserves_deep_binds_and_restores_scope() {
-        on_core_stack(|| {
-            let name = Sym::new("shadowed");
-            let binder = TypedBinder::new(name, CoreType::Source(Type::Unit));
-            let mut body = value_return(unit_value_typed());
-            for _ in 0..DEEP_BINDS {
-                body = bind(value_return(unit_value_typed()), binder.clone(), body);
-            }
-            let plan = EffectPlan::analyze(&[]);
-            let mut env = TypeEnv::new();
-            env.insert(name, CoreType::Source(Type::Int));
-            let erased = test_eraser(&plan).erase(&body, &mut env);
-            assert_eq!(env.get(&name), Some(&CoreType::Source(Type::Int)));
-            let mut cursor = &erased;
-            for _ in 0..DEEP_BINDS {
-                let TypedCompKind::Bind(_, local, tail) = cursor.kind() else {
-                    panic!("erasure dropped a bind");
-                };
-                assert_eq!(local.ty(), binder.ty());
-                cursor = tail;
-            }
-            assert!(matches!(cursor.kind(), TypedCompKind::Return(_)));
-        });
+        let name = Sym::new("shadowed");
+        let binder = TypedBinder::new(name, CoreType::Source(Type::Unit));
+        let mut body = value_return(unit_value_typed());
+        for _ in 0..DEEP_BINDS {
+            body = bind(value_return(unit_value_typed()), binder.clone(), body);
+        }
+        let plan = EffectPlan::analyze(&[]);
+        let mut env = TypeEnv::new();
+        env.insert(name, CoreType::Source(Type::Int));
+        let erased = test_eraser(&plan).erase(&body, &mut env);
+        assert_eq!(env.get(&name), Some(&CoreType::Source(Type::Int)));
+        let mut cursor = &erased;
+        for _ in 0..DEEP_BINDS {
+            let TypedCompKind::Bind(_, local, tail) = cursor.kind() else {
+                panic!("erasure dropped a bind");
+            };
+            assert_eq!(local.ty(), binder.ty());
+            cursor = tail;
+        }
+        assert!(matches!(cursor.kind(), TypedCompKind::Return(_)));
     }
 
     fn test_eraser(plan: &EffectPlan) -> Eraser<'_> {

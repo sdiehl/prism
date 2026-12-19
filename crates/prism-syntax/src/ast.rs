@@ -1,3 +1,5 @@
+mod copy;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
@@ -977,7 +979,7 @@ impl<P: Phase + fmt::Debug> fmt::Debug for Param<P> {
     }
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Debug)]
 pub enum Ty {
     Int,
     I64,
@@ -1079,13 +1081,27 @@ impl Ty {
     /// children: a walker that recurses through it cannot silently drop a variant,
     /// and adding a variant forces an update here rather than a quiet miss at every
     /// hand-written `match`.
-    pub fn each_child(&self, f: &mut impl FnMut(&Self)) {
+    pub fn each_child<'a>(&'a self, f: &mut impl FnMut(&'a Self)) {
         ty_children!(self, f, row_label_args);
     }
 
     /// Mutable counterpart of [`Ty::each_child`].
-    pub fn each_child_mut(&mut self, f: &mut impl FnMut(&mut Self)) {
+    pub fn each_child_mut<'a>(&'a mut self, f: &mut impl FnMut(&'a mut Self)) {
         ty_children!(self, f, row_label_args_mut);
+    }
+
+    /// Preorder traversal in source order, including the root. A leaf root
+    /// allocates nothing.
+    pub fn walk(&self) -> impl Iterator<Item = &Self> {
+        let mut root = Some(self);
+        let mut pending = Vec::new();
+        std::iter::from_fn(move || {
+            let t = root.take().or_else(|| pending.pop())?;
+            let start = pending.len();
+            t.each_child(&mut |child| pending.push(child));
+            pending[start..].reverse();
+            Some(t)
+        })
     }
 
     /// Fallible mutable child walk: stops and returns the first error `f` yields.
@@ -1190,6 +1206,15 @@ pub trait Phase: Sized + 'static {
     // Payload of `Expr::Marker` (the parse-time markers).
     type Marker: Clone + fmt::Debug;
 
+    #[doc(hidden)]
+    fn copy_sugar(s: &Self::Sugar, _next: &mut impl FnMut() -> S<Expr<Self>>) -> Self::Sugar {
+        s.clone()
+    }
+    #[doc(hidden)]
+    fn copy_arm(arm: &Self::Arm, _next: &mut impl FnMut() -> S<Expr<Self>>) -> Self::Arm {
+        arm.clone()
+    }
+
     // The immutable walks hand the callback children at the visited node's own
     // lifetime, so an iterative walker can park them on a worklist instead of
     // recursing.
@@ -1200,10 +1225,10 @@ pub trait Phase: Sized + 'static {
     fn each_arm_child<'a, F: FnMut(&'a S<Expr<Self>>)>(a: &'a Self::Arm, f: &mut F);
 
     #[doc(hidden)]
-    fn each_sugar_child_mut<F: FnMut(&mut S<Expr<Self>>)>(s: &mut Self::Sugar, f: &mut F);
+    fn each_sugar_child_mut<'a, F: FnMut(&'a mut S<Expr<Self>>)>(s: &'a mut Self::Sugar, f: &mut F);
 
     #[doc(hidden)]
-    fn each_arm_child_mut<F: FnMut(&mut S<Expr<Self>>)>(a: &mut Self::Arm, f: &mut F);
+    fn each_arm_child_mut<'a, F: FnMut(&'a mut S<Expr<Self>>)>(a: &'a mut Self::Arm, f: &mut F);
 }
 
 #[derive(Clone, Debug)]
@@ -1315,6 +1340,13 @@ impl Phase for Surface {
     type Arm = SugarArm<Self>;
     type Marker = Marker;
 
+    fn copy_sugar(s: &Self::Sugar, next: &mut impl FnMut() -> S<Expr<Self>>) -> Self::Sugar {
+        copy::sugar(s, next)
+    }
+    fn copy_arm(arm: &Self::Arm, next: &mut impl FnMut() -> S<Expr<Self>>) -> Self::Arm {
+        copy::arm(arm, next())
+    }
+
     fn each_sugar_child<'a, F: FnMut(&'a S<Expr<Self>>)>(s: &'a Self::Sugar, f: &mut F) {
         sugar_children!(s, f, each_child, sub_expr,);
     }
@@ -1327,11 +1359,14 @@ impl Phase for Surface {
         }
     }
 
-    fn each_sugar_child_mut<F: FnMut(&mut S<Expr<Self>>)>(s: &mut Self::Sugar, f: &mut F) {
+    fn each_sugar_child_mut<'a, F: FnMut(&'a mut S<Expr<Self>>)>(
+        s: &'a mut Self::Sugar,
+        f: &mut F,
+    ) {
         sugar_children!(s, f, each_child_mut, sub_expr_mut, mut);
     }
 
-    fn each_arm_child_mut<F: FnMut(&mut S<Expr<Self>>)>(a: &mut Self::Arm, f: &mut F) {
+    fn each_arm_child_mut<'a, F: FnMut(&'a mut S<Expr<Self>>)>(a: &'a mut Self::Arm, f: &mut F) {
         match a {
             SugarArm::Once(_, _, body) | SugarArm::Val(_, body) | SugarArm::Never(_, _, body) => {
                 f(body);
@@ -1364,7 +1399,10 @@ impl Phase for Core {
         clippy::uninhabited_references,
         reason = "a `&mut Never` cannot be constructed; the empty match documents vacuity"
     )]
-    fn each_sugar_child_mut<F: FnMut(&mut S<Expr<Self>>)>(s: &mut Self::Sugar, _f: &mut F) {
+    fn each_sugar_child_mut<'a, F: FnMut(&'a mut S<Expr<Self>>)>(
+        s: &'a mut Self::Sugar,
+        _f: &mut F,
+    ) {
         match *s {}
     }
 
@@ -1372,7 +1410,7 @@ impl Phase for Core {
         clippy::uninhabited_references,
         reason = "a `&mut Never` cannot be constructed; the empty match documents vacuity"
     )]
-    fn each_arm_child_mut<F: FnMut(&mut S<Expr<Self>>)>(a: &mut Self::Arm, _f: &mut F) {
+    fn each_arm_child_mut<'a, F: FnMut(&'a mut S<Expr<Self>>)>(a: &'a mut Self::Arm, _f: &mut F) {
         match *a {}
     }
 }
@@ -1422,7 +1460,7 @@ impl<P: Phase> HandlerArm<P> {
     }
 
     /// Mutable counterpart of [`Self::each_child`].
-    pub fn each_child_mut(&mut self, f: &mut impl FnMut(&mut S<Expr<P>>)) {
+    pub fn each_child_mut<'a>(&'a mut self, f: &mut impl FnMut(&'a mut S<Expr<P>>)) {
         match self {
             Self::Return(_, body) | Self::Op(_, _, _, body) | Self::Finally(body) => f(body),
             Self::Sugar(a) => P::each_arm_child_mut(a, f),
@@ -1582,7 +1620,7 @@ impl<P: Phase> PathOp<P> {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 pub enum Expr<P: Phase = Surface> {
     Int(IntLit),
     Float(f64),
@@ -1742,7 +1780,7 @@ impl<P: Phase> Expr<P> {
 
     /// Mutable counterpart of [`Self::each_child`], and the reason a pass that
     /// rewrites whole expression nodes in place needs no traversal of its own.
-    pub fn each_child_mut(&mut self, f: &mut impl FnMut(&mut S<Self>)) {
+    pub fn each_child_mut<'a>(&'a mut self, f: &mut impl FnMut(&'a mut S<Self>)) {
         expr_children!(
             self,
             f,
@@ -1752,6 +1790,20 @@ impl<P: Phase> Expr<P> {
             each_sugar_child_mut,
             mut
         );
+    }
+
+    /// Preorder traversal in source order, including the root. A leaf root
+    /// allocates nothing.
+    pub fn walk(root: &S<Self>) -> impl Iterator<Item = &S<Self>> {
+        let mut root = Some(root);
+        let mut pending = Vec::new();
+        std::iter::from_fn(move || {
+            let e = root.take().or_else(|| pending.pop())?;
+            let start = pending.len();
+            e.node.each_child(&mut |child| pending.push(child));
+            pending[start..].reverse();
+            Some(e)
+        })
     }
 }
 
@@ -1841,7 +1893,7 @@ impl<P: Phase> Qualifier<P> {
     }
 
     /// Mutable counterpart of [`Self::each_child`].
-    pub fn each_child_mut(&mut self, f: &mut impl FnMut(&mut S<Expr<P>>)) {
+    pub fn each_child_mut<'a>(&'a mut self, f: &mut impl FnMut(&'a mut S<Expr<P>>)) {
         match self {
             Self::Guard(e) | Self::Bind(_, e) => f(e),
         }
@@ -1884,7 +1936,7 @@ impl<P: Phase + fmt::Debug> fmt::Debug for Arm<P> {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 pub enum Pattern {
     Wild,
     Var(String),
@@ -1902,12 +1954,99 @@ pub enum Pattern {
 }
 
 impl Pattern {
+    /// Preorder traversal in source order, including the root.
+    pub fn walk(root: &S<Self>) -> impl Iterator<Item = &S<Self>> {
+        let mut pending = vec![root];
+        std::iter::from_fn(move || {
+            let p = pending.pop()?;
+            let start = pending.len();
+            p.node.each_child(&mut |child| pending.push(child));
+            pending[start..].reverse();
+            Some(p)
+        })
+    }
+
+    fn detach(&mut self, pending: &mut Vec<Self>) {
+        match self {
+            Self::Ctor(_, ps) | Self::Or(ps) | Self::Tuple(ps) => {
+                pending.extend(ps.drain(..).map(|p| p.node));
+            }
+            Self::Record(_, fields, _) => pending.extend(fields.drain(..).map(|(_, p)| p.node)),
+            Self::Wild
+            | Self::Var(_)
+            | Self::Int(_)
+            | Self::Float(_)
+            | Self::Char(_)
+            | Self::Bool(_) => {}
+        }
+    }
+}
+
+impl Drop for Pattern {
+    fn drop(&mut self) {
+        let mut pending = Vec::new();
+        self.detach(&mut pending);
+        while let Some(mut p) = pending.pop() {
+            p.detach(&mut pending);
+        }
+    }
+}
+
+impl Clone for Pattern {
+    fn clone(&self) -> Self {
+        let mut out = Self::Wild;
+        let mut pending = vec![(self, &mut out)];
+        while let Some((source, target)) = pending.pop() {
+            let shell = |p: &S<Self>| Spanned {
+                node: Self::Wild,
+                span: p.span,
+                id: p.id,
+                synth: p.synth,
+            };
+            *target = match source {
+                Self::Wild => Self::Wild,
+                Self::Var(n) => Self::Var(n.clone()),
+                Self::Int(i) => Self::Int(i.clone()),
+                Self::Float(x) => Self::Float(*x),
+                Self::Char(c) => Self::Char(*c),
+                Self::Bool(b) => Self::Bool(*b),
+                Self::Ctor(n, ps) => Self::Ctor(n.clone(), ps.iter().map(shell).collect()),
+                Self::Tuple(ps) => Self::Tuple(ps.iter().map(shell).collect()),
+                Self::Or(ps) => Self::Or(ps.iter().map(shell).collect()),
+                Self::Record(n, fields, rest) => Self::Record(
+                    n.clone(),
+                    fields
+                        .iter()
+                        .map(|(field, p)| (field.clone(), shell(p)))
+                        .collect(),
+                    *rest,
+                ),
+            };
+            match (source, target) {
+                (Self::Ctor(_, xs), Self::Ctor(_, ys))
+                | (Self::Tuple(xs), Self::Tuple(ys))
+                | (Self::Or(xs), Self::Or(ys)) => {
+                    pending.extend(xs.iter().zip(ys).map(|(x, y)| (&x.node, &mut y.node)));
+                }
+                (Self::Record(_, xs, _), Self::Record(_, ys, _)) => pending.extend(
+                    xs.iter()
+                        .zip(ys)
+                        .map(|((_, x), (_, y))| (&x.node, &mut y.node)),
+                ),
+                _ => {}
+            }
+        }
+        out
+    }
+}
+
+impl Pattern {
     /// Visit each directly-nested sub-pattern.
     ///
     /// The counterpart of [`Expr::each_child`], and there for the same reason: a
     /// walker recursing through patterns cannot silently drop a new variant, and
     /// adding one forces an update here rather than a quiet miss at each `match`.
-    pub fn each_child(&self, f: &mut impl FnMut(&S<Self>)) {
+    pub fn each_child<'a>(&'a self, f: &mut impl FnMut(&'a S<Self>)) {
         match self {
             Self::Ctor(_, ps) | Self::Tuple(ps) | Self::Or(ps) => {
                 for p in ps {
@@ -1965,3 +2104,27 @@ pub fn call<P: Phase>(f: S<Expr<P>>, args: Vec<S<Expr<P>>>, span: Span) -> S<Exp
 /// governs both the source formatter (via `fmt`) and the compiler's type
 /// displays, so the two never disagree about the empty row.
 pub const SHOW_EMPTY_EFFECT_ROW: bool = false;
+
+impl<P: Phase> Drop for Expr<P> {
+    fn drop(&mut self) {
+        let mut pending = Vec::new();
+        let detach = |e: &mut Self, pending: &mut Vec<Self>| {
+            if let Self::Lam(params, _) = e {
+                for param in params {
+                    if let Some(mut child) = param.default.take() {
+                        pending.push(std::mem::replace(&mut child.node, Self::Unit));
+                    }
+                }
+            }
+            e.each_child_mut(&mut |child| {
+                if !matches!(child.node, Self::Unit) {
+                    pending.push(std::mem::replace(&mut child.node, Self::Unit));
+                }
+            });
+        };
+        detach(self, &mut pending);
+        while let Some(mut expr) = pending.pop() {
+            detach(&mut expr, &mut pending);
+        }
+    }
+}

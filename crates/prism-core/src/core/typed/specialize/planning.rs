@@ -1,10 +1,11 @@
 //! Dictionary clone planning, quantifier alignment, and unification.
 
+use super::super::CoreTypePart;
 use super::unify::{eff_row_vars, Unifier};
 use super::{
     each_subcomp, each_value, names, substitute_core_type, BTreeMap, BTreeSet, Builder,
-    BuilderBinding, CompSig, CoreInstantiation, CoreQuantifier, CoreType, EffRow, LoweredType, Sym,
-    Type, TypedBinder, TypedComp, TypedCompKind, TypedCoreFn, TypedCoreSpecializationFailure,
+    BuilderBinding, CompSig, CoreInstantiation, CoreQuantifier, CoreType, EffRow, Sym, Type,
+    TypedBinder, TypedComp, TypedCompKind, TypedCoreFn, TypedCoreSpecializationFailure,
     TypedPattern, TypedValue, TypedValueKind,
 };
 
@@ -329,28 +330,11 @@ const fn quantifier_name(quantifier: &CoreQuantifier) -> Sym {
 /// label arguments included. Over-approximation is harmless here: an extra
 /// name only disables an instantiation tightening, never enables one.
 pub(super) fn core_type_row_vars(ty: &CoreType, acc: &mut BTreeSet<Sym>) {
-    match ty {
-        CoreType::Source(source) => source.free_row_vars(acc),
-        CoreType::Thunk(sig) => comp_sig_row_vars(sig, acc),
-        CoreType::Function(sig) => {
-            for param in sig.params() {
-                core_type_row_vars(param, acc);
-            }
-            comp_sig_row_vars(sig.body(), acc);
-        }
-        CoreType::Ref(inner) | CoreType::ReuseToken(inner) => core_type_row_vars(inner, acc),
-        CoreType::Lowered(lowered) => match lowered {
-            LoweredType::Word => {}
-            LoweredType::Eff(row) | LoweredType::Queue(row) | LoweredType::QueueView(row) => {
-                eff_row_vars(row, acc);
-            }
-        },
-    }
-}
-
-fn comp_sig_row_vars(sig: &CompSig, acc: &mut BTreeSet<Sym>) {
-    core_type_row_vars(sig.result(), acc);
-    eff_row_vars(sig.effects(), acc);
+    ty.each_part(|part| match part {
+        CoreTypePart::Source(source) => source.free_row_vars(acc),
+        CoreTypePart::Row(row) => eff_row_vars(row, acc),
+        CoreTypePart::Bind | CoreTypePart::Unbind(_) => {}
+    });
 }
 
 /// Collect every rigid type and effect-row variable a Core type mentions.
@@ -358,26 +342,14 @@ fn comp_sig_row_vars(sig: &CompSig, acc: &mut BTreeSet<Sym>) {
 /// declines a lambda lift, never enables one, so variables bound by a nested
 /// signature's own quantifiers are not subtracted.
 fn core_type_rigid_vars(ty: &CoreType, acc: &mut BTreeSet<Sym>) {
-    match ty {
-        CoreType::Source(source) => {
+    ty.each_part(|part| match part {
+        CoreTypePart::Source(source) => {
             source.free_ty_vars(acc);
             source.free_row_vars(acc);
         }
-        CoreType::Thunk(sig) => comp_sig_rigid_vars(sig, acc),
-        CoreType::Function(sig) => {
-            for param in sig.params() {
-                core_type_rigid_vars(param, acc);
-            }
-            comp_sig_rigid_vars(sig.body(), acc);
-        }
-        CoreType::Ref(inner) | CoreType::ReuseToken(inner) => core_type_rigid_vars(inner, acc),
-        CoreType::Lowered(lowered) => match lowered {
-            LoweredType::Word => {}
-            LoweredType::Eff(row) | LoweredType::Queue(row) | LoweredType::QueueView(row) => {
-                eff_row_rigid_vars(row, acc);
-            }
-        },
-    }
+        CoreTypePart::Row(row) => eff_row_rigid_vars(row, acc),
+        CoreTypePart::Bind | CoreTypePart::Unbind(_) => {}
+    });
 }
 
 fn comp_sig_rigid_vars(sig: &CompSig, acc: &mut BTreeSet<Sym>) {
@@ -435,7 +407,18 @@ fn pattern_rigid_vars(pattern: &TypedPattern, acc: &mut BTreeSet<Sym>) {
     }
 }
 
-fn value_rigid_vars(value: &TypedValue, acc: &mut BTreeSet<Sym>) {
+// A computation or a value still to be scanned.
+enum Term<'a> {
+    Comp(&'a TypedComp),
+    Value(&'a TypedValue),
+}
+
+// The rigid variables of one value node; its components join `pending`.
+fn value_rigid_vars<'a>(
+    value: &'a TypedValue,
+    acc: &mut BTreeSet<Sym>,
+    pending: &mut Vec<Term<'a>>,
+) {
     core_type_rigid_vars(&value.ty, acc);
     match &value.kind {
         TypedValueKind::Var { instantiation, .. } => instantiation_rigid_vars(instantiation, acc),
@@ -445,24 +428,18 @@ fn value_rigid_vars(value: &TypedValue, acc: &mut BTreeSet<Sym>) {
             ..
         } => {
             instantiation_rigid_vars(instantiation, acc);
-            for field in fields {
-                value_rigid_vars(field, acc);
-            }
+            pending.extend(fields.iter().map(Term::Value));
         }
         TypedValueKind::Tuple(fields) | TypedValueKind::UnboxedTuple(fields) => {
-            for field in fields {
-                value_rigid_vars(field, acc);
-            }
+            pending.extend(fields.iter().map(Term::Value));
         }
         TypedValueKind::UnboxedRecord(fields) => {
-            for (_, field) in fields {
-                value_rigid_vars(field, acc);
-            }
+            pending.extend(fields.iter().map(|(_, field)| Term::Value(field)));
         }
-        TypedValueKind::Thunk(body) => comp_rigid_vars(body, acc),
+        TypedValueKind::Thunk(body) => pending.push(Term::Comp(body)),
         TypedValueKind::Reinterpret(inner)
         | TypedValueKind::LoweredRepr { value: inner, .. }
-        | TypedValueKind::NewtypeRepr { value: inner, .. } => value_rigid_vars(inner, acc),
+        | TypedValueKind::NewtypeRepr { value: inner, .. } => pending.push(Term::Value(inner)),
         _ => {}
     }
 }
@@ -471,6 +448,22 @@ fn value_rigid_vars(value: &TypedValue, acc: &mut BTreeSet<Sym>) {
 /// computation: signatures, binders (including pattern and handler-arm
 /// binders), value types, and explicit instantiations.
 pub(super) fn comp_rigid_vars(comp: &TypedComp, acc: &mut BTreeSet<Sym>) {
+    let mut pending = vec![Term::Comp(comp)];
+    while let Some(term) = pending.pop() {
+        match term {
+            Term::Comp(comp) => {
+                comp_head_rigid_vars(comp, acc);
+                each_value(comp, &mut |value| pending.push(Term::Value(value)));
+                each_subcomp(comp, &mut |child| pending.push(Term::Comp(child)));
+            }
+            Term::Value(value) => value_rigid_vars(value, acc, &mut pending),
+        }
+    }
+}
+
+// The rigid variables one computation node names itself, outside its values
+// and subcomputations.
+fn comp_head_rigid_vars(comp: &TypedComp, acc: &mut BTreeSet<Sym>) {
     comp_sig_rigid_vars(&comp.sig, acc);
     match &comp.kind {
         TypedCompKind::Bind(_, binder, _) => binder_rigid_vars(binder, acc),
@@ -509,8 +502,6 @@ pub(super) fn comp_rigid_vars(comp: &TypedComp, acc: &mut BTreeSet<Sym>) {
         }
         _ => {}
     }
-    each_value(comp, &mut |value| value_rigid_vars(value, acc));
-    each_subcomp(comp, &mut |child| comp_rigid_vars(child, acc));
 }
 
 /// The first rigid type or effect-row variable a monomorphized clone would

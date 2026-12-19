@@ -7,9 +7,11 @@ use ty::EffRow;
 
 pub use prism_syntax::coeffect;
 pub mod deps;
+mod order;
 pub mod properties;
 pub mod repr;
 pub mod sig;
+pub(crate) mod structure;
 pub mod ty;
 pub mod variance;
 
@@ -17,6 +19,7 @@ pub use repr::{
     is_or_null_element, is_or_null_element_in, layout_of_type, layout_of_type_in, repr_of_type,
     scalar_plan, AbiLayout, LiteralCell, RcBehavior, Repr, ScalarPlan, TypeLayout, ZeroPossibility,
 };
+pub use structure::{rebuild_row, rebuild_type, Rebuild, Step};
 pub use ty::{
     show_effects, show_type_with_effects, Effects, Type, ARBITRARY_CLASS, BUF, CANONICAL, CONS,
     DIV_CLASS, EQ_CLASS, F32X4, F64X2, FLOAT_BUF, FROM_JSON_CLASS, HASH_CLASS, I32X4, I64X2,
@@ -170,36 +173,13 @@ impl EffOpInfo {
 // arguments. The one traversal behind every "which rows flow through this
 // interface" question; callers filter the tails they care about.
 pub fn for_each_row_tail(t: &Type, f: &mut impl FnMut(&EffRow)) {
-    match t {
-        Type::Fun(ps, row, r) => {
-            for p in ps {
-                for_each_row_tail(p, f);
-            }
-            f(row.tail());
-            row.for_each_arg(&mut |a| for_each_row_tail(a, f));
-            for_each_row_tail(r, f);
+    let mut subterms = t.subterms();
+    while let Some(ty) = subterms.next() {
+        match ty {
+            Type::Fun(_, row, _) | Type::Row(row) => f(row.tail()),
+            Type::Coeffect(..) => subterms.skip_children(),
+            _ => {}
         }
-        Type::Con(_, ps) | Type::Tuple(ps) | Type::UnboxedTuple(ps) => {
-            for p in ps {
-                for_each_row_tail(p, f);
-            }
-        }
-        Type::UnboxedRecord(fs) => {
-            for (_, t) in fs {
-                for_each_row_tail(t, f);
-            }
-        }
-        Type::App(h, a) => {
-            for_each_row_tail(h, f);
-            for_each_row_tail(a, f);
-        }
-        Type::OrNull(a) => for_each_row_tail(a, f),
-        Type::Forall(_, b) | Type::RowForall(_, b) => for_each_row_tail(b, f),
-        Type::Row(r) => {
-            f(r.tail());
-            r.for_each_arg(&mut |a| for_each_row_tail(a, f));
-        }
-        _ => {}
     }
 }
 
