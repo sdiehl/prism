@@ -6,7 +6,10 @@
 //! only; the algorithms that drive them live in `infer`, `context`,
 //! `subsume`, and the other sibling modules.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::ffi::OsStr;
+use std::fs::{File, OpenOptions};
+use std::io::BufWriter;
 use std::ops::{Deref, Range};
 
 use marginalia::Span;
@@ -109,6 +112,8 @@ impl Entry {
 pub(super) struct Context {
     entries: Vec<Entry>,
     positions: HashMap<u32, usize>,
+    // Original row handles survive aliasing and are scoped to one recursive group.
+    pub(super) signature_rigids: BTreeMap<u32, (Sym, Sym)>,
 }
 
 impl Deref for Context {
@@ -156,6 +161,7 @@ impl Context {
     pub(super) fn clear(&mut self) {
         self.entries.clear();
         self.positions.clear();
+        self.signature_rigids.clear();
     }
 
     pub(super) fn truncate(&mut self, at: usize) {
@@ -229,13 +235,70 @@ pub(super) struct HoleSite {
     pub(super) env: Env,
 }
 
+// The checker's state, grouped by how long each part lives. A field's group
+// says when it is created and when it may be discarded, so a rule states its
+// inputs by naming the groups it reads.
 pub(super) struct Tc<'a> {
-    pub(super) ctx: Context,
+    pub(super) session: Session<'a>,
+    // The fresh supply shared by type and row existentials. It only grows, so an
+    // identity minted for one declaration is never reissued to a later one.
     pub(super) next: u32,
-    pub(super) seeds: u32,
+    pub(super) module: ModuleFacts,
+    pub(super) decl: DeclState,
+    pub(super) expr: ExprScope,
+    // Where each rule application is reported, when the session asked for it.
+    pub(super) trace: Option<BufWriter<File>>,
+}
+
+impl<'a> Tc<'a> {
+    // The one way to build a checker: every table starts empty, and the solver
+    // context holds exactly the pinned `var` state existentials below `seeds`.
+    pub(super) fn new(session: Session<'a>, constrained: ConstrainedSchemes) -> Self {
+        let trace = session
+            .trace
+            .and_then(|path| OpenOptions::new().create(true).append(true).open(path).ok());
+        Self {
+            trace: trace.map(BufWriter::new),
+            next: session.seeds,
+            decl: DeclState {
+                ctx: (0..session.seeds).map(Entry::Ex).collect(),
+                ..DeclState::default()
+            },
+            session,
+            module: ModuleFacts {
+                constrained,
+                ..ModuleFacts::default()
+            },
+            expr: ExprScope::default(),
+        }
+    }
+}
+
+// What a checking session is given and never changes: the declaration tables of
+// the program and its dependencies, and how the session was asked to run.
+pub(super) struct Session<'a> {
     pub(super) ctors: &'a BTreeMap<String, CtorInfo>,
     pub(super) data: &'a BTreeMap<String, DataInfo>,
     pub(super) eff_ops: &'a BTreeMap<String, EffOpInfo>,
+    pub(super) classes: &'a BTreeMap<Sym, ClassInfo>,
+    pub(super) instances: &'a BTreeMap<Sym, InstInfo>,
+    pub(super) inst_keys: &'a InstKeys,
+    pub(super) canonical: &'a Canon,
+    // The existentials `eff_ops` pins for `var` state: every solver context
+    // starts with them, and fresh identities are minted above them.
+    pub(super) seeds: u32,
+    // Canonical `type ! row` strings for the opt-in `dump typespans` analysis.
+    // Ordinary checking leaves the tooltip tables empty, so tooltip collection
+    // cannot perturb the established inference path or checked-HIR fixture.
+    pub(super) track_tooltips: bool,
+    // The file the session appends one line to per rule application, if any.
+    pub(super) trace: Option<&'a OsStr>,
+}
+
+// Facts that accumulate over every declaration of the program under check and
+// leave the checker as its result. Nothing here is reset between declarations.
+#[derive(Default)]
+pub(super) struct ModuleFacts {
     pub(super) field_res: BTreeMap<NodeId, FieldRef>,
     pub(super) unboxed_field: BTreeMap<NodeId, (usize, usize)>,
     /// A list literal checked against a shape-indexed expected type, keyed by the
@@ -244,33 +307,11 @@ pub(super) struct Tc<'a> {
     pub(super) path_res: PathRes,
     pub(super) fixed: BTreeMap<NodeId, Type>,
     pub(super) span_types: BTreeMap<NodeId, Type>,
-    // Canonical `type ! row` strings for the opt-in `dump typespans` analysis.
-    // Ordinary checking leaves these tables empty, so tooltip collection cannot
-    // perturb the established inference path or checked-HIR fixture.
-    pub(super) track_tooltips: bool,
-    pub(super) pending_tooltip_rows: Vec<(NodeId, EffRow)>,
     pub(super) tooltip_rows: BTreeMap<NodeId, String>,
     pub(super) method_effects: BTreeMap<Sym, Effects>,
-    pub(super) touched_tooltip_rows: BTreeSet<u32>,
-    pub(super) tooltip_row_scaffolds: BTreeSet<u32>,
     // Per-declaration principal-body-effect witnesses ([`BodyWitness`]),
     // recorded by `infer_body` and consumed by `finalize_fn`'s borrow rule.
     pub(super) body_witness: BTreeMap<String, BodyWitness>,
-    pub(super) pending: Vec<(NodeId, Type)>,
-    // The naming the declaration being flushed gave its own variables, so every
-    // span inside it renders under one scheme instead of canonicalizing afresh
-    // per node and calling the same variable `a` in one place and `c` in another.
-    pub(super) decl_renames: Option<Renames>,
-    // The row variables a caller can see in the declaration being flushed: those
-    // its parameters and result mention, not its own latent row. A span whose
-    // label-free row tail is none of these and absent from the span's own type
-    // renders as the type alone, since that row only says the node fits any
-    // context. `None` (an instance method) keeps every row.
-    pub(super) decl_rows: Option<BTreeSet<String>>,
-    // Hold each member's spans until the whole recursion group is solved. A later
-    // sibling may still constrain an earlier member's parameters.
-    pub(super) deferred_spans: std::collections::VecDeque<DeferredSpans>,
-    pub(super) hole_sites: Vec<HoleSite>,
     pub(super) holes: Vec<HoleReport>,
     // Each `This(e)` site, with the span of the whole expression and the element
     // type synthesized for `e`. After inference solves every existential, the
@@ -279,11 +320,44 @@ pub(super) struct Tc<'a> {
     // soundness rule as a written `OrNull(a)` annotation. `Null` needs no entry:
     // it is the null word for any element.
     pub(super) or_null_sites: Vec<(Span, Type)>,
-    pub(super) classes: &'a BTreeMap<Sym, ClassInfo>,
-    pub(super) instances: &'a BTreeMap<Sym, InstInfo>,
-    pub(super) inst_keys: &'a InstKeys,
-    pub(super) canonical: &'a Canon,
     pub(super) constrained: ConstrainedSchemes,
+    pub(super) dicts: BTreeMap<NodeId, Vec<Dict>>,
+    // Every handler expression must produce exactly one checked-HIR residual
+    // fact. The marker set lets the HIR lint detect a missing or stale fact.
+    pub(super) handler_nodes: BTreeSet<NodeId>,
+    pub(super) handler_residuals: BTreeMap<NodeId, HandlerResidual>,
+    // Local `let` values generalized to a scheme with at least one type
+    // quantifier, keyed by the bound expression's node. Core's `Bind` carries no
+    // scheme, so elaboration expands these at each use instead of binding one
+    // monotype; see `generalize_let`.
+    pub(super) generalized_lets: BTreeSet<NodeId>,
+}
+
+// Solver state and obligations that belong to the declaration being inferred.
+// The context and the held spans span a whole recursion group (`reset_ctx`
+// starts them over); the obligation queues are emptied before each member's
+// body (`clear_obligations`) and the span buffers are drained after it.
+#[derive(Default)]
+pub(super) struct DeclState {
+    pub(super) ctx: Context,
+    pub(super) pending: Vec<(NodeId, Type)>,
+    pub(super) pending_tooltip_rows: Vec<(NodeId, EffRow)>,
+    pub(super) touched_tooltip_rows: BTreeSet<u32>,
+    pub(super) tooltip_row_scaffolds: BTreeSet<u32>,
+    // The naming the declaration being flushed gave its own variables, so every
+    // span inside it renders under one scheme instead of canonicalizing afresh
+    // per node and calling the same variable `a` in one place and `c` in another.
+    pub(super) renames: Option<Renames>,
+    // The row variables a caller can see in the declaration being flushed: those
+    // its parameters and result mention, not its own latent row. A span whose
+    // label-free row tail is none of these and absent from the span's own type
+    // renders as the type alone, since that row only says the node fits any
+    // context. `None` (an instance method) keeps every row.
+    pub(super) visible_rows: Option<BTreeSet<String>>,
+    // Hold each member's spans until the whole recursion group is solved. A later
+    // sibling may still constrain an earlier member's parameters.
+    pub(super) deferred_spans: VecDeque<DeferredSpans>,
+    pub(super) hole_sites: Vec<HoleSite>,
     // The named function whose body is currently being checked, with its self
     // type and the class constraints in force. `None` when no self scope is
     // active: the Option makes the "not checking a named body" state explicit
@@ -308,7 +382,27 @@ pub(super) struct Tc<'a> {
     // one pass at the end of the declaration (`resolve_all`, before `num_default`
     // so an index's element type is known to numeric defaulting).
     pub(super) index_ops: Vec<IndexOp>,
-    pub(super) dicts: BTreeMap<NodeId, Vec<Dict>>,
+    // Residual rows of handlers that chose their body's tail, each waiting to
+    // join the scope it left; see `settle_residuals`.
+    pub(super) pending_residuals: Vec<PendingResidual>,
+    // Exact summaries for handler continuation binders. Calling `resume` runs
+    // the already-recorded residual body, so its deliberately open function row
+    // must not turn a known local summary into an opaque one.
+    //
+    // Keyed on the row existential minted for the binder's type, never on its
+    // spelling: the existential is fresh per handler clause and appears in
+    // exactly one `Env` entry, so a nested clause cannot collide with an
+    // enclosing one and an inner binding that shadows the continuation's name
+    // cannot inherit its summary. `precise_call` performs the lookup through
+    // `Env`, the scoping authority.
+    pub(super) precise_calls: BTreeMap<u32, OperationUses>,
+}
+
+// The ambient scopes of the expression being checked. Each is entered and left
+// around a subexpression (a lambda body, a handler, an annotated row), so its
+// value at any node is a function of the path from the declaration's root.
+#[derive(Default)]
+pub(super) struct ExprScope {
     // Innermost-last instantiation scopes for parametric effects: each entry
     // ties an effect name to the type args in force (handler or latent row).
     pub(super) row_ctx: Vec<(Sym, Vec<Type>)>,
@@ -324,33 +418,10 @@ pub(super) struct Tc<'a> {
     // operation tunnels past that one handler and stays in the residual row
     // (the handler it skips is the innermost enclosing one, by construction).
     pub(super) handler_stack: Vec<HandlerFrame>,
-    // Residual rows of handlers that chose their body's tail, each waiting to
-    // join the scope it left; see `settle_residuals`.
-    pub(super) pending_residuals: Vec<PendingResidual>,
     // Operation-local effect uses for the expression currently being checked.
     // Public rows remain effect-granular; this private summary lets adjacent
     // partial handlers cancel complementary, syntactically known operations.
     pub(super) operation_uses: OperationUses,
-    // Exact summaries for handler continuation binders. Calling `resume` runs
-    // the already-recorded residual body, so its deliberately open function row
-    // must not turn a known local summary into an opaque one.
-    //
-    // Keyed on the row existential minted for the binder's type, never on its
-    // spelling: the existential is fresh per handler clause and appears in
-    // exactly one `Env` entry, so a nested clause cannot collide with an
-    // enclosing one and an inner binding that shadows the continuation's name
-    // cannot inherit its summary. `precise_call` performs the lookup through
-    // `Env`, the scoping authority.
-    pub(super) precise_calls: BTreeMap<u32, OperationUses>,
-    // Every handler expression must produce exactly one checked-HIR residual
-    // fact. The marker set lets the HIR lint detect a missing or stale fact.
-    pub(super) handler_nodes: BTreeSet<NodeId>,
-    pub(super) handler_residuals: BTreeMap<NodeId, HandlerResidual>,
-    // Local `let` values generalized to a scheme with at least one type
-    // quantifier, keyed by the bound expression's node. Core's `Bind` carries no
-    // scheme, so elaboration expands these at each use instead of binding one
-    // monotype; see `generalize_let`.
-    pub(super) generalized_lets: BTreeSet<NodeId>,
 }
 
 // A private operation-level refinement of an effect row. Each effect maps to

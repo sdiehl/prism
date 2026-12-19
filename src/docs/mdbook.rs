@@ -113,7 +113,14 @@ fn inject_generated(
     existing: &BTreeSet<String>,
     warnings: &mut Vec<String>,
 ) -> Result<(), Error> {
-    for item in items.iter_mut() {
+    // The chapter lists still being walked, innermost last, so a chapter's
+    // sub-chapters are visited before its later siblings.
+    let mut open = vec![items.iter_mut()];
+    while let Some(items) = open.last_mut() {
+        let Some(item) = items.next() else {
+            open.pop();
+            continue;
+        };
         let Some(ch) = item.get_mut("Chapter") else {
             continue;
         };
@@ -124,7 +131,7 @@ fn inject_generated(
             .to_string();
         if !generated_index(&source_path) {
             if let Some(subs) = ch.get_mut("sub_items").and_then(Value::as_array_mut) {
-                inject_generated(subs, src_dir, existing, warnings)?;
+                open.push(subs.iter_mut());
             }
             continue;
         }
@@ -482,38 +489,54 @@ const fn hljs_class(class: &str) -> Option<&'static str> {
 }
 
 fn render_html_node(
-    index: usize,
+    root: usize,
     source: &str,
     arena: &[HtmlNode<'_>],
     tokens: &[(usize, &'static str, usize)],
     out: &mut String,
 ) {
-    let node = &arena[index];
-    // Non-value levels (type constructors, classes, type variables, effects,
-    // typed holes) carry a `data-level` the theme styles and prefixes.
-    let level = node.span.level.tag();
-    if level.is_empty() {
-        out.push_str("<span class=\"prism-type-span\" tabindex=\"0\" data-type=\"");
-    } else {
-        out.push_str("<span class=\"prism-type-span prism-level-");
-        out.push_str(level);
-        out.push_str("\" tabindex=\"0\" data-level=\"");
-        out.push_str(level);
-        out.push_str("\" data-type=\"");
+    // The spans still open, innermost last: each with the position of its next
+    // child and the source offset rendered so far.
+    let mut open: Vec<(usize, usize, usize)> = Vec::new();
+    let mut next = Some(root);
+    loop {
+        if let Some(index) = next.take() {
+            let span = arena[index].span;
+            // Non-value levels (type constructors, classes, type variables,
+            // effects, typed holes) carry a `data-level` the theme styles and
+            // prefixes.
+            let level = span.level.tag();
+            if level.is_empty() {
+                out.push_str("<span class=\"prism-type-span\" tabindex=\"0\" data-type=\"");
+            } else {
+                out.push_str("<span class=\"prism-type-span prism-level-");
+                out.push_str(level);
+                out.push_str("\" tabindex=\"0\" data-level=\"");
+                out.push_str(level);
+                out.push_str("\" data-type=\"");
+            }
+            out.push_str(&escape_html(&span.rendered));
+            out.push_str("\" aria-label=\"");
+            out.push_str(&escape_html(&span.rendered));
+            out.push_str("\">");
+            open.push((index, 0, span.start));
+        }
+        let Some((index, at, cursor)) = open.last_mut() else {
+            return;
+        };
+        let node = &arena[*index];
+        if let Some(&child) = node.children.get(*at) {
+            let child_span = arena[child].span;
+            render_plain(source, *cursor, child_span.start, tokens, out);
+            *cursor = child_span.end;
+            *at += 1;
+            next = Some(child);
+        } else {
+            render_plain(source, *cursor, node.span.end, tokens, out);
+            out.push_str("</span>");
+            open.pop();
+        }
     }
-    out.push_str(&escape_html(&node.span.rendered));
-    out.push_str("\" aria-label=\"");
-    out.push_str(&escape_html(&node.span.rendered));
-    out.push_str("\">");
-    let mut cursor = node.span.start;
-    for &child in &node.children {
-        let child_span = arena[child].span;
-        render_plain(source, cursor, child_span.start, tokens, out);
-        render_html_node(child, source, arena, tokens, out);
-        cursor = child_span.end;
-    }
-    render_plain(source, cursor, node.span.end, tokens, out);
-    out.push_str("</span>");
 }
 
 fn html_classes(info: &str) -> String {

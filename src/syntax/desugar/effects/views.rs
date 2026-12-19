@@ -1,24 +1,21 @@
 //! View patterns: top-of-arm validation and the rewrite of a view arm into a
 //! catchall that matches the view's result, plus the shared pattern-var walk.
 
-use std::collections::BTreeSet;
-
 use marginalia::Span;
 
-use super::{rw, Vars};
 use crate::error::{ErrKind, TypeError};
 use crate::names;
-use crate::syntax::ast::{Arm, Core, Expr, Pattern, S};
+use crate::syntax::ast::{Arm, Expr, Pattern, S};
 use crate::syntax::desugar::{call, evar, sp, spat, Cx};
 
 // View patterns are legal only at the top of a match arm: nested they would
 // need backtracking through arbitrary user code mid-pattern.
-pub(super) fn check_views(p: &S<Pattern>, top: bool, cx: &Cx) -> Result<(), TypeError> {
-    match &p.node {
-        Pattern::Ctor(n, ps) => {
+pub(super) fn check_views(p: &S<Pattern>, cx: &Cx) -> Result<(), TypeError> {
+    for (index, child) in Pattern::walk(p).enumerate() {
+        if let Pattern::Ctor(n, ps) = &child.node {
             if let Some(&(arity, _)) = cx.patterns.get(n) {
-                if !top {
-                    return Err(ErrKind::ViewPatternNested { name: n.clone() }.at(p.span));
+                if index != 0 {
+                    return Err(ErrKind::ViewPatternNested { name: n.clone() }.at(child.span));
                 }
                 if ps.len() != arity {
                     return Err(ErrKind::PatternArity {
@@ -26,19 +23,12 @@ pub(super) fn check_views(p: &S<Pattern>, top: bool, cx: &Cx) -> Result<(), Type
                         arity,
                         got: ps.len(),
                     }
-                    .at(p.span));
+                    .at(child.span));
                 }
             }
-            ps.iter().try_for_each(|q| check_views(q, false, cx))
         }
-        Pattern::Tuple(ps) => ps.iter().try_for_each(|q| check_views(q, false, cx)),
-        Pattern::Record(_, fs, _) => fs.iter().try_for_each(|(_, q)| check_views(q, false, cx)),
-        // A view pattern runs user code and rewrites the whole match, so it
-        // cannot be one alternative among several: alternatives are checked as
-        // nested, which refuses a view pattern inside them.
-        Pattern::Or(alts) => alts.iter().try_for_each(|q| check_views(q, false, cx)),
-        _ => Ok(()),
     }
+    Ok(())
 }
 
 // A view arm `P(ps) [if g] => body` becomes a catchall arm that matches the
@@ -51,9 +41,8 @@ pub(super) fn rw_view_match(
     arms: &[Arm],
     idx: usize,
     span: Span,
-    env: &Vars,
     cx: &mut Cx,
-) -> Result<S<Expr<Core>>, TypeError> {
+) -> Result<S<Expr>, TypeError> {
     let a = &arms[idx];
     let Pattern::Ctor(pname, ps) = &a.pat.node else {
         unreachable!("ICE: rw_view_match on non-view arm")
@@ -113,30 +102,5 @@ pub(super) fn rw_view_match(
         body: inner,
         alt: false,
     });
-    rw(&sp(Expr::Match(Box::new(s.clone()), outer), span), env, cx)
-}
-
-pub(super) fn pat_vars(p: &S<Pattern>, out: &mut BTreeSet<String>) {
-    match &p.node {
-        Pattern::Var(x) => {
-            out.insert(x.clone());
-        }
-        Pattern::Ctor(_, ps) | Pattern::Tuple(ps) => {
-            for q in ps {
-                pat_vars(q, out);
-            }
-        }
-        Pattern::Record(_, fs, _) => {
-            for (_, q) in fs {
-                pat_vars(q, out);
-            }
-        }
-        // Alternatives bind the same names, so the first one names them all.
-        Pattern::Or(alts) => {
-            if let Some(first) = alts.first() {
-                pat_vars(first, out);
-            }
-        }
-        _ => {}
-    }
+    Ok(sp(Expr::Match(Box::new(s.clone()), outer), span))
 }

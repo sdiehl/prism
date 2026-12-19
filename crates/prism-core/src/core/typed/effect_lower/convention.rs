@@ -12,6 +12,7 @@
 //! specializes a type/effect quantifier.  Unknown values and dynamic calls stay
 //! on the original symbol and share its calling convention.
 
+use prism_common::worklist::{self, Descend, Stack, Stk};
 use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -199,19 +200,35 @@ impl<'a> Facts<'a> {
         returns: &BTreeMap<Instance, Demand>,
         requested: &mut BTreeSet<Instance>,
     ) -> Demand {
+        Stack::new()
+            .enter(|stk| self.result_demand_step(stk, comp, loc, returns, requested))
+            .finish()
+    }
+    async fn result_demand_step(
+        &self,
+        stk: &mut Stk,
+        comp: &TypedComp,
+        loc: &Loc,
+        returns: &BTreeMap<Instance, Demand>,
+        requested: &mut BTreeSet<Instance>,
+    ) -> Demand {
         match comp.kind() {
             TypedCompKind::Return(value) => {
-                self.scan_value(value, loc, returns, requested);
+                stk.descend(|stk| self.scan_value_step(stk, value, loc, returns, requested))
+                    .await;
                 self.value_demand(value, loc)
             }
             TypedCompKind::Call { callee, args, .. } => {
                 for argument in args {
-                    self.scan_value(argument, loc, returns, requested);
+                    stk.descend(|stk| self.scan_value_step(stk, argument, loc, returns, requested))
+                        .await;
                 }
                 self.call_result(*callee, args, loc, returns, requested)
             }
             TypedCompKind::Bind(first, binder, rest) => {
-                let first_result = self.result_demand(first, loc, returns, requested);
+                let first_result = stk
+                    .descend(|stk| self.result_demand_step(stk, first, loc, returns, requested))
+                    .await;
                 let mut next = loc.clone();
                 next.insert(
                     binder.name(),
@@ -221,39 +238,55 @@ impl<'a> Facts<'a> {
                         Demand::pure()
                     },
                 );
-                self.result_demand(rest, &next, returns, requested)
+                stk.descend(|stk| self.result_demand_step(stk, rest, &next, returns, requested))
+                    .await
             }
             TypedCompKind::If(condition, yes, no) => {
-                self.scan_value(condition, loc, returns, requested);
-                let yes = self.result_demand(yes, loc, returns, requested);
-                let no = self.result_demand(no, loc, returns, requested);
+                stk.descend(|stk| self.scan_value_step(stk, condition, loc, returns, requested))
+                    .await;
+                let yes = stk
+                    .descend(|stk| self.result_demand_step(stk, yes, loc, returns, requested))
+                    .await;
+                let no = stk
+                    .descend(|stk| self.result_demand_step(stk, no, loc, returns, requested))
+                    .await;
                 yes.join(&no)
             }
             TypedCompKind::Case(scrutinee, arms) => {
-                self.scan_value(scrutinee, loc, returns, requested);
+                stk.descend(|stk| self.scan_value_step(stk, scrutinee, loc, returns, requested))
+                    .await;
                 let mut demand = Demand::pure();
                 for (pattern, body) in arms {
                     let mut next = loc.clone();
                     forget_pattern(pattern, &mut next);
-                    demand = demand.join(&self.result_demand(body, &next, returns, requested));
+                    demand = demand.join(
+                        &stk.descend(|stk| {
+                            self.result_demand_step(stk, body, &next, returns, requested)
+                        })
+                        .await,
+                    );
                 }
                 demand
             }
             TypedCompKind::Lam(params, body) => {
                 let mut next = loc.clone();
                 forget_binders(params, &mut next);
-                self.result_demand(body, &next, returns, requested);
+                stk.descend(|stk| self.result_demand_step(stk, body, &next, returns, requested))
+                    .await;
                 demand_for_result(comp.sig().result())
             }
             TypedCompKind::App { callee, args, .. } => {
-                self.result_demand(callee, loc, returns, requested);
+                stk.descend(|stk| self.result_demand_step(stk, callee, loc, returns, requested))
+                    .await;
                 for argument in args {
-                    self.scan_value(argument, loc, returns, requested);
+                    stk.descend(|stk| self.scan_value_step(stk, argument, loc, returns, requested))
+                        .await;
                 }
                 demand_for_result(comp.sig().result())
             }
             TypedCompKind::Mask(_, body) | TypedCompKind::WithReuse { body, .. } => {
-                self.result_demand(body, loc, returns, requested)
+                stk.descend(|stk| self.result_demand_step(stk, body, loc, returns, requested))
+                    .await
             }
             TypedCompKind::Handle {
                 body,
@@ -262,36 +295,50 @@ impl<'a> Facts<'a> {
                 finally_body,
                 ops,
             } => {
-                self.result_demand(body, loc, returns, requested);
+                stk.descend(|stk| self.result_demand_step(stk, body, loc, returns, requested))
+                    .await;
                 if let Some(finally_body) = finally_body {
-                    self.result_demand(finally_body, loc, returns, requested);
+                    stk.descend(|stk| {
+                        self.result_demand_step(stk, finally_body, loc, returns, requested)
+                    })
+                    .await;
                 }
                 if let Some(return_body) = return_body {
                     let mut next = loc.clone();
                     if let Some(binder) = return_binder {
                         forget_binder(binder, &mut next);
                     }
-                    self.result_demand(return_body, &next, returns, requested);
+                    stk.descend(|stk| {
+                        self.result_demand_step(stk, return_body, &next, returns, requested)
+                    })
+                    .await;
                 }
                 for arm in ops.arms() {
                     let mut next = loc.clone();
                     forget_binders(arm.params(), &mut next);
                     forget_binder(arm.resume(), &mut next);
-                    self.result_demand(arm.body(), &next, returns, requested);
+                    stk.descend(|stk| {
+                        self.result_demand_step(stk, arm.body(), &next, returns, requested)
+                    })
+                    .await;
                 }
                 demand_for_result(comp.sig().result())
             }
             _ => {
-                super::walk::each_value(comp, &mut |value| {
-                    self.scan_value(value, loc, returns, requested);
-                });
+                let mut values = Vec::new();
+                super::walk::each_value(comp, &mut |v| values.push(v));
+                for value in values {
+                    stk.descend(|stk| self.scan_value_step(stk, value, loc, returns, requested))
+                        .await;
+                }
                 demand_for_result(comp.sig().result())
             }
         }
     }
 
-    fn scan_value(
+    async fn scan_value_step(
         &self,
+        stk: &mut Stk,
         value: &TypedValue,
         loc: &Loc,
         returns: &BTreeMap<Instance, Demand>,
@@ -302,21 +349,27 @@ impl<'a> Facts<'a> {
                 if let TypedCompKind::Lam(params, inner) = body.kind() {
                     let mut next = loc.clone();
                     forget_binders(params, &mut next);
-                    self.result_demand(inner, &next, returns, requested);
+                    stk.descend(|stk| {
+                        self.result_demand_step(stk, inner, &next, returns, requested)
+                    })
+                    .await;
                 } else {
-                    self.result_demand(body, loc, returns, requested);
+                    stk.descend(|stk| self.result_demand_step(stk, body, loc, returns, requested))
+                        .await;
                 }
             }
             TypedValueKind::Ctor { fields, .. }
             | TypedValueKind::Tuple(fields)
             | TypedValueKind::UnboxedTuple(fields) => {
                 for field in fields {
-                    self.scan_value(field, loc, returns, requested);
+                    stk.descend(|stk| self.scan_value_step(stk, field, loc, returns, requested))
+                        .await;
                 }
             }
             TypedValueKind::UnboxedRecord(fields) => {
                 for (_, field) in fields {
-                    self.scan_value(field, loc, returns, requested);
+                    stk.descend(|stk| self.scan_value_step(stk, field, loc, returns, requested))
+                        .await;
                 }
             }
             _ => {}
@@ -503,7 +556,7 @@ impl Rewriter<'_> {
 impl Rewrite for Rewriter<'_> {
     type Ctx = Loc;
 
-    fn comp(&mut self, comp: &TypedComp, loc: &Loc) -> TypedComp {
+    async fn comp_step(&mut self, stk: &mut Stk, comp: &TypedComp, loc: &Loc) -> TypedComp {
         match comp.kind() {
             TypedCompKind::Call {
                 callee,
@@ -514,15 +567,15 @@ impl Rewrite for Rewriter<'_> {
                 TypedCompKind::Call {
                     callee: self.target(*callee, args, loc),
                     instantiation: instantiation.clone(),
-                    args: args
-                        .iter()
-                        .map(|argument| self.value(argument, loc))
-                        .collect(),
+                    args: worklist::map(args.iter(), async |argument| {
+                        self.value_child(stk, argument, loc).await
+                    })
+                    .await,
                 },
             ),
             TypedCompKind::Bind(first, binder, rest) => {
                 let first_result = self.result(first, loc);
-                let first = self.comp(first, loc);
+                let first = self.comp_child(stk, first, loc).await;
                 let mut next = loc.clone();
                 next.insert(
                     binder.name(),
@@ -537,7 +590,7 @@ impl Rewrite for Rewriter<'_> {
                     TypedCompKind::Bind(
                         Box::new(first),
                         binder.clone(),
-                        Box::new(self.comp(rest, &next)),
+                        self.boxed_comp_child(stk, rest, &next).await,
                     ),
                 )
             }
@@ -546,19 +599,20 @@ impl Rewrite for Rewriter<'_> {
                 forget_binders(params, &mut next);
                 TypedComp::new(
                     comp.sig().clone(),
-                    TypedCompKind::Lam(params.clone(), Box::new(self.comp(body, &next))),
+                    TypedCompKind::Lam(
+                        params.clone(),
+                        self.boxed_comp_child(stk, body, &next).await,
+                    ),
                 )
             }
             TypedCompKind::Case(scrutinee, arms) => {
-                let scrutinee = self.value(scrutinee, loc);
-                let arms = arms
-                    .iter()
-                    .map(|(pattern, body)| {
-                        let mut next = loc.clone();
-                        forget_pattern(pattern, &mut next);
-                        (pattern.clone(), self.comp(body, &next))
-                    })
-                    .collect();
+                let scrutinee = self.value_child(stk, scrutinee, loc).await;
+                let arms = worklist::map(arms.iter(), async |(pattern, body)| {
+                    let mut next = loc.clone();
+                    forget_pattern(pattern, &mut next);
+                    (pattern.clone(), self.comp_child(stk, body, &next).await)
+                })
+                .await;
                 TypedComp::new(comp.sig().clone(), TypedCompKind::Case(scrutinee, arms))
             }
             TypedCompKind::Handle {
@@ -568,33 +622,36 @@ impl Rewrite for Rewriter<'_> {
                 finally_body,
                 ops,
             } => {
-                let body = Box::new(self.comp(body, loc));
-                let finally_body = finally_body
-                    .as_ref()
-                    .map(|body| Box::new(self.comp(body, loc)));
-                let return_body = return_body.as_ref().map(|body| {
-                    let mut next = loc.clone();
-                    if let Some(binder) = return_binder {
-                        forget_binder(binder, &mut next);
-                    }
-                    Box::new(self.comp(body, &next))
-                });
-                let arms = ops
-                    .arms()
-                    .iter()
-                    .map(|arm| {
+                let body = self.boxed_comp_child(stk, body, loc).await;
+                let finally_body = if let Some(body) = finally_body.as_ref() {
+                    Some(self.boxed_comp_child(stk, body, loc).await)
+                } else {
+                    None
+                };
+                let return_body = if let Some(body) = return_body.as_ref() {
+                    Some({
                         let mut next = loc.clone();
-                        forget_binders(arm.params(), &mut next);
-                        forget_binder(arm.resume(), &mut next);
-                        TypedHandleOp::new(
-                            arm.name(),
-                            arm.instantiation().to_vec(),
-                            arm.params().to_vec(),
-                            arm.resume().clone(),
-                            self.comp(arm.body(), &next),
-                        )
+                        if let Some(binder) = return_binder {
+                            forget_binder(binder, &mut next);
+                        }
+                        self.boxed_comp_child(stk, body, &next).await
                     })
-                    .collect();
+                } else {
+                    None
+                };
+                let arms = worklist::map(ops.arms().iter(), async |arm| {
+                    let mut next = loc.clone();
+                    forget_binders(arm.params(), &mut next);
+                    forget_binder(arm.resume(), &mut next);
+                    TypedHandleOp::new(
+                        arm.name(),
+                        arm.instantiation().to_vec(),
+                        arm.params().to_vec(),
+                        arm.resume().clone(),
+                        self.comp_child(stk, arm.body(), &next).await,
+                    )
+                })
+                .await;
                 let handler = TypedHandler::new(arms)
                     .expect("verified handler operation names remain unique")
                     .with_forwarded(ops.forwarded().to_vec());
@@ -609,7 +666,7 @@ impl Rewrite for Rewriter<'_> {
                     },
                 )
             }
-            _ => self.descend_comp(comp, loc),
+            _ => self.descend_comp_step(stk, comp, loc).await,
         }
     }
 }

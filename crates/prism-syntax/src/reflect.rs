@@ -112,21 +112,32 @@ fn targets(prog: &mut Program) -> Vec<(Target, Span)> {
     out
 }
 
-fn collect(e: &mut SExpr, out: &mut Vec<(Target, Span)>) {
-    if let Expr::Sugar(Sugar::Reflect(kind, name)) = &e.node {
-        out.push(((*kind, name.clone()), e.span));
+fn walk(e: &mut SExpr, mut visit: impl FnMut(&mut SExpr)) {
+    let mut pending = vec![e];
+    while let Some(expr) = pending.pop() {
+        visit(expr);
+        let mark = pending.len();
+        expr.node.each_child_mut(&mut |c| pending.push(c));
+        pending[mark..].reverse();
     }
-    e.node.each_child_mut(&mut |c| collect(c, out));
+}
+
+fn collect(e: &mut SExpr, out: &mut Vec<(Target, Span)>) {
+    walk(e, |e| {
+        if let Expr::Sugar(Sugar::Reflect(kind, name)) = &e.node {
+            out.push(((*kind, name.clone()), e.span));
+        }
+    });
 }
 
 fn substitute(e: &mut SExpr, quotes: &BTreeMap<Target, String>) {
-    if let Expr::Sugar(Sugar::Reflect(kind, name)) = &e.node {
-        if let Some(quote) = quotes.get(&(*kind, name.clone())) {
-            e.node = Expr::Str(quote.clone());
-            return;
+    walk(e, |e| {
+        if let Expr::Sugar(Sugar::Reflect(kind, name)) = &e.node {
+            if let Some(quote) = quotes.get(&(*kind, name.clone())) {
+                e.node = Expr::Str(quote.clone());
+            }
         }
-    }
-    e.node.each_child_mut(&mut |c| substitute(c, quotes));
+    });
 }
 
 // Render each distinct target once. A declaration the prepended prelude brought

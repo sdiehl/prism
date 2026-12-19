@@ -13,10 +13,25 @@ use crate::core::{
     TypedCorePhase, VerifyEnv,
 };
 use crate::error::Error;
+use crate::flags::{DynFlags, PassFuel};
 use crate::sym::Sym;
 
 use super::config::OptimizerDiagnostics;
 use super::Config;
+
+// The front result may have come from a session cache. Recover its
+// deterministic charge without spending or reporting the same passes twice.
+pub(super) fn lowering_flags(cfg: &Config) -> DynFlags {
+    let mut flags = cfg.flags().clone();
+    flags.quiet = true;
+    if let Some(left) = &mut flags.pass_fuel.0 {
+        let pre = cfg
+            .optimization_plan()
+            .passes(PassStage::PreLowering, cfg.optimizer_options());
+        *left = left.saturating_sub(pre.len());
+    }
+    flags
+}
 
 // Run one stage of the optimization pipeline over typed Core: verify the input,
 // run each pass in order, and verify after every pass. The whole stage runs
@@ -29,12 +44,18 @@ pub(super) fn run_typed_opt_queries<P: TypedCorePhase>(
     newtype_ctors: &BTreeSet<Sym>,
     stage: PassStage,
     cfg: &Config,
+    mut fuel: PassFuel,
 ) -> Result<TypedCore<P>, Error> {
     let passes = cfg
         .optimization_plan()
         .passes(stage, cfg.optimizer_options());
+    let admitted = passes
+        .iter()
+        .take_while(|pass| fuel.spend(pass.name()))
+        .count();
+    let passes = &passes[..admitted];
     let diagnostics = cfg.optimizer_diagnostics();
-    run_typed_stage_plain(typed, env, newtype_ctors, stage, &passes, &diagnostics)
+    run_typed_stage_plain(typed, env, newtype_ctors, stage, passes, &diagnostics)
 }
 
 // Whole-program passes in order, with the diagnostic switches served from the
@@ -179,5 +200,8 @@ fn run_typed_pass<'a, P: TypedCorePhase>(
 // `create_dir_all` with an unsupported-platform error. The cache is
 // observationally invisible, so skipping it there changes nothing.
 pub(super) const fn cache_enabled(cfg: &Config) -> bool {
-    cfg.flags().compiler_cache && !cfg.flags().store && cfg!(not(target_arch = "wasm32"))
+    cfg.flags().pass_fuel.0.is_none()
+        && cfg.flags().compiler_cache
+        && !cfg.flags().store
+        && cfg!(not(target_arch = "wasm32"))
 }

@@ -552,7 +552,7 @@ fn main_function(target: &str, invocations: &[Invocation]) -> TypedCoreFn {
         sym("main"),
         Vec::new(),
         body.clone(),
-        CoreFnSig::new(Vec::new(), Vec::new(), body.sig),
+        CoreFnSig::new(Vec::new(), Vec::new(), body.into_parts().0),
         0,
     )
 }

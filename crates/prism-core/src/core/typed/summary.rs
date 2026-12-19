@@ -44,9 +44,10 @@ use prism_common::fixpoint::stabilize;
 use prism_common::format::FormatTag;
 use prism_common::scc::tarjan_scc;
 use prism_common::sym::Sym;
+use prism_common::worklist;
 use prism_syntax::names;
 
-use super::effect_lower::walk::{each_subcomp, each_value, thunks_in_comp, top_thunks_in_value};
+use super::effect_lower::walk::{each_subcomp, each_subterm, each_value, thunks_in_comp};
 use super::facts::peel;
 use super::inline::calls_in;
 use crate::core::allocation::{io_is_free, literal_allocates, primitive_is_free};
@@ -108,9 +109,9 @@ pub enum CaptureState {
 
 /// A compile-time size expression for a collection result.
 ///
-/// `Span` and `CardOf` are produced only by the structural spine recognizers,
-/// and a `Span` side is always a `Lit` or `Param` leaf: substitution folds a
-/// fully literal span to a `Lit` and never nests spans.
+/// `Span` and `CardOf` are produced only by the structural spine recognizers.
+/// A `Span` side is a leaf by type: substitution folds a fully literal span to
+/// a `Lit` and never nests spans.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum CardExpr {
     /// A literal element count.
@@ -121,9 +122,46 @@ pub enum CardExpr {
     /// from `lo` (inclusive) to `hi` (exclusive). The clamp is part of the
     /// meaning, so an inverted span is zero elements, never a negative
     /// count.
-    Span(Box<Self>, Box<Self>),
+    Span(CardAtom, CardAtom),
     /// The element count of the collection bound at the parameter slot.
     CardOf(usize),
+}
+
+/// A size known without arithmetic: a literal or an integer parameter. These
+/// are the only sizes an integer argument resolves to, so they are the only
+/// sides a span has.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CardAtom {
+    /// A literal element count.
+    Lit(i64),
+    /// The value of the named integer parameter.
+    Param(usize),
+}
+
+impl From<CardAtom> for CardExpr {
+    fn from(atom: CardAtom) -> Self {
+        match atom {
+            CardAtom::Lit(count) => Self::Lit(count),
+            CardAtom::Param(slot) => Self::Param(slot),
+        }
+    }
+}
+
+impl CardAtom {
+    fn render(self) -> String {
+        match self {
+            Self::Lit(count) => count.to_string(),
+            Self::Param(slot) => format!("param {slot}"),
+        }
+    }
+
+    // This size in the vocabulary of a caller passing `args`.
+    fn substitute(self, args: &[TypedValue], ctx: &Ctx<'_>, env: &CardEnv) -> Option<Self> {
+        match self {
+            Self::Lit(_) => Some(self),
+            Self::Param(slot) => card_atom(args.get(slot)?, ctx, env),
+        }
+    }
 }
 
 /// How many elements a collection result provably holds. A cost fact only:
@@ -208,8 +246,8 @@ impl CardExpr {
     #[must_use]
     pub fn render(&self) -> String {
         match self {
-            Self::Lit(count) => count.to_string(),
-            Self::Param(slot) => format!("param {slot}"),
+            Self::Lit(count) => CardAtom::Lit(*count).render(),
+            Self::Param(slot) => CardAtom::Param(*slot).render(),
             Self::Span(lo, hi) => format!("{} - {}", hi.render(), lo.render()),
             Self::CardOf(slot) => format!("count of param {slot}"),
         }
@@ -541,86 +579,67 @@ fn transfer(function: &TypedCoreFn, ctx: &Ctx<'_>) -> Flowing {
 /// Newtype coercions are transparent representation nodes at this phase, so no erased-constructor set is
 /// needed.
 fn alloc_comp(comp: &TypedComp, ctx: &Ctx<'_>, out: &mut Flowing) {
-    match comp.kind() {
-        TypedCompKind::Call { callee, args, .. } => {
-            let view = ctx.callee(*callee);
-            let (bound, slots) = view.allocation();
-            out.allocation = out.allocation.max(bound);
-            for &slot in slots {
-                match args.get(slot).and_then(|argument| ctx.param_of(argument)) {
-                    Some(param) => {
-                        out.callbacks.insert(param);
+    worklist::visit(comp, |comp, pending| {
+        match comp.kind() {
+            TypedCompKind::Call { callee, args, .. } => {
+                let view = ctx.callee(*callee);
+                let (bound, slots) = view.allocation();
+                out.allocation = out.allocation.max(bound);
+                for &slot in slots {
+                    match args.get(slot).and_then(|argument| ctx.param_of(argument)) {
+                        Some(param) => {
+                            out.callbacks.insert(param);
+                        }
+                        // An unknown callable reaches an invoked slot; nothing
+                        // bounds what it does.
+                        None => out.allocation = AllocBound::Unbounded,
                     }
-                    // An unknown callable reaches an invoked slot; nothing
-                    // bounds what it does.
-                    None => out.allocation = AllocBound::Unbounded,
                 }
             }
-            for argument in args {
-                alloc_value(argument, out);
-            }
-            return;
-        }
-        TypedCompKind::App { callee, args, .. } => {
-            match forced_param(callee, ctx) {
+            TypedCompKind::App { callee, .. } => match forced_param(callee, ctx) {
                 Some(param) => {
                     out.callbacks.insert(param);
                 }
                 None => out.allocation = AllocBound::Unbounded,
+            },
+            TypedCompKind::Io(op, _) if !io_is_free(*op) => {
+                out.allocation = AllocBound::Unbounded;
             }
-            alloc_comp(callee, ctx, out);
-            for argument in args {
-                alloc_value(argument, out);
+            TypedCompKind::Prim(op, _, _) if !primitive_is_free(*op) => {
+                out.allocation = AllocBound::Unbounded;
             }
-            return;
+            // Without a certified per-operation bound, runtime calls must fail closed.
+            TypedCompKind::Do { .. }
+            | TypedCompKind::Handle { .. }
+            | TypedCompKind::StrBuiltin { .. }
+            | TypedCompKind::RefNew(_)
+            | TypedCompKind::FloatBuiltin(..)
+            | TypedCompKind::Neg(..) => {
+                out.allocation = AllocBound::Unbounded;
+            }
+            _ => {}
         }
-        TypedCompKind::Io(op, _) if !io_is_free(*op) => {
-            out.allocation = AllocBound::Unbounded;
-        }
-        TypedCompKind::Prim(op, _, _) if !primitive_is_free(*op) => {
-            out.allocation = AllocBound::Unbounded;
-        }
-        // Without a certified per-operation bound, runtime calls must fail closed.
-        TypedCompKind::Do { .. }
-        | TypedCompKind::Handle { .. }
-        | TypedCompKind::StrBuiltin { .. }
-        | TypedCompKind::RefNew(_)
-        | TypedCompKind::FloatBuiltin(..)
-        | TypedCompKind::Neg(..) => {
-            out.allocation = AllocBound::Unbounded;
-        }
-        _ => {}
-    }
-    each_value(comp, &mut |value| alloc_value(value, out));
-    each_subcomp(comp, &mut |child| alloc_comp(child, ctx, out));
+        each_value(comp, &mut |value| alloc_value(value, out));
+        each_subcomp(comp, &mut |child| pending.push(child));
+    });
 }
 
 fn alloc_value(value: &TypedValue, out: &mut Flowing) {
-    if literal_allocates(value.kind.literal_scalar_type()) {
-        out.allocation = AllocBound::Unbounded;
-    }
-    match &peel(value).kind {
-        TypedValueKind::Ctor { fields, .. } | TypedValueKind::Tuple(fields) => {
+    worklist::visit(value, |value, pending| {
+        if literal_allocates(value.kind.literal_scalar_type()) {
             out.allocation = AllocBound::Unbounded;
-            for field in fields {
-                alloc_value(field, out);
-            }
         }
-        // A thunk is one closure cell; what its body does when forced is
-        // irrelevant to the bound, which this cell already saturates.
-        TypedValueKind::Thunk(_) => out.allocation = AllocBound::Unbounded,
-        TypedValueKind::UnboxedTuple(fields) => {
-            for field in fields {
-                alloc_value(field, out);
+        match &peel(value).kind {
+            // Once the enclosing cell saturates the bound its contents
+            // cannot add any facts. Callback slots come from calls alone.
+            TypedValueKind::Ctor { .. } | TypedValueKind::Tuple(_) | TypedValueKind::Thunk(_) => {
+                out.allocation = AllocBound::Unbounded;
             }
+            TypedValueKind::UnboxedTuple(fields) => pending.extend(fields),
+            TypedValueKind::UnboxedRecord(fields) => pending.extend(fields.iter().map(|(_, v)| v)),
+            _ => {}
         }
-        TypedValueKind::UnboxedRecord(fields) => {
-            for (_, field) in fields {
-                alloc_value(field, out);
-            }
-        }
-        _ => {}
-    }
+    });
 }
 
 /// The parameter a computed call head forces, when it is one.
@@ -633,39 +652,67 @@ fn forced_param(callee: &TypedComp, ctx: &Ctx<'_>) -> Option<usize> {
 
 // --- result shape ----------------------------------------------------------
 
-fn tail_shape(comp: &TypedComp, ctx: &Ctx<'_>) -> Option<ResultShape> {
-    match comp.kind() {
-        TypedCompKind::Bind(_, _, rest) => tail_shape(rest, ctx),
-        TypedCompKind::Mask(_, body) | TypedCompKind::WithReuse { body, .. } => {
-            tail_shape(body, ctx)
-        }
-        TypedCompKind::Lam(..) => Some(ResultShape::Closure),
-        TypedCompKind::Return(value) | TypedCompKind::Reuse(_, value) => {
-            Some(value_shape(value, ctx))
-        }
-        TypedCompKind::Prim(..) | TypedCompKind::FloatBuiltin(..) | TypedCompKind::Neg(..) => {
-            Some(ResultShape::Scalar)
-        }
-        // An aborting tail completes on no path: the join identity.
-        TypedCompKind::Error(_) => None,
-        TypedCompKind::If(_, yes, no) => join_shape(tail_shape(yes, ctx), tail_shape(no, ctx)),
-        TypedCompKind::Case(_, arms) => arms
-            .iter()
-            .map(|(_, body)| tail_shape(body, ctx))
-            .fold(None, join_shape),
-        TypedCompKind::Call { callee, args, .. } => {
-            match ctx.callee(*callee).result()? {
-                // The callee returns its own parameter, so the site returns
-                // that argument; read the argument's shape without chasing.
-                ResultShape::Param(slot) => Some(
-                    args.get(slot)
-                        .map_or(ResultShape::Unknown, |argument| value_shape(argument, ctx)),
-                ),
-                shape => Some(shape),
+// Both joins have None as identity and Unknown as the absorbing element.
+// Keep the left-to-right order because bind facts accumulate across arms.
+fn tails<E, T>(
+    root: &TypedComp,
+    env: &mut E,
+    mut learn: impl FnMut(&mut E, Sym, &TypedComp),
+    mut fact: impl FnMut(&E, &TypedComp) -> Option<T>,
+    join: fn(Option<T>, Option<T>) -> Option<T>,
+) -> Option<T> {
+    let mut pending = vec![root];
+    let mut result = None;
+    while let Some(comp) = pending.pop() {
+        match comp.kind() {
+            TypedCompKind::Bind(head, binder, rest) => {
+                learn(env, binder.name, head);
+                pending.push(rest);
             }
+            TypedCompKind::Mask(_, body) | TypedCompKind::WithReuse { body, .. } => {
+                pending.push(body);
+            }
+            TypedCompKind::If(_, yes, no) => {
+                pending.push(no);
+                pending.push(yes);
+            }
+            TypedCompKind::Case(_, arms) => pending.extend(arms.iter().rev().map(|(_, body)| body)),
+            _ => result = join(result, fact(env, comp)),
         }
-        _ => Some(ResultShape::Unknown),
     }
+    result
+}
+
+fn tail_shape(comp: &TypedComp, ctx: &Ctx<'_>) -> Option<ResultShape> {
+    tails(
+        comp,
+        &mut (),
+        |(), _, _| {},
+        |(), comp| match comp.kind() {
+            TypedCompKind::Lam(..) => Some(ResultShape::Closure),
+            TypedCompKind::Return(value) | TypedCompKind::Reuse(_, value) => {
+                Some(value_shape(value, ctx))
+            }
+            TypedCompKind::Prim(..) | TypedCompKind::FloatBuiltin(..) | TypedCompKind::Neg(..) => {
+                Some(ResultShape::Scalar)
+            }
+            // An aborting tail completes on no path: the join identity.
+            TypedCompKind::Error(_) => None,
+            TypedCompKind::Call { callee, args, .. } => {
+                match ctx.callee(*callee).result()? {
+                    // The callee returns its own parameter, so the site returns
+                    // that argument; read the argument's shape without chasing.
+                    ResultShape::Param(slot) => Some(
+                        args.get(slot)
+                            .map_or(ResultShape::Unknown, |argument| value_shape(argument, ctx)),
+                    ),
+                    shape => Some(shape),
+                }
+            }
+            _ => Some(ResultShape::Unknown),
+        },
+        join_shape,
+    )
 }
 
 fn value_shape(value: &TypedValue, ctx: &Ctx<'_>) -> ResultShape {
@@ -719,51 +766,51 @@ const fn is_sized_allocator(op: Builtin) -> bool {
 /// environment would be blind to nearly every real count.
 #[derive(Default)]
 struct CardEnv {
-    sizes: BTreeMap<Sym, CardExpr>,
+    sizes: BTreeMap<Sym, CardAtom>,
     counts: BTreeMap<Sym, Cardinality>,
 }
 
 impl CardEnv {
     /// Record what one bind head teaches about its binder.
     fn learn(&mut self, binder: Sym, head: &TypedComp, ctx: &Ctx<'_>) {
-        match head.kind() {
-            // Binds nest on the left as well: the head's own inner chain
-            // teaches its binders, and the chain's tail is the head's value.
-            TypedCompKind::Bind(inner, inner_binder, rest) => {
-                self.learn(inner_binder.name, inner, ctx);
-                self.learn(binder, rest, ctx);
-            }
-            TypedCompKind::Mask(_, body) | TypedCompKind::WithReuse { body, .. } => {
-                self.learn(binder, body, ctx);
-            }
-            TypedCompKind::Return(value) => {
-                if let Some(expr) = card_expr(value, ctx, self) {
-                    self.sizes.insert(binder, expr);
+        worklist::visit((binder, head), |(binder, head), pending| {
+            match head.kind() {
+                TypedCompKind::Bind(inner, x, rest) => {
+                    pending.push((binder, rest.as_ref()));
+                    pending.push((x.name, inner.as_ref()));
                 }
-                match self.count_of(value, ctx) {
-                    Cardinality::Unknown => {}
-                    known => {
-                        self.counts.insert(binder, known);
+                TypedCompKind::Mask(_, body) | TypedCompKind::WithReuse { body, .. } => {
+                    pending.push((binder, body));
+                }
+                TypedCompKind::Return(value) => {
+                    if let Some(atom) = card_atom(value, ctx, self) {
+                        self.sizes.insert(binder, atom);
                     }
-                }
-            }
-            TypedCompKind::Call { callee, args, .. } => {
-                if let Some(callee_count) = ctx.callee(*callee).cardinality() {
-                    match call_cardinality(callee_count, args, ctx, self) {
+                    match self.count_of(value, ctx) {
                         Cardinality::Unknown => {}
                         known => {
                             self.counts.insert(binder, known);
                         }
                     }
                 }
-            }
-            TypedCompKind::StrBuiltin { op, args, .. } if is_sized_allocator(*op) => {
-                if let Some(expr) = args.first().and_then(|count| card_expr(count, ctx, self)) {
-                    self.counts.insert(binder, Cardinality::Exact(expr));
+                TypedCompKind::Call { callee, args, .. } => {
+                    if let Some(callee_count) = ctx.callee(*callee).cardinality() {
+                        match call_cardinality(callee_count, args, ctx, self) {
+                            Cardinality::Unknown => {}
+                            known => {
+                                self.counts.insert(binder, known);
+                            }
+                        }
+                    }
                 }
+                TypedCompKind::StrBuiltin { op, args, .. } if is_sized_allocator(*op) => {
+                    if let Some(expr) = args.first().and_then(|count| card_expr(count, ctx, self)) {
+                        self.counts.insert(binder, Cardinality::Exact(expr));
+                    }
+                }
+                _ => {}
             }
-            _ => {}
-        }
+        });
     }
 
     /// The proven count of the collection a value names: a parameter is its
@@ -810,63 +857,48 @@ pub(super) fn local_counts(
 /// left-nested head chain; revisiting those binders here re-inserts the same
 /// facts, which is harmless.
 fn learn_all(comp: &TypedComp, ctx: &Ctx<'_>, env: &mut CardEnv) {
-    match comp.kind() {
+    worklist::visit(comp, |comp, pending| match comp.kind() {
         TypedCompKind::Bind(head, binder, rest) => {
             env.learn(binder.name, head, ctx);
-            learn_all(head, ctx, env);
-            learn_all(rest, ctx, env);
+            pending.push(rest);
+            pending.push(head);
         }
-        TypedCompKind::Mask(_, body) | TypedCompKind::WithReuse { body, .. } => {
-            learn_all(body, ctx, env);
-        }
+        TypedCompKind::Mask(_, body) | TypedCompKind::WithReuse { body, .. } => pending.push(body),
         TypedCompKind::If(_, yes, no) => {
-            learn_all(yes, ctx, env);
-            learn_all(no, ctx, env);
+            pending.push(no);
+            pending.push(yes);
         }
-        TypedCompKind::Case(_, arms) => {
-            for (_, body) in arms {
-                learn_all(body, ctx, env);
-            }
-        }
+        TypedCompKind::Case(_, arms) => pending.extend(arms.iter().rev().map(|(_, body)| body)),
         _ => {}
-    }
+    });
 }
 
 fn tail_cardinality(comp: &TypedComp, ctx: &Ctx<'_>, env: &mut CardEnv) -> Option<Cardinality> {
-    match comp.kind() {
-        TypedCompKind::Bind(head, binder, rest) => {
-            env.learn(binder.name, head, ctx);
-            tail_cardinality(rest, ctx, env)
-        }
-        TypedCompKind::Mask(_, body) | TypedCompKind::WithReuse { body, .. } => {
-            tail_cardinality(body, ctx, env)
-        }
-        TypedCompKind::Error(_) => None,
-        TypedCompKind::Return(value) => Some(env.count_of(value, ctx)),
-        // A sized allocator's recognizable count argument is the whole fact.
-        TypedCompKind::StrBuiltin { op, args, .. } if is_sized_allocator(*op) => Some(
-            args.first()
-                .and_then(|count| card_expr(count, ctx, env))
-                .map_or(Cardinality::Unknown, Cardinality::Exact),
-        ),
-        // Arms share one environment: binders are globally unique in typed
-        // Core, so facts learned in one arm cannot capture names in another.
-        TypedCompKind::If(_, yes, no) => join_cardinality(
-            tail_cardinality(yes, ctx, env),
-            tail_cardinality(no, ctx, env),
-        ),
-        TypedCompKind::Case(_, arms) => arms
-            .iter()
-            .map(|(_, body)| tail_cardinality(body, ctx, env))
-            .fold(None, join_cardinality),
-        TypedCompKind::Call { callee, args, .. } => Some(call_cardinality(
-            ctx.callee(*callee).cardinality()?,
-            args,
-            ctx,
-            env,
-        )),
-        _ => Some(Cardinality::Unknown),
-    }
+    tails(
+        comp,
+        env,
+        |env, name, head| env.learn(name, head, ctx),
+        |env, comp| match comp.kind() {
+            TypedCompKind::Error(_) => None,
+            TypedCompKind::Return(value) => Some(env.count_of(value, ctx)),
+            // A sized allocator's recognizable count argument is the whole fact.
+            TypedCompKind::StrBuiltin { op, args, .. } if is_sized_allocator(*op) => Some(
+                args.first()
+                    .and_then(|count| card_expr(count, ctx, env))
+                    .map_or(Cardinality::Unknown, Cardinality::Exact),
+            ),
+            // Arms share one environment: binders are globally unique in typed
+            // Core, so facts learned in one arm cannot capture names in another.
+            TypedCompKind::Call { callee, args, .. } => Some(call_cardinality(
+                ctx.callee(*callee).cardinality()?,
+                args,
+                ctx,
+                env,
+            )),
+            _ => Some(Cardinality::Unknown),
+        },
+        join_cardinality,
+    )
 }
 
 /// A callee's cardinality composed into the caller at one call site:
@@ -907,13 +939,13 @@ fn substitute(
             .and_then(|argument| card_expr(argument, ctx, env))
             .map(|expr| (expr, true)),
         CardExpr::Span(lo, hi) => {
-            let (lo, _) = substitute(lo, args, ctx, env)?;
-            let (hi, _) = substitute(hi, args, ctx, env)?;
+            let lo = lo.substitute(args, ctx, env)?;
+            let hi = hi.substitute(args, ctx, env)?;
             Some(match (lo, hi) {
-                (CardExpr::Lit(lo), CardExpr::Lit(hi)) => {
+                (CardAtom::Lit(lo), CardAtom::Lit(hi)) => {
                     (CardExpr::Lit(hi.saturating_sub(lo).max(0)), true)
                 }
-                (lo, hi) => (CardExpr::Span(Box::new(lo), Box::new(hi)), true),
+                (lo, hi) => (CardExpr::Span(lo, hi), true),
             })
         }
         CardExpr::CardOf(slot) => {
@@ -934,11 +966,15 @@ fn substitute(
 }
 
 fn card_expr(value: &TypedValue, ctx: &Ctx<'_>, env: &CardEnv) -> Option<CardExpr> {
+    card_atom(value, ctx, env).map(CardExpr::from)
+}
+
+fn card_atom(value: &TypedValue, ctx: &Ctx<'_>, env: &CardEnv) -> Option<CardAtom> {
     match &peel(value).kind {
-        TypedValueKind::Int(count) => Some(CardExpr::Lit(*count)),
+        TypedValueKind::Int(count) => Some(CardAtom::Lit(*count)),
         TypedValueKind::Var { name, .. } => match ctx.params.get(name) {
-            Some(&slot) => Some(CardExpr::Param(slot)),
-            None => env.sizes.get(name).cloned(),
+            Some(&slot) => Some(CardAtom::Param(slot)),
+            None => env.sizes.get(name).copied(),
         },
         _ => None,
     }
@@ -999,18 +1035,13 @@ fn spine_atom(
 /// a recognizer would count a spine the hidden call extends.
 fn self_calls(comp: &TypedComp, name: Sym) -> usize {
     let mut count = 0;
-    if let TypedCompKind::Call { callee, .. } = comp.kind() {
-        if *callee == name {
-            count += 1;
+    worklist::visit(comp, |comp, pending| {
+        if let TypedCompKind::Call { callee, .. } = comp.kind() {
+            if *callee == name {
+                count += 1;
+            }
         }
-    }
-    each_subcomp(comp, &mut |child| count += self_calls(child, name));
-    each_value(comp, &mut |value| {
-        let mut nested = Vec::new();
-        top_thunks_in_value(value, &mut nested);
-        for thunk in nested {
-            count += self_calls(thunk, name);
-        }
+        each_subterm(comp, &mut |child| pending.push(child));
     });
     count
 }
@@ -1060,17 +1091,28 @@ impl<'a> SpineWalk<'a> {
     }
 
     fn head_atom(&mut self, head: &TypedComp) -> Option<SpineAtom> {
+        let mut pending = Vec::new();
+        let mut head = head;
+        loop {
+            match head.kind() {
+                TypedCompKind::Bind(inner, binder, rest) => {
+                    pending.push((binder.name, rest.as_ref()));
+                    head = inner;
+                }
+                TypedCompKind::Mask(_, body) | TypedCompKind::WithReuse { body, .. } => head = body,
+                _ => {
+                    let atom = self.leaf_atom(head)?;
+                    let Some((name, rest)) = pending.pop() else {
+                        return Some(atom);
+                    };
+                    self.env.insert(name, atom);
+                    head = rest;
+                }
+            }
+        }
+    }
+    fn leaf_atom(&mut self, head: &TypedComp) -> Option<SpineAtom> {
         Some(match head.kind() {
-            // Binds nest on the left as well: the head's own inner chain
-            // teaches its binders, and the chain's tail is the head's value.
-            TypedCompKind::Bind(inner, binder, rest) => {
-                let learned = self.head_atom(inner)?;
-                self.env.insert(binder.name, learned);
-                return self.head_atom(rest);
-            }
-            TypedCompKind::Mask(_, body) | TypedCompKind::WithReuse { body, .. } => {
-                return self.head_atom(body);
-            }
             TypedCompKind::Return(value) => self.atom(value),
             TypedCompKind::Prim(CoreOp::Ge, lhs, rhs) => match (self.atom(lhs), self.atom(rhs)) {
                 (SpineAtom::Param(lo), SpineAtom::Param(hi)) => SpineAtom::Ge(lo, hi),
@@ -1155,8 +1197,8 @@ fn counting_builder(function: &TypedCoreFn, params: &BTreeMap<Sym, usize>) -> Op
         return None;
     }
     Some(Cardinality::Exact(CardExpr::Span(
-        Box::new(CardExpr::Param(lo)),
-        Box::new(CardExpr::Param(hi)),
+        CardAtom::Param(lo),
+        CardAtom::Param(hi),
     )))
 }
 
@@ -1255,38 +1297,43 @@ fn transform_paths(
     spec: &SpineSpec,
     exact: &mut bool,
 ) -> Option<()> {
-    let tail = walk.strip(comp)?;
-    match tail.kind() {
-        TypedCompKind::If(_, yes, no) => {
-            transform_paths(yes, walk, spec, exact)?;
-            transform_paths(no, walk, spec, exact)
-        }
-        TypedCompKind::Call { callee, args, .. } if *callee == walk.name => {
-            if !spine_args_ok(args, walk, spec) {
-                return None;
+    let mut pending = vec![comp];
+    while let Some(comp) = pending.pop() {
+        let tail = walk.strip(comp)?;
+        match tail.kind() {
+            TypedCompKind::If(_, yes, no) => {
+                pending.push(no);
+                pending.push(yes);
+                Some(())
             }
-            *exact = false;
-            Some(())
-        }
-        TypedCompKind::Return(value) => match &peel(value).kind {
-            TypedValueKind::Ctor { name, fields, .. }
-                if *name == spec.cons_ctor && fields.len() == 2 =>
-            {
-                let spine = fields.get(spec.tail_index)?;
-                let element = fields.get(1 - spec.tail_index)?;
-                (walk.atom(spine) == SpineAtom::Rec && walk.atom(element) != SpineAtom::Rec)
-                    .then_some(())
-            }
-            TypedValueKind::Ctor { name, fields, .. }
-                if *name == spec.empty_ctor && fields.is_empty() =>
-            {
+            TypedCompKind::Call { callee, args, .. } if *callee == walk.name => {
+                if !spine_args_ok(args, walk, spec) {
+                    return None;
+                }
                 *exact = false;
                 Some(())
             }
+            TypedCompKind::Return(value) => match &peel(value).kind {
+                TypedValueKind::Ctor { name, fields, .. }
+                    if *name == spec.cons_ctor && fields.len() == 2 =>
+                {
+                    let spine = fields.get(spec.tail_index)?;
+                    let element = fields.get(1 - spec.tail_index)?;
+                    (walk.atom(spine) == SpineAtom::Rec && walk.atom(element) != SpineAtom::Rec)
+                        .then_some(())
+                }
+                TypedValueKind::Ctor { name, fields, .. }
+                    if *name == spec.empty_ctor && fields.is_empty() =>
+                {
+                    *exact = false;
+                    Some(())
+                }
+                _ => None,
+            },
             _ => None,
-        },
-        _ => None,
+        }?;
     }
+    Some(())
 }
 
 /// A structural self-call must pass the scrutinized list's tail at the list
@@ -1328,29 +1375,24 @@ fn thunk_state(body: &TypedComp) -> CaptureState {
 }
 
 fn mutable_ops(comp: &TypedComp, strongest: &mut CaptureState) {
-    match comp.kind() {
-        TypedCompKind::Do { operation, .. } => {
-            if names::parse_var_set(operation.as_str()).is_some() {
+    worklist::visit(comp, |comp, pending| {
+        match comp.kind() {
+            TypedCompKind::Do { operation, .. } => {
+                if names::parse_var_set(operation.as_str()).is_some() {
+                    *strongest = (*strongest).max(CaptureState::WritesMutable);
+                } else if names::parse_var_get(operation.as_str()).is_some() {
+                    *strongest = (*strongest).max(CaptureState::ReadsMutable);
+                }
+            }
+            TypedCompKind::RefSet(..) | TypedCompKind::RefNew(_) => {
                 *strongest = (*strongest).max(CaptureState::WritesMutable);
-            } else if names::parse_var_get(operation.as_str()).is_some() {
+            }
+            TypedCompKind::RefGet(_) => {
                 *strongest = (*strongest).max(CaptureState::ReadsMutable);
             }
+            _ => {}
         }
-        TypedCompKind::RefSet(..) | TypedCompKind::RefNew(_) => {
-            *strongest = (*strongest).max(CaptureState::WritesMutable);
-        }
-        TypedCompKind::RefGet(_) => {
-            *strongest = (*strongest).max(CaptureState::ReadsMutable);
-        }
-        _ => {}
-    }
-    each_subcomp(comp, &mut |child| mutable_ops(child, strongest));
-    each_value(comp, &mut |value| {
-        let mut nested = Vec::new();
-        top_thunks_in_value(value, &mut nested);
-        for thunk in nested {
-            mutable_ops(thunk, strongest);
-        }
+        each_subterm(comp, &mut |child| pending.push(child));
     });
 }
 
@@ -1778,10 +1820,7 @@ pub(crate) mod tests {
         let table = summarize(&[range_fn(), nineteen]);
         assert_eq!(
             table[&sym("rng")].cardinality,
-            Cardinality::Exact(CardExpr::Span(
-                Box::new(CardExpr::Param(0)),
-                Box::new(CardExpr::Param(1)),
-            ))
+            Cardinality::Exact(CardExpr::Span(CardAtom::Param(0), CardAtom::Param(1),))
         );
         // The exclusive span folds at a fully literal call site.
         assert_eq!(

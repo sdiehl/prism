@@ -44,7 +44,7 @@ pub effect Solve(d)
 -- ```
 pub fn run_solve(
   combine : (d, d) -> d,
-  action : () -> a ! {Solve(d) | e}
+  action : () -> a ! {Solve(d) | _}
 ) : (a, UnionFind(Int, d)) =
   var forest := ufp_empty
   var next := 0
@@ -85,7 +85,7 @@ fn join_classes(
 -- ```output
 -- Some((0, root))
 -- ```
-pub fn eval_solve(combine : (d, d) -> d, action : () -> a ! {Solve(d) | e}) : a =
+pub fn eval_solve(combine : (d, d) -> d, action : () -> a ! {Solve(d) | _}) : a =
   match run_solve(combine, action) of
     (a, _forest) => a
 

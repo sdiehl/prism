@@ -29,7 +29,7 @@ fn bound_value(src: &str) -> Expr {
 
 #[test]
 fn the_literal_expands_to_an_ordinary_lens_call() {
-    let Expr::Call(head, args) = bound_value(ONE_STEP) else {
+    let Expr::Call(head, args) = &bound_value(ONE_STEP) else {
         panic!("the literal must expand to a call");
     };
     assert!(
@@ -60,7 +60,7 @@ fn the_literal_expands_to_an_ordinary_lens_call() {
 // literal reads through the nested record exactly as the written chain does.
 #[test]
 fn steps_nest_left_to_right() {
-    let Expr::Call(_, args) = bound_value(TWO_STEPS) else {
+    let Expr::Call(_, args) = &bound_value(TWO_STEPS) else {
         panic!("the literal must expand to a call");
     };
     let Expr::Lam(_, body) = &args[0].node else {
@@ -82,7 +82,7 @@ fn steps_nest_left_to_right() {
 // without threading a flag through the printer.
 #[test]
 fn the_expansion_binds_names_no_program_can_write() {
-    let Expr::Call(_, args) = bound_value(ONE_STEP) else {
+    let Expr::Call(_, args) = &bound_value(ONE_STEP) else {
         panic!("the literal must expand to a call");
     };
     let Expr::Lam(params, _) = &args[1].node else {
@@ -126,7 +126,7 @@ fn an_anchored_literal_annotates_both_whole_binders() {
     let src = include_str!(
         "../fixtures/programs/path_lit/an_anchored_literal_annotates_both_whole_binders.pr"
     );
-    let Expr::Call(_, args) = bound_value(src) else {
+    let Expr::Call(_, args) = &bound_value(src) else {
         panic!("the literal must expand to a call");
     };
     let (Expr::Lam(gp, _), Expr::Lam(stp, _)) = (&args[0].node, &args[1].node) else {

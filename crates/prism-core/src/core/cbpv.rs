@@ -1,3 +1,6 @@
+mod equality;
+mod json;
+mod teardown;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Deref;
 
@@ -8,7 +11,6 @@ use super::builtins::{Builtin, FloatOp};
 use super::effect_shape::{classify_resume, ResumeUse};
 use super::native_shape::NativeSignature;
 use super::traverse::Visit;
-use super::work::on_core_stack;
 use crate::types::Type;
 use prism_common::sym::Sym;
 use prism_syntax::ast::BinOp;
@@ -107,34 +109,13 @@ pub enum CorePat {
     Tuple(Vec<Option<Sym>>),
 }
 
-mod f64_bits {
-    use serde::{Deserialize, Deserializer, Serializer};
-
-    // Serde's `with` hook requires the value by reference.
-    #[allow(clippy::trivially_copy_pass_by_ref)]
-    pub(crate) fn serialize<S>(value: &f64, serializer: S) -> Result<S::Ok, S::Error>
-    where
-        S: Serializer,
-    {
-        serializer.serialize_u64(value.to_bits())
-    }
-
-    pub(crate) fn deserialize<'de, D>(deserializer: D) -> Result<f64, D::Error>
-    where
-        D: Deserializer<'de>,
-    {
-        u64::deserialize(deserializer).map(f64::from_bits)
-    }
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(remote = "Self")]
+#[derive(Debug)]
 pub enum Value {
     Var(Sym),
     Int(i64),
     I64(i64),
     U64(u64),
-    Float(#[serde(with = "f64_bits")] f64),
+    Float(f64),
     Bool(bool),
     Unit,
     Str(String),
@@ -157,29 +138,6 @@ pub enum Value {
 // codec above and the content hash. Core equality asks "same term?", and the
 // two places the IEEE derive answers wrongly are exactly where a fold must
 // not conflate spellings (negative zero) or refuse to recognize one (NaN).
-impl PartialEq for Value {
-    fn eq(&self, other: &Self) -> bool {
-        match (self, other) {
-            (Self::Var(a), Self::Var(b)) => a == b,
-            (Self::Int(a), Self::Int(b)) | (Self::I64(a), Self::I64(b)) => a == b,
-            (Self::U64(a), Self::U64(b)) => a == b,
-            (Self::Float(a), Self::Float(b)) => a.to_bits() == b.to_bits(),
-            (Self::Bool(a), Self::Bool(b)) => a == b,
-            (Self::Unit, Self::Unit) => true,
-            (Self::Str(a), Self::Str(b)) => a == b,
-            (Self::Thunk(a), Self::Thunk(b)) => a == b,
-            (Self::Ctor(an, aa, avs), Self::Ctor(bn, ba, bvs)) => {
-                an == bn && aa == ba && avs == bvs
-            }
-            (Self::Tuple(a), Self::Tuple(b)) | (Self::UnboxedTuple(a), Self::UnboxedTuple(b)) => {
-                a == b
-            }
-            (Self::UnboxedRecord(a), Self::UnboxedRecord(b)) => a == b,
-            _ => false,
-        }
-    }
-}
-
 impl Eq for Value {}
 
 impl Value {
@@ -316,6 +274,15 @@ impl CheckedHandler {
         self.arms.iter().zip(self.uses.iter().copied())
     }
 
+    // A structural clone preserves resume-use facts. Reclassifying at
+    // every enclosing handler would repeatedly scan the same subtree.
+    pub(super) fn clone_with_bodies(&self, f: impl FnMut(&HandleOp) -> HandleOp) -> Self {
+        Self {
+            arms: self.arms.iter().map(f).collect(),
+            uses: self.uses.clone(),
+        }
+    }
+
     /// Rebuild each clause, for Core-to-Core passes that transform bodies without
     /// changing which operations are handled. The mapping preserves operation
     /// names, so the uniqueness invariant carries over from `self`; the resume
@@ -389,8 +356,7 @@ impl IoOp {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(remote = "Self")]
+#[derive(Debug)]
 pub enum Comp {
     Return(Value),
     Bind(Box<Self>, Sym, Box<Self>),
@@ -475,48 +441,6 @@ pub enum Comp {
     RefSet(Value, Value),
 }
 
-// Serde recurses per node like every other Core descent, so the derived bodies
-// (kept as the one description of the wire shape via `remote = "Self"`) run
-// behind the shared stack-growth seam. A lowered ANF spine is a frame per link,
-// deep enough to overflow a 2 MiB thread in a debug build, and the artifact
-// cache keys on this serialization from whatever thread compiles; the seam
-// makes the encoding a function of the term alone, not of the caller's stack.
-impl Serialize for Value {
-    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
-    where
-        S: Serializer,
-    {
-        on_core_stack(|| Self::serialize(self, serializer))
-    }
-}
-
-impl<'de> Deserialize<'de> for Value {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: Deserializer<'de>,
-    {
-        on_core_stack(|| Self::deserialize(deserializer))
-    }
-}
-
-impl Serialize for Comp {
-    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
-    where
-        S: Serializer,
-    {
-        on_core_stack(|| Self::serialize(self, serializer))
-    }
-}
-
-impl<'de> Deserialize<'de> for Comp {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: Deserializer<'de>,
-    {
-        on_core_stack(|| Self::deserialize(deserializer))
-    }
-}
-
 impl Comp {
     #[must_use]
     pub const fn kind(&self) -> &'static str {
@@ -596,30 +520,8 @@ pub struct CoreFn {
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(remote = "Self")]
 pub struct Core {
     pub fns: Vec<CoreFn>,
-}
-
-// The whole program steps onto the Core stack once, so the per-node seams below
-// each function body find room and grow only when a spine actually needs it,
-// instead of every body opening a fresh segment from a shallow caller.
-impl Serialize for Core {
-    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
-    where
-        S: Serializer,
-    {
-        on_core_stack(|| Self::serialize(self, serializer))
-    }
-}
-
-impl<'de> Deserialize<'de> for Core {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: Deserializer<'de>,
-    {
-        on_core_stack(|| Self::deserialize(deserializer))
-    }
 }
 
 // Whole-program Core, tagged by its position across the effect-lowering seam so
@@ -977,10 +879,9 @@ mod tag_tests {
 mod serde_tests {
     use super::{Comp, Value};
     use prism_common::sym::Sym;
-    use std::{mem, panic, thread};
+    use serde::Deserialize;
 
     const DEEP_DEPTH: usize = 20_000;
-    const ORDINARY_TEST_STACK: usize = 2 * 1024 * 1024;
 
     // A spine of binds ending in a value nested as deep again: the two recursive
     // shapes the derives descend (computation through boxed fields, value through
@@ -1002,32 +903,16 @@ mod serde_tests {
         body
     }
 
-    // Serde descends per node like every other Core walk, so a deep term must
-    // encode and decode on a 2 MiB thread in a debug build, and decoding what
-    // was encoded must reproduce the bytes. Equality is the derived recursive
-    // walk and destruction is recursive, so the terms are compared by their
-    // encodings and forgotten rather than dropped, as the hasher's deep test does.
     #[test]
     fn serde_round_trips_deep_terms_on_an_ordinary_stack() {
-        let result = thread::Builder::new()
-            .name("deep-serde".into())
-            .stack_size(ORDINARY_TEST_STACK)
-            .spawn(|| {
-                let term = deep_term();
-                let bytes = serde_json::to_vec(&term).expect("deep term serializes");
-                let mut de = serde_json::Deserializer::from_slice(&bytes);
-                de.disable_recursion_limit();
-                let back = Comp::deserialize(&mut de).expect("deep term deserializes");
-                let again = serde_json::to_vec(&back).expect("decoded term serializes");
-                assert!(bytes == again, "round trip moved the encoding");
-                mem::forget(term);
-                mem::forget(back);
-            })
-            .expect("spawning deep serde test")
-            .join();
-        if let Err(payload) = result {
-            panic::resume_unwind(payload);
-        }
+        let term = deep_term();
+        let bytes = serde_json::to_vec(&term).expect("deep term serializes");
+        let mut de = serde_json::Deserializer::from_slice(&bytes);
+        de.disable_recursion_limit();
+        let back = Comp::deserialize(&mut de).expect("deep term deserializes");
+        let again = serde_json::to_vec(&back).expect("decoded term serializes");
+        assert!(bytes == again, "round trip moved the encoding");
+        assert_eq!(term, back);
     }
 }
 

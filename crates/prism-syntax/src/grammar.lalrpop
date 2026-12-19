@@ -534,7 +534,7 @@ CtorArgs: Vec<Ty> = { "(" <ts:Comma<TypeArg>> ")" => ts };
 // it at a parameter that wants a type.
 TypeArg: Ty = {
     Type,
-    "{" <ls:Comma<EffLabel>> <tl:("|" <"ident">)?> "}" => Ty::RowLit(Row::Cons(ls, tl)),
+    "{" <ls:Comma<EffLabel>> <tl:RowTail?> "}" => Ty::RowLit(Row::Cons(ls, tl)),
     // A type-level natural literal in a dimension position (`Vec(Int, 3)`). A
     // suffixed literal (`3i64`) is a value-level width and has no meaning as a
     // dimension, so it is rejected here; the value must fit `u64`.
@@ -818,17 +818,17 @@ RetType: (Option<Vec<EffLabel>>, Option<String>, Option<Ty>) = {
         (rt.0, rt.1, rt.2.map(|t| Ty::Forall(vs, Box::new(t)))),
     <a:Arrow> <eff:ArrowEff?> => match eff {
         None => (None, None, Some(a)),
-        Some(row) => match a {
-            Ty::Fun(ps, _, cod) => (None, None, Some(Ty::Fun(ps, row, cod))),
+        Some(row) => { let mut a=a; match &mut a {
+            Ty::Fun(_, r, _) => { *r=row; (None, None, Some(a)) },
             // A declaration effect row may be open: the tail names the row an
             // effect-forwarding runner forwards (`: T ! {A | e}`). The row stays
             // inferred (principal); the tail's soundness (a bound signature row
             // variable) is checked in the typechecker, not here.
-            other => match row {
-                Row::Cons(labels, tail) => (Some(labels), tail, Some(other)),
-                Row::Empty => (Some(vec![]), None, Some(other)),
+            _ => match row {
+                Row::Cons(labels, tail) => (Some(labels), tail, Some(a)),
+                Row::Empty => (Some(vec![]), None, Some(a)),
             },
-        },
+        }},
     },
 };
 
@@ -860,15 +860,15 @@ Type: Ty = {
     "forall" <vs:(<"ident">)+> "." <t:Type> => Ty::Forall(vs, Box::new(t)),
     <l:@L> <a:Arrow> <eff:ArrowEff?> <r:@R> =>? match eff {
         None => Ok(a),
-        Some(row) => match a {
-            Ty::Fun(ps, _, cod) => Ok(Ty::Fun(ps, row, cod)),
+        Some(row) => { let mut a=a; match &mut a {
+            Ty::Fun(_, r, _) => { *r=row; Ok(a) },
             _ => Err(lalrpop_util::ParseError::User {
                 error: (
                     Span::new(l, r),
                     "effect row `! {..}` only applies to a function type".to_string(),
                 ),
             }),
-        },
+        }},
     },
     // A usage row binds tighter than `->` and attaches to atomic types only, so
     // one written after a function type's effect row is refused with the fix
@@ -887,15 +887,20 @@ pub TypeSig: Ty = { Type };
 
 Arrow: Ty = {
     "(" ")" "->" <cod:Arrow> => Ty::Fun(vec![], Row::Empty, Box::new(cod)),
-    <dom:UType> "->" <cod:Arrow> => match dom {
-        Ty::Tuple(ts) => Ty::Fun(ts, Row::Empty, Box::new(cod)),
-        d => Ty::Fun(vec![d], Row::Empty, Box::new(cod)),
+    <dom:UType> "->" <cod:Arrow> => {
+        let mut dom=dom;
+        let params=if let Ty::Tuple(ts)=&mut dom { std::mem::take(ts) } else { vec![dom] };
+        Ty::Fun(params, Row::Empty, Box::new(cod))
     },
     UType,
 };
 
+// Preserve the spelling through formatting. Each _ is fresh, while
+// repeated _name occurrences share an inferred row in a signature.
+RowTail: String = "|" <"ident">;
+
 ArrowEff: Row = {
-    "!" "{" <ls:Comma<EffLabel>> <tl:("|" <"ident">)?> "}" => Row::Cons(ls, tl),
+    "!" "{" <ls:Comma<EffLabel>> <tl:RowTail?> "}" => Row::Cons(ls, tl),
     "!" => Row::Cons(vec![], None),
 };
 
@@ -1040,10 +1045,10 @@ IfElse: S<Expr> = {
 };
 
 OpenIfTail: IfTail = {
-    () => IfTail::End,
-    "v;" <rest:Stmts> => IfTail::Rest(rest),
+    () => IfTail::default(),
+    "v;" <rest:Stmts> => IfTail::rest(rest),
     ("v;")? "elif" <c:Expr> "then" <t:ExprOrBlock> <tail:OpenIfTail> =>
-        IfTail::Elif(c, t, Box::new(tail)),
+        tail.elif(c, t),
 };
 
 LetPat: S<Pattern> = {

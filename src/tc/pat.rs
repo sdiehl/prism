@@ -1,4 +1,7 @@
+// Pattern checks borrow a thread-local work stack.
+#![allow(clippy::future_not_send)]
 use marginalia::Span;
+use prism_common::worklist::{Descend, Stack, Stk};
 
 use super::{Env, Tc};
 use crate::error::{suggest, ErrKind, TypeError};
@@ -43,6 +46,17 @@ impl Tc<'_> {
         p: &S<Pattern>,
         ty: &Type,
     ) -> Result<Env, TypeError> {
+        Stack::new()
+            .enter(|stk| self.check_pat_step(stk, env, p, ty))
+            .finish()
+    }
+    async fn check_pat_step(
+        &mut self,
+        stk: &mut Stk,
+        env: &Env,
+        p: &S<Pattern>,
+        ty: &Type,
+    ) -> Result<Env, TypeError> {
         let span = p.span;
         match &p.node {
             Pattern::Wild => Ok(env.clone()),
@@ -52,14 +66,14 @@ impl Tc<'_> {
                 // opened from the constructor; `flush_spans` zonks the table once
                 // the declaration's solutions are in hand, so what lands is the
                 // solved field type rather than what was known at this moment.
-                self.pending.push((p.id, ty.clone()));
+                self.decl.pending.push((p.id, ty.clone()));
                 // Rendered through the same canonical printer an expression uses,
                 // rather than left to the raw `Type::show` fallback: otherwise a
                 // binder reports a signature's variable under the spelling the
                 // author wrote while every use of it reports the canonical letter.
                 // A binding site evaluates nothing, so its row is empty.
-                if self.track_tooltips {
-                    self.pending_tooltip_rows.push((p.id, EffRow::Empty));
+                if self.session.track_tooltips {
+                    self.decl.pending_tooltip_rows.push((p.id, EffRow::Empty));
                 }
                 let mut e2 = env.clone();
                 e2.insert_local(Sym::from(x), ty.clone());
@@ -91,7 +105,9 @@ impl Tc<'_> {
                 let mut env2 = env.clone();
                 for (pat, ex) in pats.iter().zip(&exs) {
                     let t = self.apply(&Type::Exist(*ex));
-                    env2 = self.check_pat(&env2, pat, &t)?;
+                    env2 = stk
+                        .descend(|stk| self.check_pat_step(stk, &env2, pat, &t))
+                        .await?;
                 }
                 Ok(env2)
             }
@@ -102,20 +118,22 @@ impl Tc<'_> {
             Pattern::Or(alts) => {
                 let mut out = None;
                 for alt in alts {
-                    let e2 = self.check_pat(env, alt, ty)?;
+                    let e2 = stk
+                        .descend(|stk| self.check_pat_step(stk, env, alt, ty))
+                        .await?;
                     out.get_or_insert(e2);
                 }
                 Ok(out.unwrap_or_else(|| env.clone()))
             }
             Pattern::Record(ctor_name, field_pats, spread) => {
-                let info = self.ctors.get(ctor_name).cloned().ok_or_else(|| {
+                let info = self.session.ctors.get(ctor_name).cloned().ok_or_else(|| {
                     ErrKind::UnknownRecordConstructor {
                         ctor_name: ctor_name.clone(),
                     }
                     .at(span)
                     .maybe_help(suggest::suggestion(
                         ctor_name,
-                        self.ctors.keys().map(|k| names::bare_name(k)),
+                        self.session.ctors.keys().map(|k| names::bare_name(k)),
                     ))
                 })?;
                 // Without `..`, a record pattern must bind every field: the `..`
@@ -161,7 +179,9 @@ impl Tc<'_> {
                         })?;
                     let ft = info.args[fi].instantiate(&tsubs, &rsubs);
                     let ft = self.apply(&ft);
-                    env2 = self.check_pat(&env2, fpat, &ft)?;
+                    env2 = stk
+                        .descend(|stk| self.check_pat_step(stk, &env2, fpat, &ft))
+                        .await?;
                 }
                 Ok(env2)
             }
@@ -184,18 +204,19 @@ impl Tc<'_> {
                 }
                 if let [sub] = subs.as_slice() {
                     let elem = self.apply(&Type::Exist(elem_ex));
-                    self.check_pat(env, sub, &elem)
+                    stk.descend(|stk| self.check_pat_step(stk, env, sub, &elem))
+                        .await
                 } else {
                     Ok(env.clone())
                 }
             }
             Pattern::Ctor(name, subs) => {
-                let info = self.ctors.get(name).cloned().ok_or_else(|| {
+                let info = self.session.ctors.get(name).cloned().ok_or_else(|| {
                     ErrKind::UnknownConstructor { name: name.clone() }
                         .at(span)
                         .maybe_help(suggest::suggestion(
                             name,
-                            self.ctors.keys().map(|k| names::bare_name(k)),
+                            self.session.ctors.keys().map(|k| names::bare_name(k)),
                         ))
                 })?;
                 let (result, tsubs, rsubs) = self.open_ctor(&info);
@@ -212,7 +233,9 @@ impl Tc<'_> {
                 for (sub, arg) in subs.iter().zip(&info.args) {
                     let at = arg.instantiate(&tsubs, &rsubs);
                     let at = self.apply(&at);
-                    env2 = self.check_pat(&env2, sub, &at)?;
+                    env2 = stk
+                        .descend(|stk| self.check_pat_step(stk, &env2, sub, &at))
+                        .await?;
                 }
                 Ok(env2)
             }
@@ -235,6 +258,7 @@ impl Tc<'_> {
         ty: &Type,
     ) -> Result<(String, Type, usize, usize), TypeError> {
         let constructors: Vec<_> = self
+            .session
             .ctors
             .iter()
             .filter(|(_, info)| info.type_name.as_str() == type_name)
@@ -276,6 +300,7 @@ impl Tc<'_> {
         ty: &Type,
     ) -> Result<(String, Type, usize, usize), TypeError> {
         let mut constructors: Vec<_> = self
+            .session
             .ctors
             .iter()
             .filter(|(_, info)| info.type_name.as_str() == type_name)

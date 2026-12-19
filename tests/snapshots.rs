@@ -17,26 +17,6 @@ mod scratch;
 #[path = "support/seam.rs"]
 mod seam;
 
-// Whole-corpus gates repeatedly invoke the in-process compiler. In release
-// the corpus runs on the ordinary libtest worker stack now that traversals
-// are iterative, so a recursion regression deep enough to need more stack
-// fails here first. Debug frames are several times release size and overflow
-// that budget at legal depths, so debug gates get the public compiler's
-// 8 MiB main-thread budget instead.
-fn on_compiler_stack(name: &'static str, gate: fn()) {
-    let mut builder = std::thread::Builder::new().name(name.into());
-    if cfg!(debug_assertions) {
-        builder = builder.stack_size(8 * 1024 * 1024);
-    }
-    let result = builder
-        .spawn(gate)
-        .unwrap_or_else(|error| panic!("spawning {name}: {error}"))
-        .join();
-    if let Err(payload) = result {
-        std::panic::resume_unwind(payload);
-    }
-}
-
 #[test]
 fn lu_llvm() {
     let src = prism::with_prelude(include_str!("../examples/lu.pr"));
@@ -632,14 +612,9 @@ fn interp_output(path: &Path) -> String {
 
 #[test]
 fn interpreter() {
-    // A whole-corpus in-process gate, so run it on the compiler stack: debug
-    // builds can exceed libtest's smaller worker stack on the deepest corpus
-    // programs (stream fusion) even though the production 8 MiB binary runs them.
-    on_compiler_stack("interpreter", || {
-        insta::glob!("cases/run/*.pr", |path| insta::assert_snapshot!(
-            interp_output(path)
-        ));
-    });
+    insta::glob!("cases/run/*.pr", |path| insta::assert_snapshot!(
+        interp_output(path)
+    ));
 }
 
 // Terminal-printer coverage. `print` dispatches by type into three native
@@ -653,10 +628,6 @@ fn interpreter() {
 // hiding it behind `print(show(x))` (the original blind spot).
 #[test]
 fn print_kind_coverage() {
-    on_compiler_stack("print-kind-coverage", print_kind_coverage_on_compiler_stack);
-}
-
-fn print_kind_coverage_on_compiler_stack() {
     let root = env!("CARGO_MANIFEST_DIR");
     let mut seen = std::collections::BTreeSet::new();
     for dir in ["tests/cases/run", "examples"] {
@@ -952,13 +923,6 @@ fn first_class_callback_lowers() {
 
 #[test]
 fn optimization_coverage() {
-    on_compiler_stack(
-        "optimization-coverage",
-        optimization_coverage_on_compiler_stack,
-    );
-}
-
-fn optimization_coverage_on_compiler_stack() {
     let mut seen = std::collections::BTreeSet::new();
     for path in corpus_files() {
         let src = fs::read_to_string(&path).unwrap();

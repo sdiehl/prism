@@ -3,6 +3,7 @@ use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use crate::stack_gate;
 use crate::store::disk::Store;
 use crate::store::CodecError;
 use crate::syntax::ast::Program;
@@ -1233,4 +1234,30 @@ total fn f(n: Int): Int
         ranking_for(harmless, "f"),
         RankStatus::Obligations { .. }
     ));
+}
+
+// A contract term nested far past what a small native stack holds is checked,
+// canonicalized, digested, printed, copied and freed without recursion.
+#[test]
+fn deep_terms_walk_on_the_heap() {
+    stack_gate::run(|| {
+        let mut goal = LogicExpr::boolean(true);
+        for _ in 0..stack_gate::DEPTH {
+            goal = LogicExpr::not(goal);
+        }
+        let ob = Obligation {
+            vars: vec![],
+            funcs: vec![],
+            assumptions: vec![],
+            goal,
+        };
+        assert!(wf::check(&ob).is_ok());
+        let canonical = normalize::normalize(&ob);
+        assert_eq!(
+            normalize::structural_digest(&ob),
+            normalize::structural_digest(&canonical)
+        );
+        let text = smtlib::encode(&ob);
+        assert!(text.matches("(not ").count() >= stack_gate::DEPTH);
+    });
 }

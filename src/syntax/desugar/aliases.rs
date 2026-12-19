@@ -1,3 +1,6 @@
+// These continuations borrow the current worker's heap stack and never migrate.
+#![allow(clippy::future_not_send)]
+
 //! Row alias expansion.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -7,6 +10,7 @@ use marginalia::Span;
 use crate::error::{suggest, ErrKind, TypeError};
 use crate::names;
 use crate::syntax::ast::{Decl, EffLabel, Program, Row, Ty};
+use prism_common::worklist::{Descend, Stack, Stk};
 
 type AliasMap = BTreeMap<String, Vec<EffLabel>>;
 
@@ -21,7 +25,10 @@ pub(super) fn expand_aliases(prog: &mut Program) -> Result<(), TypeError> {
     known.extend([names::IO_EFFECT.into(), names::EXN_EFFECT.into()]);
     let mut map = AliasMap::new();
     for a in &prog.aliases {
-        resolve_alias(&a.name, prog, &known, &mut map, &mut Vec::new())?;
+        let mut path = Vec::new();
+        Stack::new()
+            .enter(|stk| resolve_alias(stk, &a.name, prog, &known, &mut map, &mut path))
+            .finish()?;
     }
     for d in &mut prog.fns {
         expand_decl(d, &map);
@@ -63,7 +70,8 @@ pub(super) fn expand_aliases(prog: &mut Program) -> Result<(), TypeError> {
     Ok(())
 }
 
-fn resolve_alias(
+async fn resolve_alias(
+    stk: &mut Stk,
     name: &str,
     prog: &Program,
     known: &BTreeSet<String>,
@@ -89,7 +97,8 @@ fn resolve_alias(
     let mut out: Vec<EffLabel> = Vec::new();
     for l in &a.labels {
         let exp = if l.args.is_empty() && prog.aliases.iter().any(|b| b.name == l.name) {
-            resolve_alias(&l.name, prog, known, map, path)?
+            stk.descend(|stk| resolve_alias(stk, &l.name, prog, known, map, path))
+                .await?
         } else if known.contains(&l.name) {
             vec![l.clone()]
         } else {
@@ -136,11 +145,17 @@ fn expand_ty(t: &mut Ty, map: &AliasMap) {
     // appears (a function's effect row, or a `{ MyAlias, .. }` `Row`-kinded
     // argument). Everything structural then recurses through the spine, so no
     // type position (including a label's own type arguments) is missed.
-    match t {
-        Ty::Fun(_, Row::Cons(ls, _), _) | Ty::RowLit(Row::Cons(ls, _)) => expand_labels(ls, map),
-        _ => {}
+    let mut root = Some(t);
+    let mut pending = Vec::new();
+    while let Some(t) = root.take().or_else(|| pending.pop()) {
+        match t {
+            Ty::Fun(_, Row::Cons(ls, _), _) | Ty::RowLit(Row::Cons(ls, _)) => {
+                expand_labels(ls, map);
+            }
+            _ => {}
+        }
+        t.each_child_mut(&mut |c| pending.push(c));
     }
-    t.each_child_mut(&mut |c| expand_ty(c, map));
 }
 
 fn expand_decl(d: &mut Decl, map: &AliasMap) {

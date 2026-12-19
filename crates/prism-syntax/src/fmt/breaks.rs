@@ -51,16 +51,18 @@ const fn is_nested_control(e: &Expr) -> bool {
 
 // Does `e` itself, or anything nested within it, open a handler or `try`/`catch`?
 fn contains_control(e: &Expr) -> bool {
-    if is_nested_control(e) {
-        return true;
-    }
-    let mut found = false;
-    e.each_child(&mut |child| {
-        if !found {
-            found = contains_control(&child.node);
+    contains(e, is_nested_control)
+}
+
+fn contains(e: &Expr, predicate: fn(&Expr) -> bool) -> bool {
+    let mut pending = vec![e];
+    while let Some(node) = pending.pop() {
+        if predicate(node) {
+            return true;
         }
-    });
-    found
+        node.each_child(&mut |child| pending.push(&child.node));
+    }
+    false
 }
 
 const fn is_record_lit(e: &Expr) -> bool {
@@ -71,16 +73,7 @@ const fn is_record_lit(e: &Expr) -> bool {
 }
 
 fn contains_record_lit(e: &Expr) -> bool {
-    if is_record_lit(e) {
-        return true;
-    }
-    let mut found = false;
-    e.each_child(&mut |child| {
-        if !found {
-            found = contains_record_lit(&child.node);
-        }
-    });
-    found
+    contains(e, is_record_lit)
 }
 
 const fn path_step_traverses(s: &PathStep) -> bool {

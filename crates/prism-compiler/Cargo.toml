@@ -29,10 +29,10 @@ prism-native = { path = "../prism-native", optional = true }
 prism-store = { path = "../prism-store" }
 prism-syntax = { path = "../prism-syntax" }
 serde = { version = "1", features = ["derive"] }
-serde_json = { version = "1", features = ["unbounded_depth"] }
-stacker = "0.1"
+serde_json = { version = "1", features = ["unbounded_depth", "raw_value"] }
 tempfile = { version = "3", optional = true }
 thiserror = "2.0"
+typed-arena = "2"
 
 # Unix advisory file locking (`flock`) for the on-disk store index. Only pulled
 # for unix targets; the wasm build has no filesystem and uses a no-op fallback.

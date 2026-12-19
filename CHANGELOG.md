@@ -1,18 +1,35 @@
 # Changelog
 
+## 0.31.0 - Holly
+
+- Function bodies can no longer narrow named effect rows in their signatures.
+- Use `_` for a fresh inferred effect row or repeat `_e` to share one.
+- The bootstrap checker compares type schemes directly, including nested effect rows.
+- Fixed native handling of streams, exceptions and guards under mutable state handlers.
+- `scripts/bisect-passes.py` finds the first pass that changes native output.
+- Tests compare 370 programs across optimization levels and effect lowering strategies.
+- Cyclic default arguments now report E6091 during compilation.
+- Checking, elaboration and Core rewrites use heap frames instead of growing the stack.
+- Deep type layout, Core encoding and decoding use bounded stack space.
+- Formatting and pattern checking handle deeply nested inputs.
+- Typed Core can round-trip through versioned JSON with independent verification.
+- The compiler no longer depends on `stacker`. Every recursive call cycle has a depth bound or a heap work stack.
+- All 370 parity programs kept their Core hashes, lowered Core and LLVM output from v0.30.0.
+- Updated `rstest` to 0.29.1, `sha2` to 0.11.3 and `logos` to 0.16.2.
+
 ## 0.30.0 - Juniper
 
 - Index and update typed buffers with `b[i]` and dense `Data.Matrix` values with `m[i, j]`.
 - Nested `srange` loops run in bounded stack space and keep private variables in registers.
-- The native LU update loop allocates no cells per iteration. LLVM instructions per update fell from 1,913 to 265 on Apple M5.
+- The native LU update loop allocates no cells and runs 265 LLVM instructions, down from 1,913.
 - The playground has an LU decomposition example with partial pivoting.
-- The bootstrap checker compares resolved references and class evidence across 95 declarations in seven modules.
-- Writes in `for` loops and loops with `throw` avoid copying owned buffers. On Apple M5, 300,000 writes took 17 ms at both 100 and 10,000 elements.
+- `prism bootstrap check` compares resolved references and class evidence in seven modules.
+- Writes in `for` loops and loops with `throw` no longer copy owned buffers.
 - Reading a mutable local while catching an error no longer runs a pending `finally` twice.
 - Fixed incorrect optimization of shadowed bindings and effect inference for recursive callbacks.
 - Split `prism-compiler` from `prism-cli` so library users avoid command-line dependencies.
-- All 365 existing parity programs kept their output and exit status. Native cell allocations fell on 22 and rose on none. Core and store identities changed with the prelude, recursive effect inference and loop lowering.
-- Refreshed the LU and pipeline LLVM snapshots, allocation diagnostics, prelude checks, exports, shape digests, resolved syntax, book examples and Lean fixtures.
+- All 365 parity programs kept their output. Native cell allocations fell on 22 and rose on none.
+- Core hashes and store bytes changed with the prelude, effect inference and loop lowering.
 
 ## 0.29.0 - Mulberry
 

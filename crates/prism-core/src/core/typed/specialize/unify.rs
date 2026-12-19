@@ -1,5 +1,7 @@
 //! First-order type/effect-row unification used by dictionary planning.
 
+use crate::core::typed::{run_native, Depth};
+
 use super::planning::{AlphaVariable, PlanParameter, QuantifierKind};
 use super::{
     BTreeMap, BTreeSet, CoreInstantiation, CoreQuantifier, CoreType, EffRow, Label, Sym, Type,
@@ -80,14 +82,32 @@ impl Unifier {
     }
 
     pub(super) fn unify_core(&mut self, left: &CoreType, right: &CoreType) -> bool {
-        match (left, right) {
+        match (&left, &right) {
             (CoreType::Source(left), CoreType::Source(right)) => self.unify_type(left, right),
             _ => left == right,
         }
     }
 
-    #[allow(clippy::too_many_lines)]
     fn unify_type(&mut self, left: &Type, right: &Type) -> bool {
+        run_native(self.unify_type_step(&mut Depth::native(), left, right))
+    }
+
+    async fn unify_types(&mut self, depth: &mut Depth<'_>, left: &[Type], right: &[Type]) -> bool {
+        if left.len() != right.len() {
+            return false;
+        }
+        for (left, right) in left.iter().zip(right) {
+            if !depth
+                .descend(async |depth| self.unify_type_step(depth, left, right).await)
+                .await
+            {
+                return false;
+            }
+        }
+        true
+    }
+
+    async fn unify_type_step(&mut self, depth: &mut Depth<'_>, left: &Type, right: &Type) -> bool {
         let left = self.resolve_type(left);
         let right = self.resolve_type(right);
         if left == right {
@@ -105,40 +125,61 @@ impl Unifier {
             }
             return false;
         }
-        match (left, right) {
+        match (&left, &right) {
             (Type::Fun(lp, le, lr), Type::Fun(rp, re, rr)) => {
-                lp.len() == rp.len()
-                    && lp.iter().zip(&rp).all(|(l, r)| self.unify_type(l, r))
-                    && self.unify_row(&le, &re)
-                    && self.unify_type(&lr, &rr)
+                self.unify_types(depth, lp, rp).await
+                    && depth
+                        .descend(async |depth| self.unify_row_step(depth, le, re).await)
+                        .await
+                    && depth
+                        .descend(async |depth| self.unify_type_step(depth, lr, rr).await)
+                        .await
             }
             (Type::Con(ln, la), Type::Con(rn, ra)) => {
-                ln == rn
-                    && la.len() == ra.len()
-                    && la.iter().zip(&ra).all(|(l, r)| self.unify_type(l, r))
+                ln == rn && self.unify_types(depth, la, ra).await
             }
             (Type::App(lh, la), Type::App(rh, ra)) => {
-                self.unify_type(&lh, &rh) && self.unify_type(&la, &ra)
+                depth
+                    .descend(async |depth| self.unify_type_step(depth, lh, rh).await)
+                    .await
+                    && depth
+                        .descend(async |depth| self.unify_type_step(depth, la, ra).await)
+                        .await
             }
             (Type::Tuple(left), Type::Tuple(right))
             | (Type::UnboxedTuple(left), Type::UnboxedTuple(right)) => {
-                left.len() == right.len()
-                    && left
-                        .iter()
-                        .zip(&right)
-                        .all(|(left, right)| self.unify_type(left, right))
+                self.unify_types(depth, left, right).await
             }
             (Type::UnboxedRecord(left), Type::UnboxedRecord(right)) => {
-                left.len() == right.len()
-                    && left
-                        .iter()
-                        .zip(&right)
-                        .all(|((ln, lt), (rn, rt))| ln == rn && self.unify_type(lt, rt))
+                if left.len() != right.len() {
+                    return false;
+                }
+                for ((ln, lt), (rn, rt)) in left.iter().zip(right) {
+                    if ln != rn
+                        || !depth
+                            .descend(async |depth| self.unify_type_step(depth, lt, rt).await)
+                            .await
+                    {
+                        return false;
+                    }
+                }
+                true
             }
-            (Type::OrNull(left), Type::OrNull(right)) => self.unify_type(&left, &right),
-            (Type::Row(left), Type::Row(right)) => self.unify_row(&left, &right),
+            (Type::OrNull(left), Type::OrNull(right)) => {
+                depth
+                    .descend(async |depth| self.unify_type_step(depth, left, right).await)
+                    .await
+            }
+            (Type::Row(left), Type::Row(right)) => {
+                depth
+                    .descend(async |depth| self.unify_row_step(depth, left, right).await)
+                    .await
+            }
             (Type::Coeffect(left, lc), Type::Coeffect(right, rc)) => {
-                lc == rc && self.unify_type(&left, &right)
+                lc == rc
+                    && depth
+                        .descend(async |depth| self.unify_type_step(depth, left, right).await)
+                        .await
             }
             (left, right) => left == right,
         }
@@ -161,7 +202,12 @@ impl Unifier {
         true
     }
 
-    fn unify_row(&mut self, left: &EffRow, right: &EffRow) -> bool {
+    async fn unify_row_step(
+        &mut self,
+        depth: &mut Depth<'_>,
+        left: &EffRow,
+        right: &EffRow,
+    ) -> bool {
         let left = self.resolve_row(left);
         let right = self.resolve_row(right);
         if left == right {
@@ -179,16 +225,13 @@ impl Unifier {
             }
             return false;
         }
-        match (left, right) {
+        match (&left, &right) {
             (EffRow::Extend(ll, lr), EffRow::Extend(rl, rr)) => {
                 ll.name == rl.name
-                    && ll.args.len() == rl.args.len()
-                    && ll
-                        .args
-                        .iter()
-                        .zip(&rl.args)
-                        .all(|(left, right)| self.unify_type(left, right))
-                    && self.unify_row(&lr, &rr)
+                    && self.unify_types(depth, &ll.args, &rl.args).await
+                    && depth
+                        .descend(async |depth| self.unify_row_step(depth, lr, rr).await)
+                        .await
             }
             (left, right) => left == right,
         }
@@ -212,58 +255,88 @@ impl Unifier {
     }
 
     fn resolve_type(&mut self, ty: &Type) -> Type {
+        run_native(self.resolve_type_step(&mut Depth::native(), ty))
+    }
+
+    async fn resolve_type_child(&mut self, depth: &mut Depth<'_>, ty: &Type) -> Type {
+        depth
+            .descend(async |depth| self.resolve_type_step(depth, ty).await)
+            .await
+    }
+
+    async fn resolve_types(&mut self, depth: &mut Depth<'_>, types: &[Type]) -> Vec<Type> {
+        let mut resolved = Vec::with_capacity(types.len());
+        for ty in types {
+            resolved.push(self.resolve_type_child(depth, ty).await);
+        }
+        resolved
+    }
+
+    async fn resolve_type_step(&mut self, depth: &mut Depth<'_>, ty: &Type) -> Type {
         match ty {
             Type::Var(name) => {
                 if let Some(value) = self.types.get(name).cloned() {
-                    let value = self.resolve_type(&value);
+                    let value = self.resolve_type_child(depth, &value).await;
                     self.types.insert(*name, value.clone());
                     value
                 } else {
                     ty.clone()
                 }
             }
-            Type::Forall(name, body) => Type::Forall(*name, Box::new(self.resolve_type(body))),
+            Type::Forall(name, body) => {
+                Type::Forall(*name, Box::new(self.resolve_type_child(depth, body).await))
+            }
             Type::RowForall(name, body) => {
-                Type::RowForall(*name, Box::new(self.resolve_type(body)))
+                Type::RowForall(*name, Box::new(self.resolve_type_child(depth, body).await))
             }
             Type::Fun(params, effects, result) => Type::Fun(
-                params.iter().map(|ty| self.resolve_type(ty)).collect(),
-                self.resolve_row(effects),
-                Box::new(self.resolve_type(result)),
+                self.resolve_types(depth, params).await,
+                self.resolve_row_child(depth, effects).await,
+                Box::new(self.resolve_type_child(depth, result).await),
             ),
-            Type::Con(name, args) => {
-                Type::Con(*name, args.iter().map(|ty| self.resolve_type(ty)).collect())
-            }
+            Type::Con(name, args) => Type::Con(*name, self.resolve_types(depth, args).await),
             Type::App(head, argument) => Type::App(
-                Box::new(self.resolve_type(head)),
-                Box::new(self.resolve_type(argument)),
+                Box::new(self.resolve_type_child(depth, head).await),
+                Box::new(self.resolve_type_child(depth, argument).await),
             ),
-            Type::Tuple(fields) => {
-                Type::Tuple(fields.iter().map(|ty| self.resolve_type(ty)).collect())
-            }
+            Type::Tuple(fields) => Type::Tuple(self.resolve_types(depth, fields).await),
             Type::UnboxedTuple(fields) => {
-                Type::UnboxedTuple(fields.iter().map(|ty| self.resolve_type(ty)).collect())
+                Type::UnboxedTuple(self.resolve_types(depth, fields).await)
             }
-            Type::UnboxedRecord(fields) => Type::UnboxedRecord(
-                fields
-                    .iter()
-                    .map(|(name, ty)| (*name, self.resolve_type(ty)))
-                    .collect(),
+            Type::UnboxedRecord(fields) => {
+                let mut resolved = Vec::with_capacity(fields.len());
+                for (name, ty) in fields {
+                    resolved.push((*name, self.resolve_type_child(depth, ty).await));
+                }
+                Type::UnboxedRecord(resolved)
+            }
+            Type::OrNull(inner) => {
+                Type::OrNull(Box::new(self.resolve_type_child(depth, inner).await))
+            }
+            Type::Row(row) => Type::Row(self.resolve_row_child(depth, row).await),
+            Type::Coeffect(inner, row) => Type::Coeffect(
+                Box::new(self.resolve_type_child(depth, inner).await),
+                row.clone(),
             ),
-            Type::OrNull(inner) => Type::OrNull(Box::new(self.resolve_type(inner))),
-            Type::Row(row) => Type::Row(self.resolve_row(row)),
-            Type::Coeffect(inner, row) => {
-                Type::Coeffect(Box::new(self.resolve_type(inner)), row.clone())
-            }
             other => other.clone(),
         }
     }
 
     fn resolve_row(&mut self, row: &EffRow) -> EffRow {
+        run_native(self.resolve_row_step(&mut Depth::native(), row))
+    }
+
+    async fn resolve_row_child(&mut self, depth: &mut Depth<'_>, row: &EffRow) -> EffRow {
+        depth
+            .descend(async |depth| self.resolve_row_step(depth, row).await)
+            .await
+    }
+
+    async fn resolve_row_step(&mut self, depth: &mut Depth<'_>, row: &EffRow) -> EffRow {
         match row {
             EffRow::Var(name) => {
                 if let Some(value) = self.rows.get(name).cloned() {
-                    let value = self.resolve_row(&value);
+                    let value = self.resolve_row_child(depth, &value).await;
                     self.rows.insert(*name, value.clone());
                     value
                 } else {
@@ -273,9 +346,9 @@ impl Unifier {
             EffRow::Extend(label, rest) => EffRow::Extend(
                 Label {
                     name: label.name,
-                    args: label.args.iter().map(|ty| self.resolve_type(ty)).collect(),
+                    args: self.resolve_types(depth, &label.args).await,
                 },
-                Box::new(self.resolve_row(rest)),
+                Box::new(self.resolve_row_child(depth, rest).await),
             ),
             other => other.clone(),
         }

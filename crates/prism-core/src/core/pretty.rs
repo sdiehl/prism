@@ -1,3 +1,5 @@
+use self::Fragment::{Args, Block, Term, Text, Value as Data};
+use prism_common::worklist;
 use std::fmt::Write;
 
 use super::cbpv::{Comp, Core, CoreOp, CorePat, IoOp, Value};
@@ -36,277 +38,335 @@ pub fn pp_core_pretty(core: &Core) -> String {
     out
 }
 
-fn pp_block(c: &Comp, depth: usize) -> String {
-    pp_seq(c, depth, None)
+enum Fragment<'a> {
+    Text(String),
+    Value(&'a Value),
+    Term(&'a Comp),
+    Args(&'a [Value]),
+    Block(&'a Comp, usize, Option<&'a str>),
 }
 
-// Render a computation as a stack of statement lines at `depth`. A bind flattens
-// into its producer's statements followed by its body's, so an ANF chain reads
-// top to bottom. `binder` is the name the whole sequence's result binds to (the
-// last producer statement carries it), or `None` in tail position. Control-flow
-// constructs and thunked lambda bodies recurse into nested blocks even when they
-// are a bound producer, closing with their `to <binder>` on its own line.
-fn pp_seq(c: &Comp, depth: usize, binder: Option<&str>) -> String {
-    let pad = STEP.repeat(depth);
-    // Close a multi-line construct with its result binder, aligned under the
-    // opening keyword. `None` (tail position) adds nothing.
-    let with_binder = |s: String| match binder {
-        Some(x) => format!("{s}\n{pad}to {x}"),
-        None => s,
+fn pp_block(c: &Comp, depth: usize) -> String {
+    render(Fragment::Block(c, depth, None))
+}
+
+#[must_use]
+pub fn pp_value(v: &Value) -> String {
+    render(Fragment::Value(v))
+}
+
+#[must_use]
+pub fn pp_comp(c: &Comp) -> String {
+    render(Fragment::Term(c))
+}
+
+// Schedule fragments in print order, reversing only the newly appended
+// suffix. No intermediate string contains an already formatted subtree.
+fn render(root: Fragment<'_>) -> String {
+    let mut out = String::new();
+    worklist::visit(root, |next, pending| {
+        let start = pending.len();
+        match next {
+            Fragment::Text(s) => out.push_str(&s),
+            Fragment::Value(v) => value(v, &mut out, pending),
+            Fragment::Term(c) => term(c, &mut out, pending),
+            Fragment::Block(c, depth, binder) => block(c, depth, binder, &mut out, pending),
+            Fragment::Args(args) => {
+                out.push('(');
+                for (index, arg) in args.iter().enumerate() {
+                    if index != 0 {
+                        pending.push(Fragment::Text(", ".into()));
+                    }
+                    pending.push(Fragment::Value(arg));
+                }
+                pending.push(Fragment::Text(")".into()));
+            }
+        }
+        pending[start..].reverse();
+    });
+    out
+}
+
+fn value<'a>(v: &'a Value, out: &mut String, pending: &mut Vec<Fragment<'a>>) {
+    match v {
+        Value::Var(x) => write!(out, "{x}").unwrap(),
+        Value::Int(n) => write!(out, "{n}").unwrap(),
+        Value::I64(n) => write!(out, "{n}i64").unwrap(),
+        Value::U64(n) => write!(out, "{n}u64").unwrap(),
+        Value::Float(f) => write!(out, "{f}").unwrap(),
+        Value::Bool(b) => write!(out, "{b}").unwrap(),
+        Value::Unit => out.push_str("()"),
+        Value::Str(s) => write!(out, "{s:?}").unwrap(),
+        Value::Thunk(body) => {
+            out.push_str("thunk { ");
+            pending.extend([Term(body), Text(" }".into())]);
+        }
+        Value::Ctor(name, _, fields) => {
+            out.push_str(name.as_str());
+            if !fields.is_empty() {
+                pending.push(Args(fields));
+            }
+        }
+        Value::Tuple(fields) => pending.push(Args(fields)),
+        Value::UnboxedTuple(fields) => {
+            out.push('#');
+            pending.push(Args(fields));
+        }
+        Value::UnboxedRecord(fields) => {
+            out.push_str("#{");
+            for (i, (name, v)) in fields.iter().enumerate() {
+                let sep = if i == 0 { "" } else { ", " };
+                pending.extend([Text(format!("{sep}{name} = ")), Data(v)]);
+            }
+            pending.push(Text("}".into()));
+        }
+    }
+}
+
+fn term<'a>(c: &'a Comp, out: &mut String, pending: &mut Vec<Fragment<'a>>) {
+    let unary = |out: &mut String, pending: &mut Vec<Fragment<'a>>, name: &str, v: &'a Value| {
+        write!(out, "{name} ").unwrap();
+        pending.push(Data(v));
     };
     match c {
-        Comp::Bind(m, x, n) => {
-            let bx = (x.as_str() != "_").then_some(x.as_str());
-            format!("{}\n{}", pp_seq(m, depth, bx), pp_seq(n, depth, binder))
+        Comp::Return(v) => unary(out, pending, kw::RETURN, v),
+        Comp::Bind(m, x, n) => pending.extend([Term(m), Text(format!(" to {x}; ")), Term(n)]),
+        Comp::Force(v) => unary(out, pending, "force", v),
+        Comp::Lam(ps, b) => {
+            write!(out, "\\{}. ", params(ps)).unwrap();
+            pending.push(Term(b));
         }
-        Comp::If(v, t, e) => with_binder(format!(
-            "{pad}{} {} {}\n{}\n{pad}{}\n{}",
-            kw::IF,
-            pp_value(v),
-            kw::THEN,
-            pp_block(t, depth + 1),
-            kw::ELSE,
-            pp_block(e, depth + 1)
-        )),
-        Comp::Case(v, arms) => {
-            let mut s = format!("{pad}case {} of", pp_value(v));
-            for (p, b) in arms {
-                write!(
-                    s,
-                    "\n{}{} =>\n{}",
-                    STEP.repeat(depth + 1),
-                    pp_pat(p),
-                    pp_block(b, depth + 2)
-                )
-                .unwrap();
-            }
-            with_binder(s)
-        }
-        Comp::Handle {
-            body,
-            return_var,
-            return_body,
-            finally_body,
-            ops,
-        } => {
-            let mut s = format!(
-                "{pad}{}\n{}\n{pad}{}",
-                kw::HANDLE,
-                pp_block(body, depth + 1),
-                kw::WITH
-            );
-            for op in ops {
-                let mut ps = op.params.clone();
-                ps.push(op.resume);
-                write!(
-                    s,
-                    "\n{}{}({}) =>\n{}",
-                    STEP.repeat(depth + 1),
-                    op.name,
-                    join_syms(&ps),
-                    pp_block(&op.body, depth + 2)
-                )
-                .unwrap();
-            }
-            if let (Some(rv), Some(rb)) = (return_var, return_body) {
-                write!(
-                    s,
-                    "\n{}{} {rv} =>\n{}",
-                    STEP.repeat(depth + 1),
-                    kw::RETURN,
-                    pp_block(rb, depth + 2)
-                )
-                .unwrap();
-            }
-            if let Some(fb) = finally_body {
-                write!(
-                    s,
-                    "\n{}{} =>\n{}",
-                    STEP.repeat(depth + 1),
-                    kw::FINALLY,
-                    pp_block(fb, depth + 2)
-                )
-                .unwrap();
-            }
-            with_binder(s)
-        }
-        Comp::Mask(ops, b) => with_binder(format!(
-            "{pad}{}<{}>\n{}",
-            kw::MASK,
-            join_syms(ops),
-            pp_block(b, depth + 1)
-        )),
-        // A thunked lambda (the shape effect lowering emits everywhere) breaks
-        // its body into a block, so the statements inside read top to bottom
-        // instead of being crushed onto one `;`-joined line. A single-statement
-        // body stays inline.
-        Comp::Return(Value::Thunk(t)) if matches!(t.as_ref(), Comp::Lam(..)) => {
-            let Comp::Lam(ps, b) = t.as_ref() else {
-                unreachable!()
-            };
-            let inner = pp_block(b, depth + 1);
-            if inner.contains('\n') {
-                let params = ps.iter().map(|s| s.as_str()).collect::<Vec<_>>().join(" ");
-                let close =
-                    binder.map_or_else(|| format!("{pad}}}"), |x| format!("{pad}}} to {x}"));
-                format!("{pad}thunk {{ \\{params}.\n{inner}\n{close}")
-            } else {
-                let s = pp_comp(c);
-                binder.map_or_else(|| format!("{pad}{s}"), |x| format!("{pad}{s} to {x}"))
-            }
-        }
-        // Flatten the scoped reuse like a bind: the token statement, then the
-        // body's sequence carrying the same result binder.
-        Comp::WithReuse { token, freed, body } => format!(
-            "{pad}reuse_token {} to {token}\n{}",
-            pp_value(freed),
-            pp_seq(body, depth, binder)
-        ),
-        other => {
-            let s = pp_comp(other);
-            binder.map_or_else(|| format!("{pad}{s}"), |x| format!("{pad}{s} to {x}"))
-        }
-    }
-}
-
-pub fn pp_value(v: &Value) -> String {
-    match v {
-        Value::Var(x) => x.to_string(),
-        Value::Int(n) => n.to_string(),
-        Value::I64(n) => format!("{n}i64"),
-        Value::U64(n) => format!("{n}u64"),
-        Value::Float(f) => format!("{f}"),
-        Value::Bool(b) => b.to_string(),
-        Value::Unit => "()".into(),
-        Value::Str(s) => format!("{s:?}"),
-        Value::Thunk(c) => format!("thunk {{ {} }}", pp_comp(c)),
-        Value::Ctor(name, _, vs) if vs.is_empty() => name.to_string(),
-        Value::Ctor(name, _, vs) => {
-            let vs: Vec<_> = vs.iter().map(pp_value).collect();
-            format!("{name}({})", vs.join(", "))
-        }
-        Value::Tuple(vs) if vs.is_empty() => "()".into(),
-        Value::Tuple(vs) => {
-            let vs: Vec<_> = vs.iter().map(pp_value).collect();
-            format!("({})", vs.join(", "))
-        }
-        Value::UnboxedTuple(vs) => {
-            let vs: Vec<_> = vs.iter().map(pp_value).collect();
-            format!("#({})", vs.join(", "))
-        }
-        Value::UnboxedRecord(fs) => {
-            let fs: Vec<_> = fs
-                .iter()
-                .map(|(n, v)| format!("{n} = {}", pp_value(v)))
-                .collect();
-            format!("#{{{}}}", fs.join(", "))
-        }
-    }
-}
-
-pub fn pp_comp(c: &Comp) -> String {
-    match c {
-        Comp::Return(v) => format!("{} {}", kw::RETURN, pp_value(v)),
-        Comp::Bind(m, x, n) => format!("{} to {x}; {}", pp_comp(m), pp_comp(n)),
-        Comp::Force(v) => format!("force {}", pp_value(v)),
-        Comp::Lam(ps, b) => format!(
-            "\\{}. {}",
-            ps.iter().map(|s| s.as_str()).collect::<Vec<_>>().join(" "),
-            pp_comp(b)
-        ),
-        Comp::App(m, args) => {
-            let args: Vec<_> = args.iter().map(pp_value).collect();
-            format!("({})({})", pp_comp(m), args.join(", "))
+        Comp::App(f, args) => {
+            out.push('(');
+            pending.extend([Term(f), Text(")".into()), Args(args)]);
         }
         Comp::If(v, t, e) => {
-            format!(
-                "{} {} {} ({}) {} ({})",
-                kw::IF,
-                pp_value(v),
-                kw::THEN,
-                pp_comp(t),
-                kw::ELSE,
-                pp_comp(e)
-            )
+            write!(out, "{} ", kw::IF).unwrap();
+            pending.extend([
+                Data(v),
+                Text(format!(" {} (", kw::THEN)),
+                Term(t),
+                Text(format!(") {} (", kw::ELSE)),
+                Term(e),
+                Text(")".into()),
+            ]);
         }
-        Comp::Prim(op, a, b) => format!("{} {} {}", pp_value(a), pp_op(*op), pp_value(b)),
+        Comp::Prim(op, a, b) => {
+            pending.extend([Data(a), Text(format!(" {} ", pp_op(*op))), Data(b)]);
+        }
         Comp::Call(name, args) => {
-            let args: Vec<_> = args.iter().map(pp_value).collect();
-            format!("{name}({})", args.join(", "))
+            out.push_str(name.as_str());
+            pending.push(Args(args));
         }
         Comp::StrBuiltin(b, args) => {
-            let args: Vec<_> = args.iter().map(pp_value).collect();
-            format!("{}({})", b.name(), args.join(", "))
+            out.push_str(b.name());
+            pending.push(Args(args));
         }
         Comp::Io(op, args) => match op {
-            IoOp::Print => format!("print {}", pp_value(&args[0])),
-            IoOp::PrintF => format!("printf {}", pp_value(&args[0])),
-            IoOp::PrintS => format!("prints {}", pp_value(&args[0])),
-            IoOp::PrintNl => "print_nl".into(),
-            IoOp::ReadInt => "read_int()".into(),
-            IoOp::ReadLine => "read_line()".into(),
-            IoOp::Rand => "rand()".into(),
-            IoOp::Srand => format!("srand {}", pp_value(&args[0])),
+            IoOp::Print => unary(out, pending, "print", &args[0]),
+            IoOp::PrintF => unary(out, pending, "printf", &args[0]),
+            IoOp::PrintS => unary(out, pending, "prints", &args[0]),
+            IoOp::PrintNl => out.push_str("print_nl"),
+            IoOp::ReadInt => out.push_str("read_int()"),
+            IoOp::ReadLine => out.push_str("read_line()"),
+            IoOp::Rand => out.push_str("rand()"),
+            IoOp::Srand => unary(out, pending, "srand", &args[0]),
         },
-        Comp::Error(v) => format!("error {}", pp_value(v)),
+        Comp::Error(v) => unary(out, pending, "error", v),
         Comp::Case(v, arms) => {
-            let arms: Vec<_> = arms
-                .iter()
-                .map(|(p, b)| format!("{} => {}", pp_pat(p), pp_comp(b)))
-                .collect();
-            format!("case {} {{ {} }}", pp_value(v), arms.join(" | "))
+            out.push_str("case ");
+            pending.extend([Data(v), Text(" { ".into())]);
+            for (i, (p, b)) in arms.iter().enumerate() {
+                let sep = if i == 0 { "" } else { " | " };
+                pending.extend([Text(format!("{sep}{} => ", pp_pat(p))), Term(b)]);
+            }
+            pending.push(Text(" }".into()));
         }
-        Comp::FloatBuiltin(op, v) => format!("{}({})", op.name(), pp_value(v)),
-        Comp::Neg(_, v) => format!("{}{}", kw::MINUS, pp_value(v)),
-        Comp::UnboxedProject(v, field) => format!("{}.#{field}", pp_value(v)),
-        Comp::Dup(v) => format!("dup {}", pp_value(v)),
-        Comp::Drop(v) => format!("drop {}", pp_value(v)),
+        Comp::FloatBuiltin(op, v) => {
+            write!(out, "{}(", op.name()).unwrap();
+            pending.extend([Data(v), Text(")".into())]);
+        }
+        Comp::Neg(_, v) => {
+            out.push_str(kw::MINUS);
+            pending.push(Data(v));
+        }
+        Comp::UnboxedProject(v, f) => pending.extend([Data(v), Text(format!(".#{f}"))]),
+        Comp::Dup(v) => unary(out, pending, "dup", v),
+        Comp::Drop(v) => unary(out, pending, "drop", v),
         Comp::WithReuse { token, freed, body } => {
-            format!(
-                "reuse_token {} to {token}; {}",
-                pp_value(freed),
-                pp_comp(body)
-            )
+            out.push_str("reuse_token ");
+            pending.extend([Data(freed), Text(format!(" to {token}; ")), Term(body)]);
         }
-        Comp::Reuse(tok, v) => format!("reuse {tok} as {}", pp_value(v)),
-        Comp::InitAt(cell, v) => format!("init_at {} as {}", pp_value(cell), pp_value(v)),
-        Comp::RefNew(v) => format!("ref_new {}", pp_value(v)),
-        Comp::RefGet(c) => format!("ref_get {}", pp_value(c)),
-        Comp::RefSet(c, v) => format!("ref_set {} {}", pp_value(c), pp_value(v)),
+        Comp::Reuse(tok, v) => {
+            write!(out, "reuse {tok} as ").unwrap();
+            pending.push(Data(v));
+        }
+        Comp::InitAt(cell, v) => {
+            out.push_str("init_at ");
+            pending.extend([Data(cell), Text(" as ".into()), Data(v)]);
+        }
+        Comp::RefNew(v) => unary(out, pending, "ref_new", v),
+        Comp::RefGet(v) => unary(out, pending, "ref_get", v),
+        Comp::RefSet(cell, v) => {
+            out.push_str("ref_set ");
+            pending.extend([Data(cell), Text(" ".into()), Data(v)]);
+        }
         Comp::Do(op, args) => {
-            let args: Vec<_> = args.iter().map(pp_value).collect();
-            format!("do {op}({})", args.join(", "))
+            write!(out, "do {op}").unwrap();
+            pending.push(Args(args));
         }
-        Comp::Handle {
-            body,
-            return_var,
-            return_body,
-            finally_body,
-            ops,
-        } => {
-            let mut arms: Vec<String> = ops
-                .iter()
-                .map(|op| {
-                    let mut ps = op.params.clone();
-                    ps.push(op.resume);
-                    format!("{}({}) => {}", op.name, join_syms(&ps), pp_comp(&op.body))
-                })
-                .collect();
-            if let (Some(rv), Some(rb)) = (return_var, return_body) {
-                arms.push(format!("{} {rv} => {}", kw::RETURN, pp_comp(rb)));
-            }
-            if let Some(fb) = finally_body {
-                arms.push(format!("{} => {}", kw::FINALLY, pp_comp(fb)));
-            }
-            format!(
-                "{} {{ {} }} {} {{ {} }}",
-                kw::HANDLE,
-                pp_comp(body),
-                kw::WITH,
-                arms.join(", ")
-            )
+        Comp::Handle { body, .. } => {
+            write!(out, "{} {{ ", kw::HANDLE).unwrap();
+            pending.extend([Term(body), Text(format!(" }} {} {{ ", kw::WITH))]);
+            let mut sep = "";
+            clauses(c, |label, b| {
+                pending.extend([Text(format!("{sep}{label} => ")), Term(b)]);
+                sep = ", ";
+            });
+            pending.push(Text(" }".into()));
         }
-        Comp::Mask(ops, b) => format!("{}<{}> {{ {} }}", kw::MASK, join_syms(ops), pp_comp(b)),
+        Comp::Mask(ops, b) => {
+            write!(out, "{}<{}> {{ ", kw::MASK, join_syms(ops)).unwrap();
+            pending.extend([Term(b), Text(" }".into())]);
+        }
+    }
+}
+
+fn params(ps: &[Sym]) -> String {
+    ps.iter().map(|s| s.as_str()).collect::<Vec<_>>().join(" ")
+}
+
+fn clauses<'a>(c: &'a Comp, mut arm: impl FnMut(String, &'a Comp)) {
+    let Comp::Handle {
+        return_var,
+        return_body,
+        finally_body,
+        ops,
+        ..
+    } = c
+    else {
+        unreachable!()
+    };
+    for op in ops {
+        let mut ps = op.params.clone();
+        ps.push(op.resume);
+        arm(format!("{}({})", op.name, join_syms(&ps)), &op.body);
+    }
+    if let (Some(rv), Some(rb)) = (return_var, return_body) {
+        arm(format!("{} {rv}", kw::RETURN), rb);
+    }
+    if let Some(fb) = finally_body {
+        arm(kw::FINALLY.into(), fb);
+    }
+}
+
+// A returned lambda breaks exactly when its body would occupy multiple lines.
+fn multiline(mut c: &Comp) -> bool {
+    while let Comp::Return(Value::Thunk(t)) = c {
+        let Comp::Lam(_, body) = t.as_ref() else {
+            return false;
+        };
+        c = body;
+    }
+    match c {
+        Comp::Bind(..)
+        | Comp::WithReuse { .. }
+        | Comp::If(..)
+        | Comp::Handle { .. }
+        | Comp::Mask(..) => true,
+        Comp::Case(_, arms) => !arms.is_empty(),
+        _ => false,
+    }
+}
+
+fn block<'a>(
+    c: &'a Comp,
+    depth: usize,
+    binder: Option<&'a str>,
+    out: &mut String,
+    pending: &mut Vec<Fragment<'a>>,
+) {
+    let pad = STEP.repeat(depth);
+    match c {
+        Comp::Bind(first, x, rest) => {
+            let bx = (x.as_str() != "_").then_some(x.as_str());
+            pending.extend([
+                Block(first, depth, bx),
+                Text("\n".into()),
+                Block(rest, depth, binder),
+            ]);
+            return;
+        }
+        Comp::WithReuse { token, freed, body } => {
+            write!(out, "{pad}reuse_token ").unwrap();
+            pending.extend([
+                Data(freed),
+                Text(format!(" to {token}\n")),
+                Block(body, depth, binder),
+            ]);
+            return;
+        }
+        Comp::If(v, t, e) => {
+            write!(out, "{pad}{} ", kw::IF).unwrap();
+            pending.extend([
+                Data(v),
+                Text(format!(" {}\n", kw::THEN)),
+                Block(t, depth + 1, None),
+                Text(format!("\n{pad}{}\n", kw::ELSE)),
+                Block(e, depth + 1, None),
+            ]);
+        }
+        Comp::Case(v, arms) => {
+            write!(out, "{pad}case ").unwrap();
+            pending.extend([Data(v), Text(" of".into())]);
+            for (p, b) in arms {
+                pending.extend([
+                    Text(format!("\n{pad}{STEP}{} =>\n", pp_pat(p))),
+                    Block(b, depth + 2, None),
+                ]);
+            }
+        }
+        Comp::Handle { body, .. } => {
+            writeln!(out, "{pad}{}", kw::HANDLE).unwrap();
+            pending.extend([
+                Block(body, depth + 1, None),
+                Text(format!("\n{pad}{}", kw::WITH)),
+            ]);
+            clauses(c, |label, b| {
+                pending.extend([
+                    Text(format!("\n{pad}{STEP}{label} =>\n")),
+                    Block(b, depth + 2, None),
+                ]);
+            });
+        }
+        Comp::Mask(ops, b) => {
+            writeln!(out, "{pad}{}<{}>", kw::MASK, join_syms(ops)).unwrap();
+            pending.push(Block(b, depth + 1, None));
+        }
+        _ => {
+            out.push_str(&pad);
+            if let Comp::Return(Value::Thunk(t)) = c {
+                if let Comp::Lam(ps, b) = t.as_ref() {
+                    if multiline(b) {
+                        writeln!(out, "thunk {{ \\{}.", params(ps)).unwrap();
+                        pending.extend([Block(b, depth + 1, None), Text(format!("\n{pad}}}"))]);
+                    } else {
+                        pending.push(Term(c));
+                    }
+                } else {
+                    pending.push(Term(c));
+                }
+            } else {
+                pending.push(Term(c));
+            }
+            if let Some(x) = binder {
+                pending.push(Text(format!(" to {x}")));
+            }
+            return;
+        }
+    }
+    if let Some(x) = binder {
+        pending.push(Text(format!("\n{pad}to {x}")));
     }
 }
 

@@ -1,4 +1,5 @@
 use marginalia::Span;
+use prism_common::worklist::Stk;
 
 use super::defaulting::NumClass;
 use crate::error::{ErrKind, TypeError};
@@ -30,13 +31,7 @@ impl Tc<'_> {
         ty: &Type,
         span: Span,
     ) -> Result<Type, TypeError> {
-        self.subtype(ty, &Type::Int).map_err(|e| {
-            e.or(TypeError::TypeMismatch {
-                span,
-                expected: Type::Int.show(),
-                found: ty.show(),
-            })
-        })?;
+        self.subtype_at(ty, &Type::Int, span)?;
         Ok(Type::Int)
     }
 
@@ -59,7 +54,7 @@ impl Tc<'_> {
         match t {
             Type::Int => Ok(()),
             Type::I64 | Type::U64 => {
-                self.fixed.insert(id, t.clone());
+                self.module.fixed.insert(id, t.clone());
                 Ok(())
             }
             Type::Exist(_) => {
@@ -68,17 +63,19 @@ impl Tc<'_> {
                     NumClass::Ord => Some(ORD_CLASS),
                     NumClass::Arith => None,
                 };
-                self.num_default.push((id, span, t.clone(), deferred_class));
+                self.decl
+                    .num_default
+                    .push((id, span, t.clone(), deferred_class));
                 Ok(())
             }
             _ => match class {
                 NumClass::Eq => match t {
                     Type::Float | Type::Bool | Type::Str => {
-                        self.fixed.insert(id, t.clone());
+                        self.module.fixed.insert(id, t.clone());
                         Ok(())
                     }
                     _ => {
-                        self.wanted.push(Wanted {
+                        self.decl.wanted.push(Wanted {
                             id,
                             span,
                             items: vec![(EQ_CLASS.into(), t.clone(), None)],
@@ -88,9 +85,9 @@ impl Tc<'_> {
                 },
                 NumClass::Ord => {
                     if matches!(t, Type::Float) {
-                        self.fixed.insert(id, t.clone());
+                        self.module.fixed.insert(id, t.clone());
                     } else {
-                        self.wanted.push(Wanted {
+                        self.decl.wanted.push(Wanted {
                             id,
                             span,
                             items: vec![(ORD_CLASS.into(), t.clone(), None)],
@@ -105,7 +102,7 @@ impl Tc<'_> {
                     // deferred existential that unified with, say, `String`), still
                     // rejected blaming the operand.
                     Type::Float => {
-                        self.fixed.insert(id, t.clone());
+                        self.module.fixed.insert(id, t.clone());
                         Ok(())
                     }
                     _ => self.default_numeric(t, blame).map(|_| ()),
@@ -130,7 +127,7 @@ impl Tc<'_> {
     // match with no zonking. Gates the polymorphic-literal `check` arm so a
     // literal only adopts a variable the signature actually promised is numeric.
     pub(super) fn num_var_in_scope(&self, v: Sym) -> bool {
-        self.cur_self.as_ref().is_some_and(|s| {
+        self.decl.cur_self.as_ref().is_some_and(|s| {
             s.constraints
                 .iter()
                 .any(|(c, t)| c == NUM_CLASS && matches!(t, Type::Var(cv) if *cv == v))
@@ -161,12 +158,12 @@ impl Tc<'_> {
         match t {
             Type::Int => Ok(Type::Int),
             Type::I64 | Type::Float => {
-                self.fixed.insert(id, t.clone());
+                self.module.fixed.insert(id, t.clone());
                 Ok(t.clone())
             }
             Type::U64 => Err(Self::neg_unsigned(span)),
             Type::Exist(_) => {
-                self.neg_default.push((id, span, t.clone()));
+                self.decl.neg_default.push((id, span, t.clone()));
                 Ok(t.clone())
             }
             // A `given Num(a)` operand dispatches unary minus through the class's
@@ -174,7 +171,7 @@ impl Tc<'_> {
             // resolution finds the dictionary, or reports "no instance" for a
             // genuinely non-numeric operand.
             other => {
-                self.wanted.push(Wanted {
+                self.decl.wanted.push(Wanted {
                     id,
                     span,
                     items: vec![(NUM_CLASS.into(), other.clone(), None)],
@@ -189,8 +186,9 @@ impl Tc<'_> {
     // folds the minus into its magnitude, so `-9223372036854775808i64` is the
     // I64 minimum (one past the positive max) while the bare positive literal is
     // out of range; the negated value is what gets range-checked.
-    pub(super) fn synth_neg(
+    pub(super) async fn synth_neg(
         &mut self,
+        stk: &mut Stk,
         env: &Env,
         e: &S<Expr<Core>>,
         id: NodeId,
@@ -207,19 +205,21 @@ impl Tc<'_> {
                 suffix: lit.suffix,
             };
             Self::lit_range(&negated, &ty, span)?;
-            self.fixed.insert(id, ty.clone());
+            self.module.fixed.insert(id, ty.clone());
             return Ok(ty);
         }
         if matches!(&e.node, Expr::Float(_)) {
             return Ok(Type::Float);
         }
-        let t = self.synth(env, e)?;
+        let t = self.synth_child(stk, env, e).await?;
         let t = self.apply(&t);
         self.neg_lane(&t, id, span)
     }
 
-    pub(super) fn synth_bin(
+    #[allow(clippy::too_many_arguments)] // The stack is an explicit continuation parameter.
+    pub(super) async fn synth_bin(
         &mut self,
+        stk: &mut Stk,
         env: &Env,
         op: BinOp,
         a: &S<Expr<Core>>,
@@ -229,24 +229,24 @@ impl Tc<'_> {
     ) -> Result<Type, TypeError> {
         match op {
             BinOp::And | BinOp::Or => {
-                self.check(env, a, &Type::Bool)?;
-                self.check(env, b, &Type::Bool)?;
+                self.check_child(stk, env, a, &Type::Bool).await?;
+                self.check_child(stk, env, b, &Type::Bool).await?;
                 Ok(Type::Bool)
             }
             BinOp::Eq | BinOp::Ne => {
-                let ta = self.synth(env, a)?;
+                let ta = self.synth_child(stk, env, a).await?;
                 let ta = self.apply(&ta);
                 let ta = self.instantiate_constrained(&ta, &[], id, span, None);
-                self.check(env, b, &ta)?;
+                self.check_child(stk, env, b, &ta).await?;
                 let ta = self.apply(&ta);
                 self.numeric_ladder(NumClass::Eq, &ta, id, span, a.span)?;
                 Ok(Type::Bool)
             }
             BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => {
-                let ta = self.synth(env, a)?;
+                let ta = self.synth_child(stk, env, a).await?;
                 let ta = self.apply(&ta);
                 let ta = self.instantiate_constrained(&ta, &[], id, span, None);
-                self.check(env, b, &ta)?;
+                self.check_child(stk, env, b, &ta).await?;
                 let ta = self.apply(&ta);
                 self.numeric_ladder(NumClass::Ord, &ta, id, span, a.span)?;
                 Ok(Type::Bool)
@@ -265,20 +265,20 @@ impl Tc<'_> {
                 // non-numeric operand) raises the class constraint exactly as
                 // `==`/`<` raise `Eq`/`Ord`; resolution finds the dictionary or
                 // reports "no instance", the honest error for a non-numeric lane.
-                let ta = self.synth(env, a)?;
+                let ta = self.synth_child(stk, env, a).await?;
                 let ta = self.apply(&ta);
                 let t = match &ta {
                     Type::I64 | Type::U64 | Type::Float => {
-                        self.check(env, b, &ta)?;
-                        self.fixed.insert(id, ta.clone());
+                        self.check_child(stk, env, b, &ta).await?;
+                        self.module.fixed.insert(id, ta.clone());
                         ta
                     }
                     Type::Int => {
-                        self.check(env, b, &ta)?;
+                        self.check_child(stk, env, b, &ta).await?;
                         ta
                     }
                     Type::Exist(_) => {
-                        self.check(env, b, &ta)?;
+                        self.check_child(stk, env, b, &ta).await?;
                         let t = self.apply(&ta);
                         self.numeric_ladder(NumClass::Arith, &t, id, span, b.span)?;
                         t
@@ -292,9 +292,9 @@ impl Tc<'_> {
                         // would misleadingly blame a literal right operand for the
                         // left operand not being numeric.
                         if matches!(other, Type::Var(_) | Type::Con(..) | Type::App(..)) {
-                            self.check(env, b, &ta)?;
+                            self.check_child(stk, env, b, &ta).await?;
                         }
-                        self.wanted.push(Wanted {
+                        self.decl.wanted.push(Wanted {
                             id,
                             span,
                             items: vec![(Self::arith_class(op).into(), ta.clone(), None)],

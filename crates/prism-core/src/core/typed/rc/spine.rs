@@ -40,7 +40,7 @@ impl SpineState {
     pub(super) fn new(mut comp: TypedComp, owned: Set, borrowed: Set) -> Self {
         let mut steps = VecDeque::new();
         loop {
-            let TypedComp { sig, kind } = comp;
+            let (sig, kind) = comp.into_parts();
             match kind {
                 TypedCompKind::Bind(first, binder, rest) => {
                     steps.push_back(SpineStep {

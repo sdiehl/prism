@@ -31,6 +31,7 @@ use marginalia::pretty::{
     comma, concat, flat_alt, group, indent, line, lparen, nil, pretty_at, punctuate, rparen,
     softline, space, text, Doc,
 };
+use prism_common::worklist::{self, Descend, Stk};
 
 use super::breaks::wants_break;
 use super::call::{call_shape, callee_parens, dot_recv_parens, is_with_call, CallShape};
@@ -93,13 +94,19 @@ fn seq_block(open: Doc, close: Doc, pad: bool, items: Vec<Doc>) -> Doc {
 // through nested sole-argument calls, so a stack of wrapper functions around one
 // list costs no indentation. A record is not huggable here: it reaches
 // `expr_doc` as flat text, so it cannot supply the interior break.
-fn call_hugs(last: &Expr) -> bool {
+fn call_hugs(mut last: &Expr) -> bool {
+    while let Expr::Call(_, args) = last {
+        if is_with_call(args) {
+            return false;
+        }
+        let Some(arg) = args.last() else {
+            return false;
+        };
+        last = &arg.node;
+    }
     match last {
         Expr::List(elems) => !elems.is_empty(),
         Expr::Tuple(_) => true,
-        Expr::Call(_, args) => {
-            !is_with_call(args) && args.last().is_some_and(|a| call_hugs(&a.node))
-        }
         _ => false,
     }
 }
@@ -111,18 +118,37 @@ impl Fmt<'_> {
     // fit measurement stops at the line end). `paren` wraps it. `None`
     // propagates the inline printer's refusal (a comment, or an offside-only
     // nested form) so the caller can take the verbatim fallback.
-    fn operand(&self, e: &S<Expr>, base: usize, paren: bool) -> Option<Doc> {
-        Some(paren_doc(paren, self.expr_doc(e, base)?))
+    async fn operand_step(
+        &self,
+        stk: &mut Stk,
+        e: &S<Expr>,
+        base: usize,
+        paren: bool,
+    ) -> Option<Doc> {
+        Some(paren_doc(paren, self.expr_doc_child(stk, e, base).await?))
     }
 
     // Lower a value expression to a breakable document whose groups are measured
     // from column `base`. `None` when the expression carries a form that must be
     // reprinted verbatim (a comment) or laid out offside.
-    pub(super) fn expr_doc(&self, e: &S<Expr>, base: usize) -> Option<Doc> {
+    pub(super) async fn expr_doc_child(
+        &self,
+        stk: &mut Stk,
+        e: &S<Expr>,
+        base: usize,
+    ) -> Option<Doc> {
+        stk.descend(|stk| self.expr_doc_step(stk, e, base)).await
+    }
+    pub(super) async fn expr_doc_step(
+        &self,
+        stk: &mut Stk,
+        e: &S<Expr>,
+        base: usize,
+    ) -> Option<Doc> {
         match &e.node {
             Expr::Neg(inner) => {
                 let paren = neg_operand_needs_paren(&inner.node);
-                let d = paren_doc(paren, self.expr_doc(inner, base)?);
+                let d = paren_doc(paren, self.expr_doc_child(stk, inner, base).await?);
                 // A space keeps `- -x` from colliding into the `--` comment lexeme.
                 let sep = if !paren && matches!(inner.node, Expr::Neg(_)) {
                     space()
@@ -131,15 +157,15 @@ impl Fmt<'_> {
                 };
                 Some(concat([text("-"), sep, d]))
             }
-            Expr::Bin(op, a, b) => self.bin_doc(*op, a, b, base),
-            Expr::Pipe(x, f) => self.pipe_doc(x, f, base),
-            Expr::Call(f, args) => self.call_doc(e, f, args, base),
+            Expr::Bin(op, a, b) => self.bin_doc_step(stk, *op, a, b, base).await,
+            Expr::Pipe(x, f) => self.pipe_doc_step(stk, x, f, base).await,
+            Expr::Call(f, args) => self.call_doc_step(stk, e, f, args, base).await,
             Expr::List(elems) if elems.is_empty() => Some(text("[]")),
             Expr::List(elems) => {
                 if self.has_comments(e.span.start, e.span.end) {
                     return None;
                 }
-                let items = self.seq_items(elems, base)?;
+                let items = self.seq_items_step(stk, elems, base).await?;
                 Some(seq_block(
                     text(kw::LBRACKET),
                     text(kw::RBRACKET),
@@ -151,16 +177,22 @@ impl Fmt<'_> {
                 if self.has_comments(e.span.start, e.span.end) {
                     return None;
                 }
-                let items = tuple_items(self.seq_items(elems, base)?, true);
+                let items = tuple_items(self.seq_items_step(stk, elems, base).await?, true);
                 Some(seq_block(lparen(), rparen(), false, items))
             }
             Expr::FieldAccess(recv, field) => Some(concat([
-                paren_doc(dot_recv_parens(&recv.node), self.expr_doc(recv, base)?),
+                paren_doc(
+                    dot_recv_parens(&recv.node),
+                    self.expr_doc_child(stk, recv, base).await?,
+                ),
                 text(format!(".{field}")),
             ])),
             Expr::Index(recv, key) => {
-                let recv_d = paren_doc(callee_parens(&recv.node), self.expr_doc(recv, base)?);
-                let key_s = self.index_key_inline(key)?;
+                let recv_d = paren_doc(
+                    callee_parens(&recv.node),
+                    self.expr_doc_child(stk, recv, base).await?,
+                );
+                let key_s = self.index_key_inline_step(stk, key).await?;
                 Some(concat([recv_d, text(format!("[{key_s}]"))]))
             }
             // A record nested in a value position (a call argument, an operand)
@@ -168,13 +200,19 @@ impl Fmt<'_> {
             // string printer's layout (`fmt_record_break`) verbatim so a record in
             // statement position and one nested in an expression lay out alike. A
             // `wants_break` record breaks unconditionally, as it does elsewhere.
-            Expr::RecordCreate(name, fields) => self.record_doc(e, name, None, fields, base),
+            Expr::RecordCreate(name, fields) => {
+                self.record_doc_step(stk, e, name, None, fields, base).await
+            }
             Expr::RecordUpdate(rec, name, fields) => {
-                self.record_doc(e, name, Some(rec), fields, base)
+                self.record_doc_step(stk, e, name, Some(rec), fields, base)
+                    .await
             }
             // Everything else (atoms, optics, match/if/handle, lambdas, the
             // imperative sugars) rides in as its flat inline form.
-            _ => self.fmt_expr_inline(e, Mode::Flat).map(text),
+            _ => self
+                .fmt_expr_inline_child(stk, e, Mode::Flat)
+                .await
+                .map(text),
         }
     }
 
@@ -183,19 +221,22 @@ impl Fmt<'_> {
     // `base` must be a whole number of indent units (every column this formatter
     // produces is); a stray offset falls back to the flat form rather than
     // mis-indenting.
-    fn record_doc(
+    async fn record_doc_step(
         &self,
+        stk: &mut Stk,
         e: &S<Expr>,
         name: &str,
         rec: Option<&S<Expr>>,
         fields: &[(String, S<Expr>)],
         base: usize,
     ) -> Option<Doc> {
-        let flat = self.fmt_expr_inline(e, Mode::Flat)?;
+        let flat = self.fmt_expr_inline_child(stk, e, Mode::Flat).await?;
         if !base.is_multiple_of(INDENT.len()) {
             return Some(text(flat));
         }
-        let broken = self.fmt_record_break(name, rec, fields, base / INDENT.len());
+        let broken = self
+            .fmt_record_break_step(stk, name, rec, fields, base / INDENT.len())
+            .await;
         if wants_break(&e.node) {
             Some(text(broken))
         } else {
@@ -205,20 +246,32 @@ impl Fmt<'_> {
 
     // Each element of a delimited sequence, nested at `base + ITEM_NEST` (the
     // column a broken element lands at).
-    fn seq_items(&self, elems: &[S<Expr>], base: usize) -> Option<Vec<Doc>> {
+    async fn seq_items_step(
+        &self,
+        stk: &mut Stk,
+        elems: &[S<Expr>],
+        base: usize,
+    ) -> Option<Vec<Doc>> {
         let inner = base + ITEM_NEST;
-        elems
-            .iter()
-            .map(|x| self.operand(x, inner, false))
-            .collect()
+        worklist::collect_some(elems.iter(), async |x| {
+            self.operand_step(stk, x, inner, false).await
+        })
+        .await
     }
 
     // A call as a document. Interp strings round-trip through the inline printer;
     // a trailing-`with` call and an explicit-instance (`using`) call decline the
     // document path (they keep the string printer's flat form), as does any call
     // carrying a comment between its arguments.
-    fn call_doc(&self, e: &S<Expr>, f: &S<Expr>, args: &[S<Expr>], base: usize) -> Option<Doc> {
-        if let Some(s) = self.fmt_interp(f, args) {
+    async fn call_doc_step(
+        &self,
+        stk: &mut Stk,
+        e: &S<Expr>,
+        f: &S<Expr>,
+        args: &[S<Expr>],
+        base: usize,
+    ) -> Option<Doc> {
+        if let Some(s) = self.fmt_interp_child(stk, f, args).await {
             return Some(text(s));
         }
         if is_with_call(args) || self.has_comments(f.span.end, e.span.end) {
@@ -227,23 +280,32 @@ impl Fmt<'_> {
         match call_shape(f, args) {
             CallShape::Path(lit) => Some(text(lit)),
             CallShape::Recv(recv) => {
-                let recv_d = paren_doc(dot_recv_parens(&recv.node), self.expr_doc(recv, base)?);
+                let recv_d = paren_doc(
+                    dot_recv_parens(&recv.node),
+                    self.expr_doc_child(stk, recv, base).await?,
+                );
                 Some(concat([recv_d, text(kw::QUESTION)]))
             }
             CallShape::Dot((name, recv, rest)) => {
-                let recv_d = paren_doc(dot_recv_parens(&recv.node), self.expr_doc(recv, base)?);
+                let recv_d = paren_doc(
+                    dot_recv_parens(&recv.node),
+                    self.expr_doc_child(stk, recv, base).await?,
+                );
                 Some(concat([
                     recv_d,
                     text(format!(".{name}")),
-                    self.args_doc(rest, base)?,
+                    self.args_doc_step(stk, rest, base).await?,
                 ]))
             }
             // Explicit-instance selection folds a `using` clause into the parens;
             // its broken form is delicate, so keep it on the string printer.
             CallShape::Inst(..) => None,
             CallShape::Plain(f, args) => {
-                let callee = paren_doc(callee_parens(&f.node), self.expr_doc(f, base)?);
-                Some(concat([callee, self.args_doc(args, base)?]))
+                let callee = paren_doc(
+                    callee_parens(&f.node),
+                    self.expr_doc_child(stk, f, base).await?,
+                );
+                Some(concat([callee, self.args_doc_step(stk, args, base).await?]))
             }
         }
     }
@@ -252,20 +314,20 @@ impl Fmt<'_> {
     // (and everything before it fits on the head line) the parens stay put and
     // the aggregate breaks inside; otherwise the whole argument list is one group
     // that breaks to one argument per line.
-    fn args_doc(&self, args: &[S<Expr>], base: usize) -> Option<Doc> {
+    async fn args_doc_step(&self, stk: &mut Stk, args: &[S<Expr>], base: usize) -> Option<Doc> {
         if let Some((last, init)) = args.split_last() {
             if call_hugs(&last.node) {
                 let mut parts = vec![lparen()];
                 for a in init {
-                    parts.push(text(self.fmt_expr_inline(a, Mode::Flat)?));
+                    parts.push(text(self.fmt_expr_inline_child(stk, a, Mode::Flat).await?));
                     parts.push(text(", "));
                 }
-                parts.push(self.expr_doc(last, base)?);
+                parts.push(self.expr_doc_child(stk, last, base).await?);
                 parts.push(rparen());
                 return Some(concat(parts));
             }
         }
-        let items = self.seq_items(args, base)?;
+        let items = self.seq_items_step(stk, args, base).await?;
         Some(seq_block(lparen(), rparen(), false, items))
     }
 
@@ -273,7 +335,14 @@ impl Fmt<'_> {
     // into a single group so the whole run breaks together, leading operator at
     // `OP_NEST`; a higher-precedence operand is its own nested layout that breaks
     // only if it overflows, and parenthesization matches the inline printer.
-    fn bin_doc(&self, op: BinOp, a: &S<Expr>, b: &S<Expr>, base: usize) -> Option<Doc> {
+    async fn bin_doc_step(
+        &self,
+        stk: &mut Stk,
+        op: BinOp,
+        a: &S<Expr>,
+        b: &S<Expr>,
+        base: usize,
+    ) -> Option<Doc> {
         let p = binop_prec(op);
         // Walk the left spine, collecting operators and right operands until a
         // node that is not a same-precedence extension of the chain.
@@ -304,11 +373,14 @@ impl Fmt<'_> {
 
         let inner = base + OP_NEST;
         let left_paren = needs_left_paren(&operands[0].node, ops[0], p);
-        let mut parts = vec![self.operand(operands[0], base, left_paren)?];
+        let mut parts = vec![
+            self.operand_step(stk, operands[0], base, left_paren)
+                .await?,
+        ];
         for (i, o) in ops.iter().enumerate() {
             let rhs = operands[i + 1];
             let rp = needs_right_paren(&rhs.node, *o, p);
-            let od = self.operand(rhs, inner, rp)?;
+            let od = self.operand_step(stk, rhs, inner, rp).await?;
             parts.push(nest(
                 OP_NEST,
                 concat([line(), text(o.spelling().to_string()), space(), od]),
@@ -321,7 +393,13 @@ impl Fmt<'_> {
     // then one `|> stage` per line at `OP_NEST` when the pipeline breaks. The
     // head sits at the pipe's own level and each stage one level tighter, so a
     // looser operand keeps its parens rather than reparsing into the chain.
-    fn pipe_doc(&self, x: &S<Expr>, f: &S<Expr>, base: usize) -> Option<Doc> {
+    async fn pipe_doc_step(
+        &self,
+        stk: &mut Stk,
+        x: &S<Expr>,
+        f: &S<Expr>,
+        base: usize,
+    ) -> Option<Doc> {
         let mut stages_rev: Vec<&S<Expr>> = vec![f];
         let mut head = x;
         while let Expr::Pipe(x2, f2) = &head.node {
@@ -331,7 +409,7 @@ impl Fmt<'_> {
         stages_rev.reverse();
         let inner = base + OP_NEST;
         let head_paren = needs_paren_at(&head.node, Level::Pipe);
-        let mut parts = vec![self.operand(head, base, head_paren)?];
+        let mut parts = vec![self.operand_step(stk, head, base, head_paren).await?];
         for stage in stages_rev {
             parts.push(nest(
                 OP_NEST,
@@ -339,7 +417,13 @@ impl Fmt<'_> {
                     line(),
                     text(kw::PIPE_RIGHT),
                     space(),
-                    self.operand(stage, inner, needs_paren_at(&stage.node, Level::Compose))?,
+                    self.operand_step(
+                        stk,
+                        stage,
+                        inner,
+                        needs_paren_at(&stage.node, Level::Compose),
+                    )
+                    .await?,
                 ]),
             ));
         }
@@ -351,10 +435,16 @@ impl Fmt<'_> {
     // (the true cursor), while broken lines indent relative to `line_cols`, so a
     // call opened after `let x = ` breaks its arguments in from the `let`, not
     // from the parenthesis. `None` when the expression declines the document path.
-    pub(super) fn render_expr(&self, e: &S<Expr>, line_cols: usize, col: usize) -> Option<String> {
-        let doc = self.expr_doc(e, line_cols)?;
+    pub(super) async fn render_expr_step(
+        &self,
+        stk: &mut Stk,
+        e: &S<Expr>,
+        line_cols: usize,
+        col: usize,
+    ) -> Option<String> {
+        let doc = self.expr_doc_child(stk, e, line_cols).await?;
         let shift = isize::try_from(line_cols).unwrap_or(0) - isize::try_from(col).unwrap_or(0);
         let doc = if shift == 0 { doc } else { indent(shift, doc) };
-        Some(pretty_at(&doc, LINE_WIDTH, col))
+        Some(super::render_doc(doc, |d| pretty_at(d, LINE_WIDTH, col)))
     }
 }

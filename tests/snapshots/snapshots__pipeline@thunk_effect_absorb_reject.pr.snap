@@ -163,9 +163,9 @@ Program {
 
 == types ==
 [E5004] Type Error: in `use_wrap`: effect `Beep` not declared in annotation
-    ╭─[ <source>:17:32 ]
+    ╭─[ <source>:17:1 ]
     │
  17 │ fn use_wrap() : Int ! {Wrap} = wrap(body)
-    │                                ─────┬────  
-    │                                     ╰────── in `use_wrap`: effect `Beep` not declared in annotation
+    │ ────────────────────┬────────────────────  
+    │                     ╰────────────────────── in `use_wrap`: effect `Beep` not declared in annotation
 ────╯

@@ -3,7 +3,7 @@ type Ticket = Ticket(Int)
 effect Park
   park() : Unit
 
-fn lend(body : (Ticket @ noescape) -> a ! {| e}) =
+fn lend(body : (Ticket @ noescape) -> a ! {IO | e}) =
   handle body(Ticket(42)) with
     return x => x
     finally => println("close")

@@ -210,10 +210,8 @@ fn assert_parity(report: &Value, supported: u64, total: u64, uncovered: &[(&str,
     assert!(facts
         .iter()
         .all(|fact| fact["agrees"].as_bool() == Some(true)));
-    // The stamped contract holds live: every authoritative spelling in the
-    // report is already its own canonical form.
-    for rust in facts.iter().filter_map(|fact| fact["rust"].as_str()) {
-        assert_eq!(prism::canonical_scheme(rust), rust);
+    for fact in facts {
+        assert_eq!(fact["rust"], fact["prism"]);
     }
 }
 

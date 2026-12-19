@@ -1,3 +1,6 @@
+// These continuations borrow the current worker's heap stack and never migrate.
+#![allow(clippy::future_not_send)]
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 
@@ -16,8 +19,8 @@ use super::typed::{
 use super::{verify_typed_core, CoreFnSig};
 use crate::hir::{self, CheckedHir, NodeFacts, NodeRes};
 use crate::types::{
-    Checked, CtorInfo, Dict, Env, FieldRef, NominalRepr, Type, CONS, DIV_CLASS, EQ_CLASS, LIST,
-    NIL, NUM_CLASS, ORD_CLASS, SHOW_CLASS,
+    rebuild_type, Checked, CtorInfo, Dict, Env, FieldRef, NominalRepr, Rebuild, Step, Type, CONS,
+    DIV_CLASS, EQ_CLASS, LIST, NIL, NUM_CLASS, ORD_CLASS, SHOW_CLASS,
 };
 use crate::wired::Indexable;
 use prism_common::fresh::Fresh;
@@ -118,12 +121,6 @@ struct Expansion {
 // binder scopes its shadowing by cloning the map.
 type ExpansionMap = imbl::OrdMap<String, Rc<Expansion>>;
 
-// Red zone / segment size for the elaboration recursion, matching the typed-Core
-// builder's constants (`core/typed/build.rs`).
-const MEBIBYTE: usize = 1024 * 1024;
-const ELAB_MIN_STACK: usize = 4 * MEBIBYTE;
-const ELAB_GROW_STACK: usize = 8 * MEBIBYTE;
-
 // The pointed error for the not-yet-lowered unboxed-values surface, shared by the
 // elaborator's exhaustive-match backstop. The typechecker rejects these first
 // (E1018); this only fires if that ordering ever changes.
@@ -156,25 +153,18 @@ fn source_dict_type(class: Sym, argument: Type) -> Type {
     Type::Con(Sym::from(&names::dict_ctor(class.as_str())), vec![argument])
 }
 
-fn prepend_source_params(ty: Type, prefix: &[Type]) -> Result<Type, Error> {
-    match ty {
-        Type::Forall(name, body) => Ok(Type::Forall(
-            name,
-            Box::new(prepend_source_params(*body, prefix)?),
-        )),
-        Type::RowForall(name, body) => Ok(Type::RowForall(
-            name,
-            Box::new(prepend_source_params(*body, prefix)?),
-        )),
-        Type::Fun(mut params, effects, result) => {
-            let mut all = prefix.to_vec();
-            all.append(&mut params);
-            Ok(Type::Fun(all, effects, result))
-        }
-        other => Err(Error::InternalInvariant(format!(
-            "expected checked function scheme, got {other:?}"
-        ))),
+fn prepend_source_params(mut ty: Type, prefix: &[Type]) -> Result<Type, Error> {
+    let mut body = &mut ty;
+    while let Type::Forall(_, inner) | Type::RowForall(_, inner) = body {
+        body = inner;
     }
+    let Type::Fun(params, _, _) = body else {
+        return Err(Error::InternalInvariant(format!(
+            "expected checked function scheme, got {body:?}"
+        )));
+    };
+    params.splice(..0, prefix.iter().cloned());
+    Ok(ty)
 }
 
 fn generalize_free(mut ty: Type) -> Type {
@@ -215,11 +205,19 @@ enum PathTerm {
 const SMALL_INT_BITS: u64 = 63;
 
 fn subst_ty(ty: &Type, subst: &BTreeMap<String, Type>) -> Type {
-    match ty {
-        Type::Var(s) => subst.get(s.as_str()).cloned().unwrap_or_else(|| ty.clone()),
-        Type::Con(n, args) => Type::Con(*n, args.iter().map(|a| subst_ty(a, subst)).collect()),
-        Type::Tuple(tys) => Type::Tuple(tys.iter().map(|t| subst_ty(t, subst)).collect()),
-        _ => ty.clone(),
+    rebuild_type(&mut Params(subst), ty)
+}
+
+// Replace a data type's parameters inside constructor and tuple spines only.
+struct Params<'s>(&'s BTreeMap<String, Type>);
+
+impl<'a> Rebuild<'a> for Params<'_> {
+    fn ty(&mut self, ty: &'a Type) -> Step<'a, Type> {
+        match ty {
+            Type::Var(s) => Step::Done(self.0.get(s.as_str()).unwrap_or(ty).clone()),
+            Type::Con(..) | Type::Tuple(_) => Step::Walk,
+            _ => Step::Done(ty.clone()),
+        }
     }
 }
 
@@ -278,30 +276,10 @@ fn param_locals(checked: &Checked, name: &str, params: &[String]) -> Locals {
 }
 
 fn pat_vars(p: &S<Pattern>, acc: &mut Locals) {
-    match &p.node {
-        Pattern::Wild
-        | Pattern::Int(_)
-        | Pattern::Float(_)
-        | Pattern::Char(_)
-        | Pattern::Bool(_) => {}
-        Pattern::Var(x) => {
+    // Alternative patterns bind the same set of names.
+    for node in Pattern::walk(p) {
+        if let Pattern::Var(x) = &node.node {
             acc.insert(x.clone(), None);
-        }
-        Pattern::Ctor(_, subs) | Pattern::Tuple(subs) => {
-            for s in subs {
-                pat_vars(s, acc);
-            }
-        }
-        Pattern::Record(_, fields, _) => {
-            for (_, p2) in fields {
-                pat_vars(p2, acc);
-            }
-        }
-        // Alternatives bind the same names, so the first one names them all.
-        Pattern::Or(alts) => {
-            if let Some(first) = alts.first() {
-                pat_vars(first, acc);
-            }
         }
     }
 }

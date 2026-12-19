@@ -1,17 +1,21 @@
 //! Producer coincidence, fold uniformity, and escape analysis.
 
+use std::borrow::Cow;
+
+use prism_common::worklist::{Descend, Stack, Stk};
 use prism_syntax::names::{is_var_op, ENTRY_POINT};
 
 use crate::core::effect_shape::preserving_read;
 
+use super::super::walk::each_subcomp;
 use super::super::{latent, peel, walk};
 use super::judgment::{judge_arms, judge_handle, ClauseClass, HandleClass};
 use super::mono::carrier_rows;
 use super::{
-    collect_ops, each_subcomp, flow, free_comp_vars, name_ambient, pins, plan_producer, BTreeMap,
-    BTreeSet, CoreType, EarlyExitMode, EffRow, FoldAKind, FoldPlan, Latent, Loc, Sig,
-    StateAnalysis, StateAnswerMode, Sym, ThunkFlow, Type, TypedBinder, TypedComp, TypedCompKind,
-    TypedCoreFn, TypedHandleOp, TypedPattern, TypedValue, TypedValueKind, VerifyEnv,
+    collect_ops, flow, free_comp_vars, name_ambient, pins, plan_producer, BTreeMap, BTreeSet,
+    CoreType, EarlyExitMode, EffRow, FoldAKind, FoldPlan, Latent, Loc, Sig, StateAnalysis,
+    StateAnswerMode, Sym, ThunkFlow, Type, TypedBinder, TypedComp, TypedCompKind, TypedCoreFn,
+    TypedHandleOp, TypedPattern, TypedValue, TypedValueKind, VerifyEnv,
 };
 
 /// The eligibility prologue: a program can fuse only if it lets nothing latent
@@ -175,12 +179,15 @@ fn pinned_consumers(
 /// spell their own; as cells the callback is a closure like any other.
 fn arrow_payloads(ops: &BTreeSet<Sym>, env: &VerifyEnv) -> BTreeSet<Sym> {
     fn arrow(ty: &Type) -> bool {
-        match ty {
-            Type::Fun(..) => true,
-            Type::Con(_, args) => args.iter().any(arrow),
-            Type::Tuple(ts) => ts.iter().any(arrow),
-            _ => false,
+        let mut pending = vec![ty];
+        while let Some(ty) = pending.pop() {
+            match ty {
+                Type::Fun(..) => return true,
+                Type::Con(_, parts) | Type::Tuple(parts) => pending.extend(parts),
+                _ => {}
+            }
         }
+        false
     }
     ops.iter()
         .copied()
@@ -427,20 +434,27 @@ fn promoted_handles(
 
 /// The pre-threading type of the thunk a handle body forces.
 pub(super) fn forced_source_type(c: &TypedComp) -> Option<CoreType> {
-    match c.kind() {
-        TypedCompKind::App { callee, .. } => match callee.kind() {
-            TypedCompKind::Force(v) => Some(peel(v).ty().clone()),
-            _ => None,
-        },
-        TypedCompKind::Bind(m, _, n) => forced_source_type(m).or_else(|| forced_source_type(n)),
-        _ => None,
+    let mut pending = vec![c];
+    while let Some(c) = pending.pop() {
+        match c.kind() {
+            TypedCompKind::App { callee, .. } => {
+                if let TypedCompKind::Force(v) = callee.kind() {
+                    return Some(peel(v).ty().clone());
+                }
+            }
+            TypedCompKind::Bind(m, _, n) => pending.extend([&**n, &**m]),
+            _ => {}
+        }
     }
+    None
 }
 
 /// The open tail at the end of a row, if any.
-pub(super) fn row_tail(row: &EffRow) -> Option<Sym> {
+pub(super) fn row_tail(mut row: &EffRow) -> Option<Sym> {
+    while let EffRow::Extend(_, rest) = row {
+        row = rest;
+    }
     match row {
-        EffRow::Extend(_, rest) => row_tail(rest),
         EffRow::Var(name) => Some(*name),
         _ => None,
     }
@@ -463,7 +477,7 @@ pub(super) fn lexical_types(
         ok: bool,
     }
     impl Collect<'_> {
-        fn value(&mut self, v: &TypedValue, bound: &BTreeSet<Sym>) {
+        async fn value(&mut self, stk: &mut Stk, v: &TypedValue, bound: &BTreeSet<Sym>) {
             // The bridge reuses the ACTUAL occurrence, instantiations and all,
             // so a name-keyed map is only sound when every free occurrence is
             // byte-identical; a same-typed occurrence at a different
@@ -484,18 +498,20 @@ pub(super) fn lexical_types(
             match &v.kind {
                 TypedValueKind::Reinterpret(inner)
                 | TypedValueKind::NewtypeRepr { value: inner, .. }
-                | TypedValueKind::LoweredRepr { value: inner, .. } => self.value(inner, bound),
-                TypedValueKind::Thunk(body) => self.comp(body, bound),
+                | TypedValueKind::LoweredRepr { value: inner, .. } => {
+                    stk.descend(|stk| self.value(stk, inner, bound)).await;
+                }
+                TypedValueKind::Thunk(body) => stk.descend(|stk| self.comp(stk, body, bound)).await,
                 TypedValueKind::Ctor { fields, .. }
                 | TypedValueKind::Tuple(fields)
                 | TypedValueKind::UnboxedTuple(fields) => {
                     for f in fields {
-                        self.value(f, bound);
+                        stk.descend(|stk| self.value(stk, f, bound)).await;
                     }
                 }
                 TypedValueKind::UnboxedRecord(fields) => {
                     for (_, f) in fields {
-                        self.value(f, bound);
+                        stk.descend(|stk| self.value(stk, f, bound)).await;
                     }
                 }
                 TypedValueKind::Var { .. }
@@ -508,25 +524,25 @@ pub(super) fn lexical_types(
                 | TypedValueKind::Str(_) => {}
             }
         }
-        fn comp(&mut self, c: &TypedComp, bound: &BTreeSet<Sym>) {
+        async fn comp(&mut self, stk: &mut Stk, c: &TypedComp, bound: &BTreeSet<Sym>) {
             match c.kind() {
                 TypedCompKind::Bind(m, x, n) => {
-                    self.comp(m, bound);
+                    stk.descend(|stk| self.comp(stk, m, bound)).await;
                     let mut b2 = bound.clone();
                     b2.insert(x.name());
-                    self.comp(n, &b2);
+                    stk.descend(|stk| self.comp(stk, n, &b2)).await;
                 }
                 TypedCompKind::Lam(ps, body) => {
                     let mut b2 = bound.clone();
                     b2.extend(ps.iter().map(TypedBinder::name));
-                    self.comp(body, &b2);
+                    stk.descend(|stk| self.comp(stk, body, &b2)).await;
                 }
                 TypedCompKind::Case(v, arms) => {
-                    self.value(v, bound);
+                    stk.descend(|stk| self.value(stk, v, bound)).await;
                     for (pat, arm) in arms {
                         let mut b2 = bound.clone();
                         pattern_binders(pat, &mut b2);
-                        self.comp(arm, &b2);
+                        stk.descend(|stk| self.comp(stk, arm, &b2)).await;
                     }
                 }
                 TypedCompKind::Handle {
@@ -536,33 +552,40 @@ pub(super) fn lexical_types(
                     return_body,
                     finally_body,
                 } => {
-                    self.comp(body, bound);
+                    stk.descend(|stk| self.comp(stk, body, bound)).await;
                     if let Some(finally_body) = finally_body {
-                        self.comp(finally_body, bound);
+                        stk.descend(|stk| self.comp(stk, finally_body, bound)).await;
                     }
                     for arm in ops.arms() {
                         let mut b2 = bound.clone();
                         b2.extend(arm.params().iter().map(TypedBinder::name));
                         b2.insert(arm.resume().name());
-                        self.comp(arm.body(), &b2);
+                        stk.descend(|stk| self.comp(stk, arm.body(), &b2)).await;
                     }
                     if let Some(rb) = return_body {
                         let mut b2 = bound.clone();
                         if let Some(binder) = return_binder {
                             b2.insert(binder.name());
                         }
-                        self.comp(rb, &b2);
+                        stk.descend(|stk| self.comp(stk, rb, &b2)).await;
                     }
                 }
                 TypedCompKind::WithReuse { token, freed, body } => {
-                    self.value(freed, bound);
+                    stk.descend(|stk| self.value(stk, freed, bound)).await;
                     let mut b2 = bound.clone();
                     b2.insert(token.name());
-                    self.comp(body, &b2);
+                    stk.descend(|stk| self.comp(stk, body, &b2)).await;
                 }
                 _ => {
-                    walk::each_value(c, &mut |v| self.value(v, bound));
-                    walk::each_subcomp(c, &mut |sc| self.comp(sc, bound));
+                    let (mut values, mut subcomps) = (Vec::new(), Vec::new());
+                    walk::each_value(c, &mut |v| values.push(v));
+                    each_subcomp(c, &mut |sc| subcomps.push(sc));
+                    for v in values {
+                        stk.descend(|stk| self.value(stk, v, bound)).await;
+                    }
+                    for sc in subcomps {
+                        stk.descend(|stk| self.comp(stk, sc, bound)).await;
+                    }
                 }
             }
         }
@@ -572,7 +595,10 @@ pub(super) fn lexical_types(
         out: BTreeMap::new(),
         ok: true,
     };
-    collect.comp(c, &BTreeSet::new());
+    let bound = BTreeSet::new();
+    Stack::new()
+        .enter(|stk| collect.comp(stk, c, &bound))
+        .finish();
     collect.ok.then_some(collect.out)
 }
 
@@ -616,29 +642,56 @@ pub fn produces(
     latent: &Latent,
     flow: &ThunkFlow,
 ) -> bool {
-    match c.kind() {
-        TypedCompKind::Do { operation, .. } => ops.contains(operation),
-        TypedCompKind::Call { callee, .. } => latent
-            .get(callee)
-            .is_some_and(|s| s.iter().any(|m| ops.contains(&m.id))),
-        TypedCompKind::App { callee, .. } => {
-            matches!(callee.kind(), TypedCompKind::Force(v)
-                if flow::value_sig_in(v, loc, latent, flow).iter().any(|m| ops.contains(&m.id)))
-        }
-        TypedCompKind::Bind(m, x, n) => {
-            produces(m, loc, ops, latent, flow) || {
-                let loc2 = flow::bind_loc(m, x, loc, latent, flow);
-                produces(n, &loc2, ops, latent, flow)
+    // A computation to test where it stands, or the rest of a bind whose head
+    // did not produce: only then is the location past the head worth deriving.
+    enum Task<'a> {
+        Test(&'a TypedComp, Cow<'a, Loc>),
+        Rest(&'a TypedComp, &'a TypedBinder, &'a TypedComp, Cow<'a, Loc>),
+    }
+    let mut pending = Vec::new();
+    let mut task = Task::Test(c, Cow::Borrowed(loc));
+    loop {
+        let (c, loc) = match task {
+            Task::Test(c, loc) => (c, loc),
+            Task::Rest(m, x, n, loc) => (n, Cow::Owned(flow::bind_loc(m, x, &loc, latent, flow))),
+        };
+        let found = match c.kind() {
+            TypedCompKind::Do { operation, .. } => ops.contains(operation),
+            TypedCompKind::Call { callee, .. } => latent
+                .get(callee)
+                .is_some_and(|s| s.iter().any(|m| ops.contains(&m.id))),
+            TypedCompKind::App { callee, .. } => {
+                matches!(callee.kind(), TypedCompKind::Force(v)
+                    if flow::value_sig_in(v, &loc, latent, flow).iter().any(|m| ops.contains(&m.id)))
             }
+            TypedCompKind::Bind(m, x, n) => {
+                pending.push(Task::Rest(m, x, n, loc.clone()));
+                pending.push(Task::Test(m, loc));
+                false
+            }
+            TypedCompKind::If(_, t, e) => {
+                pending.push(Task::Test(e, loc.clone()));
+                pending.push(Task::Test(t, loc));
+                false
+            }
+            TypedCompKind::Case(_, arms) => {
+                let bodies = arms.iter().rev();
+                pending.extend(bodies.map(|(_, body)| Task::Test(body, loc.clone())));
+                false
+            }
+            TypedCompKind::Mask(_, body) => {
+                pending.push(Task::Test(body, loc));
+                false
+            }
+            _ => false,
+        };
+        if found {
+            return true;
         }
-        TypedCompKind::If(_, t, e) => {
-            produces(t, loc, ops, latent, flow) || produces(e, loc, ops, latent, flow)
-        }
-        TypedCompKind::Case(_, arms) => arms
-            .iter()
-            .any(|(_, body)| produces(body, loc, ops, latent, flow)),
-        TypedCompKind::Mask(_, body) => produces(body, loc, ops, latent, flow),
-        _ => false,
+        let Some(next) = pending.pop() else {
+            return false;
+        };
+        task = next;
     }
 }
 
@@ -657,15 +710,18 @@ pub fn tail_kind(
     latent: &Latent,
     flow: &ThunkFlow,
 ) -> Option<FoldAKind> {
-    match m.kind() {
-        TypedCompKind::Do { operation, .. } if ops.contains(operation) => {
-            kinds.get(operation).copied()
+    let (mut m, mut loc) = (m, Cow::Borrowed(loc));
+    loop {
+        match m.kind() {
+            TypedCompKind::Do { operation, .. } if ops.contains(operation) => {
+                return kinds.get(operation).copied();
+            }
+            TypedCompKind::Bind(mm, x, n) if !produces(mm, &loc, ops, latent, flow) => {
+                loc = Cow::Owned(flow::bind_loc(mm, x, &loc, latent, flow));
+                m = n;
+            }
+            _ => return None,
         }
-        TypedCompKind::Bind(mm, x, n) if !produces(mm, loc, ops, latent, flow) => {
-            let loc2 = flow::bind_loc(mm, x, loc, latent, flow);
-            tail_kind(n, &loc2, ops, kinds, latent, flow)
-        }
-        _ => None,
     }
 }
 
@@ -706,19 +762,40 @@ fn binds_produced_value(
     latent: &Latent,
     flow: &ThunkFlow,
 ) -> bool {
-    let mut found = false;
-    let mut values = |c: &TypedComp, loc: &Loc| {
-        walk::each_value(c, &mut |v| {
-            if let TypedValueKind::Thunk(body) = &peel(v).kind {
-                found |= binds_produced_value(body, loc, ops, plan, latent, flow);
-            }
-        });
-    };
+    Stack::new()
+        .enter(|stk| binds_produced_step(stk, c, loc, ops, plan, latent, flow))
+        .finish()
+}
+
+/// The thunk bodies a computation's immediate values hold, then its immediate
+/// sub-computations: the order the per-scope scans below descend in.
+fn thunks_then_subcomps(c: &TypedComp) -> Vec<&TypedComp> {
+    let mut children = Vec::new();
+    walk::each_value(c, &mut |v| {
+        if let TypedValueKind::Thunk(body) = &peel(v).kind {
+            children.push(&**body);
+        }
+    });
+    each_subcomp(c, &mut |sc| children.push(sc));
+    children
+}
+
+async fn binds_produced_step(
+    stk: &mut Stk,
+    c: &TypedComp,
+    loc: &Loc,
+    ops: &BTreeSet<Sym>,
+    plan: &FoldPlan,
+    latent: &Latent,
+    flow: &ThunkFlow,
+) -> bool {
     let TypedCompKind::Bind(m, x, n) = c.kind() else {
-        values(c, loc);
-        each_subcomp(c, &mut |sc| {
-            found |= binds_produced_value(sc, loc, ops, plan, latent, flow);
-        });
+        let mut found = false;
+        for child in thunks_then_subcomps(c) {
+            found |= stk
+                .descend(|stk| binds_produced_step(stk, child, loc, ops, plan, latent, flow))
+                .await;
+        }
         return found;
     };
     let rebuilt =
@@ -726,10 +803,16 @@ fn binds_produced_value(
     let read = !rebuilt
         && needs_producer_result(m, loc, ops, plan, latent, flow)
         && free_comp_vars(n).contains(&x.name());
-    read || binds_produced_value(m, loc, ops, plan, latent, flow) || {
-        let loc2 = flow::bind_loc(m, x, loc, latent, flow);
-        binds_produced_value(n, &loc2, ops, plan, latent, flow)
+    if read
+        || stk
+            .descend(|stk| binds_produced_step(stk, m, loc, ops, plan, latent, flow))
+            .await
+    {
+        return true;
     }
+    let loc2 = flow::bind_loc(m, x, loc, latent, flow);
+    stk.descend(|stk| binds_produced_step(stk, n, &loc2, ops, plan, latent, flow))
+        .await
 }
 
 // In a producer-answer fold, threading reassociates (a ; b) ; c before
@@ -743,14 +826,15 @@ fn needs_producer_result(
     latent: &Latent,
     flow: &ThunkFlow,
 ) -> bool {
+    let (mut head, mut loc) = (head, Cow::Borrowed(loc));
     if plan.answer == StateAnswerMode::Producer {
-        if let TypedCompKind::Bind(m, x, n) = head.kind() {
-            let inner = flow::bind_loc(m, x, loc, latent, flow);
-            return needs_producer_result(n, &inner, ops, plan, latent, flow);
+        while let TypedCompKind::Bind(m, x, n) = head.kind() {
+            loc = Cow::Owned(flow::bind_loc(m, x, &loc, latent, flow));
+            head = n;
         }
     }
-    produces(head, loc, ops, latent, flow)
-        && tail_kind(head, loc, ops, &plan.kinds, latent, flow).is_none()
+    produces(head, &loc, ops, latent, flow)
+        && tail_kind(head, &loc, ops, &plan.kinds, latent, flow).is_none()
 }
 
 /// Whether a computation's result value coincides with the threaded accumulator,
@@ -770,29 +854,30 @@ fn value_coincident(
     flow: &ThunkFlow,
     visited: &mut BTreeSet<Sym>,
 ) -> bool {
-    match c.kind() {
-        TypedCompKind::Do { operation, .. } => reads.contains(operation),
-        TypedCompKind::Bind(_, _, n) => value_coincident(n, reads, fns, latent, flow, visited),
-        TypedCompKind::If(_, t, e) => {
-            value_coincident(t, reads, fns, latent, flow, visited)
-                && value_coincident(e, reads, fns, latent, flow, visited)
-        }
-        TypedCompKind::Case(_, arms) => arms
-            .iter()
-            .all(|(_, body)| value_coincident(body, reads, fns, latent, flow, visited)),
-        TypedCompKind::Mask(_, body) => value_coincident(body, reads, fns, latent, flow, visited),
-        TypedCompKind::Call { callee, .. } if produces(c, &Loc::new(), reads, latent, flow) => {
-            // A recursive cycle is coinductively fine: its non-recursive tails are
-            // checked on first visit.
-            if !visited.insert(*callee) {
-                return true;
+    // Every tail must coincide, so the first one that does not settles it and
+    // the tails still pending are never looked at.
+    let mut pending = vec![c];
+    while let Some(c) = pending.pop() {
+        match c.kind() {
+            TypedCompKind::Do { operation, .. } if reads.contains(operation) => {}
+            TypedCompKind::Bind(_, _, n) => pending.push(n),
+            TypedCompKind::If(_, t, e) => pending.extend([&**e, &**t]),
+            TypedCompKind::Case(_, arms) => pending.extend(arms.iter().rev().map(|(_, b)| b)),
+            TypedCompKind::Mask(_, body) => pending.push(body),
+            TypedCompKind::Call { callee, .. } if produces(c, &Loc::new(), reads, latent, flow) => {
+                // A recursive cycle is coinductively fine: its non-recursive tails are
+                // checked on first visit.
+                if visited.insert(*callee) {
+                    let Some(f) = fns.iter().find(|f| f.name() == *callee) else {
+                        return false;
+                    };
+                    pending.push(f.body());
+                }
             }
-            fns.iter()
-                .find(|f| f.name() == *callee)
-                .is_some_and(|f| value_coincident(f.body(), reads, fns, latent, flow, visited))
+            _ => return false,
         }
-        _ => false,
     }
+    true
 }
 
 /// A producer can return just the accumulator only if every fold body
@@ -1320,9 +1405,11 @@ pub(super) fn is_take(arm: &TypedHandleOp, latent: &Latent) -> bool {
 
 /// The branches of a take clause's tail `if`, skipping its leading counter-test
 /// binds. `None` when the clause is not that shape.
-fn tail_if(c: &TypedComp) -> Option<(&TypedComp, &TypedComp)> {
+fn tail_if(mut c: &TypedComp) -> Option<(&TypedComp, &TypedComp)> {
+    while let TypedCompKind::Bind(_, _, n) = c.kind() {
+        c = n;
+    }
     match c.kind() {
-        TypedCompKind::Bind(_, _, n) => tail_if(n),
         TypedCompKind::If(_, t, e) => Some((t, e)),
         _ => None,
     }
@@ -1368,22 +1455,32 @@ fn mixed_call(
     flow: &ThunkFlow,
     mixed: &mut BTreeSet<Sym>,
 ) {
+    Stack::new()
+        .enter(|stk| mixed_call_step(stk, c, loc, ops, latent, flow, mixed))
+        .finish();
+}
+
+async fn mixed_call_step(
+    stk: &mut Stk,
+    c: &TypedComp,
+    loc: &Loc,
+    ops: &BTreeSet<Sym>,
+    latent: &Latent,
+    flow: &ThunkFlow,
+    mixed: &mut BTreeSet<Sym>,
+) {
     let carried = |sig: &Sig| -> BTreeSet<Sym> {
         sig.iter()
             .map(|m| m.id)
             .filter(|op| ops.contains(op))
             .collect()
     };
-    let values = |c: &TypedComp, loc: &Loc, mixed: &mut BTreeSet<Sym>| {
-        walk::each_value(c, &mut |v| {
-            if let TypedValueKind::Thunk(body) = &peel(v).kind {
-                mixed_call(body, loc, ops, latent, flow, mixed);
-            }
-        });
-    };
     match c.kind() {
         TypedCompKind::Call { callee, args, .. } => {
-            values(c, loc, mixed);
+            for body in thunks_then_subcomps(c) {
+                stk.descend(|stk| mixed_call_step(stk, body, loc, ops, latent, flow, mixed))
+                    .await;
+            }
             if let Some(slots) = flow.param.get(callee) {
                 for (slot, a) in slots.iter().zip(args) {
                     let slot = carried(slot);
@@ -1395,15 +1492,17 @@ fn mixed_call(
             }
         }
         TypedCompKind::Bind(m, x, n) => {
-            mixed_call(m, loc, ops, latent, flow, mixed);
+            stk.descend(|stk| mixed_call_step(stk, m, loc, ops, latent, flow, mixed))
+                .await;
             let loc2 = flow::bind_loc(m, x, loc, latent, flow);
-            mixed_call(n, &loc2, ops, latent, flow, mixed);
+            stk.descend(|stk| mixed_call_step(stk, n, &loc2, ops, latent, flow, mixed))
+                .await;
         }
         _ => {
-            values(c, loc, mixed);
-            each_subcomp(c, &mut |sc| {
-                mixed_call(sc, loc, ops, latent, flow, mixed);
-            });
+            for child in thunks_then_subcomps(c) {
+                stk.descend(|stk| mixed_call_step(stk, child, loc, ops, latent, flow, mixed))
+                    .await;
+            }
         }
     }
 }

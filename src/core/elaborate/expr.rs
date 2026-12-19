@@ -2,19 +2,21 @@
 //! anonymous Core computations. Declaration and program orchestration stay in
 //! the parent module; dictionary, match, and show support live in siblings.
 
+use prism_common::worklist::{Descend, Stack, Stk};
 use std::{mem, slice};
 
 use crate::core::builtins::{OUTPUT_BUILTINS, PRINTLN};
 use crate::tc::infer_in_scope;
+
 use prism_syntax::{kw, names};
 
 use super::{
     builtin, show, small_int, to_float_lit, to_wrapped_i64, to_wrapped_u64, wrap_binds, BTreeSet,
     BinOp, Builtin, Comp, CoreOp, CorePhase, CtorInfo, Dict, Elab, Env, Error, Expansion,
     ExpansionMap, Expr, Indexable, IntLit, IoOp, Locals, NegLane, NodeId, NodeRes, Rc, Suffix, Sym,
-    Type, Value, CONS, DIV_CLASS, DIV_MOD_METHOD, DIV_QUOT_METHOD, ELAB_GROW_STACK, ELAB_MIN_STACK,
-    EQ_CLASS, EQ_METHOD, NIL, NUM_ADD_METHOD, NUM_CLASS, NUM_FROMINT_METHOD, NUM_MUL_METHOD,
-    NUM_NEG_METHOD, NUM_SUB_METHOD, ORD_CLASS, ORD_METHOD, S, SHOW_CLASS,
+    Type, Value, CONS, DIV_CLASS, DIV_MOD_METHOD, DIV_QUOT_METHOD, EQ_CLASS, EQ_METHOD, NIL,
+    NUM_ADD_METHOD, NUM_CLASS, NUM_FROMINT_METHOD, NUM_MUL_METHOD, NUM_NEG_METHOD, NUM_SUB_METHOD,
+    ORD_CLASS, ORD_METHOD, S, SHOW_CLASS,
 };
 
 impl Elab<'_> {
@@ -25,8 +27,9 @@ impl Elab<'_> {
     // Lower a product literal: elaborate each element to a fresh bound variable in
     // order, then return the product value `mk` builds from those variables.
     // Shared by boxed tuples and unboxed tuples, which differ only in `mk`.
-    pub(super) fn elab_product(
+    pub(super) async fn elab_product(
         &mut self,
+        stk: &mut Stk,
         elems: &[S<Expr<CorePhase>>],
         locals: &Locals,
         mk: impl FnOnce(Vec<Value>) -> Value,
@@ -34,7 +37,7 @@ impl Elab<'_> {
         let mut binds = Vec::new();
         let mut vals = Vec::new();
         for elem in elems {
-            let c = self.elab(elem, locals)?;
+            let c = self.elab_child(stk, elem, locals).await?;
             let v = self.fresh();
             binds.push((c, v.clone()));
             vals.push(Value::Var(v.into()));
@@ -178,8 +181,9 @@ impl Elab<'_> {
     // zero). The node is deliberately not a `0 - x` subtract: it lowers to a true
     // `fneg` on the float lane, and it is the byte-identical target the `Num`
     // negate method re-elaborates to.
-    pub(super) fn elab_neg(
+    pub(super) async fn elab_neg(
         &mut self,
+        stk: &mut Stk,
         inner: &S<Expr<CorePhase>>,
         id: NodeId,
         locals: &Locals,
@@ -198,7 +202,7 @@ impl Elab<'_> {
             Expr::Float(f) => return Ok(Comp::Return(Value::Float(-f))),
             _ => {}
         }
-        let c = self.elab(inner, locals)?;
+        let c = self.elab_child(stk, inner, locals).await?;
         let v = self.fresh();
         let operand = Value::Var(v.clone().into());
         // A `Num`-polymorphic operand dispatches through the `negated` method; a
@@ -246,8 +250,10 @@ impl Elab<'_> {
         )
     }
 
-    pub(super) fn elab_eq(
+    #[allow(clippy::too_many_arguments)] // The stack is an explicit continuation parameter.
+    pub(super) async fn elab_eq(
         &mut self,
+        stk: &mut Stk,
         op: BinOp,
         a: &S<Expr<CorePhase>>,
         b: &S<Expr<CorePhase>>,
@@ -255,8 +261,8 @@ impl Elab<'_> {
         span: marginalia::Span,
         locals: &Locals,
     ) -> Result<Comp, Error> {
-        let ca = self.elab(a, locals)?;
-        let cb = self.elab(b, locals)?;
+        let ca = self.elab_child(stk, a, locals).await?;
+        let cb = self.elab_child(stk, b, locals).await?;
         let va = self.fresh();
         let vb = self.fresh();
         let args = vec![Value::Var(va.clone().into()), Value::Var(vb.clone().into())];
@@ -334,16 +340,17 @@ impl Elab<'_> {
     // itself becomes the primitive comparison of that Int against zero. Only
     // reached when the typechecker recorded a dictionary for this node; the
     // primitive numeric lanes stay on the generic `Expr::Bin` arm.
-    pub(super) fn elab_ord(
+    pub(super) async fn elab_ord(
         &mut self,
+        stk: &mut Stk,
         op: BinOp,
         a: &S<Expr<CorePhase>>,
         b: &S<Expr<CorePhase>>,
         id: NodeId,
         locals: &Locals,
     ) -> Result<Comp, Error> {
-        let ca = self.elab(a, locals)?;
-        let cb = self.elab(b, locals)?;
+        let ca = self.elab_child(stk, a, locals).await?;
+        let cb = self.elab_child(stk, b, locals).await?;
         let va = self.fresh();
         let vb = self.fresh();
         let args = vec![Value::Var(va.clone().into()), Value::Var(vb.clone().into())];
@@ -396,8 +403,9 @@ impl Elab<'_> {
     // `<`. Only reached when the typechecker recorded a dictionary for this node;
     // a monomorphic lane stays on the direct-primitive arm below. The method
     // returns the result value directly (no comparison-to-zero step).
-    pub(super) fn elab_arith(
+    pub(super) async fn elab_arith(
         &mut self,
+        stk: &mut Stk,
         op: BinOp,
         a: &S<Expr<CorePhase>>,
         b: &S<Expr<CorePhase>>,
@@ -407,8 +415,8 @@ impl Elab<'_> {
         let (class, method) = Self::arith_method(op).ok_or_else(|| {
             Error::InternalInvariant(format!("`{op:?}` is not a tower arithmetic op"))
         })?;
-        let ca = self.elab(a, locals)?;
-        let cb = self.elab(b, locals)?;
+        let ca = self.elab_child(stk, a, locals).await?;
+        let cb = self.elab_child(stk, b, locals).await?;
         let va = self.fresh();
         let vb = self.fresh();
         let args = vec![Value::Var(va.clone().into()), Value::Var(vb.clone().into())];
@@ -474,13 +482,13 @@ impl Elab<'_> {
 
     // Run one sub-elaboration under a different set of expandable bindings,
     // restoring the caller's on the way out.
-    pub(super) fn with_expansion<R>(
+    pub(super) async fn with_expansion<R>(
         &mut self,
         map: ExpansionMap,
-        under: impl FnOnce(&mut Self) -> R,
+        under: impl AsyncFnOnce(&mut Self) -> R,
     ) -> R {
         let saved = mem::replace(&mut self.expansion, map);
-        let out = under(self);
+        let out = under(self).await;
         self.expansion = saved;
         out
     }
@@ -489,22 +497,27 @@ impl Elab<'_> {
     // binder must go through this: an inner binding of a name a polymorphic
     // `let` also binds shadows that `let`, and expanding the outer value under
     // the inner binding would read the wrong variable.
-    pub(super) fn shadowing<'n, R>(
+    pub(super) async fn shadowing<'n, R>(
         &mut self,
         names: impl IntoIterator<Item = &'n str>,
-        under: impl FnOnce(&mut Self) -> R,
+        under: impl AsyncFnOnce(&mut Self) -> R,
     ) -> R {
         let mut scoped = self.expansion.clone();
         for name in names {
             scoped.remove(name);
         }
-        self.with_expansion(scoped, under)
+        self.with_expansion(scoped, under).await
     }
 
     /// A block extends one scope. Only generalized values retain a snapshot
     /// of the bindings visible at their definition, before their own name.
-    fn elab_lets(&mut self, first: &S<Expr<CorePhase>>, locals: &Locals) -> Result<Comp, Error> {
-        self.with_expansion(self.expansion.clone(), |elab| {
+    async fn elab_lets(
+        &mut self,
+        stk: &mut Stk,
+        first: &S<Expr<CorePhase>>,
+        locals: &Locals,
+    ) -> Result<Comp, Error> {
+        self.with_expansion(self.expansion.clone(), async |elab| {
             let mut scope = locals.clone();
             let mut fallback = None;
             let mut binds = Vec::new();
@@ -519,7 +532,7 @@ impl Elab<'_> {
                     elab.expansion.insert(name.clone(), bound);
                     None
                 } else {
-                    binds.push((elab.elab(value, &scope)?, name.clone()));
+                    binds.push((elab.elab_child(stk, value, &scope).await?, name.clone()));
                     let ty = elab.closed_ty(value).or_else(|| {
                         let (env, _) = fallback.get_or_insert_with(|| elab.local_env(&scope));
                         elab.infer_scoped(value, env)
@@ -543,18 +556,81 @@ impl Elab<'_> {
                 scope.insert(name.clone(), ty);
                 tail = rest;
             }
-            Ok(wrap_binds(binds, elab.elab(tail, &scope)?))
+            Ok(wrap_binds(binds, elab.elab_child(stk, tail, &scope).await?))
         })
+        .await
+    }
+
+    // Both short-circuit operators lower to a branch. Allocate its binder
+    // after elaborating the children so temporary identities stay stable.
+    async fn elab_branch(
+        &mut self,
+        stk: &mut Stk,
+        root: &S<Expr<CorePhase>>,
+        locals: &Locals,
+    ) -> Result<Comp, Error> {
+        enum Step<'a> {
+            Visit(&'a S<Expr<CorePhase>>),
+            Bool(bool),
+            Finish,
+        }
+        let mut results = Vec::new();
+        let mut work = vec![Step::Visit(root)];
+        while let Some(step) = work.pop() {
+            match step {
+                Step::Visit(node) => match &node.node {
+                    Expr::If(c, t, e) => {
+                        work.extend([Step::Finish, Step::Visit(e), Step::Visit(t), Step::Visit(c)]);
+                    }
+                    Expr::Bin(BinOp::And, a, b) => work.extend([
+                        Step::Finish,
+                        Step::Bool(false),
+                        Step::Visit(b),
+                        Step::Visit(a),
+                    ]),
+                    Expr::Bin(BinOp::Or, a, b) => work.extend([
+                        Step::Finish,
+                        Step::Visit(b),
+                        Step::Bool(true),
+                        Step::Visit(a),
+                    ]),
+                    _ => results.push(self.elab_child(stk, node, locals).await?),
+                },
+                Step::Bool(b) => results.push(Comp::Return(Value::Bool(b))),
+                Step::Finish => {
+                    let no = results.pop().expect("else branch");
+                    let yes = results.pop().expect("then branch");
+                    let test = results.pop().expect("condition");
+                    let binder = self.fresh().into();
+                    results.push(Comp::Bind(
+                        Box::new(test),
+                        binder,
+                        Box::new(Comp::If(Value::Var(binder), Box::new(yes), Box::new(no))),
+                    ));
+                }
+            }
+        }
+        Ok(results.pop().expect("branch result"))
     }
 
     pub(super) fn elab(&mut self, e: &S<Expr<CorePhase>>, locals: &Locals) -> Result<Comp, Error> {
-        stacker::maybe_grow(ELAB_MIN_STACK, ELAB_GROW_STACK, || {
-            self.elab_inner(e, locals)
-        })
+        Stack::new()
+            .enter(|stk| self.elab_step(stk, e, locals))
+            .finish()
     }
 
-    pub(super) fn elab_inner(
+    pub(super) async fn elab_child(
         &mut self,
+        stk: &mut Stk,
+        e: &S<Expr<CorePhase>>,
+        locals: &Locals,
+    ) -> Result<Comp, Error> {
+        stk.descend(|stk| self.elab_step(stk, e, locals)).await
+    }
+
+    async fn elab_step(
+        &mut self,
+        stk: &mut Stk,
         e: &S<Expr<CorePhase>>,
         locals: &Locals,
     ) -> Result<Comp, Error> {
@@ -581,7 +657,10 @@ impl Elab<'_> {
                     // in the scope and expansion map it was written in, so this
                     // use gets the type checking chose for this use.
                     let outer = bound.snapshot.clone();
-                    self.with_expansion(outer, |s| s.elab(&bound.value, &bound.locals))?
+                    self.with_expansion(outer, async |s| {
+                        s.elab_child(stk, &bound.value, &bound.locals).await
+                    })
+                    .await?
                 } else if locals.contains_key(x) {
                     Comp::Return(Value::Var(x.clone().into()))
                 } else if let Some(body) = self.consts.get(x).copied() {
@@ -589,7 +668,10 @@ impl Elab<'_> {
                     // an empty scope; the expandable bindings empty with it, or
                     // a polymorphic `let` at the use site would capture the
                     // constant's reference to a same-named global.
-                    self.with_expansion(ExpansionMap::new(), |s| s.elab(body, &Locals::new()))?
+                    self.with_expansion(ExpansionMap::new(), async |s| {
+                        s.elab_child(stk, body, &Locals::new()).await
+                    })
+                    .await?
                 } else if self.hir.evidence(e.id).is_some() {
                     self.constrained_value(x, e.id)?
                 } else if self.needs_dict(x) {
@@ -609,53 +691,32 @@ impl Elab<'_> {
                 };
                 self.constrained_value(x, e.id)?
             }
-            Expr::Index(recv, key) => self.elab_index(recv, key, None, locals)?,
-            Expr::IndexSet(recv, key, val) => self.elab_index(recv, key, Some(val), locals)?,
-            Expr::Ann(inner, _) => self.elab(inner, locals)?,
-            Expr::Bin(BinOp::And, a, b) => {
-                let ca = self.elab(a, locals)?;
-                let cb = self.elab(b, locals)?;
-                let va = self.fresh();
-                Comp::Bind(
-                    Box::new(ca),
-                    va.clone().into(),
-                    Box::new(Comp::If(
-                        Value::Var(va.into()),
-                        Box::new(cb),
-                        Box::new(Comp::Return(Value::Bool(false))),
-                    )),
-                )
+            Expr::Index(recv, key) => self.elab_index(stk, recv, key, None, locals).await?,
+            Expr::IndexSet(recv, key, val) => {
+                self.elab_index(stk, recv, key, Some(val), locals).await?
             }
-            Expr::Bin(BinOp::Or, a, b) => {
-                let ca = self.elab(a, locals)?;
-                let cb = self.elab(b, locals)?;
-                let va = self.fresh();
-                Comp::Bind(
-                    Box::new(ca),
-                    va.clone().into(),
-                    Box::new(Comp::If(
-                        Value::Var(va.into()),
-                        Box::new(Comp::Return(Value::Bool(true))),
-                        Box::new(cb),
-                    )),
-                )
+            Expr::Ann(inner, _) => self.elab_child(stk, inner, locals).await?,
+            Expr::If(..) | Expr::Bin(BinOp::And | BinOp::Or, ..) => {
+                return self.elab_branch(stk, e, locals).await
             }
             Expr::Bin(op @ (BinOp::Eq | BinOp::Ne), a, b) => {
-                self.elab_eq(*op, a, b, e.id, e.span, locals)?
+                self.elab_eq(stk, *op, a, b, e.id, e.span, locals).await?
             }
             Expr::Bin(op @ (BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge), a, b)
                 if self.hir.evidence(e.id).is_some() =>
             {
-                self.elab_ord(*op, a, b, e.id, locals)?
+                self.elab_ord(stk, *op, a, b, e.id, locals).await?
             }
             Expr::Bin(
                 op @ (BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Rem),
                 a,
                 b,
-            ) if self.hir.evidence(e.id).is_some() => self.elab_arith(*op, a, b, e.id, locals)?,
+            ) if self.hir.evidence(e.id).is_some() => {
+                self.elab_arith(stk, *op, a, b, e.id, locals).await?
+            }
             Expr::Bin(op, a, b) => {
-                let ca = self.elab(a, locals)?;
-                let cb = self.elab(b, locals)?;
+                let ca = self.elab_child(stk, a, locals).await?;
+                let cb = self.elab_child(stk, b, locals).await?;
                 let va = self.fresh();
                 let vb = self.fresh();
                 let lhs_val = Value::Var(va.clone().into());
@@ -679,49 +740,48 @@ impl Elab<'_> {
                     Box::new(Comp::Bind(Box::new(cb), vb.into(), Box::new(prim))),
                 )
             }
-            Expr::Neg(inner) => self.elab_neg(inner, e.id, locals)?,
-            Expr::If(c, t, e2) => {
-                let cc = self.elab(c, locals)?;
-                let ct = self.elab(t, locals)?;
-                let ce = self.elab(e2, locals)?;
-                let vc = self.fresh();
-                Comp::Bind(
-                    Box::new(cc),
-                    vc.clone().into(),
-                    Box::new(Comp::If(Value::Var(vc.into()), Box::new(ct), Box::new(ce))),
-                )
-            }
-            Expr::Let(..) => return self.elab_lets(e, locals),
+            Expr::Neg(inner) => self.elab_neg(stk, inner, e.id, locals).await?,
+            Expr::Let(..) => return self.elab_lets(stk, e, locals).await,
             Expr::Lam(ps, body) => {
                 let names = super::binder_names(ps.iter().map(|p| &p.name));
                 let mut l2 = locals.clone();
                 l2.extend(names.iter().map(|n| (n.clone(), None)));
-                let cb = self.shadowing(names.iter().map(String::as_str), |s| s.elab(body, &l2))?;
+                let cb = self
+                    .shadowing(names.iter().map(String::as_str), async |s| {
+                        s.elab_child(stk, body, &l2).await
+                    })
+                    .await?;
                 Comp::Return(Value::Thunk(Box::new(Comp::Lam(
                     names.into_iter().map(Sym::from).collect(),
                     Box::new(cb),
                 ))))
             }
-            Expr::Call(f, args) => self.elab_call(f, args, locals)?,
-            Expr::Pipe(x, f) => self.elab_call(f, slice::from_ref(x), locals)?,
+            Expr::Call(f, args) => self.elab_call(stk, f, args, locals).await?,
+            Expr::Pipe(x, f) => self.elab_call(stk, f, slice::from_ref(x), locals).await?,
             Expr::Match(s, arms) => {
-                let cs = self.elab(s, locals)?;
+                let cs = self.elab_child(stk, s, locals).await?;
                 let vs = self.fresh();
-                let compiled = self.elab_arms(&vs, arms, locals, false)?;
+                let compiled = self.elab_arms(stk, &vs, arms, locals, false).await?;
                 Comp::Bind(Box::new(cs), vs.into(), Box::new(compiled))
             }
-            Expr::UnboxedRecord(fields) => self.elab_unboxed_record(fields, locals)?,
-            Expr::UnboxedField(recv, _) => self.elab_unboxed_field(e.id, recv, e.span, locals)?,
-            Expr::Tuple(elems) => self.elab_product(elems, locals, Value::Tuple)?,
+            Expr::UnboxedRecord(fields) => self.elab_unboxed_record(stk, fields, locals).await?,
+            Expr::UnboxedField(recv, _) => {
+                self.elab_unboxed_field(stk, e.id, recv, e.span, locals)
+                    .await?
+            }
+            Expr::Tuple(elems) => self.elab_product(stk, elems, locals, Value::Tuple).await?,
             // An unboxed tuple lowers exactly like a boxed one; only its Core value
             // node (and later its ABI) differs, so its observable behavior is
             // identical.
-            Expr::UnboxedTuple(elems) => self.elab_product(elems, locals, Value::UnboxedTuple)?,
+            Expr::UnboxedTuple(elems) => {
+                self.elab_product(stk, elems, locals, Value::UnboxedTuple)
+                    .await?
+            }
             Expr::List(elems) => {
                 let nil = Comp::Return(Value::Ctor(NIL.into(), 0, vec![]));
                 let mut acc = nil;
                 for elem in elems.iter().rev() {
-                    let ce = self.elab(elem, locals)?;
+                    let ce = self.elab_child(stk, elem, locals).await?;
                     let ve = self.fresh();
                     let vrest = self.fresh();
                     let cons = Comp::Return(Value::Ctor(
@@ -768,16 +828,20 @@ impl Elab<'_> {
                     _ => acc,
                 }
             }
-            Expr::FieldAccess(recv, field) => self.field_access(e.id, recv, field, locals)?,
-            Expr::RecordCreate(name, fields) => self.elab_record(name, fields, locals)?,
-            Expr::Handle(body, arms, _) => self.elab_handler(body, arms, locals)?,
+            Expr::FieldAccess(recv, field) => {
+                self.field_access(stk, e.id, recv, field, locals).await?
+            }
+            Expr::RecordCreate(name, fields) => self.elab_record(stk, name, fields, locals).await?,
+            Expr::Handle(body, arms, _) => self.elab_handler(stk, body, arms, locals).await?,
             Expr::RecordUpdate(base, name, fields) => {
-                self.elab_record_update(base, name, fields, locals)?
+                self.elab_record_update(stk, base, name, fields, locals)
+                    .await?
             }
             Expr::RecordUpdatePath(base_expr, ups) => {
-                self.elab_update_path(e.id, base_expr, ups, locals)?
+                self.elab_update_path(stk, e.id, base_expr, ups, locals)
+                    .await?
             }
-            Expr::Mask(eff, body) => self.elab_mask(eff, body, locals)?,
+            Expr::Mask(eff, body) => self.elab_mask(stk, eff, body, locals).await?,
             // Sugar is unrepresentable in `Expr<Core>`, so the match is
             // exhaustive without it and no ICE arm is needed.
             #[expect(
@@ -827,8 +891,9 @@ impl Elab<'_> {
         }
     }
 
-    pub(super) fn elab_call(
+    pub(super) async fn elab_call(
         &mut self,
+        stk: &mut Stk,
         f: &S<Expr<CorePhase>>,
         args: &[S<Expr<CorePhase>>],
         locals: &Locals,
@@ -836,7 +901,7 @@ impl Elab<'_> {
         let mut binds = Vec::new();
         let mut vals = Vec::new();
         for a in args {
-            let c = self.elab(a, locals)?;
+            let c = self.elab_child(stk, a, locals).await?;
             let v = self.fresh();
             binds.push((c, v.clone()));
             vals.push(Value::Var(v.into()));
@@ -942,7 +1007,7 @@ impl Elab<'_> {
                 }
             }
             _ => {
-                let cf = self.elab(f, locals)?;
+                let cf = self.elab_child(stk, f, locals).await?;
                 let fv = self.fresh();
                 binds.push((cf, fv.clone()));
                 let force = Comp::Force(Value::Var(fv.into()));
@@ -968,8 +1033,9 @@ impl Elab<'_> {
     }
 
     // Evaluate the receiver, key components and optional replacement left to right.
-    fn elab_index(
+    async fn elab_index(
         &mut self,
+        stk: &mut Stk,
         recv: &S<Expr<CorePhase>>,
         key: &S<Expr<CorePhase>>,
         val: Option<&S<Expr<CorePhase>>>,
@@ -986,7 +1052,7 @@ impl Elab<'_> {
         let mut binds = Vec::new();
         let mut args = Vec::new();
         for expr in std::iter::once(recv).chain(keys).chain(val) {
-            let c = self.elab(expr, locals)?;
+            let c = self.elab_child(stk, expr, locals).await?;
             let name = self.fresh();
             args.push(Value::Var(name.clone().into()));
             binds.push((c, name));

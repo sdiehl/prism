@@ -1,3 +1,4 @@
+use prism_common::worklist::{Descend, Stack, Stk};
 use std::slice;
 
 use super::{
@@ -66,7 +67,9 @@ impl Elab<'_> {
             .into_iter()
             .map(|(p, b)| (vec![spanned(p)], b))
             .collect();
-        let body = self.compile_sub_arms(slice::from_ref(&v), col_arms, None)?;
+        let body = Stack::new()
+            .enter(|stk| self.compile_sub_arms(stk, slice::from_ref(&v), col_arms, None))
+            .finish()?;
         Ok(match wrap {
             Some(s) => Comp::Bind(Box::new(Comp::Return(s)), v.into(), Box::new(body)),
             None => body,
@@ -84,21 +87,26 @@ impl Elab<'_> {
     // the scrutinee against the remaining arms, so the user's names must stay
     // scoped to the guard and body or they would shadow the rest's bindings.
     pub(super) fn freshen(&mut self, p: &Pattern, map: &mut Vec<(String, String)>) -> Pattern {
-        let subs = |me: &mut Self, ps: &[S<Pattern>], map: &mut Vec<(String, String)>| {
-            ps.iter()
-                .map(|s| spanned(me.freshen(&s.node, map)))
-                .collect()
-        };
-        match p {
-            Pattern::Var(x) => {
-                let f = self.fresh();
-                map.push((x.clone(), f.clone()));
-                Pattern::Var(f)
+        let mut pattern = p.clone();
+        let mut pending = vec![&mut pattern];
+        while let Some(node) = pending.pop() {
+            match node {
+                Pattern::Var(x) => {
+                    let f = self.fresh();
+                    map.push((std::mem::replace(x, f.clone()), f));
+                }
+                Pattern::Ctor(_, ps) | Pattern::Tuple(ps) => {
+                    for sub in ps.iter_mut().rev() {
+                        sub.id = NodeId::DUMMY;
+                        sub.span = Span::empty(0);
+                        sub.synth = false;
+                        pending.push(&mut sub.node);
+                    }
+                }
+                _ => {}
             }
-            Pattern::Ctor(n, ps) => Pattern::Ctor(n.clone(), subs(self, ps, map)),
-            Pattern::Tuple(ps) => Pattern::Tuple(subs(self, ps, map)),
-            other => other.clone(),
         }
+        pattern
     }
 
     // A guarded arm compiles to `if cond then body else rest`, where rest
@@ -106,8 +114,9 @@ impl Elab<'_> {
     // routes values the guarded pattern rejects to the same rest. Coverage has
     // proven the unguarded arms exhaustive, so the defensive wildcard on a
     // nested rest is dead code that only keeps the decision tree total.
-    pub(super) fn elab_arms(
+    pub(super) async fn elab_arms(
         &mut self,
+        stk: &mut Stk,
         vs: &str,
         arms: &[Arm<CorePhase>],
         locals: &Locals,
@@ -123,13 +132,18 @@ impl Elab<'_> {
             let bound = arm_binders(&arm.pat);
             let mut l2 = locals.clone();
             l2.extend(bound.clone());
-            let body =
-                self.shadowing(bound.keys().map(String::as_str), |s| s.elab(&arm.body, &l2))?;
+            let body = self
+                .shadowing(bound.keys().map(String::as_str), async |s| {
+                    s.elab_child(stk, &arm.body, &l2).await
+                })
+                .await?;
             cases.push((self.flat_pat(&arm.pat), body));
         }
         let mut join: Option<(Sym, Comp)> = None;
         if let Some(arm) = arms.get(cut) {
-            let rest = self.elab_arms(vs, &arms[cut + 1..], locals, true)?;
+            let rest = stk
+                .descend(|stk| self.elab_arms(stk, vs, &arms[cut + 1..], locals, true))
+                .await?;
             let bound = arm_binders(&arm.pat);
             let mut l2 = locals.clone();
             l2.extend(bound.clone());
@@ -139,9 +153,13 @@ impl Elab<'_> {
             // The guard and the body share the arm's scope, so they share one
             // shadowing window.
             let guarded: Result<(Comp, Comp), Error> = self
-                .shadowing(bound.keys().map(String::as_str), |s| {
-                    Ok((s.elab(g, &l2)?, s.elab(&arm.body, &l2)?))
-                });
+                .shadowing(bound.keys().map(String::as_str), async |s| {
+                    Ok((
+                        s.elab_child(stk, g, &l2).await?,
+                        s.elab_child(stk, &arm.body, &l2).await?,
+                    ))
+                })
+                .await;
             let (cg, cb) = guarded?;
             let flat = self.flat_pat(&arm.pat);
             let mut map = Vec::new();
@@ -213,8 +231,9 @@ impl Elab<'_> {
         (0..n).map(|_| self.fresh()).collect()
     }
 
-    pub(super) fn compile_sub_arms(
+    async fn compile_sub_arms(
         &mut self,
+        stk: &mut Stk,
         field_vars: &[String],
         arms: Vec<(Vec<S<Pattern>>, Comp)>,
         default: Option<Comp>,
@@ -251,6 +270,36 @@ impl Elab<'_> {
             })?;
 
         let col_scrut = Value::Var(field_vars[col].clone().into());
+        // A single product row can surrender its children. Retaining a copy
+        // of each remaining suffix would make a nested product quadratic.
+        if arms.len() == 1 && matches!(arms[0].0[col].node, Pattern::Ctor(..) | Pattern::Tuple(..))
+        {
+            let (mut patterns, body) = arms.into_iter().next().unwrap();
+            let mut head = patterns.remove(col);
+            let (name, fields) = match &mut head.node {
+                Pattern::Ctor(n, fields) => (Some(Sym::from(n.as_str())), fields),
+                Pattern::Tuple(fields) => (None, fields),
+                _ => unreachable!(),
+            };
+            let fresh = self.fresh_fields(fields.len());
+            let vars = splice_vars(field_vars, col, &fresh);
+            patterns.splice(col..col, std::mem::take(fields));
+            let pattern = name.map_or_else(
+                || CorePat::Tuple(binders(&fresh)),
+                |n| CorePat::Ctor(n, binders(&fresh)),
+            );
+            let group = vec![(patterns, body)];
+            let next = stk
+                .descend(|stk| self.compile_sub_arms(stk, &vars, group, default.clone()))
+                .await?;
+            let mut cases = vec![(pattern, next)];
+            if name.is_some() {
+                if let Some(fallback) = default {
+                    cases.push((CorePat::Wild, fallback));
+                }
+            }
+            return Ok(Comp::Case(col_scrut, cases));
+        }
         let mut part = self.partition_arms(arms.clone(), col)?;
 
         // Wildcard/variable rows (column retained, so a `Var` still binds the
@@ -260,7 +309,10 @@ impl Elab<'_> {
         let col_default = if wild.is_empty() {
             default.clone()
         } else {
-            match self.compile_sub_arms(field_vars, wild, default.clone()) {
+            match stk
+                .descend(|stk| self.compile_sub_arms(stk, field_vars, wild, default.clone()))
+                .await
+            {
                 Ok(def) => Some(def),
                 // The wildcard rows alone need not be exhaustive: a later column
                 // may be covered only together with the listed heads. That is
@@ -279,6 +331,7 @@ impl Elab<'_> {
         // mix in one column because coverage groups same-typed patterns together.
         if part.has_bool || !part.lits.is_empty() {
             self.emit_scalar_column(
+                stk,
                 &part,
                 &arms,
                 field_vars,
@@ -287,8 +340,10 @@ impl Elab<'_> {
                 default.as_ref(),
                 col_default,
             )
+            .await
         } else {
             self.emit_case_column(
+                stk,
                 &part,
                 &arms,
                 field_vars,
@@ -297,6 +352,7 @@ impl Elab<'_> {
                 default,
                 col_default,
             )
+            .await
         }
     }
 
@@ -330,40 +386,36 @@ impl Elab<'_> {
     ) -> Result<ArmPartition, Error> {
         let mut part = ArmPartition::default();
         for (subs, body) in arms {
-            let mut node = subs[col].node.clone();
-            if let Pattern::Record(n, fs, sp) = node {
-                node = desugar_record_pat(self.ctors, &n, &fs, sp);
-            }
-            match node {
+            match &self.flat_pat(&subs[col]) {
                 Pattern::Ctor(name, sub_subs) => part
                     .ctors
-                    .entry(name)
+                    .entry(name.clone())
                     .or_default()
-                    .push((expand_col(&subs, col, &sub_subs), body)),
+                    .push((expand_col(&subs, col, sub_subs), body)),
                 Pattern::Tuple(sub_subs) => {
                     part.tuple_arity = sub_subs.len();
-                    part.tuple.push((expand_col(&subs, col, &sub_subs), body));
+                    part.tuple.push((expand_col(&subs, col, sub_subs), body));
                 }
                 Pattern::Int(lit) => {
                     push_lit(
                         &mut part.lits,
-                        Lit::Int(lit.value),
+                        Lit::Int(lit.value.clone()),
                         drop_col(&subs, col),
                         body,
                     );
                 }
                 Pattern::Float(f) => {
-                    push_lit(&mut part.lits, Lit::Float(f), drop_col(&subs, col), body);
+                    push_lit(&mut part.lits, Lit::Float(*f), drop_col(&subs, col), body);
                 }
                 Pattern::Char(c) => push_lit(
                     &mut part.lits,
-                    Lit::Int(BigInt::from(u32::from(c))),
+                    Lit::Int(BigInt::from(u32::from(*c))),
                     drop_col(&subs, col),
                     body,
                 ),
                 Pattern::Bool(b) => {
                     part.has_bool = true;
-                    part.bools[usize::from(b)].push((drop_col(&subs, col), body));
+                    part.bools[usize::from(*b)].push((drop_col(&subs, col), body));
                 }
                 Pattern::Wild | Pattern::Var(_) => part.wild.push((subs, body)),
                 Pattern::Record(..) => {
@@ -400,7 +452,7 @@ impl Elab<'_> {
     ) -> Vec<ArmRow> {
         let mut out = Vec::new();
         for (subs, body) in arms {
-            match self.flat_pat(&subs[col]) {
+            match &self.flat_pat(&subs[col]) {
                 Pattern::Wild => {
                     out.push((
                         expand_col(subs, col, &vec![wild_pat(); wild_fill]),
@@ -409,10 +461,10 @@ impl Elab<'_> {
                 }
                 Pattern::Var(x) => out.push((
                     expand_col(subs, col, &vec![wild_pat(); wild_fill]),
-                    bind_col_var(body.clone(), &x, col_scrut),
+                    bind_col_var(body.clone(), x, col_scrut),
                 )),
                 other => {
-                    if let Some(ss) = head_match(&other) {
+                    if let Some(ss) = head_match(other) {
                         out.push((expand_col(subs, col, &ss), body.clone()));
                     }
                 }
@@ -426,8 +478,9 @@ impl Elab<'_> {
     // value's sub-matrix is `specialize`d from the full ordered rows so preceding
     // wildcard arms are tried in their real position.
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn emit_scalar_column(
+    async fn emit_scalar_column(
         &mut self,
+        stk: &mut Stk,
         part: &ArmPartition,
         arms: &[ArmRow],
         field_vars: &[String],
@@ -442,7 +495,7 @@ impl Elab<'_> {
             Error::InternalInvariant("scalar column without default survived exhaustiveness".into())
         };
         if part.has_bool {
-            let side = |me: &mut Self, want: bool| -> Result<Comp, Error> {
+            let mut side = async |me: &mut Self, want: bool| -> Result<Comp, Error> {
                 let group = me.specialize(arms, col, col_scrut, 0, |p| match p {
                     Pattern::Bool(b) if *b == want => Some(Vec::new()),
                     _ => None,
@@ -450,11 +503,12 @@ impl Elab<'_> {
                 if group.is_empty() {
                     col_default.clone().ok_or_else(ice)
                 } else {
-                    me.compile_sub_arms(&rest_vars, group, default.cloned())
+                    stk.descend(|stk| me.compile_sub_arms(stk, &rest_vars, group, default.cloned()))
+                        .await
                 }
             };
-            let t = side(self, true)?;
-            let f = side(self, false)?;
+            let t = side(self, true).await?;
+            let f = side(self, false).await?;
             return Ok(Comp::If(col_scrut.clone(), Box::new(t), Box::new(f)));
         }
         let mut acc = col_default.ok_or_else(ice)?;
@@ -466,7 +520,9 @@ impl Elab<'_> {
                     None
                 }
             });
-            let body = self.compile_sub_arms(&rest_vars, group, default.cloned())?;
+            let body = stk
+                .descend(|stk| self.compile_sub_arms(stk, &rest_vars, group, default.cloned()))
+                .await?;
             let t = self.fresh();
             let (eq, pre) = match lit {
                 Lit::Float(f) => (
@@ -516,8 +572,9 @@ impl Elab<'_> {
     // a wildcard arm preceding a constructor arm still wins first-match; the Wild
     // arm carries the wildcard-only default for any unlisted constructor.
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn emit_case_column(
+    async fn emit_case_column(
         &mut self,
+        stk: &mut Stk,
         part: &ArmPartition,
         arms: &[ArmRow],
         field_vars: &[String],
@@ -535,7 +592,9 @@ impl Elab<'_> {
                 Pattern::Ctor(name, ss) if name == sub_ctor => Some(ss.clone()),
                 _ => None,
             });
-            let sub_body = self.compile_sub_arms(&new_field_vars, group, default.clone())?;
+            let sub_body = stk
+                .descend(|stk| self.compile_sub_arms(stk, &new_field_vars, group, default.clone()))
+                .await?;
             sub_case_arms.push((
                 CorePat::Ctor(Sym::from(sub_ctor), binders(&sub_fvs)),
                 sub_body,
@@ -554,7 +613,9 @@ impl Elab<'_> {
                 Pattern::Tuple(ss) => Some(ss.clone()),
                 _ => None,
             });
-            let sub_body = self.compile_sub_arms(&new_field_vars, group, default)?;
+            let sub_body = stk
+                .descend(|stk| self.compile_sub_arms(stk, &new_field_vars, group, default))
+                .await?;
             sub_case_arms.push((CorePat::Tuple(binders(&sub_fvs)), sub_body));
         }
 

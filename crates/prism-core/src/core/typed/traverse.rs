@@ -10,8 +10,10 @@ use std::{
 };
 
 use prism_common::sym::Sym;
+use prism_common::worklist::{self, Descend, Stack, Stk};
 
 use crate::core::work;
+use crate::types::structure::at_native_depth;
 use crate::types::ty::EffRow;
 
 use super::verify::{
@@ -143,145 +145,142 @@ fn push_scope<'a>(stack: &mut Vec<Frame<'a>>, binders: Scope<'a>, body: &'a Type
 
 #[allow(clippy::too_many_lines)]
 fn walk<V: Visit>(visitor: &mut V, root: Frame<'_>) {
-    let mut stack = vec![root];
-    while let Some(frame) = stack.pop() {
-        match frame {
-            Frame::EnterScope(binders) => visitor.enter_scope(&binders),
-            Frame::ExitScope(binders) => visitor.exit_scope(&binders),
-            Frame::CoreType(ty, depth) => {
-                visitor.core_type(ty);
-                match ty {
-                    CoreType::Thunk(sig) => stack.push(Frame::CompSig(sig, depth + 1)),
-                    CoreType::Function(sig) => stack.push(Frame::FnSig(sig, depth + 1)),
-                    CoreType::Ref(inner) | CoreType::ReuseToken(inner) => {
-                        stack.push(Frame::CoreType(inner, depth + 1));
-                    }
-                    CoreType::Source(_) | CoreType::Lowered(_) => {}
+    worklist::visit(root, |frame, stack| match frame {
+        Frame::EnterScope(binders) => visitor.enter_scope(&binders),
+        Frame::ExitScope(binders) => visitor.exit_scope(&binders),
+        Frame::CoreType(ty, depth) => {
+            visitor.core_type(ty);
+            match ty {
+                CoreType::Thunk(sig) => stack.push(Frame::CompSig(sig, depth + 1)),
+                CoreType::Function(sig) => stack.push(Frame::FnSig(sig, depth + 1)),
+                CoreType::Ref(inner) | CoreType::ReuseToken(inner) => {
+                    stack.push(Frame::CoreType(inner, depth + 1));
                 }
-            }
-            Frame::CompSig(sig, depth) => {
-                visitor.comp_sig(sig);
-                stack.push(Frame::CoreType(sig.result(), depth + 1));
-            }
-            Frame::FnSig(sig, depth) => {
-                visitor.fn_sig(sig);
-                stack.push(Frame::CompSig(sig.body(), depth + 1));
-                for param in sig.params().iter().rev() {
-                    stack.push(Frame::CoreType(param, depth + 1));
-                }
-            }
-            Frame::Instantiation(instantiation) => visitor.instantiation(instantiation),
-            Frame::Forward(forward) => visitor.forward(forward),
-            Frame::Binder(binder, depth) => {
-                visitor.binder(binder);
-                stack.push(Frame::CoreType(binder.ty(), depth + 1));
-            }
-            Frame::Pattern(pattern, depth) => {
-                visitor.pattern(pattern);
-                match pattern {
-                    TypedPattern::Wild => {}
-                    TypedPattern::Var(binder) => stack.push(Frame::Binder(binder, depth + 1)),
-                    TypedPattern::Ctor {
-                        instantiation,
-                        fields,
-                        ..
-                    } => {
-                        for binder in fields.iter().flatten().rev() {
-                            stack.push(Frame::Binder(binder, depth + 1));
-                        }
-                        for argument in instantiation.iter().rev() {
-                            stack.push(Frame::Instantiation(argument));
-                        }
-                    }
-                    TypedPattern::Tuple(fields) => {
-                        for binder in fields.iter().flatten().rev() {
-                            stack.push(Frame::Binder(binder, depth + 1));
-                        }
-                    }
-                }
-            }
-            Frame::Function(function, depth) => {
-                if !visitor.function(function) {
-                    continue;
-                }
-                let binders = scope(function.params());
-                stack.push(Frame::ExitScope(Rc::clone(&binders)));
-                stack.push(Frame::Comp(function.body(), depth + 1));
-                stack.push(Frame::EnterScope(binders));
-                for binder in function.params().iter().rev() {
-                    stack.push(Frame::Binder(binder, depth + 1));
-                }
-                stack.push(Frame::FnSig(function.sig(), depth + 1));
-            }
-            Frame::Value(value, depth) => {
-                work::visit_at_depth(depth);
-                if !visitor.value(value) {
-                    continue;
-                }
-                match value.kind() {
-                    TypedValueKind::Var { instantiation, .. } => {
-                        for argument in instantiation.iter().rev() {
-                            stack.push(Frame::Instantiation(argument));
-                        }
-                    }
-                    TypedValueKind::Reinterpret(inner)
-                    | TypedValueKind::LoweredRepr {
-                        value: inner,
-                        proof: _,
-                    } => stack.push(Frame::Value(inner, depth + 1)),
-                    TypedValueKind::NewtypeRepr {
-                        instantiation,
-                        value: inner,
-                        ..
-                    } => {
-                        stack.push(Frame::Value(inner, depth + 1));
-                        for argument in instantiation.iter().rev() {
-                            stack.push(Frame::Instantiation(argument));
-                        }
-                    }
-                    TypedValueKind::Thunk(body) => stack.push(Frame::Comp(body, depth + 1)),
-                    TypedValueKind::Ctor {
-                        instantiation,
-                        fields,
-                        ..
-                    } => {
-                        for field in fields.iter().rev() {
-                            stack.push(Frame::Value(field, depth + 1));
-                        }
-                        for argument in instantiation.iter().rev() {
-                            stack.push(Frame::Instantiation(argument));
-                        }
-                    }
-                    TypedValueKind::Tuple(fields) | TypedValueKind::UnboxedTuple(fields) => {
-                        for field in fields.iter().rev() {
-                            stack.push(Frame::Value(field, depth + 1));
-                        }
-                    }
-                    TypedValueKind::UnboxedRecord(fields) => {
-                        for (_, field) in fields.iter().rev() {
-                            stack.push(Frame::Value(field, depth + 1));
-                        }
-                    }
-                    TypedValueKind::Int(_)
-                    | TypedValueKind::I64(_)
-                    | TypedValueKind::U64(_)
-                    | TypedValueKind::Float(_)
-                    | TypedValueKind::Bool(_)
-                    | TypedValueKind::Unit
-                    | TypedValueKind::Str(_) => {}
-                }
-                stack.push(Frame::CoreType(value.ty(), depth + 1));
-            }
-            Frame::Comp(comp, depth) => {
-                work::visit_at_depth(depth);
-                if !visitor.comp(comp) {
-                    continue;
-                }
-                push_comp_children(&mut stack, comp, depth + 1);
-                stack.push(Frame::CompSig(comp.sig(), depth + 1));
+                CoreType::Source(_) | CoreType::Lowered(_) => {}
             }
         }
-    }
+        Frame::CompSig(sig, depth) => {
+            visitor.comp_sig(sig);
+            stack.push(Frame::CoreType(sig.result(), depth + 1));
+        }
+        Frame::FnSig(sig, depth) => {
+            visitor.fn_sig(sig);
+            stack.push(Frame::CompSig(sig.body(), depth + 1));
+            for param in sig.params().iter().rev() {
+                stack.push(Frame::CoreType(param, depth + 1));
+            }
+        }
+        Frame::Instantiation(instantiation) => visitor.instantiation(instantiation),
+        Frame::Forward(forward) => visitor.forward(forward),
+        Frame::Binder(binder, depth) => {
+            visitor.binder(binder);
+            stack.push(Frame::CoreType(binder.ty(), depth + 1));
+        }
+        Frame::Pattern(pattern, depth) => {
+            visitor.pattern(pattern);
+            match pattern {
+                TypedPattern::Wild => {}
+                TypedPattern::Var(binder) => stack.push(Frame::Binder(binder, depth + 1)),
+                TypedPattern::Ctor {
+                    instantiation,
+                    fields,
+                    ..
+                } => {
+                    for binder in fields.iter().flatten().rev() {
+                        stack.push(Frame::Binder(binder, depth + 1));
+                    }
+                    for argument in instantiation.iter().rev() {
+                        stack.push(Frame::Instantiation(argument));
+                    }
+                }
+                TypedPattern::Tuple(fields) => {
+                    for binder in fields.iter().flatten().rev() {
+                        stack.push(Frame::Binder(binder, depth + 1));
+                    }
+                }
+            }
+        }
+        Frame::Function(function, depth) => {
+            if !visitor.function(function) {
+                return;
+            }
+            let binders = scope(function.params());
+            stack.push(Frame::ExitScope(Rc::clone(&binders)));
+            stack.push(Frame::Comp(function.body(), depth + 1));
+            stack.push(Frame::EnterScope(binders));
+            for binder in function.params().iter().rev() {
+                stack.push(Frame::Binder(binder, depth + 1));
+            }
+            stack.push(Frame::FnSig(function.sig(), depth + 1));
+        }
+        Frame::Value(value, depth) => {
+            work::visit_at_depth(depth);
+            if !visitor.value(value) {
+                return;
+            }
+            match value.kind() {
+                TypedValueKind::Var { instantiation, .. } => {
+                    for argument in instantiation.iter().rev() {
+                        stack.push(Frame::Instantiation(argument));
+                    }
+                }
+                TypedValueKind::Reinterpret(inner)
+                | TypedValueKind::LoweredRepr {
+                    value: inner,
+                    proof: _,
+                } => stack.push(Frame::Value(inner, depth + 1)),
+                TypedValueKind::NewtypeRepr {
+                    instantiation,
+                    value: inner,
+                    ..
+                } => {
+                    stack.push(Frame::Value(inner, depth + 1));
+                    for argument in instantiation.iter().rev() {
+                        stack.push(Frame::Instantiation(argument));
+                    }
+                }
+                TypedValueKind::Thunk(body) => stack.push(Frame::Comp(body, depth + 1)),
+                TypedValueKind::Ctor {
+                    instantiation,
+                    fields,
+                    ..
+                } => {
+                    for field in fields.iter().rev() {
+                        stack.push(Frame::Value(field, depth + 1));
+                    }
+                    for argument in instantiation.iter().rev() {
+                        stack.push(Frame::Instantiation(argument));
+                    }
+                }
+                TypedValueKind::Tuple(fields) | TypedValueKind::UnboxedTuple(fields) => {
+                    for field in fields.iter().rev() {
+                        stack.push(Frame::Value(field, depth + 1));
+                    }
+                }
+                TypedValueKind::UnboxedRecord(fields) => {
+                    for (_, field) in fields.iter().rev() {
+                        stack.push(Frame::Value(field, depth + 1));
+                    }
+                }
+                TypedValueKind::Int(_)
+                | TypedValueKind::I64(_)
+                | TypedValueKind::U64(_)
+                | TypedValueKind::Float(_)
+                | TypedValueKind::Bool(_)
+                | TypedValueKind::Unit
+                | TypedValueKind::Str(_) => {}
+            }
+            stack.push(Frame::CoreType(value.ty(), depth + 1));
+        }
+        Frame::Comp(comp, depth) => {
+            work::visit_at_depth(depth);
+            if !visitor.comp(comp) {
+                return;
+            }
+            push_comp_children(stack, comp, depth + 1);
+            stack.push(Frame::CompSig(comp.sig(), depth + 1));
+        }
+    });
 }
 
 #[allow(clippy::too_many_lines)]
@@ -470,7 +469,7 @@ pub(crate) fn clone_reference(value: &TypedValue) -> TypedValue {
 
 /// Discard one copied variable witness without recursive type destruction.
 pub(crate) fn discard_reference(value: TypedValue) {
-    let TypedValue { ty, kind } = value;
+    let (ty, kind) = value.into_parts();
     let TypedValueKind::Var {
         name: _,
         instantiation,
@@ -712,12 +711,54 @@ pub(crate) trait Rewrite {
         }
     }
 
-    fn value(&mut self, value: &TypedValue, cx: &Self::Ctx) -> TypedValue {
-        self.descend_value(value, cx)
+    fn comp(&mut self, node: &TypedComp, cx: &Self::Ctx) -> TypedComp {
+        Stack::new()
+            .enter(|stk| self.comp_step(stk, node, cx))
+            .finish()
     }
 
-    fn comp(&mut self, comp: &TypedComp, cx: &Self::Ctx) -> TypedComp {
-        self.descend_comp(comp, cx)
+    async fn comp_child(&mut self, stk: &mut Stk, node: &TypedComp, cx: &Self::Ctx) -> TypedComp {
+        stk.descend(|stk| self.comp_step(stk, node, cx)).await
+    }
+
+    /// Rebuild a child straight into its parent's slot. A parent frame that
+    /// waits on the box stays small, and the frame is copied at every node.
+    async fn boxed_comp_child(
+        &mut self,
+        stk: &mut Stk,
+        node: &TypedComp,
+        cx: &Self::Ctx,
+    ) -> Box<TypedComp> {
+        stk.descend(|stk| async move { Box::new(self.comp_step(stk, node, cx).await) })
+            .await
+    }
+
+    async fn value_child(
+        &mut self,
+        stk: &mut Stk,
+        node: &TypedValue,
+        cx: &Self::Ctx,
+    ) -> TypedValue {
+        stk.descend(|stk| self.value_step(stk, node, cx)).await
+    }
+
+    fn descend_comp(&mut self, node: &TypedComp, cx: &Self::Ctx) -> TypedComp {
+        Stack::new()
+            .enter(|stk| self.descend_comp_step(stk, node, cx))
+            .finish()
+    }
+
+    async fn value_step(
+        &mut self,
+        stk: &mut Stk,
+        value: &TypedValue,
+        cx: &Self::Ctx,
+    ) -> TypedValue {
+        self.descend_value_step(stk, value, cx).await
+    }
+
+    async fn comp_step(&mut self, stk: &mut Stk, comp: &TypedComp, cx: &Self::Ctx) -> TypedComp {
+        self.descend_comp_step(stk, comp, cx).await
     }
 
     /// Derive one child context for the declarations and their uses.
@@ -747,17 +788,59 @@ pub(crate) trait Rewrite {
         )
     }
 
-    /// Rewrite a function iteratively using only the structural witness hooks.
-    ///
-    /// This entry point deliberately bypasses the `value`, `comp`, and
-    /// `function` overrides. It is for context-neutral policies whose only
-    /// custom behavior lives in the type, signature, instantiation,
-    /// forwarding, binder, or pattern hooks.
+    /// Postorder transformations for the worklist walker. The children
+    /// are already rewritten and the enclosing scope has been restored.
+    fn after_value(&mut self, value: TypedValue, _cx: &Self::Ctx) -> TypedValue {
+        value
+    }
+    fn after_comp(&mut self, _original: &TypedComp, comp: TypedComp, _cx: &Self::Ctx) -> TypedComp {
+        comp
+    }
+
+    /// The worklist runs scope, witness and postorder hooks. It bypasses
+    /// the recursive value, computation and function overrides.
     fn rewrite_function_from_hooks(&mut self, function: &TypedCoreFn, cx: &Self::Ctx) -> TypedCoreFn
     where
         Self: Sized,
     {
-        rewrite_from_hooks(self, RebuildFrame::Function(function), cx).into_function()
+        rewrite_from_hooks::<false, _>(self, RebuildFrame::Function(function), cx).into_function()
+    }
+
+    fn rewrite_comp_from_hooks(&mut self, comp: &TypedComp, cx: &Self::Ctx) -> TypedComp
+    where
+        Self: Sized,
+    {
+        let root = RebuildFrame::Comp(comp, 1);
+        let Rebuilt::Comp(result) = rewrite_from_hooks::<false, _>(self, root, cx) else {
+            unreachable!("typed rewrite must produce a computation")
+        };
+        *result
+    }
+
+    /// A pass that handles binds itself excludes them from descent receipts.
+    const HANDLES_BIND: bool = false;
+
+    /// Called between the two children, before visiting the binder and body.
+    fn bind_context(
+        &mut self,
+        cx: &Self::Ctx,
+        _first: &mut TypedComp,
+        binder: &TypedBinder,
+    ) -> Option<Self::Ctx> {
+        self.scope_context(cx, std::iter::once(binder))
+    }
+
+    /// Select a subtree before doing any work on the original node.
+    fn select_comp<'a>(&self, comp: &'a TypedComp, _cx: &Self::Ctx) -> &'a TypedComp {
+        comp
+    }
+
+    fn replace_comp(&mut self, _comp: &TypedComp, _cx: &Self::Ctx) -> Option<TypedComp> {
+        None
+    }
+
+    fn replace_value(&mut self, _value: &TypedValue, _cx: &Self::Ctx) -> Option<TypedValue> {
+        None
     }
 
     fn instantiations(
@@ -771,14 +854,12 @@ pub(crate) trait Rewrite {
             .collect()
     }
 
-    fn descend_value(&mut self, value: &TypedValue, cx: &Self::Ctx) -> TypedValue {
-        // Control-sensitive hooks recurse per node; grow stack segments inside
-        // the shared descent until every rewrite is worklist-driven.
-        work::on_core_stack(|| self.descend_value_on_core_stack(value, cx))
-    }
-
-    #[allow(clippy::too_many_lines)]
-    fn descend_value_on_core_stack(&mut self, value: &TypedValue, cx: &Self::Ctx) -> TypedValue {
+    async fn descend_value_step(
+        &mut self,
+        stk: &mut Stk,
+        value: &TypedValue,
+        cx: &Self::Ctx,
+    ) -> TypedValue {
         let _frame = work::frame();
         work::rebuild();
         let kind = match &value.kind {
@@ -797,10 +878,10 @@ pub(crate) trait Rewrite {
             TypedValueKind::Unit => TypedValueKind::Unit,
             TypedValueKind::Str(value) => TypedValueKind::Str(value.clone()),
             TypedValueKind::Reinterpret(value) => {
-                TypedValueKind::Reinterpret(Box::new(self.value(value, cx)))
+                TypedValueKind::Reinterpret(Box::new(self.value_child(stk, value, cx).await))
             }
             TypedValueKind::LoweredRepr { value, proof } => TypedValueKind::LoweredRepr {
-                value: Box::new(self.value(value, cx)),
+                value: Box::new(self.value_child(stk, value, cx).await),
                 proof: proof.clone(),
             },
             TypedValueKind::NewtypeRepr {
@@ -810,9 +891,11 @@ pub(crate) trait Rewrite {
             } => TypedValueKind::NewtypeRepr {
                 constructor: *constructor,
                 instantiation: self.instantiations(instantiation, cx),
-                value: Box::new(self.value(value, cx)),
+                value: Box::new(self.value_child(stk, value, cx).await),
             },
-            TypedValueKind::Thunk(body) => TypedValueKind::Thunk(Box::new(self.comp(body, cx))),
+            TypedValueKind::Thunk(body) => {
+                TypedValueKind::Thunk(self.boxed_comp_child(stk, body, cx).await)
+            }
             TypedValueKind::Ctor {
                 name,
                 tag,
@@ -822,46 +905,63 @@ pub(crate) trait Rewrite {
                 name: *name,
                 tag: *tag,
                 instantiation: self.instantiations(instantiation, cx),
-                fields: fields.iter().map(|field| self.value(field, cx)).collect(),
+                fields: worklist::map(fields.iter(), async |field| {
+                    self.value_child(stk, field, cx).await
+                })
+                .await,
             },
-            TypedValueKind::Tuple(fields) => {
-                TypedValueKind::Tuple(fields.iter().map(|field| self.value(field, cx)).collect())
-            }
+            TypedValueKind::Tuple(fields) => TypedValueKind::Tuple(
+                worklist::map(fields.iter(), async |field| {
+                    self.value_child(stk, field, cx).await
+                })
+                .await,
+            ),
             TypedValueKind::UnboxedTuple(fields) => TypedValueKind::UnboxedTuple(
-                fields.iter().map(|field| self.value(field, cx)).collect(),
+                worklist::map(fields.iter(), async |field| {
+                    self.value_child(stk, field, cx).await
+                })
+                .await,
             ),
             TypedValueKind::UnboxedRecord(fields) => TypedValueKind::UnboxedRecord(
-                fields
-                    .iter()
-                    .map(|(name, field)| (*name, self.value(field, cx)))
-                    .collect(),
+                worklist::map(fields.iter(), async |(name, field)| {
+                    (*name, self.value_child(stk, field, cx).await)
+                })
+                .await,
             ),
         };
         TypedValue::new(self.core_type(&value.ty, cx), kind)
     }
 
-    fn descend_comp(&mut self, comp: &TypedComp, cx: &Self::Ctx) -> TypedComp {
-        // Same growth discipline as `descend_value`.
-        work::on_core_stack(|| self.descend_comp_on_core_stack(comp, cx))
-    }
-
-    #[allow(clippy::too_many_lines)]
-    fn descend_comp_on_core_stack(&mut self, comp: &TypedComp, cx: &Self::Ctx) -> TypedComp {
+    async fn descend_comp_step(
+        &mut self,
+        stk: &mut Stk,
+        comp: &TypedComp,
+        cx: &Self::Ctx,
+    ) -> TypedComp {
         let _frame = work::frame();
         work::rebuild();
         let kind = match &comp.kind {
-            TypedCompKind::Return(value) => TypedCompKind::Return(self.value(value, cx)),
-            TypedCompKind::Bind(first, binder, rest) => {
-                let first = self.comp(first, cx);
-                let inner = self.scope_context(cx, std::iter::once(binder));
-                let cx = inner.as_ref().unwrap_or(cx);
-                TypedCompKind::Bind(
-                    Box::new(first),
-                    self.binder(binder, cx),
-                    Box::new(self.comp(rest, cx)),
-                )
+            TypedCompKind::Return(value) => {
+                TypedCompKind::Return(self.value_child(stk, value, cx).await)
             }
-            TypedCompKind::Force(value) => TypedCompKind::Force(self.value(value, cx)),
+            TypedCompKind::Bind(first, binder, rest) => {
+                async {
+                    {
+                        let first = self.boxed_comp_child(stk, first, cx).await;
+                        let inner = self.scope_context(cx, std::iter::once(binder));
+                        let cx = inner.as_ref().unwrap_or(cx);
+                        TypedCompKind::Bind(
+                            first,
+                            self.binder(binder, cx),
+                            self.boxed_comp_child(stk, rest, cx).await,
+                        )
+                    }
+                }
+                .await
+            }
+            TypedCompKind::Force(value) => {
+                TypedCompKind::Force(self.value_child(stk, value, cx).await)
+            }
             TypedCompKind::Lam(params, body) => {
                 let inner = self.scope_context(cx, params.iter());
                 let cx = inner.as_ref().unwrap_or(cx);
@@ -870,65 +970,121 @@ pub(crate) trait Rewrite {
                         .iter()
                         .map(|binder| self.binder(binder, cx))
                         .collect(),
-                    Box::new(self.comp(body, cx)),
+                    self.boxed_comp_child(stk, body, cx).await,
                 )
             }
             TypedCompKind::App {
                 callee,
                 instantiation,
                 args,
-            } => TypedCompKind::App {
-                callee: Box::new(self.comp(callee, cx)),
-                instantiation: self.instantiations(instantiation, cx),
-                args: args.iter().map(|arg| self.value(arg, cx)).collect(),
-            },
-            TypedCompKind::If(condition, yes, no) => TypedCompKind::If(
-                self.value(condition, cx),
-                Box::new(self.comp(yes, cx)),
-                Box::new(self.comp(no, cx)),
-            ),
+            } => {
+                async {
+                    TypedCompKind::App {
+                        callee: self.boxed_comp_child(stk, callee, cx).await,
+                        instantiation: self.instantiations(instantiation, cx),
+                        args: worklist::map(args.iter(), async |arg| {
+                            self.value_child(stk, arg, cx).await
+                        })
+                        .await,
+                    }
+                }
+                .await
+            }
+            TypedCompKind::If(condition, yes, no) => {
+                async {
+                    TypedCompKind::If(
+                        self.value_child(stk, condition, cx).await,
+                        self.boxed_comp_child(stk, yes, cx).await,
+                        self.boxed_comp_child(stk, no, cx).await,
+                    )
+                }
+                .await
+            }
             TypedCompKind::Prim(op, lhs, rhs) => {
-                TypedCompKind::Prim(*op, self.value(lhs, cx), self.value(rhs, cx))
+                async {
+                    TypedCompKind::Prim(
+                        *op,
+                        self.value_child(stk, lhs, cx).await,
+                        self.value_child(stk, rhs, cx).await,
+                    )
+                }
+                .await
             }
             TypedCompKind::Call {
                 callee,
                 instantiation,
                 args,
-            } => TypedCompKind::Call {
-                callee: *callee,
-                instantiation: self.instantiations(instantiation, cx),
-                args: args.iter().map(|arg| self.value(arg, cx)).collect(),
-            },
+            } => {
+                async {
+                    TypedCompKind::Call {
+                        callee: *callee,
+                        instantiation: self.instantiations(instantiation, cx),
+                        args: worklist::map(args.iter(), async |arg| {
+                            self.value_child(stk, arg, cx).await
+                        })
+                        .await,
+                    }
+                }
+                .await
+            }
             TypedCompKind::Io(op, args) => {
-                TypedCompKind::Io(*op, args.iter().map(|arg| self.value(arg, cx)).collect())
+                async {
+                    TypedCompKind::Io(
+                        *op,
+                        worklist::map(args.iter(), async |arg| {
+                            self.value_child(stk, arg, cx).await
+                        })
+                        .await,
+                    )
+                }
+                .await
             }
-            TypedCompKind::Error(value) => TypedCompKind::Error(self.value(value, cx)),
-            TypedCompKind::Case(scrutinee, arms) => TypedCompKind::Case(
-                self.value(scrutinee, cx),
-                arms.iter()
-                    .map(|(pattern, body)| {
-                        let inner = self.scope_context(cx, pattern_binders(pattern));
-                        let cx = inner.as_ref().unwrap_or(cx);
-                        (self.pattern(pattern, cx), self.comp(body, cx))
-                    })
-                    .collect(),
-            ),
+            TypedCompKind::Error(value) => {
+                TypedCompKind::Error(self.value_child(stk, value, cx).await)
+            }
+            TypedCompKind::Case(scrutinee, arms) => {
+                async {
+                    TypedCompKind::Case(
+                        self.value_child(stk, scrutinee, cx).await,
+                        worklist::map(arms.iter(), async |(pattern, body)| {
+                            let inner = self.scope_context(cx, pattern_binders(pattern));
+                            let cx = inner.as_ref().unwrap_or(cx);
+                            (
+                                self.pattern(pattern, cx),
+                                *self.boxed_comp_child(stk, body, cx).await,
+                            )
+                        })
+                        .await,
+                    )
+                }
+                .await
+            }
             TypedCompKind::FloatBuiltin(op, value) => {
-                TypedCompKind::FloatBuiltin(*op, self.value(value, cx))
+                TypedCompKind::FloatBuiltin(*op, self.value_child(stk, value, cx).await)
             }
-            TypedCompKind::Neg(lane, value) => TypedCompKind::Neg(*lane, self.value(value, cx)),
+            TypedCompKind::Neg(lane, value) => {
+                TypedCompKind::Neg(*lane, self.value_child(stk, value, cx).await)
+            }
             TypedCompKind::UnboxedProject(value, field) => {
-                TypedCompKind::UnboxedProject(self.value(value, cx), *field)
+                TypedCompKind::UnboxedProject(self.value_child(stk, value, cx).await, *field)
             }
             TypedCompKind::Do {
                 operation,
                 instantiation,
                 args,
-            } => TypedCompKind::Do {
-                operation: *operation,
-                instantiation: self.instantiations(instantiation, cx),
-                args: args.iter().map(|arg| self.value(arg, cx)).collect(),
-            },
+            } => {
+                async {
+                    TypedCompKind::Do {
+                        operation: *operation,
+                        instantiation: self.instantiations(instantiation, cx),
+                        args: worklist::map(args.iter(), async |arg| {
+                            self.value_child(stk, arg, cx).await
+                        })
+                        .await,
+                    }
+                }
+                .await
+            }
             TypedCompKind::Handle {
                 body,
                 return_binder,
@@ -936,84 +1092,122 @@ pub(crate) trait Rewrite {
                 finally_body,
                 ops,
             } => {
-                let body = Box::new(self.comp(body, cx));
-                let finally_body = finally_body
-                    .as_ref()
-                    .map(|body| Box::new(self.comp(body, cx)));
-                let ret = self.scope_context(cx, return_binder.iter());
-                let ret = ret.as_ref().unwrap_or(cx);
-                TypedCompKind::Handle {
-                    body,
-                    return_binder: return_binder
-                        .as_ref()
-                        .map(|binder| self.binder(binder, ret)),
-                    return_body: return_body
-                        .as_ref()
-                        .map(|body| Box::new(self.comp(body, ret))),
-                    finally_body,
-                    ops: TypedHandler {
-                        arms: ops
-                            .arms
-                            .iter()
-                            .map(|arm| {
-                                let inner =
-                                    self.scope_context(cx, arm.params.iter().chain([&arm.resume]));
-                                let cx = inner.as_ref().unwrap_or(cx);
-                                TypedHandleOp {
-                                    name: arm.name,
-                                    instantiation: self.instantiations(&arm.instantiation, cx),
-                                    params: arm
-                                        .params
-                                        .iter()
-                                        .map(|binder| self.binder(binder, cx))
-                                        .collect(),
-                                    resume: self.binder(&arm.resume, cx),
-                                    body: self.comp(&arm.body, cx),
-                                }
-                            })
-                            .collect(),
-                        forwarded: ops
-                            .forwarded
-                            .iter()
-                            .map(|forward| self.forward(forward, cx))
-                            .collect(),
-                    },
+                async {
+                    {
+                        let body = self.boxed_comp_child(stk, body, cx).await;
+                        let finally_body = if let Some(body) = finally_body.as_ref() {
+                            Some(self.boxed_comp_child(stk, body, cx).await)
+                        } else {
+                            None
+                        };
+                        let ret = self.scope_context(cx, return_binder.iter());
+                        let ret = ret.as_ref().unwrap_or(cx);
+                        TypedCompKind::Handle {
+                            body,
+                            return_binder: return_binder
+                                .as_ref()
+                                .map(|binder| self.binder(binder, ret)),
+                            return_body: if let Some(body) = return_body.as_ref() {
+                                Some(self.boxed_comp_child(stk, body, ret).await)
+                            } else {
+                                None
+                            },
+                            finally_body,
+                            ops: TypedHandler {
+                                arms: worklist::map(ops.arms.iter(), async |arm| {
+                                    let inner = self
+                                        .scope_context(cx, arm.params.iter().chain([&arm.resume]));
+                                    let cx = inner.as_ref().unwrap_or(cx);
+                                    TypedHandleOp {
+                                        name: arm.name,
+                                        instantiation: self.instantiations(&arm.instantiation, cx),
+                                        params: arm
+                                            .params
+                                            .iter()
+                                            .map(|binder| self.binder(binder, cx))
+                                            .collect(),
+                                        resume: self.binder(&arm.resume, cx),
+                                        body: *self.boxed_comp_child(stk, &arm.body, cx).await,
+                                    }
+                                })
+                                .await,
+                                forwarded: ops
+                                    .forwarded
+                                    .iter()
+                                    .map(|forward| self.forward(forward, cx))
+                                    .collect(),
+                            },
+                        }
+                    }
                 }
+                .await
             }
             TypedCompKind::Mask(effects, body) => {
-                TypedCompKind::Mask(effects.clone(), Box::new(self.comp(body, cx)))
+                TypedCompKind::Mask(effects.clone(), self.boxed_comp_child(stk, body, cx).await)
             }
             TypedCompKind::StrBuiltin {
                 op,
                 instantiation,
                 args,
-            } => TypedCompKind::StrBuiltin {
-                op: *op,
-                instantiation: self.instantiations(instantiation, cx),
-                args: args.iter().map(|arg| self.value(arg, cx)).collect(),
-            },
-            TypedCompKind::Dup(value) => TypedCompKind::Dup(self.value(value, cx)),
-            TypedCompKind::Drop(value) => TypedCompKind::Drop(self.value(value, cx)),
-            TypedCompKind::WithReuse { token, freed, body } => {
-                let freed = self.value(freed, cx);
-                let inner = self.scope_context(cx, std::iter::once(token));
-                let cx = inner.as_ref().unwrap_or(cx);
-                TypedCompKind::WithReuse {
-                    token: self.binder(token, cx),
-                    freed,
-                    body: Box::new(self.comp(body, cx)),
+            } => {
+                async {
+                    TypedCompKind::StrBuiltin {
+                        op: *op,
+                        instantiation: self.instantiations(instantiation, cx),
+                        args: worklist::map(args.iter(), async |arg| {
+                            self.value_child(stk, arg, cx).await
+                        })
+                        .await,
+                    }
                 }
+                .await
             }
-            TypedCompKind::Reuse(token, value) => {
-                TypedCompKind::Reuse(self.binder(token, cx), self.value(value, cx))
+            TypedCompKind::Dup(value) => TypedCompKind::Dup(self.value_child(stk, value, cx).await),
+            TypedCompKind::Drop(value) => {
+                TypedCompKind::Drop(self.value_child(stk, value, cx).await)
             }
-            TypedCompKind::RefNew(value) => TypedCompKind::RefNew(self.value(value, cx)),
-            TypedCompKind::RefGet(value) => TypedCompKind::RefGet(self.value(value, cx)),
+            TypedCompKind::WithReuse { token, freed, body } => {
+                async {
+                    {
+                        let freed = self.value_child(stk, freed, cx).await;
+                        let inner = self.scope_context(cx, std::iter::once(token));
+                        let cx = inner.as_ref().unwrap_or(cx);
+                        TypedCompKind::WithReuse {
+                            token: self.binder(token, cx),
+                            freed,
+                            body: self.boxed_comp_child(stk, body, cx).await,
+                        }
+                    }
+                }
+                .await
+            }
+            TypedCompKind::Reuse(token, value) => TypedCompKind::Reuse(
+                self.binder(token, cx),
+                self.value_child(stk, value, cx).await,
+            ),
+            TypedCompKind::RefNew(value) => {
+                TypedCompKind::RefNew(self.value_child(stk, value, cx).await)
+            }
+            TypedCompKind::RefGet(value) => {
+                TypedCompKind::RefGet(self.value_child(stk, value, cx).await)
+            }
             TypedCompKind::RefSet(cell, value) => {
-                TypedCompKind::RefSet(self.value(cell, cx), self.value(value, cx))
+                async {
+                    TypedCompKind::RefSet(
+                        self.value_child(stk, cell, cx).await,
+                        self.value_child(stk, value, cx).await,
+                    )
+                }
+                .await
             }
             TypedCompKind::InitAt(cell, ctor) => {
-                TypedCompKind::InitAt(self.value(cell, cx), self.value(ctor, cx))
+                async {
+                    TypedCompKind::InitAt(
+                        self.value_child(stk, cell, cx).await,
+                        self.value_child(stk, ctor, cx).await,
+                    )
+                }
+                .await
             }
         };
         TypedComp::new(self.comp_sig(&comp.sig, cx), kind)
@@ -1021,6 +1215,9 @@ pub(crate) trait Rewrite {
 }
 
 enum RebuildFrame<'a> {
+    Bind(&'a TypedBinder),
+    Enter(Scope<'a>),
+    Exit,
     Function(&'a TypedCoreFn),
     Comp(&'a TypedComp, u64),
     Value(&'a TypedValue, u64),
@@ -1210,13 +1407,17 @@ fn push_rewrite_comp_children<'a>(
         | TypedCompKind::RefNew(value)
         | TypedCompKind::RefGet(value) => frames.push(RebuildFrame::Value(value, depth)),
         TypedCompKind::Bind(first, binder, rest) => {
+            frames.push(RebuildFrame::Exit);
             frames.push(RebuildFrame::Comp(rest, depth));
             frames.push(RebuildFrame::Binder(binder));
+            frames.push(RebuildFrame::Bind(binder));
             frames.push(RebuildFrame::Comp(first, depth));
         }
         TypedCompKind::Lam(params, body) => {
+            frames.push(RebuildFrame::Exit);
             frames.push(RebuildFrame::Comp(body, depth));
             push_binders(frames, params);
+            frames.push(RebuildFrame::Enter(scope(params)));
         }
         TypedCompKind::App {
             callee,
@@ -1259,8 +1460,10 @@ fn push_rewrite_comp_children<'a>(
         TypedCompKind::Io(_, args) => push_values(frames, args, depth),
         TypedCompKind::Case(scrutinee, arms) => {
             for (pattern, body) in arms.iter().rev() {
+                frames.push(RebuildFrame::Exit);
                 frames.push(RebuildFrame::Comp(body, depth));
                 frames.push(RebuildFrame::Pattern(pattern));
+                frames.push(RebuildFrame::Enter(scope(pattern_binders(pattern))));
             }
             frames.push(RebuildFrame::Value(scrutinee, depth));
         }
@@ -1275,27 +1478,35 @@ fn push_rewrite_comp_children<'a>(
                 frames.push(RebuildFrame::Forward(forward));
             }
             for arm in ops.arms().iter().rev() {
+                frames.push(RebuildFrame::Exit);
                 frames.push(RebuildFrame::Comp(arm.body(), depth));
                 frames.push(RebuildFrame::Binder(arm.resume()));
                 push_binders(frames, arm.params());
                 push_instantiations(frames, arm.instantiation());
+                frames.push(RebuildFrame::Enter(scope(
+                    arm.params().iter().chain([arm.resume()]),
+                )));
             }
-            if let Some(finally_body) = finally_body {
-                frames.push(RebuildFrame::Comp(finally_body, depth));
-            }
+            frames.push(RebuildFrame::Exit);
             if let Some(return_body) = return_body {
                 frames.push(RebuildFrame::Comp(return_body, depth));
             }
             if let Some(return_binder) = return_binder {
                 frames.push(RebuildFrame::Binder(return_binder));
             }
+            frames.push(RebuildFrame::Enter(scope(return_binder.iter())));
+            if let Some(finally_body) = finally_body {
+                frames.push(RebuildFrame::Comp(finally_body, depth));
+            }
             frames.push(RebuildFrame::Comp(body, depth));
         }
         TypedCompKind::Mask(_, body) => frames.push(RebuildFrame::Comp(body, depth)),
         TypedCompKind::WithReuse { token, freed, body } => {
+            frames.push(RebuildFrame::Exit);
             frames.push(RebuildFrame::Comp(body, depth));
-            frames.push(RebuildFrame::Value(freed, depth));
             frames.push(RebuildFrame::Binder(token));
+            frames.push(RebuildFrame::Enter(scope([token])));
+            frames.push(RebuildFrame::Value(freed, depth));
         }
         TypedCompKind::Reuse(token, value) => {
             frames.push(RebuildFrame::Value(value, depth));
@@ -1315,7 +1526,7 @@ fn rebuild_value<R: Rewrite>(
             name,
             instantiation,
         } => TypedValueKind::Var {
-            name: *name,
+            name: rewriter.local_name(*name, cx),
             instantiation: next_instantiations(results, instantiation.len()),
         },
         TypedValueKind::Int(value) => TypedValueKind::Int(*value),
@@ -1441,9 +1652,9 @@ fn rebuild_comp<R: Rewrite>(
             ..
         } => {
             let body = next_comp_box(results);
+            let finally_body = finally_body.as_ref().map(|_| next_comp_box(results));
             let return_binder = return_binder.as_ref().map(|_| next_binder(results));
             let return_body = return_body.as_ref().map(|_| next_comp_box(results));
-            let finally_body = finally_body.as_ref().map(|_| next_comp_box(results));
             let arms = ops
                 .arms()
                 .iter()
@@ -1483,8 +1694,8 @@ fn rebuild_comp<R: Rewrite>(
         TypedCompKind::Dup(_) => TypedCompKind::Dup(next_value(results)),
         TypedCompKind::Drop(_) => TypedCompKind::Drop(next_value(results)),
         TypedCompKind::WithReuse { .. } => TypedCompKind::WithReuse {
-            token: next_binder(results),
             freed: next_value(results),
+            token: next_binder(results),
             body: next_comp_box(results),
         },
         TypedCompKind::Reuse(_, _) => {
@@ -1502,39 +1713,159 @@ fn rebuild_comp<R: Rewrite>(
     TypedComp::new(rewriter.comp_sig(comp.sig(), cx), kind)
 }
 
-fn rewrite_from_hooks<R: Rewrite>(
+// Clones preserve witnesses like an identity rewrite. They do not
+// count as compiler work in pass receipts.
+struct CopyTerm;
+impl Rewrite for CopyTerm {
+    type Ctx = ();
+}
+
+impl Clone for CoreType {
+    fn clone(&self) -> Self {
+        match self {
+            Self::Source(ty) => Self::Source(ty.clone()),
+            Self::Lowered(kind) => Self::Lowered(kind.clone()),
+            _ => at_native_depth(self, Self::copy_node, clone_core_type),
+        }
+    }
+}
+
+impl CoreType {
+    // One level through the field copies, which re-enter `clone` per child.
+    fn copy_node(&self) -> Self {
+        match self {
+            Self::Source(ty) => Self::Source(ty.clone()),
+            Self::Lowered(kind) => Self::Lowered(kind.clone()),
+            Self::Ref(inner) => Self::Ref(inner.clone()),
+            Self::ReuseToken(inner) => Self::ReuseToken(inner.clone()),
+            Self::Thunk(sig) => Self::Thunk(sig.clone()),
+            Self::Function(sig) => Self::Function(sig.clone()),
+        }
+    }
+}
+
+impl Clone for TypedValue {
+    fn clone(&self) -> Self {
+        if let Some(kind) = self.leaf_kind() {
+            return Self::new(self.ty.clone(), kind);
+        }
+        let root = RebuildFrame::Value(self, 1);
+        let Rebuilt::Value(result) = rewrite_from_hooks::<true, _>(&mut CopyTerm, root, &()) else {
+            unreachable!("typed value clone must produce a value")
+        };
+        result
+    }
+}
+
+impl TypedValue {
+    // A copy of a childless kind, built field by field: the derived copy of a
+    // value kind would re-enter `clone` through its boxed children.
+    fn leaf_kind(&self) -> Option<TypedValueKind> {
+        Some(match &self.kind {
+            TypedValueKind::Var {
+                name,
+                instantiation,
+            } => TypedValueKind::Var {
+                name: *name,
+                instantiation: instantiation.clone(),
+            },
+            TypedValueKind::Int(n) => TypedValueKind::Int(*n),
+            TypedValueKind::I64(n) => TypedValueKind::I64(*n),
+            TypedValueKind::U64(n) => TypedValueKind::U64(*n),
+            TypedValueKind::Float(n) => TypedValueKind::Float(*n),
+            TypedValueKind::Bool(b) => TypedValueKind::Bool(*b),
+            TypedValueKind::Unit => TypedValueKind::Unit,
+            TypedValueKind::Str(s) => TypedValueKind::Str(s.clone()),
+            _ => return None,
+        })
+    }
+}
+
+impl Clone for TypedComp {
+    fn clone(&self) -> Self {
+        if let TypedCompKind::Return(v) = &self.kind {
+            return Self::new(self.sig.clone(), TypedCompKind::Return(v.clone()));
+        }
+        let root = RebuildFrame::Comp(self, 1);
+        let Rebuilt::Comp(result) = rewrite_from_hooks::<true, _>(&mut CopyTerm, root, &()) else {
+            unreachable!("typed computation clone must produce a computation")
+        };
+        *result
+    }
+}
+
+fn rewrite_from_hooks<const UNCOUNTED: bool, R: Rewrite>(
     rewriter: &mut R,
     root: RebuildFrame<'_>,
     cx: &R::Ctx,
 ) -> Rebuilt {
-    let mut frames = vec![root];
-    let mut results = Vec::new();
-
-    while let Some(frame) = frames.pop() {
+    let mut contexts = Vec::new();
+    let mut changed = Vec::new();
+    let mut results = worklist::run(root, |frame, frames, results| {
+        let cx = contexts.last().unwrap_or(cx);
         match frame {
+            RebuildFrame::Enter(_) | RebuildFrame::Bind(_) => {
+                let inner = match frame {
+                    RebuildFrame::Enter(binders) => {
+                        rewriter.scope_context(cx, binders.iter().copied())
+                    }
+                    RebuildFrame::Bind(binder) => {
+                        let Some(Rebuilt::Comp(first)) = results.last_mut() else {
+                            unreachable!("a bind scope follows the rewritten right-hand side")
+                        };
+                        rewriter.bind_context(cx, first, binder)
+                    }
+                    _ => unreachable!(),
+                };
+                changed.push(inner.is_some());
+                if let Some(inner) = inner {
+                    contexts.push(inner);
+                }
+            }
+            RebuildFrame::Exit => {
+                if changed.pop().expect("missing lexical scope") {
+                    contexts.pop();
+                }
+            }
             RebuildFrame::Function(function) => {
+                frames.push(RebuildFrame::Exit);
                 frames.push(RebuildFrame::FinishFunction {
                     function,
                     result_mark: results.len(),
                 });
                 frames.push(RebuildFrame::Comp(function.body(), 1));
-                push_binders(&mut frames, function.params());
+                push_binders(frames, function.params());
+                frames.push(RebuildFrame::Enter(scope(function.params())));
             }
             RebuildFrame::Comp(comp, depth) => {
-                work::rebuild_at_depth(depth);
+                let comp = rewriter.select_comp(comp, cx);
+                if let Some(replacement) = rewriter.replace_comp(comp, cx) {
+                    results.push(Rebuilt::Comp(Box::new(replacement)));
+                    return;
+                }
+                let handled = R::HANDLES_BIND && matches!(comp.kind(), TypedCompKind::Bind(..));
+                if !UNCOUNTED && !handled {
+                    work::rebuild_at_depth(depth);
+                }
                 frames.push(RebuildFrame::FinishComp {
                     comp,
                     result_mark: results.len(),
                 });
-                push_rewrite_comp_children(&mut frames, comp, depth + 1);
+                push_rewrite_comp_children(frames, comp, depth + u64::from(!handled));
             }
             RebuildFrame::Value(value, depth) => {
-                work::rebuild_at_depth(depth);
+                if let Some(replacement) = rewriter.replace_value(value, cx) {
+                    results.push(Rebuilt::Value(replacement));
+                    return;
+                }
+                if !UNCOUNTED {
+                    work::rebuild_at_depth(depth);
+                }
                 frames.push(RebuildFrame::FinishValue {
                     value,
                     result_mark: results.len(),
                 });
-                push_rewrite_value_children(&mut frames, value, depth + 1);
+                push_rewrite_value_children(frames, value, depth + 1);
             }
             RebuildFrame::Pattern(pattern) => {
                 results.push(Rebuilt::Pattern(rewriter.pattern(pattern, cx)));
@@ -1570,11 +1901,13 @@ fn rewrite_from_hooks<R: Rewrite>(
             }
             RebuildFrame::FinishComp { comp, result_mark } => {
                 let mut children = results.drain(result_mark..);
-                let comp = rebuild_comp(rewriter, comp, &mut children, cx);
+                let rebuilt = rebuild_comp(rewriter, comp, &mut children, cx);
                 let extra = children.next();
                 debug_assert!(extra.is_none());
                 drop(children);
-                results.push(Rebuilt::Comp(Box::new(comp)));
+                results.push(Rebuilt::Comp(Box::new(
+                    rewriter.after_comp(comp, rebuilt, cx),
+                )));
             }
             RebuildFrame::FinishValue { value, result_mark } => {
                 let mut children = results.drain(result_mark..);
@@ -1582,13 +1915,19 @@ fn rewrite_from_hooks<R: Rewrite>(
                 let extra = children.next();
                 debug_assert!(extra.is_none());
                 drop(children);
-                results.push(Rebuilt::Value(value));
+                results.push(Rebuilt::Value(rewriter.after_value(value, cx)));
             }
         }
-    }
+    });
 
     debug_assert_eq!(results.len(), 1);
     results
         .pop()
         .expect("typed rewrite produces one root result")
+}
+
+// Passes that owned their traversal before adopting the shared walker
+// retain their existing accounting in compiler receipts.
+pub(super) fn transform_function<R: Rewrite<Ctx = ()>>(r: &mut R, f: &TypedCoreFn) -> TypedCoreFn {
+    rewrite_from_hooks::<true, _>(r, RebuildFrame::Function(f), &()).into_function()
 }

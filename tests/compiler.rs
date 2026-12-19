@@ -82,6 +82,8 @@ mod session_cache;
 mod source_identity;
 #[path = "compiler/stack_certificate.rs"]
 mod stack_certificate;
+#[path = "compiler/stack_gate.rs"]
+mod stack_gate;
 #[path = "compiler/stdlib.rs"]
 mod stdlib;
 #[path = "compiler/store_codec.rs"]

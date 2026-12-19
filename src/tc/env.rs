@@ -5,6 +5,7 @@ pub(super) use crate::types::sig::{convert_data, convert_data_rp, parse_sig, wra
 use crate::types::variance::{occurrences, Variance, Variances};
 pub(super) use crate::types::{collect_row_vars, for_each_row_tail};
 use prism_common::fixpoint::stabilize;
+use prism_common::worklist::{self, Descend, Stack, Stk};
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Deref;
 
@@ -242,23 +243,19 @@ pub(super) fn check_known_types(
     data: &BTreeMap<String, super::DataInfo>,
     span: Span,
 ) -> Result<(), TypeError> {
-    if let ast::Ty::Con(name, _) = t {
-        if name != kw::TY_OR_NULL && !data.contains_key(name) {
-            return Err(ErrKind::UnknownType { name: name.clone() }
-                .at(span)
-                .maybe_help(suggest::suggestion(
-                    name,
-                    data.keys().map(|known| names::bare_name(known)),
-                )));
+    for t in t.walk() {
+        if let ast::Ty::Con(name, _) = t {
+            if name != kw::TY_OR_NULL && !data.contains_key(name) {
+                return Err(ErrKind::UnknownType { name: name.clone() }
+                    .at(span)
+                    .maybe_help(suggest::suggestion(
+                        name,
+                        data.keys().map(|known| names::bare_name(known)),
+                    )));
+            }
         }
     }
-    let mut error = None;
-    t.each_child(&mut |child| {
-        if error.is_none() {
-            error = check_known_types(child, data, span).err();
-        }
-    });
-    error.map_or(Ok(()), Err)
+    Ok(())
 }
 
 pub(super) struct Annot<'a> {
@@ -297,20 +294,54 @@ impl<'a> Annot<'a> {
     }
 }
 
+// One pending item of an annotation check.
+enum Written<'a> {
+    Ty(&'a ast::Ty),
+    Labels(&'a [ast::EffLabel]),
+}
+
 impl Tc<'_> {
     // A label written with arguments must match the effect's declared parameter
     // count; a bare mention stays legal as an unapplied row label.
     pub(super) fn check_annot_rows(&self, t: &ast::Ty, span: Span) -> Result<(), TypeError> {
+        self.check_annot(Written::Ty(t), span)
+    }
+
+    pub(super) fn check_labels(
+        &self,
+        labels: &[ast::EffLabel],
+        span: Span,
+    ) -> Result<(), TypeError> {
+        self.check_annot(Written::Labels(labels), span)
+    }
+
+    // Preorder over the written type on an explicit stack, so the first error
+    // reported is the leftmost one whatever the nesting depth.
+    fn check_annot(&self, first: Written<'_>, span: Span) -> Result<(), TypeError> {
+        let mut work = vec![first];
+        while let Some(item) = work.pop() {
+            match item {
+                Written::Ty(t) => self.check_annot_node(t, span, &mut work)?,
+                Written::Labels(ls) => self.check_label(ls, span, &mut work)?,
+            }
+        }
+        Ok(())
+    }
+
+    fn check_annot_node<'a>(
+        &self,
+        t: &'a ast::Ty,
+        span: Span,
+        work: &mut Vec<Written<'a>>,
+    ) -> Result<(), TypeError> {
         match t {
-            ast::Ty::Forall(_, b) => self.check_annot_rows(b, span),
+            ast::Ty::Forall(_, b) | ast::Ty::Coeffect(b, _) => work.push(Written::Ty(b)),
             ast::Ty::Fun(ps, row, r) => {
-                for p in ps {
-                    self.check_annot_rows(p, span)?;
-                }
+                work.push(Written::Ty(r));
                 if let ast::Row::Cons(ls, _) = row {
-                    self.check_labels(ls, span)?;
+                    work.push(Written::Labels(ls));
                 }
-                self.check_annot_rows(r, span)
+                work.extend(ps.iter().rev().map(Written::Ty));
             }
             // `OrNull(a)` is a wired-in unary type head, not a datatype. Enforce
             // its arity and that the element has a non-null, single-word runtime
@@ -331,19 +362,19 @@ impl Tc<'_> {
                     }
                     .at(span));
                 }
-                self.check_annot_rows(elem, span)
+                work.push(Written::Ty(elem));
             }
             ast::Ty::Con(n, ts) => {
                 // Impredicativity is a structural property of the written type,
                 // independent of whether the head constructor is declared, so it
                 // is reported before the existence check.
                 no_polytype_args(ts, n, span)?;
-                let Some(info) = self.data.get(n) else {
+                let Some(info) = self.session.data.get(n) else {
                     return Err(ErrKind::UnknownType { name: n.clone() }
                         .at(span)
                         .maybe_help(suggest::suggestion(
                             n,
-                            self.data.keys().map(|k| names::bare_name(k)),
+                            self.session.data.keys().map(|k| names::bare_name(k)),
                         )));
                 };
                 // Kind-check the application against the constructor's kind. The
@@ -353,7 +384,8 @@ impl Tc<'_> {
                 // message here rather than a downstream unification failure. A
                 // syntactically-unknown argument (a bare variable or application) is
                 // accepted at any domain: its kind is pinned by inference.
-                let mut con_kind = Kind::arrow(&info.param_kinds());
+                let arrow = Kind::arrow(&info.param_kinds());
+                let mut con_kind = &arrow;
                 for (i, arg) in ts.iter().enumerate() {
                     let Kind::Fun(dom, rest) = con_kind else {
                         return Err(ErrKind::TooManyTypeArgs {
@@ -379,7 +411,7 @@ impl Tc<'_> {
                         }
                         .at(span))
                     };
-                    match &*dom {
+                    match &**dom {
                         Kind::Row if !matches!(arg, ast::Ty::RowLit(_) | ast::Ty::Var(_)) => {
                             return mis(&syntactic_kind(arg)
                                 .map_or_else(|| Kind::Type.show(), |k| k.show()));
@@ -390,68 +422,89 @@ impl Tc<'_> {
                         }
                         _ => {
                             if let Some(actual) = syntactic_kind(arg) {
-                                if actual != *dom {
+                                if actual != **dom {
                                     return mis(&actual.show());
                                 }
                             }
                         }
                     }
-                    con_kind = *rest;
+                    con_kind = rest;
                 }
-                ts.iter().try_for_each(|x| self.check_annot_rows(x, span))
+                work.extend(ts.iter().rev().map(Written::Ty));
             }
             ast::Ty::App(v, ts) => {
                 no_polytype_args(ts, v, span)?;
-                ts.iter().try_for_each(|x| self.check_annot_rows(x, span))
+                work.extend(ts.iter().rev().map(Written::Ty));
             }
-            ast::Ty::Tuple(ts) => ts.iter().try_for_each(|x| self.check_annot_rows(x, span)),
+            ast::Ty::Tuple(ts) | ast::Ty::UnboxedTuple(ts) => {
+                work.extend(ts.iter().rev().map(Written::Ty));
+            }
+            ast::Ty::UnboxedRecord(fields) => {
+                work.extend(fields.iter().rev().map(|(_, t)| Written::Ty(t)));
+            }
             // A `{..}` row literal in argument position: its labels are validated
             // like any other effect row.
-            ast::Ty::RowLit(ast::Row::Cons(ls, _)) => self.check_labels(ls, span),
-            _ => Ok(()),
+            ast::Ty::RowLit(ast::Row::Cons(ls, _)) => work.push(Written::Labels(ls)),
+            ast::Ty::Int
+            | ast::Ty::I64
+            | ast::Ty::U64
+            | ast::Ty::Bool
+            | ast::Ty::Unit
+            | ast::Ty::Float
+            | ast::Ty::Char
+            | ast::Ty::Str
+            | ast::Ty::Var(_)
+            | ast::Ty::State(_)
+            | ast::Ty::Nat(_)
+            | ast::Ty::RowLit(ast::Row::Empty) => {}
         }
+        Ok(())
     }
 
-    pub(super) fn check_labels(
+    // Checks the first label and queues its arguments ahead of the rest.
+    fn check_label<'a>(
         &self,
-        labels: &[ast::EffLabel],
+        labels: &'a [ast::EffLabel],
         span: Span,
+        work: &mut Vec<Written<'a>>,
     ) -> Result<(), TypeError> {
-        for l in labels {
-            let known = self
-                .eff_ops
-                .values()
-                .find(|i| i.effect_name.as_str() == l.name)
-                .map(|i| i.eff_params.len());
-            match known {
-                Some(want) => {
-                    if !l.args.is_empty() && l.args.len() != want {
-                        return Err(ErrKind::EffectArity {
-                            name: l.name.clone(),
-                            want,
-                            got: l.args.len(),
-                        }
-                        .at(span));
-                    }
-                }
-                None if !is_builtin_effect(&l.name) => {
-                    return Err(ErrKind::UnknownEffect {
+        let Some((l, rest)) = labels.split_first() else {
+            return Ok(());
+        };
+        let known = self
+            .session
+            .eff_ops
+            .values()
+            .find(|i| i.effect_name.as_str() == l.name)
+            .map(|i| i.eff_params.len());
+        match known {
+            Some(want) => {
+                if !l.args.is_empty() && l.args.len() != want {
+                    return Err(ErrKind::EffectArity {
                         name: l.name.clone(),
+                        want,
+                        got: l.args.len(),
                     }
-                    .at(span)
-                    .maybe_help(suggest::suggestion(
-                        &l.name,
-                        self.eff_ops
-                            .values()
-                            .map(|i| names::bare_name(i.effect_name.as_str())),
-                    )));
+                    .at(span));
                 }
-                None => {}
             }
-            for arg in &l.args {
-                self.check_annot_rows(arg, span)?;
+            None if !is_builtin_effect(&l.name) => {
+                return Err(ErrKind::UnknownEffect {
+                    name: l.name.clone(),
+                }
+                .at(span)
+                .maybe_help(suggest::suggestion(
+                    &l.name,
+                    self.session
+                        .eff_ops
+                        .values()
+                        .map(|i| names::bare_name(i.effect_name.as_str())),
+                )));
             }
+            None => {}
         }
+        work.push(Written::Labels(rest));
+        work.extend(l.args.iter().rev().map(Written::Ty));
         Ok(())
     }
 
@@ -467,7 +520,16 @@ impl Tc<'_> {
     }
 
     pub(super) fn convert_annot(&mut self, t: &ast::Ty, a: &mut Annot<'_>) -> Type {
-        match t {
+        self.annot_leaf(t, a).unwrap_or_else(|| {
+            Stack::new()
+                .enter(|stk| self.annot_node(stk, t, a))
+                .finish()
+        })
+    }
+
+    // A written type with no nested type, answered without a heap frame.
+    fn annot_leaf(&mut self, t: &ast::Ty, a: &mut Annot<'_>) -> Option<Type> {
+        Some(match t {
             ast::Ty::Int => Type::Int,
             ast::Ty::I64 => Type::I64,
             ast::Ty::U64 => Type::U64,
@@ -476,26 +538,63 @@ impl Tc<'_> {
             ast::Ty::Float => Type::Float,
             ast::Ty::Char => Type::Char,
             ast::Ty::Str => Type::Str,
-            ast::Ty::Var(n) => {
-                if a.rigid_ty.contains(n) {
-                    Type::Var(Sym::from(n))
-                } else if let Some(e) = a.ty_ex.get(n) {
-                    Type::Exist(*e)
-                } else {
-                    let e = self.push_ex();
-                    a.ty_ex.insert(n.clone(), e);
-                    Type::Exist(e)
-                }
-            }
+            ast::Ty::Var(n) => self.annot_var(n, a),
             // A `var` state cell reuses the pinned existential id it was desugared to;
             // see the canonical note on `ast::Ty::State`.
             ast::Ty::State(n) => Type::Exist(*n),
+            ast::Ty::Nat(n) => Type::Nat(*n),
+            ast::Ty::Coeffect(..)
+            | ast::Ty::Forall(..)
+            | ast::Ty::Fun(..)
+            | ast::Ty::Con(..)
+            | ast::Ty::App(..)
+            | ast::Ty::Tuple(_)
+            | ast::Ty::UnboxedTuple(_)
+            | ast::Ty::UnboxedRecord(_)
+            | ast::Ty::RowLit(_) => return None,
+        })
+    }
+
+    fn annot_var(&mut self, n: &str, a: &mut Annot<'_>) -> Type {
+        if a.rigid_ty.contains(n) {
+            Type::Var(Sym::from(n))
+        } else if let Some(e) = a.ty_ex.get(n) {
+            Type::Exist(*e)
+        } else {
+            let e = self.push_ex();
+            a.ty_ex.insert(n.to_string(), e);
+            Type::Exist(e)
+        }
+    }
+
+    #[allow(clippy::future_not_send)] // borrows the current worker\'s heap stack
+    async fn annot_in(&mut self, stk: &mut Stk, t: &ast::Ty, a: &mut Annot<'_>) -> Type {
+        match self.annot_leaf(t, a) {
+            Some(leaf) => leaf,
+            None => stk.descend(|stk| self.annot_node(stk, t, a)).await,
+        }
+    }
+
+    #[allow(clippy::future_not_send)] // borrows the current worker\'s heap stack
+    async fn annot_all(&mut self, stk: &mut Stk, ts: &[ast::Ty], a: &mut Annot<'_>) -> Vec<Type> {
+        let mut out = Vec::with_capacity(ts.len());
+        for t in ts {
+            out.push(self.annot_in(stk, t, a).await);
+        }
+        out
+    }
+
+    // One nested written type per heap frame, children in source order: the
+    // existentials a signature introduces are numbered in that order.
+    #[allow(clippy::future_not_send)] // borrows the current worker\'s heap stack
+    async fn annot_node(&mut self, stk: &mut Stk, t: &ast::Ty, a: &mut Annot<'_>) -> Type {
+        match t {
             // A usage row that survives desugar is a wired closure-usage contract
             // (`@ once` on a function type); carry it on the semantic type so
             // subsumption can check it contravariantly. `@ noalloc` was already
             // lifted to the fn certificate, and every other position was rejected.
             ast::Ty::Coeffect(inner, row) => {
-                Type::Coeffect(Box::new(self.convert_annot(inner, a)), row.clone())
+                Type::Coeffect(Box::new(self.annot_in(stk, inner, a).await), row.clone())
             }
             ast::Ty::Forall(names, body) => {
                 let mut rows = BTreeSet::new();
@@ -512,8 +611,7 @@ impl Tc<'_> {
                     rigid_ty: &rigid_ty,
                     rigid_row: &rigid_row,
                 };
-                let inner = self.convert_annot(body, &mut a2);
-                let mut out = inner;
+                let mut out = self.annot_in(stk, body, &mut a2).await;
                 for n in row_names.iter().rev() {
                     out = Type::RowForall(Sym::from(n), Box::new(out));
                 }
@@ -522,37 +620,34 @@ impl Tc<'_> {
                 }
                 out
             }
-            ast::Ty::Fun(ps, row, r) => Type::fun_eff(
-                ps.iter().map(|p| self.convert_annot(p, a)).collect(),
-                self.convert_row(row, a),
-                self.convert_annot(r, a),
-            ),
+            ast::Ty::Fun(ps, row, r) => {
+                let params = self.annot_all(stk, ps, a).await;
+                let row = self.annot_row(stk, row, a).await;
+                Type::fun_eff(params, row, self.annot_in(stk, r, a).await)
+            }
             // `OrNull(a)` is a wired-in type head, not a datatype: one argument,
             // lowered to the dedicated `OrNull` node. A non-unary spelling falls
             // through to the ordinary constructor path so it fails as a bad
             // application; the element-soundness check runs in the annotation pass.
             ast::Ty::Con(n, args) if n == kw::TY_OR_NULL && args.len() == 1 => {
-                Type::OrNull(Box::new(self.convert_annot(&args[0], a)))
+                Type::OrNull(Box::new(self.annot_in(stk, &args[0], a).await))
             }
             ast::Ty::Con(n, args) => {
                 // A `Row`-kinded parameter position takes an effect row, not a
                 // type, so its argument is lowered as a row (`Cmd(a, e)`).
-                let kinds = self.data.get(n).map(DataInfo::param_kinds);
-                let mut conv: Vec<Type> = args
-                    .iter()
-                    .enumerate()
-                    .map(|(i, x)| {
-                        let is_row = kinds
-                            .as_ref()
-                            .and_then(|ks| ks.get(i))
-                            .is_some_and(|k| *k == Kind::Row);
-                        if is_row {
-                            Type::Row(self.row_annot_arg(x, a))
-                        } else {
-                            self.convert_annot(x, a)
-                        }
-                    })
-                    .collect();
+                let kinds = self.session.data.get(n).map(DataInfo::param_kinds);
+                let mut conv = Vec::with_capacity(args.len());
+                for (i, x) in args.iter().enumerate() {
+                    let is_row = kinds
+                        .as_ref()
+                        .and_then(|ks| ks.get(i))
+                        .is_some_and(|k| *k == Kind::Row);
+                    conv.push(if is_row {
+                        Type::Row(self.row_annot_arg(stk, x, a).await)
+                    } else {
+                        self.annot_in(stk, x, a).await
+                    });
+                }
                 // Trailing phantom parameters may be left off: `Map(k, v)` names
                 // the arity-3 `Map(k, v, ord)` with a fresh brand for the omitted
                 // `ord` (so pre-brand source keeps checking). Only a partial (not
@@ -572,25 +667,21 @@ impl Tc<'_> {
             }
             ast::Ty::App(v, args) => {
                 // The head is a type variable (rigid or to-be-unified), applied.
-                let head = self.convert_annot(&ast::Ty::Var(v.clone()), a);
-                Type::apps(
-                    head,
-                    args.iter().map(|x| self.convert_annot(x, a)).collect(),
-                )
+                let head = self.annot_var(v, a);
+                Type::apps(head, self.annot_all(stk, args, a).await)
             }
-            ast::Ty::Tuple(ts) => {
-                Type::Tuple(ts.iter().map(|x| self.convert_annot(x, a)).collect())
+            ast::Ty::Tuple(ts) => Type::Tuple(self.annot_all(stk, ts, a).await),
+            ast::Ty::UnboxedTuple(ts) => Type::UnboxedTuple(self.annot_all(stk, ts, a).await),
+            ast::Ty::UnboxedRecord(fs) => {
+                let mut fields = Vec::with_capacity(fs.len());
+                for (n, x) in fs {
+                    fields.push((Sym::from(n.as_str()), self.annot_in(stk, x, a).await));
+                }
+                Type::UnboxedRecord(fields)
             }
-            ast::Ty::UnboxedTuple(ts) => {
-                Type::UnboxedTuple(ts.iter().map(|x| self.convert_annot(x, a)).collect())
-            }
-            ast::Ty::UnboxedRecord(fs) => Type::UnboxedRecord(
-                fs.iter()
-                    .map(|(n, x)| (Sym::from(n.as_str()), self.convert_annot(x, a)))
-                    .collect(),
-            ),
-            ast::Ty::RowLit(row) => Type::Row(self.convert_row(row, a)),
-            ast::Ty::Nat(n) => Type::Nat(*n),
+            ast::Ty::RowLit(row) => Type::Row(self.annot_row(stk, row, a).await),
+            // Leaves are answered by `annot_leaf` before a frame is scheduled.
+            leaf => self.annot_leaf(leaf, a).unwrap_or(Type::Unit),
         }
     }
 
@@ -598,49 +689,46 @@ impl Tc<'_> {
     // (`Cmd(a, e)`): only a row variable can be written there, rigid under an
     // enclosing `forall`, otherwise a fresh row existential shared by name with
     // any other mention (so `Cmd(a, e)` and a `! {e}` tail unify).
-    fn row_annot_arg(&mut self, x: &ast::Ty, a: &mut Annot<'_>) -> EffRow {
+    #[allow(clippy::future_not_send)] // borrows the current worker\'s heap stack
+    async fn row_annot_arg(&mut self, stk: &mut Stk, x: &ast::Ty, a: &mut Annot<'_>) -> EffRow {
         match x {
-            ast::Ty::RowLit(row) => self.convert_row(row, a),
-            ast::Ty::Var(m) if a.rigid_row.contains(m) => EffRow::Var(Sym::from(m)),
-            ast::Ty::Var(m) => {
-                if let Some(e) = a.row_ex.get(m) {
-                    EffRow::Exist(*e)
-                } else {
-                    let e = self.push_ex_row();
-                    a.row_ex.insert(m.clone(), e);
-                    EffRow::Exist(e)
-                }
-            }
+            ast::Ty::RowLit(row) => self.annot_row(stk, row, a).await,
+            ast::Ty::Var(m) => self.annot_row_var(m, a),
             _ => EffRow::Empty,
         }
     }
 
-    fn convert_row(&mut self, row: &ast::Row, a: &mut Annot<'_>) -> EffRow {
+    fn annot_row_var(&mut self, v: &str, a: &mut Annot<'_>) -> EffRow {
+        if v == names::WILD {
+            EffRow::Exist(self.push_ex_row())
+        } else if a.rigid_row.contains(v) {
+            EffRow::Var(Sym::from(v))
+        } else if let Some(e) = a.row_ex.get(v) {
+            EffRow::Exist(*e)
+        } else {
+            let e = self.push_ex_row();
+            a.row_ex.insert(v.to_string(), e);
+            EffRow::Exist(e)
+        }
+    }
+
+    #[allow(clippy::future_not_send)] // borrows the current worker\'s heap stack
+    async fn annot_row(&mut self, stk: &mut Stk, row: &ast::Row, a: &mut Annot<'_>) -> EffRow {
         let (labels, tail) = match row {
             ast::Row::Empty => return EffRow::Empty,
             ast::Row::Cons(ls, tl) => (ls, tl),
         };
-        let base = match tail {
-            None => EffRow::Empty,
-            Some(v) if a.rigid_row.contains(v) => EffRow::Var(Sym::from(v)),
-            Some(v) => {
-                if let Some(e) = a.row_ex.get(v) {
-                    EffRow::Exist(*e)
-                } else {
-                    let e = self.push_ex_row();
-                    a.row_ex.insert(v.clone(), e);
-                    EffRow::Exist(e)
-                }
-            }
-        };
-        let labels: Vec<Label> = labels
-            .iter()
-            .map(|l| Label {
+        let base = tail
+            .as_ref()
+            .map_or(EffRow::Empty, |v| self.annot_row_var(v, a));
+        let mut converted = Vec::with_capacity(labels.len());
+        for l in labels {
+            converted.push(Label {
                 name: Sym::from(&l.name),
-                args: l.args.iter().map(|t| self.convert_annot(t, a)).collect(),
-            })
-            .collect();
-        EffRow::canonical(labels, base)
+                args: self.annot_all(stk, &l.args, a).await,
+            });
+        }
+        EffRow::canonical(converted, base)
     }
 
     // Map the representation-relevant written forms into semantic types and
@@ -671,7 +759,8 @@ impl Tc<'_> {
     // Imported opaque declarations keep this explicit fact even when their
     // constructors are hidden.
     fn nominal_is_boxed(&self, name: Sym) -> bool {
-        self.data
+        self.session
+            .data
             .get(name.as_str())
             .is_some_and(|data| data.repr == NominalRepr::BoxedCell)
     }
@@ -726,14 +815,13 @@ fn ty_row_vars(t: &ast::Ty, out: &mut BTreeSet<String>) {
     // `Row`-kinded `{.. | r}` literal). The tail var is row-position data the
     // child spine does not yield, so match it explicitly; the spine then recurses
     // every nested type (App args and label-argument types the old match skipped).
-    match t {
-        ast::Ty::Fun(_, ast::Row::Cons(_, Some(v)), _)
-        | ast::Ty::RowLit(ast::Row::Cons(_, Some(v))) => {
+    for t in t.walk() {
+        if let ast::Ty::Fun(_, ast::Row::Cons(_, Some(v)), _)
+        | ast::Ty::RowLit(ast::Row::Cons(_, Some(v))) = t
+        {
             out.insert(v.clone());
         }
-        _ => {}
     }
-    t.each_child(&mut |c| ty_row_vars(c, out));
 }
 
 // Repeated under-applied constructor spellings in one signature share their
@@ -749,70 +837,77 @@ type SaturateMemo = BTreeMap<(Sym, Vec<Type>), Vec<Type>>;
 // untouched, and a fully applied spine is unchanged. `memo` scopes fill
 // sharing (see `SaturateMemo`).
 fn saturate_fill(
-    t: Type,
+    mut t: Type,
     data: &BTreeMap<String, super::DataInfo>,
     fill: &dyn Fn(&Kind, usize, usize) -> Type,
     memo: &mut SaturateMemo,
 ) -> Type {
-    match t {
-        Type::Con(n, args) => {
-            let mut conv: Vec<Type> = Vec::with_capacity(args.len());
-            for x in args {
-                conv.push(saturate_fill(x, data, fill, memo));
+    // Each reduction sees the fully saturated arguments, in source order.
+    enum Task {
+        Visit(Type),
+        Finish(Type, usize),
+    }
+    fn fields(t: &mut Type, mut visit: impl FnMut(&mut Type)) {
+        match t {
+            Type::Con(_, args) | Type::Tuple(args) | Type::UnboxedTuple(args) => {
+                args.iter_mut().for_each(visit);
             }
-            if let Some(info) = data.get(n.as_str()) {
-                if !conv.is_empty() && conv.len() < info.params.len() {
-                    let kinds = &info.param_kinds()[conv.len()..];
-                    let occurrence = memo.len();
-                    let suffix = memo
-                        .entry((n, conv.clone()))
-                        .or_insert_with(|| {
-                            kinds
-                                .iter()
-                                .enumerate()
-                                .map(|(slot, kind)| fill(kind, occurrence, slot))
-                                .collect()
-                        })
-                        .clone();
-                    conv.extend(suffix);
+            Type::UnboxedRecord(fields) => fields.iter_mut().for_each(|(_, ty)| visit(ty)),
+            Type::Fun(args, _, result) => {
+                args.iter_mut().for_each(&mut visit);
+                visit(result);
+            }
+            Type::App(head, arg) => {
+                visit(head);
+                visit(arg);
+            }
+            Type::Forall(_, body) | Type::RowForall(_, body) | Type::OrNull(body) => visit(body),
+            _ => {}
+        }
+    }
+    let mut results = worklist::run(
+        Task::Visit(t.take()),
+        |task, tasks, results: &mut Vec<Type>| match task {
+            Task::Visit(mut ty) => {
+                let mark = tasks.len();
+                fields(&mut ty, |child| tasks.push(Task::Visit(child.take())));
+                if tasks.len() == mark {
+                    results.push(ty);
+                } else {
+                    tasks.push(Task::Finish(ty, results.len()));
+                    tasks[mark..].reverse();
                 }
             }
-            Type::Con(n, conv)
-        }
-        Type::Fun(ps, row, r) => {
-            let mut conv: Vec<Type> = Vec::with_capacity(ps.len());
-            for x in ps {
-                conv.push(saturate_fill(x, data, fill, memo));
+            Task::Finish(mut ty, mark) => {
+                let mut children = results.drain(mark..);
+                fields(&mut ty, |child| {
+                    *child = children.next().expect("one result per field");
+                });
+                drop(children);
+                if let Type::Con(n, conv) = &mut ty {
+                    if let Some(info) = data.get(n.as_str()) {
+                        if !conv.is_empty() && conv.len() < info.params.len() {
+                            let kinds = &info.param_kinds()[conv.len()..];
+                            let occurrence = memo.len();
+                            let suffix = memo
+                                .entry((*n, conv.clone()))
+                                .or_insert_with(|| {
+                                    kinds
+                                        .iter()
+                                        .enumerate()
+                                        .map(|(slot, kind)| fill(kind, occurrence, slot))
+                                        .collect()
+                                })
+                                .clone();
+                            conv.extend(suffix);
+                        }
+                    }
+                }
+                results.push(ty);
             }
-            Type::Fun(conv, row, Box::new(saturate_fill(*r, data, fill, memo)))
-        }
-        Type::Tuple(xs) => Type::Tuple(saturate_each(xs, data, fill, memo)),
-        Type::UnboxedTuple(xs) => Type::UnboxedTuple(saturate_each(xs, data, fill, memo)),
-        Type::UnboxedRecord(fs) => Type::UnboxedRecord(
-            fs.into_iter()
-                .map(|(n, t)| (n, saturate_fill(t, data, fill, memo)))
-                .collect(),
-        ),
-        Type::App(h, a) => Type::App(
-            Box::new(saturate_fill(*h, data, fill, memo)),
-            Box::new(saturate_fill(*a, data, fill, memo)),
-        ),
-        Type::OrNull(a) => Type::OrNull(Box::new(saturate_fill(*a, data, fill, memo))),
-        Type::Forall(v, b) => Type::Forall(v, Box::new(saturate_fill(*b, data, fill, memo))),
-        Type::RowForall(v, b) => Type::RowForall(v, Box::new(saturate_fill(*b, data, fill, memo))),
-        other => other,
-    }
-}
-
-fn saturate_each(
-    xs: Vec<Type>,
-    data: &BTreeMap<String, super::DataInfo>,
-    fill: &dyn Fn(&Kind, usize, usize) -> Type,
-    memo: &mut SaturateMemo,
-) -> Vec<Type> {
-    xs.into_iter()
-        .map(|x| saturate_fill(x, data, fill, memo))
-        .collect()
+        },
+    );
+    results.pop().expect("saturated root")
 }
 
 // The exported-scheme twin of the fill in `convert_annot` (which mints
@@ -884,39 +979,18 @@ fn wrap_scheme(params: &[String], kinds: &[Kind], body: Type) -> Type {
     out
 }
 
+// Type variables outside every quantifier and coeffect wrapper. The effect
+// row's label arguments carry type variables too (`{Log(w) | e}`): missing
+// them made an enclosing signature's row-only variable look free at a local
+// `let`, so generalization wrongly quantified it.
 pub(super) fn collect_type_vars(t: &Type, out: &mut BTreeSet<Sym>) {
-    match t {
-        Type::Var(n) => {
-            out.insert(*n);
+    let mut subterms = t.subterms();
+    while let Some(t) = subterms.next() {
+        match t {
+            Type::Var(n) => _ = out.insert(*n),
+            Type::Forall(..) | Type::RowForall(..) | Type::Coeffect(..) => subterms.skip_children(),
+            _ => {}
         }
-        Type::Fun(ps, row, r) => {
-            for p in ps {
-                collect_type_vars(p, out);
-            }
-            // The effect row's label arguments carry type variables too
-            // (`{Log(w) | e}`): missing them here made an enclosing signature's
-            // row-only variable look free at a local `let`, so generalization
-            // wrongly quantified it.
-            row.for_each_arg(&mut |a| collect_type_vars(a, out));
-            collect_type_vars(r, out);
-        }
-        Type::Con(_, ps) | Type::Tuple(ps) | Type::UnboxedTuple(ps) => {
-            for p in ps {
-                collect_type_vars(p, out);
-            }
-        }
-        Type::UnboxedRecord(fs) => {
-            for (_, t) in fs {
-                collect_type_vars(t, out);
-            }
-        }
-        Type::App(h, a) => {
-            collect_type_vars(h, out);
-            collect_type_vars(a, out);
-        }
-        Type::OrNull(a) => collect_type_vars(a, out),
-        Type::Row(r) => r.for_each_arg(&mut |a| collect_type_vars(a, out)),
-        _ => {}
     }
 }
 
@@ -936,107 +1010,106 @@ pub(super) fn demand_var_kinds(
     vars: &mut BTreeMap<String, Kind>,
     span: Span,
 ) -> Result<(), TypeError> {
-    fn row_demands(
-        r: &ast::Row,
-        data: &BTreeMap<String, super::DataInfo>,
-        vars: &mut BTreeMap<String, Kind>,
-        span: Span,
-    ) -> Result<(), TypeError> {
-        if let ast::Row::Cons(labels, tail) = r {
-            for l in labels {
-                for a in &l.args {
-                    demand_var_kinds(a, data, vars, span)?;
-                }
-            }
-            if let Some(v) = tail {
-                match vars.get(v.as_str()).cloned() {
-                    None => {
-                        vars.insert(v.clone(), Kind::Row);
-                    }
-                    Some(Kind::Row) => {}
-                    Some(prev) => {
-                        return Err(ErrKind::KindVarConflict {
-                            var: v.clone(),
-                            first: prev.show(),
-                            second: Kind::Row.show(),
+    let mut work = vec![Demand::Ty(t)];
+    let mut result = Ok(());
+    while let Some(task) = work.pop() {
+        match task {
+            // A failure stops new demands but still unwinds the binder scopes
+            // it was found under.
+            Demand::Restore(stash) => {
+                for (v, prev) in stash {
+                    match prev {
+                        Some(k) => {
+                            vars.insert(v.clone(), k);
                         }
-                        .at(span))
+                        None => {
+                            vars.remove(v);
+                        }
                     }
                 }
             }
+            _ if result.is_err() => {}
+            Demand::Var(v, k) => match vars.get(v) {
+                None => {
+                    vars.insert(v.to_string(), k);
+                }
+                Some(prev) if *prev == k => {}
+                Some(prev) => {
+                    result = Err(ErrKind::KindVarConflict {
+                        var: v.to_string(),
+                        first: prev.show(),
+                        second: k.show(),
+                    }
+                    .at(span));
+                }
+            },
+            Demand::Row(ast::Row::Empty) => {}
+            Demand::Row(ast::Row::Cons(labels, tail)) => {
+                work.extend(tail.iter().map(|v| Demand::Var(v, Kind::Row)));
+                work.extend(
+                    labels
+                        .iter()
+                        .rev()
+                        .flat_map(|l| l.args.iter().rev().map(Demand::Ty)),
+                );
+            }
+            Demand::Ty(t) => match t {
+                ast::Ty::Var(v) => work.push(Demand::Var(v, Kind::Type)),
+                ast::Ty::App(head, args) => {
+                    // An applied variable head is higher-kinded: as many plain-type
+                    // domains as it was given arguments, yielding a plain type.
+                    let doms = vec![Kind::Type; args.len()];
+                    work.extend(args.iter().rev().map(Demand::Ty));
+                    work.push(Demand::Var(head, Kind::arrow(&doms)));
+                }
+                ast::Ty::Con(n, args) => {
+                    let kinds = data.get(n).map_or_default(DataInfo::param_kinds);
+                    for (i, arg) in args.iter().enumerate().rev() {
+                        work.push(match (kinds.get(i), arg) {
+                            (Some(Kind::Row), ast::Ty::Var(v)) => Demand::Var(v, Kind::Row),
+                            (Some(Kind::Nat), ast::Ty::Var(v)) => Demand::Var(v, Kind::Nat),
+                            (Some(Kind::Row), ast::Ty::RowLit(r)) => Demand::Row(r),
+                            _ => Demand::Ty(arg),
+                        });
+                    }
+                }
+                ast::Ty::Fun(ps, row, ret) => {
+                    work.push(Demand::Ty(ret));
+                    work.push(Demand::Row(row));
+                    work.extend(ps.iter().rev().map(Demand::Ty));
+                }
+                ast::Ty::Forall(vs, b) => {
+                    // Bound variables scope to the body: stash any outer records for
+                    // the bound names, check the body against fresh entries, then
+                    // restore the outer scope's records.
+                    work.push(Demand::Restore(
+                        vs.iter().map(|v| (v, vars.remove(v))).collect(),
+                    ));
+                    work.push(Demand::Ty(b));
+                }
+                ast::Ty::Tuple(ts) | ast::Ty::UnboxedTuple(ts) => {
+                    work.extend(ts.iter().rev().map(Demand::Ty));
+                }
+                ast::Ty::UnboxedRecord(fs) => {
+                    work.extend(fs.iter().rev().map(|(_, x)| Demand::Ty(x)));
+                }
+                ast::Ty::Coeffect(b, _) => work.push(Demand::Ty(b)),
+                ast::Ty::RowLit(r) => work.push(Demand::Row(r)),
+                _ => {}
+            },
         }
-        Ok(())
     }
-    let demand = |vars: &mut BTreeMap<String, Kind>, v: &str, k: Kind| match vars.get(v).cloned() {
-        None => {
-            vars.insert(v.to_string(), k);
-            Ok(())
-        }
-        Some(prev) if prev == k => Ok(()),
-        Some(prev) => Err(ErrKind::KindVarConflict {
-            var: v.to_string(),
-            first: prev.show(),
-            second: k.show(),
-        }
-        .at(span)),
-    };
-    match t {
-        ast::Ty::Var(v) => demand(vars, v, Kind::Type),
-        ast::Ty::App(head, args) => {
-            // An applied variable head is higher-kinded: as many plain-type
-            // domains as it was given arguments, yielding a plain type.
-            let doms = vec![Kind::Type; args.len()];
-            demand(vars, head, Kind::arrow(&doms))?;
-            args.iter()
-                .try_for_each(|a| demand_var_kinds(a, data, vars, span))
-        }
-        ast::Ty::Con(n, args) => {
-            let kinds = data.get(n).map_or_default(DataInfo::param_kinds);
-            for (i, arg) in args.iter().enumerate() {
-                match (kinds.get(i), arg) {
-                    (Some(Kind::Row), ast::Ty::Var(v)) => demand(vars, v, Kind::Row)?,
-                    (Some(Kind::Nat), ast::Ty::Var(v)) => demand(vars, v, Kind::Nat)?,
-                    (Some(Kind::Row), ast::Ty::RowLit(r)) => row_demands(r, data, vars, span)?,
-                    _ => demand_var_kinds(arg, data, vars, span)?,
-                }
-            }
-            Ok(())
-        }
-        ast::Ty::Fun(ps, row, ret) => {
-            ps.iter()
-                .try_for_each(|p| demand_var_kinds(p, data, vars, span))?;
-            row_demands(row, data, vars, span)?;
-            demand_var_kinds(ret, data, vars, span)
-        }
-        ast::Ty::Forall(vs, b) => {
-            // Bound variables scope to the body: stash any outer records for
-            // the bound names, check the body against fresh entries, then
-            // restore the outer scope's records.
-            let stash: Vec<(String, Option<Kind>)> =
-                vs.iter().map(|v| (v.clone(), vars.remove(v))).collect();
-            let r = demand_var_kinds(b, data, vars, span);
-            for (v, prev) in stash {
-                match prev {
-                    Some(k) => {
-                        vars.insert(v, k);
-                    }
-                    None => {
-                        vars.remove(&v);
-                    }
-                }
-            }
-            r
-        }
-        ast::Ty::Tuple(ts) | ast::Ty::UnboxedTuple(ts) => ts
-            .iter()
-            .try_for_each(|x| demand_var_kinds(x, data, vars, span)),
-        ast::Ty::UnboxedRecord(fs) => fs
-            .iter()
-            .try_for_each(|(_, x)| demand_var_kinds(x, data, vars, span)),
-        ast::Ty::Coeffect(b, _) => demand_var_kinds(b, data, vars, span),
-        ast::Ty::RowLit(r) => row_demands(r, data, vars, span),
-        _ => Ok(()),
-    }
+    result
+}
+
+// One pending step of `demand_var_kinds`: a written type or row still to scan,
+// one variable occurrence with the kind its position demands, or the outer
+// records a `forall` shadowed, put back once its body is done.
+enum Demand<'a> {
+    Ty(&'a ast::Ty),
+    Row(&'a ast::Row),
+    Var(&'a str, Kind),
+    Restore(Vec<(&'a String, Option<Kind>)>),
 }
 
 // True when a declaration carries a full type signature (every parameter and
@@ -1060,25 +1133,26 @@ fn ann_row_var_names(
     // row tail variable on an arrow or a `{.. | r}` row literal. Everything else
     // recurses through the spine, which reaches App args, label-argument types,
     // and the row-literal labels the old match skipped.
-    match t {
-        ast::Ty::Con(n, args) => {
-            if let Some(info) = data.get(n) {
-                for (i, arg) in args.iter().enumerate() {
-                    if matches!(info.params.get(i).map(|p| &p.kind), Some(Kind::Row)) {
-                        if let ast::Ty::Var(m) = arg {
-                            out.insert(Sym::from(m));
+    for t in t.walk() {
+        match t {
+            ast::Ty::Con(n, args) => {
+                if let Some(info) = data.get(n) {
+                    for (i, arg) in args.iter().enumerate() {
+                        if matches!(info.params.get(i).map(|p| &p.kind), Some(Kind::Row)) {
+                            if let ast::Ty::Var(m) = arg {
+                                out.insert(Sym::from(m));
+                            }
                         }
                     }
                 }
             }
+            ast::Ty::Fun(_, ast::Row::Cons(_, Some(v)), _)
+            | ast::Ty::RowLit(ast::Row::Cons(_, Some(v))) => {
+                out.insert(Sym::from(v));
+            }
+            _ => {}
         }
-        ast::Ty::Fun(_, ast::Row::Cons(_, Some(v)), _)
-        | ast::Ty::RowLit(ast::Row::Cons(_, Some(v))) => {
-            out.insert(Sym::from(v));
-        }
-        _ => {}
     }
-    t.each_child(&mut |c| ann_row_var_names(c, data, out));
 }
 
 // Type-variable names appearing free (not bound by a nested `forall`) in an
@@ -1086,27 +1160,27 @@ fn ann_row_var_names(
 // type variable, so `signature_ty_vars` subtracts those; this walk alone does
 // not distinguish them.
 fn ann_free_ty_vars(t: &ast::Ty, bound: &mut Vec<String>, out: &mut BTreeSet<String>) {
-    match t {
-        ast::Ty::Var(n) => {
-            if !bound.iter().any(|b| b == n) {
+    // `Err(k)` drops the `k` binders of a `forall` whose body is finished.
+    let mut work = vec![Ok(t)];
+    while let Some(task) = work.pop() {
+        let t = match task {
+            Ok(t) => t,
+            Err(k) => {
+                bound.truncate(bound.len() - k);
+                continue;
+            }
+        };
+        match t {
+            ast::Ty::Var(n) | ast::Ty::App(n, _) if !bound.iter().any(|b| b == n) => {
                 out.insert(n.clone());
             }
-        }
-        ast::Ty::App(v, args) => {
-            if !bound.iter().any(|b| b == v) {
-                out.insert(v.clone());
+            ast::Ty::Forall(names, _) => {
+                bound.extend(names.iter().cloned());
+                work.push(Err(names.len()));
             }
-            for a in args {
-                ann_free_ty_vars(a, bound, out);
-            }
+            _ => {}
         }
-        ast::Ty::Forall(names, body) => {
-            let k = names.len();
-            bound.extend(names.iter().cloned());
-            ann_free_ty_vars(body, bound, out);
-            bound.truncate(bound.len() - k);
-        }
-        _ => t.each_child(&mut |c| ann_free_ty_vars(c, bound, out)),
+        t.each_child(&mut |c| work.push(Ok(c)));
     }
 }
 
@@ -1673,9 +1747,10 @@ mod tests {
                 continue;
             };
             let name = builtin.name();
-            let (mut ty, _) = super::parse_sig(name, sig).expect("builtin signature parses");
+            let (ty, _) = super::parse_sig(name, sig).expect("builtin signature parses");
+            let mut ty = &ty;
             while let Type::Forall(_, inner) | Type::RowForall(_, inner) = ty {
-                ty = *inner;
+                ty = inner;
             }
             let Type::Fun(params, _, result) = ty else {
                 panic!("builtin {name} signature is not a function type");
@@ -1709,7 +1784,7 @@ mod tests {
             }
             if abi.result() == AbiResult::RetagImmediate {
                 assert!(
-                    tagged_word_protocol(&result),
+                    tagged_word_protocol(result),
                     "builtin {name} retags its result, but its declared result type \
                      {} is not a tagged word",
                     result.show()

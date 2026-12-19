@@ -8,7 +8,7 @@ fn capture(action : () -> a ! {Warn | r}) : (a, Int) =
       return v => \(n) -> (v, n)
   f(0)
 
-fn tolerate(action : () -> a ! {Warn | r}) : a ! {Warn | r} =
+fn tolerate(action : () -> a ! {Warn, Warn | r}) : a ! {Warn | r} =
   match capture(action) of
     (v, n) =>
       warn("captured")

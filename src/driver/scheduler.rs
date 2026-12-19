@@ -10,12 +10,6 @@ use std::thread;
 const AUTO_WORKERS_SENTINEL: usize = 0;
 const SEQUENTIAL_WORKERS: usize = 1;
 const MIN_PARALLEL_INPUTS: usize = 2;
-const MEBIBYTE: usize = 1024 * 1024;
-// Workers run the same lowering recursions the main thread does, so they carry
-// the same 8 MiB budget; the platform default for a spawned thread is a
-// quarter of that, and a deep program then overflows only when the scheduler
-// happens to run it off the main thread.
-const WORKER_STACK: usize = 8 * MEBIBYTE;
 
 #[derive(Debug)]
 pub(super) struct QueryWorkerFailure {
@@ -81,10 +75,7 @@ impl QueryScheduler {
                 .chunks(chunk_size)
                 .map(|chunk| {
                     let f = &f;
-                    thread::Builder::new()
-                        .stack_size(WORKER_STACK)
-                        .spawn_scoped(scope, move || chunk.iter().map(f).collect::<Vec<_>>())
-                        .expect("spawn compiler query worker")
+                    scope.spawn(move || chunk.iter().map(f).collect::<Vec<_>>())
                 })
                 .collect::<Vec<_>>();
             let mut output = Vec::with_capacity(inputs.len());

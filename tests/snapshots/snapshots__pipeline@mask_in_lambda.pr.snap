@@ -175,9 +175,9 @@ Program {
 
 == types ==
 [E5004] Type Error: in `main`: effect `E` not declared in annotation
-    ╭─[ <source>:11:3 ]
+    ╭─[ <source>:10:1 ]
     │
- 11 │ ╭─▶   let f = \() -> mask<E>(op(1))
+ 10 │ ╭─▶ fn main() : Unit ! {IO} =
     ┆ ┆   
  16 │ ├─▶   println(r)
     │ │                  

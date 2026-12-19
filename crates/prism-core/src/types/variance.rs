@@ -70,35 +70,42 @@ pub fn occurrences<'a>(
     fields.fold(Variance::Unused, |v, t| v.join(occurs(t, param, env)))
 }
 
+// Each node carries the sign of its position, composed down from the root.
+// Composition distributes over the join, so joining the signs of the
+// occurrences gives the same answer as composing on the way back up.
 fn occurs(t: &Type, p: Sym, env: &Variances) -> Variance {
-    match t {
-        Type::Var(n) if *n == p => Variance::Covariant,
-        Type::Forall(n, _) | Type::RowForall(n, _) if *n == p => Variance::Unused,
-        Type::Fun(args, row, result) => {
-            let mut v = occurs(result, p, env);
-            for a in args {
-                v = v.join(Variance::Contravariant.compose(occurs(a, p, env)));
+    let mut found = Variance::Unused;
+    let mut work = vec![(t, Variance::Covariant)];
+    while let Some((t, sign)) = work.pop() {
+        match t {
+            Type::Var(n) if *n == p => found = found.join(sign),
+            Type::Forall(n, _) | Type::RowForall(n, _) if *n == p => {}
+            Type::Fun(args, row, result) => {
+                work.push((result, sign));
+                let flipped = sign.compose(Variance::Contravariant);
+                work.extend(args.iter().map(|a| (a, flipped)));
+                let fixed = sign.compose(Variance::Invariant);
+                row.for_each_arg(&mut |a| work.push((a, fixed)));
             }
-            row.for_each_arg(&mut |a| v = v.join(Variance::Invariant.compose(occurs(a, p, env))));
-            v
-        }
-        Type::Con(n, args) => args.iter().enumerate().fold(Variance::Unused, |v, (i, a)| {
-            let sign = Variance::at(*n, env.get(n).map(Vec::as_slice), i);
-            v.join(sign.compose(occurs(a, p, env)))
-        }),
-        _ => {
-            let mut v = Variance::Unused;
-            t.each_child(&mut |a| v = v.join(occurs(a, p, env)));
-            if matches!(
-                t,
-                Type::App(..) | Type::Row(..) | Type::Forall(..) | Type::RowForall(..)
-            ) {
-                Variance::Invariant.compose(v)
-            } else {
-                v
+            Type::Con(n, args) => work.extend(args.iter().enumerate().map(|(i, a)| {
+                let at = Variance::at(*n, env.get(n).map(Vec::as_slice), i);
+                (a, sign.compose(at))
+            })),
+            _ => {
+                let fixes = matches!(
+                    t,
+                    Type::App(..) | Type::Row(..) | Type::Forall(..) | Type::RowForall(..)
+                );
+                let sign = if fixes {
+                    sign.compose(Variance::Invariant)
+                } else {
+                    sign
+                };
+                t.each_child(&mut |a| work.push((a, sign)));
             }
         }
     }
+    found
 }
 
 #[cfg(test)]

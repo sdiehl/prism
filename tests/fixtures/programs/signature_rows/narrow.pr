@@ -1,0 +1,3 @@
+fn pure_only(g : () -> Unit) : Unit = g()
+
+fn narrow(g : () -> Unit ! {| e}) : Unit = pure_only(g)

@@ -2,7 +2,9 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use crate::core::typed::{run_native, Depth};
 use prism_common::sym::Sym;
+use prism_common::worklist;
 use prism_syntax::error::{Error, TypedCoreEnvironmentFailure};
 use prism_syntax::kw;
 use prism_syntax::names;
@@ -18,7 +20,7 @@ use super::super::verify::{
 };
 use super::super::violation::{BuildError, SchemeError};
 use super::super::{
-    scheme_to_fn_sig, CompSig, ConstructorSig, CoreFnSig, CoreQuantifier, CoreType, LoweredType,
+    scheme_to_fn_sig, CompSig, ConstructorSig, CoreFnSig, CoreQuantifier, CoreType, CoreTypePart,
     OperationSig, VerifyEnv,
 };
 
@@ -91,16 +93,15 @@ fn normalize_core_sig(sig: &CoreFnSig) -> CoreFnSig {
 }
 
 fn escaping_effects(signature: &CompSig) -> EffRow {
-    let mut labels: Vec<Label> = signature.effects().labels().into_iter().cloned().collect();
-    if let CoreType::Thunk(thunk) = signature.result() {
-        labels.extend(thunk.effects().labels().into_iter().cloned());
-        if let CoreType::Function(function) = thunk.result() {
-            labels.extend(
-                escaping_effects(function.body())
-                    .labels()
-                    .into_iter()
-                    .cloned(),
-            );
+    let mut labels: Vec<Label> = Vec::new();
+    let mut next = Some(signature);
+    while let Some(signature) = next.take() {
+        labels.extend(signature.effects().labels().into_iter().cloned());
+        if let CoreType::Thunk(thunk) = signature.result() {
+            labels.extend(thunk.effects().labels().into_iter().cloned());
+            if let CoreType::Function(function) = thunk.result() {
+                next = Some(function.body());
+            }
         }
     }
     EffRow::canonical(labels, EffRow::Empty)
@@ -115,6 +116,17 @@ fn escaping_effects(signature: &CompSig) -> EffRow {
 // labels with one name and one of them is exactly an enclosing escaping label,
 // remove that enclosing copy; the other label is the handler-scoped input.
 fn remove_escaping_label_contamination(ty: &CoreType, outer: &EffRow) -> CoreType {
+    if matches!(ty, CoreType::Source(_) | CoreType::Lowered(_)) {
+        return ty.clone();
+    }
+    run_native(remove_contamination_step(&mut Depth::native(), ty, outer))
+}
+
+async fn remove_contamination_step(
+    depth: &mut Depth<'_>,
+    ty: &CoreType,
+    outer: &EffRow,
+) -> CoreType {
     match ty {
         CoreType::Thunk(signature) => {
             let result = match signature.result() {
@@ -136,58 +148,57 @@ fn remove_escaping_label_contamination(ty: &CoreType, outer: &EffRow) -> CoreTyp
                     );
                     let function = CoreFnSig::new(
                         function.quantifiers().to_vec(),
-                        function
-                            .params()
-                            .iter()
-                            .map(|param| remove_escaping_label_contamination(param, outer))
-                            .collect(),
+                        remove_contamination_params(depth, function, outer).await,
                         CompSig::new(function.body().result().clone(), effects),
                     );
                     CoreType::Function(Box::new(function))
                 }
-                other => remove_escaping_label_contamination(other, outer),
+                other => {
+                    depth
+                        .descend(async |depth| remove_contamination_step(depth, other, outer).await)
+                        .await
+                }
             };
             CoreType::Thunk(Box::new(CompSig::new(result, signature.effects().clone())))
         }
         CoreType::Function(function) => CoreType::Function(Box::new(CoreFnSig::new(
             function.quantifiers().to_vec(),
-            function
-                .params()
-                .iter()
-                .map(|param| remove_escaping_label_contamination(param, outer))
-                .collect(),
+            remove_contamination_params(depth, function, outer).await,
             function.body().clone(),
         ))),
-        CoreType::Ref(inner) => {
-            CoreType::Ref(Box::new(remove_escaping_label_contamination(inner, outer)))
-        }
-        CoreType::ReuseToken(inner) => {
-            CoreType::ReuseToken(Box::new(remove_escaping_label_contamination(inner, outer)))
-        }
+        CoreType::Ref(inner) => CoreType::Ref(Box::new(
+            depth
+                .descend(async |depth| remove_contamination_step(depth, inner, outer).await)
+                .await,
+        )),
+        CoreType::ReuseToken(inner) => CoreType::ReuseToken(Box::new(
+            depth
+                .descend(async |depth| remove_contamination_step(depth, inner, outer).await)
+                .await,
+        )),
         CoreType::Source(_) | CoreType::Lowered(_) => ty.clone(),
     }
 }
 
+async fn remove_contamination_params(
+    depth: &mut Depth<'_>,
+    function: &CoreFnSig,
+    outer: &EffRow,
+) -> Vec<CoreType> {
+    worklist::map(function.params(), async |param| {
+        depth
+            .descend(async |depth| remove_contamination_step(depth, param, outer).await)
+            .await
+    })
+    .await
+}
+
 pub(super) fn core_row_vars(ty: &CoreType, rows: &mut BTreeSet<Sym>) {
-    match ty {
-        CoreType::Source(ty) => ty.free_row_vars(rows),
-        CoreType::Thunk(sig) => {
-            core_row_vars(sig.result(), rows);
-            row_vars(sig.effects(), rows);
-        }
-        CoreType::Function(sig) => {
-            for param in sig.params() {
-                core_row_vars(param, rows);
-            }
-            core_row_vars(sig.body().result(), rows);
-            row_vars(sig.body().effects(), rows);
-        }
-        CoreType::Ref(inner) | CoreType::ReuseToken(inner) => core_row_vars(inner, rows),
-        CoreType::Lowered(LoweredType::Word) => {}
-        CoreType::Lowered(
-            LoweredType::Eff(row) | LoweredType::Queue(row) | LoweredType::QueueView(row),
-        ) => row_vars(row, rows),
-    }
+    ty.each_part(|part| match part {
+        CoreTypePart::Source(ty) => ty.free_row_vars(rows),
+        CoreTypePart::Row(row) => row_vars(row, rows),
+        CoreTypePart::Bind | CoreTypePart::Unbind(_) => {}
+    });
 }
 
 pub(super) fn row_vars(row: &EffRow, rows: &mut BTreeSet<Sym>) {
@@ -199,6 +210,16 @@ pub(super) fn row_vars(row: &EffRow, rows: &mut BTreeSet<Sym>) {
             arg.free_row_vars(rows);
         }
     }
+}
+
+pub(crate) fn take_quantifier(ty: &mut Type) -> Option<CoreQuantifier> {
+    let (q, body) = match ty {
+        Type::Forall(n, b) => (CoreQuantifier::Type(*n), b),
+        Type::RowForall(n, b) => (CoreQuantifier::Row(*n), b),
+        _ => return None,
+    };
+    *ty = body.take();
+    Some(q)
 }
 
 fn peel_quantifiers(mut ty: &Type) -> (Vec<CoreQuantifier>, &Type) {
@@ -242,41 +263,29 @@ pub(crate) fn lower_owned_value_type(ty: Type) -> CoreType {
         match task {
             Task::Type(mut ty) => {
                 let mut quantifiers = Vec::new();
-                let body = loop {
-                    match ty {
-                        Type::Forall(name, body) => {
-                            quantifiers.push(CoreQuantifier::Type(name));
-                            ty = *body;
-                        }
-                        Type::RowForall(name, body) => {
-                            quantifiers.push(CoreQuantifier::Row(name));
-                            ty = *body;
-                        }
-                        body => break body,
-                    }
-                };
-                match body {
+                while let Some(q) = take_quantifier(&mut ty) {
+                    quantifiers.push(q);
+                }
+                match &mut ty {
                     Type::Fun(params, effects, result) => {
-                        let (quantifiers, params, effects, result) =
-                            hygienic_nested_fn(quantifiers, params, effects, *result);
+                        let (quantifiers, params, effects, result) = hygienic_nested_fn(
+                            quantifiers,
+                            std::mem::take(params),
+                            effects.take(),
+                            result.take(),
+                        );
                         work.push(Task::Function(quantifiers, params.len(), effects));
                         work.push(Task::Type(result));
                         work.extend(params.into_iter().rev().map(Task::Type));
                     }
-                    Type::Coeffect(inner, _) => work.push(Task::Type(*inner)),
-                    body => {
-                        let source =
-                            quantifiers
-                                .into_iter()
-                                .rev()
-                                .fold(body, |body, quantifier| match quantifier {
-                                    CoreQuantifier::Type(name) => {
-                                        Type::Forall(name, Box::new(body))
-                                    }
-                                    CoreQuantifier::Row(name) => {
-                                        Type::RowForall(name, Box::new(body))
-                                    }
-                                });
+                    Type::Coeffect(inner, _) => work.push(Task::Type(inner.take())),
+                    _ => {
+                        let source = quantifiers.into_iter().rev().fold(ty, |body, quantifier| {
+                            match quantifier {
+                                CoreQuantifier::Type(name) => Type::Forall(name, Box::new(body)),
+                                CoreQuantifier::Row(name) => Type::RowForall(name, Box::new(body)),
+                            }
+                        });
                         output.push(CoreType::Source(source));
                     }
                 }
@@ -519,35 +528,48 @@ pub fn dict_type(class: Sym, argument: Type) -> CoreType {
 /// one home for it rather than a second copy that could drift from
 /// `lower_value_type`.
 pub(crate) fn source_type(ty: &CoreType) -> Result<Type, BuildError> {
-    match ty {
-        CoreType::Source(ty) => Ok(ty.clone()),
-        CoreType::Thunk(sig)
-            if sig.effects() == &EffRow::Empty && matches!(sig.result(), CoreType::Function(_)) =>
-        {
-            let CoreType::Function(function) = sig.result() else {
-                unreachable!()
-            };
-            let mut ty = Type::Fun(
-                function
-                    .params()
-                    .iter()
-                    .map(source_type)
-                    .collect::<Result<Vec<_>, _>>()?,
-                function.body().effects().clone(),
-                Box::new(source_type(function.body().result())?),
-            );
-            for quantifier in function.quantifiers().iter().rev() {
-                ty = match quantifier {
-                    CoreQuantifier::Type(name) => Type::Forall(*name, Box::new(ty)),
-                    CoreQuantifier::Row(name) => Type::RowForall(*name, Box::new(ty)),
-                };
-            }
-            Ok(ty)
-        }
-        other => Err(BuildError::NoSourceType {
-            found: other.clone(),
-        }),
+    enum Task<'a> {
+        Type(&'a CoreType),
+        Function(&'a CoreFnSig),
     }
+
+    if let CoreType::Source(ty) = ty {
+        return Ok(ty.clone());
+    }
+    let mut built = worklist::try_run(Task::Type(ty), |task, tasks, built: &mut Vec<Type>| {
+        match task {
+            Task::Type(CoreType::Source(ty)) => built.push(ty.clone()),
+            Task::Type(CoreType::Thunk(sig)) if sig.effects() == &EffRow::Empty => {
+                let CoreType::Function(function) = sig.result() else {
+                    return Err(BuildError::NoSourceType {
+                        found: CoreType::Thunk(sig.clone()),
+                    });
+                };
+                tasks.push(Task::Function(function));
+                tasks.push(Task::Type(function.body().result()));
+                tasks.extend(function.params().iter().rev().map(Task::Type));
+            }
+            Task::Type(other) => {
+                return Err(BuildError::NoSourceType {
+                    found: other.clone(),
+                })
+            }
+            Task::Function(function) => {
+                let result = built.pop().expect("function result type is available");
+                let params = built.split_off(built.len() - function.params().len());
+                let mut ty = Type::Fun(params, function.body().effects().clone(), Box::new(result));
+                for quantifier in function.quantifiers().iter().rev() {
+                    ty = match quantifier {
+                        CoreQuantifier::Type(name) => Type::Forall(*name, Box::new(ty)),
+                        CoreQuantifier::Row(name) => Type::RowForall(*name, Box::new(ty)),
+                    };
+                }
+                built.push(ty);
+            }
+        }
+        Ok(())
+    })?;
+    Ok(built.pop().expect("a Core type has one source type"))
 }
 
 /// The elaboration-time cast rule is the substitution-stable one: an expected

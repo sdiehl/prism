@@ -22,10 +22,10 @@ use crate::core::CoreOp;
 use prism_common::sym::Sym;
 
 use super::facts::peel;
-use super::traverse::{rebuild_bind, Rewrite};
+use super::traverse::Rewrite;
 use super::{
-    on_core_stack, BodyEdits, TypedBinder, TypedComp, TypedCompKind, TypedCorePhase, TypedValue,
-    TypedValueKind, UncheckedTypedCore, VerifiedStage,
+    BodyEdits, TypedBinder, TypedComp, TypedCompKind, TypedCorePhase, TypedValue, TypedValueKind,
+    UncheckedTypedCore, VerifiedStage,
 };
 
 /// Rewrite counts for typed common subexpression elimination.
@@ -44,10 +44,6 @@ impl CseStats {
 /// Eliminate repeated pure scalar subexpressions, preserving every witness.
 #[must_use]
 pub fn cse<P>(core: UncheckedTypedCore<P>) -> (UncheckedTypedCore<P>, CseStats) {
-    on_core_stack(|| cse_on_core_stack(core))
-}
-
-fn cse_on_core_stack<P>(core: UncheckedTypedCore<P>) -> (UncheckedTypedCore<P>, CseStats) {
     let mut eliminator = Cse { ticks: 0 };
     let mut functions = core.into_functions();
     for function in &mut functions {
@@ -66,16 +62,14 @@ fn cse_on_core_stack<P>(core: UncheckedTypedCore<P>) -> (UncheckedTypedCore<P>, 
 /// Run the same local rewrite while retaining proof for untouched bodies.
 #[must_use]
 pub fn cse_checked<P: TypedCorePhase>(stage: VerifiedStage<'_, P>) -> (BodyEdits<'_, P>, CseStats) {
-    on_core_stack(|| {
-        let mut eliminator = Cse { ticks: 0 };
-        let edits = stage.rewrite(|body| eliminator.replace(body));
-        (
-            edits,
-            CseStats {
-                ticks: eliminator.ticks,
-            },
-        )
-    })
+    let mut eliminator = Cse { ticks: 0 };
+    let edits = stage.rewrite(|body| eliminator.replace(body));
+    (
+        edits,
+        CseStats {
+            ticks: eliminator.ticks,
+        },
+    )
 }
 
 // A key for a value usable as a `Prim` operand. `Float` keys on the bit
@@ -162,7 +156,7 @@ struct Cse {
 impl Cse {
     fn replace(&mut self, body: &TypedComp) -> Option<TypedComp> {
         let before = self.ticks;
-        let rebuilt = self.comp(body, &Avail::new());
+        let rebuilt = self.rewrite_comp_from_hooks(body, &Avail::new());
         (self.ticks != before).then_some(rebuilt)
     }
 }
@@ -181,35 +175,31 @@ impl Rewrite for Cse {
         ))
     }
 
-    fn comp(&mut self, comp: &TypedComp, avail: &Avail) -> TypedComp {
-        let TypedCompKind::Bind(rhs, binder, body) = &comp.kind else {
-            return self.descend_comp(comp, avail);
-        };
-        on_core_stack(|| {
-            let mut first = self.comp(rhs, avail);
-            let mut inner = narrow(avail, &[binder.name()]);
-            if let Some(key) = shareable(&first) {
-                if let Some(previous) = avail.get(&key) {
-                    self.ticks += 1;
-                    first.kind = TypedCompKind::Return(TypedValue::new(
-                        first.sig.result.clone(),
-                        TypedValueKind::Var {
-                            name: *previous,
-                            instantiation: Vec::new(),
-                        },
-                    ));
-                } else if !key_vars(&key).contains(&binder.name()) {
-                    // The key must denote the same operands in the body.
-                    inner.insert(key, binder.name());
-                }
+    const HANDLES_BIND: bool = true;
+
+    fn bind_context(
+        &mut self,
+        avail: &Avail,
+        first: &mut TypedComp,
+        binder: &TypedBinder,
+    ) -> Option<Avail> {
+        let mut inner = narrow(avail, &[binder.name()]);
+        if let Some(key) = shareable(first) {
+            if let Some(previous) = avail.get(&key) {
+                self.ticks += 1;
+                first.kind = TypedCompKind::Return(TypedValue::new(
+                    first.sig.result.clone(),
+                    TypedValueKind::Var {
+                        name: *previous,
+                        instantiation: Vec::new(),
+                    },
+                ));
+            } else if !key_vars(&key).contains(&binder.name()) {
+                // The key must denote the same operands in the body.
+                inner.insert(key, binder.name());
             }
-            rebuild_bind(
-                comp.sig.clone(),
-                first,
-                binder.clone(),
-                self.comp(body, &inner),
-            )
-        })
+        }
+        Some(inner)
     }
 }
 

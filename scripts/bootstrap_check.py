@@ -10,8 +10,8 @@ import tempfile
 
 import lexperf as lex
 
-VERSION = "0.29.0"
-REVISION = "ccc559ef0c8d17189bd4225f115f2fa05a315df7"
+VERSION = "0.30.0"
+REVISION = "3b608ca42dd670da82849a6a7772773daa60768a"
 TARGET = lex.ROOT / "target/bootstrap-previous"
 REPORT = TARGET / "compatibility.json"
 COMPONENTS = ("syntax_worker", "Bootstrap", "coreprobe")

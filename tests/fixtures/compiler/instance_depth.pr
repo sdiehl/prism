@@ -1,0 +1,9 @@
+type Boxed(a) = Boxed(a)
+
+class Probe(a)
+  check_box : (a) -> Bool
+
+instance boxed : Probe(Boxed(a)) given Probe(a)
+  fn check_box(_x) = true
+
+fn examine(x : Boxed(Bool)) = check_box(x)

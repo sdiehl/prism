@@ -26,7 +26,7 @@ pub effect State(s)
 -- ```output
 -- (2, 2)
 -- ```
-pub fn run_state(init : s, action : () -> a ! {State(s) | e}) : (a, s) =
+pub fn run_state(init : s, action : () -> a ! {State(s) | _}) : (a, s) =
   var cell := init
   let r =
     handle action() with
@@ -38,12 +38,12 @@ pub fn run_state(init : s, action : () -> a ! {State(s) | e}) : (a, s) =
   (r, cell)
 
 -- | Run `action` for its result only, discarding the final state.
-pub fn eval_state(init : s, action : () -> a ! {State(s) | e}) : a =
+pub fn eval_state(init : s, action : () -> a ! {State(s) | _}) : a =
   match run_state(init, action) of
     (a, _s) => a
 
 -- | Run `action` for its final state only, discarding the result.
-pub fn exec_state(init : s, action : () -> a ! {State(s) | e}) : s =
+pub fn exec_state(init : s, action : () -> a ! {State(s) | _}) : s =
   match run_state(init, action) of
     (_a, s) => s
 

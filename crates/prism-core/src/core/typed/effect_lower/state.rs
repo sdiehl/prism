@@ -40,6 +40,7 @@ use crate::types::ty::EffRow;
 use crate::types::Type;
 use prism_common::fresh::Fresh;
 use prism_common::sym::Sym;
+use prism_common::worklist::{Descend, Stack, Stk};
 use prism_syntax::names::{self, ENTRY_POINT, STATE_ACC};
 
 use super::super::build::{lower_value_type, source_type};
@@ -53,15 +54,15 @@ use super::super::verify::{
 };
 use super::super::TypedPattern;
 use super::super::{
-    on_core_stack, CompSig, CoreFnSig, CoreInstantiation, CoreQuantifier, CoreType, LoweredType,
-    TypedHandleOp, TypedHandler,
+    CompSig, CoreFnSig, CoreInstantiation, CoreQuantifier, CoreType, LoweredType, TypedHandleOp,
+    TypedHandler,
 };
 use super::diagnostics::DriftLog;
 use super::erase_control::StepAt;
 use super::flow::{self, Loc, Sig, ThunkFlow};
 use super::latent::Latent;
 use super::ops::OpIds;
-use super::walk::{collect_ops, each_subcomp, each_subterm};
+use super::walk::{collect_ops, subcomps, subterms};
 use super::{TypedBinder, TypedComp, TypedCompKind, TypedCoreFn, TypedValue, TypedValueKind};
 use retype::Retyped;
 
@@ -933,10 +934,6 @@ fn lexical_instantiation(
     latent: &Latent,
     depth: u8,
 ) -> Option<Vec<CoreInstantiation>> {
-    fn visit(c: &TypedComp, f: &mut impl FnMut(&TypedComp)) {
-        f(c);
-        each_subterm(c, &mut |sc| visit(sc, f));
-    }
     if depth == 0 {
         return None;
     }
@@ -950,10 +947,7 @@ fn lexical_instantiation(
     // operation, substituting the call's type arguments into that producer's
     // own lexical instantiation.
     let mut out: Option<Vec<CoreInstantiation>> = None;
-    let mut walk = |sc: &TypedComp| {
-        if out.is_some() {
-            return;
-        }
+    for sc in subterms(c) {
         if let TypedCompKind::Call {
             callee,
             instantiation,
@@ -964,14 +958,14 @@ fn lexical_instantiation(
                 .get(callee)
                 .is_some_and(|set| set.iter().any(|m| m.id == op));
             if !latent_in_op {
-                return;
+                continue;
             }
             let Some(target) = fns.iter().find(|f| f.name() == *callee) else {
-                return;
+                continue;
             };
             let Some(inner) = lexical_instantiation(target.body(), op, fns, latent, depth - 1)
             else {
-                return;
+                continue;
             };
             let quantifiers = target.sig().quantifiers();
             // A substitution that leaves the source language cannot name the
@@ -991,9 +985,11 @@ fn lexical_instantiation(
                     ))),
                 })
                 .collect::<Option<Vec<_>>>();
+            if out.is_some() {
+                break;
+            }
         }
-    };
-    visit(c, &mut walk);
+    }
     out.or(Some(Vec::new()))
 }
 
@@ -1001,34 +997,23 @@ fn lexical_instantiation(
 /// never performed or performed at two different instantiations, which one
 /// shared clause cannot serve.
 fn perform_instantiation(c: &TypedComp, op: Sym) -> Option<Vec<CoreInstantiation>> {
-    fn walk(
-        c: &TypedComp,
-        op: Sym,
-        found: &mut Option<Vec<CoreInstantiation>>,
-        conflicted: &mut bool,
-    ) {
+    let mut found: Option<&Vec<CoreInstantiation>> = None;
+    for sc in subterms(c) {
         if let TypedCompKind::Do {
             operation,
             instantiation,
             ..
-        } = c.kind()
+        } = sc.kind()
         {
             if *operation == op {
-                match found {
-                    Some(existing) if existing != instantiation => *conflicted = true,
-                    _ => *found = Some(instantiation.clone()),
+                if found.is_some_and(|existing| existing != instantiation) {
+                    return None;
                 }
+                found = Some(instantiation);
             }
         }
-        each_subterm(c, &mut |sc| walk(sc, op, found, conflicted));
     }
-    let mut found: Option<Vec<CoreInstantiation>> = None;
-    let mut conflicted = false;
-    walk(c, op, &mut found, &mut conflicted);
-    if conflicted {
-        return None;
-    }
-    Some(found.unwrap_or_default())
+    Some(found.cloned().unwrap_or_default())
 }
 
 /// The type an escaping producer thunk has once it is threaded: its own
@@ -1388,42 +1373,57 @@ pub(super) fn widen_buried(
     ids: &OpIds,
     env: &VerifyEnv,
 ) -> Result<CoreType, String> {
-    Ok(match declared {
-        CoreType::Source(ty) => CoreType::Source(widen_children(ty, plan, ids, env)?),
-        CoreType::Thunk(inner) => CoreType::Thunk(Box::new(CompSig::new(
-            widen_buried(inner.result(), plan, ids, env)?,
-            inner.effects().clone(),
-        ))),
-        CoreType::Function(fun) => CoreType::Function(Box::new(CoreFnSig::new(
-            fun.quantifiers().to_vec(),
-            fun.params()
-                .iter()
-                .map(|p| widen_buried(p, plan, ids, env))
-                .collect::<Result<Vec<_>, _>>()?,
-            CompSig::new(
-                widen_answer(fun.body().result(), plan, ids, env)?,
-                fun.body().effects().clone(),
-            ),
-        ))),
-        CoreType::Ref(inner) => CoreType::Ref(Box::new(widen_buried(inner, plan, ids, env)?)),
-        CoreType::ReuseToken(inner) => {
-            CoreType::ReuseToken(Box::new(widen_buried(inner, plan, ids, env)?))
-        }
-        CoreType::Lowered(_) => declared.clone(),
-    })
+    if matches!(declared, CoreType::Lowered(_)) {
+        return Ok(declared.clone());
+    }
+    Stack::new()
+        .enter(|stk| widen_buried_step(stk, declared, plan, ids, env))
+        .finish()
 }
 
-/// What an arrow answers with, widened where it stands, its own arrow
-/// included. A thunk answering with the next step's thunk hands that one
-/// over as a value the flow never followed, exactly as a store does, so the
-/// widening of its type is the whole of what its force site hands it.
-fn widen_answer(
-    result: &CoreType,
+async fn widen_buried_step(
+    stk: &mut Stk,
+    declared: &CoreType,
     plan: &FoldPlan,
     ids: &OpIds,
     env: &VerifyEnv,
 ) -> Result<CoreType, String> {
-    widen_carrier(&widen_buried(result, plan, ids, env)?, plan, ids, env)
+    let mut buried = async |ty: &CoreType| {
+        stk.descend(|stk| widen_buried_step(stk, ty, plan, ids, env))
+            .await
+    };
+    Ok(match declared {
+        CoreType::Source(ty) => {
+            CoreType::Source(widen_children_step(stk, ty, plan, ids, env).await?)
+        }
+        CoreType::Thunk(inner) => CoreType::Thunk(Box::new(CompSig::new(
+            buried(inner.result()).await?,
+            inner.effects().clone(),
+        ))),
+        CoreType::Function(fun) => {
+            let mut params = Vec::with_capacity(fun.params().len());
+            for param in fun.params() {
+                params.push(buried(param).await?);
+            }
+            // What an arrow answers with is widened where it stands, its own
+            // arrow included. A thunk answering with the next step's thunk
+            // hands that one over as a value the flow never followed, exactly
+            // as a store does, so the widening of its type is the whole of
+            // what its force site hands it.
+            let answer = buried(fun.body().result()).await?;
+            CoreType::Function(Box::new(CoreFnSig::new(
+                fun.quantifiers().to_vec(),
+                params,
+                CompSig::new(
+                    widen_carrier(&answer, plan, ids, env)?,
+                    fun.body().effects().clone(),
+                ),
+            )))
+        }
+        CoreType::Ref(inner) => CoreType::Ref(Box::new(buried(inner).await?)),
+        CoreType::ReuseToken(inner) => CoreType::ReuseToken(Box::new(buried(inner).await?)),
+        CoreType::Lowered(_) => declared.clone(),
+    })
 }
 
 /// The fused operations a carrier type's own row names.
@@ -1463,7 +1463,19 @@ pub(super) fn widen_argument(
     ids: &OpIds,
     env: &VerifyEnv,
 ) -> Result<Type, String> {
-    let inner = widen_children(ty, plan, ids, env)?;
+    Stack::new()
+        .enter(|stk| widen_argument_step(stk, ty, plan, ids, env))
+        .finish()
+}
+
+async fn widen_argument_step(
+    stk: &mut Stk,
+    ty: &Type,
+    plan: &FoldPlan,
+    ids: &OpIds,
+    env: &VerifyEnv,
+) -> Result<Type, String> {
+    let inner = widen_children_step(stk, ty, plan, ids, env).await?;
     let Type::Fun(_, row, _) = &inner else {
         return Ok(inner);
     };
@@ -1481,38 +1493,49 @@ pub(super) fn widen_argument(
 // Every structural child of a source type, widened. Written without a
 // catch-all so a new type variant has to be answered here rather than quietly
 // hiding a carrier.
-fn widen_children(
+async fn widen_children_step(
+    stk: &mut Stk,
     ty: &Type,
     plan: &FoldPlan,
     ids: &OpIds,
     env: &VerifyEnv,
 ) -> Result<Type, String> {
-    let each = |ts: &[Type]| -> Result<Vec<Type>, String> {
-        ts.iter()
-            .map(|t| widen_argument(t, plan, ids, env))
-            .collect()
+    let mut argument = async |t: &Type| {
+        stk.descend(|stk| widen_argument_step(stk, t, plan, ids, env))
+            .await
     };
-    let one = |t: &Type| -> Result<Box<Type>, String> {
-        Ok(Box::new(widen_argument(t, plan, ids, env)?))
+    let mut each = async |ts: &[Type]| -> Result<Vec<Type>, String> {
+        let mut widened = Vec::with_capacity(ts.len());
+        for t in ts {
+            widened.push(argument(t).await?);
+        }
+        Ok(widened)
     };
     Ok(match ty {
-        Type::Con(name, args) => Type::Con(*name, each(args)?),
-        Type::Tuple(args) => Type::Tuple(each(args)?),
-        Type::UnboxedTuple(args) => Type::UnboxedTuple(each(args)?),
-        Type::UnboxedRecord(fields) => Type::UnboxedRecord(
-            fields
-                .iter()
-                .map(|(name, t)| Ok((*name, widen_argument(t, plan, ids, env)?)))
-                .collect::<Result<Vec<_>, String>>()?,
-        ),
+        Type::Con(name, args) => Type::Con(*name, each(args).await?),
+        Type::Tuple(args) => Type::Tuple(each(args).await?),
+        Type::UnboxedTuple(args) => Type::UnboxedTuple(each(args).await?),
+        Type::UnboxedRecord(fields) => {
+            let mut widened = Vec::with_capacity(fields.len());
+            for (name, t) in fields {
+                widened.push((*name, argument(t).await?));
+            }
+            Type::UnboxedRecord(widened)
+        }
         // A row argument is an effect, not a value position, so nothing it
         // holds is ever forced.
-        Type::Fun(params, row, result) => Type::Fun(each(params)?, row.clone(), one(result)?),
-        Type::App(head, arg) => Type::App(one(head)?, one(arg)?),
-        Type::Forall(name, t) => Type::Forall(*name, one(t)?),
-        Type::RowForall(name, t) => Type::RowForall(*name, one(t)?),
-        Type::OrNull(t) => Type::OrNull(one(t)?),
-        Type::Coeffect(t, row) => Type::Coeffect(one(t)?, row.clone()),
+        Type::Fun(params, row, result) => {
+            let params = each(params).await?;
+            Type::Fun(params, row.clone(), Box::new(argument(result).await?))
+        }
+        Type::App(head, arg) => {
+            let head = Box::new(argument(head).await?);
+            Type::App(head, Box::new(argument(arg).await?))
+        }
+        Type::Forall(name, t) => Type::Forall(*name, Box::new(argument(t).await?)),
+        Type::RowForall(name, t) => Type::RowForall(*name, Box::new(argument(t).await?)),
+        Type::OrNull(t) => Type::OrNull(Box::new(argument(t).await?)),
+        Type::Coeffect(t, row) => Type::Coeffect(Box::new(argument(t).await?), row.clone()),
         Type::Row(_)
         | Type::Unit
         | Type::Int
@@ -1613,11 +1636,21 @@ impl RenameRow {
         rename_row_variable_in_row(row, self.old, self.fresh)
     }
 
-    fn sig(&self, sig: &CompSig) -> CompSig {
-        CompSig::new(self.ty(sig.result()), self.row(sig.effects()))
+    fn source(&self, ty: &Type) -> CoreType {
+        CoreType::Source(rename_row_variable_in_type(ty, self.old, self.fresh))
     }
 
-    fn fun(&self, sig: &CoreFnSig) -> CoreFnSig {
+    /// Run one of the walks below to completion, off the native stack.
+    fn on_heap<R>(&self, walk: impl AsyncFnOnce(&Self, &mut Stk) -> R) -> R {
+        Stack::new().enter(|stk| walk(self, stk)).finish()
+    }
+
+    async fn sig(&self, stk: &mut Stk, sig: &CompSig) -> CompSig {
+        let result = stk.descend(|stk| self.ty(stk, sig.result())).await;
+        CompSig::new(result, self.row(sig.effects()))
+    }
+
+    async fn fun(&self, stk: &mut Stk, sig: &CoreFnSig) -> CoreFnSig {
         let quantifiers = sig
             .quantifiers()
             .iter()
@@ -1626,22 +1659,24 @@ impl RenameRow {
                 q => q.clone(),
             })
             .collect();
-        CoreFnSig::new(
-            quantifiers,
-            sig.params().iter().map(|p| self.ty(p)).collect(),
-            self.sig(sig.body()),
-        )
+        let mut params = Vec::with_capacity(sig.params().len());
+        for param in sig.params() {
+            params.push(stk.descend(|stk| self.ty(stk, param)).await);
+        }
+        CoreFnSig::new(quantifiers, params, self.sig(stk, sig.body()).await)
     }
 
-    fn ty(&self, ty: &CoreType) -> CoreType {
+    async fn ty(&self, stk: &mut Stk, ty: &CoreType) -> CoreType {
         match ty {
-            CoreType::Thunk(sig) => CoreType::Thunk(Box::new(self.sig(sig))),
-            CoreType::Function(sig) => CoreType::Function(Box::new(self.fun(sig))),
-            CoreType::Ref(inner) => CoreType::Ref(Box::new(self.ty(inner))),
-            CoreType::ReuseToken(inner) => CoreType::ReuseToken(Box::new(self.ty(inner))),
-            CoreType::Source(inner) => {
-                CoreType::Source(rename_row_variable_in_type(inner, self.old, self.fresh))
+            CoreType::Thunk(sig) => CoreType::Thunk(Box::new(self.sig(stk, sig).await)),
+            CoreType::Function(sig) => CoreType::Function(Box::new(self.fun(stk, sig).await)),
+            CoreType::Ref(inner) => {
+                CoreType::Ref(Box::new(stk.descend(|stk| self.ty(stk, inner)).await))
             }
+            CoreType::ReuseToken(inner) => {
+                CoreType::ReuseToken(Box::new(stk.descend(|stk| self.ty(stk, inner)).await))
+            }
+            CoreType::Source(inner) => self.source(inner),
             CoreType::Lowered(LoweredType::Word) => ty.clone(),
             CoreType::Lowered(LoweredType::Eff(row)) => {
                 CoreType::Lowered(LoweredType::Eff(self.row(row)))
@@ -1664,15 +1699,19 @@ impl Rewrite for RenameRow {
     }
 
     fn fn_sig(&mut self, sig: &CoreFnSig, (): &()) -> CoreFnSig {
-        self.fun(sig)
+        self.on_heap(async |this, stk| this.fun(stk, sig).await)
     }
 
     fn comp_sig(&mut self, sig: &CompSig, (): &()) -> CompSig {
-        self.sig(sig)
+        self.on_heap(async |this, stk| this.sig(stk, sig).await)
     }
 
     fn core_type(&mut self, ty: &CoreType, (): &()) -> CoreType {
-        self.ty(ty)
+        // Most witnesses are source types, which need no work stack.
+        if let CoreType::Source(inner) = ty {
+            return self.source(inner);
+        }
+        self.on_heap(async |this, stk| this.ty(stk, ty).await)
     }
 
     fn instantiation(&mut self, instantiation: &CoreInstantiation, (): &()) -> CoreInstantiation {
@@ -1910,7 +1949,8 @@ pub fn discharge_entry(
 /// operation has one clause shape across the program, so the entry point's arm
 /// for such an operation aborts as well.
 fn aborted_ops(fns: &[TypedCoreFn]) -> BTreeSet<Sym> {
-    fn visit(c: &TypedComp, out: &mut BTreeSet<Sym>) {
+    let mut out = BTreeSet::new();
+    for c in fns.iter().flat_map(|f| subcomps(f.body())) {
         if let TypedCompKind::Handle { ops, .. } = c.kind() {
             for arm in ops.arms() {
                 if !free_comp_vars(arm.body()).contains(&arm.resume().name()) {
@@ -1918,11 +1958,6 @@ fn aborted_ops(fns: &[TypedCoreFn]) -> BTreeSet<Sym> {
                 }
             }
         }
-        each_subcomp(c, &mut |sub| visit(sub, out));
-    }
-    let mut out = BTreeSet::new();
-    for f in fns {
-        visit(f.body(), &mut out);
     }
     out
 }

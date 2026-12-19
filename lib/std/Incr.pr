@@ -1078,7 +1078,7 @@ fn t_store_save(root, tag, s) =
 pub fn run_incr_durable_replay(
   path : String,
   tag : String,
-  action : () -> a ! {IncrRaw, Output, Fail | e}
+  action : () -> a ! {IncrRaw, Output, Fail, IO | e}
 ) : a =
   let warm = t_snap_load(path, tag)
   let (sfin, result) = t_run_thunk(
@@ -1110,7 +1110,7 @@ pub fn run_incr_durable_replay(
 pub fn run_incr_store_replay(
   root : String,
   tag : String,
-  action : () -> a ! {IncrRaw, Output, Fail | e}
+  action : () -> a ! {IncrRaw, Output, Fail, IO | e}
 ) : a =
   let warm = t_store_load(root, tag)
   let (sfin, result) = t_run_thunk(

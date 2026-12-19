@@ -314,18 +314,19 @@ fn types_and_effects(sources: &Sources<'_>, lowered: &Lowered, out: &mut BTreeSe
 // of what a type contains, so this cannot miss a position (an effect-row argument,
 // a coeffect's inner type) and cannot mistake a type variable for a constructor.
 fn type_cons(ty: &Type, out: &mut BTreeSet<Sym>) {
-    if let Type::Con(name, _) = ty {
-        out.insert(*name);
-    }
-    ty.each_child(&mut |child| type_cons(child, out));
+    out.extend(ty.subterms().filter_map(|ty| match ty {
+        Type::Con(name, _) => Some(*name),
+        _ => None,
+    }));
 }
 
 // The same, over a surface type, whose names the renamer has already canonicalized.
 fn surface_cons(ty: &Ty, out: &mut BTreeSet<String>) {
-    if let Ty::Con(name, _) = ty {
-        out.insert(name.clone());
+    for ty in ty.walk() {
+        if let Ty::Con(name, _) = ty {
+            out.insert(name.clone());
+        }
     }
-    ty.each_child(&mut |child| surface_cons(child, out));
 }
 
 // Type references written into a declaration's own signature, by the canonical
@@ -431,8 +432,7 @@ fn handles(sources: &Sources<'_>, out: &mut BTreeSet<Edge>) {
 
 // Every expression in a tree, the node itself first.
 fn walk(e: &S<Expr<Core>>, f: &mut impl FnMut(&S<Expr<Core>>)) {
-    f(e);
-    e.node.each_child(&mut |child| walk(child, f));
+    Expr::walk(e).for_each(f);
 }
 
 fn instances(sources: &Sources<'_>, out: &mut BTreeSet<Edge>) {

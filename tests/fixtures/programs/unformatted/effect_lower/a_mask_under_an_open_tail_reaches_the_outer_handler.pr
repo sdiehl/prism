@@ -4,7 +4,7 @@ effect Ask
 effect Log
   log(Int) : Unit
 
-fn pair_up(action : () -> Int ! {Ask | e}) : Int ! {Ask, Ask | e} =
+fn pair_up(action : () -> Int ! {Ask, Ask | e}) : Int ! {Ask, Ask | e} =
   action() + 10 * mask<Ask>(ask())
 
 fn act() : Int ! {Ask, Log} =

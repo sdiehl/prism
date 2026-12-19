@@ -1675,7 +1675,7 @@ const fn kw(f: Fip) -> &'static str {
 // is exactly what isolates the stack rule).
 #[cfg(test)]
 mod tests {
-    use std::{iter, mem, thread};
+    use std::iter;
 
     use super::Alloc::{Bounded, Finite, Unlimited};
     use super::*;
@@ -1685,7 +1685,6 @@ mod tests {
     const DEEP_ALLOC_VALUE_COUNT: usize = 20_000;
     const DEEP_LINEAR_COMP_COUNT: usize = 20_000;
     const DEEP_LINEAR_VALUE_COUNT: usize = 20_000;
-    const ORDINARY_TEST_STACK: usize = 2 * 1024 * 1024;
 
     fn users(names: &[&str]) -> BTreeSet<Sym> {
         names.iter().map(|n| Sym::from(*n)).collect()
@@ -1704,89 +1703,69 @@ mod tests {
 
     #[test]
     fn allocation_check_handles_deep_core_on_an_ordinary_stack() {
-        thread::Builder::new()
-            .name("deep-allocation-check".into())
-            .stack_size(ORDINARY_TEST_STACK)
-            .spawn(|| {
-                let name = Sym::new("deep");
-                let mut value = Value::Unit;
-                for _ in 0..DEEP_ALLOC_VALUE_COUNT {
-                    value = Value::UnboxedTuple(vec![value]);
-                }
-                let mut body = Comp::Return(value);
-                for _ in 0..DEEP_ALLOC_COMP_COUNT {
-                    body = Comp::Mask(Vec::new(), Box::new(body));
-                }
-                let program = Core {
-                    fns: vec![one("deep", 1, body)],
-                };
-                let fips = Fips::from([(name, Fip::Fbip(0))]);
-                // A nonempty certificate forces `rebound` across the same deep tree.
-                let callable_certified = BTreeMap::from([(name, BTreeSet::from([Sym::new("p0")]))]);
-
-                assert!(check_alloc(
-                    &program,
-                    &fips,
-                    &BTreeSet::from([name]),
-                    &BTreeSet::new(),
-                    &callable_certified,
-                )
-                .is_ok());
-                mem::forget(program);
-            })
-            .expect("spawn deep allocation-check test")
-            .join()
-            .expect("deep allocation-check test panicked");
+        let name = Sym::new("deep");
+        let mut value = Value::Unit;
+        for _ in 0..DEEP_ALLOC_VALUE_COUNT {
+            value = Value::UnboxedTuple(vec![value]);
+        }
+        let mut body = Comp::Return(value);
+        for _ in 0..DEEP_ALLOC_COMP_COUNT {
+            body = Comp::Mask(Vec::new(), Box::new(body));
+        }
+        let program = Core {
+            fns: vec![one("deep", 1, body)],
+        };
+        let fips = Fips::from([(name, Fip::Fbip(0))]);
+        // A nonempty certificate forces `rebound` across the same deep tree.
+        let callable_certified = BTreeMap::from([(name, BTreeSet::from([Sym::new("p0")]))]);
+        assert!(check_alloc(
+            &program,
+            &fips,
+            &BTreeSet::from([name]),
+            &BTreeSet::new(),
+            &callable_certified,
+        )
+        .is_ok());
     }
 
     #[test]
     fn linearity_check_handles_deep_computations_on_an_ordinary_stack() {
-        thread::Builder::new()
-            .name("deep-linearity-check".into())
-            .stack_size(ORDINARY_TEST_STACK)
-            .spawn(|| {
-                let name = Sym::new("deep");
-                let mut value = Value::Var(Sym::new("p0"));
-                for _ in 0..DEEP_LINEAR_VALUE_COUNT {
-                    value = Value::UnboxedTuple(vec![value]);
-                }
-                let mut body = Comp::Return(value);
-                let mut add_bind = true;
-                for index in 0..DEEP_LINEAR_COMP_COUNT {
-                    body = if add_bind {
-                        Comp::Bind(
-                            Box::new(Comp::Return(Value::Unit)),
-                            Sym::new(format!("unused{index}").as_str()),
-                            Box::new(body),
-                        )
-                    } else {
-                        Comp::If(
-                            Value::Bool(true),
-                            Box::new(body),
-                            Box::new(Comp::Return(Value::Unit)),
-                        )
-                    };
-                    add_bind = !add_bind;
-                }
-                let program = Core {
-                    fns: vec![one("deep", 1, body)],
-                };
-
-                assert!(check_linear(
-                    &program,
-                    &BTreeSet::from([name]),
-                    &BTreeMap::new(),
-                    &BTreeMap::new(),
-                    &[],
-                    &BTreeMap::new(),
-                    &BTreeSet::from([name]),
+        let name = Sym::new("deep");
+        let mut value = Value::Var(Sym::new("p0"));
+        for _ in 0..DEEP_LINEAR_VALUE_COUNT {
+            value = Value::UnboxedTuple(vec![value]);
+        }
+        let mut body = Comp::Return(value);
+        let mut add_bind = true;
+        for index in 0..DEEP_LINEAR_COMP_COUNT {
+            body = if add_bind {
+                Comp::Bind(
+                    Box::new(Comp::Return(Value::Unit)),
+                    Sym::new(format!("unused{index}").as_str()),
+                    Box::new(body),
                 )
-                .is_ok());
-                mem::forget(program);
-            })
-            .expect("spawn deep linearity-check test")
-            .join()
-            .expect("deep linearity-check test panicked");
+            } else {
+                Comp::If(
+                    Value::Bool(true),
+                    Box::new(body),
+                    Box::new(Comp::Return(Value::Unit)),
+                )
+            };
+            add_bind = !add_bind;
+        }
+        let program = Core {
+            fns: vec![one("deep", 1, body)],
+        };
+        assert!(check_linear(
+            &program,
+            &BTreeSet::from([name]),
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            &[],
+            &BTreeMap::new(),
+            &BTreeSet::from([name]),
+        )
+        .is_ok());
     }
 
     // `f(x) to t; <k>`, the recursive-call-feeding-continuation shape.

@@ -6,15 +6,12 @@
 //! open-row parameter widened by the body's own performances). An executable
 //! model computes each declaration's principal scheme from set algebra alone:
 //! labels are sorted-unique, discharge is set subtraction by effect name, and
-//! absorption is union threaded through the generalized tail. The checker's
-//! `tc-facts` spelling, canonicalized through the versioned scheme contract,
+//! absorption is union threaded through the generalized tail. The
+//! checked type, rendered with first-use binder numbering,
 //! must match the model byte for byte.
 
-use prism::DumpPhase;
 use std::collections::{BTreeSet, HashMap};
 use std::fmt::Write as _;
-
-use serde_json::Value;
 
 /// Fixed generator seed: the corpus is a deterministic function of this value,
 /// so a failure reproduces exactly.
@@ -151,7 +148,7 @@ fn absorb_case(rng: &mut SplitMix64, index: usize) -> Case {
     let name = format!("absorb_{index}");
     Case {
         decl: format!(
-            "fn {name}(g : (Int) -> Int ! {{{annotation} | e}}, x : Int) : Int = {body}\n"
+            "fn {name}(g : (Int) -> Int ! {{{annotation} | _}}, x : Int) : Int = {body}\n"
         ),
         expected: format!(
             "forall $0. ((Int) -> Int ! {{{widened}, $0}}, Int) -> Int ! {{{widened}, $0}}"
@@ -193,26 +190,20 @@ fn inferred_rows_match_the_set_algebra_model() {
     }
     source.push_str("fn main() : Int = 0\n");
 
-    let dump = prism::dump(DumpPhase::TcFacts, &source).expect("tc-facts dump succeeds");
-    let report: Value = serde_json::from_str(&dump).expect("tc-facts is JSON");
-    let schemes: HashMap<&str, &str> = report["decls"]
-        .as_array()
-        .expect("decls array")
+    let checked = prism::check(&source).expect("generated program typechecks");
+    let schemes: HashMap<_, _> = checked
+        .defs
+        .decls
         .iter()
-        .map(|decl| {
-            (
-                decl["name"].as_str().expect("decl name"),
-                decl["scheme"].as_str().expect("decl scheme"),
-            )
-        })
+        .map(|decl| (decl.name.as_str(), &decl.ty))
         .collect();
 
     for case in &cases {
         let scheme = schemes
             .get(case.name.as_str())
-            .unwrap_or_else(|| panic!("no tc-facts entry for {}\n{}", case.name, case.decl));
+            .unwrap_or_else(|| panic!("no checked entry for {}\n{}", case.name, case.decl));
         assert_eq!(
-            prism::canonical_scheme(scheme),
+            prism::display_scheme(scheme),
             case.expected,
             "row disagreement on {}\n{}",
             case.name,

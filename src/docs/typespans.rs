@@ -10,6 +10,7 @@ use std::iter;
 
 use prism_common::format::FormatTag;
 use prism_common::record::RecordError;
+use prism_common::worklist::{Descend, Stack, Stk};
 use serde::{Deserialize, Serialize};
 
 use crate::error::{Error, SourceMap};
@@ -178,11 +179,11 @@ impl TypeSpans {
 }
 
 fn collect_surface_expr(e: &S<Expr>, spans: &mut BTreeSet<(usize, usize)>) {
-    if !e.synth && e.span.start < e.span.end {
-        spans.insert((e.span.start, e.span.end));
+    for e in Expr::walk(e) {
+        if !e.synth && e.span.start < e.span.end {
+            spans.insert((e.span.start, e.span.end));
+        }
     }
-    e.node
-        .each_child(&mut |child| collect_surface_expr(child, spans));
 }
 
 struct SurfaceNodes {
@@ -475,50 +476,51 @@ fn collect_clause_spans(
     effect_heads: &mut Vec<EffectHeadSpan>,
     binders: &mut Vec<ClauseBinderSpan>,
 ) {
-    match &e.node {
-        Expr::Handle(body, arms, _) => {
-            collect_handler_arms(body.span.end, arms, tokens, effect_heads, binders);
-        }
-        Expr::Sugar(Sugar::NamedHandle(_, _, arms)) => {
-            collect_handler_arms(e.span.start, arms, tokens, effect_heads, binders);
-        }
-        Expr::Sugar(Sugar::TryCatch(body, arms)) => {
-            let mut cursor = body.span.end;
-            for arm in arms {
-                let operation = names::throw_op(&arm.name);
-                if let Some(head) = clause_head(
-                    tokens,
-                    &arm.name,
-                    true,
-                    &arm.binders,
-                    cursor,
-                    arm.body.span.start,
-                ) {
-                    effect_heads.push(EffectHeadSpan {
-                        range: head.range,
-                        lookup: operation.clone(),
-                        display: arm.name.clone(),
-                    });
-                    for (index, (name, range)) in arm.binders.iter().zip(head.binders).enumerate() {
-                        binders.push(ClauseBinderSpan {
-                            range,
-                            name: name.clone(),
-                            body: (arm.body.span.start, arm.body.span.end),
-                            source: ClauseBinderSource::CatchParam {
-                                operation: operation.clone(),
-                                index,
-                            },
-                        });
-                    }
-                }
-                cursor = arm.body.span.end;
+    for e in Expr::walk(e) {
+        match &e.node {
+            Expr::Handle(body, arms, _) => {
+                collect_handler_arms(body.span.end, arms, tokens, effect_heads, binders);
             }
+            Expr::Sugar(Sugar::NamedHandle(_, _, arms)) => {
+                collect_handler_arms(e.span.start, arms, tokens, effect_heads, binders);
+            }
+            Expr::Sugar(Sugar::TryCatch(body, arms)) => {
+                let mut cursor = body.span.end;
+                for arm in arms {
+                    let operation = names::throw_op(&arm.name);
+                    if let Some(head) = clause_head(
+                        tokens,
+                        &arm.name,
+                        true,
+                        &arm.binders,
+                        cursor,
+                        arm.body.span.start,
+                    ) {
+                        effect_heads.push(EffectHeadSpan {
+                            range: head.range,
+                            lookup: operation.clone(),
+                            display: arm.name.clone(),
+                        });
+                        for (index, (name, range)) in
+                            arm.binders.iter().zip(head.binders).enumerate()
+                        {
+                            binders.push(ClauseBinderSpan {
+                                range,
+                                name: name.clone(),
+                                body: (arm.body.span.start, arm.body.span.end),
+                                source: ClauseBinderSource::CatchParam {
+                                    operation: operation.clone(),
+                                    index,
+                                },
+                            });
+                        }
+                    }
+                    cursor = arm.body.span.end;
+                }
+            }
+            _ => {}
         }
-        _ => {}
     }
-    e.node.each_child(&mut |child| {
-        collect_clause_spans(child, tokens, effect_heads, binders);
-    });
 }
 
 fn lambda_binder_ranges(e: &S<Expr>, tokens: &[(usize, Token, usize)]) -> Vec<ByteRange> {
@@ -536,17 +538,17 @@ fn collect_lambda_binders(
     tokens: &[(usize, Token, usize)],
     out: &mut Vec<LambdaBinderSpan>,
 ) {
-    if let Expr::Lam(_, _) = &e.node {
-        for (index, binder) in lambda_binder_ranges(e, tokens).into_iter().enumerate() {
-            out.push(LambdaBinderSpan {
-                lambda: (e.span.start, e.span.end),
-                binder,
-                index,
-            });
+    for e in Expr::walk(e) {
+        if let Expr::Lam(_, _) = &e.node {
+            for (index, binder) in lambda_binder_ranges(e, tokens).into_iter().enumerate() {
+                out.push(LambdaBinderSpan {
+                    lambda: (e.span.start, e.span.end),
+                    binder,
+                    index,
+                });
+            }
         }
     }
-    e.node
-        .each_child(&mut |child| collect_lambda_binders(child, tokens, out));
 }
 
 fn collect_pattern_decl_spans(
@@ -600,42 +602,20 @@ fn collect_pattern_heads(
     tokens: &[(usize, Token, usize)],
     out: &mut Vec<(ByteRange, String)>,
 ) {
-    match &pattern.node {
-        Pattern::Ctor(name, patterns) => {
-            if names.contains(name) {
-                if let Some((start, _, end)) = tokens.iter().find(|(start, token, end)| {
-                    *start >= pattern.span.start
-                        && *end <= pattern.span.end
-                        && matches!(token, Token::UIdent(found) if found == name)
-                }) {
-                    out.push(((*start, *end), name.clone()));
-                }
-            }
-            for pattern in patterns {
-                collect_pattern_heads(pattern, names, tokens, out);
-            }
+    for pattern in Pattern::walk(pattern) {
+        let Pattern::Ctor(name, _) = &pattern.node else {
+            continue;
+        };
+        if !names.contains(name) {
+            continue;
         }
-        Pattern::Tuple(patterns) => {
-            for pattern in patterns {
-                collect_pattern_heads(pattern, names, tokens, out);
-            }
+        if let Some((start, _, end)) = tokens.iter().find(|(start, token, end)| {
+            *start >= pattern.span.start
+                && *end <= pattern.span.end
+                && matches!(token, Token::UIdent(found) if found == name)
+        }) {
+            out.push(((*start, *end), name.clone()));
         }
-        Pattern::Record(_, fields, _) => {
-            for (_, pattern) in fields {
-                collect_pattern_heads(pattern, names, tokens, out);
-            }
-        }
-        Pattern::Or(alts) => {
-            for pattern in alts {
-                collect_pattern_heads(pattern, names, tokens, out);
-            }
-        }
-        Pattern::Wild
-        | Pattern::Var(_)
-        | Pattern::Int(_)
-        | Pattern::Float(_)
-        | Pattern::Char(_)
-        | Pattern::Bool(_) => {}
     }
 }
 
@@ -645,14 +625,13 @@ fn collect_pattern_heads_expr(
     tokens: &[(usize, Token, usize)],
     out: &mut Vec<(ByteRange, String)>,
 ) {
-    if let Expr::Match(_, arms) = &e.node {
-        for arm in arms {
-            collect_pattern_heads(&arm.pat, names, tokens, out);
+    for e in Expr::walk(e) {
+        if let Expr::Match(_, arms) = &e.node {
+            for arm in arms {
+                collect_pattern_heads(&arm.pat, names, tokens, out);
+            }
         }
     }
-    e.node.each_child(&mut |child| {
-        collect_pattern_heads_expr(child, names, tokens, out);
-    });
 }
 
 // The internal type name of a rung named `ver`: the bare stable name for the
@@ -766,19 +745,19 @@ fn collect_stable_decl_spans(
 // expression's range. The bound expression's checked rendering is the binder's
 // type, so the join happens against the resolved value spans.
 fn collect_let_binders(e: &S<Expr>, tokens: &[(usize, Token, usize)], out: &mut Vec<RangeLink>) {
-    let bound = match &e.node {
-        Expr::Let(name, value, _) | Expr::Sugar(Sugar::VarDecl(name, value, _)) => {
-            Some((name, value))
-        }
-        _ => None,
-    };
-    if let Some((name, value)) = bound {
-        if let Some(range) = binder_token(tokens, name, e.span.start, value.span.start) {
-            out.push((range, (value.span.start, value.span.end)));
+    for e in Expr::walk(e) {
+        let bound = match &e.node {
+            Expr::Let(name, value, _) | Expr::Sugar(Sugar::VarDecl(name, value, _)) => {
+                Some((name, value))
+            }
+            _ => None,
+        };
+        if let Some((name, value)) = bound {
+            if let Some(range) = binder_token(tokens, name, e.span.start, value.span.start) {
+                out.push((range, (value.span.start, value.span.end)));
+            }
         }
     }
-    e.node
-        .each_child(&mut |child| collect_let_binders(child, tokens, out));
 }
 
 // Lexer-recovered ranges inside one `type` declaration: the declared name, each
@@ -1336,57 +1315,6 @@ fn surface_nodes(src: &str) -> Result<SurfaceNodes, Error> {
 // domain to `Type`. An unapplied variable is `Type`. This is exactly the
 // checker's own defaulting, so higher-kinded variables render honestly.
 fn var_kind(name: &Sym, ty: &Type) -> Kind {
-    fn arity(name: &Sym, ty: &Type, max: &mut usize) {
-        match ty {
-            Type::App(_, _) => {
-                let mut head = ty;
-                let mut count = 0usize;
-                while let Type::App(inner, arg) = head {
-                    arity(name, arg, max);
-                    head = inner;
-                    count += 1;
-                }
-                if matches!(head, Type::Var(v) if v == name) {
-                    *max = (*max).max(count);
-                }
-            }
-            Type::Forall(_, body) | Type::RowForall(_, body) | Type::OrNull(body) => {
-                arity(name, body, max);
-            }
-            Type::Fun(params, row, result) => {
-                for param in params {
-                    arity(name, param, max);
-                }
-                row.for_each_arg(&mut |argument| arity(name, argument, max));
-                arity(name, result, max);
-            }
-            Type::Con(_, arguments) | Type::Tuple(arguments) | Type::UnboxedTuple(arguments) => {
-                for argument in arguments {
-                    arity(name, argument, max);
-                }
-            }
-            Type::UnboxedRecord(fields) => {
-                for (_, field) in fields {
-                    arity(name, field, max);
-                }
-            }
-            Type::Row(row) => row.for_each_arg(&mut |argument| arity(name, argument, max)),
-            Type::Coeffect(inner, _) => {
-                arity(name, inner, max);
-            }
-            Type::Unit
-            | Type::Int
-            | Type::I64
-            | Type::U64
-            | Type::Bool
-            | Type::Float
-            | Type::Char
-            | Type::Str
-            | Type::Var(_)
-            | Type::Exist(_)
-            | Type::Nat(_) => {}
-        }
-    }
     let mut body = ty;
     while let Type::Forall(bound, next) | Type::RowForall(bound, next) = body {
         if bound == name && matches!(body, Type::RowForall(..)) {
@@ -1394,17 +1322,31 @@ fn var_kind(name: &Sym, ty: &Type) -> Kind {
         }
         body = next;
     }
+    // An application nested in a longer spine counts fewer arguments than
+    // the spine it sits in, so the widest application wins either way.
     let mut max = 0usize;
-    arity(name, body, &mut max);
+    for applied in body.subterms().filter(|ty| matches!(ty, Type::App(..))) {
+        let mut head = applied;
+        let mut count = 0usize;
+        while let Type::App(inner, _) = head {
+            head = inner;
+            count += 1;
+        }
+        if matches!(head, Type::Var(v) if v == name) {
+            max = max.max(count);
+        }
+    }
     Kind::arrow(&vec![Kind::Type; max])
 }
 
 // The domain count of an arrow kind, the comparison key for "widest use".
 fn kind_arity(kind: &Kind) -> usize {
-    match kind {
-        Kind::Fun(_, rest) => 1 + kind_arity(rest),
-        _ => 0,
-    }
+    iter::successors(Some(kind), |kind| match kind {
+        Kind::Fun(_, rest) => Some(&**rest),
+        _ => None,
+    })
+    .count()
+        - 1
 }
 
 // Whether the scheme binds `name` at all (a `Forall` or `RowForall` binder).
@@ -1598,14 +1540,14 @@ fn collect_checked_expr(
     checked: &Checked,
     found: &mut BTreeMap<(usize, usize), BTreeSet<String>>,
 ) {
-    let range = (e.span.start, e.span.end);
-    if surface.contains(&range) {
-        if let Some(rendered) = checked.facts.tooltip(e.id) {
-            found.entry(range).or_default().insert(rendered.to_string());
+    for e in Expr::walk(e) {
+        let range = (e.span.start, e.span.end);
+        if surface.contains(&range) {
+            if let Some(rendered) = checked.facts.tooltip(e.id) {
+                found.entry(range).or_default().insert(rendered.to_string());
+            }
         }
     }
-    e.node
-        .each_child(&mut |child| collect_checked_expr(child, surface, checked, found));
 }
 
 fn collect_checked_lambda_binders(
@@ -1614,22 +1556,21 @@ fn collect_checked_lambda_binders(
     hir: &CheckedHir<'_>,
     found: &mut BTreeMap<ByteRange, BTreeSet<String>>,
 ) {
-    let range = (e.span.start, e.span.end);
-    if let Expr::Lam(_, _) = &e.node {
-        if let (Some(binders), Some(domains)) = (
-            links.get(&range),
-            hir.node_type(e.id).and_then(function_domains),
-        ) {
-            for (binder, index) in binders {
-                if let Some(ty) = domains.get(*index) {
-                    found.entry(*binder).or_default().insert(ty.show());
+    for e in Expr::walk(e) {
+        let range = (e.span.start, e.span.end);
+        if let Expr::Lam(_, _) = &e.node {
+            if let (Some(binders), Some(domains)) = (
+                links.get(&range),
+                hir.node_type(e.id).and_then(function_domains),
+            ) {
+                for (binder, index) in binders {
+                    if let Some(ty) = domains.get(*index) {
+                        found.entry(*binder).or_default().insert(ty.show());
+                    }
                 }
             }
         }
     }
-    e.node.each_child(&mut |child| {
-        collect_checked_lambda_binders(child, links, hir, found);
-    });
 }
 
 // The rendered type of the first `Var(name)` occurrence in `e`, the same
@@ -1637,20 +1578,10 @@ fn collect_checked_lambda_binders(
 // no `NodeId` of its own, so this is the join back to the checked type: an
 // unused binder (never named in its arm's body) simply gets no tooltip.
 fn find_var_fact(e: &S<Expr<Core>>, name: &str, checked: &Checked) -> Option<String> {
-    if let Expr::Var(x) = &e.node {
-        if x == name {
-            if let Some(rendered) = checked.facts.tooltip(e.id) {
-                return Some(rendered.to_string());
-            }
-        }
-    }
-    let mut found = None;
-    e.node.each_child(&mut |child| {
-        if found.is_none() {
-            found = find_var_fact(child, name, checked);
-        }
-    });
-    found
+    Expr::walk(e)
+        .filter(|e| matches!(&e.node, Expr::Var(x) if x == name))
+        .find_map(|e| checked.facts.tooltip(e.id))
+        .map(ToString::to_string)
 }
 
 // Resolve a surface operation spelling against the checked table. Imported
@@ -1693,20 +1624,14 @@ fn find_var_fact_in_range(
     name: &str,
     checked: &Checked,
 ) -> Option<String> {
-    if let Expr::Var(found) = &e.node {
-        if found == name && e.span.start >= range.0 && e.span.end <= range.1 {
-            if let Some(rendered) = checked.facts.tooltip(e.id) {
-                return Some(rendered.to_string());
-            }
-        }
-    }
-    let mut found = None;
-    e.node.each_child(&mut |child| {
-        if found.is_none() {
-            found = find_var_fact_in_range(child, range, name, checked);
-        }
-    });
-    found
+    Expr::walk(e)
+        .filter(|e| {
+            matches!(&e.node, Expr::Var(found) if found == name)
+                && e.span.start >= range.0
+                && e.span.end <= range.1
+        })
+        .find_map(|e| checked.facts.tooltip(e.id))
+        .map(ToString::to_string)
 }
 
 fn clause_var_fact(
@@ -1803,13 +1728,15 @@ fn instantiated_ctor_args(info: &CtorInfo, expected: Option<&Type>) -> Vec<Type>
     args
 }
 
-fn collect_typed_pattern(
+// A pattern with no sub-patterns is answered in place, reporting whether it
+// was one.
+fn typed_leaf_pattern(
     pattern: &S<Pattern>,
     expected: Option<&Type>,
     body: &S<Expr<Core>>,
     checked: &Checked,
     resolved: &mut BTreeMap<ByteRange, (String, Level)>,
-) {
+) -> bool {
     let range = (pattern.span.start, pattern.span.end);
     match &pattern.node {
         Pattern::Wild => {
@@ -1827,51 +1754,88 @@ fn collect_typed_pattern(
                     .or_insert((rendered, Level::PatternVar));
             }
         }
+        Pattern::Int(_) | Pattern::Float(_) | Pattern::Char(_) | Pattern::Bool(_) => {}
+        Pattern::Tuple(_) | Pattern::Ctor(..) | Pattern::Record(..) | Pattern::Or(_) => {
+            return false;
+        }
+    }
+    true
+}
+
+fn collect_typed_pattern(
+    pattern: &S<Pattern>,
+    expected: Option<&Type>,
+    body: &S<Expr<Core>>,
+    checked: &Checked,
+    resolved: &mut BTreeMap<ByteRange, (String, Level)>,
+) {
+    if !typed_leaf_pattern(pattern, expected, body, checked, resolved) {
+        Stack::new()
+            .enter(|stk| typed_pattern(stk, pattern, expected, body, checked, resolved))
+            .finish();
+    }
+}
+
+// Each compound sub-pattern gets a heap frame, which also keeps the
+// instantiated field types it hands its children alive.
+#[allow(clippy::future_not_send)] // borrows the current worker\'s heap stack
+async fn typed_pattern(
+    stk: &mut Stk,
+    pattern: &S<Pattern>,
+    expected: Option<&Type>,
+    body: &S<Expr<Core>>,
+    checked: &Checked,
+    resolved: &mut BTreeMap<ByteRange, (String, Level)>,
+) {
+    let mut children: Vec<(&S<Pattern>, Option<&Type>)> = Vec::new();
+    let types;
+    match &pattern.node {
         Pattern::Tuple(patterns) => {
             let types = match expected {
                 Some(Type::Tuple(types)) => types.as_slice(),
                 _ => &[],
             };
-            for (index, pattern) in patterns.iter().enumerate() {
-                collect_typed_pattern(pattern, types.get(index), body, checked, resolved);
-            }
+            children.extend(patterns.iter().enumerate().map(|(i, p)| (p, types.get(i))));
         }
         Pattern::Ctor(name, patterns) if name == kw::CTOR_THIS => {
             let expected = match expected {
                 Some(Type::OrNull(inner)) => Some(inner.as_ref()),
                 _ => None,
             };
-            if let Some(pattern) = patterns.first() {
-                collect_typed_pattern(pattern, expected, body, checked, resolved);
-            }
+            children.extend(patterns.first().map(|p| (p, expected)));
         }
         Pattern::Ctor(name, patterns) => {
-            let types = checked
+            types = checked
                 .defs
                 .ctors
                 .get(name)
                 .map_or_default(|info| instantiated_ctor_args(info, expected));
-            for (index, pattern) in patterns.iter().enumerate() {
-                collect_typed_pattern(pattern, types.get(index), body, checked, resolved);
-            }
+            children.extend(patterns.iter().enumerate().map(|(i, p)| (p, types.get(i))));
         }
         Pattern::Record(name, fields, _) => {
             let info = checked.defs.ctors.get(name);
-            let types = info.map_or_default(|info| instantiated_ctor_args(info, expected));
+            types = info.map_or_default(|info| instantiated_ctor_args(info, expected));
             for (field, pattern) in fields {
                 let expected = info
                     .and_then(|info| info.fields.iter().position(|name| name.as_str() == field))
                     .and_then(|index| types.get(index));
-                collect_typed_pattern(pattern, expected, body, checked, resolved);
+                children.push((pattern, expected));
             }
         }
         // Every alternative is matched against the same scrutinee type.
-        Pattern::Or(alts) => {
-            for pattern in alts {
-                collect_typed_pattern(pattern, expected, body, checked, resolved);
-            }
+        Pattern::Or(alts) => children.extend(alts.iter().map(|p| (p, expected))),
+        Pattern::Wild
+        | Pattern::Var(_)
+        | Pattern::Int(_)
+        | Pattern::Float(_)
+        | Pattern::Char(_)
+        | Pattern::Bool(_) => {}
+    }
+    for (pattern, expected) in children {
+        if !typed_leaf_pattern(pattern, expected, body, checked, resolved) {
+            stk.descend(|stk| typed_pattern(stk, pattern, expected, body, checked, resolved))
+                .await;
         }
-        Pattern::Int(_) | Pattern::Float(_) | Pattern::Char(_) | Pattern::Bool(_) => {}
     }
 }
 
@@ -1884,15 +1848,14 @@ fn collect_pattern_var_binders(
     checked: &Checked,
     resolved: &mut BTreeMap<(usize, usize), (String, Level)>,
 ) {
-    if let Expr::Match(scrutinee, arms) = &e.node {
-        let expected = hir.node_type(scrutinee.id);
-        for arm in arms {
-            collect_typed_pattern(&arm.pat, expected, &arm.body, checked, resolved);
+    for e in Expr::walk(e) {
+        if let Expr::Match(scrutinee, arms) = &e.node {
+            let expected = hir.node_type(scrutinee.id);
+            for arm in arms {
+                collect_typed_pattern(&arm.pat, expected, &arm.body, checked, resolved);
+            }
         }
     }
-    e.node.each_child(&mut |child| {
-        collect_pattern_var_binders(child, hir, checked, resolved);
-    });
 }
 
 fn into_document(src: &str, resolved: BTreeMap<ByteRange, (String, Level)>) -> TypeSpans {

@@ -9,11 +9,13 @@ use super::{
 use crate::codegen::abi::{idx64, WORD_BYTES};
 use crate::codegen::isa::{Convert32, Lane, VectorOp, WideIsa, VECTOR_WORDS};
 use crate::codegen::mangle::wide_symbol;
+use prism_common::worklist;
 use prism_core::core::simd::Lane as Elements;
 use prism_core::core::tailrec::reassoc;
 use prism_core::core::{NativeShape as Shape, NativeSignature as Signature};
 use prism_syntax::names::ENTRY_POINT;
 use std::collections::BTreeMap;
+use std::mem;
 use std::slice;
 
 pub(super) type Workers = BTreeMap<Sym, Signature>;
@@ -50,24 +52,28 @@ fn scalar_operands(c: &Comp) -> bool {
     }
 }
 
-fn lanes(shape: &Shape, out: &mut Vec<Lane>) {
-    match shape {
-        Shape::Word => out.push(Lane::Word),
-        Shape::Vector => out.push(Lane::Vector),
-        Shape::Product(fields) => {
-            for field in fields {
-                lanes(field, out);
-            }
+// The word and vector leaves of a shape, left to right.
+fn each_lane(shape: &Shape, mut each: impl FnMut(Lane)) {
+    let mut pending = Vec::new();
+    let mut next = Some(shape);
+    while let Some(shape) = next {
+        match shape {
+            Shape::Word => each(Lane::Word),
+            Shape::Vector => each(Lane::Vector),
+            Shape::Product(fields) => pending.extend(fields.iter().rev()),
         }
+        next = pending.pop();
     }
 }
 
+fn lanes(shape: &Shape, out: &mut Vec<Lane>) {
+    each_lane(shape, |lane| out.push(lane));
+}
+
 fn width(shape: &Shape) -> usize {
-    match shape {
-        Shape::Word => 1,
-        Shape::Vector => VECTOR_WORDS,
-        Shape::Product(fields) => fields.iter().map(width).sum(),
-    }
+    let mut words = 0;
+    each_lane(shape, |lane| words += lane.words());
+    words
 }
 
 fn result_lane(shape: &Shape) -> Lane {
@@ -95,6 +101,14 @@ enum Step<'a> {
     ),
 }
 
+enum Part<'a> {
+    Value(&'a Value),
+    Tuple(usize),
+}
+
+// The value was not planned: the function keeps its ordinary entry.
+struct Unplanned;
+
 #[derive(Default)]
 struct Plan<'a> {
     steps: Vec<Step<'a>>,
@@ -113,23 +127,44 @@ impl<'a> Plan<'a> {
         }
     }
     fn value(&mut self, env: &Scope, v: &'a Value) -> Option<Slots> {
+        if !matches!(v, Value::UnboxedTuple(_)) {
+            return self.atom(env, v);
+        }
+        let mut parts = worklist::try_run(Part::Value(v), |part, pending, parts| {
+            match part {
+                Part::Value(Value::UnboxedTuple(fields)) => {
+                    pending.push(Part::Tuple(parts.len()));
+                    pending.extend(fields.iter().rev().map(Part::Value));
+                }
+                Part::Value(v) => parts.push(self.atom(env, v).ok_or(Unplanned)?),
+                Part::Tuple(start) => {
+                    let mut shapes = vec![];
+                    let mut words = vec![];
+                    for part in parts.drain(start..) {
+                        shapes.push(part.shape);
+                        words.extend(part.words);
+                    }
+                    parts.push(Slots {
+                        shape: Shape::Product(shapes),
+                        words,
+                        literal: None,
+                    });
+                }
+            }
+            Ok::<(), Unplanned>(())
+        })
+        .ok()?;
+        parts.pop()
+    }
+
+    fn atom(&mut self, env: &Scope, v: &'a Value) -> Option<Slots> {
         match v {
             Value::Var(n) => env.get(n).cloned(),
-            Value::UnboxedTuple(fields) => {
-                let mut shapes = vec![];
-                let mut words = vec![];
-                for field in fields {
-                    let part = self.value(env, field)?;
-                    shapes.push(part.shape);
-                    words.extend(part.words);
-                }
-                Some(Slots {
-                    shape: Shape::Product(shapes),
-                    words,
-                    literal: None,
-                })
-            }
-            Value::Thunk(_) | Value::Ctor(..) | Value::Tuple(_) | Value::UnboxedRecord(_) => None,
+            Value::UnboxedTuple(_)
+            | Value::Thunk(_)
+            | Value::Ctor(..)
+            | Value::Tuple(_)
+            | Value::UnboxedRecord(_) => None,
             _ => {
                 self.steps.push(Step::Literal(v));
                 let mut slot = self.reserve(Shape::Word);
@@ -236,13 +271,66 @@ impl<'a> Plan<'a> {
         Some(self.reserve(sig.result.clone()))
     }
 
-    fn block(&mut self, env: &mut Scope, mut c: &'a Comp, workers: &Workers) -> Option<Slots> {
-        while let Comp::Bind(rhs, name, tail) = c {
-            let value = self.step(env, rhs, workers)?;
-            env.insert(*name, value);
+    fn block(&mut self, mut env: Scope, mut c: &'a Comp, workers: &Workers) -> Option<Slots> {
+        // Binds waiting on a nested block, each with the scope it resumes in.
+        let mut outer: Vec<(Scope, Sym, &'a Comp)> = Vec::new();
+        loop {
+            let (rhs, bind) = match c {
+                Comp::Bind(rhs, name, tail) => (&**rhs, Some((*name, &**tail))),
+                _ => (c, None),
+            };
+            if let Comp::Case(Value::Var(n), arms) = rhs {
+                let (inner, body) = Self::fields(&env, *n, arms)?;
+                match bind {
+                    Some((name, tail)) => outer.push((mem::replace(&mut env, inner), name, tail)),
+                    None => env = inner,
+                }
+                c = body;
+                continue;
+            }
+            let value = self.step(&env, rhs, workers)?;
+            let (name, tail) = if let Some(bind) = bind {
+                bind
+            } else {
+                let Some((scope, name, tail)) = outer.pop() else {
+                    return Some(value);
+                };
+                env = scope;
+                (name, tail)
+            };
+            env.insert(name, value);
             c = tail;
         }
-        self.step(env, c, workers)
+    }
+
+    // Open a product scrutinee: the scope its one arm runs in, and that arm.
+    fn fields(env: &Scope, n: Sym, arms: &'a [(CorePat, Comp)]) -> Option<(Scope, &'a Comp)> {
+        let [(CorePat::Tuple(names), body)] = arms else {
+            return None;
+        };
+        let scrut = env.get(&n)?;
+        let Shape::Product(fields) = &scrut.shape else {
+            return None;
+        };
+        if names.len() != fields.len() {
+            return None;
+        }
+        let mut inner = env.clone();
+        let mut words = scrut.words.iter().copied();
+        for (name, shape) in names.iter().zip(fields) {
+            let part = words.by_ref().take(width(shape)).collect();
+            if let Some(name) = name {
+                inner.insert(
+                    *name,
+                    Slots {
+                        shape: shape.clone(),
+                        words: part,
+                        literal: None,
+                    },
+                );
+            }
+        }
+        Some((inner, body))
     }
 
     fn buffer(&mut self, env: &Scope, op: Builtin, args: &'a [Value]) -> Option<Slots> {
@@ -290,34 +378,6 @@ impl<'a> Plan<'a> {
         match c {
             Comp::Return(v) => self.value(env, v),
             Comp::Call(name, args) => self.call(env, *name, args, workers.get(name)?),
-            Comp::Case(Value::Var(n), arms) => {
-                let [(CorePat::Tuple(names), body)] = arms.as_slice() else {
-                    return None;
-                };
-                let scrut = env.get(n)?;
-                let Shape::Product(fields) = &scrut.shape else {
-                    return None;
-                };
-                if names.len() != fields.len() {
-                    return None;
-                }
-                let mut inner = env.clone();
-                let mut words = scrut.words.iter().copied();
-                for (name, shape) in names.iter().zip(fields) {
-                    let part = words.by_ref().take(width(shape)).collect();
-                    if let Some(name) = name {
-                        inner.insert(
-                            *name,
-                            Slots {
-                                shape: shape.clone(),
-                                words: part,
-                                literal: None,
-                            },
-                        );
-                    }
-                }
-                self.block(&mut inner, body, workers)
-            }
             Comp::Dup(v) | Comp::Drop(v) => {
                 let slot = self.value(env, v)?;
                 let mut parts = vec![];
@@ -374,7 +434,7 @@ impl<'a> Plan<'a> {
             }
             env.insert(*name, plan.reserve(shape.clone()));
         }
-        let result = plan.block(&mut env, body, workers)?;
+        let result = plan.block(env, body, workers)?;
         (result.shape == sig.result && !result.words.is_empty()).then_some((plan, result))
     }
 }

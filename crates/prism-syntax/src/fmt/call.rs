@@ -28,17 +28,18 @@ pub(super) fn dot_parts<'a>(f: &'a S<Expr>, args: &'a [S<Expr>]) -> Option<DotCa
 
 // The field chain a lambda of the shape the path literal's getter takes reads
 // off its own parameter, or `false` for any other body.
-fn getter_fields<'a>(body: &'a Expr, out: &mut Vec<&'a str>) -> bool {
-    match body {
-        Expr::Var(v) => v == names::PATH_WHOLE,
-        Expr::FieldAccess(base, f) => {
-            if !getter_fields(&base.node, out) {
-                return false;
-            }
-            out.push(f);
-            true
-        }
-        _ => false,
+fn getter_fields<'a>(mut body: &'a Expr, out: &mut Vec<&'a str>) -> bool {
+    let start = out.len();
+    while let Expr::FieldAccess(base, f) = body {
+        out.push(f);
+        body = &base.node;
+    }
+    if matches!(body,Expr::Var(v) if v==names::PATH_WHOLE) {
+        out[start..].reverse();
+        true
+    } else {
+        out.truncate(start);
+        false
     }
 }
 

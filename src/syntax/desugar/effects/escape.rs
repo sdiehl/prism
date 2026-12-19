@@ -1,3 +1,6 @@
+// These continuations borrow the current worker's heap stack and never migrate.
+#![allow(clippy::future_not_send)]
+
 //! Resume- and effect-escape analysis over surface and core expressions.
 //!
 //! Two read-only tree-walks the effect rewrite relies on: [`free_resume`] finds
@@ -12,7 +15,8 @@ use marginalia::Span;
 use super::contracts::{clause, noescape_domains, Binding, Locals};
 use super::pat_vars;
 use crate::names;
-use crate::syntax::ast::{Core, Decl, Expr, HandlerArm, Pattern, Sugar, SugarArm, Surface, S};
+use crate::syntax::ast::{Core, Decl, Expr, HandlerArm, Pattern, Sugar, SugarArm, S};
+use prism_common::worklist::{Descend, Stack, Stk};
 
 const RESUME: &str = "resume";
 
@@ -23,80 +27,68 @@ pub(super) fn free_resume(e: &S<Expr>, sh: bool) -> Option<Span> {
     if sh {
         return None;
     }
-    let fr = |x: &S<Expr>| free_resume(x, false);
-    match &e.node {
-        Expr::Var(x) if x == RESUME => Some(e.span),
-        Expr::Let(x, v, b) => fr(v).or_else(|| free_resume(b, x == RESUME)),
-        Expr::Lam(ps, b) => free_resume(b, ps.iter().any(|p| p.name == RESUME)),
-        Expr::Match(s, arms) => fr(s).or_else(|| {
-            arms.iter().find_map(|a| {
-                let mut bound = BTreeSet::new();
-                pat_vars(&a.pat, &mut bound);
-                let sh2 = bound.contains(RESUME);
-                (a.guard.as_ref().and_then(|g| free_resume(g, sh2)))
-                    .or_else(|| free_resume(&a.body, sh2))
-            })
-        }),
-        Expr::Handle(b, arms, _) => fr(b).or_else(|| arms.iter().find_map(free_resume_arm)),
-        Expr::Sugar(s) => free_resume_sugar(s),
-        _ => {
-            let mut found = None;
-            e.node.each_child(&mut |child| {
-                if found.is_none() {
-                    found = fr(child);
+    let mut pending = vec![e];
+    while let Some(node) = pending.pop() {
+        let mark = pending.len();
+        match &node.node {
+            Expr::Var(x) if x == RESUME => return Some(node.span),
+            Expr::Let(n, value, body) | Expr::Sugar(Sugar::VarDecl(n, value, body)) => {
+                pending.push(value);
+                if n != RESUME {
+                    pending.push(body);
                 }
-            });
-            found
+            }
+            Expr::Lam(ps, _) if ps.iter().any(|p| p.name == RESUME) => {}
+            Expr::Match(scrutinee, arms) => {
+                pending.push(scrutinee);
+                for arm in arms {
+                    let mut bound = BTreeSet::new();
+                    pat_vars(&arm.pat, &mut bound);
+                    if !bound.contains(RESUME) {
+                        pending.extend(arm.guard.as_ref());
+                        pending.push(&arm.body);
+                    }
+                }
+            }
+            Expr::Handle(body, arms, _) | Expr::Sugar(Sugar::NamedHandle(_, body, arms)) => {
+                pending.push(body);
+                for arm in arms {
+                    let shadowed = match arm {
+                        HandlerArm::Return(n, _) => n == RESUME,
+                        HandlerArm::Op(_, ps, k, _) => {
+                            k == RESUME || ps.iter().any(|p| p == RESUME)
+                        }
+                        HandlerArm::Sugar(SugarArm::Once(_, ps, _) | SugarArm::Never(_, ps, _)) => {
+                            ps.iter().any(|p| p == RESUME)
+                        }
+                        HandlerArm::Sugar(SugarArm::Val(..)) | HandlerArm::Finally(_) => false,
+                    };
+                    if !shadowed {
+                        arm.each_child(&mut |term| pending.push(term));
+                    }
+                }
+            }
+            Expr::Sugar(Sugar::TryCatch(body, arms)) => {
+                pending.push(body);
+                for arm in arms {
+                    if !arm.binders.iter().any(|n| n == RESUME) {
+                        pending.push(&arm.body);
+                    }
+                }
+            }
+            Expr::Sugar(Sugar::For(_, seq, _, body)) => {
+                pending.extend([seq.as_ref(), body.as_ref()]);
+            }
+            Expr::Sugar(Sugar::Comp(head, _, seq, _)) => {
+                pending.extend([head.as_ref(), seq.as_ref()]);
+            }
+            _ => node.node.each_child(&mut |term| pending.push(term)),
         }
+        pending[mark..].reverse();
     }
+    None
 }
 
-fn free_resume_arm(a: &HandlerArm) -> Option<Span> {
-    match a {
-        HandlerArm::Return(x, body) => free_resume(body, x == RESUME),
-        HandlerArm::Op(_, ps, k, body) => {
-            free_resume(body, k == RESUME || ps.iter().any(|p| p == RESUME))
-        }
-        HandlerArm::Sugar(SugarArm::Once(_, ps, body) | SugarArm::Never(_, ps, body)) => {
-            free_resume(body, ps.iter().any(|p| p == RESUME))
-        }
-        HandlerArm::Sugar(SugarArm::Val(_, body)) | HandlerArm::Finally(body) => {
-            free_resume(body, false)
-        }
-    }
-}
-
-fn free_resume_sugar(s: &Sugar<Surface>) -> Option<Span> {
-    let fr = |x: &S<Expr>| free_resume(x, false);
-    match s {
-        Sugar::VarDecl(x, v, b) => fr(v).or_else(|| free_resume(b, x == RESUME)),
-        Sugar::NamedHandle(_, b, arms) => fr(b).or_else(|| arms.iter().find_map(free_resume_arm)),
-        Sugar::Assign(_, b) | Sugar::OptChain(b, _) | Sugar::Probe(_, b) => fr(b),
-        Sugar::IndexAssign(recv, key, v) => fr(recv).or_else(|| fr(key)).or_else(|| fr(v)),
-        Sugar::Default(a, b)
-        | Sugar::Transact(a, b)
-        | Sugar::Compose(_, a, b)
-        | Sugar::Cons(a, b)
-        | Sugar::PathJoin(a, b) => fr(a).or_else(|| fr(b)),
-        Sugar::Throw(_, args) => args.iter().find_map(fr),
-        Sugar::TryCatch(b, arms) => fr(b).or_else(|| {
-            arms.iter()
-                .find_map(|a| free_resume(&a.body, a.binders.iter().any(|p| p == RESUME)))
-        }),
-        Sugar::For(_, s, _, b) => fr(s).or_else(|| fr(b)),
-        Sugar::Comp(h, _, s, _) => fr(h).or_else(|| fr(s)),
-        Sugar::Range(pre, hi) => pre.iter().find_map(fr).or_else(|| fr(hi)),
-        Sugar::While(cond, b) => cond.as_deref().and_then(fr).or_else(|| fr(b)),
-        Sugar::Break | Sugar::Continue | Sugar::Reflect(..) => None,
-        Sugar::Return(e) => fr(e),
-        Sugar::ReadPath(b, steps) => {
-            fr(b).or_else(|| steps.iter().find_map(|s| s.sub_expr().and_then(fr)))
-        }
-    }
-}
-
-// True if `e` mentions any of the scoped operations (a var's get/put, or a
-// named handler instance's private ops) anywhere.
 fn mentions(e: &S<Expr<Core>>, ops: &BTreeSet<String>) -> bool {
     let mut found = false;
     walk(e, &mut |x| {
@@ -135,8 +127,13 @@ pub(crate) fn referenced_names(e: &S<Expr<Core>>) -> BTreeSet<String> {
 }
 
 fn walk(e: &S<Expr<Core>>, f: &mut impl FnMut(&S<Expr<Core>>)) {
-    f(e);
-    e.node.each_child(&mut |child| walk(child, f));
+    let mut work = vec![e];
+    while let Some(node) = work.pop() {
+        f(node);
+        let mark = work.len();
+        node.node.each_child(&mut |child| work.push(child));
+        work[mark..].reverse();
+    }
 }
 
 // Walk the statement spine of the handled block and flag a block value that
@@ -156,111 +153,116 @@ pub(super) fn escapes(
     e: &S<Expr<Core>>,
     ops: &BTreeSet<String>,
     ctors: &BTreeSet<String>,
-    tainted: &mut BTreeSet<String>,
 ) -> Option<Span> {
-    match &e.node {
-        Expr::Let(x, v, b) => {
-            if let (Expr::Handle(hb, _, _), Expr::Call(h, _)) = (&v.node, &b.node) {
-                if names::is_var_runner(x) && matches!(&h.node, Expr::Var(n) if n == x) {
-                    return escapes(hb, ops, ctors, tainted);
-                }
-            }
-            if taints(v, ops, tainted) {
-                tainted.insert(x.clone());
-            } else {
-                tainted.remove(x);
-            }
-            escapes(b, ops, ctors, tainted)
-        }
-        Expr::Lam(_, b) if mentions(b, ops) => Some(e.span),
-        Expr::Var(n) if tainted.contains(n) => Some(e.span),
-        Expr::If(_, t, f) => {
-            escapes(t, ops, ctors, tainted).or_else(|| escapes(f, ops, ctors, &mut tainted.clone()))
-        }
-        Expr::Match(_, arms) => arms.iter().find_map(|a| {
-            let mut t2 = tainted.clone();
-            let mut bound = BTreeSet::new();
-            pat_vars(&a.pat, &mut bound);
-            for n in &bound {
-                t2.remove(n);
-            }
-            escapes(&a.body, ops, ctors, &mut t2)
-        }),
-        Expr::Tuple(es) | Expr::List(es) => es
-            .iter()
-            .find_map(|v| escapes(v, ops, ctors, &mut tainted.clone())),
-        Expr::Call(h, args) => match &h.node {
-            Expr::Var(n) if ctors.contains(n) => args
-                .iter()
-                .find_map(|v| escapes(v, ops, ctors, &mut tainted.clone())),
-            _ => None,
-        },
-        Expr::Pipe(v, h) => match &h.node {
-            Expr::Var(n) if ctors.contains(n) => escapes(v, ops, ctors, tainted),
-            _ => None,
-        },
-        Expr::RecordCreate(_, fs) => fs
-            .iter()
-            .find_map(|(_, v)| escapes(v, ops, ctors, &mut tainted.clone())),
-        Expr::RecordUpdate(b, _, fs) => {
-            escapes(b, ops, ctors, &mut tainted.clone()).or_else(|| {
-                fs.iter()
-                    .find_map(|(_, v)| escapes(v, ops, ctors, &mut tainted.clone()))
-            })
-        }
-        Expr::RecordUpdatePath(b, ups) => {
-            escapes(b, ops, ctors, &mut tainted.clone()).or_else(|| {
-                ups.iter().find_map(|(steps, op)| {
-                    steps
-                        .iter()
-                        .find_map(|s| {
-                            s.sub_expr()
-                                .and_then(|e| escapes(e, ops, ctors, &mut tainted.clone()))
-                        })
-                        .or_else(|| escapes(op.expr(), ops, ctors, &mut tainted.clone()))
-                })
-            })
-        }
-        Expr::IndexSet(recv, key, val) => escapes(recv, ops, ctors, &mut tainted.clone())
-            .or_else(|| escapes(key, ops, ctors, &mut tainted.clone()))
-            .or_else(|| escapes(val, ops, ctors, &mut tainted.clone())),
-        Expr::Handle(b, _, _)
-        | Expr::FieldAccess(b, _)
-        | Expr::Ann(b, _)
-        | Expr::Inst(b, _)
-        | Expr::Mask(_, b)
-        | Expr::Neg(b) => escapes(b, ops, ctors, tainted),
-        Expr::Index(recv, key) => escapes(recv, ops, ctors, &mut tainted.clone())
-            .or_else(|| escapes(key, ops, ctors, &mut tainted.clone())),
-        _ => None,
+    enum Step<'a> {
+        Visit(&'a S<Expr<Core>>),
+        Isolated(&'a S<Expr<Core>>, Option<&'a S<Pattern>>),
+        Restore(BTreeSet<String>),
     }
+    let mut work = vec![Step::Visit(e)];
+    let mut tainted = BTreeSet::new();
+    while let Some(step) = work.pop() {
+        let node = match step {
+            Step::Visit(node) => node,
+            Step::Restore(old) => {
+                tainted = old;
+                continue;
+            }
+            Step::Isolated(node, pat) => {
+                work.push(Step::Restore(tainted.clone()));
+                if let Some(pat) = pat {
+                    let mut bound = BTreeSet::new();
+                    pat_vars(pat, &mut bound);
+                    for n in bound {
+                        tainted.remove(&n);
+                    }
+                }
+                node
+            }
+        };
+        match &node.node {
+            Expr::Let(x, v, b) => {
+                if let (Expr::Handle(hb, _, _), Expr::Call(h, _)) = (&v.node, &b.node) {
+                    if names::is_var_runner(x) && matches!(&h.node,Expr::Var(n) if n==x) {
+                        work.push(Step::Visit(hb));
+                        continue;
+                    }
+                }
+                if taints(v, ops, &tainted) {
+                    tainted.insert(x.clone());
+                } else {
+                    tainted.remove(x);
+                }
+                work.push(Step::Visit(b));
+            }
+            Expr::Lam(_, b) if mentions(b, ops) => return Some(node.span),
+            Expr::Var(n) if tainted.contains(n) => return Some(node.span),
+            Expr::If(_, yes, no) => work.extend([Step::Isolated(no, None), Step::Visit(yes)]),
+            Expr::Match(_, arms) => work.extend(
+                arms.iter()
+                    .rev()
+                    .map(|a| Step::Isolated(&a.body, Some(&a.pat))),
+            ),
+            Expr::Call(h, args) if matches!(&h.node,Expr::Var(n) if ctors.contains(n)) => {
+                work.extend(args.iter().rev().map(|v| Step::Isolated(v, None)));
+            }
+            Expr::Pipe(v, h) if matches!(&h.node,Expr::Var(n) if ctors.contains(n)) => {
+                work.push(Step::Visit(v));
+            }
+            Expr::Tuple(_)
+            | Expr::List(_)
+            | Expr::RecordCreate(..)
+            | Expr::RecordUpdate(..)
+            | Expr::RecordUpdatePath(..)
+            | Expr::IndexSet(..)
+            | Expr::Index(..) => {
+                let mark = work.len();
+                node.node
+                    .each_child(&mut |c| work.push(Step::Isolated(c, None)));
+                work[mark..].reverse();
+            }
+            Expr::Handle(b, _, _)
+            | Expr::FieldAccess(b, _)
+            | Expr::Ann(b, _)
+            | Expr::Inst(b, _)
+            | Expr::Mask(_, b)
+            | Expr::Neg(b) => work.push(Step::Visit(b)),
+            _ => {}
+        }
+    }
+    None
 }
 
 // Whether `token` occurs free in `e`: a bare occurrence not bound by an
 // enclosing lambda parameter, `let`, or match-arm pattern. The shadow tracking
 // is what `mentions` (hygienic op names, unshadowable) does not need.
 fn token_free_in(e: &S<Expr<Core>>, token: &str) -> bool {
-    match &e.node {
-        Expr::Var(n) => n == token,
-        Expr::Lam(ps, b) => !ps.iter().any(|p| p.name == token) && token_free_in(b, token),
-        Expr::Let(x, v, b) => token_free_in(v, token) || (x != token && token_free_in(b, token)),
-        Expr::Match(s, arms) => {
-            token_free_in(s, token)
-                || arms.iter().any(|a| {
+    let mut pending = vec![e];
+    while let Some(e) = pending.pop() {
+        match &e.node {
+            Expr::Var(n) if n == token => return true,
+            Expr::Lam(ps, _) if ps.iter().any(|p| p.name == token) => {}
+            Expr::Let(x, v, b) => {
+                pending.push(v);
+                if x != token {
+                    pending.push(b);
+                }
+            }
+            Expr::Match(s, arms) => {
+                pending.push(s);
+                for a in arms {
                     let mut bound = BTreeSet::new();
                     pat_vars(&a.pat, &mut bound);
-                    !bound.contains(token)
-                        && (a.guard.as_ref().is_some_and(|g| token_free_in(g, token))
-                            || token_free_in(&a.body, token))
-                })
-        }
-        _ => {
-            let mut found = false;
-            e.node
-                .each_child(&mut |c| found = found || token_free_in(c, token));
-            found
+                    if !bound.contains(token) {
+                        pending.extend(a.guard.as_ref());
+                        pending.push(&a.body);
+                    }
+                }
+            }
+            other => other.each_child(&mut |c| pending.push(c)),
         }
     }
+    false
 }
 
 // Each entry relates one helper input to its result. A branch may discard
@@ -404,6 +406,15 @@ impl Scope<'_> {
         })
     }
 
+    fn reference(&self, name: &str, span: Span) -> Tracked {
+        self.values
+            .get(name)
+            .filter(|f| f.relation.live())
+            .map_or_else(Tracked::default, |flow| {
+                flow.clone().through(name.to_owned(), span)
+            })
+    }
+
     fn bind(&mut self, name: &str, value: Tracked) {
         self.helpers.remove(name);
         self.values.insert(name.to_owned(), value);
@@ -436,7 +447,9 @@ pub(super) fn token_escapes<'a>(
     // retention bit once, independent of call depth or recursion order.
     loop {
         flow.retained = None;
-        let result = flow.analyze(e, &root);
+        let result = Stack::new()
+            .enter(|stk| flow.analyze_in(stk, e, &root))
+            .finish();
         let escape = flow.retained.take().or_else(|| {
             let cause = match result.relation {
                 Relation::Discarded => return None,
@@ -465,7 +478,9 @@ pub(super) fn token_escapes<'a>(
                 );
             }
             flow.retained = None;
-            let result = flow.analyze(&decl.body, &scope);
+            let result = Stack::new()
+                .enter(|stk| flow.analyze_in(stk, &decl.body, &scope))
+                .finish();
             let summary = flow.summaries.entry((name, index, input)).or_default();
             let previous = *summary;
             summary.result = summary.result.join(result.relation);
@@ -488,28 +503,48 @@ struct TokenFlow<'a> {
 }
 
 impl<'a> TokenFlow<'a> {
-    fn target(&self, e: &S<Expr<Core>>, scope: &Scope<'a>) -> Option<(&'a str, usize)> {
-        match &e.node {
-            Expr::Var(name) if scope.values.contains_key(name) => scope.helpers.get(name).copied(),
-            Expr::Var(name) => self.fns.get(name.as_str()).map(|d| (d.name.as_str(), 0)),
-            Expr::Call(head, args) => {
-                let (name, offset) = self.target(head, scope)?;
-                let supplied = offset + args.len();
-                (supplied < self.fns[name].params.len()).then_some((name, supplied))
+    fn target(&self, mut e: &S<Expr<Core>>, scope: &Scope<'a>) -> Option<(&'a str, usize)> {
+        // Argument counts of the applications around the head, outermost first.
+        let mut applied = Vec::new();
+        let mut target = loop {
+            match &e.node {
+                Expr::Var(name) if scope.values.contains_key(name) => {
+                    break scope.helpers.get(name).copied();
+                }
+                Expr::Var(name) => {
+                    break self.fns.get(name.as_str()).map(|d| (d.name.as_str(), 0));
+                }
+                Expr::Call(head, args) => {
+                    applied.push(args.len());
+                    e = head;
+                }
+                Expr::Ann(inner, _) | Expr::Inst(inner, _) => e = inner,
+                _ => break None,
             }
-            Expr::Ann(inner, _) | Expr::Inst(inner, _) => self.target(inner, scope),
-            _ => None,
+        }?;
+        for count in applied.into_iter().rev() {
+            let (name, offset) = target;
+            let supplied = offset + count;
+            if supplied >= self.fns[name].params.len() {
+                return None;
+            }
+            target = (name, supplied);
         }
+        Some(target)
     }
 
-    fn analyze(&mut self, e: &S<Expr<Core>>, scope: &Scope<'a>) -> Tracked {
+    // A variable is answered in place; every other form gets its own heap
+    // frame, so expression depth costs no native stack.
+    async fn analyze_in(&mut self, stk: &mut Stk, e: &S<Expr<Core>>, scope: &Scope<'a>) -> Tracked {
+        if let Expr::Var(name) = &e.node {
+            return scope.reference(name, e.span);
+        }
+        stk.descend(|stk| self.analyze(stk, e, scope)).await
+    }
+
+    async fn analyze(&mut self, stk: &mut Stk, e: &S<Expr<Core>>, scope: &Scope<'a>) -> Tracked {
         match &e.node {
-            Expr::Var(name) => {
-                let Some(flow) = scope.values.get(name).filter(|f| f.relation.live()) else {
-                    return Tracked::default();
-                };
-                flow.clone().through(name.clone(), e.span)
-            }
+            Expr::Var(name) => scope.reference(name, e.span),
             Expr::Lam(..) => {
                 let Some(mut input) = scope.capture(e) else {
                     return Tracked::default();
@@ -519,7 +554,7 @@ impl<'a> TokenFlow<'a> {
             }
             Expr::Let(name, value, body) => {
                 let mut inner = scope.clone();
-                let result = self.analyze(value, scope);
+                let result = self.analyze_in(stk, value, scope).await;
                 let live = result.relation.live();
                 inner.bind(name, result);
                 if !live {
@@ -527,14 +562,16 @@ impl<'a> TokenFlow<'a> {
                         inner.helpers.insert(name.clone(), target);
                     }
                 }
-                self.analyze(body, &inner)
+                self.analyze_in(stk, body, &inner).await
             }
             Expr::If(cond, yes, no) => {
-                self.analyze(cond, scope);
-                self.analyze(yes, scope).join(self.analyze(no, scope))
+                self.analyze_in(stk, cond, scope).await;
+                self.analyze_in(stk, yes, scope)
+                    .await
+                    .join(self.analyze_in(stk, no, scope).await)
             }
             Expr::Match(scrutinee, arms) => {
-                let input = self.analyze(scrutinee, scope);
+                let input = self.analyze_in(stk, scrutinee, scope).await;
                 let mut returned = Tracked::default();
                 for arm in arms {
                     let mut names = BTreeSet::new();
@@ -555,14 +592,14 @@ impl<'a> TokenFlow<'a> {
                         );
                     }
                     if let Some(guard) = &arm.guard {
-                        self.analyze(guard, &inner);
+                        self.analyze_in(stk, guard, &inner).await;
                     }
-                    returned = returned.join(self.analyze(&arm.body, &inner));
+                    returned = returned.join(self.analyze_in(stk, &arm.body, &inner).await);
                 }
                 returned
             }
             Expr::Handle(body, arms, _) => {
-                let input = self.analyze(body, scope);
+                let input = self.analyze_in(stk, body, scope).await;
                 // The result of a computation may be a scalar even when
                 // its suspended suffix still needs a borrowed value.
                 let captures = arms
@@ -592,22 +629,27 @@ impl<'a> TokenFlow<'a> {
                             );
                         }
                     }
-                    let answer = self.analyze(body, &inner);
+                    let answer = self.analyze_in(stk, body, &inner).await;
                     if !matches!(arm, HandlerArm::Finally(_)) {
                         result = result.join(answer);
                     }
                 }
                 result
             }
-            Expr::Call(head, args) => self.call(head, args, scope, e.span),
-            Expr::Pipe(value, head) => self.call(head, std::slice::from_ref(value), scope, e.span),
+            Expr::Call(head, args) => self.call(stk, head, args, scope, e.span).await,
+            Expr::Pipe(value, head) => {
+                self.call(stk, head, std::slice::from_ref(value), scope, e.span)
+                    .await
+            }
             Expr::Ann(inner, _) | Expr::Inst(inner, _) | Expr::Mask(_, inner) => {
-                self.analyze(inner, scope)
+                self.analyze_in(stk, inner, scope).await
             }
             _ => {
                 let mut result = Tracked::default();
-                e.node.each_child(&mut |child| {
-                    let input = self.analyze(child, scope);
+                let mut children = Vec::new();
+                e.node.each_child(&mut |child| children.push(child));
+                for child in children {
+                    let input = self.analyze_in(stk, child, scope).await;
                     if input.relation.live() && !result.relation.live() {
                         result = Tracked {
                             relation: Relation::Contains,
@@ -615,20 +657,21 @@ impl<'a> TokenFlow<'a> {
                             ..input
                         };
                     }
-                });
+                }
                 result
             }
         }
     }
 
-    fn call(
+    async fn call(
         &mut self,
+        stk: &mut Stk,
         head: &S<Expr<Core>>,
         args: &[S<Expr<Core>>],
         scope: &Scope<'a>,
         span: Span,
     ) -> Tracked {
-        let function = self.analyze(head, scope);
+        let function = self.analyze_in(stk, head, scope).await;
         let mut returned = match function.relation {
             Relation::Discarded | Relation::ScopedCallable => Tracked::default(),
             _ => {
@@ -639,7 +682,7 @@ impl<'a> TokenFlow<'a> {
         };
         let target = self.target(head, scope);
         for (i, arg) in args.iter().enumerate() {
-            let mut input = self.analyze(arg, scope);
+            let mut input = self.analyze_in(stk, arg, scope).await;
             if !input.relation.live() {
                 continue;
             }
@@ -693,7 +736,7 @@ impl<'a> TokenFlow<'a> {
                     for param in params {
                         inner.bind(&param.name, Tracked::default());
                     }
-                    returned = returned.join(self.analyze(body, &inner));
+                    returned = returned.join(self.analyze_in(stk, body, &inner).await);
                     // The domain restricts the callback's own token. It
                     // says nothing about a captured outer token, so also
                     // check whether the helper retains the callback.

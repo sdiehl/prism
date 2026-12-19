@@ -10,7 +10,7 @@ fn step(t : () -> a ! {Async, IO}) : Cmd(a, {IO}) ! {IO} =
     never stop() => Stopped
     return r => Done(r)
 
-fn on_stop(cleanup : () -> Unit ! {| e}, body : () -> a ! {Async | e}) : a ! {Async | e} =
+fn on_stop(cleanup : () -> Unit ! {Async | e}, body : () -> a ! {Async, Async | e}) : a ! {Async | e} =
   handle body() with
     yield() resume k => k(yield())
     never stop() =>

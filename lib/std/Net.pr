@@ -185,7 +185,7 @@ fn net_received(r : Result(Buf, Int)) : Result(Bytes, NetError) =
 -- ```prism,no_run
 -- run_net(\() -> with_tcp_connection("127.0.0.1:8080", \(s) -> receive(s, 1024)))
 -- ```
-pub fn run_net(action : () -> a ! {Net | e}) : a =
+pub fn run_net(action : () -> a ! {Net, IO | e}) : a =
   handle action() with
     net_listen(host, port, backlog) resume k =>
       k(net_classify(prim_net_listen(host, port, backlog)))
@@ -587,7 +587,7 @@ pub fn run_reactor(
   group : Sources,
   ms : Int,
   prefer : (Int, Int) -> Bool,
-  main : () -> a ! {Async(a), Net | e}
+  main : () -> a ! {Async(a), Net, Fail | e}
 ) : a ! {Net, Fail | e} =
   match group of
     Sources(sources) =>

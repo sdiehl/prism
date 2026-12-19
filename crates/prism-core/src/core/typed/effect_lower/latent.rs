@@ -6,6 +6,7 @@
 //! The per-function sets are the least fixpoint over the call graph, so
 //! termination is structural.
 
+use prism_common::worklist::{Descend, Stack, Stk};
 use std::collections::{BTreeMap, BTreeSet};
 
 use prism_common::sym::Sym;
@@ -52,14 +53,19 @@ pub fn latent_map(fns: &[TypedCoreFn]) -> Latent {
 /// When a mask ladder exceeds `MAX_MASK_DEPTH`, the signature of a call
 /// cycle re-masking its own latent op (see the assert for the reasoning).
 pub fn latent(c: &TypedComp, fl: &Latent, out: &mut BTreeSet<MaskOp>) {
+    Stack::new()
+        .enter(|stk| latent_step(stk, c, fl, out))
+        .finish();
+}
+async fn latent_step(stk: &mut Stk, c: &TypedComp, fl: &Latent, out: &mut BTreeSet<MaskOp>) {
     // A thunk answering with an effect cell is forced by a driver with
     // nothing in hand, so its body runs on the evidence in scope where it was
     // built: what it performs is the enclosing function's.
-    super::walk::each_value(c, &mut |value| {
-        for body in cell_bodies(value) {
-            latent(body, fl, out);
-        }
-    });
+    let mut cells = Vec::new();
+    super::walk::each_value(c, &mut |value| cell_bodies(value, &mut cells));
+    for body in cells {
+        stk.descend(|stk| latent_step(stk, body, fl, out)).await;
+    }
     match c.kind() {
         TypedCompKind::Do { operation, .. } => {
             out.insert(MaskOp {
@@ -73,19 +79,21 @@ pub fn latent(c: &TypedComp, fl: &Latent, out: &mut BTreeSet<MaskOp>) {
             }
         }
         TypedCompKind::Bind(m, _, n) => {
-            latent(m, fl, out);
-            latent(n, fl, out);
+            stk.descend(|stk| latent_step(stk, m, fl, out)).await;
+            stk.descend(|stk| latent_step(stk, n, fl, out)).await;
         }
         TypedCompKind::If(_, t, e) => {
-            latent(t, fl, out);
-            latent(e, fl, out);
+            stk.descend(|stk| latent_step(stk, t, fl, out)).await;
+            stk.descend(|stk| latent_step(stk, e, fl, out)).await;
         }
         TypedCompKind::Case(_, arms) => {
             for (_, b) in arms {
-                latent(b, fl, out);
+                stk.descend(|stk| latent_step(stk, b, fl, out)).await;
             }
         }
-        TypedCompKind::App { callee, .. } => latent(callee, fl, out),
+        TypedCompKind::App { callee, .. } => {
+            stk.descend(|stk| latent_step(stk, callee, fl, out)).await;
+        }
         TypedCompKind::Handle {
             body,
             return_body,
@@ -93,14 +101,16 @@ pub fn latent(c: &TypedComp, fl: &Latent, out: &mut BTreeSet<MaskOp>) {
             ops,
             ..
         } => {
-            handle_escapes(body, return_body.as_deref(), ops, fl, out);
+            stk.descend(|stk| handle_escapes_step(stk, body, return_body.as_deref(), ops, fl, out))
+                .await;
             if let Some(cleanup) = finally_body {
-                latent(cleanup, fl, out);
+                stk.descend(|stk| latent_step(stk, cleanup, fl, out)).await;
             }
         }
         TypedCompKind::Mask(ops, body) => {
             let mut inner = BTreeSet::new();
-            latent(body, fl, &mut inner);
+            stk.descend(|stk| latent_step(stk, body, fl, &mut inner))
+                .await;
             out.extend(inner.into_iter().map(|l| {
                 if ops.contains(&l.id) {
                     assert!(
@@ -125,28 +135,31 @@ pub fn latent(c: &TypedComp, fl: &Latent, out: &mut BTreeSet<MaskOp>) {
 /// The bodies of the effect-cell thunks a value holds, through the bridges
 /// and aggregates it is built from. A lambda's body is the lambda's, so the
 /// evidence it reads is the scope's whatever its parameters are.
-fn cell_bodies(value: &TypedValue) -> Vec<&TypedComp> {
-    match value.kind() {
-        TypedValueKind::Thunk(body) => match value.ty() {
-            CoreType::Thunk(sig) if super::abi::answers_with_effect_cell(sig.result()) => {
-                match body.kind() {
-                    TypedCompKind::Lam(_, inner) => vec![inner],
-                    _ => vec![body],
+fn cell_bodies<'a>(value: &'a TypedValue, out: &mut Vec<&'a TypedComp>) {
+    let mut pending = vec![value];
+    while let Some(v) = pending.pop() {
+        match v.kind() {
+            TypedValueKind::Thunk(body) => {
+                if let CoreType::Thunk(sig) = v.ty() {
+                    if super::abi::answers_with_effect_cell(sig.result()) {
+                        out.push(match body.kind() {
+                            TypedCompKind::Lam(_, inner) => inner,
+                            _ => body,
+                        });
+                    }
                 }
             }
-            _ => Vec::new(),
-        },
-        TypedValueKind::Reinterpret(inner)
-        | TypedValueKind::LoweredRepr { value: inner, .. }
-        | TypedValueKind::NewtypeRepr { value: inner, .. } => cell_bodies(inner),
-        TypedValueKind::Ctor { fields, .. }
-        | TypedValueKind::Tuple(fields)
-        | TypedValueKind::UnboxedTuple(fields) => fields.iter().flat_map(cell_bodies).collect(),
-        TypedValueKind::UnboxedRecord(fields) => fields
-            .iter()
-            .flat_map(|(_, field)| cell_bodies(field))
-            .collect(),
-        _ => Vec::new(),
+            TypedValueKind::Reinterpret(inner)
+            | TypedValueKind::LoweredRepr { value: inner, .. }
+            | TypedValueKind::NewtypeRepr { value: inner, .. } => pending.push(inner),
+            TypedValueKind::Ctor { fields, .. }
+            | TypedValueKind::Tuple(fields)
+            | TypedValueKind::UnboxedTuple(fields) => pending.extend(fields.iter().rev()),
+            TypedValueKind::UnboxedRecord(fields) => {
+                pending.extend(fields.iter().rev().map(|(_, v)| v));
+            }
+            _ => {}
+        }
     }
 }
 
@@ -164,8 +177,20 @@ fn cell_bodies(value: &TypedValue) -> Vec<&TypedComp> {
 // looks at; the clause and return-body contributions handle_escapes adds are for
 // convention planning, not that diagnostic.
 pub fn body_escapes(body: &TypedComp, ops: &TypedHandler, fl: &Latent, out: &mut BTreeSet<MaskOp>) {
+    Stack::new()
+        .enter(|stk| body_escapes_step(stk, body, ops, fl, out))
+        .finish();
+}
+async fn body_escapes_step(
+    stk: &mut Stk,
+    body: &TypedComp,
+    ops: &TypedHandler,
+    fl: &Latent,
+    out: &mut BTreeSet<MaskOp>,
+) {
     let mut inner = BTreeSet::new();
-    latent(body, fl, &mut inner);
+    stk.descend(|stk| latent_step(stk, body, fl, &mut inner))
+        .await;
     for op in ops.arms() {
         inner.remove(&MaskOp {
             id: op.name(),
@@ -184,16 +209,18 @@ pub fn body_escapes(body: &TypedComp, ops: &TypedHandler, fl: &Latent, out: &mut
     }));
 }
 
-fn handle_escapes(
+async fn handle_escapes_step(
+    stk: &mut Stk,
     body: &TypedComp,
     return_body: Option<&TypedComp>,
     ops: &TypedHandler,
     fl: &Latent,
     out: &mut BTreeSet<MaskOp>,
 ) {
-    body_escapes(body, ops, fl, out);
+    stk.descend(|stk| body_escapes_step(stk, body, ops, fl, out))
+        .await;
     if let Some(rb) = return_body {
-        latent(rb, fl, out);
+        stk.descend(|stk| latent_step(stk, rb, fl, out)).await;
     }
     for op in ops.arms() {
         // A parameter-passing clause returns a transformer thunk the handler
@@ -206,12 +233,16 @@ fn handle_escapes(
                         TypedCompKind::Lam(_, b) => b.as_ref(),
                         _ => inner,
                     };
-                    latent(target, fl, out);
+                    stk.descend(|stk| latent_step(stk, target, fl, out)).await;
                 } else {
-                    latent(op.body(), fl, out);
+                    stk.descend(|stk| latent_step(stk, op.body(), fl, out))
+                        .await;
                 }
             }
-            _ => latent(op.body(), fl, out),
+            _ => {
+                stk.descend(|stk| latent_step(stk, op.body(), fl, out))
+                    .await;
+            }
         }
     }
 }

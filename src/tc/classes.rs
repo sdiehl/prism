@@ -1,3 +1,4 @@
+use prism_common::limits::MAX_INSTANCE_DEPTH;
 use std::collections::{BTreeMap, BTreeSet};
 
 use marginalia::Span;
@@ -17,10 +18,6 @@ use crate::types::properties::Evidence;
 use crate::types::ty::{EffRow, Kind, Type};
 use crate::types::{EQ_CLASS, ORD_CLASS, SHOW_CLASS};
 
-// Cap on recursive instance resolution: a cyclic or diverging instance set
-// reports an error instead of overflowing the stack.
-const MAX_INSTANCE_DEPTH: usize = 32;
-
 impl Tc<'_> {
     // Instantiate a constrained scheme with fresh existentials and record the
     // wanted constraints for end-of-declaration resolution.
@@ -32,27 +29,25 @@ impl Tc<'_> {
         span: Span,
         explicit: Option<&[String]>,
     ) -> Type {
-        let mut body = scheme.clone();
+        let mut body = scheme;
         let mut subs: Vec<(Sym, Type)> = Vec::new();
         let mut row_subs: Vec<(Sym, EffRow)> = Vec::new();
         loop {
             match body {
                 Type::Forall(n, b) => {
                     let e = self.push_ex();
-                    subs.push((n, Type::Exist(e)));
-                    body = *b;
+                    subs.push((*n, Type::Exist(e)));
+                    body = b;
                 }
                 Type::RowForall(n, b) => {
                     let r = self.push_ex_row();
-                    row_subs.push((n, EffRow::Exist(r)));
-                    body = *b;
+                    row_subs.push((*n, EffRow::Exist(r)));
+                    body = b;
                 }
-                other => {
-                    body = other;
-                    break;
-                }
+                _ => break,
             }
         }
+        let mut body = body.clone();
         for (n, t) in &subs {
             body = body.subst_var(*n, t);
         }
@@ -71,7 +66,7 @@ impl Tc<'_> {
             })
             .collect();
         if !items.is_empty() {
-            self.wanted.push(Wanted { id, span, items });
+            self.decl.wanted.push(Wanted { id, span, items });
         }
         body
     }
@@ -81,7 +76,7 @@ impl Tc<'_> {
         // `var`'s state existential is solved by its initializer, so the
         // receiver's head type is known. Dispatch it, constrain the key/element
         // (and value, for a write), and solve the read's result existential.
-        for op in std::mem::take(&mut self.index_ops) {
+        for op in std::mem::take(&mut self.decl.index_ops) {
             let recv = self.apply(&op.recv);
             let Some((kty, elem, writable)) = super::infer::index_container(&recv) else {
                 return Err(ErrKind::NotIndexable { ty: recv.show() }.at(op.recv_span));
@@ -101,7 +96,7 @@ impl Tc<'_> {
         // resolution below sees their final types. Arithmetic leftovers default
         // to `Int`; Eq/Ord leftovers either select a primitive lane or raise the
         // corresponding class obligation on the final non-primitive type.
-        for (id, span, t, class) in std::mem::take(&mut self.num_default) {
+        for (id, span, t, class) in std::mem::take(&mut self.decl.num_default) {
             let t = self.apply(&t);
             if let Some(class) = class {
                 match (&t, class) {
@@ -109,13 +104,13 @@ impl Tc<'_> {
                     (Type::I64 | Type::U64, _)
                     | (Type::Float, EQ_CLASS | ORD_CLASS)
                     | (Type::Bool | Type::Str, EQ_CLASS) => {
-                        self.fixed.insert(id, t);
+                        self.module.fixed.insert(id, t);
                     }
                     (Type::Exist(_), _) => {
                         self.default_numeric(&t, span)?;
                     }
                     _ => {
-                        self.wanted.push(Wanted {
+                        self.decl.wanted.push(Wanted {
                             id,
                             span,
                             items: vec![(class.into(), t, None)],
@@ -129,7 +124,7 @@ impl Tc<'_> {
                     // deferred operand that resolved to it is recorded like a
                     // fixed-width lane rather than rejected.
                     Type::I64 | Type::U64 | Type::Float => {
-                        self.fixed.insert(id, t);
+                        self.module.fixed.insert(id, t);
                     }
                     other => {
                         self.default_numeric(other, span)?;
@@ -140,12 +135,12 @@ impl Tc<'_> {
         // Unary-minus operands still ambiguous: negation admits `Float` (unlike
         // the integer operators above), records `I64`/`Float` for the elaborator,
         // rejects unsigned `U64`, and lets a leftover existential default to `Int`.
-        for (id, span, t) in std::mem::take(&mut self.neg_default) {
+        for (id, span, t) in std::mem::take(&mut self.decl.neg_default) {
             let t = self.apply(&t);
             match &t {
                 Type::Int => {}
                 Type::I64 | Type::Float => {
-                    self.fixed.insert(id, t);
+                    self.module.fixed.insert(id, t);
                 }
                 Type::U64 => return Err(Self::neg_unsigned(span)),
                 other => {
@@ -153,14 +148,14 @@ impl Tc<'_> {
                 }
             }
         }
-        let wanted = std::mem::take(&mut self.wanted);
+        let wanted = std::mem::take(&mut self.decl.wanted);
         for w in wanted {
             let mut ds = Vec::new();
             for (class, ty, explicit) in &w.items {
                 let t = self.apply(ty);
                 ds.push(self.resolve(class, &t, w.span, explicit.as_deref(), &[])?);
             }
-            match self.dicts.get(&w.id) {
+            match self.module.dicts.get(&w.id) {
                 // Kept a genuine internal invariant, not converted to a user
                 // diagnostic. A dispatch site's identity (`w.id`, a `NodeId`) is
                 // unique per syntactic site, and every obligation on it is resolved
@@ -179,7 +174,7 @@ impl Tc<'_> {
                 }
                 Some(_) => {}
                 None => {
-                    self.dicts.insert(w.id, ds);
+                    self.module.dicts.insert(w.id, ds);
                 }
             }
         }
@@ -216,16 +211,23 @@ impl Tc<'_> {
             .at(span));
         }
         let inst_name = if let Some(name) = explicit {
-            let info = self.instances.get(&Sym::from(name)).ok_or_else(|| {
-                ErrKind::UnknownInstance {
-                    name: name.to_string(),
-                }
-                .at(span)
-                .maybe_help(suggest::suggestion(
-                    name,
-                    self.instances.keys().map(|k| names::bare_name(k.as_str())),
-                ))
-            })?;
+            let info = self
+                .session
+                .instances
+                .get(&Sym::from(name))
+                .ok_or_else(|| {
+                    ErrKind::UnknownInstance {
+                        name: name.to_string(),
+                    }
+                    .at(span)
+                    .maybe_help(suggest::suggestion(
+                        name,
+                        self.session
+                            .instances
+                            .keys()
+                            .map(|k| names::bare_name(k.as_str())),
+                    ))
+                })?;
             if info.class.as_str() != class {
                 return Err(ErrKind::InstanceClassMismatch {
                     name: name.to_string(),
@@ -237,6 +239,7 @@ impl Tc<'_> {
             name.to_string()
         } else {
             let cur_constraints = self
+                .decl
                 .cur_self
                 .as_ref()
                 .map_or_default(|s| s.constraints.clone());
@@ -277,6 +280,7 @@ impl Tc<'_> {
             }
             let key = Self::head_key(class, t, span)?;
             match self
+                .session
                 .inst_keys
                 .get(&(Sym::from(class), key.clone()))
                 .map(Vec::as_slice)
@@ -287,8 +291,8 @@ impl Tc<'_> {
                     // uses the canonical designation. Coherence checking rejects
                     // 2+ undesignated instances at definition, so a missing entry
                     // here is a backstop, not a reachable user error.
-                    let Some(name) = self.canonical.get(&(Sym::from(class), key)) else {
-                        let listed = provenance_list(self.instances, many);
+                    let Some(name) = self.session.canonical.get(&(Sym::from(class), key)) else {
+                        let listed = provenance_list(self.session.instances, many);
                         return Err(ErrKind::AmbiguousInstance {
                             class: class.to_string(),
                             ty: t.show(),
@@ -307,7 +311,7 @@ impl Tc<'_> {
                 }
             }
         };
-        let info = self.instances[&Sym::from(&inst_name)].clone();
+        let info = self.session.instances[&Sym::from(&inst_name)].clone();
         let mut vars = BTreeSet::new();
         collect_type_vars(&info.head, &mut vars);
         let subs: Vec<(Sym, Type)> = vars
@@ -368,7 +372,7 @@ impl Tc<'_> {
         if depth > MAX_INSTANCE_DEPTH {
             return None;
         }
-        let info = self.classes.get(&Sym::from(from))?;
+        let info = self.session.classes.get(&Sym::from(from))?;
         for (idx, s) in info.supers.iter().enumerate() {
             if s.as_str() == want {
                 return Some(vec![(from.to_string(), idx)]);

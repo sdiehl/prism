@@ -1366,6 +1366,8 @@ What a transformer stack fixes in the type, the handler site decides per call (t
 
 ### 8.9 Effect Polymorphism {#effect-polymorphism}
 
+A named signature tail `e` is universally quantified. The body must work for every row substituted for `e`. It cannot close the row, add a required label to it or equate it with another signature variable. Each `_` introduces a fresh inferred row. Repeated uses of `_e` share one inferred row within the signature.
+
 A function can be generic over the effects of a function it is given by quantifying over a row variable in the argument's type. Below, `twice` accepts an `(Int) -> Int` function with an open row `{| e}` for whatever that function performs. The same definition is then instantiated three ways: `e` is empty for `plus_one`, `{Tick}` for `plus_tick`, and `{Say}` for `announce`. The handlers at the effectful call sites discharge those concrete labels; no handler is needed at the pure call site. This is the mechanism the prelude's `fmap` and `traverse` use to thread a per-element effect ([higher-kinded classes](#higher-kinded-classes)), so an effectful traversal needs no `Applicative` wrapper.
 
 ```prism

@@ -190,7 +190,6 @@ mod tests {
     use prism_common::sym::Sym;
 
     const DEEP_FREE_VARIABLE_DEPTH: usize = 20_000;
-    const ORDINARY_TEST_STACK: usize = 2 * 1024 * 1024;
 
     fn s(name: &str) -> Sym {
         Sym::new(name)
@@ -275,25 +274,14 @@ mod tests {
 
     #[test]
     fn free_variables_handle_deep_binds_on_an_ordinary_stack() {
-        let result = std::thread::Builder::new()
-            .name("deep-raw-free-variables".into())
-            .stack_size(ORDINARY_TEST_STACK)
-            .spawn(|| {
-                let mut body = Comp::Return(var("outside"));
-                for _ in 0..DEEP_FREE_VARIABLE_DEPTH {
-                    body = Comp::Bind(
-                        Box::new(Comp::Return(Value::Int(0))),
-                        s("shadow"),
-                        Box::new(body),
-                    );
-                }
-                assert_eq!(comp(&body), set(&["outside"]));
-                std::mem::forget(body);
-            })
-            .expect("spawning deep raw free-variable test")
-            .join();
-        if let Err(payload) = result {
-            std::panic::resume_unwind(payload);
+        let mut body = Comp::Return(var("outside"));
+        for _ in 0..DEEP_FREE_VARIABLE_DEPTH {
+            body = Comp::Bind(
+                Box::new(Comp::Return(Value::Int(0))),
+                s("shadow"),
+                Box::new(body),
+            );
         }
+        assert_eq!(comp(&body), set(&["outside"]));
     }
 }

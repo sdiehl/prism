@@ -339,7 +339,7 @@ pub fn wall_clock() : Wall = Wall(wall_now())
 -- ```prism,no_run
 -- run_clock_real(\() -> wall_unix_secs(wall_clock()))
 -- ```
-pub fn run_clock_real(action : () -> a ! {Clock | e}) : a =
+pub fn run_clock_real(action : () -> a ! {Clock, IO | e}) : a =
   let g =
     handle action() with
       now() resume k => \(t) -> k(t)(t)

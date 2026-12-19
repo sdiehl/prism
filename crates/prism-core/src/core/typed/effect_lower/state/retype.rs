@@ -72,18 +72,22 @@ impl Retyped {
     /// yields the operand, whose new witness is the authoritative one.
     #[must_use]
     pub(super) fn rebuild_through(&self, v: &TypedValue) -> TypedValue {
-        match v.kind() {
-            TypedValueKind::Reinterpret(inner) => {
-                let inner2 = self.rebuild_through(inner);
-                let target = if v.ty() == inner.ty() {
-                    inner2.ty().clone()
-                } else {
-                    v.ty().clone()
-                };
-                reinterpret_at(inner2.clone(), target).unwrap_or(inner2)
-            }
-            _ => self.try_rebuild(v).unwrap_or_else(|| v.clone()),
+        let mut wrappers = Vec::new();
+        let mut operand = v;
+        while let TypedValueKind::Reinterpret(inner) = operand.kind() {
+            wrappers.push((operand, &**inner));
+            operand = inner;
         }
+        let mut rebuilt = self.try_rebuild(operand).unwrap_or_else(|| operand.clone());
+        for (wrapper, inner) in wrappers.into_iter().rev() {
+            let target = if wrapper.ty() == inner.ty() {
+                rebuilt.ty().clone()
+            } else {
+                wrapper.ty().clone()
+            };
+            rebuilt = reinterpret_at(rebuilt.clone(), target).unwrap_or(rebuilt);
+        }
+        rebuilt
     }
 
     // Rebuild a local through source representation wrappers without erasing
@@ -92,44 +96,56 @@ impl Retyped {
     // admits its target. A newtype field is declared at the convention its
     // stored carrier is widened to, so the operand's new type is the field's.
     fn try_rebuild(&self, v: &TypedValue) -> Option<TypedValue> {
-        match v.kind() {
-            TypedValueKind::Reinterpret(inner) => {
-                reinterpret_at(self.try_rebuild(inner)?, v.ty().clone())
-            }
-            TypedValueKind::NewtypeRepr {
-                constructor,
-                instantiation,
-                value,
-            } => {
-                let value2 = self.try_rebuild(value)?;
-                Some(TypedValue::new(
-                    v.ty().clone(),
+        let mut wrappers = Vec::new();
+        let mut operand = v;
+        while let TypedValueKind::Reinterpret(inner)
+        | TypedValueKind::NewtypeRepr { value: inner, .. }
+        | TypedValueKind::LoweredRepr { value: inner, .. } = operand.kind()
+        {
+            wrappers.push(operand);
+            operand = inner;
+        }
+        let mut rebuilt = self.rebuild(operand);
+        for wrapper in wrappers.into_iter().rev() {
+            rebuilt = match wrapper.kind() {
+                TypedValueKind::NewtypeRepr {
+                    constructor,
+                    instantiation,
+                    ..
+                } => TypedValue::new(
+                    wrapper.ty().clone(),
                     TypedValueKind::NewtypeRepr {
                         constructor: *constructor,
                         instantiation: instantiation.clone(),
-                        value: Box::new(value2),
+                        value: Box::new(rebuilt),
                     },
-                ))
-            }
-            // A lowered bridge keeps its target while the proof still admits
-            // the rebuilt operand. A bridge onto an arrow whose operand grew
-            // parameters grows the same ones: the bridge changes what the
-            // closure answers with, never what it is applied to.
-            TypedValueKind::LoweredRepr { value, proof } => {
-                let value2 = self.try_rebuild(value)?;
-                let target = graft_arrow(v.ty(), innermost(value).ty(), innermost(&value2).ty());
-                proof.validates(value2.ty(), &target).then(|| {
+                ),
+                // A lowered bridge keeps its target while the proof still admits
+                // the rebuilt operand. A bridge onto an arrow whose operand grew
+                // parameters grows the same ones: the bridge changes what the
+                // closure answers with, never what it is applied to.
+                TypedValueKind::LoweredRepr { value, proof } => {
+                    let target = graft_arrow(
+                        wrapper.ty(),
+                        innermost(value).ty(),
+                        innermost(&rebuilt).ty(),
+                    );
+                    if !proof.validates(rebuilt.ty(), &target) {
+                        return None;
+                    }
                     TypedValue::new(
                         target,
                         TypedValueKind::LoweredRepr {
-                            value: Box::new(value2),
+                            value: Box::new(rebuilt),
                             proof: proof.clone(),
                         },
                     )
-                })
-            }
-            _ => Some(self.rebuild(v)),
+                }
+                // Only wrappers are stacked, and the other two are named above.
+                _ => reinterpret_at(rebuilt, wrapper.ty().clone())?,
+            };
         }
+        Some(rebuilt)
     }
 }
 
@@ -147,11 +163,11 @@ fn reinterpret_at(value: TypedValue, expected: CoreType) -> Option<TypedValue> {
 }
 
 /// The value under every lowered bridge.
-pub(super) fn innermost(v: &TypedValue) -> &TypedValue {
-    match v.kind() {
-        TypedValueKind::LoweredRepr { value, .. } => innermost(value),
-        _ => v,
+pub(super) fn innermost(mut v: &TypedValue) -> &TypedValue {
+    while let TypedValueKind::LoweredRepr { value, .. } = v.kind() {
+        v = value;
     }
+    v
 }
 
 /// `target` with the quantifiers and parameters `after` has where `before`

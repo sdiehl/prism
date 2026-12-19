@@ -480,10 +480,10 @@ pub fn qapply(queue: TypedValue, value: TypedValue, row: EffRow) -> TypedComp {
 }
 
 fn force(value: TypedValue) -> TypedComp {
-    let CoreType::Thunk(signature) = value.ty().clone() else {
+    let CoreType::Thunk(signature) = value.ty() else {
         unreachable!("ABI fixture only forces typed thunks")
     };
-    TypedComp::new(*signature, TypedCompKind::Force(value))
+    TypedComp::new((**signature).clone(), TypedCompKind::Force(value))
 }
 
 fn apply(callee: TypedComp, args: Vec<TypedValue>, result: CoreType, row: EffRow) -> TypedComp {

@@ -250,15 +250,16 @@ impl<'a> Inserter<'a> {
     }
 
     fn rc_comp(&mut self, comp: TypedComp, owned: Set, borrowed: Set) {
-        match comp.kind {
+        let (sig, kind) = comp.into_parts();
+        match kind {
             TypedCompKind::Bind(first, binder, rest) => {
-                let comp = TypedComp::new(comp.sig, TypedCompKind::Bind(first, binder, rest));
+                let comp = TypedComp::new(sig, TypedCompKind::Bind(first, binder, rest));
                 self.tasks
                     .push(Task::SpineNext(SpineState::new(comp, owned, borrowed)));
             }
             TypedCompKind::If(condition, yes, no) => {
                 self.tasks.push(Task::FinishIfYes(
-                    comp.sig,
+                    sig,
                     condition,
                     *no,
                     owned.clone(),
@@ -271,7 +272,7 @@ impl<'a> Inserter<'a> {
                     referenced_binding(&scrutinee).is_some_and(|name| borrowed.contains(&name));
                 let tracked = owned.union(&borrowed).copied().collect();
                 self.tasks.push(Task::CaseNext(CaseState {
-                    sig: comp.sig,
+                    sig,
                     scrutinee,
                     arms: arms.into(),
                     built: Vec::new(),
@@ -288,11 +289,11 @@ impl<'a> Inserter<'a> {
                     .copied()
                     .collect();
                 let undo = bind_scope(&mut self.scope, &params);
-                self.tasks.push(Task::FinishLam(comp.sig, params, undo));
+                self.tasks.push(Task::FinishLam(sig, params, undo));
                 self.tasks.push(Task::RcComp(*body, params_set, captures));
             }
             TypedCompKind::Mask(effects, body) => {
-                self.tasks.push(Task::FinishMask(comp.sig, effects));
+                self.tasks.push(Task::FinishMask(sig, effects));
                 self.tasks.push(Task::RcComp(*body, owned, borrowed));
             }
             TypedCompKind::Handle {
@@ -303,7 +304,7 @@ impl<'a> Inserter<'a> {
                 ops,
             } => {
                 let (frame, tasks) = HandlerFrame::split(
-                    comp.sig,
+                    sig,
                     *body,
                     return_binder,
                     return_body,
@@ -318,7 +319,7 @@ impl<'a> Inserter<'a> {
                 self.tasks.extend(tasks.into_iter().rev());
             }
             kind => {
-                let comp = TypedComp::new(comp.sig, kind);
+                let comp = TypedComp::new(sig, kind);
                 match rebind_borrowed_temporaries(comp, self.sigs, &mut self.fresh) {
                     Rebind::Anchored(anchored) => {
                         self.tasks.push(Task::RcComp(anchored, owned, borrowed));
@@ -490,7 +491,7 @@ impl<'a> Inserter<'a> {
     }
 
     fn thunk_comp(&mut self, comp: TypedComp) {
-        let TypedComp { sig, kind } = comp;
+        let (sig, kind) = comp.into_parts();
         match kind {
             TypedCompKind::Return(value) => self.one_value(sig, CompBuild::Return, value),
             TypedCompKind::Force(value) => self.one_value(sig, CompBuild::Force, value),
@@ -607,7 +608,7 @@ impl<'a> Inserter<'a> {
     }
 
     fn value(&mut self, value: TypedValue) {
-        let TypedValue { ty, kind } = value;
+        let (ty, kind) = value.into_parts();
         match kind {
             TypedValueKind::Thunk(body) => {
                 let captures = free_comp_vars(&body);
@@ -735,7 +736,7 @@ enum Rebind {
 }
 
 fn rebind_borrowed_temporaries(comp: TypedComp, sigs: &Sigs, fresh: &mut Fresh) -> Rebind {
-    let TypedComp { sig, kind } = comp;
+    let (sig, kind) = comp.into_parts();
     let TypedCompKind::Call {
         callee,
         instantiation,

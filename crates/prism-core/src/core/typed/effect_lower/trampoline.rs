@@ -11,6 +11,7 @@ use crate::types::Type;
 use prism_common::fixpoint::stabilize;
 use prism_common::fresh::Fresh;
 use prism_common::sym::Sym;
+use prism_common::worklist::{Descend, Stack, Stk};
 use prism_syntax::names;
 
 use super::super::{
@@ -54,25 +55,56 @@ fn is_eff_case(arms: &[(TypedPattern, TypedComp)]) -> bool {
 }
 
 fn eff_tail(comp: &TypedComp, eff: &BTreeSet<Sym>) -> bool {
-    match comp.kind() {
-        TypedCompKind::Return(TypedValue {
-            kind: TypedValueKind::Ctor { name, .. },
-            ..
-        }) => is_eff_ctor(*name),
-        TypedCompKind::Call { callee, .. } => {
-            eff.contains(callee) && eff_row(comp.sig().result()).is_some()
+    let mut tails = vec![comp];
+    while let Some(comp) = tails.pop() {
+        let answers_cell = match comp.kind() {
+            TypedCompKind::Return(TypedValue {
+                kind: TypedValueKind::Ctor { name, .. },
+                ..
+            }) => is_eff_ctor(*name),
+            TypedCompKind::Call { callee, .. } => {
+                eff.contains(callee) && eff_row(comp.sig().result()).is_some()
+            }
+            // Only a tail that answers a cell can bounce. Whole-program output
+            // answers cells everywhere; beside a threaded island, a function
+            // whose tail applies a closure at another type is not monadic.
+            TypedCompKind::App { .. } | TypedCompKind::Force(_) | TypedCompKind::Error(_) => {
+                eff_row(comp.sig().result()).is_some()
+            }
+            TypedCompKind::If(_, yes, no) => {
+                tails.extend([&**yes, &**no]);
+                true
+            }
+            TypedCompKind::Case(_, arms) => {
+                tails.extend(arms.iter().map(|(_, body)| body));
+                true
+            }
+            TypedCompKind::Bind(_, _, tail) => {
+                tails.push(tail);
+                true
+            }
+            _ => false,
+        };
+        if !answers_cell {
+            return false;
         }
-        // Only a tail that answers a cell can bounce. Whole-program output
-        // answers cells everywhere; beside a threaded island, a function
-        // whose tail applies a closure at another type is not monadic.
-        TypedCompKind::App { .. } | TypedCompKind::Force(_) | TypedCompKind::Error(_) => {
-            eff_row(comp.sig().result()).is_some()
-        }
-        TypedCompKind::If(_, yes, no) => eff_tail(yes, eff) && eff_tail(no, eff),
-        TypedCompKind::Case(_, arms) => arms.iter().all(|(_, body)| eff_tail(body, eff)),
-        TypedCompKind::Bind(_, _, tail) => eff_tail(tail, eff),
-        _ => false,
     }
+    true
+}
+
+/// Whether a value holds no value or computation of its own to rewrite.
+const fn stores_nothing(value: &TypedValue) -> bool {
+    !matches!(
+        value.kind(),
+        TypedValueKind::Thunk(_)
+            | TypedValueKind::Reinterpret(_)
+            | TypedValueKind::LoweredRepr { .. }
+            | TypedValueKind::NewtypeRepr { .. }
+            | TypedValueKind::Ctor { .. }
+            | TypedValueKind::Tuple(_)
+            | TypedValueKind::UnboxedTuple(_)
+            | TypedValueKind::UnboxedRecord(_)
+    )
 }
 
 fn eff_functions(functions: &[TypedCoreFn]) -> BTreeSet<Sym> {
@@ -102,21 +134,17 @@ fn eff_functions(functions: &[TypedCoreFn]) -> BTreeSet<Sym> {
 /// and lambdas run in a later frame that a bounce or a non-tail application
 /// already bounds, so they are edges of no frame.
 fn tail_callees(body: &TypedComp, eff: &BTreeSet<Sym>, out: &mut BTreeSet<Sym>) {
-    match body.kind() {
-        TypedCompKind::Bind(_, _, rest) => tail_callees(rest, eff, out),
-        TypedCompKind::If(_, yes, no) => {
-            tail_callees(yes, eff, out);
-            tail_callees(no, eff, out);
-        }
-        TypedCompKind::Case(_, arms) => {
-            for (_, arm) in arms {
-                tail_callees(arm, eff, out);
+    let mut tails = vec![body];
+    while let Some(tail) = tails.pop() {
+        match tail.kind() {
+            TypedCompKind::Bind(_, _, rest) => tails.push(rest),
+            TypedCompKind::If(_, yes, no) => tails.extend([&**yes, &**no]),
+            TypedCompKind::Case(_, arms) => tails.extend(arms.iter().map(|(_, arm)| arm)),
+            TypedCompKind::Call { callee, .. } if eff.contains(callee) => {
+                out.insert(*callee);
             }
+            _ => {}
         }
-        TypedCompKind::Call { callee, .. } if eff.contains(callee) => {
-            out.insert(*callee);
-        }
-        _ => {}
     }
 }
 
@@ -335,13 +363,28 @@ impl Tr<'_> {
             .is_some_and(|reachable| reachable.contains(&self.current))
     }
 
-    fn value(&mut self, value: &TypedValue) -> Option<TypedValue> {
+    async fn value(&mut self, stk: &mut Stk, value: &TypedValue) -> Option<TypedValue> {
+        if stores_nothing(value) {
+            return Some(value.clone());
+        }
+        stk.descend(|stk| self.stored_value(stk, value)).await
+    }
+
+    async fn values(&mut self, stk: &mut Stk, values: &[TypedValue]) -> Option<Vec<TypedValue>> {
+        let mut out = Vec::with_capacity(values.len());
+        for value in values {
+            out.push(self.value(stk, value).await?);
+        }
+        Some(out)
+    }
+
+    async fn stored_value(&mut self, stk: &mut Stk, value: &TypedValue) -> Option<TypedValue> {
         let ty = value.ty().clone();
         Some(match value.kind() {
             TypedValueKind::Thunk(body) => {
                 let context = eff_tail(body, self.eff);
                 let saved = std::mem::replace(&mut self.current_arity, NO_FRAME);
-                let body = self.go(body, context, true);
+                let body = stk.descend(|stk| self.go(stk, body, context, true)).await;
                 self.current_arity = saved;
                 let body = body?;
                 TypedValue::new(
@@ -351,12 +394,12 @@ impl Tr<'_> {
             }
             TypedValueKind::Reinterpret(inner) => TypedValue::new(
                 ty,
-                TypedValueKind::Reinterpret(Box::new(self.value(inner)?)),
+                TypedValueKind::Reinterpret(Box::new(self.value(stk, inner).await?)),
             ),
             TypedValueKind::LoweredRepr { value, proof } => TypedValue::new(
                 ty,
                 TypedValueKind::LoweredRepr {
-                    value: Box::new(self.value(value)?),
+                    value: Box::new(self.value(stk, value).await?),
                     proof: proof.clone(),
                 },
             ),
@@ -369,7 +412,7 @@ impl Tr<'_> {
                 TypedValueKind::NewtypeRepr {
                     constructor: *constructor,
                     instantiation: instantiation.clone(),
-                    value: Box::new(self.value(value)?),
+                    value: Box::new(self.value(stk, value).await?),
                 },
             ),
             TypedValueKind::Ctor {
@@ -383,38 +426,25 @@ impl Tr<'_> {
                     name: *name,
                     tag: *tag,
                     instantiation: instantiation.clone(),
-                    fields: fields
-                        .iter()
-                        .map(|field| self.value(field))
-                        .collect::<Option<_>>()?,
+                    fields: self.values(stk, fields).await?,
                 },
             ),
-            TypedValueKind::Tuple(fields) => TypedValue::new(
-                ty,
-                TypedValueKind::Tuple(
-                    fields
-                        .iter()
-                        .map(|field| self.value(field))
-                        .collect::<Option<_>>()?,
-                ),
-            ),
+            TypedValueKind::Tuple(fields) => {
+                TypedValue::new(ty, TypedValueKind::Tuple(self.values(stk, fields).await?))
+            }
             TypedValueKind::UnboxedTuple(fields) => TypedValue::new(
                 ty,
-                TypedValueKind::UnboxedTuple(
-                    fields
-                        .iter()
-                        .map(|field| self.value(field))
-                        .collect::<Option<_>>()?,
-                ),
+                TypedValueKind::UnboxedTuple(self.values(stk, fields).await?),
             ),
             TypedValueKind::UnboxedRecord(fields) => TypedValue::new(
                 ty,
-                TypedValueKind::UnboxedRecord(
-                    fields
-                        .iter()
-                        .map(|(name, field)| Some((*name, self.value(field)?)))
-                        .collect::<Option<_>>()?,
-                ),
+                TypedValueKind::UnboxedRecord({
+                    let mut out = Vec::with_capacity(fields.len());
+                    for (name, field) in fields {
+                        out.push((*name, self.value(stk, field).await?));
+                    }
+                    out
+                }),
             ),
             _ => value.clone(),
         })
@@ -424,11 +454,44 @@ impl Tr<'_> {
     // deliberately different from `value`, whose thunk is a new tail scope.
     // Keep the two traversals separate so the rewrite consumes fresh names in
     // the same places and order.
-    fn fallback_value(&mut self, value: &TypedValue, context: bool) -> Option<TypedValue> {
+    async fn fallback_value(
+        &mut self,
+        stk: &mut Stk,
+        value: &TypedValue,
+        context: bool,
+    ) -> Option<TypedValue> {
+        if stores_nothing(value) {
+            return Some(value.clone());
+        }
+        stk.descend(|stk| self.stored_fallback_value(stk, value, context))
+            .await
+    }
+
+    async fn fallback_values(
+        &mut self,
+        stk: &mut Stk,
+        values: &[TypedValue],
+        context: bool,
+    ) -> Option<Vec<TypedValue>> {
+        let mut out = Vec::with_capacity(values.len());
+        for value in values {
+            out.push(self.fallback_value(stk, value, context).await?);
+        }
+        Some(out)
+    }
+
+    async fn stored_fallback_value(
+        &mut self,
+        stk: &mut Stk,
+        value: &TypedValue,
+        context: bool,
+    ) -> Option<TypedValue> {
         let ty = value.ty().clone();
         Some(match value.kind() {
             TypedValueKind::Thunk(body) => {
-                let body = self.go(body, context, false)?;
+                let body = stk
+                    .descend(|stk| self.go(stk, body, context, false))
+                    .await?;
                 TypedValue::new(
                     CoreType::Thunk(Box::new(body.sig().clone())),
                     TypedValueKind::Thunk(Box::new(body)),
@@ -436,12 +499,14 @@ impl Tr<'_> {
             }
             TypedValueKind::Reinterpret(inner) => TypedValue::new(
                 ty,
-                TypedValueKind::Reinterpret(Box::new(self.fallback_value(inner, context)?)),
+                TypedValueKind::Reinterpret(Box::new(
+                    self.fallback_value(stk, inner, context).await?,
+                )),
             ),
             TypedValueKind::LoweredRepr { value, proof } => TypedValue::new(
                 ty,
                 TypedValueKind::LoweredRepr {
-                    value: Box::new(self.fallback_value(value, context)?),
+                    value: Box::new(self.fallback_value(stk, value, context).await?),
                     proof: proof.clone(),
                 },
             ),
@@ -454,7 +519,7 @@ impl Tr<'_> {
                 TypedValueKind::NewtypeRepr {
                     constructor: *constructor,
                     instantiation: instantiation.clone(),
-                    value: Box::new(self.fallback_value(value, context)?),
+                    value: Box::new(self.fallback_value(stk, value, context).await?),
                 },
             ),
             TypedValueKind::Ctor {
@@ -468,52 +533,48 @@ impl Tr<'_> {
                     name: *name,
                     tag: *tag,
                     instantiation: instantiation.clone(),
-                    fields: fields
-                        .iter()
-                        .map(|field| self.fallback_value(field, context))
-                        .collect::<Option<_>>()?,
+                    fields: self.fallback_values(stk, fields, context).await?,
                 },
             ),
             TypedValueKind::Tuple(fields) => TypedValue::new(
                 ty,
-                TypedValueKind::Tuple(
-                    fields
-                        .iter()
-                        .map(|field| self.fallback_value(field, context))
-                        .collect::<Option<_>>()?,
-                ),
+                TypedValueKind::Tuple(self.fallback_values(stk, fields, context).await?),
             ),
             TypedValueKind::UnboxedTuple(fields) => TypedValue::new(
                 ty,
-                TypedValueKind::UnboxedTuple(
-                    fields
-                        .iter()
-                        .map(|field| self.fallback_value(field, context))
-                        .collect::<Option<_>>()?,
-                ),
+                TypedValueKind::UnboxedTuple(self.fallback_values(stk, fields, context).await?),
             ),
             TypedValueKind::UnboxedRecord(fields) => TypedValue::new(
                 ty,
-                TypedValueKind::UnboxedRecord(
-                    fields
-                        .iter()
-                        .map(|(name, field)| Some((*name, self.fallback_value(field, context)?)))
-                        .collect::<Option<_>>()?,
-                ),
+                TypedValueKind::UnboxedRecord({
+                    let mut out = Vec::with_capacity(fields.len());
+                    for (name, field) in fields {
+                        out.push((*name, self.fallback_value(stk, field, context).await?));
+                    }
+                    out
+                }),
             ),
             _ => value.clone(),
         })
     }
 
-    fn go(&mut self, comp: &TypedComp, context: bool, tail: bool) -> Option<TypedComp> {
+    async fn go(
+        &mut self,
+        stk: &mut Stk,
+        comp: &TypedComp,
+        context: bool,
+        tail: bool,
+    ) -> Option<TypedComp> {
         Some(match comp.kind() {
             TypedCompKind::Return(value) => {
-                let value = self.value(value)?;
+                let value = self.value(stk, value).await?;
                 TypedComp::new(pure(value.ty().clone()), TypedCompKind::Return(value))
             }
             TypedCompKind::Bind(head, binder, rest) => {
-                let head = self.go(head, context, false)?;
-                let rest = self.go(rest, context, tail)?;
+                let head = stk
+                    .descend(|stk| self.go(stk, head, context, false))
+                    .await?;
+                let rest = stk.descend(|stk| self.go(stk, rest, context, tail)).await?;
                 TypedComp::new(
                     CompSig::new(
                         rest.sig().result().clone(),
@@ -522,13 +583,14 @@ impl Tr<'_> {
                     TypedCompKind::Bind(Box::new(head), binder.clone(), Box::new(rest)),
                 )
             }
-            TypedCompKind::Force(value) => {
-                TypedComp::new(comp.sig().clone(), TypedCompKind::Force(self.value(value)?))
-            }
+            TypedCompKind::Force(value) => TypedComp::new(
+                comp.sig().clone(),
+                TypedCompKind::Force(self.value(stk, value).await?),
+            ),
             TypedCompKind::Lam(parameters, body) => {
                 let context = eff_tail(body, self.eff);
                 let saved = std::mem::replace(&mut self.current_arity, NO_FRAME);
-                let body = self.go(body, context, true);
+                let body = stk.descend(|stk| self.go(stk, body, context, true)).await;
                 self.current_arity = saved;
                 let body = body?;
                 TypedComp::new(
@@ -544,12 +606,12 @@ impl Tr<'_> {
                 let application = TypedComp::new(
                     comp.sig().clone(),
                     TypedCompKind::App {
-                        callee: Box::new(self.go(callee, context, false)?),
+                        callee: Box::new(
+                            stk.descend(|stk| self.go(stk, callee, context, false))
+                                .await?,
+                        ),
                         instantiation: instantiation.clone(),
-                        args: args
-                            .iter()
-                            .map(|argument| self.value(argument))
-                            .collect::<Option<_>>()?,
+                        args: self.values(stk, args).await?,
                     },
                 );
                 if tail && context {
@@ -559,8 +621,8 @@ impl Tr<'_> {
                 }
             }
             TypedCompKind::If(condition, yes, no) => {
-                let yes = self.go(yes, context, tail)?;
-                let no = self.go(no, context, tail)?;
+                let yes = stk.descend(|stk| self.go(stk, yes, context, tail)).await?;
+                let no = stk.descend(|stk| self.go(stk, no, context, tail)).await?;
                 TypedComp::new(
                     CompSig::new(
                         yes.sig().result().clone(),
@@ -579,10 +641,7 @@ impl Tr<'_> {
                     TypedCompKind::Call {
                         callee: *callee,
                         instantiation: instantiation.clone(),
-                        args: args
-                            .iter()
-                            .map(|argument| self.value(argument))
-                            .collect::<Option<_>>()?,
+                        args: self.values(stk, args).await?,
                     },
                 );
                 if tail
@@ -596,10 +655,12 @@ impl Tr<'_> {
                 }
             }
             TypedCompKind::Case(scrutinee, arms) => {
-                let arms = arms
-                    .iter()
-                    .map(|(pattern, body)| Some((pattern.clone(), self.go(body, context, tail)?)))
-                    .collect::<Option<Vec<_>>>()?;
+                let mut rewritten = Vec::with_capacity(arms.len());
+                for (pattern, body) in arms {
+                    let body = stk.descend(|stk| self.go(stk, body, context, tail)).await?;
+                    rewritten.push((pattern.clone(), body));
+                }
+                let arms = rewritten;
                 let case_effects = arms.iter().fold(EffRow::Empty, |effects, (_, body)| {
                     super::union_effects(&effects, body.sig().effects())
                 });
@@ -636,33 +697,35 @@ impl Tr<'_> {
                 comp.sig().clone(),
                 TypedCompKind::Prim(
                     *operation,
-                    self.fallback_value(left, context)?,
-                    self.fallback_value(right, context)?,
+                    self.fallback_value(stk, left, context).await?,
+                    self.fallback_value(stk, right, context).await?,
                 ),
             ),
             TypedCompKind::Io(operation, args) => TypedComp::new(
                 comp.sig().clone(),
-                TypedCompKind::Io(
-                    *operation,
-                    args.iter()
-                        .map(|argument| self.fallback_value(argument, context))
-                        .collect::<Option<_>>()?,
-                ),
+                TypedCompKind::Io(*operation, self.fallback_values(stk, args, context).await?),
             ),
-            TypedCompKind::Error(value) => {
-                TypedComp::new(comp.sig().clone(), TypedCompKind::Error(self.value(value)?))
-            }
+            TypedCompKind::Error(value) => TypedComp::new(
+                comp.sig().clone(),
+                TypedCompKind::Error(self.value(stk, value).await?),
+            ),
             TypedCompKind::FloatBuiltin(operation, value) => TypedComp::new(
                 comp.sig().clone(),
-                TypedCompKind::FloatBuiltin(*operation, self.fallback_value(value, context)?),
+                TypedCompKind::FloatBuiltin(
+                    *operation,
+                    self.fallback_value(stk, value, context).await?,
+                ),
             ),
             TypedCompKind::Neg(lane, value) => TypedComp::new(
                 comp.sig().clone(),
-                TypedCompKind::Neg(*lane, self.fallback_value(value, context)?),
+                TypedCompKind::Neg(*lane, self.fallback_value(stk, value, context).await?),
             ),
             TypedCompKind::UnboxedProject(value, field) => TypedComp::new(
                 comp.sig().clone(),
-                TypedCompKind::UnboxedProject(self.fallback_value(value, context)?, *field),
+                TypedCompKind::UnboxedProject(
+                    self.fallback_value(stk, value, context).await?,
+                    *field,
+                ),
             ),
             TypedCompKind::Do { .. } | TypedCompKind::Handle { .. } | TypedCompKind::Mask(..) => {
                 return None;
@@ -676,52 +739,55 @@ impl Tr<'_> {
                 TypedCompKind::StrBuiltin {
                     op: *op,
                     instantiation: instantiation.clone(),
-                    args: args
-                        .iter()
-                        .map(|argument| self.fallback_value(argument, context))
-                        .collect::<Option<_>>()?,
+                    args: self.fallback_values(stk, args, context).await?,
                 },
             ),
             TypedCompKind::Dup(value) => TypedComp::new(
                 comp.sig().clone(),
-                TypedCompKind::Dup(self.fallback_value(value, context)?),
+                TypedCompKind::Dup(self.fallback_value(stk, value, context).await?),
             ),
             TypedCompKind::Drop(value) => TypedComp::new(
                 comp.sig().clone(),
-                TypedCompKind::Drop(self.fallback_value(value, context)?),
+                TypedCompKind::Drop(self.fallback_value(stk, value, context).await?),
             ),
             TypedCompKind::WithReuse { token, freed, body } => TypedComp::new(
                 comp.sig().clone(),
                 TypedCompKind::WithReuse {
                     token: token.clone(),
-                    freed: self.fallback_value(freed, context)?,
-                    body: Box::new(self.go(body, context, false)?),
+                    freed: self.fallback_value(stk, freed, context).await?,
+                    body: Box::new(
+                        stk.descend(|stk| self.go(stk, body, context, false))
+                            .await?,
+                    ),
                 },
             ),
             TypedCompKind::Reuse(token, value) => TypedComp::new(
                 comp.sig().clone(),
-                TypedCompKind::Reuse(token.clone(), self.fallback_value(value, context)?),
+                TypedCompKind::Reuse(
+                    token.clone(),
+                    self.fallback_value(stk, value, context).await?,
+                ),
             ),
             TypedCompKind::InitAt(cell, constructor) => TypedComp::new(
                 comp.sig().clone(),
                 TypedCompKind::InitAt(
-                    self.fallback_value(cell, context)?,
-                    self.fallback_value(constructor, context)?,
+                    self.fallback_value(stk, cell, context).await?,
+                    self.fallback_value(stk, constructor, context).await?,
                 ),
             ),
             TypedCompKind::RefNew(value) => TypedComp::new(
                 comp.sig().clone(),
-                TypedCompKind::RefNew(self.fallback_value(value, context)?),
+                TypedCompKind::RefNew(self.fallback_value(stk, value, context).await?),
             ),
             TypedCompKind::RefGet(value) => TypedComp::new(
                 comp.sig().clone(),
-                TypedCompKind::RefGet(self.fallback_value(value, context)?),
+                TypedCompKind::RefGet(self.fallback_value(stk, value, context).await?),
             ),
             TypedCompKind::RefSet(cell, value) => TypedComp::new(
                 comp.sig().clone(),
                 TypedCompKind::RefSet(
-                    self.fallback_value(cell, context)?,
-                    self.fallback_value(value, context)?,
+                    self.fallback_value(stk, cell, context).await?,
+                    self.fallback_value(stk, value, context).await?,
                 ),
             ),
         })
@@ -750,7 +816,9 @@ pub fn trampolinize(functions: &[TypedCoreFn], fresh: &mut Fresh) -> Option<Vec<
                 fresh,
                 current_arity: function.params().len(),
             };
-            let body = rewrite.go(function.body(), context, true)?;
+            let body = Stack::new()
+                .enter(|stk| rewrite.go(stk, function.body(), context, true))
+                .finish()?;
             Some(TypedCoreFn::new(
                 function.name(),
                 function.params().to_vec(),

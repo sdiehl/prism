@@ -18,7 +18,7 @@
 use super::locals::{self, ProofProgram};
 use std::collections::{BTreeMap, BTreeSet};
 
-use crate::syntax::ast::{BinOp, Expr, Pattern, Program, Total, S};
+use crate::syntax::ast::{Arm, BinOp, Expr, Pattern, Program, Total, S};
 use crate::verify::ranking::{self, RankStatus};
 use prism_common::scc::tarjan_scc;
 
@@ -271,86 +271,79 @@ impl<'a> Ctx<'a> {
     /// Walk a body for the total fragment, collecting the top-level functions it
     /// calls. Returns the first unsupported construct as a pending reason.
     fn body_ok(&self, e: &S<Expr>, callees: &mut BTreeSet<String>) -> Result<(), String> {
-        match &e.node {
-            Expr::Int(_)
-            | Expr::Bool(_)
-            | Expr::Unit
-            | Expr::Var(_)
-            | Expr::Float(_)
-            | Expr::Char(_)
-            | Expr::Str(_) => Ok(()),
-            Expr::Bin(op, l, r) => {
-                total_binop(*op)?;
-                self.body_ok(l, callees)?;
-                self.body_ok(r, callees)
-            }
-            Expr::If(c, t, e2) => {
-                self.body_ok(c, callees)?;
-                self.body_ok(t, callees)?;
-                self.body_ok(e2, callees)
-            }
-            Expr::Let(_, v, b) => {
-                self.body_ok(v, callees)?;
-                self.body_ok(b, callees)
-            }
-            Expr::Match(scrut, arms) => {
-                self.body_ok(scrut, callees)?;
-                for arm in arms {
-                    // A guard runs before its arm is selected, so it is part of the
-                    // body: an unsupported construct or an uncertified call inside a
-                    // guard is exactly as fatal to the claim as one in the arm.
-                    if let Some(guard) = &arm.guard {
-                        self.body_ok(guard, callees)?;
+        let mut root = Some(e);
+        let mut pending = Vec::new();
+        while let Some(e) = root.take().or_else(|| pending.pop()) {
+            let start = pending.len();
+            match &e.node {
+                Expr::Int(_)
+                | Expr::Bool(_)
+                | Expr::Unit
+                | Expr::Var(_)
+                | Expr::Float(_)
+                | Expr::Char(_)
+                | Expr::Str(_) => {}
+                Expr::Bin(op, l, r) => {
+                    total_binop(*op)?;
+                    pending.extend([&**l, &**r]);
+                }
+                Expr::If(c, t, e2) => pending.extend([&**c, &**t, &**e2]),
+                Expr::Let(_, v, b) => pending.extend([&**v, &**b]),
+                Expr::Match(scrut, arms) => {
+                    pending.push(scrut);
+                    for arm in arms {
+                        // A guard runs before its arm is selected, so it is part of the
+                        // body: an unsupported construct or an uncertified call inside a
+                        // guard is exactly as fatal to the claim as one in the arm.
+                        pending.extend(&arm.guard);
+                        pending.push(&arm.body);
                     }
-                    self.body_ok(&arm.body, callees)?;
                 }
-                Ok(())
+                Expr::Tuple(xs) | Expr::List(xs) | Expr::UnboxedTuple(xs) => pending.extend(xs),
+                Expr::RecordCreate(_, fs) | Expr::UnboxedRecord(fs) => {
+                    pending.extend(fs.iter().map(|(_, x)| x));
+                }
+                Expr::Neg(x)
+                | Expr::FieldAccess(x, _)
+                | Expr::UnboxedField(x, _)
+                | Expr::Inst(x, _)
+                | Expr::Ann(x, _) => pending.push(x),
+                Expr::Call(f, args) => {
+                    let Expr::Var(name) = &f.node else {
+                        return Err("performs a higher-order or indirect call".into());
+                    };
+                    if self.effect_ops.contains(name.as_str()) {
+                        return Err(format!("performs the effect operation `{name}`"));
+                    }
+                    if self.fn_index.contains_key(name.as_str()) {
+                        callees.insert(name.clone());
+                    } else if !self.ctors.contains(name.as_str()) {
+                        return Err(format!("calls `{name}`, which has no known totality"));
+                    }
+                    pending.extend(args);
+                }
+                Expr::Lam(..) => return Err("contains a lambda".into()),
+                Expr::Handle(..) => return Err("installs an effect handler".into()),
+                Expr::Mask(..) => return Err("masks an effect".into()),
+                Expr::Hole(_) => return Err("contains a typed hole".into()),
+                Expr::Index(..) | Expr::IndexSet(..) => {
+                    return Err("performs a partial index".into());
+                }
+                Expr::Pipe(..) => {
+                    return Err("uses a pipeline (unsupported in the first fragment)".into());
+                }
+                Expr::RecordUpdate(..) | Expr::RecordUpdatePath(..) => {
+                    return Err(
+                        "performs a functional update (unsupported in the first fragment)".into(),
+                    );
+                }
+                Expr::Sugar(_) | Expr::Marker(_) => {
+                    return Err("uses mutable state or unlowered sugar".into());
+                }
             }
-            Expr::Tuple(xs) | Expr::List(xs) | Expr::UnboxedTuple(xs) => {
-                for x in xs {
-                    self.body_ok(x, callees)?;
-                }
-                Ok(())
-            }
-            Expr::RecordCreate(_, fs) | Expr::UnboxedRecord(fs) => {
-                for (_, x) in fs {
-                    self.body_ok(x, callees)?;
-                }
-                Ok(())
-            }
-            Expr::Neg(x)
-            | Expr::FieldAccess(x, _)
-            | Expr::UnboxedField(x, _)
-            | Expr::Inst(x, _)
-            | Expr::Ann(x, _) => self.body_ok(x, callees),
-            Expr::Call(f, args) => {
-                let Expr::Var(name) = &f.node else {
-                    return Err("performs a higher-order or indirect call".into());
-                };
-                if self.effect_ops.contains(name.as_str()) {
-                    return Err(format!("performs the effect operation `{name}`"));
-                }
-                if self.fn_index.contains_key(name.as_str()) {
-                    callees.insert(name.clone());
-                } else if !self.ctors.contains(name.as_str()) {
-                    return Err(format!("calls `{name}`, which has no known totality"));
-                }
-                for a in args {
-                    self.body_ok(a, callees)?;
-                }
-                Ok(())
-            }
-            Expr::Lam(..) => Err("contains a lambda".into()),
-            Expr::Handle(..) => Err("installs an effect handler".into()),
-            Expr::Mask(..) => Err("masks an effect".into()),
-            Expr::Hole(_) => Err("contains a typed hole".into()),
-            Expr::Index(..) | Expr::IndexSet(..) => Err("performs a partial index".into()),
-            Expr::Pipe(..) => Err("uses a pipeline (unsupported in the first fragment)".into()),
-            Expr::RecordUpdate(..) | Expr::RecordUpdatePath(..) => {
-                Err("performs a functional update (unsupported in the first fragment)".into())
-            }
-            Expr::Sugar(_) | Expr::Marker(_) => Err("uses mutable state or unlowered sugar".into()),
+            pending[start..].reverse();
         }
+        Ok(())
     }
 }
 
@@ -358,12 +351,13 @@ impl<'a> Ctx<'a> {
 /// and effect ops are not functions and are skipped). Used to build the call
 /// graph; eligibility is a separate, stricter walk.
 fn collect_fn_calls(e: &S<Expr>, fns: &BTreeMap<&str, usize>, out: &mut BTreeSet<String>) {
-    if let Expr::Var(name) = &e.node {
-        if fns.contains_key(name.as_str()) {
-            out.insert(name.clone());
+    for e in Expr::walk(e) {
+        if let Expr::Var(name) = &e.node {
+            if fns.contains_key(name.as_str()) {
+                out.insert(name.clone());
+            }
         }
     }
-    e.node.each_child(&mut |c| collect_fn_calls(c, fns, out));
 }
 
 /// The arithmetic/logic operators that always terminate without a fault. Division
@@ -402,110 +396,117 @@ fn check_descent(
     ok: &mut bool,
     saw_recursive: &mut bool,
 ) {
-    match &e.node {
-        Expr::Call(f, args) => {
-            if let Expr::Var(callee) = &f.node {
-                if callee == name {
-                    *saw_recursive = true;
-                    match args.get(p).map(|a| &a.node) {
-                        Some(Expr::Var(arg)) if subterms.contains(arg) => {}
-                        _ => *ok = false,
-                    }
-                }
-            }
-            for a in args {
-                check_descent(a, name, p, param, subterms, ok, saw_recursive);
-            }
-            check_descent(f, name, p, param, subterms, ok, saw_recursive);
-        }
-        Expr::Match(scrut, arms) => {
-            check_descent(scrut, name, p, param, subterms, ok, saw_recursive);
-            // Matching the parameter (or a known subterm of it) binds the matched
-            // constructor's fields as strict subterms within each arm.
-            let on_param =
-                matches!(&scrut.node, Expr::Var(v) if v == param || subterms.contains(v));
-            for arm in arms {
+    // The strict-subterm facts of every match arm the walk is inside, innermost
+    // last; outside any arm the caller's facts apply.
+    let mut scopes: Vec<BTreeSet<String>> = Vec::new();
+    let mut pending = vec![Descent::Expr(e)];
+    while let Some(task) = pending.pop() {
+        let subterms = scopes.last().unwrap_or(subterms);
+        let e = match task {
+            Descent::Expr(e) => e,
+            Descent::Arm(arm, on_param) => {
                 let mut inner = subterms.clone();
                 if on_param {
                     add_pattern_subterms(&arm.pat, &mut inner);
                 }
+                scopes.push(inner);
                 // The guard is evaluated in the arm's pattern scope, so it descends
                 // under the same strict-subterm facts as the arm body. It is part of
                 // the same analysis: a recursive call in a guard that consumes a
                 // subterm is fine, one that does not breaks the claim, exactly as in
                 // the body. Skipping it would certify a function that loops in a guard.
-                if let Some(guard) = &arm.guard {
-                    check_descent(guard, name, p, param, &inner, ok, saw_recursive);
-                }
-                check_descent(&arm.body, name, p, param, &inner, ok, saw_recursive);
+                pending.push(Descent::Leave);
+                pending.push(Descent::Expr(&arm.body));
+                pending.extend(arm.guard.as_ref().map(Descent::Expr));
+                continue;
             }
+            Descent::Leave => {
+                scopes.pop();
+                continue;
+            }
+        };
+        match &e.node {
+            Expr::Call(f, args) => {
+                if let Expr::Var(callee) = &f.node {
+                    if callee == name {
+                        *saw_recursive = true;
+                        match args.get(p).map(|a| &a.node) {
+                            Some(Expr::Var(arg)) if subterms.contains(arg) => {}
+                            _ => *ok = false,
+                        }
+                    }
+                }
+                pending.push(Descent::Expr(f));
+                pending.extend(args.iter().map(Descent::Expr));
+            }
+            Expr::Match(scrut, arms) => {
+                // Matching the parameter (or a known subterm of it) binds the matched
+                // constructor's fields as strict subterms within each arm.
+                let on_param =
+                    matches!(&scrut.node, Expr::Var(v) if v == param || subterms.contains(v));
+                pending.extend(arms.iter().map(|arm| Descent::Arm(arm, on_param)));
+                pending.push(Descent::Expr(scrut));
+            }
+            other => other.each_child(&mut |c| pending.push(Descent::Expr(c))),
         }
-        _ => e
-            .node
-            .each_child(&mut |c| check_descent(c, name, p, param, subterms, ok, saw_recursive)),
     }
+}
+
+// One step of the descent walk. The walk only ever clears `ok` and sets
+// `saw_recursive`, so the order siblings are visited in is not observable.
+enum Descent<'a> {
+    Expr(&'a S<Expr>),
+    Arm(&'a Arm, bool),
+    Leave,
 }
 
 /// Add the binders introduced *inside* a constructor/tuple/record pattern as
 /// strict subterms. A bare `Var` pattern binds the whole scrutinee, not a strict
 /// subterm, so it is deliberately not added.
 fn add_pattern_subterms(pat: &S<Pattern>, out: &mut BTreeSet<String>) {
-    match &pat.node {
-        Pattern::Ctor(_, fields) | Pattern::Tuple(fields) => {
-            for f in fields {
-                add_binders(f, out);
+    // A name is a strict subterm of the scrutinee only if it is one under
+    // every alternative: `Cons(x, xs) | y` binds `xs` under a constructor in
+    // one alternative and not at all in the other, so trusting it would
+    // certify a non-descending recursion. Intersecting keeps that sound, and
+    // nested alternations intersect as one flat list of alternatives.
+    let mut common: Option<BTreeSet<String>> = None;
+    let mut root = Some(pat);
+    let mut pending = Vec::new();
+    while let Some(pat) = root.take().or_else(|| pending.pop()) {
+        let mut here = BTreeSet::new();
+        match &pat.node {
+            Pattern::Ctor(_, fields) | Pattern::Tuple(fields) => {
+                for f in fields {
+                    add_binders(f, &mut here);
+                }
             }
-        }
-        Pattern::Record(_, fields, _) => {
-            for (_, f) in fields {
-                add_binders(f, out);
+            Pattern::Record(_, fields, _) => {
+                for (_, f) in fields {
+                    add_binders(f, &mut here);
+                }
             }
-        }
-        // A name is a strict subterm of the scrutinee only if it is one under
-        // every alternative: `Cons(x, xs) | y` binds `xs` under a constructor in
-        // one alternative and not at all in the other, so trusting it would
-        // certify a non-descending recursion. Intersecting keeps that sound.
-        Pattern::Or(alts) => {
-            let mut common: Option<BTreeSet<String>> = None;
-            for alt in alts {
-                let mut here = BTreeSet::new();
-                add_pattern_subterms(alt, &mut here);
-                common = Some(match common {
-                    None => here,
-                    Some(prev) => prev.intersection(&here).cloned().collect(),
-                });
+            Pattern::Or(alts) if !alts.is_empty() => {
+                pending.extend(alts);
+                continue;
             }
-            out.extend(common.unwrap_or_default());
+            _ => {}
         }
-        _ => {}
+        common = Some(match common {
+            None => here,
+            Some(prev) => prev.intersection(&here).cloned().collect(),
+        });
     }
+    out.extend(common.unwrap_or_default());
 }
 
 /// Every `Var` binder anywhere within `pat` (already known to sit under a
-/// constructor), so nested destructuring still yields strict subterms.
+/// constructor), so nested destructuring still yields strict subterms. Under a
+/// constructor every alternative's binders are strict subterms too.
 fn add_binders(pat: &S<Pattern>, out: &mut BTreeSet<String>) {
-    match &pat.node {
-        Pattern::Var(v) => {
+    for pat in Pattern::walk(pat) {
+        if let Pattern::Var(v) = &pat.node {
             out.insert(v.clone());
         }
-        Pattern::Ctor(_, fields) | Pattern::Tuple(fields) => {
-            for f in fields {
-                add_binders(f, out);
-            }
-        }
-        Pattern::Record(_, fields, _) => {
-            for (_, f) in fields {
-                add_binders(f, out);
-            }
-        }
-        // Already under a constructor, so every alternative's binders are strict
-        // subterms; the alternatives bind the same names, so the first suffices.
-        Pattern::Or(alts) => {
-            for alt in alts {
-                add_binders(alt, out);
-            }
-        }
-        _ => {}
     }
 }
 

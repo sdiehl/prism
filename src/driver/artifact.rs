@@ -6,6 +6,7 @@ use std::process::Command;
 // uses the same feature gate. A non-native host build has no native backend.
 use crate::core::opt::{CorePass, OptLevel, OptimizationPlan, PassPipeline, PassSet};
 use crate::core::HASH_SCHEME;
+use crate::flags::EffectRoute;
 #[cfg(feature = "native")]
 use prism_native::rt::{cc, cc_flags, cc_overridden};
 
@@ -87,6 +88,8 @@ pub struct ArtifactIdentity {
     pub direct_object: bool,
     pub scheduler: &'static str,
     pub erasures: bool,
+    pub pass_fuel: Option<usize>,
+    pub effect_route: EffectRoute,
     pub thread_nontail: bool,
     pub fuse: bool,
     pub borrow_infer: bool,
@@ -118,6 +121,8 @@ pub enum ArtifactField {
     DirectObject,
     Scheduler,
     Erasures,
+    PassFuel,
+    EffectRoute,
     ThreadNontail,
     Fuse,
     BorrowInfer,
@@ -146,6 +151,8 @@ impl ArtifactField {
             Self::DirectObject => "direct-object",
             Self::Scheduler => "scheduler",
             Self::Erasures => "erasures",
+            Self::PassFuel => "pass-fuel",
+            Self::EffectRoute => "effect-route",
             Self::ThreadNontail => "thread-nontail",
             Self::Fuse => "fuse",
             Self::BorrowInfer => "borrow-infer",
@@ -207,6 +214,8 @@ impl ArtifactIdentity {
             direct_object: cfg.direct_object(),
             scheduler: cfg.scheduler().label(),
             erasures: cfg.flags().erasures,
+            pass_fuel: cfg.flags().pass_fuel.0,
+            effect_route: cfg.flags().effect_route,
             thread_nontail: cfg.flags().thread_nontail,
             fuse: cfg.flags().fuse,
             borrow_infer: cfg.flags().borrow_infer,
@@ -292,6 +301,16 @@ impl ArtifactIdentity {
             rows.push(ArtifactRow::new(ArtifactField::DirectObject, "true"));
         }
         rows.extend([ArtifactRow::new(ArtifactField::Scheduler, self.scheduler)]);
+        if let Some(limit) = self.pass_fuel {
+            rows.push(ArtifactRow::new(ArtifactField::PassFuel, limit.to_string()));
+        }
+        match self.effect_route {
+            EffectRoute::Auto => {}
+            EffectRoute::Cells => rows.push(ArtifactRow::new(ArtifactField::EffectRoute, "cells")),
+            EffectRoute::Selective => {
+                rows.push(ArtifactRow::new(ArtifactField::EffectRoute, "selective"));
+            }
+        }
         if !self.thread_nontail {
             rows.push(ArtifactRow::new(ArtifactField::ThreadNontail, "false"));
         }

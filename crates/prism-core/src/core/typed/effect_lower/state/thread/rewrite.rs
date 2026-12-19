@@ -11,12 +11,13 @@ use super::super::retype::{graft_arrow, innermost};
 use super::super::{carried_ops, op_list, threaded_thunk_type, Channel};
 use super::{
     accumulator_type, body_folds, carrier_ops, clause_type, core_subtype, evidence_depth, flow,
-    instantiate_constructor, instantiate_fn, label_instantiation, mem, names, on_core_stack,
-    residual_row, tail_kind, thunk_row, union_rows, unit_value, value_clause_type, widen_argument,
-    widen_buried, widen_stored, BTreeMap, BTreeSet, CompSig, CoreFnSig, CoreInstantiation,
-    CoreQuantifier, CoreType, EffRow, FoldAKind, Loc, Sig, Sym, Threader, Type, TypedBinder,
-    TypedComp, TypedCompKind, TypedPattern, TypedValue, TypedValueKind, STATE_ACC,
+    instantiate_constructor, instantiate_fn, label_instantiation, mem, names, residual_row,
+    tail_kind, thunk_row, union_rows, unit_value, value_clause_type, widen_argument, widen_buried,
+    widen_stored, BTreeMap, BTreeSet, CompSig, CoreFnSig, CoreInstantiation, CoreQuantifier,
+    CoreType, EffRow, FoldAKind, Loc, Sig, Sym, Threader, Type, TypedBinder, TypedComp,
+    TypedCompKind, TypedPattern, TypedValue, TypedValueKind, STATE_ACC,
 };
+use prism_common::worklist::{self, Descend, Stack, Stk};
 
 impl Threader<'_> {
     /// Rewrite a value. An escaping producer thunk (a lambda whose body is latent
@@ -124,8 +125,9 @@ impl Threader<'_> {
     /// runs at the row those calls' parameters expect, exactly as it would
     /// were it written in argument position; one the tail reads any other
     /// way, or hands to receivers that disagree, is rewritten without one.
-    pub(in super::super) fn rewrite_head(
+    pub(super) async fn rewrite_head_step(
         &mut self,
+        stk: &mut Stk,
         m: &TypedComp,
         x: &TypedBinder,
         n: &TypedComp,
@@ -133,7 +135,7 @@ impl Threader<'_> {
         evs: &BTreeMap<Sym, Sym>,
     ) -> Option<TypedComp> {
         let TypedCompKind::Return(v) = m.kind() else {
-            return self.rewrite(m, loc, evs);
+            return stk.descend(|stk| self.rewrite_step(stk, m, loc, evs)).await;
         };
         let lambda = matches!(&peel(innermost(v)).kind, TypedValueKind::Thunk(c) if matches!(c.kind(), TypedCompKind::Lam(..)));
         let expected = lambda.then(|| self.receiver_row(x, n)).flatten();
@@ -147,7 +149,18 @@ impl Threader<'_> {
             .as_ref()
             .map_or_default(|receiver| receiver.carried.clone());
         let returning = mem::replace(&mut self.returning, stored);
-        let v2 = self.rewrite_value_forced(v, loc, evs, expected.as_ref().map(|r| &r.row), &forced);
+        let v2 = stk
+            .descend(|stk| {
+                self.rewrite_value_forced_step(
+                    stk,
+                    v,
+                    loc,
+                    evs,
+                    expected.as_ref().map(|r| &r.row),
+                    &forced,
+                )
+            })
+            .await;
         self.returning = returning;
         let v2 = v2?;
         Some(TypedComp::new(
@@ -224,6 +237,17 @@ impl Threader<'_> {
     /// for a direct call argument, the widened row for a carrier stored in
     /// data, `None` for any other read.
     fn receivers(&self, binder: &TypedBinder, c: &TypedComp, out: &mut Vec<Option<Receiver>>) {
+        Stack::new()
+            .enter(|stk| self.receivers_step(stk, binder, c, out))
+            .finish();
+    }
+    async fn receivers_step(
+        &self,
+        stk: &mut Stk,
+        binder: &TypedBinder,
+        c: &TypedComp,
+        out: &mut Vec<Option<Receiver>>,
+    ) {
         let name = binder.name();
         let reads = |v: &TypedValue| free_value_vars(v).contains(&name);
         let arguments = |args: &[TypedValue],
@@ -268,23 +292,28 @@ impl Threader<'_> {
                     if self.wrapped(v).is_none()
                         && matches!(&peel(v).kind, TypedValueKind::Var { name: read, .. } if *read == name));
                 if alias {
-                    self.receivers(x, n, out);
+                    stk.descend(|stk| self.receivers_step(stk, x, n, out)).await;
                 } else {
-                    self.receivers(binder, m, out);
+                    stk.descend(|stk| self.receivers_step(stk, binder, m, out))
+                        .await;
                 }
                 if x.name() != name {
-                    self.receivers(binder, n, out);
+                    stk.descend(|stk| self.receivers_step(stk, binder, n, out))
+                        .await;
                 }
             }
             TypedCompKind::If(v, t, e) => {
                 out.extend(reads(v).then_some(None));
-                self.receivers(binder, t, out);
-                self.receivers(binder, e, out);
+                stk.descend(|stk| self.receivers_step(stk, binder, t, out))
+                    .await;
+                stk.descend(|stk| self.receivers_step(stk, binder, e, out))
+                    .await;
             }
             TypedCompKind::Case(v, arms) => {
                 out.extend(reads(v).then_some(None));
                 for (_, b) in arms {
-                    self.receivers(binder, b, out);
+                    stk.descend(|stk| self.receivers_step(stk, binder, b, out))
+                        .await;
                 }
             }
             TypedCompKind::Call {
@@ -318,7 +347,7 @@ impl Threader<'_> {
                     };
                     let v = self.retyped.rebuild_through(v);
                     let CoreType::Thunk(sig) =
-                        stripped_type(v.ty(), self.plan, self.env, Some(&self.row))
+                        &stripped_type(v.ty(), self.plan, self.env, Some(&self.row))
                     else {
                         return None;
                     };
@@ -339,13 +368,15 @@ impl Threader<'_> {
             TypedCompKind::Return(v) if reads(v) => match &peel(v).kind {
                 TypedValueKind::Thunk(c) => match c.kind() {
                     TypedCompKind::Lam(ps, b) if ps.iter().all(|p| p.name() != name) => {
-                        self.receivers(binder, b, out);
+                        stk.descend(|stk| self.receivers_step(stk, binder, b, out))
+                            .await;
                     }
                     _ => out.push(None),
                 },
                 _ if is_data(v) || self.wrapped(v).is_some() => {
-                    let declared = self
-                        .stored_position(v, name)
+                    let declared = stk
+                        .descend(|stk| self.stored_position_step(stk, v, name))
+                        .await
                         .unwrap_or_else(|| binder.ty().clone());
                     let carried = carrier_ops(&declared, self.plan, self.env);
                     out.push(
@@ -389,13 +420,19 @@ impl Threader<'_> {
     /// read back at one type however their builders were spelled, and only the
     /// scheme says which. A tuple declares nothing beyond its components, so
     /// there the value's own type is already the answer.
-    fn stored_position(&self, v: &TypedValue, name: Sym) -> Option<CoreType> {
+    async fn stored_position_step(
+        &self,
+        stk: &mut Stk,
+        v: &TypedValue,
+        name: Sym,
+    ) -> Option<CoreType> {
         if let Some((ctor, instantiation, inner)) = self.wrapped(v) {
             let holds = matches!(&peel(inner).kind, TypedValueKind::Var { name: read, .. } if *read == name);
             return if holds {
                 self.field_types(ctor, instantiation)?.pop().flatten()
             } else {
-                self.stored_position(inner, name)
+                stk.descend(|stk| self.stored_position_step(stk, inner, name))
+                    .await
             };
         }
         let TypedValueKind::Ctor {
@@ -408,12 +445,12 @@ impl Threader<'_> {
             return None;
         };
         let holds = |f: &TypedValue| matches!(&peel(f).kind, TypedValueKind::Var { name: read, .. } if *read == name);
-        match fields.iter().position(holds) {
-            Some(index) => self.field_types(*ctor, instantiation)?.remove(index),
-            None => fields
-                .iter()
-                .find(|f| free_value_vars(f).contains(&name))
-                .and_then(|f| self.stored_position(f, name)),
+        if let Some(index) = fields.iter().position(holds) {
+            self.field_types(*ctor, instantiation)?.remove(index)
+        } else {
+            let f = fields.iter().find(|f| free_value_vars(f).contains(&name))?;
+            stk.descend(|stk| self.stored_position_step(stk, f, name))
+                .await
         }
     }
 
@@ -488,13 +525,25 @@ impl Threader<'_> {
         Some(function.body().effects().clone())
     }
 
+    #[cfg(test)]
     pub(in super::super) fn rewrite_value(
         &mut self,
         v: &TypedValue,
         loc: &Loc,
         evs: &BTreeMap<Sym, Sym>,
     ) -> Option<TypedValue> {
-        self.rewrite_value_to(v, loc, evs, None)
+        Stack::new()
+            .enter(|stk| self.rewrite_value_step(stk, v, loc, evs))
+            .finish()
+    }
+    pub(super) async fn rewrite_value_step(
+        &mut self,
+        stk: &mut Stk,
+        v: &TypedValue,
+        loc: &Loc,
+        evs: &BTreeMap<Sym, Sym>,
+    ) -> Option<TypedValue> {
+        self.rewrite_value_to_step(stk, v, loc, evs, None).await
     }
 
     /// Rewrite a call's arguments against the callee's widened parameters.
@@ -505,8 +554,9 @@ impl Threader<'_> {
     /// receiver whose row is a bare variable names none and keeps the generic
     /// clause. Neither side is wrong on its own, so the disagreement is a
     /// decline of this program rather than Core the verifier will reject.
-    pub(in super::super) fn call_args(
+    pub(super) async fn call_args_step(
         &mut self,
+        stk: &mut Stk,
         args: &[TypedValue],
         applied: Option<&CoreFnSig>,
         callee: Option<Sym>,
@@ -517,8 +567,18 @@ impl Threader<'_> {
         for (i, a) in args.iter().enumerate() {
             let want = applied.and_then(|applied| applied.params().get(i)).cloned();
             let forced = callee.map_or_else(BTreeSet::new, |callee| self.param_carried(callee, i));
-            let a =
-                self.rewrite_value_forced(a, loc, evs, want.as_ref().and_then(thunk_row), &forced)?;
+            let a = stk
+                .descend(|stk| {
+                    self.rewrite_value_forced_step(
+                        stk,
+                        a,
+                        loc,
+                        evs,
+                        want.as_ref().and_then(thunk_row),
+                        &forced,
+                    )
+                })
+                .await?;
             let cells = callee.is_some_and(|callee| {
                 self.cells
                     .get(&callee)
@@ -563,14 +623,17 @@ impl Threader<'_> {
     /// [`rewrite_value`](Self::rewrite_value) with the row a receiver expects
     /// of an escaping thunk in view: the receiving parameter's, when the value
     /// is an argument of a call whose callee's signature is known.
-    pub(in super::super) fn rewrite_value_to(
+    pub(super) async fn rewrite_value_to_step(
         &mut self,
+        stk: &mut Stk,
         v: &TypedValue,
         loc: &Loc,
         evs: &BTreeMap<Sym, Sym>,
         expected: Option<&EffRow>,
     ) -> Option<TypedValue> {
-        self.rewrite_value_forced(v, loc, evs, expected, &BTreeSet::new())
+        let empty = BTreeSet::new();
+        stk.descend(|stk| self.rewrite_value_forced_step(stk, v, loc, evs, expected, &empty))
+            .await
     }
 
     /// [`rewrite_value_to`](Self::rewrite_value_to) with the carried operations
@@ -581,8 +644,10 @@ impl Threader<'_> {
     /// convention. That includes a lambda performing nothing at all: it still
     /// takes the evidence parameter its position declares, and simply never
     /// uses it.
-    fn rewrite_value_forced(
+    #[allow(clippy::too_many_lines)] // Keep all alternatives of the typed rewrite together.
+    async fn rewrite_value_forced_step(
         &mut self,
+        stk: &mut Stk,
         v: &TypedValue,
         loc: &Loc,
         evs: &BTreeMap<Sym, Sym>,
@@ -593,7 +658,11 @@ impl Threader<'_> {
         // bridged again onto the target its new arrow spells: the bridge
         // changes what the closure answers with, never what it is applied to.
         if let TypedValueKind::LoweredRepr { value, proof } = &v.kind {
-            let value2 = self.rewrite_value_forced(value, loc, evs, expected, forced)?;
+            let value2 = stk
+                .descend(|stk| {
+                    self.rewrite_value_forced_step(stk, value, loc, evs, expected, forced)
+                })
+                .await?;
             let target = graft_arrow(v.ty(), innermost(value).ty(), innermost(&value2).ty());
             // Threading may already have given the value the type the bridge
             // reached for, a cell's row widened by the ambient: nothing is
@@ -671,7 +740,7 @@ impl Threader<'_> {
                     // inside performs what it performs whether or not this
                     // scope holds the evidence, and names its own parameter
                     // by the operation's id.
-                    let threaded = (|| match self.plan.channel(&carried)? {
+                    let threaded = async { match self.plan.channel(&carried)? {
                         // A reified operation crosses no thunk parameter: the
                         // cell its performer answers with is what carries it.
                         Channel::Reified => None,
@@ -743,7 +812,9 @@ impl Threader<'_> {
                             quantifiers.extend(threading.done.map(CoreQuantifier::Type));
                             let saved_row = mem::replace(&mut self.row, row.clone());
                             let saved_step = mem::replace(&mut self.step, threading.step);
-                            let threaded = self.thread_st(b, &evs2, &loc2, &st);
+                            let threaded = stk
+                                .descend(|stk| self.thread_st_step(stk, b, &evs2, &loc2, &st))
+                                .await;
                             self.row = saved_row;
                             self.step = saved_step;
                             quantifiers.extend(fresh.map(CoreQuantifier::Row));
@@ -835,12 +906,16 @@ impl Threader<'_> {
                             quantifiers.extend(fresh.map(CoreQuantifier::Row));
                             let saved_row = mem::replace(&mut self.row, row.clone());
                             let saved_abort = mem::replace(&mut self.abort, abort.clone());
-                            let threaded = self.thread_val(b, &evs2, &loc2, abort.is_some());
+                            let threaded = stk
+                                .descend(|stk| {
+                                    self.thread_val_step(stk, b, &evs2, &loc2, abort.is_some())
+                                })
+                                .await;
                             self.row = saved_row;
                             self.abort = saved_abort;
                             Some((threaded?, Some(row)))
                         }
-                    })();
+                    } }.await;
                     for (name, old) in saved_params {
                         self.retyped.restore(name, old);
                     }
@@ -879,7 +954,7 @@ impl Threader<'_> {
                         .any(|p| thunk_row(p.ty()).is_some())
                         .then_some(&self.row);
                     let CoreType::Thunk(stripped) =
-                        stripped_type(&declared, self.plan, self.env, ambient)
+                        &stripped_type(&declared, self.plan, self.env, ambient)
                     else {
                         return self.bail("a lambda whose stripped type is not a thunk");
                     };
@@ -910,7 +985,9 @@ impl Threader<'_> {
                     // the signature above declares, scoped to this lambda.
                     let mut params = ps.clone();
                     let saved = self.bind_lambda_params(&mut params, &types);
-                    let body = self.rewrite(b, &inner, evs);
+                    let body = stk
+                        .descend(|stk| self.rewrite_step(stk, b, &inner, evs))
+                        .await;
                     for (name, previous) in saved {
                         self.retyped.restore(name, previous);
                     }
@@ -942,11 +1019,13 @@ impl Threader<'_> {
                     return self.bail("a thunk that is not a lambda and whose body folds")
                 }
                 _ => {
-                    let body = self.rewrite(c, loc, evs)?;
+                    let body = stk
+                        .descend(|stk| self.rewrite_step(stk, c, loc, evs))
+                        .await?;
                     TypedValue::new(v.ty().clone(), TypedValueKind::Thunk(Box::new(body)))
                 }
             },
-            _ => self.rewrite_data(v, loc, evs)?,
+            _ => self.rewrite_data_step(stk, v, loc, evs).await?,
         })
     }
 
@@ -955,18 +1034,13 @@ impl Threader<'_> {
     /// Descent stops at anything but a product: a carrier reaches a force site
     /// only by being taken apart again, and every shape that can hold one and
     /// be taken apart is here.
-    fn rewrite_data(
+    async fn rewrite_data_step(
         &mut self,
+        stk: &mut Stk,
         v: &TypedValue,
         loc: &Loc,
         evs: &BTreeMap<Sym, Sym>,
     ) -> Option<TypedValue> {
-        let stored = |this: &mut Self, fields: &[TypedValue]| {
-            fields
-                .iter()
-                .map(|f| this.rewrite_stored(f, loc, evs, None))
-                .collect::<Option<Vec<_>>>()
-        };
         let kind = match &v.kind {
             TypedValueKind::Ctor {
                 name,
@@ -976,14 +1050,11 @@ impl Threader<'_> {
             } => {
                 let declared = self.field_types(*name, instantiation).unwrap_or_default();
                 let widened = self.widened_instantiation(instantiation)?;
-                let fields = fields
-                    .iter()
-                    .enumerate()
-                    .map(|(i, f)| {
-                        let at = declared.get(i).and_then(Option::as_ref);
-                        self.rewrite_stored(f, loc, evs, at)
-                    })
-                    .collect::<Option<Vec<_>>>()?;
+                let fields = worklist::collect_some(fields.iter().enumerate(), async |(i, f)| {
+                    let at = declared.get(i).and_then(Option::as_ref);
+                    self.rewrite_stored_step(stk, f, loc, evs, at).await
+                })
+                .await?;
                 TypedValueKind::Ctor {
                     name: *name,
                     tag: *tag,
@@ -991,21 +1062,38 @@ impl Threader<'_> {
                     fields,
                 }
             }
-            TypedValueKind::Tuple(fields) => TypedValueKind::Tuple(stored(self, fields)?),
-            TypedValueKind::UnboxedTuple(fields) => {
-                TypedValueKind::UnboxedTuple(stored(self, fields)?)
-            }
+            TypedValueKind::Tuple(fields) => TypedValueKind::Tuple(
+                worklist::collect_some(fields, async |f| {
+                    stk.descend(|stk| self.rewrite_stored_step(stk, f, loc, evs, None))
+                        .await
+                })
+                .await?,
+            ),
+            TypedValueKind::UnboxedTuple(fields) => TypedValueKind::UnboxedTuple(
+                worklist::collect_some(fields, async |f| {
+                    stk.descend(|stk| self.rewrite_stored_step(stk, f, loc, evs, None))
+                        .await
+                })
+                .await?,
+            ),
             TypedValueKind::UnboxedRecord(fields) => TypedValueKind::UnboxedRecord(
-                fields
-                    .iter()
-                    .map(|(name, f)| Some((*name, self.rewrite_stored(f, loc, evs, None)?)))
-                    .collect::<Option<Vec<_>>>()?,
+                worklist::collect_some(fields.iter(), async |(name, f)| {
+                    Some((
+                        *name,
+                        self.rewrite_stored_step(stk, f, loc, evs, None).await?,
+                    ))
+                })
+                .await?,
             ),
             TypedValueKind::NewtypeRepr {
                 constructor,
                 instantiation,
                 value,
-            } => return self.rewrite_newtype(v, *constructor, instantiation, value, loc, evs),
+            } => {
+                return self
+                    .rewrite_newtype_step(stk, v, *constructor, instantiation, value, loc, evs)
+                    .await
+            }
             _ => return Some(self.retyped.rebuild_through(v)),
         };
         match widen_stored(v.ty(), self.plan, self.ids, self.env) {
@@ -1023,8 +1111,10 @@ impl Threader<'_> {
     /// the outer type of the coercion now spells; the operand is data and
     /// stands as its binder was retyped. A field that cannot be widened leaves
     /// the coercion as it was.
-    fn rewrite_newtype(
+    #[allow(clippy::too_many_arguments)] // The stack is an explicit continuation parameter.
+    async fn rewrite_newtype_step(
         &mut self,
+        stk: &mut Stk,
         v: &TypedValue,
         constructor: Sym,
         instantiation: &[CoreInstantiation],
@@ -1041,7 +1131,9 @@ impl Threader<'_> {
         let wrapping = self.wrapped(v).is_some();
         let widened = self.widened_instantiation(instantiation)?;
         let (value2, ty) = if wrapping {
-            let value2 = self.rewrite_stored(value, loc, evs, Some(&field))?;
+            let value2 = self
+                .rewrite_stored_step(stk, value, loc, evs, Some(&field))
+                .await?;
             // A newtype requires the exact declared field type. A reified
             // closure has already discharged its labels at the store site.
             let value2 = if *value2.ty() != field
@@ -1080,8 +1172,9 @@ impl Threader<'_> {
     /// convention and the value must be built to meet it. A carrier that is not
     /// a lambda has no body to thread, and declines rather than storing a value
     /// the force site would hand evidence it never took.
-    fn rewrite_stored(
+    async fn rewrite_stored_step(
         &mut self,
+        stk: &mut Stk,
         v: &TypedValue,
         loc: &Loc,
         evs: &BTreeMap<Sym, Sym>,
@@ -1095,7 +1188,9 @@ impl Threader<'_> {
         // A position still spelling a reified label holds a value the reified
         // rewrite typed without it: cells already, and nothing to thread.
         if target == *v.ty() || residual_type(&target, &self.reified, self.env) == *v.ty() {
-            return self.rewrite_value(v, loc, evs);
+            return stk
+                .descend(|stk| self.rewrite_value_step(stk, v, loc, evs))
+                .await;
         }
         // A carrier bound by a let was already rewritten where its binder was,
         // in this same convention; the store reads it at the type it now has.
@@ -1117,7 +1212,9 @@ impl Threader<'_> {
         let row = function.body().effects().clone();
         let forced = carrier_ops(declared, self.plan, self.env);
         let returning = mem::replace(&mut self.returning, true);
-        let stored = self.rewrite_value_forced(v, loc, evs, Some(&row), &forced);
+        let stored = stk
+            .descend(|stk| self.rewrite_value_forced_step(stk, v, loc, evs, Some(&row), &forced))
+            .await;
         self.returning = returning;
         let stored = stored?;
         if *stored.ty() == target {
@@ -1154,10 +1251,10 @@ impl Threader<'_> {
     /// scrutinee's constructor stored, and reading it at an outer local's
     /// threaded type would hand the verifier a witness for a different value.
     /// The shadowing lasts the arm and no longer.
-    pub(in super::super) fn arm<R>(
+    pub(in super::super) async fn arm<R>(
         &mut self,
         p: &TypedPattern,
-        body: impl FnOnce(&mut Self) -> Option<R>,
+        body: impl AsyncFnOnce(&mut Self) -> Option<R>,
     ) -> Option<(TypedPattern, R)> {
         let mut saved = Vec::new();
         let mut p = p.clone();
@@ -1177,7 +1274,7 @@ impl Threader<'_> {
             }
             self.record(&p);
         }
-        let out = body(self);
+        let out = body(self).await;
         for (name, previous) in saved {
             self.retyped.restore(name, previous);
         }
@@ -1280,23 +1377,47 @@ impl Threader<'_> {
         row: &EffRow,
         forced: &BTreeSet<Sym>,
     ) -> Option<TypedComp> {
+        Stack::new()
+            .enter(|stk| self.rewrite_tail_step(stk, c, loc, evs, row, forced))
+            .finish()
+    }
+    pub(super) async fn rewrite_tail_step(
+        &mut self,
+        stk: &mut Stk,
+        c: &TypedComp,
+        loc: &Loc,
+        evs: &BTreeMap<Sym, Sym>,
+        row: &EffRow,
+        forced: &BTreeSet<Sym>,
+    ) -> Option<TypedComp> {
         Some(match c.kind() {
             TypedCompKind::Bind(m, x, n) => {
-                let m2 = self.rewrite_head(m, x, n, loc, evs)?;
+                let m2 = self.rewrite_head_step(stk, m, x, n, loc, evs).await?;
                 let (x2, loc2) = self.rewritten_binding(m, x, &m2, loc);
-                let n2 = self.rewrite_tail(n, &loc2, evs, row, forced)?;
+                let n2 = stk
+                    .descend(|stk| self.rewrite_tail_step(stk, n, &loc2, evs, row, forced))
+                    .await?;
                 Self::bind(m2, x2, n2)
             }
             TypedCompKind::If(v, t, e) => {
-                let t2 = self.rewrite_tail(t, loc, evs, row, forced)?;
-                let e2 = self.rewrite_tail(e, loc, evs, row, forced)?;
+                let t2 = stk
+                    .descend(|stk| self.rewrite_tail_step(stk, t, loc, evs, row, forced))
+                    .await?;
+                let e2 = stk
+                    .descend(|stk| self.rewrite_tail_step(stk, e, loc, evs, row, forced))
+                    .await?;
                 Self::branch(v, t2, e2)
             }
             TypedCompKind::Case(v, arms) => {
-                let arms = arms
-                    .iter()
-                    .map(|(p, b)| self.arm(p, |this| this.rewrite_tail(b, loc, evs, row, forced)))
-                    .collect::<Option<_>>()?;
+                let mut threaded = Vec::with_capacity(arms.len());
+                for (p, b) in arms {
+                    let arm = async |this: &mut Self| {
+                        stk.descend(|stk| this.rewrite_tail_step(stk, b, loc, evs, row, forced))
+                            .await
+                    };
+                    threaded.push(self.arm(p, arm).await?);
+                }
+                let arms = threaded;
                 Self::cases(c, &self.scrutinee(v), arms)
             }
             // Every lambda the declaration returns takes the evidence its
@@ -1304,7 +1425,11 @@ impl Threader<'_> {
             // one it received with the same arguments.
             TypedCompKind::Return(v) => {
                 self.returning = true;
-                let v2 = self.rewrite_value_forced(v, loc, evs, Some(row), forced);
+                let v2 = stk
+                    .descend(|stk| {
+                        self.rewrite_value_forced_step(stk, v, loc, evs, Some(row), forced)
+                    })
+                    .await;
                 self.returning = false;
                 let v2 = v2?;
                 TypedComp::new(
@@ -1312,7 +1437,10 @@ impl Threader<'_> {
                     TypedCompKind::Return(v2),
                 )
             }
-            _ => self.rewrite(c, loc, evs)?,
+            _ => {
+                stk.descend(|stk| self.rewrite_step(stk, c, loc, evs))
+                    .await?
+            }
         })
     }
 
@@ -1359,33 +1487,30 @@ impl Threader<'_> {
             .map(|b| b.sig().result().clone())
     }
 
-    fn diverges(c: &TypedComp) -> bool {
-        match c.kind() {
-            TypedCompKind::Error(_) => true,
-            TypedCompKind::Bind(_, _, n) => Self::diverges(n),
-            _ => false,
+    fn diverges(mut c: &TypedComp) -> bool {
+        while let TypedCompKind::Bind(_, _, n) = c.kind() {
+            c = n;
         }
+        matches!(c.kind(), TypedCompKind::Error(_))
     }
 
     /// A branch that raises, read at the type the branches beside it settled
     /// on: the verifier reads a raise at any type, but the branches must agree.
-    fn diverging_at(c: TypedComp, result: &CoreType) -> TypedComp {
-        if !Self::diverges(&c) || c.sig().result() == result {
+    fn diverging_at(mut c: TypedComp, result: &CoreType) -> TypedComp {
+        if !Self::diverges(&c) {
             return c;
         }
-        let sig = CompSig::new(result.clone(), c.sig().effects().clone());
-        match c.kind() {
-            TypedCompKind::Bind(m, x, n) => TypedComp::new(
-                sig,
-                TypedCompKind::Bind(
-                    m.clone(),
-                    x.clone(),
-                    Box::new(Self::diverging_at((**n).clone(), result)),
-                ),
-            ),
-            TypedCompKind::Error(v) => TypedComp::new(sig, TypedCompKind::Error(v.clone())),
-            _ => c,
+        // Every bind down the tail answers with the raise, so each is read at
+        // the settled type until one already is.
+        let mut at = &mut c;
+        while at.sig.result() != result {
+            at.sig = CompSig::new(result.clone(), at.sig.effects().clone());
+            let TypedCompKind::Bind(_, _, rest) = &mut at.kind else {
+                break;
+            };
+            at = rest;
         }
+        c
     }
 
     /// Rewrite a computation the accumulator does not thread through: it performs
@@ -1396,15 +1521,24 @@ impl Threader<'_> {
         loc: &Loc,
         evs: &BTreeMap<Sym, Sym>,
     ) -> Option<TypedComp> {
-        // A bind spine is rewritten a node at a time, so the recursion is as deep
-        // as the program's longest sequence; grow stack segments inside it, the
-        // same discipline the shared descent keeps.
-        let out = on_core_stack(|| self.rewrite_on_core_stack(c, loc, evs));
+        Stack::new()
+            .enter(|stk| self.rewrite_step(stk, c, loc, evs))
+            .finish()
+    }
+    pub(super) async fn rewrite_step(
+        &mut self,
+        stk: &mut Stk,
+        c: &TypedComp,
+        loc: &Loc,
+        evs: &BTreeMap<Sym, Sym>,
+    ) -> Option<TypedComp> {
+        let out = self.rewrite_inner_step(stk, c, loc, evs).await;
         self.dropped(c, out)
     }
 
-    fn rewrite_on_core_stack(
+    async fn rewrite_inner_step(
         &mut self,
+        stk: &mut Stk,
         c: &TypedComp,
         loc: &Loc,
         evs: &BTreeMap<Sym, Sym>,
@@ -1433,15 +1567,19 @@ impl Threader<'_> {
                 };
                 match (judged.class, channel) {
                     (HandleClass::Fold { abort, .. }, Channel::State) => {
-                        self.lower_fold(c, evs, loc, abort)?
+                        stk.descend(|stk| self.lower_fold_step(stk, c, evs, loc, abort))
+                            .await?
                     }
                     (HandleClass::Direct { abort: None }, Channel::State) => {
-                        self.lower_consumer(c, evs, loc)?
+                        self.lower_consumer_step(stk, c, evs, loc).await?
                     }
                     (HandleClass::Direct { abort }, Channel::Value) => {
-                        self.lower_direct(c, evs, loc, abort)?
+                        stk.descend(|stk| self.lower_direct_step(stk, c, evs, loc, abort))
+                            .await?
                     }
-                    (HandleClass::Forward, Channel::Value) => self.value_forward(c, evs, loc)?,
+                    (HandleClass::Forward, Channel::Value) => {
+                        self.value_forward_step(stk, c, evs, loc).await?
+                    }
                     (class, channel) => {
                         let class = match class {
                             HandleClass::Fold { .. } => "fold",
@@ -1477,10 +1615,11 @@ impl Threader<'_> {
                 && self.head_aborts(&BTreeSet::from([*operation])) == Some(false) =>
             {
                 let ev = self.value_evidence(evs, *operation)?;
-                let mut a: Vec<TypedValue> = args
-                    .iter()
-                    .map(|arg| self.rewrite_value(arg, loc, evs))
-                    .collect::<Option<_>>()?;
+                let mut a: Vec<TypedValue> = worklist::collect_some(args.iter(), async |arg| {
+                    stk.descend(|stk| self.rewrite_value_step(stk, arg, loc, evs))
+                        .await
+                })
+                .await?;
                 if a.is_empty() {
                     a.push(unit_value());
                 }
@@ -1491,28 +1630,41 @@ impl Threader<'_> {
             }
             TypedCompKind::Mask(masked, body) => {
                 let under = self.masked_evidence(evs, masked)?;
-                self.rewrite(body, loc, &under)?
+                stk.descend(|stk| self.rewrite_step(stk, body, loc, &under))
+                    .await?
             }
             TypedCompKind::Bind(m, x, n) => {
-                let m2 = self.rewrite_head(m, x, n, loc, evs)?;
+                let m2 = self.rewrite_head_step(stk, m, x, n, loc, evs).await?;
                 let (x2, loc2) = self.rewritten_binding(m, x, &m2, loc);
-                let n2 = self.rewrite(n, &loc2, evs)?;
+                let n2 = stk
+                    .descend(|stk| self.rewrite_step(stk, n, &loc2, evs))
+                    .await?;
                 Self::bind(m2, x2, n2)
             }
             TypedCompKind::If(v, t, e) => {
-                let t2 = self.rewrite(t, loc, evs)?;
-                let e2 = self.rewrite(e, loc, evs)?;
+                let t2 = stk
+                    .descend(|stk| self.rewrite_step(stk, t, loc, evs))
+                    .await?;
+                let e2 = stk
+                    .descend(|stk| self.rewrite_step(stk, e, loc, evs))
+                    .await?;
                 Self::branch(v, t2, e2)
             }
             TypedCompKind::Case(v, arms) => {
-                let arms = arms
-                    .iter()
-                    .map(|(p, b)| self.arm(p, |this| this.rewrite(b, loc, evs)))
-                    .collect::<Option<_>>()?;
+                let mut threaded = Vec::with_capacity(arms.len());
+                for (p, b) in arms {
+                    let arm = async |this: &mut Self| {
+                        stk.descend(|stk| this.rewrite_step(stk, b, loc, evs)).await
+                    };
+                    threaded.push(self.arm(p, arm).await?);
+                }
+                let arms = threaded;
                 Self::cases(c, &self.scrutinee(v), arms)
             }
             TypedCompKind::Return(v) => {
-                let v2 = self.rewrite_value(v, loc, evs)?;
+                let v2 = stk
+                    .descend(|stk| self.rewrite_value_step(stk, v, loc, evs))
+                    .await?;
                 TypedComp::new(
                     CompSig::new(v2.ty().clone(), c.sig().effects().clone()),
                     TypedCompKind::Return(v2),
@@ -1546,7 +1698,9 @@ impl Threader<'_> {
                 let sig = applied
                     .as_ref()
                     .map_or_else(|| c.sig().clone(), |applied| applied.body().clone());
-                let args = self.call_args(args, applied.as_ref(), Some(*callee), loc, evs)?;
+                let args = self
+                    .call_args_step(stk, args, applied.as_ref(), Some(*callee), loc, evs)
+                    .await?;
                 Self::call(sig, *callee, instantiation, args)
             }
             TypedCompKind::App {
@@ -1562,7 +1716,9 @@ impl Threader<'_> {
                 // signature leaves a pre-transform row on an application whose
                 // rewritten callable derives a narrower one, and the stale row
                 // contaminates every parent.
-                let callee2 = self.rewrite(callee, loc, evs)?;
+                let callee2 = stk
+                    .descend(|stk| self.rewrite_step(stk, callee, loc, evs))
+                    .await?;
                 let CoreType::Function(fun) = callee2.sig().result() else {
                     return self.bail("an application whose callee is not a function");
                 };
@@ -1577,7 +1733,9 @@ impl Threader<'_> {
                     return self.bail("an application whose rows do not union");
                 };
                 let sig = CompSig::new(applied.body().result().clone(), effects);
-                let args = self.call_args(args, Some(&applied), None, loc, evs)?;
+                let args = self
+                    .call_args_step(stk, args, Some(&applied), None, loc, evs)
+                    .await?;
                 TypedComp::new(
                     sig,
                     TypedCompKind::App {
@@ -1588,7 +1746,9 @@ impl Threader<'_> {
                 )
             }
             TypedCompKind::Force(v) => {
-                let v2 = self.rewrite_value(v, loc, evs)?;
+                let v2 = stk
+                    .descend(|stk| self.rewrite_value_step(stk, v, loc, evs))
+                    .await?;
                 let sig = match v2.ty() {
                     CoreType::Thunk(inner) => inner.as_ref().clone(),
                     _ => c.sig().clone(),
@@ -1597,7 +1757,13 @@ impl Threader<'_> {
             }
             TypedCompKind::Lam(ps, b) => TypedComp::new(
                 c.sig().clone(),
-                TypedCompKind::Lam(ps.clone(), Box::new(self.rewrite(b, loc, evs)?)),
+                TypedCompKind::Lam(
+                    ps.clone(),
+                    Box::new(
+                        stk.descend(|stk| self.rewrite_step(stk, b, loc, evs))
+                            .await?,
+                    ),
+                ),
             ),
             // Anything else performs nothing and carries no value this pass can
             // retype, so it stands.

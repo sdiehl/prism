@@ -1,0 +1,16 @@
+effect Stop
+  stop() : Int
+
+fn main() =
+  var counter := 0
+  let answer =
+    handle (handle stop() with {
+        return x => x,
+        finally => println("cleanup {counter}")
+      }) with
+      stop() resume k =>
+        counter := counter + 1
+        println("clause {counter}")
+        17
+      return x => x
+  println(answer)

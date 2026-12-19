@@ -8,7 +8,8 @@
 //! duplicated one) and lets resolve leave per-module spans unshifted: a node's
 //! resolution is keyed by its id, never its location.
 
-use crate::syntax::ast::{Core, Decl, Expr, HandlerArm, NodeId, Pattern, Program, S};
+use crate::syntax::ast::{Core, Decl, Expr, NodeId, Pattern, Program, S};
+use prism_common::worklist;
 
 /// Assign every expression and arm pattern in `prog` a fresh id, in a
 /// deterministic pre-order walk. Only function and instance-method bodies carry
@@ -42,138 +43,59 @@ fn decl(d: &mut Decl<Core>, next: &mut u32) {
     expr(&mut d.body, next);
 }
 
-// A match arm's pattern, from the same counter its expressions come from: a
-// binder's type is recorded against its id in the same table an expression's is,
-// so the two identities have to be drawn from one space to key it.
-//
-// A pattern parameter (`fn area(Circle(r))`) is desugared into a match around the
-// body before this runs, so an arm is the only place a pattern reaches Core.
-fn pat(p: &mut S<Pattern>, next: &mut u32) {
-    p.id = NodeId(*next);
-    *next += 1;
-    match &mut p.node {
-        Pattern::Wild
-        | Pattern::Var(_)
-        | Pattern::Int(_)
-        | Pattern::Float(_)
-        | Pattern::Char(_)
-        | Pattern::Bool(_) => {}
-        Pattern::Ctor(_, ps) | Pattern::Tuple(ps) | Pattern::Or(ps) => {
-            for sub in ps {
-                pat(sub, next);
-            }
-        }
-        Pattern::Record(_, fields, _) => {
-            for (_, sub) in fields {
-                pat(sub, next);
-            }
-        }
-    }
+// Expression and pattern binders share one identity space. A match
+// interleaves its patterns with the guard and body of each arm.
+enum Site<'a> {
+    Expr(&'a mut S<Expr<Core>>),
+    Pat(&'a mut S<Pattern>),
 }
 
 fn expr(e: &mut S<Expr<Core>>, next: &mut u32) {
-    e.id = NodeId(*next);
-    *next += 1;
-    match &mut e.node {
-        Expr::Int(_)
-        | Expr::Float(_)
-        | Expr::Char(_)
-        | Expr::Bool(_)
-        | Expr::Unit
-        | Expr::Str(_)
-        | Expr::Var(_)
-        | Expr::Hole(_) => {}
-        Expr::Bin(_, a, b) | Expr::Pipe(a, b) | Expr::Index(a, b) => {
-            expr(a, next);
-            expr(b, next);
-        }
-        Expr::If(a, b, c) | Expr::IndexSet(a, b, c) => {
-            expr(a, next);
-            expr(b, next);
-            expr(c, next);
-        }
-        Expr::Let(_, v, b) => {
-            expr(v, next);
-            expr(b, next);
-        }
-        Expr::Lam(ps, b) => {
-            for p in ps {
-                if let Some(d) = &mut p.default {
-                    expr(d, next);
-                }
-            }
-            expr(b, next);
-        }
-        Expr::Call(f, args) => {
-            expr(f, next);
-            for a in args {
-                expr(a, next);
-            }
-        }
-        Expr::Match(s, arms) => {
-            expr(s, next);
-            for a in arms {
-                pat(&mut a.pat, next);
-                if let Some(g) = &mut a.guard {
-                    expr(g, next);
-                }
-                expr(&mut a.body, next);
-            }
-        }
-        Expr::List(xs) | Expr::Tuple(xs) | Expr::UnboxedTuple(xs) => {
-            for x in xs {
-                expr(x, next);
-            }
-        }
-        Expr::FieldAccess(a, _)
-        | Expr::UnboxedField(a, _)
-        | Expr::Mask(_, a)
-        | Expr::Inst(a, _)
-        | Expr::Ann(a, _)
-        | Expr::Neg(a) => {
-            expr(a, next);
-        }
-        Expr::RecordCreate(_, fs) | Expr::UnboxedRecord(fs) => {
-            for (_, v) in fs {
-                expr(v, next);
-            }
-        }
-        Expr::RecordUpdate(b, _, fs) => {
-            expr(b, next);
-            for (_, v) in fs {
-                expr(v, next);
-            }
-        }
-        Expr::RecordUpdatePath(b, paths) => {
-            expr(b, next);
-            for (steps, op) in paths {
-                for s in steps {
-                    if let Some(se) = s.sub_expr_mut() {
-                        expr(se, next);
+    worklist::visit(Site::Expr(e), |site, pending| {
+        let id = NodeId(*next);
+        *next += 1;
+        let start = pending.len();
+        match site {
+            Site::Pat(p) => {
+                p.id = id;
+                match &mut p.node {
+                    Pattern::Ctor(_, ps) | Pattern::Tuple(ps) | Pattern::Or(ps) => {
+                        pending.extend(ps.iter_mut().map(Site::Pat));
                     }
-                }
-                expr(op.expr_mut(), next);
-            }
-        }
-        Expr::Handle(b, arms, _) => {
-            expr(b, next);
-            for a in arms {
-                match a {
-                    HandlerArm::Return(_, body)
-                    | HandlerArm::Op(_, _, _, body)
-                    | HandlerArm::Finally(body) => expr(body, next),
-                    #[expect(
-                        clippy::uninhabited_references,
-                        reason = "Never is uninhabited in Core; arm is unreachable"
-                    )]
-                    HandlerArm::Sugar(never) => match *never {},
+                    Pattern::Record(_, fields, _) => {
+                        pending.extend(fields.iter_mut().map(|(_, p)| Site::Pat(p)));
+                    }
+                    Pattern::Wild
+                    | Pattern::Var(_)
+                    | Pattern::Int(_)
+                    | Pattern::Float(_)
+                    | Pattern::Char(_)
+                    | Pattern::Bool(_) => {}
                 }
             }
+            Site::Expr(e) => {
+                e.id = id;
+                match &mut e.node {
+                    Expr::Match(scrutinee, arms) => {
+                        pending.push(Site::Expr(scrutinee));
+                        for arm in arms {
+                            pending.push(Site::Pat(&mut arm.pat));
+                            pending.extend(arm.guard.iter_mut().map(Site::Expr));
+                            pending.push(Site::Expr(&mut arm.body));
+                        }
+                    }
+                    Expr::Lam(params, body) => {
+                        for param in params {
+                            if let Some(default) = &mut param.default {
+                                pending.push(Site::Expr(default));
+                            }
+                        }
+                        pending.push(Site::Expr(body));
+                    }
+                    node => node.each_child_mut(&mut |child| pending.push(Site::Expr(child))),
+                }
+            }
         }
-        #[expect(
-            clippy::uninhabited_references,
-            reason = "Never is uninhabited in Core; arm is unreachable"
-        )]
-        Expr::Marker(never) | Expr::Sugar(never) => match *never {},
-    }
+        pending[start..].reverse();
+    });
 }

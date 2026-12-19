@@ -33,11 +33,11 @@ use crate::core::EffectStrategy;
 
 use super::super::inline::calls_in;
 use super::super::traverse::Visit;
-use super::super::{on_core_stack, TypedComp, TypedCompKind, TypedCoreFn, TypedValue};
+use super::super::{TypedComp, TypedCompKind, TypedCoreFn, TypedValue};
 use super::flow::{self, ThunkFlow};
 use super::latent::{self, Latent};
 use super::walk::{
-    collect_ops, each_subcomp, each_subterm, each_value, is_thunk, thunks_in_comp,
+    any_subcomp, collect_ops, each_subterm, each_value, is_thunk, thunks_in_comp,
     top_thunks_in_value,
 };
 use super::TypedLowering;
@@ -97,25 +97,15 @@ impl EffectPlan {
     /// Compute the plan for one program tree.
     #[must_use]
     pub fn analyze(functions: &[TypedCoreFn]) -> Self {
-        on_core_stack(|| {
-            let latent = latent::latent_map(functions);
-            let flow = flow::analyze(functions, &latent);
-            Self::from_parts_on_core_stack(functions, latent, flow)
-        })
+        let latent = latent::latent_map(functions);
+        let flow = flow::analyze(functions, &latent);
+        Self::from_parts(functions, latent, flow)
     }
 
     /// The plan for a tree whose latent map and thunk flow are already in hand,
     /// so lowering pays for each fixpoint once.
     #[must_use]
     pub fn from_parts(functions: &[TypedCoreFn], latent: Latent, flow: ThunkFlow) -> Self {
-        on_core_stack(|| Self::from_parts_on_core_stack(functions, latent, flow))
-    }
-
-    fn from_parts_on_core_stack(
-        functions: &[TypedCoreFn],
-        latent: Latent,
-        flow: ThunkFlow,
-    ) -> Self {
         // What arrived in each function's thunk-valued parameters, with the mask
         // depth dropped: reachability asks whether an op can run at all, not how
         // many handlers of it are still to be skipped.
@@ -433,18 +423,22 @@ fn performs_when_forced(comp: &TypedComp, genuine: &BTreeSet<Sym>) -> bool {
 /// whose own handler discharges everything it performs is still seen as the
 /// first-class computation it is.
 fn captures_out_of_reach(comp: &TypedComp, genuine: &BTreeSet<Sym>) -> bool {
-    let dynamic = matches!(
-        comp.kind(),
-        TypedCompKind::App { .. } | TypedCompKind::Do { .. }
-    );
-    let mut found = false;
-    each_value(comp, &mut |value| {
-        found |= effectful_thunk(value, genuine) && (dynamic || !is_thunk(value));
-    });
-    each_subterm(comp, &mut |child| {
-        found |= captures_out_of_reach(child, genuine);
-    });
-    found
+    let mut pending = vec![comp];
+    while let Some(comp) = pending.pop() {
+        let dynamic = matches!(
+            comp.kind(),
+            TypedCompKind::App { .. } | TypedCompKind::Do { .. }
+        );
+        let mut found = false;
+        each_value(comp, &mut |value| {
+            found |= effectful_thunk(value, genuine) && (dynamic || !is_thunk(value));
+        });
+        if found {
+            return true;
+        }
+        each_subterm(comp, &mut |child| pending.push(child));
+    }
+    false
 }
 
 // Whether a value holds a thunk, at any aggregate depth, that still performs an
@@ -488,26 +482,28 @@ pub fn raw_effects(comp: &TypedComp) -> bool {
 /// assume it runs once.
 #[must_use]
 pub fn open_resume_escapes(comp: &TypedComp, latent: &Latent) -> bool {
-    if let TypedCompKind::Handle { body, ops, .. } = comp.kind() {
-        // Measured on the handled action's residue alone, not the clause and
-        // return contributions `handle_escapes` folds in for planning.
-        let mut escaping = BTreeSet::new();
-        latent::body_escapes(body, ops, latent, &mut escaping);
-        if !escaping.is_empty()
-            && ops
-                .clone()
-                .erase()
-                .iter_with_use()
-                .any(|(_, usage)| usage.in_thunk)
-        {
-            return true;
+    any_subcomp(comp, |comp| {
+        if let TypedCompKind::Handle { body, ops, .. } = comp.kind() {
+            // A return-only handler has no resumption. Avoid re-walking its body.
+            if ops.arms().is_empty() {
+                return false;
+            }
+            // Measured on the handled action's residue alone, not the clause and
+            // return contributions `handle_escapes` folds in for planning.
+            let mut escaping = BTreeSet::new();
+            latent::body_escapes(body, ops, latent, &mut escaping);
+            if !escaping.is_empty()
+                && ops
+                    .clone()
+                    .erase()
+                    .iter_with_use()
+                    .any(|(_, usage)| usage.in_thunk)
+            {
+                return true;
+            }
         }
-    }
-    let mut found = false;
-    each_subcomp(comp, &mut |child| {
-        found |= open_resume_escapes(child, latent);
-    });
-    found
+        false
+    })
 }
 
 /// Every function `comp` calls by name, descending through thunks.
@@ -557,7 +553,6 @@ fn any_comp(comp: &TypedComp, predicate: impl FnMut(&TypedComp) -> bool) -> bool
 
 #[cfg(test)]
 mod tests {
-    use std::{mem, thread};
 
     use prism_syntax::names::ENTRY_POINT;
 
@@ -573,7 +568,6 @@ mod tests {
     const ASK: &str = "Ask.ask";
     const EFFECT: &str = "Ask";
     const DEEP_QUERY_COMP_COUNT: usize = 50_000;
-    const ORDINARY_TEST_STACK: usize = 2 * 1024 * 1024;
 
     fn main_name() -> Sym {
         Sym::from(ENTRY_POINT)
@@ -586,51 +580,37 @@ mod tests {
 
     #[test]
     fn whole_tree_queries_handle_deep_terms_on_an_ordinary_stack() {
-        thread::Builder::new()
-            .name("deep-effect-plan-queries".into())
-            .stack_size(ORDINARY_TEST_STACK)
-            .spawn(|| {
-                let target = Sym::new("deep.target");
-                let call = TypedComp::new(
-                    CompSig::new(CoreType::Source(Type::Unit), EffRow::Empty),
-                    TypedCompKind::Call {
-                        callee: target,
-                        instantiation: Vec::new(),
-                        args: Vec::new(),
-                    },
-                );
-                let applied = applied(lambda(performed()));
-                let mut body = TypedComp::new(
-                    applied.sig().clone(),
-                    TypedCompKind::Bind(Box::new(call), unit_binder("called"), Box::new(applied)),
-                );
-                for _ in 0..DEEP_QUERY_COMP_COUNT {
-                    let sig = body.sig().clone();
-                    let prefix = returning(TypedValue::new(
-                        CoreType::Source(Type::Unit),
-                        TypedValueKind::Unit,
-                    ));
-                    body = TypedComp::new(
-                        sig,
-                        TypedCompKind::Bind(
-                            Box::new(prefix),
-                            unit_binder("ignored"),
-                            Box::new(body),
-                        ),
-                    );
-                }
-
-                assert!(raw_effects(&body));
-                assert!(calls_any(&body, &BTreeSet::from([target])));
-                assert!(applies_value(&body));
-                let mut calls = BTreeSet::new();
-                collect_calls(&body, &mut calls);
-                assert_eq!(calls, BTreeSet::from([target]));
-                mem::forget(body);
-            })
-            .expect("spawn deep effect-plan query test")
-            .join()
-            .expect("deep effect-plan query test panicked");
+        let target = Sym::new("deep.target");
+        let call = TypedComp::new(
+            CompSig::new(CoreType::Source(Type::Unit), EffRow::Empty),
+            TypedCompKind::Call {
+                callee: target,
+                instantiation: Vec::new(),
+                args: Vec::new(),
+            },
+        );
+        let applied = applied(lambda(performed()));
+        let mut body = TypedComp::new(
+            applied.sig().clone(),
+            TypedCompKind::Bind(Box::new(call), unit_binder("called"), Box::new(applied)),
+        );
+        for _ in 0..DEEP_QUERY_COMP_COUNT {
+            let sig = body.sig().clone();
+            let prefix = returning(TypedValue::new(
+                CoreType::Source(Type::Unit),
+                TypedValueKind::Unit,
+            ));
+            body = TypedComp::new(
+                sig,
+                TypedCompKind::Bind(Box::new(prefix), unit_binder("ignored"), Box::new(body)),
+            );
+        }
+        assert!(raw_effects(&body));
+        assert!(calls_any(&body, &BTreeSet::from([target])));
+        assert!(applies_value(&body));
+        let mut calls = BTreeSet::new();
+        collect_calls(&body, &mut calls);
+        assert_eq!(calls, BTreeSet::from([target]));
     }
 
     // `do Ask.ask`, the operation whose presence makes a thunk effectful.

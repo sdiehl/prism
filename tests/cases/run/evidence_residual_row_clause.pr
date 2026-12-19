@@ -10,7 +10,7 @@ fn apply_poly(f : (Int, Int) -> Int ! {| e}, a : Int, b : Int) : Int ! { | e} =
 
 fn add(a : Int, b : Int) : Int = a + b
 
-fn run(action : () -> a ! {Tick | e}) : (a, Int) =
+fn run(action : () -> a ! {Tick | _}) : (a, Int) =
   var total := 0
   let r =
     handle action() with

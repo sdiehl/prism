@@ -923,6 +923,8 @@ pub enum ErrKind {
     TooManyArgs { fn_name: String, takes: usize },
     #[error("call to `{fn_name}` is missing argument `{param}`")]
     MissingArgument { fn_name: String, param: String },
+    #[error("the default for argument `{param}` of `{fn_name}` depends on itself")]
+    CyclicDefault { fn_name: String, param: String },
     #[error("definitions {names} are identical in behavior; keep one and call it from the others")]
     DuplicateBehavior { names: String },
     #[error(
@@ -1137,6 +1139,7 @@ impl ErrKind {
             Self::PositionalAfterNamed { .. } => "E6056",
             Self::TooManyArgs { .. } => "E6057",
             Self::MissingArgument { .. } => "E6058",
+            Self::CyclicDefault { .. } => "E6091",
             Self::DuplicateBehavior { .. } => "E6063",
             Self::RedundantStdlibDef { .. } => "E6064",
             Self::PreludeCapture { .. } => "E6073",
@@ -1259,9 +1262,11 @@ impl TypeError {
                 span,
                 expected,
                 found,
-            } => ErrKind::TypeMismatch { expected, found }
-                .at(span)
-                .in_fn(fn_name),
+            } => {
+                let mut diag = Diag::new(span, ErrKind::TypeMismatch { expected, found });
+                diag.context.push(Frame::InFn(fn_name.to_string()));
+                Self::Kind(Box::new(diag))
+            }
             Self::TypeFailure { span, msg, origin } => Self::TypeFailure {
                 span,
                 msg: format!("in `{fn_name}`: {msg}"),
@@ -1308,9 +1313,11 @@ impl TypeError {
                 span,
                 expected,
                 found,
-            } => ErrKind::TypeMismatch { expected, found }
-                .at(span)
-                .in_module(module),
+            } => {
+                let mut diag = Diag::new(span, ErrKind::TypeMismatch { expected, found });
+                diag.origin = origin();
+                Self::Kind(Box::new(diag))
+            }
             Self::InternalInvariant { .. } => self,
         }
     }
@@ -1705,6 +1712,7 @@ mod tests {
             PositionalAfterNamed { fn_name },
             TooManyArgs { fn_name, takes },
             MissingArgument { fn_name, param },
+            CyclicDefault { fn_name, param },
             DuplicateBehavior { names },
             RedundantStdlibDef { name, stdlib },
             PreludeCapture { name, opened },

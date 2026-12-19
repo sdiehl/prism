@@ -10,10 +10,10 @@ use std::collections::BTreeSet;
 use crate::types::ty::EffRow;
 use prism_common::sym::Sym;
 
+use super::traverse::{transform_function, Rewrite};
 use super::{
-    instantiate_constructor, on_core_stack, CompSig, TypedBinder, TypedComp, TypedCompKind,
-    TypedCoreFn, TypedHandler, TypedPattern, TypedValue, TypedValueKind, UncheckedTypedCore,
-    VerifyEnv,
+    instantiate_constructor, CompSig, TypedBinder, TypedComp, TypedCompKind, TypedPattern,
+    TypedValue, TypedValueKind, UncheckedTypedCore, VerifyEnv,
 };
 
 /// Rewrite counts for typed newtype erasure.
@@ -40,14 +40,6 @@ pub fn erase_newtypes<P>(
     constructors: &BTreeSet<Sym>,
     env: &VerifyEnv,
 ) -> (UncheckedTypedCore<P>, NewtypeEraseStats) {
-    on_core_stack(|| erase_newtypes_on_core_stack(core, constructors, env))
-}
-
-fn erase_newtypes_on_core_stack<P>(
-    core: UncheckedTypedCore<P>,
-    constructors: &BTreeSet<Sym>,
-    env: &VerifyEnv,
-) -> (UncheckedTypedCore<P>, NewtypeEraseStats) {
     if constructors.is_empty() {
         return (core, NewtypeEraseStats::default());
     }
@@ -59,7 +51,7 @@ fn erase_newtypes_on_core_stack<P>(
     let functions = core
         .into_functions()
         .into_iter()
-        .map(|function| pass.function(function))
+        .map(|function| transform_function(&mut pass, &function))
         .collect();
     (
         UncheckedTypedCore::new(functions),
@@ -73,267 +65,70 @@ struct Erase<'a> {
     ticks: u64,
 }
 
-impl Erase<'_> {
-    fn function(&mut self, function: TypedCoreFn) -> TypedCoreFn {
-        TypedCoreFn::new(
-            function.name,
-            function.params,
-            self.comp(function.body),
-            function.sig,
-            function.dict_arity,
-        )
-    }
+impl Rewrite for Erase<'_> {
+    type Ctx = ();
 
-    fn value(&mut self, value: TypedValue) -> TypedValue {
-        // Deep value nests (reinterpret and newtype chains) recurse per node;
-        // grow stack segments inside the recursion, same discipline as the
-        // shared descent.
-        on_core_stack(|| self.value_on_core_stack(value))
-    }
-
-    fn value_on_core_stack(&mut self, value: TypedValue) -> TypedValue {
-        let ty = value.ty;
-        let kind = match value.kind {
-            TypedValueKind::Var {
-                name,
-                instantiation,
-            } => TypedValueKind::Var {
-                name,
-                instantiation,
-            },
-            TypedValueKind::Int(value) => TypedValueKind::Int(value),
-            TypedValueKind::I64(value) => TypedValueKind::I64(value),
-            TypedValueKind::U64(value) => TypedValueKind::U64(value),
-            TypedValueKind::Float(value) => TypedValueKind::Float(value),
-            TypedValueKind::Bool(value) => TypedValueKind::Bool(value),
-            TypedValueKind::Unit => TypedValueKind::Unit,
-            TypedValueKind::Str(value) => TypedValueKind::Str(value),
-            TypedValueKind::Reinterpret(value) => {
-                TypedValueKind::Reinterpret(Box::new(self.value(*value)))
-            }
-            TypedValueKind::LoweredRepr { value, proof } => TypedValueKind::LoweredRepr {
-                value: Box::new(self.value(*value)),
-                proof,
-            },
-            TypedValueKind::NewtypeRepr {
-                constructor,
-                instantiation,
-                value,
-            } => TypedValueKind::NewtypeRepr {
-                constructor,
-                instantiation,
-                value: Box::new(self.value(*value)),
-            },
-            TypedValueKind::Thunk(body) => TypedValueKind::Thunk(Box::new(self.comp(*body))),
+    fn after_value(&mut self, value: TypedValue, (): &()) -> TypedValue {
+        let (ty, kind) = value.into_parts();
+        match kind {
             TypedValueKind::Ctor {
                 name,
-                tag,
                 instantiation,
-                fields,
-            } => {
-                let mut fields: Vec<_> =
-                    fields.into_iter().map(|field| self.value(field)).collect();
-                if self.constructors.contains(&name)
-                    && fields.len() == 1
-                    && self.newtype_shape(name, &instantiation).is_some()
-                {
-                    self.ticks += 1;
-                    return TypedValue::new(
-                        ty,
-                        TypedValueKind::NewtypeRepr {
-                            constructor: name,
-                            instantiation,
-                            value: Box::new(fields.pop().expect("one checked newtype field")),
-                        },
-                    );
-                }
-                TypedValueKind::Ctor {
-                    name,
-                    tag,
-                    instantiation,
-                    fields,
-                }
-            }
-            TypedValueKind::Tuple(fields) => {
-                TypedValueKind::Tuple(fields.into_iter().map(|field| self.value(field)).collect())
-            }
-            TypedValueKind::UnboxedTuple(fields) => TypedValueKind::UnboxedTuple(
-                fields.into_iter().map(|field| self.value(field)).collect(),
-            ),
-            TypedValueKind::UnboxedRecord(fields) => TypedValueKind::UnboxedRecord(
-                fields
-                    .into_iter()
-                    .map(|(name, field)| (name, self.value(field)))
-                    .collect(),
-            ),
-        };
-        TypedValue::new(ty, kind)
-    }
-
-    fn comp(&mut self, comp: TypedComp) -> TypedComp {
-        // Same growth discipline as `value`.
-        on_core_stack(|| self.comp_on_core_stack(comp))
-    }
-
-    #[allow(clippy::too_many_lines)]
-    fn comp_on_core_stack(&mut self, comp: TypedComp) -> TypedComp {
-        let sig = comp.sig;
-        let kind = match comp.kind {
-            TypedCompKind::Return(value) => TypedCompKind::Return(self.value(value)),
-            TypedCompKind::Bind(first, binder, rest) => TypedCompKind::Bind(
-                Box::new(self.comp(*first)),
-                binder,
-                Box::new(self.comp(*rest)),
-            ),
-            TypedCompKind::Force(value) => TypedCompKind::Force(self.value(value)),
-            TypedCompKind::Lam(params, body) => {
-                TypedCompKind::Lam(params, Box::new(self.comp(*body)))
-            }
-            TypedCompKind::App {
-                callee,
-                instantiation,
-                args,
-            } => TypedCompKind::App {
-                callee: Box::new(self.comp(*callee)),
-                instantiation,
-                args: args.into_iter().map(|arg| self.value(arg)).collect(),
-            },
-            TypedCompKind::If(condition, yes, no) => TypedCompKind::If(
-                self.value(condition),
-                Box::new(self.comp(*yes)),
-                Box::new(self.comp(*no)),
-            ),
-            TypedCompKind::Prim(op, lhs, rhs) => {
-                TypedCompKind::Prim(op, self.value(lhs), self.value(rhs))
-            }
-            TypedCompKind::Call {
-                callee,
-                instantiation,
-                args,
-            } => TypedCompKind::Call {
-                callee,
-                instantiation,
-                args: args.into_iter().map(|arg| self.value(arg)).collect(),
-            },
-            TypedCompKind::Io(op, args) => {
-                TypedCompKind::Io(op, args.into_iter().map(|arg| self.value(arg)).collect())
-            }
-            TypedCompKind::Error(value) => TypedCompKind::Error(self.value(value)),
-            TypedCompKind::Case(scrutinee, arms) => {
-                if let Some(rewritten) = self.newtype_case(&sig, scrutinee.clone(), &arms) {
-                    return rewritten;
-                }
-                TypedCompKind::Case(
-                    self.value(scrutinee),
-                    arms.into_iter()
-                        .map(|(pattern, body)| (pattern, self.comp(body)))
-                        .collect(),
+                mut fields,
+                ..
+            } if self.constructors.contains(&name)
+                && fields.len() == 1
+                && self.newtype_shape(name, &instantiation).is_some() =>
+            {
+                self.ticks += 1;
+                TypedValue::new(
+                    ty,
+                    TypedValueKind::NewtypeRepr {
+                        constructor: name,
+                        instantiation,
+                        value: Box::new(fields.pop().expect("checked newtype field")),
+                    },
                 )
             }
-            TypedCompKind::FloatBuiltin(op, value) => {
-                TypedCompKind::FloatBuiltin(op, self.value(value))
-            }
-            TypedCompKind::Neg(lane, value) => TypedCompKind::Neg(lane, self.value(value)),
-            TypedCompKind::UnboxedProject(value, field) => {
-                TypedCompKind::UnboxedProject(self.value(value), field)
-            }
-            TypedCompKind::Do {
-                operation,
-                instantiation,
-                args,
-            } => TypedCompKind::Do {
-                operation,
-                instantiation,
-                args: args.into_iter().map(|arg| self.value(arg)).collect(),
-            },
-            TypedCompKind::Handle {
-                body,
-                return_binder,
-                return_body,
-                finally_body,
-                ops,
-            } => TypedCompKind::Handle {
-                body: Box::new(self.comp(*body)),
-                return_binder,
-                return_body: return_body.map(|body| Box::new(self.comp(*body))),
-                finally_body: finally_body.map(|body| Box::new(self.comp(*body))),
-                ops: TypedHandler {
-                    arms: ops
-                        .arms
-                        .into_iter()
-                        .map(|arm| super::TypedHandleOp {
-                            name: arm.name,
-                            instantiation: arm.instantiation,
-                            params: arm.params,
-                            resume: arm.resume,
-                            body: self.comp(arm.body),
-                        })
-                        .collect(),
-                    forwarded: ops.forwarded,
-                },
-            },
-            TypedCompKind::Mask(effects, body) => {
-                TypedCompKind::Mask(effects, Box::new(self.comp(*body)))
-            }
-            TypedCompKind::StrBuiltin {
-                op,
-                instantiation,
-                args,
-            } => TypedCompKind::StrBuiltin {
-                op,
-                instantiation,
-                args: args.into_iter().map(|arg| self.value(arg)).collect(),
-            },
-            TypedCompKind::Dup(value) => TypedCompKind::Dup(self.value(value)),
-            TypedCompKind::Drop(value) => TypedCompKind::Drop(self.value(value)),
-            TypedCompKind::WithReuse { token, freed, body } => TypedCompKind::WithReuse {
-                token,
-                freed: self.value(freed),
-                body: Box::new(self.comp(*body)),
-            },
-            TypedCompKind::Reuse(token, value) => TypedCompKind::Reuse(token, self.value(value)),
-            TypedCompKind::RefNew(value) => TypedCompKind::RefNew(self.value(value)),
-            TypedCompKind::RefGet(value) => TypedCompKind::RefGet(self.value(value)),
-            TypedCompKind::RefSet(cell, value) => {
-                TypedCompKind::RefSet(self.value(cell), self.value(value))
-            }
-            TypedCompKind::InitAt(cell, ctor) => {
-                TypedCompKind::InitAt(self.value(cell), self.value(ctor))
-            }
-        };
-        TypedComp::new(sig, kind)
+            other => TypedValue::new(ty, other),
+        }
     }
 
-    fn newtype_case(
-        &mut self,
-        sig: &CompSig,
-        scrutinee: TypedValue,
-        arms: &[(TypedPattern, TypedComp)],
-    ) -> Option<TypedComp> {
+    fn after_comp(&mut self, _original: &TypedComp, comp: TypedComp, (): &()) -> TypedComp {
+        let TypedCompKind::Case(_, arms) = comp.kind() else {
+            return comp;
+        };
         let [(
             TypedPattern::Ctor {
                 name,
                 instantiation,
                 fields,
             },
-            body,
-        )] = arms
+            _,
+        )] = arms.as_slice()
         else {
-            return None;
+            return comp;
         };
         if !self.constructors.contains(name) || fields.len() != 1 {
-            return None;
+            return comp;
         }
-        let field_ty = self.newtype_shape(*name, instantiation)?;
+        let Some(field_ty) = self.newtype_shape(*name, instantiation) else {
+            return comp;
+        };
         let binder = fields[0]
             .clone()
             .unwrap_or_else(|| TypedBinder::new(Sym::from("_"), field_ty.clone()));
-        let scrutinee = self.value(scrutinee);
+        let constructor = *name;
+        let instantiation = instantiation.clone();
+        let (sig, TypedCompKind::Case(scrutinee, mut arms)) = comp.into_parts() else {
+            unreachable!("checked case")
+        };
+        let (_, body) = arms.pop().expect("one irrefutable arm");
         let projected = TypedValue::new(
             field_ty.clone(),
             TypedValueKind::NewtypeRepr {
-                constructor: *name,
-                instantiation: instantiation.clone(),
+                constructor,
+                instantiation,
                 value: Box::new(scrutinee),
             },
         );
@@ -342,12 +137,14 @@ impl Erase<'_> {
             TypedCompKind::Return(projected),
         );
         self.ticks += 1;
-        Some(TypedComp::new(
-            sig.clone(),
-            TypedCompKind::Bind(Box::new(first), binder, Box::new(self.comp(body.clone()))),
-        ))
+        TypedComp::new(
+            sig,
+            TypedCompKind::Bind(Box::new(first), binder, Box::new(body)),
+        )
     }
+}
 
+impl Erase<'_> {
     fn newtype_shape(
         &self,
         name: Sym,

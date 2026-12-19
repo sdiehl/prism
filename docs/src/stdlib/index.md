@@ -6,7 +6,7 @@ Prism's standard library is ordinary Prism source, not compiler built-ins. A sma
 
 - **Scheme**: `prism-core-hash-v2`
 - **Hash**: `3299ef28ea78fb670d5b3b29d5ae98321bea0b684fa8aa183e8a9654bf9f6797`
-- **Compiler version**: Prism v0.30.0
+- **Compiler version**: Prism v0.31.0
 
 ## Modules
 

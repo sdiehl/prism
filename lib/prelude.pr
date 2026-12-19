@@ -700,7 +700,7 @@ fn arg(i) = env_arg(i)
 -- effect is discharged by a tail-resumptive handler that resumes with the
 -- matching `prim_*` builtin, so the chain fuses to direct calls (no effect-op
 -- allocation), leaving only `{IO | e}`.
-fn run_io(action : (Unit) -> a ! {Console, FileSystem, Random, Entropy, Env, Output | e}) =
+fn run_io(action : (Unit) -> a ! {Console, FileSystem, Random, Entropy, Env, Output, IO | e}) =
   handle (handle handle handle handle handle action(()) with {
       con_read_int() resume k => k(prim_read_int()),
       con_read_line() resume k => k(prim_read_line()),

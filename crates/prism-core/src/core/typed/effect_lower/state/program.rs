@@ -4,6 +4,7 @@ use crate::core::typed::inline::calls_in;
 use crate::core::typed::specialize_support::free_comp_vars;
 use prism_common::fresh::Fresh;
 use prism_common::scc::tarjan_scc;
+use prism_common::worklist::{Descend, Stack, Stk};
 
 use super::super::super::verify::{row_included, union_rows};
 use super::super::abi;
@@ -64,6 +65,21 @@ pub(super) fn stripped_type(
     env: &VerifyEnv,
     ambient: Option<&EffRow>,
 ) -> CoreType {
+    if !threads_at_position(declared) {
+        return declared.clone();
+    }
+    Stack::new()
+        .enter(|stk| stripped_type_step(stk, declared, plan, env, ambient))
+        .finish()
+}
+
+async fn stripped_type_step(
+    stk: &mut Stk,
+    declared: &CoreType,
+    plan: &FoldPlan,
+    env: &VerifyEnv,
+    ambient: Option<&EffRow>,
+) -> CoreType {
     let CoreType::Thunk(inner) = declared else {
         return declared.clone();
     };
@@ -74,11 +90,15 @@ pub(super) fn stripped_type(
     // A mapper can receive the recursive call itself as a callback. Both
     // run under the producer's ambient row when the callback captures its
     // evidence. Other labels stay in the residual row.
-    let params: Vec<_> = fun
-        .params()
-        .iter()
-        .map(|ty| stripped_type(ty, plan, env, ambient))
-        .collect();
+    let mut params = Vec::with_capacity(fun.params().len());
+    for ty in fun.params() {
+        params.push(if threads_at_position(ty) {
+            stk.descend(|stk| stripped_type_step(stk, ty, plan, env, ambient))
+                .await
+        } else {
+            ty.clone()
+        });
+    }
     let row = if row == *fun.body().effects() {
         row
     } else {

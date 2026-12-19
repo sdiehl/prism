@@ -127,11 +127,12 @@ lint: build-release
 
 # Mirror the complete CI check set locally.
 [group('gates')]
-ci: fmt-check clippy stub-check test-programs doc-check feature-matrix test fmt-examples package-world lint artifacts-check
+ci: fmt-check clippy stack-check stub-check test-programs doc-check feature-matrix test fmt-examples package-world lint artifacts-check
 
 # Check embedded Prism inputs and the scanner's regression cases.
 [group('quality')]
 test-programs:
+    python3 -m unittest scripts/test_bisect_passes.py
     python3 scripts/test_check_test_programs.py
     python3 scripts/check_test_programs.py
 
@@ -149,6 +150,11 @@ doc-check:
 [group('tests')]
 verify-opt: build-release
     python3 scripts/verify-opt.py
+
+# Check worker stack sizes and remaining stack growth sites.
+[group('quality')]
+stack-check:
+    python3 scripts/check_stack.py
 
 # Check tracked Rust sources against the reviewed line budgets.
 [group('quality')]

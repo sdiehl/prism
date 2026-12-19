@@ -45,6 +45,7 @@
 //! Each off-tail resumption costs a composed closure. The compiler applies
 //! this optional transformation before choosing handler representations.
 
+use prism_common::worklist::{Descend, Stack, Stk};
 use std::collections::BTreeSet;
 
 use prism_common::fresh::Fresh;
@@ -77,10 +78,10 @@ struct Threader {
 impl Rewrite for Threader {
     type Ctx = ();
 
-    fn comp(&mut self, c: &TypedComp, (): &()) -> TypedComp {
+    async fn comp_step(&mut self, stk: &mut Stk, c: &TypedComp, (): &()) -> TypedComp {
         // Inner handlers first: each handle is rewritten against the answer
         // type it has once everything under it is settled.
-        let descended = self.descend_comp(c, &());
+        let descended = self.descend_comp_step(stk, c, &()).await;
         self.thread(&descended).unwrap_or(descended)
     }
 }
@@ -335,6 +336,17 @@ impl Site<'_> {
     }
 
     fn rewrite(&mut self, c: &TypedComp, aliases: &Aliases) -> Option<TypedComp> {
+        Stack::new()
+            .enter(|stk| self.rewrite_step(stk, c, aliases))
+            .finish()
+    }
+
+    async fn rewrite_step(
+        &mut self,
+        stk: &mut Stk,
+        c: &TypedComp,
+        aliases: &Aliases,
+    ) -> Option<TypedComp> {
         // Nothing left names the resumption: this branch answers directly, and
         // its answer is what the pending post-work is waiting for. A clause
         // that aborts instead of resuming is exactly this case.
@@ -348,11 +360,15 @@ impl Site<'_> {
                 self.resume_under(callee, arg, post)
             }
             TypedCompKind::Bind(head, binder, rest) => {
-                self.rewrite_bind(head, binder, rest, aliases)
+                self.rewrite_bind(stk, head, binder, rest, aliases).await
             }
             TypedCompKind::If(condition, yes, no) => {
-                let yes = self.rewrite(yes, aliases)?;
-                let no = self.rewrite(no, aliases)?;
+                let yes = stk
+                    .descend(|stk| self.rewrite_step(stk, yes, aliases))
+                    .await?;
+                let no = stk
+                    .descend(|stk| self.rewrite_step(stk, no, aliases))
+                    .await?;
                 Some(TypedComp::new(
                     CompSig::new(
                         self.shape.answer.clone(),
@@ -365,7 +381,9 @@ impl Site<'_> {
                 let mut rewritten = Vec::with_capacity(arms.len());
                 let mut row = EffRow::Empty;
                 for (pattern, body) in arms {
-                    let body = self.rewrite(body, aliases)?;
+                    let body = stk
+                        .descend(|stk| self.rewrite_step(stk, body, aliases))
+                        .await?;
                     row = union_effects(&row, body.sig().effects());
                     rewritten.push((pattern.clone(), body));
                 }
@@ -378,8 +396,9 @@ impl Site<'_> {
         }
     }
 
-    fn rewrite_bind(
+    async fn rewrite_bind(
         &mut self,
+        stk: &mut Stk,
         head: &TypedComp,
         binder: &TypedBinder,
         rest: &TypedComp,
@@ -393,7 +412,9 @@ impl Site<'_> {
                 let source = TypedValue::new(self.resumption.ty().clone(), v.kind.clone());
                 let mut extended = aliases.clone();
                 extended.insert(binder.name());
-                let tail = self.rewrite(rest, &extended)?;
+                let tail = stk
+                    .descend(|stk| self.rewrite_step(stk, rest, &extended))
+                    .await?;
                 return Some(bind(ret(source), alias, tail));
             }
         }
@@ -423,7 +444,9 @@ impl Site<'_> {
         if !free_comp_vars(head).is_disjoint(aliases) {
             return None;
         }
-        let tail = self.rewrite(rest, aliases)?;
+        let tail = stk
+            .descend(|stk| self.rewrite_step(stk, rest, aliases))
+            .await?;
         Some(bind(head.clone(), binder.clone(), tail))
     }
 
@@ -470,40 +493,55 @@ impl Site<'_> {
 // sequence. Binds are associative and Core binders are hygienic, so the
 // rotation is a pure normalization; nothing under a suspension moves.
 fn flatten(c: &TypedComp) -> TypedComp {
+    Stack::new().enter(|stk| flatten_step(stk, c)).finish()
+}
+
+async fn flatten_step(stk: &mut Stk, c: &TypedComp) -> TypedComp {
     match c.kind() {
         TypedCompKind::Bind(head, binder, rest) => {
-            splice(flatten(head), binder.clone(), flatten(rest))
+            let head = stk.descend(|stk| flatten_step(stk, head)).await;
+            let rest = stk.descend(|stk| flatten_step(stk, rest)).await;
+            splice(&head, binder.clone(), rest)
         }
-        TypedCompKind::If(condition, yes, no) => TypedComp::new(
-            c.sig().clone(),
-            TypedCompKind::If(
-                condition.clone(),
-                Box::new(flatten(yes)),
-                Box::new(flatten(no)),
-            ),
-        ),
-        TypedCompKind::Case(scrutinee, arms) => TypedComp::new(
-            c.sig().clone(),
-            TypedCompKind::Case(
-                scrutinee.clone(),
-                arms.iter()
-                    .map(|(pattern, body)| (pattern.clone(), flatten(body)))
-                    .collect(),
-            ),
-        ),
+        TypedCompKind::If(condition, yes, no) => {
+            let yes = stk.descend(|stk| flatten_step(stk, yes)).await;
+            let no = stk.descend(|stk| flatten_step(stk, no)).await;
+            TypedComp::new(
+                c.sig().clone(),
+                TypedCompKind::If(condition.clone(), Box::new(yes), Box::new(no)),
+            )
+        }
+        TypedCompKind::Case(scrutinee, arms) => {
+            let mut flat = Vec::with_capacity(arms.len());
+            for (pattern, body) in arms {
+                flat.push((
+                    pattern.clone(),
+                    stk.descend(|stk| flatten_step(stk, body)).await,
+                ));
+            }
+            TypedComp::new(
+                c.sig().clone(),
+                TypedCompKind::Case(scrutinee.clone(), flat),
+            )
+        }
         _ => c.clone(),
     }
 }
 
 // `head ; binder <- ; rest` with an already-flat head rotated out in front.
-fn splice(head: TypedComp, binder: TypedBinder, rest: TypedComp) -> TypedComp {
-    match head.kind() {
-        TypedCompKind::Bind(inner, first, second) => {
-            let spliced = splice(second.as_ref().clone(), binder, rest);
-            bind(inner.as_ref().clone(), first.clone(), spliced)
-        }
-        _ => bind(head, binder, rest),
+fn splice(head: &TypedComp, binder: TypedBinder, rest: TypedComp) -> TypedComp {
+    let mut last = head;
+    let mut steps = Vec::new();
+    while let TypedCompKind::Bind(step, bound, after) = last.kind() {
+        steps.push((step, bound));
+        last = after;
     }
+    steps
+        .into_iter()
+        .rev()
+        .fold(bind(last.clone(), binder, rest), |tail, (step, bound)| {
+            bind(step.as_ref().clone(), bound.clone(), tail)
+        })
 }
 
 // Whether this computation forces the resumption, seen through the let-bound
@@ -605,10 +643,10 @@ fn ret(value: TypedValue) -> TypedComp {
 }
 
 fn force(value: TypedValue) -> TypedComp {
-    let CoreType::Thunk(sig) = value.ty().clone() else {
+    let CoreType::Thunk(sig) = value.ty() else {
         unreachable!("force of a non-thunk binder minted by this pass")
     };
-    TypedComp::new(*sig, TypedCompKind::Force(value))
+    TypedComp::new((**sig).clone(), TypedCompKind::Force(value))
 }
 
 fn app(callee: TypedComp, arg: TypedValue, sig: CompSig) -> TypedComp {

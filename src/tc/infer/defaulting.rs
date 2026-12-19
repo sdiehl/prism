@@ -12,7 +12,10 @@ pub(super) enum NumClass {
 // Default row existentials that no caller can solve. Keep the function's own
 // latent row and rows reachable from parameters; default the rest to empty.
 pub(super) fn default_open_rows(ty: &Type) -> Type {
-    let mut keep = BTreeSet::new();
+    default_except(ty, BTreeSet::new())
+}
+
+pub(super) fn default_except(ty: &Type, mut keep: BTreeSet<u32>) -> Type {
     let mut inner = ty;
     while let Type::Forall(_, b) | Type::RowForall(_, b) = inner {
         inner = b;

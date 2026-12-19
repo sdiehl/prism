@@ -11,7 +11,7 @@ The self-hosted compiler is a pure structural core wrapped in a thin effectful s
 The bootstrap libraries were written to be copied from. Each one settles a design question; do not re-litigate it at a new call site.
 
 - `examples/systemf.pr` is the whole pipeline in miniature and the first thing to read. Its lessons, each of which scales up unchanged: a string-spelled surface tree and an identity-carrying resolved tree are two separate types, and one resolution walk (minting `Data.Name` binders over `Control.Fresh`, resolving references through a lexical `Data.Scope`) is the only code that ever sees a spelling. Substitution downstream is a structural walk comparing identities, so capture is impossible and runtime freshening does not exist. Unbound names are refused at resolution, which is what lets every later pass assume every reference is bound. Metavariables are classes in the payload union-find whose root owns the one descriptor, so there is no shadow solution map to keep aligned.
-- `packages/tc` is the same shape at scale: the split value/computation type grammar, rows normalized by one owner (`row_normalize`, and every consumer normalizes first), the solver as a `State` cell plus an aborting error confined to the checking region, and pure structural operations everywhere else. New checker code extends this file's discipline; it does not invent a second one.
+- `packages/tc` is the same shape at scale: the split value/computation type grammar, rows normalized by one owner (`row_normalize`, and every consumer normalizes first), the solver as a `State` cell plus an aborting error confined to the checking region, and pure structural operations everywhere else. New checker code extends this package's discipline; it does not invent a second one.
 - `lib/std/Syntax` is the seam layer: `Codec` and `TcInput` decode versioned artifacts fail-closed (duplicate ids and out-of-bounds spans are refusals, never repairs), `Walk` supplies the surface tree's layer, `Diagnostic` carries errors as data. Anything that consumes compiler output goes through these, never through ad-hoc string parsing of a dump.
 - `Data.Scope` encodes the binding discipline: scopes are persistent, entering a binding is passing an extended scope down, leaving is just returning. Nothing is ever popped on an exit path, so there is no cleanup to forget.
 - `Data.Pretty` is the one rendering engine. Types, rows, and diagnostics render through `Doc` combinators (`group`, `nest`, `join_docs`), never through string concatenation with hand-managed widths.
@@ -28,7 +28,7 @@ The bootstrap libraries were written to be copied from. Each one settles a desig
 
 ## Traversals: never write the recursion
 
-- A sort joins the generic library by supplying a `Layer` (its `kids` and `rebuild` pair), or by deriving `Plate` once the derive exists, and nothing else. Every strategy in `Control.Rewrite` and every query in `Control.Layer` then comes free. If you are writing a recursive match whose arms all rebuild the same shape, stop: that is a layer traversal.
+- A sort joins the generic library by supplying a `Layer` (its `kids` and `rebuild` pair), or by deriving `Plate`, and nothing else. Every strategy in `Control.Rewrite` and every query in `Control.Layer` then comes free. If you are writing a recursive match whose arms all rebuild the same shape, stop: that is a layer traversal.
 - A pass is a list of local rules. A rule is `(a) -> Option(a) ! {| e}` where `None` means "not here". Compose with `rw_or_else` chains (first match wins, exactly as a hand-written match would), scope with `rw_at` and `rw_where`, make total with `rw_try`, finish with `rw_apply`. A rule list reads as a spec; a monolithic recursion does not.
 - Prefer many small named rules over one clever one. Each rule is testable alone, and the composition order is visible at the one place the pass is assembled.
 - Fixpoints take explicit fuel and report convergence. A diverging rule set must be a failed assertion, never a hang.
@@ -52,7 +52,7 @@ The bootstrap libraries were written to be copied from. Each one settles a desig
 
 ## Deriving: never write what the compiler writes
 
-- `Eq, Show` on every ADT by default. `Serialize` and `Stable` at artifact seams. `Lens` on record-heavy state. `Plate` on tree sorts the day it exists. `Arbitrary` on anything a law suite touches.
+- `Eq, Show` on every ADT by default. `Serialize` and `Stable` at artifact seams. `Lens` on record-heavy state. `Plate` on tree sorts. `Arbitrary` on anything a law suite touches.
 - If you find yourself writing an equality, a printer, a field accessor chain, a child list, or a generator by hand, check the deriving list first. A hand copy of derivable code is a drift bug waiting for its rename.
 
 ## Optics on state

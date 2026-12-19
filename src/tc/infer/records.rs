@@ -1,4 +1,5 @@
 use marginalia::Span;
+use prism_common::worklist::Stk;
 
 use super::paths::{field_prefix, show_path};
 use crate::error::{suggest, ErrKind, TypeError};
@@ -9,21 +10,22 @@ use crate::types::ty::Type;
 use super::super::{Env, FieldRef, Tc};
 
 impl Tc<'_> {
-    pub(super) fn synth_record_create(
+    pub(super) async fn synth_record_create(
         &mut self,
+        stk: &mut Stk,
         env: &Env,
         ctor_name: &str,
         field_exprs: &[(String, S<Expr<Core>>)],
         span: Span,
     ) -> Result<Type, TypeError> {
-        let info = self.ctors.get(ctor_name).cloned().ok_or_else(|| {
+        let info = self.session.ctors.get(ctor_name).cloned().ok_or_else(|| {
             ErrKind::UnknownRecordCtor {
                 ctor: ctor_name.to_string(),
             }
             .at(span)
             .maybe_help(suggest::suggestion(
                 ctor_name,
-                self.ctors.keys().map(|k| names::bare_name(k)),
+                self.session.ctors.keys().map(|k| names::bare_name(k)),
             ))
         })?;
         if info.fields.is_empty() {
@@ -51,7 +53,7 @@ impl Tc<'_> {
                 })?;
             let ft = info.args[fi].instantiate(&tsubs, &rsubs);
             let ft = self.apply(&ft);
-            self.check(env, field_expr, &ft)?;
+            self.check_child(stk, env, field_expr, &ft).await?;
         }
         let missing: Vec<&str> = info
             .fields
@@ -69,25 +71,27 @@ impl Tc<'_> {
         Ok(self.apply(&result))
     }
 
-    pub(super) fn synth_record_update(
+    pub(super) async fn synth_record_update(
         &mut self,
+        stk: &mut Stk,
         env: &Env,
         base_expr: &S<Expr<Core>>,
         ctor_name: &str,
         field_exprs: &[(String, S<Expr<Core>>)],
         span: Span,
     ) -> Result<Type, TypeError> {
-        let info = self.ctors.get(ctor_name).cloned().ok_or_else(|| {
+        let info = self.session.ctors.get(ctor_name).cloned().ok_or_else(|| {
             ErrKind::UnknownRecordCtor {
                 ctor: ctor_name.to_string(),
             }
             .at(span)
             .maybe_help(suggest::suggestion(
                 ctor_name,
-                self.ctors.keys().map(|k| names::bare_name(k)),
+                self.session.ctors.keys().map(|k| names::bare_name(k)),
             ))
         })?;
         let constructor_count = self
+            .session
             .ctors
             .values()
             .filter(|candidate| candidate.type_name == info.type_name)
@@ -101,7 +105,7 @@ impl Tc<'_> {
             .at(span));
         }
         let (result_ty, tsubs, rsubs) = self.open_ctor(&info);
-        self.check(env, base_expr, &result_ty)?;
+        self.check_child(stk, env, base_expr, &result_ty).await?;
         for (field_name, field_expr) in field_exprs {
             let fi = info
                 .fields
@@ -120,20 +124,21 @@ impl Tc<'_> {
                 })?;
             let ft = info.args[fi].instantiate(&tsubs, &rsubs);
             let ft = self.apply(&ft);
-            self.check(env, field_expr, &ft)?;
+            self.check_child(stk, env, field_expr, &ft).await?;
         }
         Ok(self.apply(&result_ty))
     }
 
-    pub(super) fn update_path(
+    pub(super) async fn update_path(
         &mut self,
+        stk: &mut Stk,
         env: &Env,
         base: &S<Expr<Core>>,
         ups: &[(Vec<PathStep<Core>>, PathOp<Core>)],
         id: NodeId,
         span: Span,
     ) -> Result<Type, TypeError> {
-        let tb = self.synth(env, base)?;
+        let tb = self.synth_child(stk, env, base).await?;
         let tb = self.apply(&tb);
         for (i, (p, _)) in ups.iter().enumerate() {
             for (q, _) in &ups[i + 1..] {
@@ -178,14 +183,15 @@ impl Tc<'_> {
             // required pure: its call is synthesized in elaboration, where a
             // residual effect row would escape the syntactic effect analysis.
             match op {
-                PathOp::Set(val) => self.check(env, val, &cur)?,
+                PathOp::Set(val) => self.check_child(stk, env, val, &cur).await?,
                 PathOp::Modify(f) => {
-                    self.check(env, f, &Type::fun(vec![cur.clone()], cur.clone()))?;
+                    self.check_child(stk, env, f, &Type::fun(vec![cur.clone()], cur.clone()))
+                        .await?;
                 }
             }
             chains.push(chain);
         }
-        self.path_res.insert(id, chains);
+        self.module.path_res.insert(id, chains);
         Ok(self.apply(&tb))
     }
 }

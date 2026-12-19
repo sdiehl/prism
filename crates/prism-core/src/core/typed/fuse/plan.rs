@@ -6,6 +6,7 @@ use super::{
     TypedBinder, TypedComp, TypedCompKind, TypedCoreFn, TypedValue, TypedValueKind, FRESH_FUSE,
     SIZE_BUDGET, UNFOLD_BUDGET,
 };
+use prism_common::worklist::{Descend, Stack, Stk};
 
 // --- join emission --------------------------------------------------------------
 
@@ -55,7 +56,7 @@ pub(super) fn build_join(consumer: &Consumer, seed: &StreamExpr, cx: &mut Cx) ->
             stream_paths: &stream_paths,
             cx,
         };
-        r.residual(&step)?
+        Stack::new().enter(|stk| r.residual(stk, &step)).finish()?
     };
     // Bake invariant abstracted positions to their seed values.
     let body = subst(&body0, &bakes, cx);
@@ -101,15 +102,21 @@ pub(super) fn build_join(consumer: &Consumer, seed: &StreamExpr, cx: &mut Cx) ->
 // concrete so their applications inline during driving.
 fn abstract_stream(s: &StreamExpr, cx: &mut Cx) -> (StreamExpr, BTreeMap<Sym, TypedValue>) {
     let mut init = BTreeMap::new();
-    let out = abstract_go(s, &mut init, cx);
+    let out = Stack::new()
+        .enter(|stk| abstract_go(stk, s, &mut init, cx))
+        .finish();
     (out, init)
 }
 
-fn abstract_go(s: &StreamExpr, init: &mut BTreeMap<Sym, TypedValue>, cx: &mut Cx) -> StreamExpr {
-    let args = s
-        .args
-        .iter()
-        .map(|a| match a {
+async fn abstract_go(
+    stk: &mut Stk,
+    s: &StreamExpr,
+    init: &mut BTreeMap<Sym, TypedValue>,
+    cx: &mut Cx,
+) -> StreamExpr {
+    let mut args = Vec::with_capacity(s.args.len());
+    for a in &s.args {
+        args.push(match a {
             Arg::Val(v) if matches!(&peel(v).kind, TypedValueKind::Thunk(_)) => Arg::Val(v.clone()),
             Arg::Val(v) => {
                 let f = next_fresh(&mut cx.fresh, FRESH_FUSE);
@@ -122,9 +129,11 @@ fn abstract_go(s: &StreamExpr, init: &mut BTreeMap<Sym, TypedValue>, cx: &mut Cx
                     },
                 ))
             }
-            Arg::Stream(inner) => Arg::Stream(Box::new(abstract_go(inner, init, cx))),
-        })
-        .collect();
+            Arg::Stream(inner) => Arg::Stream(Box::new(
+                stk.descend(|stk| abstract_go(stk, inner, init, cx)).await,
+            )),
+        });
+    }
     StreamExpr {
         comb: s.comb,
         instantiation: s.instantiation.clone(),
@@ -135,6 +144,20 @@ fn abstract_go(s: &StreamExpr, init: &mut BTreeMap<Sym, TypedValue>, cx: &mut Cx
 // Walk the abstracted seed and its one-step tail in parallel, sorting each
 // abstracted position into an advancing parameter or a baked invariant.
 pub(super) fn classify(
+    sym: &StreamExpr,
+    tail: &StreamExpr,
+    init: &BTreeMap<Sym, TypedValue>,
+    path: &mut Vec<usize>,
+    params: &mut Vec<StreamParam>,
+    bakes: &mut BTreeMap<Sym, TypedValue>,
+) -> Option<()> {
+    Stack::new()
+        .enter(|stk| classify_step(stk, sym, tail, init, path, params, bakes))
+        .finish()
+}
+
+async fn classify_step(
+    stk: &mut Stk,
     sym: &StreamExpr,
     tail: &StreamExpr,
     init: &BTreeMap<Sym, TypedValue>,
@@ -171,7 +194,10 @@ pub(super) fn classify(
                     return None;
                 }
             }
-            (Arg::Stream(si), Arg::Stream(ti)) => classify(si, ti, init, path, params, bakes)?,
+            (Arg::Stream(si), Arg::Stream(ti)) => {
+                stk.descend(|stk| classify_step(stk, si, ti, init, path, params, bakes))
+                    .await?;
+            }
             _ => return None,
         }
         path.pop();
@@ -193,15 +219,19 @@ fn collect_tail(step: &Step) -> Option<StreamExpr> {
     }
 }
 
+// Leaf tails in left-to-right order.
 fn gather_tails<'a>(step: &'a Step, out: &mut Vec<&'a StreamExpr>) {
-    match step {
-        Step::Done => {}
-        Step::Yield { next, .. } | Step::Skip { next } => out.push(next),
-        Step::Branch { then, els, .. } => {
-            gather_tails(then, out);
-            gather_tails(els, out);
+    let mut pending = vec![step];
+    while let Some(step) = pending.pop() {
+        match step {
+            Step::Done => {}
+            Step::Yield { next, .. } | Step::Skip { next } => out.push(next),
+            Step::Branch { then, els, .. } => {
+                pending.push(els);
+                pending.push(then);
+            }
+            Step::Let { body, .. } => pending.push(body),
         }
-        Step::Let { body, .. } => gather_tails(body, out),
     }
 }
 
@@ -216,7 +246,7 @@ struct Res<'a> {
 }
 
 impl Res<'_> {
-    fn residual(&mut self, step: &Step) -> Option<TypedComp> {
+    async fn residual(&mut self, stk: &mut Stk, step: &Step) -> Option<TypedComp> {
         match step {
             Step::Done => Some(subst(
                 &self.consumer.done_body,
@@ -241,8 +271,8 @@ impl Res<'_> {
                 normalize(&done, self.cx)
             }
             Step::Branch { cond, then, els } => {
-                let t = self.residual(then)?;
-                let e = self.residual(els)?;
+                let t = stk.descend(|stk| self.residual(stk, then)).await?;
+                let e = stk.descend(|stk| self.residual(stk, els)).await?;
                 let sig = CompSig::new(
                     t.sig().result().clone(),
                     union_effects(t.sig().effects(), e.sig().effects()),
@@ -253,7 +283,7 @@ impl Res<'_> {
                 ))
             }
             Step::Let { binder, comp, body } => {
-                let b = self.residual(body)?;
+                let b = stk.descend(|stk| self.residual(stk, body)).await?;
                 let sig = CompSig::new(
                     b.sig().result().clone(),
                     union_effects(comp.sig().effects(), b.sig().effects()),
@@ -292,18 +322,27 @@ impl Res<'_> {
 // Replace the trailing `Return(Unit)` marker (the stripped self-call) with
 // `repl`.
 fn graft_return(body: &TypedComp, repl: TypedComp) -> Option<TypedComp> {
-    match body.kind() {
-        TypedCompKind::Return(value) if matches!(value.kind(), TypedValueKind::Unit) => Some(repl),
-        TypedCompKind::Bind(first, binder, rest) => Some(TypedComp::new(
-            body.sig().clone(),
-            TypedCompKind::Bind(
-                first.clone(),
-                binder.clone(),
-                Box::new(graft_return(rest, repl)?),
-            ),
-        )),
-        _ => None,
+    let mut spine = Vec::new();
+    let mut cur = body;
+    while let TypedCompKind::Bind(first, binder, rest) = cur.kind() {
+        spine.push((cur.sig(), first, binder));
+        cur = rest;
     }
+    if !matches!(cur.kind(), TypedCompKind::Return(value) if matches!(value.kind(), TypedValueKind::Unit))
+    {
+        return None;
+    }
+    Some(
+        spine
+            .into_iter()
+            .rev()
+            .fold(repl, |rest, (sig, first, binder)| {
+                TypedComp::new(
+                    sig.clone(),
+                    TypedCompKind::Bind(first.clone(), binder.clone(), Box::new(rest)),
+                )
+            }),
+    )
 }
 
 // Read the value at `path` (a sequence of argument indices descending through
@@ -324,11 +363,17 @@ fn read_at_path(se: &StreamExpr, path: &[usize]) -> Option<TypedValue> {
 }
 
 fn step_size(step: &Step) -> usize {
-    match step {
-        Step::Done | Step::Yield { .. } | Step::Skip { .. } => 1,
-        Step::Branch { then, els, .. } => 1 + step_size(then) + step_size(els),
-        Step::Let { body, .. } => 1 + step_size(body),
+    let mut size = 0;
+    let mut pending = vec![step];
+    while let Some(step) = pending.pop() {
+        size += 1;
+        match step {
+            Step::Done | Step::Yield { .. } | Step::Skip { .. } => {}
+            Step::Branch { then, els, .. } => pending.extend([&**then, &**els]),
+            Step::Let { body, .. } => pending.push(body),
+        }
     }
+    size
 }
 
 // Structural equality of two pipeline tails, ignoring closure (thunk)
@@ -336,23 +381,52 @@ fn step_size(step: &Step) -> usize {
 // alpha-rename of a baked closure's binder must not make two
 // otherwise-identical tails disagree.
 pub(super) fn stream_eq(a: &StreamExpr, b: &StreamExpr) -> bool {
-    a.comb == b.comb
-        && a.args.len() == b.args.len()
-        && a.args.iter().zip(&b.args).all(|(x, y)| match (x, y) {
-            (Arg::Stream(xi), Arg::Stream(yi)) => stream_eq(xi, yi),
-            (Arg::Val(xv), Arg::Val(yv)) => {
-                (matches!(&peel(xv).kind, TypedValueKind::Thunk(_))
-                    && matches!(&peel(yv).kind, TypedValueKind::Thunk(_)))
-                    || value_eq(xv, yv)
+    let mut pending = vec![(a, b)];
+    while let Some((a, b)) = pending.pop() {
+        if a.comb != b.comb || a.args.len() != b.args.len() {
+            return false;
+        }
+        for pair in a.args.iter().zip(&b.args) {
+            let same = match pair {
+                (Arg::Stream(xi), Arg::Stream(yi)) => {
+                    pending.push((xi, yi));
+                    true
+                }
+                (Arg::Val(xv), Arg::Val(yv)) => {
+                    (matches!(&peel(xv).kind, TypedValueKind::Thunk(_))
+                        && matches!(&peel(yv).kind, TypedValueKind::Thunk(_)))
+                        || value_eq(xv, yv)
+                }
+                _ => false,
+            };
+            if !same {
+                return false;
             }
-            _ => false,
-        })
+        }
+    }
+    true
 }
 
 // Value equality as the erased legacy pass computes it: floats by bit pattern
 // (recursively through constructors and tuples), representation wrappers
 // invisible, and everything else by erased structural equality.
 fn value_eq(a: &TypedValue, b: &TypedValue) -> bool {
+    let mut pending = vec![(a, b)];
+    while let Some((a, b)) = pending.pop() {
+        if !shallow_value_eq(a, b, &mut pending) {
+            return false;
+        }
+    }
+    true
+}
+
+// Compare the heads of `a` and `b`, deferring paired constructor and tuple
+// fields to `pending`.
+fn shallow_value_eq<'a>(
+    a: &'a TypedValue,
+    b: &'a TypedValue,
+    pending: &mut Vec<(&'a TypedValue, &'a TypedValue)>,
+) -> bool {
     match (&peel(a).kind, &peel(b).kind) {
         (TypedValueKind::Float(x), TypedValueKind::Float(y)) => x.to_bits() == y.to_bits(),
         (
@@ -369,13 +443,18 @@ fn value_eq(a: &TypedValue, b: &TypedValue) -> bool {
                 ..
             },
         ) => {
-            xn == yn
-                && xt == yt
-                && xs.len() == ys.len()
-                && xs.iter().zip(ys).all(|(x, y)| value_eq(x, y))
+            let same = xn == yn && xt == yt && xs.len() == ys.len();
+            if same {
+                pending.extend(xs.iter().zip(ys));
+            }
+            same
         }
         (TypedValueKind::Tuple(xs), TypedValueKind::Tuple(ys)) => {
-            xs.len() == ys.len() && xs.iter().zip(ys).all(|(x, y)| value_eq(x, y))
+            let same = xs.len() == ys.len();
+            if same {
+                pending.extend(xs.iter().zip(ys));
+            }
+            same
         }
         _ => a.clone().erase() == b.clone().erase(),
     }

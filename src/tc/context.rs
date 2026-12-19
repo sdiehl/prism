@@ -3,7 +3,8 @@ use std::ops::Deref;
 
 use super::{Entry, Env, Tc, TcErr};
 use crate::sym::Sym;
-use crate::types::ty::{EffRow, Label, Type};
+use crate::types::ty::{EffRow, Type};
+use crate::types::{rebuild_row, rebuild_type, Rebuild, Step};
 
 // Shown when an effect-row unification references a row variable that has already
 // left the typing context (a row-scope escape). One canonical home, referenced by
@@ -33,19 +34,19 @@ impl Tc<'_> {
     // Per-declaration reset keeps the pinned `var` state existentials live;
     // each is referenced by exactly one declaration's get/put ops.
     pub(super) fn reset_ctx(&mut self) {
-        self.ctx.clear();
-        self.ctx.extend((0..self.seeds).map(Entry::Ex));
-        self.row_ctx.clear();
+        self.decl.ctx.clear();
+        self.decl.ctx.extend((0..self.session.seeds).map(Entry::Ex));
+        self.expr.row_ctx.clear();
         // Spans a failed declaration never reached generalization for. Their
         // solutions are being discarded here, so rendering them later would report
         // types from a context that no longer exists.
-        self.deferred_spans.clear();
+        self.decl.deferred_spans.clear();
     }
 
     pub(super) fn push_ex(&mut self) -> u32 {
         let v = self.next;
         self.next += 1;
-        self.ctx.push(Entry::Ex(v));
+        self.decl.ctx.push(Entry::Ex(v));
         v
     }
 
@@ -58,13 +59,13 @@ impl Tc<'_> {
     pub(super) fn push_ex_row(&mut self) -> u32 {
         let v = self.next;
         self.next += 1;
-        self.ctx.push(Entry::ExRow(v));
+        self.decl.ctx.push(Entry::ExRow(v));
         v
     }
 
     // The tails of the current row scope and every scope enclosing it.
     pub(super) fn enclosing_tails(&self) -> Vec<u32> {
-        self.cur_row.as_ref().map_or_else(Vec::new, |scope| {
+        self.expr.cur_row.as_ref().map_or_else(Vec::new, |scope| {
             let mut tails = scope.outer.clone();
             tails.push(scope.tail);
             tails
@@ -78,18 +79,45 @@ impl Tc<'_> {
         scope: &[(Sym, Vec<Type>)],
         f: impl FnOnce(&mut Self) -> R,
     ) -> R {
-        let depth = self.row_ctx.len();
-        self.row_ctx.extend(scope.iter().cloned());
+        let depth = self.expr.row_ctx.len();
+        self.expr.row_ctx.extend(scope.iter().cloned());
         let r = f(self);
-        self.row_ctx.truncate(depth);
+        self.expr.row_ctx.truncate(depth);
         r
     }
 
-    fn solved_row(&self, v: u32) -> Option<EffRow> {
-        match &self.ctx[self.ctx.position(v)?] {
-            Entry::SolvedRow(_, solution) => Some(solution.clone()),
+    fn solved_row(&self, v: u32) -> Option<&EffRow> {
+        match &self.decl.ctx[self.decl.ctx.position(v)?] {
+            Entry::SolvedRow(_, solution) => Some(solution),
             _ => None,
         }
+    }
+
+    fn check_signature_solution(&self, v: u32, r: &EffRow) -> Result<(), TcErr> {
+        let rigids = &self.decl.ctx.signature_rigids;
+        for (&id, &(decl, name)) in rigids {
+            if self.apply_row(&EffRow::Exist(id)) != EffRow::Exist(v) {
+                continue;
+            }
+            // Siblings can share a representative. Two binders of the
+            // same signature must remain independently instantiable.
+            let actual = if matches!(r, EffRow::Exist(_)) {
+                let Some((_, (_, other))) = rigids.iter().find(|(key, (owner, _))| {
+                    *owner == decl && self.apply_row(&EffRow::Exist(**key)) == *r
+                }) else {
+                    continue;
+                };
+                other.to_string()
+            } else if let EffRow::Extend(label, _) = r {
+                format!("a row requiring {}", label.show())
+            } else {
+                r.show()
+            };
+            return Err(TcErr::Keep(format!(
+                "rigid row `{name}` in the signature of `{decl}` cannot be specialized to `{actual}`"
+            )));
+        }
+        Ok(())
     }
 
     pub(super) fn solve_row(&mut self, v: u32, r: &EffRow) -> Result<(), TcErr> {
@@ -105,6 +133,9 @@ impl Tc<'_> {
         // cross the owner's level; otherwise an alias can hide the actual young
         // variable until after its marker has been dropped.
         let mut r = self.apply_row(r);
+        // A signature row may acquire a fresh representative through level
+        // lowering, but cannot gain labels, close, or alias another universal.
+        self.check_signature_solution(v, &r)?;
         let row_ty = Type::Row(r.clone());
         let mut row_exs = BTreeSet::new();
         row_ty.free_exist_row(&mut row_exs);
@@ -169,8 +200,8 @@ impl Tc<'_> {
             // The proxy takes over the young variable's identity, so any side
             // classification keyed by id must follow it: a tooltip scaffold tail
             // rebased here is still a scaffold, not a genuinely open row.
-            if self.tooltip_row_scaffolds.contains(&old) {
-                self.tooltip_row_scaffolds.insert(new);
+            if self.decl.tooltip_row_scaffolds.contains(&old) {
+                self.decl.tooltip_row_scaffolds.insert(new);
             }
             row_proxies.push((old, new));
         }
@@ -178,7 +209,7 @@ impl Tc<'_> {
             let mut entries = Vec::with_capacity(type_proxies.len() + row_proxies.len());
             entries.extend(type_proxies.iter().map(|(_, new)| Entry::Ex(*new)));
             entries.extend(row_proxies.iter().map(|(_, new)| Entry::ExRow(*new)));
-            self.ctx.splice(owner..owner, entries);
+            self.decl.ctx.splice(owner..owner, entries);
 
             for (old, new) in &type_proxies {
                 r = r.map_args(&|arg| arg.subst_exist(*old, &Type::Exist(*new)));
@@ -204,7 +235,7 @@ impl Tc<'_> {
         let i = self
             .index_unsolved_ex_row(v)
             .ok_or_else(|| TcErr::Ice(format!("solve_row: ^{v} escaped during rebasing")))?;
-        self.ctx.solve(i, Entry::SolvedRow(v, r));
+        self.decl.ctx.solve(i, Entry::SolvedRow(v, r));
         Ok(())
     }
 
@@ -224,69 +255,67 @@ impl Tc<'_> {
             .index_unsolved_ex_row(a)
             .ok_or_else(|| TcErr::Ice(format!("splice_solved_row: ^{a} not in context")))?;
         let repl = new_rows.iter().map(|r| Entry::ExRow(*r));
-        self.ctx.splice(pos..pos, repl);
+        self.decl.ctx.splice(pos..pos, repl);
         self.solve_row(a, solved)
     }
 
     pub(super) fn apply_row(&self, r: &EffRow) -> EffRow {
-        match r {
-            EffRow::Exist(v) => self
-                .solved_row(*v)
-                .map_or_else(|| r.clone(), |s| self.apply_row(&s)),
-            EffRow::Extend(l, rest) => EffRow::Extend(
-                Label {
-                    name: l.name,
-                    args: l.args.iter().map(|a| self.apply(a)).collect(),
-                },
-                Box::new(self.apply_row(rest)),
-            ),
-            other => other.clone(),
-        }
+        rebuild_row(&mut Solved(self), r)
     }
 
     pub(super) fn index_ex(&self, v: u32) -> Option<usize> {
-        self.ctx
+        self.decl
+            .ctx
             .position(v)
-            .filter(|&i| matches!(self.ctx[i], Entry::Ex(_) | Entry::Solved(..)))
+            .filter(|&i| matches!(self.decl.ctx[i], Entry::Ex(_) | Entry::Solved(..)))
     }
 
     pub(super) fn index_ex_row(&self, v: u32) -> Option<usize> {
-        self.ctx
+        self.decl
+            .ctx
             .position(v)
-            .filter(|&i| matches!(self.ctx[i], Entry::ExRow(_) | Entry::SolvedRow(..)))
+            .filter(|&i| matches!(self.decl.ctx[i], Entry::ExRow(_) | Entry::SolvedRow(..)))
     }
 
     fn index_unsolved_ex(&self, v: u32) -> Option<usize> {
-        self.ctx
+        self.decl
+            .ctx
             .position(v)
-            .filter(|&i| matches!(self.ctx[i], Entry::Ex(_)))
+            .filter(|&i| matches!(self.decl.ctx[i], Entry::Ex(_)))
     }
 
     fn index_unsolved_ex_row(&self, v: u32) -> Option<usize> {
-        self.ctx
+        self.decl
+            .ctx
             .position(v)
-            .filter(|&i| matches!(self.ctx[i], Entry::ExRow(_)))
+            .filter(|&i| matches!(self.decl.ctx[i], Entry::ExRow(_)))
     }
 
     // Position of a rigid type-variable (skolem) in the context, the `Uni`
     // analogue of `index_ex`. Leftmost, matching `drop_uni`'s truncation point,
     // so the scope test agrees with the entry that actually gets dropped.
     fn index_uni(&self, n: Sym) -> Option<usize> {
-        self.ctx
+        self.decl
+            .ctx
             .iter()
             .position(|e| matches!(e, Entry::Uni(w) if *w == n))
     }
 
     // Position of a rigid row-variable (row skolem), the `RowUni` analogue.
     fn index_row_uni(&self, n: Sym) -> Option<usize> {
-        self.ctx
+        self.decl
+            .ctx
             .iter()
             .position(|e| matches!(e, Entry::RowUni(w) if *w == n))
     }
 
     pub(super) fn solved(&self, v: u32) -> Option<Type> {
-        match &self.ctx[self.ctx.position(v)?] {
-            Entry::Solved(_, solution) => Some(solution.clone()),
+        self.solution(v).cloned()
+    }
+
+    fn solution(&self, v: u32) -> Option<&Type> {
+        match &self.decl.ctx[self.decl.ctx.position(v)?] {
+            Entry::Solved(_, solution) => Some(solution),
             _ => None,
         }
     }
@@ -308,7 +337,7 @@ impl Tc<'_> {
                 t.show()
             )));
         }
-        self.ctx.solve(i, Entry::Solved(v, t));
+        self.decl.ctx.solve(i, Entry::Solved(v, t));
         Ok(())
     }
 
@@ -331,7 +360,7 @@ impl Tc<'_> {
     fn scope_escape(&self, i: usize) -> Option<&'static str> {
         let mut dropped_ex = BTreeSet::new();
         let mut dropped_rows = BTreeSet::new();
-        for e in &self.ctx[i..] {
+        for e in &self.decl.ctx[i..] {
             match e {
                 Entry::Ex(w) | Entry::Solved(w, _) => {
                     dropped_ex.insert(*w);
@@ -342,7 +371,7 @@ impl Tc<'_> {
                 Entry::Uni(_) | Entry::RowUni(_) | Entry::Marker(_) => {}
             }
         }
-        for e in &self.ctx[..i] {
+        for e in &self.decl.ctx[..i] {
             let ty = match e {
                 Entry::Solved(_, ty) => Some(ty.clone()),
                 Entry::SolvedRow(_, row) => Some(Type::Row(row.clone())),
@@ -370,6 +399,7 @@ impl Tc<'_> {
 
     pub(super) fn drop_marker(&mut self, m: u32) -> Result<(), TcErr> {
         if let Some(i) = self
+            .decl
             .ctx
             .iter()
             .position(|e| matches!(e, Entry::Marker(w) if *w == m))
@@ -377,13 +407,14 @@ impl Tc<'_> {
             if let Some(msg) = self.scope_escape(i) {
                 return Err(TcErr::Ice(msg.into()));
             }
-            self.ctx.truncate(i);
+            self.decl.ctx.truncate(i);
         }
         Ok(())
     }
 
     pub(super) fn drop_uni(&mut self, n: Sym) -> Result<(), TcErr> {
         if let Some(i) = self
+            .decl
             .ctx
             .iter()
             .position(|e| matches!(e, Entry::Uni(w) if *w == n))
@@ -391,7 +422,7 @@ impl Tc<'_> {
             if let Some(msg) = self.scope_escape(i) {
                 return Err(TcErr::Ice(msg.into()));
             }
-            self.ctx.truncate(i);
+            self.decl.ctx.truncate(i);
         }
         Ok(())
     }
@@ -401,11 +432,12 @@ impl Tc<'_> {
     // Escape into an outer existential is refused at solve time by
     // `well_formed_before`, so there is nothing to re-check here.
     pub(super) fn retire_unis(&mut self, ns: &[Sym]) {
-        self.ctx.retire_unis(ns);
+        self.decl.ctx.retire_unis(ns);
     }
 
     pub(super) fn drop_row_uni(&mut self, n: Sym) -> Result<(), TcErr> {
         if let Some(i) = self
+            .decl
             .ctx
             .iter()
             .position(|e| matches!(e, Entry::RowUni(w) if *w == n))
@@ -413,7 +445,7 @@ impl Tc<'_> {
             if let Some(msg) = self.scope_escape(i) {
                 return Err(TcErr::Ice(msg.into()));
             }
-            self.ctx.truncate(i);
+            self.decl.ctx.truncate(i);
         }
         Ok(())
     }
@@ -426,32 +458,7 @@ impl Tc<'_> {
     }
 
     pub(super) fn apply(&self, t: &Type) -> Type {
-        match t {
-            Type::Exist(v) => self
-                .solved(*v)
-                .map_or_else(|| t.clone(), |s| self.apply(&s)),
-            Type::Forall(n, b) => Type::Forall(*n, Box::new(self.apply(b))),
-            Type::RowForall(n, b) => Type::RowForall(*n, Box::new(self.apply(b))),
-            Type::Fun(ps, row, r) => Type::Fun(
-                ps.iter().map(|p| self.apply(p)).collect(),
-                self.apply_row(row),
-                Box::new(self.apply(r)),
-            ),
-            // Re-reduce an application once its head existential resolves.
-            Type::App(h, a) => Type::app(self.apply(h), self.apply(a)),
-            Type::Con(n, ps) => Type::Con(*n, ps.iter().map(|p| self.apply(p)).collect()),
-            Type::Tuple(ts) => Type::Tuple(ts.iter().map(|t| self.apply(t)).collect()),
-            Type::UnboxedTuple(ts) => {
-                Type::UnboxedTuple(ts.iter().map(|t| self.apply(t)).collect())
-            }
-            Type::UnboxedRecord(fs) => {
-                Type::UnboxedRecord(fs.iter().map(|(n, t)| (*n, self.apply(t))).collect())
-            }
-            Type::OrNull(a) => Type::OrNull(Box::new(self.apply(a))),
-            Type::Coeffect(a, r) => Type::Coeffect(Box::new(self.apply(a)), r.clone()),
-            Type::Row(r) => Type::Row(self.apply_row(r)),
-            other => other.clone(),
-        }
+        rebuild_type(&mut Solved(self), t)
     }
 
     // A candidate solution for existential `a` is well-scoped only if every free
@@ -568,7 +575,7 @@ impl Tc<'_> {
         repl.push(Entry::ExRow(row));
         repl.push(Entry::Ex(ret));
         repl.push(Entry::Solved(a, fun));
-        self.ctx.splice(pos..pos + 1, repl);
+        self.decl.ctx.splice(pos..pos + 1, repl);
         Ok(())
     }
 
@@ -585,7 +592,7 @@ impl Tc<'_> {
             .ok_or_else(|| TcErr::Ice(format!("splice_solved: ^{a} escaped scope")))?;
         let mut repl: Vec<Entry> = new_exs.iter().map(|e| Entry::Ex(*e)).collect();
         repl.push(Entry::Solved(a, solved));
-        self.ctx.splice(pos..pos + 1, repl);
+        self.decl.ctx.splice(pos..pos + 1, repl);
         Ok(())
     }
 
@@ -596,7 +603,7 @@ impl Tc<'_> {
         let pos = self
             .index_unsolved_ex(a)
             .ok_or_else(|| TcErr::Ice(format!("articulate_row_type: ^{a} escaped scope")))?;
-        self.ctx.splice(
+        self.decl.ctx.splice(
             pos..pos + 1,
             [
                 Entry::ExRow(row),
@@ -651,7 +658,7 @@ impl Tc<'_> {
     // solution and strands it unresolvable.
     fn obligated_exists(&self) -> BTreeSet<u32> {
         let mut exs = BTreeSet::new();
-        for wanted in &self.wanted {
+        for wanted in &self.decl.wanted {
             for (_, ty, _) in &wanted.items {
                 self.apply(ty).free_exist(&mut exs);
             }
@@ -938,67 +945,49 @@ impl Renames {
     }
 }
 
-fn avoid_forall_capture(t: &Type, target_names: &BTreeSet<Sym>) -> Type {
-    match t {
-        Type::Forall(n, body) if target_names.contains(n) => {
-            let mut taken = target_names.clone();
-            collect_type_names(body, &mut taken);
-            let fresh = fresh_type_name(&taken);
-            let renamed = body.subst_var(*n, &Type::Var(fresh));
-            Type::Forall(
-                fresh,
-                Box::new(avoid_forall_capture(&renamed, target_names)),
-            )
+// Substitutes solved existentials, following a solution into its own solved
+// existentials, and reduces an application once its head resolves.
+struct Solved<'a, 'tc>(&'a Tc<'tc>);
+
+impl<'a> Rebuild<'a> for Solved<'a, '_> {
+    fn ty(&mut self, t: &'a Type) -> Step<'a, Type> {
+        match t {
+            Type::Exist(v) => self.0.solution(*v).map_or(Step::Walk, Step::Go),
+            _ => Step::Walk,
         }
-        Type::Forall(n, body) => {
-            Type::Forall(*n, Box::new(avoid_forall_capture(body, target_names)))
-        }
-        Type::RowForall(n, body) => {
-            Type::RowForall(*n, Box::new(avoid_forall_capture(body, target_names)))
-        }
-        Type::Fun(params, row, ret) => Type::Fun(
-            params
-                .iter()
-                .map(|param| avoid_forall_capture(param, target_names))
-                .collect(),
-            row.map_args(&|arg| avoid_forall_capture(arg, target_names)),
-            Box::new(avoid_forall_capture(ret, target_names)),
-        ),
-        Type::Con(n, params) => Type::Con(
-            *n,
-            params
-                .iter()
-                .map(|param| avoid_forall_capture(param, target_names))
-                .collect(),
-        ),
-        Type::App(head, arg) => Type::app(
-            avoid_forall_capture(head, target_names),
-            avoid_forall_capture(arg, target_names),
-        ),
-        Type::Tuple(items) => Type::Tuple(
-            items
-                .iter()
-                .map(|item| avoid_forall_capture(item, target_names))
-                .collect(),
-        ),
-        Type::UnboxedTuple(items) => Type::UnboxedTuple(
-            items
-                .iter()
-                .map(|item| avoid_forall_capture(item, target_names))
-                .collect(),
-        ),
-        Type::UnboxedRecord(fs) => Type::UnboxedRecord(
-            fs.iter()
-                .map(|(n, t)| (*n, avoid_forall_capture(t, target_names)))
-                .collect(),
-        ),
-        Type::OrNull(a) => Type::OrNull(Box::new(avoid_forall_capture(a, target_names))),
-        Type::Coeffect(a, r) => {
-            Type::Coeffect(Box::new(avoid_forall_capture(a, target_names)), r.clone())
-        }
-        Type::Row(row) => Type::Row(row.map_args(&|arg| avoid_forall_capture(arg, target_names))),
-        other => other.clone(),
     }
+
+    fn row(&mut self, r: &'a EffRow) -> Step<'a, EffRow> {
+        match r {
+            EffRow::Exist(v) => self.0.solved_row(*v).map_or(Step::Walk, Step::Go),
+            _ => Step::Walk,
+        }
+    }
+}
+
+// A structural copy with every application reduced.
+struct Reduced;
+impl Rebuild<'_> for Reduced {}
+
+// Renames each `forall` whose binder collides with a target name, outermost
+// first, so a fresh name is chosen against a body its enclosing binders have
+// already renamed.
+fn avoid_forall_capture(t: &Type, target_names: &BTreeSet<Sym>) -> Type {
+    let mut out = rebuild_type(&mut Reduced, t);
+    let mut work = vec![&mut out];
+    while let Some(ty) = work.pop() {
+        if let Type::Forall(n, body) = &mut *ty {
+            if target_names.contains(n) {
+                let mut taken = target_names.clone();
+                collect_type_names(body, &mut taken);
+                let fresh = fresh_type_name(&taken);
+                **body = body.subst_var(*n, &Type::Var(fresh));
+                *n = fresh;
+            }
+        }
+        ty.each_child_mut(&mut |child| work.push(child));
+    }
+    out
 }
 
 fn fresh_type_name(taken: &BTreeSet<Sym>) -> Sym {
@@ -1036,53 +1025,55 @@ trait GenVisit {
 // `types::ty`): parameters, result, then row arguments, so first-appearance
 // ordering stays stable for the ordered collector. `bound` tracks the enclosing
 // `Forall` binders so free and bound type-variable occurrences are distinguished.
-fn walk_gen(t: &Type, bound: &mut Vec<Sym>, v: &mut impl GenVisit) {
-    match t {
-        Type::Var(n) => v.ty_var(*n, bound.contains(n)),
-        Type::Forall(n, b) => {
-            v.ty_binder(*n);
-            bound.push(*n);
-            walk_gen(b, bound, v);
-            bound.pop();
-        }
-        Type::RowForall(n, b) => {
-            v.row_binder(*n);
-            walk_gen(b, bound, v);
-        }
-        Type::Fun(ps, row, r) => {
-            for p in ps {
-                walk_gen(p, bound, v);
+fn walk_gen(t: &Type, v: &mut impl GenVisit) {
+    let mut bound = Vec::new();
+    let mut work = vec![GenTask::Type(t)];
+    while let Some(task) = work.pop() {
+        match task {
+            GenTask::Leave => _ = bound.pop(),
+            GenTask::Tail(n) => v.row_tail(n),
+            GenTask::Type(Type::Var(n)) => v.ty_var(*n, bound.contains(n)),
+            GenTask::Type(Type::Forall(n, b)) => {
+                v.ty_binder(*n);
+                bound.push(*n);
+                work.extend([GenTask::Leave, GenTask::Type(b)]);
             }
-            walk_gen(r, bound, v);
-            walk_gen_row(row, bound, v);
-        }
-        Type::Con(_, ps) | Type::Tuple(ps) | Type::UnboxedTuple(ps) => {
-            for p in ps {
-                walk_gen(p, bound, v);
+            GenTask::Type(Type::RowForall(n, b)) => {
+                v.row_binder(*n);
+                work.push(GenTask::Type(b));
+            }
+            GenTask::Type(Type::Fun(ps, row, r)) => {
+                walk_gen_row(row, &mut work);
+                work.push(GenTask::Type(r));
+                work.extend(ps.iter().rev().map(GenTask::Type));
+            }
+            GenTask::Type(Type::Row(row)) => walk_gen_row(row, &mut work),
+            GenTask::Type(t) => {
+                let start = work.len();
+                t.each_child(&mut |child| work.push(GenTask::Type(child)));
+                work[start..].reverse();
             }
         }
-        Type::UnboxedRecord(fs) => {
-            for (_, t) in fs {
-                walk_gen(t, bound, v);
-            }
-        }
-        Type::App(h, a) => {
-            walk_gen(h, bound, v);
-            walk_gen(a, bound, v);
-        }
-        Type::OrNull(a) | Type::Coeffect(a, _) => walk_gen(a, bound, v),
-        Type::Row(r) => walk_gen_row(r, bound, v),
-        _ => {}
     }
+}
+
+enum GenTask<'a> {
+    Type(&'a Type),
+    /// A row's tail variable, reported after the row's label arguments.
+    Tail(Sym),
+    /// The end of a `Forall` body.
+    Leave,
 }
 
 // A row descends into its label arguments (types) and reports a tail row
 // variable; rows carry no binders of their own.
-fn walk_gen_row(row: &EffRow, bound: &mut Vec<Sym>, v: &mut impl GenVisit) {
-    row.for_each_arg(&mut |a| walk_gen(a, bound, v));
+fn walk_gen_row<'a>(row: &'a EffRow, work: &mut Vec<GenTask<'a>>) {
     if let EffRow::Var(n) = row.tail() {
-        v.row_tail(*n);
+        work.push(GenTask::Tail(*n));
     }
+    let start = work.len();
+    row.for_each_arg(&mut |a| work.push(GenTask::Type(a)));
+    work[start..].reverse();
 }
 
 // Every type-variable name and every `Forall` binder appearing in a type, for
@@ -1099,7 +1090,7 @@ impl GenVisit for TypeNames<'_> {
 }
 
 fn collect_type_names(t: &Type, out: &mut BTreeSet<Sym>) {
-    walk_gen(t, &mut Vec::new(), &mut TypeNames(out));
+    walk_gen(t, &mut TypeNames(out));
 }
 
 // Free type variables of a type, in first-appearance order, deduped. A variable
@@ -1118,7 +1109,7 @@ impl GenVisit for OrderedFreeVars<'_> {
 }
 
 fn free_type_vars_ordered(t: &Type, out: &mut Vec<Sym>) {
-    walk_gen(t, &mut Vec::new(), &mut OrderedFreeVars(out));
+    walk_gen(t, &mut OrderedFreeVars(out));
 }
 
 fn var_name(i: usize) -> String {
@@ -1144,7 +1135,7 @@ impl GenVisit for RowNames<'_> {
 }
 
 pub(super) fn collect_row_names(t: &Type, out: &mut BTreeSet<String>) {
-    walk_gen(t, &mut Vec::new(), &mut RowNames(out));
+    walk_gen(t, &mut RowNames(out));
 }
 
 #[cfg(test)]

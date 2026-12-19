@@ -1,10 +1,13 @@
 //! Constraint solving for reconstructed typed-Core witnesses.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::ops::ControlFlow;
 
+use crate::core::typed::{run_native, Depth};
 use crate::types::coeffect::CoeffectFact;
 use crate::types::variance::{Variance, Variances};
 use prism_common::sym::Sym;
+use prism_common::worklist;
 use std::sync::Arc;
 
 use crate::types::ty::{EffRow, Label};
@@ -14,7 +17,9 @@ use super::super::verify::union_rows as canonical_union_rows;
 use super::super::violation::{
     MetaKind, MetaVar, RowUnionError, SolveError, SolveRelation, Within,
 };
-use super::super::{CompSig, CoreFnSig, CoreInstantiation, CoreQuantifier, CoreType, LoweredType};
+use super::super::{
+    CompSig, CoreFnSig, CoreInstantiation, CoreQuantifier, CoreType, CoreTypePart, LoweredType,
+};
 use super::env::lower_value_type;
 
 #[derive(Clone, Default)]
@@ -114,23 +119,49 @@ impl Solver {
     }
 
     pub(super) fn resolve_core(&self, ty: &CoreType) -> CoreType {
+        // A scalar source type resolves to itself.
+        if let CoreType::Source(source) = ty {
+            if is_scalar(source) {
+                return lower_value_type(source);
+            }
+        }
+        run_native(self.resolve_core_step(&mut Depth::native(), ty))
+    }
+
+    async fn resolve_core_step(&self, depth: &mut Depth<'_>, ty: &CoreType) -> CoreType {
         match ty {
             CoreType::Source(Type::Exist(id)) if self.core.contains_key(id) => {
-                self.resolve_core(&self.core[id])
+                depth
+                    .descend(async |depth| self.resolve_core_step(depth, &self.core[id]).await)
+                    .await
             }
             CoreType::Source(ty) => {
-                let resolved = self.resolve_type(ty);
+                let resolved = self.resolve_type_child(depth, ty).await;
                 if let Type::Exist(id) = resolved {
                     if let Some(core) = self.core.get(&id) {
-                        return self.resolve_core(core);
+                        return depth
+                            .descend(async |depth| self.resolve_core_step(depth, core).await)
+                            .await;
                     }
                 }
                 lower_value_type(&resolved)
             }
-            CoreType::Thunk(sig) => CoreType::Thunk(Box::new(self.resolve_sig(sig))),
-            CoreType::Function(sig) => CoreType::Function(Box::new(self.resolve_fn_sig(sig))),
-            CoreType::Ref(inner) => CoreType::Ref(Box::new(self.resolve_core(inner))),
-            CoreType::ReuseToken(inner) => CoreType::ReuseToken(Box::new(self.resolve_core(inner))),
+            CoreType::Thunk(sig) => {
+                CoreType::Thunk(Box::new(self.resolve_sig_step(depth, sig).await))
+            }
+            CoreType::Function(sig) => {
+                CoreType::Function(Box::new(self.resolve_fn_sig_step(depth, sig).await))
+            }
+            CoreType::Ref(inner) => CoreType::Ref(Box::new(
+                depth
+                    .descend(async |depth| self.resolve_core_step(depth, inner).await)
+                    .await,
+            )),
+            CoreType::ReuseToken(inner) => CoreType::ReuseToken(Box::new(
+                depth
+                    .descend(async |depth| self.resolve_core_step(depth, inner).await)
+                    .await,
+            )),
             CoreType::Lowered(kind) => CoreType::Lowered(match kind {
                 LoweredType::Word => LoweredType::Word,
                 LoweredType::Eff(row) => LoweredType::Eff(self.resolve_row(row)),
@@ -145,82 +176,149 @@ impl Solver {
     // function row may still carry the original flexible tail whose lower
     // bound has already accumulated labels from an earlier argument.
     pub(super) fn resolve_core_head(&self, ty: &CoreType) -> CoreType {
-        match ty {
-            CoreType::Source(Type::Exist(id)) if self.core.contains_key(id) => {
-                self.resolve_core_head(&self.core[id])
+        // Rebinding shortens the argument's lifetime to one the solver's own
+        // table entries share.
+        let mut ty = ty;
+        loop {
+            let CoreType::Source(source @ Type::Exist(id)) = ty else {
+                return ty.clone();
+            };
+            if let Some(core) = self.core.get(id) {
+                ty = core;
+                continue;
             }
-            CoreType::Source(Type::Exist(_)) => {
-                let resolved = self.resolve_type(match ty {
-                    CoreType::Source(source) => source,
-                    _ => unreachable!(),
-                });
-                if let Type::Exist(id) = resolved {
-                    if let Some(core) = self.core.get(&id) {
-                        return self.resolve_core_head(core);
-                    }
+            let resolved = self.resolve_type(source);
+            if let Type::Exist(id) = resolved {
+                if let Some(core) = self.core.get(&id) {
+                    ty = core;
+                    continue;
                 }
-                lower_value_type(&resolved)
             }
-            _ => ty.clone(),
+            return lower_value_type(&resolved);
         }
     }
 
-    fn resolve_sig(&self, sig: &CompSig) -> CompSig {
+    async fn resolve_sig_step(&self, depth: &mut Depth<'_>, sig: &CompSig) -> CompSig {
         CompSig::new(
-            self.resolve_core(sig.result()),
+            depth
+                .descend(async |depth| self.resolve_core_step(depth, sig.result()).await)
+                .await,
             self.resolve_row(sig.effects()),
         )
     }
 
-    fn resolve_fn_sig(&self, sig: &CoreFnSig) -> CoreFnSig {
+    async fn resolve_fn_sig_step(&self, depth: &mut Depth<'_>, sig: &CoreFnSig) -> CoreFnSig {
         CoreFnSig::new(
             sig.quantifiers().to_vec(),
-            sig.params()
-                .iter()
-                .map(|ty| self.resolve_core(ty))
-                .collect(),
-            self.resolve_sig(sig.body()),
+            worklist::map(sig.params(), async |ty| {
+                depth
+                    .descend(async |depth| self.resolve_core_step(depth, ty).await)
+                    .await
+            })
+            .await,
+            self.resolve_sig_step(depth, sig.body()).await,
         )
     }
 
-    pub(super) fn resolve_type(&self, ty: &Type) -> Type {
+    // Whether resolution returns the type as written: it names no solved
+    // metavariable and has no component that could.
+    fn is_resolved(&self, ty: &Type) -> bool {
         match ty {
-            Type::Exist(id) if self.types.contains_key(id) => self.resolve_type(&self.types[id]),
-            Type::Forall(name, body) => Type::Forall(*name, Box::new(self.resolve_type(body))),
+            Type::Exist(id) => !self.types.contains_key(id),
+            other => is_scalar(other),
+        }
+    }
+
+    pub(super) fn resolve_type(&self, ty: &Type) -> Type {
+        if self.is_resolved(ty) {
+            return ty.clone();
+        }
+        run_native(self.resolve_type_step(&mut Depth::native(), ty))
+    }
+
+    async fn resolve_type_child(&self, depth: &mut Depth<'_>, ty: &Type) -> Type {
+        if self.is_resolved(ty) {
+            return ty.clone();
+        }
+        depth
+            .descend(async |depth| self.resolve_type_step(depth, ty).await)
+            .await
+    }
+
+    async fn resolve_types(&self, depth: &mut Depth<'_>, types: &[Type]) -> Vec<Type> {
+        worklist::map(types, async |ty| self.resolve_type_child(depth, ty).await).await
+    }
+
+    async fn resolve_type_step(&self, depth: &mut Depth<'_>, ty: &Type) -> Type {
+        match ty {
+            Type::Exist(id) if self.types.contains_key(id) => {
+                self.resolve_type_child(depth, &self.types[id]).await
+            }
+            Type::Forall(name, body) => {
+                Type::Forall(*name, Box::new(self.resolve_type_child(depth, body).await))
+            }
             Type::RowForall(name, body) => {
-                Type::RowForall(*name, Box::new(self.resolve_type(body)))
+                Type::RowForall(*name, Box::new(self.resolve_type_child(depth, body).await))
             }
             Type::Fun(params, row, result) => Type::Fun(
-                params.iter().map(|ty| self.resolve_type(ty)).collect(),
-                self.resolve_row(row),
-                Box::new(self.resolve_type(result)),
+                self.resolve_types(depth, params).await,
+                self.resolve_row_child(depth, row).await,
+                Box::new(self.resolve_type_child(depth, result).await),
             ),
-            Type::Con(name, args) => {
-                Type::Con(*name, args.iter().map(|ty| self.resolve_type(ty)).collect())
-            }
-            Type::App(head, arg) => Type::app(self.resolve_type(head), self.resolve_type(arg)),
-            Type::Tuple(fields) => {
-                Type::Tuple(fields.iter().map(|ty| self.resolve_type(ty)).collect())
-            }
+            Type::Con(name, args) => Type::Con(*name, self.resolve_types(depth, args).await),
+            Type::App(head, arg) => Type::app(
+                self.resolve_type_child(depth, head).await,
+                self.resolve_type_child(depth, arg).await,
+            ),
+            Type::Tuple(fields) => Type::Tuple(self.resolve_types(depth, fields).await),
             Type::UnboxedTuple(fields) => {
-                Type::UnboxedTuple(fields.iter().map(|ty| self.resolve_type(ty)).collect())
+                Type::UnboxedTuple(self.resolve_types(depth, fields).await)
             }
             Type::UnboxedRecord(fields) => Type::UnboxedRecord(
-                fields
-                    .iter()
-                    .map(|(name, ty)| (*name, self.resolve_type(ty)))
-                    .collect(),
+                worklist::map(fields, async |(name, ty)| {
+                    (*name, self.resolve_type_child(depth, ty).await)
+                })
+                .await,
             ),
-            Type::OrNull(inner) => Type::OrNull(Box::new(self.resolve_type(inner))),
-            Type::Row(row) => Type::Row(self.resolve_row(row)),
-            Type::Coeffect(inner, row) => {
-                Type::Coeffect(Box::new(self.resolve_type(inner)), row.clone())
+            Type::OrNull(inner) => {
+                Type::OrNull(Box::new(self.resolve_type_child(depth, inner).await))
             }
+            Type::Row(row) => Type::Row(self.resolve_row_child(depth, row).await),
+            Type::Coeffect(inner, row) => Type::Coeffect(
+                Box::new(self.resolve_type_child(depth, inner).await),
+                row.clone(),
+            ),
             _ => ty.clone(),
         }
     }
 
+    // Whether resolution returns the row as written: a terminal tail with
+    // no solution.
+    fn is_resolved_row(&self, row: &EffRow) -> bool {
+        match row {
+            EffRow::Extend(..) => false,
+            EffRow::Exist(id) => !self.rows.contains_key(id),
+            _ => true,
+        }
+    }
+
     pub(super) fn resolve_row(&self, row: &EffRow) -> EffRow {
+        if self.is_resolved_row(row) {
+            return row.clone();
+        }
+        run_native(self.resolve_row_step(&mut Depth::native(), row))
+    }
+
+    async fn resolve_row_child(&self, depth: &mut Depth<'_>, row: &EffRow) -> EffRow {
+        if self.is_resolved_row(row) {
+            return row.clone();
+        }
+        depth
+            .descend(async |depth| self.resolve_row_step(depth, row).await)
+            .await
+    }
+
+    async fn resolve_row_step(&self, depth: &mut Depth<'_>, row: &EffRow) -> EffRow {
         // Collect the concrete head labels as written (resolving each label's
         // args), preserving their multiplicity: a `mask<E>` puts both of its `E`
         // copies here, and both must survive. Then resolve the tail variable
@@ -239,7 +337,7 @@ impl Solver {
         loop {
             match cur {
                 EffRow::Exist(id) if self.rows.contains_key(id) => {
-                    let tail = self.resolve_row(&self.rows[id]);
+                    let tail = self.resolve_row_child(depth, &self.rows[id]).await;
                     // A shield alias exists precisely to keep a union-built
                     // row's surface tail ambient-kind. While its content is
                     // still an unsolved instantiation existential, resolving
@@ -270,7 +368,7 @@ impl Solver {
                 EffRow::Extend(label, rest) => {
                     head.push(Label {
                         name: label.name,
-                        args: label.args.iter().map(|ty| self.resolve_type(ty)).collect(),
+                        args: self.resolve_types(depth, &label.args).await,
                     });
                     cur = rest;
                 }
@@ -285,6 +383,15 @@ impl Solver {
         left: &CoreType,
         right: &CoreType,
     ) -> Result<(), SolveError> {
+        run_native(self.unify_core_step(&mut Depth::native(), left, right))
+    }
+
+    async fn unify_core_step(
+        &mut self,
+        depth: &mut Depth<'_>,
+        left: &CoreType,
+        right: &CoreType,
+    ) -> Result<(), SolveError> {
         let left = self.resolve_core(left);
         let right = self.resolve_core(right);
         if left == right {
@@ -295,7 +402,7 @@ impl Solver {
             // the same solution also zonks explicit type instantiations. The
             // Core table is reserved for a placeholder that is discovered to
             // have a genuinely non-source CBPV shape (Function/Thunk/etc.).
-            (CoreType::Source(a), CoreType::Source(b)) => self.unify_type(a, b),
+            (CoreType::Source(a), CoreType::Source(b)) => self.unify_type_step(depth, a, b).await,
             (CoreType::Source(Type::Exist(id)), other)
             | (other, CoreType::Source(Type::Exist(id))) => {
                 if core_occurs(*id, other) {
@@ -310,10 +417,16 @@ impl Solver {
                 self.core.insert(*id, other.clone());
                 Ok(())
             }
-            (CoreType::Thunk(a), CoreType::Thunk(b)) => self.unify_sig(a, b),
-            (CoreType::Function(a), CoreType::Function(b)) => self.unify_fn_sig(a, b),
+            (CoreType::Thunk(a), CoreType::Thunk(b)) => self.unify_sig_step(depth, a, b).await,
+            (CoreType::Function(a), CoreType::Function(b)) => {
+                self.unify_fn_sig_step(depth, a, b).await
+            }
             (CoreType::Ref(a), CoreType::Ref(b))
-            | (CoreType::ReuseToken(a), CoreType::ReuseToken(b)) => self.unify_core(a, b),
+            | (CoreType::ReuseToken(a), CoreType::ReuseToken(b)) => {
+                depth
+                    .descend(async |depth| self.unify_core_step(depth, a, b).await)
+                    .await
+            }
             _ => Err(SolveError::Core {
                 relation: SolveRelation::Unify,
                 operands: Box::new((left.clone(), right.clone())),
@@ -321,14 +434,34 @@ impl Solver {
         }
     }
 
-    fn unify_sig(&mut self, left: &CompSig, right: &CompSig) -> Result<(), SolveError> {
-        self.unify_core(left.result(), right.result())
+    async fn unify_sig_step(
+        &mut self,
+        depth: &mut Depth<'_>,
+        left: &CompSig,
+        right: &CompSig,
+    ) -> Result<(), SolveError> {
+        depth
+            .descend(async |depth| {
+                self.unify_core_step(depth, left.result(), right.result())
+                    .await
+            })
+            .await
             .map_err(|error| error.at("computation result"))?;
-        self.unify_row(left.effects(), right.effects())
+        depth
+            .descend(async |depth| {
+                self.unify_row_step(depth, left.effects(), right.effects())
+                    .await
+            })
+            .await
             .map_err(|error| error.at("computation effects"))
     }
 
-    fn unify_fn_sig(&mut self, left: &CoreFnSig, right: &CoreFnSig) -> Result<(), SolveError> {
+    async fn unify_fn_sig_step(
+        &mut self,
+        depth: &mut Depth<'_>,
+        left: &CoreFnSig,
+        right: &CoreFnSig,
+    ) -> Result<(), SolveError> {
         if left.quantifiers() != right.quantifiers() || left.params().len() != right.params().len()
         {
             return Err(SolveError::Signature {
@@ -337,15 +470,27 @@ impl Solver {
             });
         }
         for (a, b) in left.params().iter().zip(right.params()) {
-            self.unify_core(a, b)
+            depth
+                .descend(async |depth| self.unify_core_step(depth, a, b).await)
+                .await
                 .map_err(|error| error.at("function parameter"))?;
         }
-        self.unify_sig(left.body(), right.body())
+        self.unify_sig_step(depth, left.body(), right.body())
+            .await
             .map_err(|error| error.at("function body"))
     }
 
     pub(super) fn subsume_core(
         &mut self,
+        actual: &CoreType,
+        expected: &CoreType,
+    ) -> Result<(), SolveError> {
+        run_native(self.subsume_core_step(&mut Depth::native(), actual, expected))
+    }
+
+    async fn subsume_core_step(
+        &mut self,
+        depth: &mut Depth<'_>,
         actual: &CoreType,
         expected: &CoreType,
     ) -> Result<(), SolveError> {
@@ -356,15 +501,28 @@ impl Solver {
         }
         match (&actual, &expected) {
             (CoreType::Source(Type::Exist(_)), _) | (_, CoreType::Source(Type::Exist(_))) => {
-                self.unify_core(&actual, &expected)
+                depth
+                    .descend(async |depth| self.unify_core_step(depth, &actual, &expected).await)
+                    .await
             }
             (CoreType::Source(a), CoreType::Source(b)) => {
-                self.relate_type(a, b, Variance::Covariant)
+                depth
+                    .descend(async |depth| {
+                        self.relate_type_step(depth, a, b, Variance::Covariant)
+                            .await
+                    })
+                    .await
             }
-            (CoreType::Thunk(a), CoreType::Thunk(b)) => self.subsume_sig(a, b),
-            (CoreType::Function(a), CoreType::Function(b)) => self.subsume_fn_sig(a, b),
+            (CoreType::Thunk(a), CoreType::Thunk(b)) => self.subsume_sig_step(depth, a, b).await,
+            (CoreType::Function(a), CoreType::Function(b)) => {
+                self.subsume_fn_sig_step(depth, a, b).await
+            }
             (CoreType::Ref(a), CoreType::Ref(b))
-            | (CoreType::ReuseToken(a), CoreType::ReuseToken(b)) => self.unify_core(a, b),
+            | (CoreType::ReuseToken(a), CoreType::ReuseToken(b)) => {
+                depth
+                    .descend(async |depth| self.unify_core_step(depth, a, b).await)
+                    .await
+            }
             _ => Err(SolveError::Core {
                 relation: SolveRelation::Subtype,
                 operands: Box::new((actual.clone(), expected.clone())),
@@ -377,12 +535,32 @@ impl Solver {
         actual: &CompSig,
         expected: &CompSig,
     ) -> Result<(), SolveError> {
-        self.subsume_core(actual.result(), expected.result())?;
-        self.subsume_row(actual.effects(), expected.effects())
+        run_native(self.subsume_sig_step(&mut Depth::native(), actual, expected))
     }
 
-    fn subsume_fn_sig(
+    async fn subsume_sig_step(
         &mut self,
+        depth: &mut Depth<'_>,
+        actual: &CompSig,
+        expected: &CompSig,
+    ) -> Result<(), SolveError> {
+        depth
+            .descend(async |depth| {
+                self.subsume_core_step(depth, actual.result(), expected.result())
+                    .await
+            })
+            .await?;
+        depth
+            .descend(async |depth| {
+                self.subsume_row_step(depth, actual.effects(), expected.effects())
+                    .await
+            })
+            .await
+    }
+
+    async fn subsume_fn_sig_step(
+        &mut self,
+        depth: &mut Depth<'_>,
         actual: &CoreFnSig,
         expected: &CoreFnSig,
     ) -> Result<(), SolveError> {
@@ -395,12 +573,20 @@ impl Solver {
             });
         }
         for (actual, expected) in actual.params().iter().zip(expected.params()) {
-            self.unify_core(actual, expected)?;
+            depth
+                .descend(async |depth| self.unify_core_step(depth, actual, expected).await)
+                .await?;
         }
-        self.subsume_sig(actual.body(), expected.body())
+        self.subsume_sig_step(depth, actual.body(), expected.body())
+            .await
     }
 
-    fn subsume_row(&mut self, actual: &EffRow, expected: &EffRow) -> Result<(), SolveError> {
+    async fn subsume_row_step(
+        &mut self,
+        depth: &mut Depth<'_>,
+        actual: &EffRow,
+        expected: &EffRow,
+    ) -> Result<(), SolveError> {
         let flexible_expected = match expected.tail() {
             EffRow::Exist(id) => Some(*id),
             _ => None,
@@ -429,7 +615,9 @@ impl Solver {
             }
         }
         if matches!(actual, EffRow::Exist(_)) || matches!(expected, EffRow::Exist(_)) {
-            return self.unify_row(&actual, &expected);
+            return depth
+                .descend(async |depth| self.unify_row_step(depth, &actual, &expected).await)
+                .await;
         }
         // A row is a multiset: each expected occurrence covers exactly one
         // actual occurrence, so a demand `mask<E>` raised to two `E`s is
@@ -468,14 +656,15 @@ impl Solver {
                 });
             }
             for (actual, expected) in label.args.iter().zip(&wanted.args) {
-                self.unify_type(actual, expected)?;
+                self.unify_type_step(depth, actual, expected).await?;
             }
         }
         if let Some(id) = flexible_expected {
-            return self.constrain_row_join(
-                &EffRow::Exist(id),
-                &EffRow::canonical(unmatched, actual.tail().clone()),
-            );
+            let target = EffRow::Exist(id);
+            let surplus = EffRow::canonical(unmatched, actual.tail().clone());
+            return depth
+                .descend(async |depth| self.constrain_row_join_step(depth, &target, &surplus).await)
+                .await;
         }
         match actual.tail() {
             EffRow::Empty => Ok(()),
@@ -483,9 +672,21 @@ impl Solver {
             actual_tail @ (EffRow::Var(_) | EffRow::Exist(_))
                 if matches!(expected.tail(), EffRow::Exist(_)) =>
             {
-                self.unify_row(actual_tail, expected.tail())
+                depth
+                    .descend(async |depth| {
+                        self.unify_row_step(depth, actual_tail, expected.tail())
+                            .await
+                    })
+                    .await
             }
-            EffRow::Exist(_) => self.unify_row(actual.tail(), expected.tail()),
+            EffRow::Exist(_) => {
+                depth
+                    .descend(async |depth| {
+                        self.unify_row_step(depth, actual.tail(), expected.tail())
+                            .await
+                    })
+                    .await
+            }
             _ => Err(SolveError::Row {
                 relation: SolveRelation::Subrow,
                 left: actual.clone(),
@@ -495,11 +696,26 @@ impl Solver {
     }
 
     pub(super) fn unify_type(&mut self, left: &Type, right: &Type) -> Result<(), SolveError> {
-        self.relate_type(left, right, Variance::Invariant)
+        run_native(self.relate_type_step(&mut Depth::native(), left, right, Variance::Invariant))
     }
 
-    fn relate_type(
+    async fn unify_type_step(
         &mut self,
+        depth: &mut Depth<'_>,
+        left: &Type,
+        right: &Type,
+    ) -> Result<(), SolveError> {
+        depth
+            .descend(async |depth| {
+                self.relate_type_step(depth, left, right, Variance::Invariant)
+                    .await
+            })
+            .await
+    }
+
+    async fn relate_type_step(
+        &mut self,
+        depth: &mut Depth<'_>,
         left: &Type,
         right: &Type,
         direction: Variance,
@@ -532,7 +748,12 @@ impl Solver {
                 // recording its source-language view so row constraints are not
                 // lost between the two solver tables.
                 if let Some(actual) = self.core.get(id).cloned() {
-                    self.subsume_core(&actual, &lower_value_type(other))?;
+                    let expected = lower_value_type(other);
+                    depth
+                        .descend(async |depth| {
+                            self.subsume_core_step(depth, &actual, &expected).await
+                        })
+                        .await?;
                 }
                 if self.int_defaults.contains(id) {
                     if let Type::Exist(other_id) = other {
@@ -544,10 +765,16 @@ impl Solver {
             }
             (Type::Fun(ap, ae, ar), Type::Fun(bp, be, br)) if ap.len() == bp.len() => {
                 for (a, b) in ap.iter().zip(bp) {
-                    self.relate_type(b, a, direction)?;
+                    depth
+                        .descend(async |depth| self.relate_type_step(depth, b, a, direction).await)
+                        .await?;
                 }
-                self.unify_row(ae, be)?;
-                self.relate_type(ar, br, direction)
+                depth
+                    .descend(async |depth| self.unify_row_step(depth, ae, be).await)
+                    .await?;
+                depth
+                    .descend(async |depth| self.relate_type_step(depth, ar, br, direction).await)
+                    .await
             }
             (Type::Con(an, aa), Type::Con(bn, ba)) if an == bn && aa.len() == ba.len() => {
                 for (i, (a, b)) in aa.iter().zip(ba).enumerate() {
@@ -557,22 +784,36 @@ impl Solver {
                         .and_then(|m| m.get(an))
                         .map(Vec::as_slice);
                     match direction.compose(Variance::at(*an, signs, i)) {
-                        Variance::Covariant => self.relate_type(a, b, direction)?,
-                        Variance::Contravariant => self.relate_type(b, a, direction)?,
-                        _ => self.unify_type(a, b)?,
+                        Variance::Covariant => {
+                            depth
+                                .descend(async |depth| {
+                                    self.relate_type_step(depth, a, b, direction).await
+                                })
+                                .await?;
+                        }
+                        Variance::Contravariant => {
+                            depth
+                                .descend(async |depth| {
+                                    self.relate_type_step(depth, b, a, direction).await
+                                })
+                                .await?;
+                        }
+                        _ => self.unify_type_step(depth, a, b).await?,
                     }
                 }
                 Ok(())
             }
             (Type::App(ah, aa), Type::App(bh, ba)) => {
-                self.unify_type(ah, bh)?;
-                self.unify_type(aa, ba)
+                self.unify_type_step(depth, ah, bh).await?;
+                self.unify_type_step(depth, aa, ba).await
             }
             (Type::Tuple(a), Type::Tuple(b)) | (Type::UnboxedTuple(a), Type::UnboxedTuple(b))
                 if a.len() == b.len() =>
             {
                 for (a, b) in a.iter().zip(b) {
-                    self.relate_type(a, b, direction)?;
+                    depth
+                        .descend(async |depth| self.relate_type_step(depth, a, b, direction).await)
+                        .await?;
                 }
                 Ok(())
             }
@@ -584,26 +825,42 @@ impl Solver {
                             right: *bn,
                         });
                     }
-                    self.relate_type(a, b, direction)?;
+                    depth
+                        .descend(async |depth| self.relate_type_step(depth, a, b, direction).await)
+                        .await?;
                 }
                 Ok(())
             }
-            (Type::OrNull(a), Type::OrNull(b)) => self.relate_type(a, b, direction),
-            (Type::Row(a), Type::Row(b)) => self.unify_row(a, b),
+            (Type::OrNull(a), Type::OrNull(b)) => {
+                depth
+                    .descend(async |depth| self.relate_type_step(depth, a, b, direction).await)
+                    .await
+            }
+            (Type::Row(a), Type::Row(b)) => {
+                depth
+                    .descend(async |depth| self.unify_row_step(depth, a, b).await)
+                    .await
+            }
             (Type::Coeffect(a, ar), Type::Coeffect(b, br)) if ar == br => {
-                self.relate_type(a, b, direction)
+                depth
+                    .descend(async |depth| self.relate_type_step(depth, a, b, direction).await)
+                    .await
             }
             (_, Type::Coeffect(b, row))
                 if direction == Variance::Covariant && row.is_multiplicity_only() =>
             {
-                self.relate_type(&left, b, direction)
+                depth
+                    .descend(async |depth| self.relate_type_step(depth, &left, b, direction).await)
+                    .await
             }
             (Type::Coeffect(a, row), _)
                 if direction == Variance::Covariant
                     && row.is_multiplicity_only()
                     && row.multiplicity() != Some(CoeffectFact::Once) =>
             {
-                self.relate_type(a, &right, direction)
+                depth
+                    .descend(async |depth| self.relate_type_step(depth, a, &right, direction).await)
+                    .await
             }
             _ => Err(SolveError::Source {
                 operands: Box::new((left.clone(), right.clone())),
@@ -611,7 +868,17 @@ impl Solver {
         }
     }
 
+    #[cfg(test)]
     pub(super) fn unify_row(&mut self, left: &EffRow, right: &EffRow) -> Result<(), SolveError> {
+        run_native(self.unify_row_step(&mut Depth::native(), left, right))
+    }
+
+    async fn unify_row_step(
+        &mut self,
+        depth: &mut Depth<'_>,
+        left: &EffRow,
+        right: &EffRow,
+    ) -> Result<(), SolveError> {
         let left = self.resolve_row(left);
         let right = self.resolve_row(right);
         if left == right {
@@ -690,16 +957,29 @@ impl Solver {
                         });
                     }
                     for (a, b) in a.args.iter().zip(&b.args) {
-                        self.unify_type(a, b)?;
+                        self.unify_type_step(depth, a, b).await?;
                     }
                 }
-                self.unify_row(left.tail(), right.tail())
+                depth
+                    .descend(async |depth| {
+                        self.unify_row_step(depth, left.tail(), right.tail()).await
+                    })
+                    .await
             }
         }
     }
 
     pub(super) fn union_rows(
         &mut self,
+        left: &EffRow,
+        right: &EffRow,
+    ) -> Result<EffRow, SolveError> {
+        run_native(self.union_rows_step(&mut Depth::native(), left, right))
+    }
+
+    async fn union_rows_step(
+        &mut self,
+        depth: &mut Depth<'_>,
         left: &EffRow,
         right: &EffRow,
     ) -> Result<EffRow, SolveError> {
@@ -722,8 +1002,11 @@ impl Solver {
             (a, b) if a == b => a.clone(),
             (EffRow::Empty, other) | (other, EffRow::Empty) => other.clone(),
             (EffRow::Exist(id), other) | (other, EffRow::Exist(id)) => {
-                self.unify_row(&EffRow::Exist(*id), other)?;
-                self.resolve_row(&EffRow::Exist(*id))
+                let flexible = EffRow::Exist(*id);
+                depth
+                    .descend(async |depth| self.unify_row_step(depth, &flexible, other).await)
+                    .await?;
+                self.resolve_row(&flexible)
             }
             (a, b) => {
                 return Err(RowUnionError::OpenTails {
@@ -796,7 +1079,7 @@ impl Solver {
                 Some((existing, cl, cr)) => {
                     if existing.args.len() == label.args.len() {
                         for (a, b) in existing.args.iter().zip(&label.args) {
-                            self.unify_type(a, b)?;
+                            self.unify_type_step(depth, a, b).await?;
                         }
                         existing.args = existing
                             .args
@@ -843,6 +1126,15 @@ impl Solver {
         left: &CoreType,
         right: &CoreType,
     ) -> Result<CoreType, SolveError> {
+        run_native(self.join_core_step(&mut Depth::native(), left, right))
+    }
+
+    async fn join_core_step(
+        &mut self,
+        depth: &mut Depth<'_>,
+        left: &CoreType,
+        right: &CoreType,
+    ) -> Result<CoreType, SolveError> {
         let left = self.resolve_core(left);
         let right = self.resolve_core(right);
         if left == right {
@@ -857,17 +1149,23 @@ impl Solver {
                 self.unify_type(a, b)?;
                 Ok(CoreType::Source(self.resolve_type(a)))
             }
-            (CoreType::Thunk(a), CoreType::Thunk(b)) => {
-                Ok(CoreType::Thunk(Box::new(self.join_sig(a, b)?)))
-            }
-            (CoreType::Function(a), CoreType::Function(b)) => {
-                Ok(CoreType::Function(Box::new(self.join_fn_sig(a, b)?)))
-            }
-            (CoreType::Ref(a), CoreType::Ref(b)) => {
-                Ok(CoreType::Ref(Box::new(self.join_core(a, b)?)))
-            }
+            (CoreType::Thunk(a), CoreType::Thunk(b)) => Ok(CoreType::Thunk(Box::new(
+                self.join_sig_step(depth, a, b).await?,
+            ))),
+            (CoreType::Function(a), CoreType::Function(b)) => Ok(CoreType::Function(Box::new(
+                self.join_fn_sig_step(depth, a, b).await?,
+            ))),
+            (CoreType::Ref(a), CoreType::Ref(b)) => Ok(CoreType::Ref(Box::new(
+                depth
+                    .descend(async |depth| self.join_core_step(depth, a, b).await)
+                    .await?,
+            ))),
             (CoreType::ReuseToken(a), CoreType::ReuseToken(b)) => {
-                Ok(CoreType::ReuseToken(Box::new(self.join_core(a, b)?)))
+                Ok(CoreType::ReuseToken(Box::new(
+                    depth
+                        .descend(async |depth| self.join_core_step(depth, a, b).await)
+                        .await?,
+                )))
             }
             _ => Err(SolveError::Core {
                 relation: SolveRelation::Join,
@@ -931,26 +1229,50 @@ impl Solver {
     // `settle_latent`; the walk exists because such a row can sit under any
     // number of thunk and function layers.
     fn settle_latents(&mut self, ty: &CoreType) -> CoreType {
+        if matches!(ty, CoreType::Source(_) | CoreType::Lowered(_)) {
+            return ty.clone();
+        }
+        run_native(self.settle_latents_step(&mut Depth::native(), ty))
+    }
+
+    async fn settle_latents_step(&mut self, depth: &mut Depth<'_>, ty: &CoreType) -> CoreType {
         match ty {
-            CoreType::Thunk(sig) => CoreType::Thunk(Box::new(self.settle_latents_sig(sig))),
-            CoreType::Function(sig) => CoreType::Function(Box::new(CoreFnSig::new(
-                sig.quantifiers().to_vec(),
-                sig.params()
-                    .iter()
-                    .map(|ty| self.settle_latents(ty))
-                    .collect(),
-                self.settle_latents_sig(sig.body()),
-            ))),
-            CoreType::Ref(inner) => CoreType::Ref(Box::new(self.settle_latents(inner))),
-            CoreType::ReuseToken(inner) => {
-                CoreType::ReuseToken(Box::new(self.settle_latents(inner)))
+            CoreType::Thunk(sig) => {
+                CoreType::Thunk(Box::new(self.settle_latents_sig_step(depth, sig).await))
             }
+            CoreType::Function(sig) => {
+                let mut params = Vec::with_capacity(sig.params().len());
+                for ty in sig.params() {
+                    params.push(
+                        depth
+                            .descend(async |depth| self.settle_latents_step(depth, ty).await)
+                            .await,
+                    );
+                }
+                CoreType::Function(Box::new(CoreFnSig::new(
+                    sig.quantifiers().to_vec(),
+                    params,
+                    self.settle_latents_sig_step(depth, sig.body()).await,
+                )))
+            }
+            CoreType::Ref(inner) => CoreType::Ref(Box::new(
+                depth
+                    .descend(async |depth| self.settle_latents_step(depth, inner).await)
+                    .await,
+            )),
+            CoreType::ReuseToken(inner) => CoreType::ReuseToken(Box::new(
+                depth
+                    .descend(async |depth| self.settle_latents_step(depth, inner).await)
+                    .await,
+            )),
             CoreType::Source(_) | CoreType::Lowered(_) => ty.clone(),
         }
     }
 
-    fn settle_latents_sig(&mut self, sig: &CompSig) -> CompSig {
-        let result = self.settle_latents(sig.result());
+    async fn settle_latents_sig_step(&mut self, depth: &mut Depth<'_>, sig: &CompSig) -> CompSig {
+        let result = depth
+            .descend(async |depth| self.settle_latents_step(depth, sig.result()).await)
+            .await;
         let effects = self.settle_latent(sig.effects());
         CompSig::new(result, effects)
     }
@@ -960,10 +1282,24 @@ impl Solver {
         target: &EffRow,
         value: &EffRow,
     ) -> Result<(), SolveError> {
+        run_native(self.constrain_row_join_step(&mut Depth::native(), target, value))
+    }
+
+    async fn constrain_row_join_step(
+        &mut self,
+        depth: &mut Depth<'_>,
+        target: &EffRow,
+        value: &EffRow,
+    ) -> Result<(), SolveError> {
         if let EffRow::Exist(id) = target {
             let root = self.row_root(*id);
             if root != *id {
-                return self.constrain_row_join(&EffRow::Exist(root), value);
+                let target = EffRow::Exist(root);
+                return depth
+                    .descend(async |depth| {
+                        self.constrain_row_join_step(depth, &target, value).await
+                    })
+                    .await;
             }
             let current = self.resolve_row(target);
             let value = self.resolve_row(value);
@@ -996,11 +1332,17 @@ impl Solver {
                         consumed[index] = true;
                         let wanted = wanted.clone();
                         for (actual, expected) in label.args.iter().zip(&wanted.args) {
-                            self.unify_type(actual, expected)?;
+                            self.unify_type_step(depth, actual, expected).await?;
                         }
                     }
                     let remainder = EffRow::canonical(remainder, value.tail().clone());
-                    return self.constrain_row_join(&EffRow::Exist(*tail), &remainder);
+                    let target = EffRow::Exist(*tail);
+                    return depth
+                        .descend(async |depth| {
+                            self.constrain_row_join_step(depth, &target, &remainder)
+                                .await
+                        })
+                        .await;
                 }
             }
             let value = if matches!(value.tail(), EffRow::Exist(t) if self.row_root(*t) == *id) {
@@ -1015,12 +1357,16 @@ impl Solver {
             let joined = if current == *target {
                 value
             } else {
-                self.union_rows(&current, &value)?
+                depth
+                    .descend(async |depth| self.union_rows_step(depth, &current, &value).await)
+                    .await?
             };
             self.rows.insert(*id, joined);
             Ok(())
         } else {
-            self.subsume_row(value, target)
+            depth
+                .descend(async |depth| self.subsume_row_step(depth, value, target).await)
+                .await
         }
     }
 
@@ -1035,15 +1381,26 @@ impl Solver {
         id
     }
 
-    fn join_sig(&mut self, left: &CompSig, right: &CompSig) -> Result<CompSig, SolveError> {
+    async fn join_sig_step(
+        &mut self,
+        depth: &mut Depth<'_>,
+        left: &CompSig,
+        right: &CompSig,
+    ) -> Result<CompSig, SolveError> {
         Ok(CompSig::new(
-            self.join_core(left.result(), right.result())?,
+            depth
+                .descend(async |depth| {
+                    self.join_core_step(depth, left.result(), right.result())
+                        .await
+                })
+                .await?,
             self.union_rows(left.effects(), right.effects())?,
         ))
     }
 
-    fn join_fn_sig(
+    async fn join_fn_sig_step(
         &mut self,
+        depth: &mut Depth<'_>,
         left: &CoreFnSig,
         right: &CoreFnSig,
     ) -> Result<CoreFnSig, SolveError> {
@@ -1063,7 +1420,7 @@ impl Solver {
                 .iter()
                 .map(|ty| self.resolve_core(ty))
                 .collect(),
-            self.join_sig(left.body(), right.body())?,
+            self.join_sig_step(depth, left.body(), right.body()).await?,
         ))
     }
 
@@ -1081,42 +1438,46 @@ impl Solver {
     }
 }
 
+/// A type no substitution can change: it has no component and is not a
+/// metavariable.
+pub(super) const fn is_scalar(ty: &Type) -> bool {
+    matches!(
+        ty,
+        Type::Unit
+            | Type::Int
+            | Type::I64
+            | Type::U64
+            | Type::Float
+            | Type::Char
+            | Type::Bool
+            | Type::Str
+            | Type::Var(_)
+            | Type::Nat(_)
+    )
+}
+
 fn core_occurs(id: u32, ty: &CoreType) -> bool {
-    fn source_occurs(id: u32, ty: &Type) -> bool {
+    let source_occurs = |ty: &Type| {
         let mut types = BTreeSet::new();
         ty.free_exist(&mut types);
         types.contains(&id)
-    }
-
-    match ty {
-        CoreType::Source(ty) => source_occurs(id, ty),
-        CoreType::Thunk(sig) => {
-            core_occurs(id, sig.result())
-                || sig
-                    .effects()
-                    .labels()
-                    .iter()
-                    .any(|label| label.args.iter().any(|ty| source_occurs(id, ty)))
+    };
+    ty.find_part(|part| {
+        let found = match part {
+            CoreTypePart::Source(ty) => source_occurs(ty),
+            CoreTypePart::Row(row) => row
+                .labels()
+                .iter()
+                .any(|label| label.args.iter().any(source_occurs)),
+            CoreTypePart::Bind | CoreTypePart::Unbind(_) => false,
+        };
+        if found {
+            ControlFlow::Break(())
+        } else {
+            ControlFlow::Continue(())
         }
-        CoreType::Function(sig) => {
-            sig.params().iter().any(|ty| core_occurs(id, ty))
-                || core_occurs(id, sig.body().result())
-                || sig
-                    .body()
-                    .effects()
-                    .labels()
-                    .iter()
-                    .any(|label| label.args.iter().any(|ty| source_occurs(id, ty)))
-        }
-        CoreType::Ref(inner) | CoreType::ReuseToken(inner) => core_occurs(id, inner),
-        CoreType::Lowered(LoweredType::Word) => false,
-        CoreType::Lowered(
-            LoweredType::Eff(row) | LoweredType::Queue(row) | LoweredType::QueueView(row),
-        ) => row
-            .labels()
-            .iter()
-            .any(|label| label.args.iter().any(|ty| source_occurs(id, ty))),
-    }
+    })
+    .is_some()
 }
 
 pub(super) fn free_row_vars(
@@ -1140,50 +1501,42 @@ pub(super) fn free_core_vars(
     type_vars: &mut BTreeSet<Sym>,
     row_vars: &mut BTreeSet<Sym>,
 ) {
-    match ty {
-        CoreType::Source(ty) => {
-            ty.free_ty_vars(type_vars);
-            ty.free_row_vars(row_vars);
-        }
-        CoreType::Thunk(signature) => {
-            free_core_vars(signature.result(), type_vars, row_vars);
-            free_row_vars(signature.effects(), type_vars, row_vars);
-        }
-        CoreType::Function(signature) => {
-            let mut nested_types = BTreeSet::new();
-            let mut nested_rows = BTreeSet::new();
-            for param in signature.params() {
-                free_core_vars(param, &mut nested_types, &mut nested_rows);
+    // One pair of sets per open function signature: its quantifiers bind only
+    // the variables found inside it.
+    let mut scopes: Vec<(BTreeSet<Sym>, BTreeSet<Sym>)> = Vec::new();
+    ty.each_part(|part| {
+        let (types, rows) = match scopes.last_mut() {
+            Some((types, rows)) => (types, rows),
+            None => (&mut *type_vars, &mut *row_vars),
+        };
+        match part {
+            CoreTypePart::Source(ty) => {
+                ty.free_ty_vars(types);
+                ty.free_row_vars(rows);
             }
-            free_core_vars(
-                signature.body().result(),
-                &mut nested_types,
-                &mut nested_rows,
-            );
-            free_row_vars(
-                signature.body().effects(),
-                &mut nested_types,
-                &mut nested_rows,
-            );
-            for quantifier in signature.quantifiers() {
-                match quantifier {
-                    CoreQuantifier::Type(name) => {
-                        nested_types.remove(name);
-                    }
-                    CoreQuantifier::Row(name) => {
-                        nested_rows.remove(name);
+            CoreTypePart::Row(row) => free_row_vars(row, types, rows),
+            CoreTypePart::Bind => scopes.push((BTreeSet::new(), BTreeSet::new())),
+            CoreTypePart::Unbind(quantifiers) => {
+                for quantifier in quantifiers {
+                    match quantifier {
+                        CoreQuantifier::Type(name) => {
+                            types.remove(name);
+                        }
+                        CoreQuantifier::Row(name) => {
+                            rows.remove(name);
+                        }
                     }
                 }
+                let (nested_types, nested_rows) = scopes
+                    .pop()
+                    .expect("a signature closes the scope it opened");
+                let (types, rows) = match scopes.last_mut() {
+                    Some((types, rows)) => (types, rows),
+                    None => (&mut *type_vars, &mut *row_vars),
+                };
+                types.extend(nested_types);
+                rows.extend(nested_rows);
             }
-            type_vars.extend(nested_types);
-            row_vars.extend(nested_rows);
         }
-        CoreType::Ref(inner) | CoreType::ReuseToken(inner) => {
-            free_core_vars(inner, type_vars, row_vars);
-        }
-        CoreType::Lowered(LoweredType::Word) => {}
-        CoreType::Lowered(
-            LoweredType::Eff(row) | LoweredType::Queue(row) | LoweredType::QueueView(row),
-        ) => free_row_vars(row, type_vars, row_vars),
-    }
+    });
 }

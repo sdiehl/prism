@@ -683,13 +683,11 @@ fn each_subcomp<'a>(comp: &'a Comp, visit: &mut impl FnMut(&'a Comp)) {
 
 #[cfg(test)]
 mod tests {
-    use std::{mem, thread};
 
     use super::*;
     use crate::core::CorePat;
 
     const DEEP_COMP_COUNT: usize = 25_000;
-    const ORDINARY_TEST_STACK: usize = 2 * 1024 * 1024;
 
     fn mixed_path(mut body: Comp) -> Comp {
         let ignored = Sym::new("ignored");
@@ -746,42 +744,32 @@ mod tests {
 
     #[test]
     fn resume_classification_handles_deep_mixed_paths_on_an_ordinary_stack() {
-        thread::Builder::new()
-            .name("deep-resume-classification".into())
-            .stack_size(ORDINARY_TEST_STACK)
-            .spawn(|| {
-                let resume = Sym::new("resume");
-                let body = Comp::If(
-                    Value::Bool(true),
-                    Box::new(mixed_path(resume_call(
-                        resume,
-                        mixed_value(Value::Thunk(Box::new(Comp::Return(Value::Int(0))))),
-                    ))),
-                    Box::new(mixed_path(resume_call(
-                        resume,
-                        mixed_value(Value::Thunk(Box::new(Comp::Return(Value::Int(1))))),
-                    ))),
-                );
-                let op = HandleOp {
-                    name: Sym::new("Deep.resume"),
-                    params: Vec::new(),
-                    resume,
-                    body,
-                };
-
-                assert_eq!(
-                    classify_resume(&op),
-                    ResumeUse {
-                        tail: true,
-                        multishot: true,
-                        in_thunk: false,
-                    }
-                );
-                mem::forget(op);
-            })
-            .expect("spawn deep resume-classification test")
-            .join()
-            .expect("deep resume-classification test panicked");
+        let resume = Sym::new("resume");
+        let body = Comp::If(
+            Value::Bool(true),
+            Box::new(mixed_path(resume_call(
+                resume,
+                mixed_value(Value::Thunk(Box::new(Comp::Return(Value::Int(0))))),
+            ))),
+            Box::new(mixed_path(resume_call(
+                resume,
+                mixed_value(Value::Thunk(Box::new(Comp::Return(Value::Int(1))))),
+            ))),
+        );
+        let op = HandleOp {
+            name: Sym::new("Deep.resume"),
+            params: Vec::new(),
+            resume,
+            body,
+        };
+        assert_eq!(
+            classify_resume(&op),
+            ResumeUse {
+                tail: true,
+                multishot: true,
+                in_thunk: false,
+            }
+        );
     }
 
     #[test]
@@ -813,43 +801,33 @@ mod tests {
 
     #[test]
     fn fold_classification_handles_deep_mixed_paths_on_an_ordinary_stack() {
-        thread::Builder::new()
-            .name("deep-fold-classification".into())
-            .stack_size(ORDINARY_TEST_STACK)
-            .spawn(|| {
-                let resume = Sym::new("resume");
-                let accumulator = Sym::new("accumulator");
-                let body = Comp::If(
-                    Value::Bool(true),
-                    Box::new(fold_path(resume, accumulator)),
-                    Box::new(fold_path(resume, accumulator)),
-                );
-                let op = HandleOp {
-                    name: Sym::new("Deep.fold"),
-                    params: Vec::new(),
-                    resume,
-                    body: Comp::Return(Value::Thunk(Box::new(Comp::Lam(
-                        vec![accumulator],
-                        Box::new(body),
-                    )))),
-                };
-
-                assert_eq!(
-                    is_fold(
-                        &op,
-                        ResumeUse {
-                            tail: false,
-                            multishot: false,
-                            in_thunk: false,
-                        },
-                        false
-                    ),
-                    Some(FoldAKind::Acc)
-                );
-                mem::forget(op);
-            })
-            .expect("spawn deep fold-classification test")
-            .join()
-            .expect("deep fold-classification test panicked");
+        let resume = Sym::new("resume");
+        let accumulator = Sym::new("accumulator");
+        let body = Comp::If(
+            Value::Bool(true),
+            Box::new(fold_path(resume, accumulator)),
+            Box::new(fold_path(resume, accumulator)),
+        );
+        let op = HandleOp {
+            name: Sym::new("Deep.fold"),
+            params: Vec::new(),
+            resume,
+            body: Comp::Return(Value::Thunk(Box::new(Comp::Lam(
+                vec![accumulator],
+                Box::new(body),
+            )))),
+        };
+        assert_eq!(
+            is_fold(
+                &op,
+                ResumeUse {
+                    tail: false,
+                    multishot: false,
+                    in_thunk: false,
+                },
+                false
+            ),
+            Some(FoldAKind::Acc)
+        );
     }
 }

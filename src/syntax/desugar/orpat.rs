@@ -1,3 +1,6 @@
+// These continuations borrow the current worker's heap stack and never migrate.
+#![allow(clippy::future_not_send)]
+
 //! Or-pattern expansion.
 //!
 //! `A | B => e` is one arm per alternative, `A => e` then `B => e`, and the same
@@ -10,17 +13,13 @@
 //! exhaustiveness and reachability see exactly the arms the alternation denotes
 //! and nothing downstream of desugaring ever meets a [`Pattern::Or`].
 
+use prism_common::limits::MAX_OR_EXPANSION;
+use prism_common::worklist::{Descend, Stack, Stk};
 use std::borrow::Cow;
 use std::collections::BTreeSet;
 
 use crate::error::{ErrKind, TypeError};
 use crate::syntax::ast::{Arm, Pattern, Spanned, S};
-
-// The most arms one source arm may expand to. Alternation in several argument
-// positions multiplies, so the expansion is exponential in the nesting depth; a
-// program past this bound is refused with a pointed error instead of compiled
-// into an unbounded arm list.
-const MAX_OR_EXPANSION: usize = 256;
 
 /// Split every alternation in `arms` into separate arms.
 ///
@@ -53,97 +52,81 @@ pub(super) fn expand_arms(arms: &[Arm]) -> Result<Cow<'_, [Arm]>, TypeError> {
 }
 
 fn has_or(p: &S<Pattern>) -> bool {
-    match &p.node {
-        Pattern::Or(_) => true,
-        Pattern::Ctor(_, subs) | Pattern::Tuple(subs) => subs.iter().any(has_or),
-        Pattern::Record(_, fields, _) => fields.iter().any(|(_, q)| has_or(q)),
-        Pattern::Wild
-        | Pattern::Var(_)
-        | Pattern::Int(_)
-        | Pattern::Float(_)
-        | Pattern::Char(_)
-        | Pattern::Bool(_) => false,
-    }
+    Pattern::walk(p).any(|p| matches!(p.node, Pattern::Or(_)))
 }
 
-fn binders(p: &S<Pattern>, out: &mut BTreeSet<String>) {
-    match &p.node {
-        Pattern::Var(x) => {
-            out.insert(x.clone());
-        }
-        Pattern::Ctor(_, subs) | Pattern::Tuple(subs) => {
-            for q in subs {
-                binders(q, out);
+pub(super) fn pat_vars(p: &S<Pattern>, out: &mut BTreeSet<String>) {
+    let mut pending = vec![p];
+    while let Some(p) = pending.pop() {
+        match &p.node {
+            Pattern::Var(x) => {
+                out.insert(x.clone());
             }
+            // Alternatives bind the same names.
+            Pattern::Or(alts) => pending.extend(alts.first()),
+            other => other.each_child(&mut |q| pending.push(q)),
         }
-        Pattern::Record(_, fields, _) => {
-            for (_, q) in fields {
-                binders(q, out);
-            }
-        }
-        // Checked separately; a well-formed alternation binds one set, so
-        // reading the first alternative names it.
-        Pattern::Or(alts) => {
-            if let Some(first) = alts.first() {
-                binders(first, out);
-            }
-        }
-        Pattern::Wild
-        | Pattern::Int(_)
-        | Pattern::Float(_)
-        | Pattern::Char(_)
-        | Pattern::Bool(_) => {}
     }
 }
-
 // Every alternation in the pattern binds one name set across its alternatives.
 // The arm body is shared by all of them, so a name missing from any alternative
 // would be unbound on that path.
 fn check_binders(p: &S<Pattern>) -> Result<(), TypeError> {
-    match &p.node {
-        Pattern::Or(alts) => {
-            let mut sets = Vec::with_capacity(alts.len());
-            for alt in alts {
-                check_binders(alt)?;
-                let mut names = BTreeSet::new();
-                binders(alt, &mut names);
-                sets.push(names);
-            }
-            let Some(first) = sets.first() else {
-                return Ok(());
-            };
-            for (alt, names) in alts.iter().zip(&sets).skip(1) {
-                if names != first {
-                    let name = first
-                        .symmetric_difference(names)
-                        .next()
-                        .cloned()
-                        .unwrap_or_default();
-                    return Err(ErrKind::OrPatternBinders { name }.at(alt.span));
+    // `Err` is an alternation whose alternatives have each been checked, so a
+    // fault nested in one is reported before the disagreement between them.
+    let mut pending = vec![Ok(p)];
+    while let Some(task) = pending.pop() {
+        let alts = match task {
+            Ok(p) => {
+                if let Pattern::Or(alts) = &p.node {
+                    pending.push(Err(alts));
                 }
+                let start = pending.len();
+                p.node.each_child(&mut |q| pending.push(Ok(q)));
+                pending[start..].reverse();
+                continue;
             }
-            Ok(())
+            Err(alts) => alts,
+        };
+        let sets: Vec<BTreeSet<String>> = alts
+            .iter()
+            .map(|alt| {
+                let mut names = BTreeSet::new();
+                pat_vars(alt, &mut names);
+                names
+            })
+            .collect();
+        let Some(first) = sets.first() else {
+            continue;
+        };
+        for (alt, names) in alts.iter().zip(&sets).skip(1) {
+            if names != first {
+                let name = first
+                    .symmetric_difference(names)
+                    .next()
+                    .cloned()
+                    .unwrap_or_default();
+                return Err(ErrKind::OrPatternBinders { name }.at(alt.span));
+            }
         }
-        Pattern::Ctor(_, subs) | Pattern::Tuple(subs) => subs.iter().try_for_each(check_binders),
-        Pattern::Record(_, fields, _) => fields.iter().try_for_each(|(_, q)| check_binders(q)),
-        Pattern::Wild
-        | Pattern::Var(_)
-        | Pattern::Int(_)
-        | Pattern::Float(_)
-        | Pattern::Char(_)
-        | Pattern::Bool(_) => Ok(()),
     }
+    Ok(())
 }
 
 // Rebuild `p` once per combination of its sub-patterns' expansions, varying the
 // rightmost position fastest so the leftmost alternation stays the outer loop.
-fn product<F>(p: &S<Pattern>, subs: &[S<Pattern>], rebuild: F) -> Result<Vec<S<Pattern>>, TypeError>
+async fn product<F>(
+    stk: &mut Stk,
+    p: &S<Pattern>,
+    subs: &[S<Pattern>],
+    rebuild: F,
+) -> Result<Vec<S<Pattern>>, TypeError>
 where
     F: Fn(Vec<S<Pattern>>) -> Pattern,
 {
     let mut rows: Vec<Vec<S<Pattern>>> = vec![Vec::with_capacity(subs.len())];
     for sub in subs {
-        let choices = expand(sub)?;
+        let choices = stk.descend(|stk| expand_in(stk, sub)).await?;
         let mut next = Vec::with_capacity(rows.len() * choices.len());
         for row in &rows {
             for choice in &choices {
@@ -174,11 +157,16 @@ where
 // Every alternation-free pattern `p` denotes, in the order a match should try
 // them.
 fn expand(p: &S<Pattern>) -> Result<Vec<S<Pattern>>, TypeError> {
+    Stack::new().enter(|stk| expand_in(stk, p)).finish()
+}
+
+// One pattern per heap frame, so nesting depth costs no native stack.
+async fn expand_in(stk: &mut Stk, p: &S<Pattern>) -> Result<Vec<S<Pattern>>, TypeError> {
     match &p.node {
         Pattern::Or(alts) => {
             let mut out = Vec::with_capacity(alts.len());
             for alt in alts {
-                out.extend(expand(alt)?);
+                out.extend(stk.descend(|stk| expand_in(stk, alt)).await?);
                 if out.len() > MAX_OR_EXPANSION {
                     return Err(ErrKind::OrPatternTooLarge {
                         limit: MAX_OR_EXPANSION,
@@ -190,16 +178,17 @@ fn expand(p: &S<Pattern>) -> Result<Vec<S<Pattern>>, TypeError> {
         }
         Pattern::Ctor(name, subs) => {
             let name = name.clone();
-            product(p, subs, move |r| Pattern::Ctor(name.clone(), r))
+            product(stk, p, subs, move |r| Pattern::Ctor(name.clone(), r)).await
         }
-        Pattern::Tuple(subs) => product(p, subs, Pattern::Tuple),
+        Pattern::Tuple(subs) => product(stk, p, subs, Pattern::Tuple).await,
         Pattern::Record(name, fields, spread) => {
             let subs: Vec<S<Pattern>> = fields.iter().map(|(_, q)| q.clone()).collect();
             let names: Vec<String> = fields.iter().map(|(f, _)| f.clone()).collect();
             let (name, spread) = (name.clone(), *spread);
-            product(p, &subs, move |r| {
+            product(stk, p, &subs, move |r| {
                 Pattern::Record(name.clone(), names.iter().cloned().zip(r).collect(), spread)
             })
+            .await
         }
         Pattern::Wild
         | Pattern::Var(_)

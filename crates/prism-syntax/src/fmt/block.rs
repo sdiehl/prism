@@ -7,6 +7,7 @@ use super::{
     text_width, Expr, Fmt, Grade, HandlerArm, Marker, Mode, Pattern, Sugar, SugarArm, INDENT, S,
 };
 use crate::kw;
+use prism_common::worklist::{self, Descend, Stack, Stk};
 
 // One offside statement and where the chain continues. `prev` is the byte offset
 // the next statement's leading trivia begins at; `next` is the rest of the
@@ -67,49 +68,71 @@ pub(super) fn arm_head(arm: &HandlerArm, ind: &str) -> String {
 }
 
 impl Fmt<'_> {
-    pub(super) fn fmt_dot_recv(&self, recv: &S<Expr>, indent: usize) -> String {
-        let s = self.fmt_expr(recv, indent, Mode::Flat);
+    pub(super) async fn fmt_dot_recv_step(
+        &self,
+        stk: &mut Stk,
+        recv: &S<Expr>,
+        indent: usize,
+    ) -> String {
+        let s = self.fmt_expr_child(stk, recv, indent, Mode::Flat).await;
         paren_if(dot_recv_parens(&recv.node), s)
     }
 
     // A call head in flat form: either `f(args)` or the restored `recv.f(rest)`.
-    pub(super) fn fmt_call_flat(&self, f: &S<Expr>, args: &[S<Expr>], indent: usize) -> String {
-        if let Some(s) = self.fmt_interp(f, args) {
+    pub(super) async fn fmt_call_flat_step(
+        &self,
+        stk: &mut Stk,
+        f: &S<Expr>,
+        args: &[S<Expr>],
+        indent: usize,
+    ) -> String {
+        if let Some(s) = self.fmt_interp_child(stk, f, args).await {
             return s;
         }
-        if let Some(s) = self.fmt_state_stmt(f, args) {
+        if let Some(s) = self.fmt_state_stmt_step(stk, f, args).await {
             return s;
         }
-        let flat_args = |xs: &[S<Expr>]| -> Vec<String> {
-            xs.iter()
-                .map(|a| self.fmt_expr(a, indent, Mode::Flat))
-                .collect()
+        let flat_args = async |stk: &mut Stk, xs: &[S<Expr>]| -> Vec<String> {
+            worklist::map(xs.iter(), async |a| {
+                self.fmt_expr_child(stk, a, indent, Mode::Flat).await
+            })
+            .await
         };
         match call_shape(f, args) {
             CallShape::Path(lit) => lit,
             CallShape::Recv(recv) => {
-                format!("{}{}", self.fmt_dot_recv(recv, indent), kw::QUESTION)
+                format!(
+                    "{}{}",
+                    self.fmt_dot_recv_step(stk, recv, indent).await,
+                    kw::QUESTION
+                )
             }
             CallShape::Dot((name, recv, rest)) => format!(
                 "{}.{name}({})",
-                self.fmt_dot_recv(recv, indent),
-                flat_args(rest).join(", ")
+                self.fmt_dot_recv_step(stk, recv, indent).await,
+                flat_args(stk, rest).await.join(", ")
             ),
             CallShape::Inst(inner, names, args) => {
                 let inner_s = paren_if(
                     callee_parens(&inner.node),
-                    self.fmt_expr(inner, indent, Mode::Flat),
+                    self.fmt_expr_child(stk, inner, indent, Mode::Flat).await,
                 );
                 let using = format!("{} {}", kw::USING, names.join(", "));
                 if args.is_empty() {
                     format!("{inner_s}({using})")
                 } else {
-                    format!("{inner_s}({}, {using})", flat_args(args).join(", "))
+                    format!(
+                        "{inner_s}({}, {using})",
+                        flat_args(stk, args).await.join(", ")
+                    )
                 }
             }
             CallShape::Plain(f, args) => {
-                let f_s = paren_if(callee_parens(&f.node), self.fmt_expr(f, indent, Mode::Flat));
-                format!("{f_s}({})", flat_args(args).join(", "))
+                let f_s = paren_if(
+                    callee_parens(&f.node),
+                    self.fmt_expr_child(stk, f, indent, Mode::Flat).await,
+                );
+                format!("{f_s}({})", flat_args(stk, args).await.join(", "))
             }
         }
     }
@@ -118,13 +141,34 @@ impl Fmt<'_> {
     // byte offset of the block opener, so comments between it and the first
     // statement (and between any two statements) re-emit at the block's indent.
     pub(super) fn fmt_block(&self, e: &S<Expr>, indent: usize, from: usize) -> String {
+        Stack::new()
+            .enter(|stk| self.fmt_block_step(stk, e, indent, from))
+            .finish()
+    }
+    pub(super) async fn fmt_block_child(
+        &self,
+        stk: &mut Stk,
+        e: &S<Expr>,
+        indent: usize,
+        from: usize,
+    ) -> String {
+        stk.descend(|stk| self.fmt_block_step(stk, e, indent, from))
+            .await
+    }
+    pub(super) async fn fmt_block_step(
+        &self,
+        stk: &mut Stk,
+        e: &S<Expr>,
+        indent: usize,
+        from: usize,
+    ) -> String {
         let mut lines: Vec<String> = Vec::new();
         let mut prev = from;
         let mut cur = e;
         // Each statement re-emits with the comments recorded since the previous one
         // ended. Every continuation begins at `cur.span.start`, so trivia placement
         // is uniform and lives only here; the stepper renders the bare statement.
-        while let Some(step) = self.block_step(cur, indent) {
+        while let Some(step) = self.block_step_step(stk, cur, indent).await {
             let lead = self.lead_comments(prev, cur.span.start, indent);
             let single_line = !step.rendered.contains('\n');
             let mut rendered = if lead.is_empty() {
@@ -150,7 +194,11 @@ impl Fmt<'_> {
             }
         }
         let lead = self.lead_comments(prev, cur.span.start, indent);
-        let tail = format!("{}{}", INDENT.repeat(indent), self.fmt_stmt(cur, indent));
+        let tail = format!(
+            "{}{}",
+            INDENT.repeat(indent),
+            self.fmt_stmt_child(stk, cur, indent).await
+        );
         lines.push(if lead.is_empty() {
             tail
         } else {
@@ -159,7 +207,12 @@ impl Fmt<'_> {
         lines.join("\n")
     }
 
-    fn block_step<'a>(&self, cur: &'a S<Expr>, indent: usize) -> Option<BlockStep<'a>> {
+    async fn block_step_step<'a>(
+        &self,
+        stk: &mut Stk,
+        cur: &'a S<Expr>,
+        indent: usize,
+    ) -> Option<BlockStep<'a>> {
         let ind = INDENT.repeat(indent);
         let last_arm_end = |body: &'a S<Expr>, arms: &'a [HandlerArm]| {
             arms.last()
@@ -168,9 +221,10 @@ impl Fmt<'_> {
         let (rendered, prev, next) = match &cur.node {
             Expr::Let(x, v, b) => {
                 let s = if x == "_" {
-                    format!("{ind}{}", self.fmt_stmt(v, indent))
+                    format!("{ind}{}", self.fmt_stmt_child(stk, v, indent).await)
                 } else {
-                    self.fmt_let_line(x, v, indent, cur.span.start)
+                    self.fmt_let_line_step(stk, x, v, indent, cur.span.start)
+                        .await
                 };
                 (s, v.span.end, b.as_ref())
             }
@@ -190,7 +244,7 @@ impl Fmt<'_> {
                         "{ind}{} {x}{ann} {} {}",
                         kw::VAR,
                         kw::COLON_EQ,
-                        self.fmt_expr(init, indent, Mode::Flat)
+                        self.fmt_expr_child(stk, init, indent, Mode::Flat).await
                     ),
                     v.span.end,
                     b.as_ref(),
@@ -201,7 +255,7 @@ impl Fmt<'_> {
                 let Expr::Lam(ps, body) = &last.node else {
                     return None;
                 };
-                let head = self.fmt_call_flat(f, init, indent);
+                let head = self.fmt_call_flat_step(stk, f, init, indent).await;
                 let bind = ps
                     .first()
                     .map_or(String::new(), |p| format!("{} {} ", p.name, kw::LARROW));
@@ -216,7 +270,8 @@ impl Fmt<'_> {
                     "{ind}{} {}\n{}",
                     kw::WITH,
                     kw::HANDLER,
-                    self.fmt_handler_arms(arms, indent + 1, cur.span.start)
+                    self.fmt_handler_arms_step(stk, arms, indent + 1, cur.span.start)
+                        .await
                 ),
                 last_arm_end(body, arms),
                 body.as_ref(),
@@ -227,7 +282,8 @@ impl Fmt<'_> {
                     kw::WITH,
                     kw::LARROW,
                     kw::HANDLER,
-                    self.fmt_handler_arms(arms, indent + 1, cur.span.start)
+                    self.fmt_handler_arms_step(stk, arms, indent + 1, cur.span.start)
+                        .await
                 ),
                 last_arm_end(body, arms),
                 body.as_ref(),
@@ -238,7 +294,14 @@ impl Fmt<'_> {
             // restores `let pat = v else fb` and the rest restore `?`, whose
             // fallback arm is always an `Err` constructor.
             Expr::Match(s, arms) if cur.synth && arms.len() == 1 => (
-                self.fmt_let_line(&fmt_pat_inline(&arms[0].pat), s, indent, cur.span.start),
+                self.fmt_let_line_step(
+                    stk,
+                    &fmt_pat_inline(&arms[0].pat),
+                    s,
+                    indent,
+                    cur.span.start,
+                )
+                .await,
                 arms[0].body.span.start,
                 &arms[0].body,
             ),
@@ -246,19 +309,21 @@ impl Fmt<'_> {
                 if cur.synth && arms.len() == 2 && matches!(arms[1].pat.node, Pattern::Wild) =>
             {
                 (
-                    self.fmt_let_else_line(
+                    self.fmt_let_else_line_step(
+                        stk,
                         &fmt_pat_inline(&arms[0].pat),
                         s,
                         &arms[1].body,
                         indent,
                         cur.span.start,
-                    ),
+                    )
+                    .await,
                     arms[1].body.span.end,
                     &arms[0].body,
                 )
             }
             Expr::Match(s, arms) if cur.synth && arms.len() == 2 => {
-                let v = self.fmt_expr(s, indent, Mode::Flat);
+                let v = self.fmt_expr_child(stk, s, indent, Mode::Flat).await;
                 let binder = match &arms[0].pat.node {
                     Pattern::Ctor(_, subs) => {
                         subs.first().filter(|p| !matches!(&p.node, Pattern::Wild))
@@ -289,7 +354,12 @@ impl Fmt<'_> {
 
     // A call whose last argument is a lambda prints as a trailing block:
     // `f(args) fn(x)` followed by the body as an offside block.
-    pub(super) fn fmt_trailing(&self, e: &S<Expr>, indent: usize) -> Option<String> {
+    pub(super) async fn fmt_trailing_step(
+        &self,
+        stk: &mut Stk,
+        e: &S<Expr>,
+        indent: usize,
+    ) -> Option<String> {
         let Expr::Call(f, args) = &e.node else {
             return None;
         };
@@ -299,25 +369,34 @@ impl Fmt<'_> {
         };
         // A dot call whose only argument is the block keeps the parenless shape.
         let head = match dot_parts(f, init) {
-            Some((name, recv, [])) => format!("{}.{name}", self.fmt_dot_recv(recv, indent)),
-            _ => self.fmt_call_flat(f, init, indent),
+            Some((name, recv, [])) => {
+                format!("{}.{name}", self.fmt_dot_recv_step(stk, recv, indent).await)
+            }
+            _ => self.fmt_call_flat_step(stk, f, init, indent).await,
         };
         let params = if ps.is_empty() {
             String::new()
         } else {
-            let ps: Vec<String> = ps.iter().map(|p| self.fmt_param(p)).collect();
+            let ps: Vec<String> =
+                worklist::map(ps.iter(), async |p| self.fmt_param_child(stk, p).await).await;
             format!("({})", ps.join(", "))
         };
         Some(format!(
             "{head} {}{params}\n{}",
             kw::FN,
-            self.fmt_block(body, indent + 1, last.span.start)
+            self.fmt_block_child(stk, body, indent + 1, last.span.start)
+                .await
         ))
     }
 
     // An `if`/`elif` chain whose final branch is `()` prints in statement
     // position without the `else`, the open form it parsed from.
-    pub(super) fn fmt_open_if(&self, e: &S<Expr>, indent: usize) -> Option<String> {
+    pub(super) async fn fmt_open_if_step(
+        &self,
+        stk: &mut Stk,
+        e: &S<Expr>,
+        indent: usize,
+    ) -> Option<String> {
         let mut arms = Vec::new();
         let mut cur = e;
         while let Expr::If(c, t, el) = &cur.node {
@@ -329,25 +408,23 @@ impl Fmt<'_> {
         }
         let key = |i: usize| if i == 0 { kw::IF } else { kw::ELIF };
         let ind = INDENT.repeat(indent);
-        let parts: Vec<String> = arms
-            .iter()
-            .enumerate()
-            .map(|(i, (c, t))| {
-                let lead = if i == 0 { String::new() } else { ind.clone() };
-                format!(
-                    "{lead}{} {} {}\n{}",
-                    key(i),
-                    self.fmt_head(c, indent),
-                    kw::THEN,
-                    self.fmt_block(t, indent + 1, c.span.end)
-                )
-            })
-            .collect();
+        let parts: Vec<String> = worklist::map(arms.iter().enumerate(), async |(i, (c, t))| {
+            let lead = if i == 0 { String::new() } else { ind.clone() };
+            format!(
+                "{lead}{} {} {}\n{}",
+                key(i),
+                self.fmt_head_child(stk, c, indent).await,
+                kw::THEN,
+                self.fmt_block_child(stk, t, indent + 1, c.span.end).await
+            )
+        })
+        .await;
         Some(parts.join("\n"))
     }
 
-    pub(super) fn fmt_handler_arms(
+    pub(super) async fn fmt_handler_arms_step(
         &self,
+        stk: &mut Stk,
         arms: &[HandlerArm],
         indent: usize,
         from: usize,
@@ -364,7 +441,8 @@ impl Fmt<'_> {
             let lead = self.lead_comments(prev, body.span.start, indent);
             let rendered = format!(
                 "{head}{}",
-                self.fmt_arm_body(body, indent, text_width(&head), body.span.start)
+                self.fmt_arm_body_step(stk, body, indent, text_width(&head), body.span.start)
+                    .await
             );
             arm_strs.push((
                 matches!(arm, HandlerArm::Finally(_)),

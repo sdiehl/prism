@@ -63,36 +63,57 @@ pub(crate) fn encode(ob: &Obligation) -> String {
     out
 }
 
+// One pending piece of a term: a subterm still to write as an argument, or the
+// parenthesis closing an application whose arguments are all written.
+enum Piece<'a> {
+    Arg(&'a LogicExpr),
+    Close,
+}
+
 /// Write one term as an S-expression.
 fn term(out: &mut String, e: &LogicExpr) {
-    match e {
-        LogicExpr::Var(v) => {
-            out.push('x');
-            out.push_str(&v.0.to_string());
-        }
-        LogicExpr::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
-        LogicExpr::Int(n) => int_literal(out, n),
-        LogicExpr::Builtin(b, args) => {
-            out.push('(');
-            out.push_str(b.symbol());
-            for a in args {
-                out.push(' ');
-                term(out, a);
+    let mut pending: Vec<Piece<'_>> = Vec::new();
+    let mut next = Some(e);
+    while let Some(e) = next.take() {
+        let args: &[LogicExpr] = match e {
+            LogicExpr::Var(v) => {
+                out.push('x');
+                out.push_str(&v.0.to_string());
+                &[]
             }
-            out.push(')');
-        }
-        LogicExpr::App(f, args) => {
-            if args.is_empty() {
+            LogicExpr::Bool(b) => {
+                out.push_str(if *b { "true" } else { "false" });
+                &[]
+            }
+            LogicExpr::Int(n) => {
+                int_literal(out, n);
+                &[]
+            }
+            LogicExpr::Builtin(b, args) => {
+                out.push('(');
+                out.push_str(b.symbol());
+                pending.push(Piece::Close);
+                args
+            }
+            LogicExpr::App(f, args) => {
+                if !args.is_empty() {
+                    out.push('(');
+                    pending.push(Piece::Close);
+                }
                 out.push('f');
                 out.push_str(&f.0.to_string());
-            } else {
-                out.push_str("(f");
-                out.push_str(&f.0.to_string());
-                for a in args {
+                args
+            }
+        };
+        pending.extend(args.iter().rev().map(Piece::Arg));
+        while let Some(piece) = pending.pop() {
+            match piece {
+                Piece::Close => out.push(')'),
+                Piece::Arg(arg) => {
                     out.push(' ');
-                    term(out, a);
+                    next = Some(arg);
+                    break;
                 }
-                out.push(')');
             }
         }
     }

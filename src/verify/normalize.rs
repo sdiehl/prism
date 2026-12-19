@@ -53,43 +53,30 @@ fn collect(
     vorder: &mut Vec<VarId>,
     forder: &mut Vec<FuncId>,
 ) {
-    match e {
-        LogicExpr::Var(v) => {
-            if vmap[v.0 as usize].is_none() {
-                vmap[v.0 as usize] = Some(len32(vorder.len()));
-                vorder.push(*v);
+    for node in e.preorder() {
+        match node {
+            LogicExpr::Var(v) => {
+                if vmap[v.0 as usize].is_none() {
+                    vmap[v.0 as usize] = Some(len32(vorder.len()));
+                    vorder.push(*v);
+                }
             }
+            LogicExpr::App(f, _) => {
+                if fmap[f.0 as usize].is_none() {
+                    fmap[f.0 as usize] = Some(len32(forder.len()));
+                    forder.push(*f);
+                }
+            }
+            LogicExpr::Builtin(..) | LogicExpr::Bool(_) | LogicExpr::Int(_) => {}
         }
-        LogicExpr::App(f, args) => {
-            if fmap[f.0 as usize].is_none() {
-                fmap[f.0 as usize] = Some(len32(forder.len()));
-                forder.push(*f);
-            }
-            for a in args {
-                collect(a, vmap, fmap, vorder, forder);
-            }
-        }
-        LogicExpr::Builtin(_, args) => {
-            for a in args {
-                collect(a, vmap, fmap, vorder, forder);
-            }
-        }
-        LogicExpr::Bool(_) | LogicExpr::Int(_) => {}
     }
 }
 
 fn rename(e: &LogicExpr, vmap: &[Option<u32>], fmap: &[Option<u32>]) -> LogicExpr {
-    match e {
-        LogicExpr::Var(v) => LogicExpr::Var(VarId(vmap[v.0 as usize].expect("var was collected"))),
-        LogicExpr::App(f, args) => LogicExpr::App(
-            FuncId(fmap[f.0 as usize].expect("func was collected")),
-            args.iter().map(|a| rename(a, vmap, fmap)).collect(),
-        ),
-        LogicExpr::Builtin(b, args) => {
-            LogicExpr::Builtin(*b, args.iter().map(|a| rename(a, vmap, fmap)).collect())
-        }
-        LogicExpr::Bool(_) | LogicExpr::Int(_) => e.clone(),
-    }
+    e.rebuild(
+        |v| LogicExpr::Var(VarId(vmap[v.0 as usize].expect("var was collected"))),
+        |f| FuncId(fmap[f.0 as usize].expect("func was collected")),
+    )
 }
 
 /// The structural identity of an obligation: a blake3 over a tag-based encoding of
@@ -162,35 +149,31 @@ fn encode_obligation(ob: &Obligation, buf: &mut Vec<u8>) {
 }
 
 fn encode_expr(e: &LogicExpr, buf: &mut Vec<u8>) {
-    match e {
-        LogicExpr::Var(v) => {
-            buf.push(1);
-            put_u32(buf, v.0);
-        }
-        LogicExpr::Bool(b) => {
-            buf.push(2);
-            buf.push(u8::from(*b));
-        }
-        LogicExpr::Int(n) => {
-            buf.push(3);
-            let bytes = n.to_signed_bytes_le();
-            put_u32(buf, len32(bytes.len()));
-            buf.extend_from_slice(&bytes);
-        }
-        LogicExpr::Builtin(b, args) => {
-            buf.push(4);
-            put_u16(buf, b.tag());
-            put_u32(buf, len32(args.len()));
-            for a in args {
-                encode_expr(a, buf);
+    for node in e.preorder() {
+        match node {
+            LogicExpr::Var(v) => {
+                buf.push(1);
+                put_u32(buf, v.0);
             }
-        }
-        LogicExpr::App(f, args) => {
-            buf.push(5);
-            put_u32(buf, f.0);
-            put_u32(buf, len32(args.len()));
-            for a in args {
-                encode_expr(a, buf);
+            LogicExpr::Bool(b) => {
+                buf.push(2);
+                buf.push(u8::from(*b));
+            }
+            LogicExpr::Int(n) => {
+                buf.push(3);
+                let bytes = n.to_signed_bytes_le();
+                put_u32(buf, len32(bytes.len()));
+                buf.extend_from_slice(&bytes);
+            }
+            LogicExpr::Builtin(b, args) => {
+                buf.push(4);
+                put_u16(buf, b.tag());
+                put_u32(buf, len32(args.len()));
+            }
+            LogicExpr::App(f, args) => {
+                buf.push(5);
+                put_u32(buf, f.0);
+                put_u32(buf, len32(args.len()));
             }
         }
     }

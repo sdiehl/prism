@@ -244,11 +244,13 @@ impl Rewrite for Reassociate {
         let Comp::Bind(_, _, source_rest) = source else {
             return rewritten;
         };
-        let Comp::Bind(first, binder, rest) = rewritten else {
+        let mut rewritten = rewritten;
+        let Comp::Bind(first, binder, rest) = &mut rewritten else {
             unreachable!("a bind rebuild remains a bind");
         };
         self.continuation(source_rest);
-        rebind(*first, binder, *rest, |inner| {
+        let binder = *binder;
+        rebind(first.take(), binder, rest.take(), |inner| {
             self.can_float(inner, binder, source_rest)
         })
     }
@@ -271,21 +273,18 @@ fn clone_value(value: &Value) -> Value {
 fn rebind(m: Comp, x: Sym, n: Comp, mut can_float: impl FnMut(Sym) -> bool) -> Comp {
     let mut head = m;
     let mut prefix = Vec::new();
-    loop {
-        match head {
-            Comp::Bind(first, binder, rest) if can_float(binder) => {
-                prefix.push((first, binder));
-                head = *rest;
-            }
-            other => {
-                let mut result = Comp::Bind(Box::new(other), x, Box::new(n));
-                for (first, binder) in prefix.into_iter().rev() {
-                    result = Comp::Bind(first, binder, Box::new(result));
-                }
-                return result;
-            }
+    while let Comp::Bind(first, binder, rest) = &mut head {
+        if !can_float(*binder) {
+            break;
         }
+        prefix.push((first.take(), *binder));
+        head = rest.take();
     }
+    let mut result = Comp::Bind(Box::new(head), x, Box::new(n));
+    for (first, binder) in prefix.into_iter().rev() {
+        result = Comp::Bind(Box::new(first), binder, Box::new(result));
+    }
+    result
 }
 
 // How a recursive call site sits in the stack. Tail and the two TRMC shapes all
@@ -689,81 +688,55 @@ fn scc_in(adj: &BTreeMap<Sym, BTreeSet<Sym>>, f: Sym) -> BTreeSet<Sym> {
 
 #[cfg(test)]
 mod tests {
-    use std::{mem, thread};
 
     use super::*;
     use crate::core::cbpv::{CoreFn, CorePat};
 
     const DEEP_BIND_COUNT: usize = 20_000;
     const DEEP_VALUE_COUNT: usize = 20_000;
-    const ORDINARY_TEST_STACK: usize = 2 * 1024 * 1024;
 
     #[test]
     fn tail_classification_handles_deep_bind_chains_on_an_ordinary_stack() {
-        thread::Builder::new()
-            .name("deep-tail-classification".into())
-            .stack_size(ORDINARY_TEST_STACK)
-            .spawn(|| {
-                let function = Sym::new("deep_tail");
-                let mut head = Comp::Return(Value::Int(0));
-                for _ in 0..DEEP_BIND_COUNT {
-                    head = Comp::Bind(
-                        Box::new(Comp::Return(Value::Int(0))),
-                        Sym::new(names::WILD),
-                        Box::new(head),
-                    );
-                }
-                // The outer bind forces `rebind` to move the complete left
-                // computation into the continuation without recursive rebuilds.
-                let body = Comp::Bind(
-                    Box::new(head),
-                    Sym::new("result"),
-                    Box::new(Comp::Return(Value::Int(0))),
-                );
-
-                assert!(trmc_mode(function.as_str(), 0, &body).is_none());
-                assert!(
-                    recursive_calls(&body, function, 0, &BTreeSet::from([function])).is_empty()
-                );
-                let reassociated = reassoc(&body);
-                let mut cursor = &reassociated;
-                for _ in 0..=DEEP_BIND_COUNT {
-                    let Comp::Bind(_, _, rest) = cursor else {
-                        panic!("reassociation shortened the deep bind spine");
-                    };
-                    cursor = rest;
-                }
-                assert!(matches!(cursor, Comp::Return(Value::Int(0))));
-                mem::forget(reassociated);
-                mem::forget(body);
-            })
-            .expect("spawn deep tail-classification test")
-            .join()
-            .expect("deep tail-classification test panicked");
+        let function = Sym::new("deep_tail");
+        let mut head = Comp::Return(Value::Int(0));
+        for _ in 0..DEEP_BIND_COUNT {
+            head = Comp::Bind(
+                Box::new(Comp::Return(Value::Int(0))),
+                Sym::new(names::WILD),
+                Box::new(head),
+            );
+        }
+        // The outer bind forces `rebind` to move the complete left
+        // computation into the continuation without recursive rebuilds.
+        let body = Comp::Bind(
+            Box::new(head),
+            Sym::new("result"),
+            Box::new(Comp::Return(Value::Int(0))),
+        );
+        assert!(trmc_mode(function.as_str(), 0, &body).is_none());
+        assert!(recursive_calls(&body, function, 0, &BTreeSet::from([function])).is_empty());
+        let reassociated = reassoc(&body);
+        let mut cursor = &reassociated;
+        for _ in 0..=DEEP_BIND_COUNT {
+            let Comp::Bind(_, _, rest) = cursor else {
+                panic!("reassociation shortened the deep bind spine");
+            };
+            cursor = rest;
+        }
+        assert!(matches!(cursor, Comp::Return(Value::Int(0))));
     }
 
     #[test]
     fn trmc_shape_handles_deep_constructor_values_on_an_ordinary_stack() {
-        thread::Builder::new()
-            .name("deep-trmc-shape".into())
-            .stack_size(ORDINARY_TEST_STACK)
-            .spawn(|| {
-                let mut value = Value::Int(0);
-                for _ in 0..DEEP_VALUE_COUNT {
-                    value = Value::Tuple(vec![value]);
-                }
-                let continuation =
-                    Comp::Return(Value::Tuple(vec![Value::Var(Sym::new("hole")), value]));
-
-                assert!(matches!(
-                    trmc_shape(&continuation, "hole"),
-                    Some(TrmcShape::Ctor { hole: 0, .. })
-                ));
-                mem::forget(continuation);
-            })
-            .expect("spawn deep TRMC-shape test")
-            .join()
-            .expect("deep TRMC-shape test panicked");
+        let mut value = Value::Int(0);
+        for _ in 0..DEEP_VALUE_COUNT {
+            value = Value::Tuple(vec![value]);
+        }
+        let continuation = Comp::Return(Value::Tuple(vec![Value::Var(Sym::new("hole")), value]));
+        assert!(matches!(
+            trmc_shape(&continuation, "hole"),
+            Some(TrmcShape::Ctor { hole: 0, .. })
+        ));
     }
 
     #[test]

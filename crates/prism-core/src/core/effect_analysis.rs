@@ -215,125 +215,112 @@ fn latent(comp: &Comp, functions: &Latent) -> BTreeSet<MaskedOp> {
 
 #[cfg(test)]
 mod tests {
-    use std::{mem, thread};
 
     use super::*;
     use crate::core::cbpv::{CheckedHandler, CoreFn};
 
     const DEEP_EFFECT_LAYER_COUNT: usize = 5_000;
-    const ORDINARY_TEST_STACK: usize = 2 * 1024 * 1024;
 
     #[test]
     fn latent_effects_handle_deep_masks_and_handlers_on_an_ordinary_stack() {
-        thread::Builder::new()
-            .name("deep-latent-effects".into())
-            .stack_size(ORDINARY_TEST_STACK)
-            .spawn(|| {
-                let operation = Sym::new("handled_operation");
-                let buried_operation = Sym::new("buried_operation");
-                let clause_operation = Sym::new("clause_operation");
-                let return_operation = Sym::new("return_operation");
-                let callee_operation = Sym::new("callee_operation");
-                let callee = Sym::new("effect_callee");
-                let function = Sym::new("deep_effects");
-
-                let handler = CheckedHandler::new(vec![HandleOp {
-                    name: operation,
+        let operation = Sym::new("handled_operation");
+        let buried_operation = Sym::new("buried_operation");
+        let clause_operation = Sym::new("clause_operation");
+        let return_operation = Sym::new("return_operation");
+        let callee_operation = Sym::new("callee_operation");
+        let callee = Sym::new("effect_callee");
+        let function = Sym::new("deep_effects");
+        let handler = CheckedHandler::new(vec![HandleOp {
+            name: operation,
+            params: Vec::new(),
+            resume: Sym::new("resume"),
+            body: Comp::Return(Value::Thunk(Box::new(Comp::Lam(
+                Vec::new(),
+                Box::new(Comp::Do(clause_operation, Vec::new())),
+            )))),
+        }])
+        .expect("the deep fixture has one handler clause");
+        let mut body = Comp::Bind(
+            Box::new(Comp::Do(operation, Vec::new())),
+            Sym::new("_handled"),
+            Box::new(Comp::Bind(
+                Box::new(Comp::Do(buried_operation, Vec::new())),
+                Sym::new("_buried"),
+                Box::new(Comp::Call(callee, Vec::new())),
+            )),
+        );
+        for _ in 0..DEEP_EFFECT_LAYER_COUNT {
+            body = Comp::If(
+                Value::Bool(true),
+                Box::new(body),
+                Box::new(Comp::Return(Value::Unit)),
+            );
+            body = Comp::Mask(vec![operation, buried_operation], Box::new(body));
+            body = Comp::Handle {
+                body: Box::new(body),
+                return_var: Some(Sym::new("returned")),
+                return_body: Some(Box::new(Comp::Do(return_operation, Vec::new()))),
+                finally_body: None,
+                ops: handler.clone(),
+            };
+            body = Comp::Bind(
+                Box::new(Comp::Return(Value::Unit)),
+                Sym::new("_"),
+                Box::new(body),
+            );
+        }
+        let core = Core {
+            fns: vec![
+                CoreFn {
+                    name: callee,
                     params: Vec::new(),
-                    resume: Sym::new("resume"),
-                    body: Comp::Return(Value::Thunk(Box::new(Comp::Lam(
-                        Vec::new(),
-                        Box::new(Comp::Do(clause_operation, Vec::new())),
-                    )))),
-                }])
-                .expect("the deep fixture has one handler clause");
-                let mut body = Comp::Bind(
-                    Box::new(Comp::Do(operation, Vec::new())),
-                    Sym::new("_handled"),
-                    Box::new(Comp::Bind(
-                        Box::new(Comp::Do(buried_operation, Vec::new())),
-                        Sym::new("_buried"),
-                        Box::new(Comp::Call(callee, Vec::new())),
-                    )),
-                );
-                for _ in 0..DEEP_EFFECT_LAYER_COUNT {
-                    body = Comp::If(
-                        Value::Bool(true),
-                        Box::new(body),
-                        Box::new(Comp::Return(Value::Unit)),
-                    );
-                    body = Comp::Mask(vec![operation, buried_operation], Box::new(body));
-                    body = Comp::Handle {
-                        body: Box::new(body),
-                        return_var: Some(Sym::new("returned")),
-                        return_body: Some(Box::new(Comp::Do(return_operation, Vec::new()))),
-                        finally_body: None,
-                        ops: handler.clone(),
-                    };
-                    body = Comp::Bind(
-                        Box::new(Comp::Return(Value::Unit)),
-                        Sym::new("_"),
-                        Box::new(body),
-                    );
-                }
-                let core = Core {
-                    fns: vec![
-                        CoreFn {
-                            name: callee,
-                            params: Vec::new(),
-                            body: Comp::Do(callee_operation, Vec::new()),
-                            dict_arity: 0,
-                        },
-                        CoreFn {
-                            name: function,
-                            params: Vec::new(),
-                            body,
-                            dict_arity: 0,
-                        },
-                    ],
-                };
-
-                let masked_depth = u32::try_from(DEEP_EFFECT_LAYER_COUNT)
-                    .expect("the test depth fits the analysis counter");
-                assert_eq!(
-                    latent_map(&core)[&function],
-                    BTreeSet::from([
-                        MaskedOp {
-                            id: operation,
-                            depth: 0,
-                        },
-                        MaskedOp {
-                            id: buried_operation,
-                            depth: masked_depth,
-                        },
-                        MaskedOp {
-                            id: clause_operation,
-                            depth: 0,
-                        },
-                        MaskedOp {
-                            id: return_operation,
-                            depth: 0,
-                        },
-                        MaskedOp {
-                            id: callee_operation,
-                            depth: 0,
-                        },
-                    ])
-                );
-                assert_eq!(
-                    latent_ops(&core)[&function],
-                    BTreeSet::from([
-                        operation,
-                        buried_operation,
-                        clause_operation,
-                        return_operation,
-                        callee_operation,
-                    ])
-                );
-                mem::forget(core);
-            })
-            .expect("spawn deep latent-effect test")
-            .join()
-            .expect("deep latent-effect test panicked");
+                    body: Comp::Do(callee_operation, Vec::new()),
+                    dict_arity: 0,
+                },
+                CoreFn {
+                    name: function,
+                    params: Vec::new(),
+                    body,
+                    dict_arity: 0,
+                },
+            ],
+        };
+        let masked_depth = u32::try_from(DEEP_EFFECT_LAYER_COUNT)
+            .expect("the test depth fits the analysis counter");
+        assert_eq!(
+            latent_map(&core)[&function],
+            BTreeSet::from([
+                MaskedOp {
+                    id: operation,
+                    depth: 0,
+                },
+                MaskedOp {
+                    id: buried_operation,
+                    depth: masked_depth,
+                },
+                MaskedOp {
+                    id: clause_operation,
+                    depth: 0,
+                },
+                MaskedOp {
+                    id: return_operation,
+                    depth: 0,
+                },
+                MaskedOp {
+                    id: callee_operation,
+                    depth: 0,
+                },
+            ])
+        );
+        assert_eq!(
+            latent_ops(&core)[&function],
+            BTreeSet::from([
+                operation,
+                buried_operation,
+                clause_operation,
+                return_operation,
+                callee_operation,
+            ])
+        );
     }
 }

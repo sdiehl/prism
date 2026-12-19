@@ -1,3 +1,6 @@
+// These continuations borrow the current worker's heap stack and never migrate.
+#![allow(clippy::future_not_send)]
+
 //! Builtin-signature parsing: the registry signature strings (`"(Float) ->
 //! F32x4"`) lexed, parsed through the type-signature grammar, and converted
 //! structurally into [`Type`].
@@ -8,6 +11,7 @@
 use std::collections::BTreeSet;
 
 use prism_common::sym::Sym;
+use prism_common::worklist::{Descend, Stack, Stk};
 use prism_syntax::ast;
 use prism_syntax::error::TypeError;
 use prism_syntax::kw;
@@ -36,8 +40,14 @@ pub fn convert_data(t: &ast::Ty) -> Type {
 // `Type::Row(Var(..))` wherever it appears (notably as the argument at a
 // `Row`-kinded position of a `Con`, `Cmd(a, e)`); every other name is a type
 // variable, exactly as before. `rp` is empty for all non-data-field callers.
+#[must_use]
 pub fn convert_data_rp(t: &ast::Ty, rp: &BTreeSet<Sym>) -> Type {
-    match t {
+    data_leaf(t, rp).unwrap_or_else(|| Stack::new().enter(|stk| data_node(stk, t, rp)).finish())
+}
+
+// A written type with no nested type, answered without a heap frame.
+fn data_leaf(t: &ast::Ty, rp: &BTreeSet<Sym>) -> Option<Type> {
+    Some(match t {
         ast::Ty::Int => Type::Int,
         ast::Ty::I64 => Type::I64,
         ast::Ty::U64 => Type::U64,
@@ -57,44 +67,70 @@ pub fn convert_data_rp(t: &ast::Ty, rp: &BTreeSet<Sym>) -> Type {
         // A `var` state cell reuses the pinned existential id it was desugared to;
         // see the canonical note on `ast::Ty::State`.
         ast::Ty::State(n) => Type::Exist(*n),
+        ast::Ty::Nat(v) => Type::Nat(*v),
+        ast::Ty::Coeffect(..)
+        | ast::Ty::Forall(..)
+        | ast::Ty::Fun(..)
+        | ast::Ty::Con(..)
+        | ast::Ty::App(..)
+        | ast::Ty::Tuple(_)
+        | ast::Ty::UnboxedTuple(_)
+        | ast::Ty::UnboxedRecord(_)
+        | ast::Ty::RowLit(_) => return None,
+    })
+}
+
+async fn data_ty(stk: &mut Stk, t: &ast::Ty, rp: &BTreeSet<Sym>) -> Type {
+    match data_leaf(t, rp) {
+        Some(leaf) => leaf,
+        None => stk.descend(|stk| data_node(stk, t, rp)).await,
+    }
+}
+
+async fn data_all(stk: &mut Stk, ts: &[ast::Ty], rp: &BTreeSet<Sym>) -> Vec<Type> {
+    let mut out = Vec::with_capacity(ts.len());
+    for t in ts {
+        out.push(data_ty(stk, t, rp).await);
+    }
+    out
+}
+
+// One nested written type per heap frame.
+async fn data_node(stk: &mut Stk, t: &ast::Ty, rp: &BTreeSet<Sym>) -> Type {
+    match t {
         // A closure-usage row (`@ once`, `@ many`) survives desugar on function
         // types and is part of the checked signature, so a reparse must keep it:
         // dropping it here would erase the contract from every interface
         // round trip. The row carries no variables, so `rp` does not apply.
         ast::Ty::Coeffect(inner, row) => {
-            Type::Coeffect(Box::new(convert_data_rp(inner, rp)), row.clone())
+            Type::Coeffect(Box::new(data_ty(stk, inner, rp).await), row.clone())
         }
         ast::Ty::Forall(names, body) => wrap_forall(
             &names.iter().map(Sym::from).collect::<Vec<_>>(),
-            convert_data_rp(body, rp),
+            data_ty(stk, body, rp).await,
         ),
-        ast::Ty::Fun(ps, row, r) => Type::fun_eff(
-            ps.iter().map(|p| convert_data_rp(p, rp)).collect(),
-            data_row_rp(row, rp),
-            convert_data_rp(r, rp),
-        ),
+        ast::Ty::Fun(ps, row, r) => {
+            let params = data_all(stk, ps, rp).await;
+            let row = data_row(stk, row, rp).await;
+            Type::fun_eff(params, row, data_ty(stk, r, rp).await)
+        }
         ast::Ty::Con(n, args) if n == kw::TY_OR_NULL && args.len() == 1 => {
-            Type::OrNull(Box::new(convert_data_rp(&args[0], rp)))
+            Type::OrNull(Box::new(data_ty(stk, &args[0], rp).await))
         }
-        ast::Ty::Con(n, args) => Type::Con(
-            Sym::from(n),
-            args.iter().map(|x| convert_data_rp(x, rp)).collect(),
-        ),
-        ast::Ty::App(v, args) => Type::apps(
-            Type::Var(Sym::from(v)),
-            args.iter().map(|x| convert_data_rp(x, rp)).collect(),
-        ),
-        ast::Ty::Tuple(ts) => Type::Tuple(ts.iter().map(|x| convert_data_rp(x, rp)).collect()),
-        ast::Ty::UnboxedTuple(ts) => {
-            Type::UnboxedTuple(ts.iter().map(|x| convert_data_rp(x, rp)).collect())
+        ast::Ty::Con(n, args) => Type::Con(Sym::from(n), data_all(stk, args, rp).await),
+        ast::Ty::App(v, args) => Type::apps(Type::Var(Sym::from(v)), data_all(stk, args, rp).await),
+        ast::Ty::Tuple(ts) => Type::Tuple(data_all(stk, ts, rp).await),
+        ast::Ty::UnboxedTuple(ts) => Type::UnboxedTuple(data_all(stk, ts, rp).await),
+        ast::Ty::UnboxedRecord(fs) => {
+            let mut fields = Vec::with_capacity(fs.len());
+            for (n, x) in fs {
+                fields.push((Sym::from(n.as_str()), data_ty(stk, x, rp).await));
+            }
+            Type::UnboxedRecord(fields)
         }
-        ast::Ty::UnboxedRecord(fs) => Type::UnboxedRecord(
-            fs.iter()
-                .map(|(n, x)| (Sym::from(n.as_str()), convert_data_rp(x, rp)))
-                .collect(),
-        ),
-        ast::Ty::RowLit(row) => Type::Row(data_row_rp(row, rp)),
-        ast::Ty::Nat(v) => Type::Nat(*v),
+        ast::Ty::RowLit(row) => Type::Row(data_row(stk, row, rp).await),
+        // Leaves are answered by `data_leaf` before a frame is scheduled.
+        leaf => data_leaf(leaf, rp).unwrap_or(Type::Unit),
     }
 }
 
@@ -121,9 +157,11 @@ pub fn parse_sig(name: &str, sig: &str) -> Result<(Type, Vec<String>), TypeError
     Ok((convert_data(&ty), effs))
 }
 
-fn sig_row(t: &ast::Ty) -> Vec<String> {
+fn sig_row(mut t: &ast::Ty) -> Vec<String> {
+    while let ast::Ty::Forall(_, body) = t {
+        t = body;
+    }
     match t {
-        ast::Ty::Forall(_, b) => sig_row(b),
         ast::Ty::Fun(_, ast::Row::Cons(ls, _), _) => ls.iter().map(|l| l.name.clone()).collect(),
         _ => vec![],
     }
@@ -145,6 +183,10 @@ pub fn wrap_forall(params: &[Sym], body: Type) -> Type {
 // prefix, their args lowered with the same row-parameter awareness.
 #[must_use]
 pub fn data_row_rp(row: &ast::Row, rp: &BTreeSet<Sym>) -> EffRow {
+    Stack::new().enter(|stk| data_row(stk, row, rp)).finish()
+}
+
+async fn data_row(stk: &mut Stk, row: &ast::Row, rp: &BTreeSet<Sym>) -> EffRow {
     let ast::Row::Cons(ls, tl) = row else {
         return EffRow::Empty;
     };
@@ -162,7 +204,7 @@ pub fn data_row_rp(row: &ast::Row, rp: &BTreeSet<Sym>) -> EffRow {
         } else {
             concrete.push(Label {
                 name,
-                args: l.args.iter().map(|t| convert_data_rp(t, rp)).collect(),
+                args: data_all(stk, &l.args, rp).await,
             });
         }
     }

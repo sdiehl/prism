@@ -739,14 +739,12 @@ fn fitting_alloc(comp: &Comp, cap: usize) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use std::{mem, thread};
 
     use super::*;
     use crate::core::builtins::Builtin;
     use crate::core::cbpv::{CoreFn, CorePat};
 
     const DEEP_WALK_DEPTH: usize = 20_000;
-    const ORDINARY_TEST_STACK: usize = 2 * 1024 * 1024;
     const TEST_CTOR_TAG: usize = 0;
 
     fn s(name: &str) -> Sym {
@@ -776,69 +774,49 @@ mod tests {
 
     #[test]
     fn inference_handles_deep_alias_value_and_reuse_walks_on_an_ordinary_stack() {
-        thread::Builder::new()
-            .name("deep-borrow-inference".into())
-            .stack_size(ORDINARY_TEST_STACK)
-            .spawn(|| {
-                let mut stored = Value::Var(s("payload"));
-                for _ in 0..DEEP_WALK_DEPTH {
-                    stored = Value::UnboxedTuple(vec![stored]);
-                }
-                let mut arm = Comp::Return(Value::Ctor(s("Box"), TEST_CTOR_TAG, vec![stored]));
-                for _ in 0..DEEP_WALK_DEPTH {
-                    arm = Comp::Bind(
-                        Box::new(Comp::Return(Value::Var(s("keep")))),
-                        s("alias"),
-                        Box::new(arm),
-                    );
-                }
-                let body = Comp::Case(
-                    Value::Var(s("keep")),
-                    vec![(
-                        CorePat::Wild,
-                        Comp::Case(
-                            Value::Var(s("cell")),
-                            vec![(CorePat::Ctor(s("Slot"), vec![Some(s("old"))]), arm)],
-                        ),
-                    )],
-                );
-                let program = core(vec![f("deep", &["keep", "cell", "payload"], body)]);
-                let sigs = infer_borrow_sigs(&program, &pure_set(&["deep"]), &Sigs::new());
-
-                mem::forget(program);
-                assert_eq!(mask(&sigs, "deep"), Some(&vec![true, false, false]));
-            })
-            .expect("spawn deep borrow-inference test")
-            .join()
-            .expect("deep borrow-inference test panicked");
+        let mut stored = Value::Var(s("payload"));
+        for _ in 0..DEEP_WALK_DEPTH {
+            stored = Value::UnboxedTuple(vec![stored]);
+        }
+        let mut arm = Comp::Return(Value::Ctor(s("Box"), TEST_CTOR_TAG, vec![stored]));
+        for _ in 0..DEEP_WALK_DEPTH {
+            arm = Comp::Bind(
+                Box::new(Comp::Return(Value::Var(s("keep")))),
+                s("alias"),
+                Box::new(arm),
+            );
+        }
+        let body = Comp::Case(
+            Value::Var(s("keep")),
+            vec![(
+                CorePat::Wild,
+                Comp::Case(
+                    Value::Var(s("cell")),
+                    vec![(CorePat::Ctor(s("Slot"), vec![Some(s("old"))]), arm)],
+                ),
+            )],
+        );
+        let program = core(vec![f("deep", &["keep", "cell", "payload"], body)]);
+        let sigs = infer_borrow_sigs(&program, &pure_set(&["deep"]), &Sigs::new());
+        assert_eq!(mask(&sigs, "deep"), Some(&vec![true, false, false]));
     }
 
     #[test]
     fn inference_handles_deep_rebinding_on_an_ordinary_stack() {
-        thread::Builder::new()
-            .name("deep-borrow-rebinding".into())
-            .stack_size(ORDINARY_TEST_STACK)
-            .spawn(|| {
-                let mut body = Comp::Case(
-                    Value::Var(s("alias")),
-                    vec![(CorePat::Wild, Comp::Return(Value::Int(0)))],
-                );
-                for _ in 0..DEEP_WALK_DEPTH {
-                    body = Comp::Bind(
-                        Box::new(Comp::Return(Value::Var(s("input")))),
-                        s("alias"),
-                        Box::new(body),
-                    );
-                }
-                let program = core(vec![f("deep", &["input"], body)]);
-                let sigs = infer_borrow_sigs(&program, &pure_set(&["deep"]), &Sigs::new());
-
-                mem::forget(program);
-                assert_eq!(mask(&sigs, "deep"), Some(&vec![true]));
-            })
-            .expect("spawn deep borrow-rebinding test")
-            .join()
-            .expect("deep borrow-rebinding test panicked");
+        let mut body = Comp::Case(
+            Value::Var(s("alias")),
+            vec![(CorePat::Wild, Comp::Return(Value::Int(0)))],
+        );
+        for _ in 0..DEEP_WALK_DEPTH {
+            body = Comp::Bind(
+                Box::new(Comp::Return(Value::Var(s("input")))),
+                s("alias"),
+                Box::new(body),
+            );
+        }
+        let program = core(vec![f("deep", &["input"], body)]);
+        let sigs = infer_borrow_sigs(&program, &pure_set(&["deep"]), &Sigs::new());
+        assert_eq!(mask(&sigs, "deep"), Some(&vec![true]));
     }
 
     #[test]

@@ -1,5 +1,6 @@
 //! Handler scopes and effect routing for checked expressions.
 
+use prism_common::worklist::Stk;
 use std::iter;
 
 use prism_syntax::names;
@@ -27,8 +28,9 @@ pub(super) fn routes_output(checked: &Checked) -> bool {
 
 impl Elab<'_> {
     /// The same names extend local scope and hide polymorphic expansions.
-    fn elab_clause(
+    async fn elab_clause(
         &mut self,
+        stk: &mut Stk,
         body: &S<Expr<CorePhase>>,
         locals: &Locals,
         params: &[String],
@@ -37,16 +39,18 @@ impl Elab<'_> {
         let names = params.iter().map(String::as_str).chain(iter::once(binder));
         let mut inner = locals.clone();
         inner.extend(names.clone().map(|name| (name.to_owned(), None)));
-        self.shadowing(names, |elab| elab.elab(body, &inner))
+        self.shadowing(names, async |elab| elab.elab_child(stk, body, &inner).await)
+            .await
     }
 
-    pub(super) fn elab_handler(
+    pub(super) async fn elab_handler(
         &mut self,
+        stk: &mut Stk,
         body: &S<Expr<CorePhase>>,
         arms: &[HandlerArm<CorePhase>],
         locals: &Locals,
     ) -> Result<Comp, Error> {
-        let body = Box::new(self.elab(body, locals)?);
+        let body = Box::new(self.elab_child(stk, body, locals).await?);
         let mut ops = Vec::new();
         let mut return_var = None;
         let mut return_body = None;
@@ -55,15 +59,19 @@ impl Elab<'_> {
             match arm {
                 // Cleanup runs outside the handler and inherits no arm binders.
                 HandlerArm::Finally(cleanup) => {
-                    finally_body = Some(Box::new(self.elab(cleanup, locals)?));
+                    finally_body = Some(Box::new(self.elab_child(stk, cleanup, locals).await?));
                 }
                 HandlerArm::Return(name, clause) => {
                     return_var = Some(Sym::from(name));
-                    return_body = Some(Box::new(self.elab_clause(clause, locals, &[], name)?));
+                    return_body = Some(Box::new(
+                        self.elab_clause(stk, clause, locals, &[], name).await?,
+                    ));
                 }
                 HandlerArm::Op(name, params, resume, clause) => {
                     let params = super::binder_names(params);
-                    let body = self.elab_clause(clause, locals, &params, resume)?;
+                    let body = self
+                        .elab_clause(stk, clause, locals, &params, resume)
+                        .await?;
                     ops.push(HandleOp {
                         name: Sym::from(name),
                         params: params.iter().map(Sym::from).collect(),
@@ -92,8 +100,9 @@ impl Elab<'_> {
         })
     }
 
-    pub(super) fn elab_mask(
+    pub(super) async fn elab_mask(
         &mut self,
+        stk: &mut Stk,
         effect: &str,
         body: &S<Expr<CorePhase>>,
         locals: &Locals,
@@ -106,6 +115,9 @@ impl Elab<'_> {
             .filter(|(_, info)| info.effect_name.as_str() == effect)
             .map(|(name, _)| Sym::from(name))
             .collect();
-        Ok(Comp::Mask(ops, Box::new(self.elab(body, locals)?)))
+        Ok(Comp::Mask(
+            ops,
+            Box::new(self.elab_child(stk, body, locals).await?),
+        ))
     }
 }

@@ -56,14 +56,6 @@ use std::{
     sync::atomic::{AtomicBool, AtomicU64, Ordering},
 };
 
-const MEBIBYTE: usize = 1024 * 1024;
-const CORE_MIN_STACK: usize = 8 * MEBIBYTE;
-const CORE_GROW_STACK: usize = 16 * MEBIBYTE;
-
-pub(crate) fn on_core_stack<T>(run: impl FnOnce() -> T) -> T {
-    stacker::maybe_grow(CORE_MIN_STACK, CORE_GROW_STACK, run)
-}
-
 // Counting is opt-in, so the hot descent pays one relaxed load when it is off.
 static ENABLED: AtomicBool = AtomicBool::new(false);
 

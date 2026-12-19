@@ -462,15 +462,12 @@ mod tests {
             CompSig::new(ty.clone(), EffRow::Empty),
             TypedCompKind::Return(var(name)),
         );
-        let mut body = TypedComp::new(
+        let body = TypedComp::new(
             sig,
             TypedCompKind::Bind(Box::new(head), TypedBinder::new(alias, ty), Box::new(body)),
         );
         let found = forced_name(&body);
-        // Dismantle the synthetic spine on the same small stack.
-        while let TypedCompKind::Bind(_, _, tail) = body.kind {
-            body = *tail;
-        }
+        drop(body);
         assert_eq!(found, Some(name));
     }
 }

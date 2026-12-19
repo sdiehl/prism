@@ -777,13 +777,9 @@ mod tests {
 
     use super::{encode, hash_group, hash_program, scc_groups, shallow_hashes, Hashes, Sym};
     use crate::core::{CheckedHandler, Comp, Core, CoreFn, CorePat, HandleOp, Value};
-    use std::{
-        collections::{BTreeMap, BTreeSet},
-        mem, panic, thread,
-    };
+    use std::collections::{BTreeMap, BTreeSet};
 
     const DEEP_HASH_DEPTH: usize = 20_000;
-    const ORDINARY_TEST_STACK: usize = 2 * 1024 * 1024;
 
     fn sym(s: &str) -> Sym {
         Sym::new(s)
@@ -1117,50 +1113,37 @@ mod tests {
 
     #[test]
     fn raw_hashing_handles_deep_scopes_and_values_on_an_ordinary_stack() {
-        let result = thread::Builder::new()
-            .name("deep-raw-hash".into())
-            .stack_size(ORDINARY_TEST_STACK)
-            .spawn(|| {
-                let name = sym("deep");
-                let local = sym("value");
-                let mut returned = Value::Var(local);
-                for _ in 0..DEEP_HASH_DEPTH {
-                    returned = Value::UnboxedTuple(vec![returned]);
-                }
-                let mut body = Comp::Case(
-                    Value::Var(local),
-                    vec![(CorePat::Var(local), Comp::Return(returned))],
-                );
-                for _ in 0..DEEP_HASH_DEPTH {
-                    body = Comp::Bind(
-                        Box::new(Comp::Return(Value::Var(local))),
-                        local,
-                        Box::new(body),
-                    );
-                }
-                let core = Core {
-                    fns: vec![CoreFn {
-                        name,
-                        params: vec![local],
-                        dict_arity: 0,
-                        body,
-                    }],
-                };
-                let meta = BTreeMap::new();
-                let whole = hash_program(&core, &meta);
-                assert_eq!(whole, hash_program(&core, &meta));
-                assert_eq!(whole, hash_group(&core.fns, &BTreeMap::new(), &meta));
-                assert_eq!(scc_groups(&core), [vec![name]]);
-                assert_eq!(shallow_hashes(&core, &meta), shallow_hashes(&core, &meta));
-
-                // Recursive destruction is outside the hashing boundary.
-                mem::forget(core);
-            })
-            .expect("spawning deep raw-hash test")
-            .join();
-        if let Err(payload) = result {
-            panic::resume_unwind(payload);
+        let name = sym("deep");
+        let local = sym("value");
+        let mut returned = Value::Var(local);
+        for _ in 0..DEEP_HASH_DEPTH {
+            returned = Value::UnboxedTuple(vec![returned]);
         }
+        let mut body = Comp::Case(
+            Value::Var(local),
+            vec![(CorePat::Var(local), Comp::Return(returned))],
+        );
+        for _ in 0..DEEP_HASH_DEPTH {
+            body = Comp::Bind(
+                Box::new(Comp::Return(Value::Var(local))),
+                local,
+                Box::new(body),
+            );
+        }
+        let core = Core {
+            fns: vec![CoreFn {
+                name,
+                params: vec![local],
+                dict_arity: 0,
+                body,
+            }],
+        };
+        let meta = BTreeMap::new();
+        let whole = hash_program(&core, &meta);
+        assert_eq!(whole, hash_program(&core, &meta));
+        assert_eq!(whole, hash_group(&core.fns, &BTreeMap::new(), &meta));
+        assert_eq!(scc_groups(&core), [vec![name]]);
+        assert_eq!(shallow_hashes(&core, &meta), shallow_hashes(&core, &meta));
     }
 
     #[test]

@@ -1,8 +1,10 @@
 //! Syntax-directed reconstruction of typed-Core witnesses.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::mem;
 
 use prism_common::sym::Sym;
+use prism_common::worklist::{try_map, Descend, Stack, Stk};
 use prism_syntax::names::IO_EFFECT;
 
 use crate::core::builtins::Builtin;
@@ -14,7 +16,6 @@ use crate::core::{CheckedHandler, Comp, CoreOp, CorePat, IoOp, NegLane, Value};
 use crate::types::ty::{EffRow, Label};
 use crate::types::Type;
 
-use super::super::on_core_stack;
 use super::super::violation::{
     BindPart, BuildContext, BuildError, BuildSubject, Form, NameKind, Site,
 };
@@ -38,6 +39,28 @@ pub(super) struct Builder<'a> {
     pub(super) solver: Solver,
     scopes: BTreeMap<Sym, Vec<(Sym, CoreType)>>,
     pending_handler_rows: Vec<PendingHandlerRow>,
+}
+
+enum BindStep {
+    Producer(Comp),
+    Probe {
+        binder: TypedBinder,
+        first: Comp,
+        rest: Comp,
+        pending: usize,
+    },
+    Suspension {
+        binder: TypedBinder,
+        rest: Comp,
+        body: Box<TypedComp>,
+        retry: bool,
+        demand: Option<CompSig>,
+    },
+    Body {
+        first: Box<TypedComp>,
+        binder: TypedBinder,
+        part: BindPart,
+    },
 }
 
 struct PendingHandlerRow {
@@ -113,13 +136,15 @@ impl<'a> Builder<'a> {
         Ok(())
     }
 
-    fn value(
+    async fn value(
         &mut self,
-        value: Value,
+        stk: &mut Stk,
+        mut value: Value,
         expected: Option<&CoreType>,
     ) -> Result<TypedValue, BuildError> {
-        let (ty, kind) = match value {
+        let (ty, kind) = match &mut value {
             Value::Var(raw) => {
+                let raw = *raw;
                 if let Some((name, ty)) = self.local(raw) {
                     let declared = self.solver.resolve_core_head(&ty);
                     let preserve_scheme = expected
@@ -178,27 +203,33 @@ impl<'a> Builder<'a> {
                 } else {
                     self.solver.fresh_int_core()
                 };
-                (ty, TypedValueKind::Int(value))
+                (ty, TypedValueKind::Int(*value))
             }
-            Value::I64(value) => (CoreType::Source(Type::I64), TypedValueKind::I64(value)),
-            Value::U64(value) => (CoreType::Source(Type::U64), TypedValueKind::U64(value)),
-            Value::Float(value) => (CoreType::Source(Type::Float), TypedValueKind::Float(value)),
-            Value::Bool(value) => (CoreType::Source(Type::Bool), TypedValueKind::Bool(value)),
+            Value::I64(value) => (CoreType::Source(Type::I64), TypedValueKind::I64(*value)),
+            Value::U64(value) => (CoreType::Source(Type::U64), TypedValueKind::U64(*value)),
+            Value::Float(value) => (CoreType::Source(Type::Float), TypedValueKind::Float(*value)),
+            Value::Bool(value) => (CoreType::Source(Type::Bool), TypedValueKind::Bool(*value)),
             Value::Unit => (CoreType::Source(Type::Unit), TypedValueKind::Unit),
-            Value::Str(value) => (CoreType::Source(Type::Str), TypedValueKind::Str(value)),
+            Value::Str(value) => (
+                CoreType::Source(Type::Str),
+                TypedValueKind::Str(mem::take(value)),
+            ),
             Value::Thunk(body) => {
                 let expected = expected.map(|expected| self.solver.resolve_core_head(expected));
                 let expected_sig = match &expected {
                     Some(CoreType::Thunk(signature)) => Some(signature.as_ref().clone()),
                     _ => None,
                 };
-                let body = self.comp(*body, expected_sig.as_ref())?;
+                let body = stk
+                    .descend(|stk| self.build_comp(stk, body.take(), expected_sig.as_ref()))
+                    .await?;
                 (
                     CoreType::Thunk(Box::new(body.sig().clone())),
                     TypedValueKind::Thunk(Box::new(body)),
                 )
             }
             Value::Ctor(name, tag, fields) => {
+                let (name, tag) = (*name, *tag);
                 let declared = self
                     .verify_env
                     .constructor(name)
@@ -226,11 +257,14 @@ impl<'a> Builder<'a> {
                         expected: instantiated.fields.len(),
                     });
                 }
-                let fields = fields
-                    .into_iter()
-                    .zip(&instantiated.fields)
-                    .map(|(field, expected)| self.value(field, Some(expected)))
-                    .collect::<Result<Vec<_>, _>>()?;
+                let fields = try_map(
+                    mem::take(fields).into_iter().zip(&instantiated.fields),
+                    async |(field, expected)| {
+                        stk.descend(|stk| self.value(stk, field, Some(expected)))
+                            .await
+                    },
+                )
+                .await?;
                 (
                     instantiated.result,
                     TypedValueKind::Ctor {
@@ -246,17 +280,18 @@ impl<'a> Builder<'a> {
                     Some(CoreType::Source(Type::Tuple(fields))) => Some(fields.clone()),
                     _ => None,
                 };
-                let fields = fields
-                    .into_iter()
-                    .enumerate()
-                    .map(|(index, field)| {
+                let fields = try_map(
+                    mem::take(fields).into_iter().enumerate(),
+                    async |(index, field)| {
                         let expected = expected_fields
                             .as_ref()
                             .and_then(|fields| fields.get(index))
                             .map(lower_value_type);
-                        self.value(field, expected.as_ref())
-                    })
-                    .collect::<Result<Vec<_>, _>>()?;
+                        stk.descend(|stk| self.value(stk, field, expected.as_ref()))
+                            .await
+                    },
+                )
+                .await?;
                 let ty = Type::Tuple(
                     fields
                         .iter()
@@ -273,17 +308,18 @@ impl<'a> Builder<'a> {
                     }
                     _ => None,
                 };
-                let fields = fields
-                    .into_iter()
-                    .enumerate()
-                    .map(|(index, field)| {
+                let fields = try_map(
+                    mem::take(fields).into_iter().enumerate(),
+                    async |(index, field)| {
                         let expected = expected_fields
                             .as_ref()
                             .and_then(|fields| fields.get(index))
                             .map(lower_value_type);
-                        self.value(field, expected.as_ref())
-                    })
-                    .collect::<Result<Vec<_>, _>>()?;
+                        stk.descend(|stk| self.value(stk, field, expected.as_ref()))
+                            .await
+                    },
+                )
+                .await?;
                 let field_types = fields
                     .iter()
                     .map(|field| source_type(field.ty()))
@@ -305,17 +341,21 @@ impl<'a> Builder<'a> {
                     Some(CoreType::Source(Type::UnboxedRecord(fields))) => Some(fields.clone()),
                     _ => None,
                 };
-                let fields = fields
-                    .into_iter()
-                    .enumerate()
-                    .map(|(index, (name, field))| {
+                let fields = try_map(
+                    mem::take(fields).into_iter().enumerate(),
+                    async |(index, (name, field))| {
                         let expected = expected_fields
                             .as_ref()
                             .and_then(|fields| fields.get(index))
                             .map(|(_, ty)| lower_value_type(ty));
-                        Ok((name, self.value(field, expected.as_ref())?))
-                    })
-                    .collect::<Result<Vec<_>, BuildError>>()?;
+                        Ok::<_, BuildError>((
+                            name,
+                            stk.descend(|stk| self.value(stk, field, expected.as_ref()))
+                                .await?,
+                        ))
+                    },
+                )
+                .await?;
                 let ty = Type::UnboxedRecord(
                     fields
                         .iter()
@@ -345,19 +385,181 @@ impl<'a> Builder<'a> {
         comp: Comp,
         expected: Option<&CompSig>,
     ) -> Result<TypedComp, BuildError> {
-        // The builder recurses per Core node, so a long `Bind` chain (a compiled
-        // statement block) is deep recursion. The entry-point guard in
-        // `build_typed` buys one segment; growing here, inside the recursion,
-        // chains segments so depth is bounded by memory, not by one stack.
-        on_core_stack(|| self.comp_inner(comp, expected))
+        Stack::new()
+            .enter(|stk| self.build_comp(stk, comp, expected))
+            .finish()
+    }
+    async fn build_comp(
+        &mut self,
+        stk: &mut Stk,
+        comp: Comp,
+        expected: Option<&CompSig>,
+    ) -> Result<TypedComp, BuildError> {
+        if matches!(comp, Comp::Bind(..)) {
+            self.bind_tree(stk, comp, expected.cloned()).await
+        } else {
+            self.comp_inner(stk, comp, expected).await
+        }
     }
 
-    fn return_comp(
+    fn rest_demand(&mut self, sig: &CompSig) -> CompSig {
+        CompSig::new(sig.result().clone(), self.solver.fresh_row())
+    }
+
+    // Ordinary binds synthesize the producer first. A suspended function
+    // instead gets its rank and latent row from a speculative continuation.
+    async fn bind_tree(
         &mut self,
+        stk: &mut Stk,
+        mut current: Comp,
+        mut demand: Option<CompSig>,
+    ) -> Result<TypedComp, BuildError> {
+        let mut stack = Vec::new();
+        let mut result = 'descend: loop {
+            while let Comp::Bind(first, raw, rest) = &mut current {
+                let name = *raw;
+                let first = first.take();
+                let rest = rest.take();
+                let parent = demand.take();
+                let step = if matches!(&first, Comp::Return(Value::Thunk(_))) {
+                    let ty = self.solver.fresh_core();
+                    let binder = self.bind(name, ty);
+                    demand = parent.as_ref().map(|sig| self.rest_demand(sig));
+                    current = rest.clone();
+                    BindStep::Probe {
+                        binder,
+                        first,
+                        rest,
+                        pending: self.pending_handler_rows.len(),
+                    }
+                } else {
+                    demand = product_field_demand(name, &first, &rest, parent.as_ref())
+                        .map(|ty| CompSig::new(lower_value_type(ty), self.solver.fresh_row()));
+                    current = first;
+                    BindStep::Producer(rest)
+                };
+                stack.push((name, parent, step));
+            }
+            let mut value = match self.comp_inner(stk, current, demand.as_ref()).await {
+                Ok(value) => value,
+                Err(error) => break Err(error),
+            };
+            while let Some((name, parent, step)) = stack.pop() {
+                let (first, binder, rest) = match step {
+                    BindStep::Producer(rest) => {
+                        let binder = self.bind(name, value.sig().result().clone());
+                        demand = parent.as_ref().map(|sig| self.rest_demand(sig));
+                        stack.push((
+                            name,
+                            parent,
+                            BindStep::Body {
+                                first: Box::new(value),
+                                binder,
+                                part: BindPart::Rest,
+                            },
+                        ));
+                        current = rest;
+                        continue 'descend;
+                    }
+                    BindStep::Probe {
+                        binder,
+                        first,
+                        rest,
+                        pending,
+                    } => {
+                        self.unbind(name);
+                        let retry = self.pending_handler_rows.len() > pending;
+                        let expected = CompSig::new(binder.ty().clone(), self.solver.fresh_row());
+                        let resume = BindStep::Suspension {
+                            binder,
+                            rest,
+                            body: Box::new(value),
+                            retry,
+                            demand,
+                        };
+                        stack.push((name, parent, resume));
+                        demand = Some(expected);
+                        current = first;
+                        continue 'descend;
+                    }
+                    BindStep::Suspension {
+                        binder,
+                        rest,
+                        body,
+                        retry,
+                        demand: rest_demand,
+                    } => {
+                        // Raw witnesses that resolve equally now can diverge
+                        // if a later sibling widens a join placeholder.
+                        if retry || binder.ty() != value.sig().result() {
+                            let binder = self.bind(name, value.sig().result().clone());
+                            stack.push((
+                                name,
+                                parent,
+                                BindStep::Body {
+                                    first: Box::new(value),
+                                    binder,
+                                    part: BindPart::ExactRest,
+                                },
+                            ));
+                            demand = rest_demand;
+                            current = rest;
+                            continue 'descend;
+                        }
+                        (Box::new(value), binder, *body)
+                    }
+                    BindStep::Body { first, binder, .. } => {
+                        self.unbind(name);
+                        (first, binder, value)
+                    }
+                };
+                // A surrounding probe must retry with the whole continuation’s
+                // demand, even if its last leaf was checked against another type.
+                demand = parent;
+                value = match self.finish_bind(first, binder, rest, demand.as_ref()) {
+                    Ok(value) => value,
+                    Err(error) => break 'descend Err(error),
+                };
+            }
+            break Ok(value);
+        };
+        while let Some((binder, _, step)) = stack.pop() {
+            let part = match step {
+                BindStep::Producer(_) | BindStep::Suspension { .. } => BindPart::First,
+                BindStep::Probe { .. } => BindPart::Rest,
+                BindStep::Body { part, .. } => part,
+            };
+            result = result.map_err(|e| e.at(BuildContext::Binding { binder, part }));
+        }
+        result
+    }
+
+    fn finish_bind(
+        &mut self,
+        first: Box<TypedComp>,
+        binder: TypedBinder,
+        rest: TypedComp,
+        expected: Option<&CompSig>,
+    ) -> Result<TypedComp, BuildError> {
+        let effects = self
+            .solver
+            .union_rows(first.sig().effects(), rest.sig().effects())?;
+        self.finish_comp(
+            CompSig::new(rest.sig().result().clone(), effects),
+            TypedCompKind::Bind(first, binder, Box::new(rest)),
+            expected,
+        )
+    }
+
+    async fn return_comp(
+        &mut self,
+        stk: &mut Stk,
         value: Value,
         expected: Option<&CompSig>,
     ) -> Result<TypedComp, BuildError> {
-        let value = self.value(value, expected.map(CompSig::result))?;
+        let value = stk
+            .descend(|stk| self.value(stk, value, expected.map(CompSig::result)))
+            .await?;
         self.finish_comp(
             CompSig::new(value.ty().clone(), EffRow::Empty),
             TypedCompKind::Return(value),
@@ -366,110 +568,21 @@ impl<'a> Builder<'a> {
     }
 
     #[allow(clippy::too_many_lines)] // One arm per computation form; the exhaustive match is the point.
-    fn comp_inner(
+    async fn comp_inner(
         &mut self,
-        comp: Comp,
+        stk: &mut Stk,
+        mut comp: Comp,
         expected: Option<&CompSig>,
     ) -> Result<TypedComp, BuildError> {
-        match comp {
-            Comp::Return(value) => self.return_comp(value, expected),
-            Comp::Bind(first, raw, rest) => {
-                let first = *first;
-                let rest = *rest;
-                let (first, binder, rest) = if matches!(&first, Comp::Return(Value::Thunk(_))) {
-                    // A suspended function is a checking form: its rank and
-                    // latent row can be determined only by the continuation's
-                    // use. Propagate that demand backwards across the bind.
-                    let rest_retry = rest.clone();
-                    let binder_ty = self.solver.fresh_core();
-                    let speculative_binder = self.bind(raw, binder_ty.clone());
-                    let rest_expected = expected.map(|expected| {
-                        CompSig::new(expected.result().clone(), self.solver.fresh_row())
-                    });
-                    let pending_before = self.pending_handler_rows.len();
-                    let speculative_rest =
-                        self.comp(rest, rest_expected.as_ref()).map_err(|error| {
-                            error.at(BuildContext::Binding {
-                                binder: raw,
-                                part: BindPart::Rest,
-                            })
-                        })?;
-                    let retry_for_pending = self.pending_handler_rows.len() > pending_before;
-                    self.unbind(raw);
-                    let first_expected = CompSig::new(binder_ty, self.solver.fresh_row());
-                    let first = self.comp(first, Some(&first_expected)).map_err(|error| {
-                        error.at(BuildContext::Binding {
-                            binder: raw,
-                            part: BindPart::First,
-                        })
-                    })?;
-                    // The speculative continuation may leave a mutable join
-                    // placeholder in the binder while the producer stores a
-                    // concrete closure witness. They can resolve identically
-                    // here and diverge when a later sibling widens only the
-                    // placeholder. Recheck the continuation whenever the raw
-                    // stored witnesses differ; if both store the same
-                    // placeholder, every later solution changes them together.
-                    // A two-element container of pure functions admitted at an
-                    // effectful element type is the smallest case.
-                    let retry_exact =
-                        retry_for_pending || speculative_binder.ty() != first.sig().result();
-                    // The backwards demand is deliberately flexible. Once the
-                    // producer has checked, the bind witness records its exact
-                    // result rather than the broader metavariable shape used to
-                    // type the continuation (notably a closure returned after an
-                    // effectful prefix can itself be pure).
-                    if retry_exact {
-                        let binder = TypedBinder::new(raw, first.sig().result().clone());
-                        self.bind(raw, first.sig().result().clone());
-                        let rest =
-                            self.comp(rest_retry, rest_expected.as_ref())
-                                .map_err(|error| {
-                                    error.at(BuildContext::Binding {
-                                        binder: raw,
-                                        part: BindPart::ExactRest,
-                                    })
-                                })?;
-                        self.unbind(raw);
-                        (first, binder, rest)
-                    } else {
-                        (first, speculative_binder, speculative_rest)
-                    }
-                } else {
-                    let field = product_field_demand(raw, &first, &rest, expected)
-                        .map(|ty| CompSig::new(lower_value_type(ty), self.solver.fresh_row()));
-                    let first = self.comp(first, field.as_ref()).map_err(|error| {
-                        error.at(BuildContext::Binding {
-                            binder: raw,
-                            part: BindPart::First,
-                        })
-                    })?;
-                    let binder = self.bind(raw, first.sig().result().clone());
-                    let rest_expected = expected.map(|expected| {
-                        CompSig::new(expected.result().clone(), self.solver.fresh_row())
-                    });
-                    let rest = self.comp(rest, rest_expected.as_ref()).map_err(|error| {
-                        error.at(BuildContext::Binding {
-                            binder: raw,
-                            part: BindPart::Rest,
-                        })
-                    })?;
-                    self.unbind(raw);
-                    (first, binder, rest)
-                };
-                let effects = self
-                    .solver
-                    .union_rows(first.sig().effects(), rest.sig().effects())?;
-                self.finish_comp(
-                    CompSig::new(rest.sig().result().clone(), effects),
-                    TypedCompKind::Bind(Box::new(first), binder, Box::new(rest)),
-                    expected,
-                )
-            }
+        match &mut comp {
+            Comp::Return(value) => self.return_comp(stk, value.take(), expected).await,
+            Comp::Bind(..) => unreachable!("bind_tree consumes both branches of each bind"),
             Comp::Force(value) => {
-                let value = self.value(value, None)?;
-                let forced = match self.solver.resolve_core(value.ty()) {
-                    CoreType::Thunk(forced) => *forced,
+                let value = stk
+                    .descend(|stk| self.value(stk, value.take(), None))
+                    .await?;
+                let forced = match &mut self.solver.resolve_core(value.ty()) {
+                    CoreType::Thunk(forced) => forced.take(),
                     CoreType::Source(Type::Exist(_)) => {
                         // Every force emitted by source elaboration exposes a
                         // suspended function. Constructing the closure is pure;
@@ -484,7 +597,7 @@ impl<'a> Builder<'a> {
                         return Err(BuildError::NotAForm {
                             site: Site::At(FORCE_OPERAND),
                             expected: Form::Thunk,
-                            found: other,
+                            found: other.take(),
                         });
                     }
                 };
@@ -503,11 +616,13 @@ impl<'a> Builder<'a> {
                         .unwrap_or_else(|| self.solver.fresh_core());
                     binders.push(self.bind(*raw, ty));
                 }
-                let body = self.comp(*body, None)?;
+                let body = stk
+                    .descend(|stk| self.build_comp(stk, body.take(), None))
+                    .await?;
                 if let Some(expected_fn) = expected_fn {
                     self.solver.subsume_sig(body.sig(), expected_fn.body())?;
                 }
-                for raw in params.into_iter().rev() {
+                for raw in params.iter().copied().rev() {
                     self.unbind(raw);
                 }
                 let latent = if let Some(expected_fn) = expected_fn {
@@ -537,12 +652,15 @@ impl<'a> Builder<'a> {
                 )
             }
             Comp::App(callee, args) => {
-                let callee = self.comp(*callee, None)?;
+                let callee = stk
+                    .descend(|stk| self.build_comp(stk, callee.take(), None))
+                    .await?;
                 let resolved_callee = self.solver.resolve_core(callee.sig().result());
-                let declared = match resolved_callee {
-                    CoreType::Function(declared) => declared,
+                let inferred;
+                let declared = match &resolved_callee {
+                    CoreType::Function(declared) => declared.as_ref(),
                     CoreType::Source(Type::Exist(_)) => {
-                        let inferred = CoreFnSig::new(
+                        inferred = CoreFnSig::new(
                             Vec::new(),
                             args.iter().map(|_| self.solver.fresh_core()).collect(),
                             CompSig::new(
@@ -557,18 +675,18 @@ impl<'a> Builder<'a> {
                             callee.sig().result(),
                             &CoreType::Function(Box::new(inferred.clone())),
                         )?;
-                        Box::new(inferred)
+                        &inferred
                     }
                     other => {
                         return Err(BuildError::NotAForm {
                             site: Site::At(APPLICATION_CALLEE),
                             expected: Form::Function,
-                            found: other,
+                            found: other.clone(),
                         });
                     }
                 };
                 let instantiation = self.solver.fresh_instantiation(declared.quantifiers());
-                let signature = instantiate_fn(&declared, &instantiation)?;
+                let signature = instantiate_fn(declared, &instantiation)?;
                 if args.len() != signature.params().len() {
                     return Err(BuildError::Arity {
                         subject: BuildSubject::ComputedApplication,
@@ -576,19 +694,23 @@ impl<'a> Builder<'a> {
                         expected: signature.params().len(),
                     });
                 }
-                let args = args
-                    .into_iter()
-                    .zip(signature.params())
-                    .enumerate()
-                    .map(|(index, (arg, expected))| {
-                        self.value(arg, Some(expected)).map_err(|error| {
-                            error.at(BuildContext::Argument {
-                                index,
-                                expected: self.solver.resolve_core(expected),
+                let args = try_map(
+                    mem::take(args)
+                        .into_iter()
+                        .zip(signature.params())
+                        .enumerate(),
+                    async |(index, (arg, expected))| {
+                        stk.descend(|stk| self.value(stk, arg, Some(expected)))
+                            .await
+                            .map_err(|error| {
+                                error.at(BuildContext::Argument {
+                                    index,
+                                    expected: self.solver.resolve_core(expected),
+                                })
                             })
-                        })
-                    })
-                    .collect::<Result<Vec<_>, _>>()?;
+                    },
+                )
+                .await?;
                 let effects = self
                     .solver
                     .union_rows(callee.sig().effects(), signature.body().effects())?;
@@ -603,15 +725,22 @@ impl<'a> Builder<'a> {
                 )
             }
             Comp::If(condition, yes, no) => {
-                let condition = self.value(condition, Some(&CoreType::Source(Type::Bool)))?;
+                let expected_condition = CoreType::Source(Type::Bool);
+                let condition = stk
+                    .descend(|stk| self.value(stk, condition.take(), Some(&expected_condition)))
+                    .await?;
                 let branch_result = expected
                     .map(CompSig::result)
                     .cloned()
                     .unwrap_or_else(|| self.solver.fresh_core());
                 let yes_expected = CompSig::new(branch_result.clone(), self.solver.fresh_row());
                 let no_expected = CompSig::new(branch_result, self.solver.fresh_row());
-                let yes = self.comp(*yes, Some(&yes_expected))?;
-                let no = self.comp(*no, Some(&no_expected))?;
+                let yes = stk
+                    .descend(|stk| self.build_comp(stk, yes.take(), Some(&yes_expected)))
+                    .await?;
+                let no = stk
+                    .descend(|stk| self.build_comp(stk, no.take(), Some(&no_expected)))
+                    .await?;
                 self.solver
                     .unify_core(yes.sig().result(), no.sig().result())?;
                 let effects = self
@@ -623,11 +752,16 @@ impl<'a> Builder<'a> {
                     expected,
                 )
             }
-            Comp::Prim(op, lhs, rhs) => self.primitive(op, lhs, rhs, expected),
-            Comp::Call(callee, args) => self.call(callee, args, expected),
-            Comp::Io(op, args) => self.io(op, args, expected),
+            Comp::Prim(op, lhs, rhs) => {
+                self.primitive(stk, *op, lhs.take(), rhs.take(), expected)
+                    .await
+            }
+            Comp::Call(callee, args) => self.call(stk, *callee, mem::take(args), expected).await,
+            Comp::Io(op, args) => self.io(stk, *op, mem::take(args), expected).await,
             Comp::Error(value) => {
-                let value = self.value(value, None)?;
+                let value = stk
+                    .descend(|stk| self.value(stk, value.take(), None))
+                    .await?;
                 let result = expected
                     .map(CompSig::result)
                     .cloned()
@@ -642,13 +776,18 @@ impl<'a> Builder<'a> {
                     expected,
                 )
             }
-            Comp::Case(scrutinee, arms) => self.case(scrutinee, arms, expected),
+            Comp::Case(scrutinee, arms) => {
+                self.case(stk, scrutinee.take(), mem::take(arms), expected)
+                    .await
+            }
             Comp::FloatBuiltin(op, value) => {
                 let signature = intrinsic_sig(op.signature())?;
-                let value = self.value(value, signature.params().first())?;
+                let value = stk
+                    .descend(|stk| self.value(stk, value.take(), signature.params().first()))
+                    .await?;
                 self.finish_comp(
                     signature.body().clone(),
-                    TypedCompKind::FloatBuiltin(op, value),
+                    TypedCompKind::FloatBuiltin(*op, value),
                     expected,
                 )
             }
@@ -658,50 +797,64 @@ impl<'a> Builder<'a> {
                     NegLane::I64 => Type::I64,
                     NegLane::Float => Type::Float,
                 };
-                let value = self.value(value, Some(&CoreType::Source(ty.clone())))?;
+                let expected_operand = CoreType::Source(ty.clone());
+                let value = stk
+                    .descend(|stk| self.value(stk, value.take(), Some(&expected_operand)))
+                    .await?;
                 self.finish_comp(
                     CompSig::new(CoreType::Source(ty), EffRow::Empty),
-                    TypedCompKind::Neg(lane, value),
+                    TypedCompKind::Neg(*lane, value),
                     expected,
                 )
             }
             Comp::UnboxedProject(value, field) => {
-                let value = self.value(value, None)?;
+                let value = stk
+                    .descend(|stk| self.value(stk, value.take(), None))
+                    .await?;
                 let result = expected
                     .map(CompSig::result)
                     .cloned()
                     .unwrap_or_else(|| self.solver.fresh_core());
                 self.finish_comp(
                     CompSig::new(result, EffRow::Empty),
-                    TypedCompKind::UnboxedProject(value, field),
+                    TypedCompKind::UnboxedProject(value, *field),
                     expected,
                 )
             }
-            Comp::Do(operation, args) => self.operation(operation, args, expected),
+            Comp::Do(operation, args) => {
+                self.operation(stk, *operation, mem::take(args), expected)
+                    .await
+            }
             Comp::Handle {
                 body,
                 return_var,
                 return_body,
                 finally_body,
                 ops,
-            } => self.handle(
-                *body,
-                return_var,
-                return_body.map(|body| *body),
-                finally_body.map(|body| *body),
-                &ops,
-                expected,
-            ),
+            } => {
+                self.handle(
+                    stk,
+                    body.take(),
+                    *return_var,
+                    return_body.take().map(|body| *body),
+                    finally_body.take().map(|body| *body),
+                    ops,
+                    expected,
+                )
+                .await
+            }
             Comp::Mask(effects, body) => {
-                let body = self.comp(*body, None)?;
-                let residual = subtract_names(body.sig().effects(), &effects);
+                let body = stk
+                    .descend(|stk| self.build_comp(stk, body.take(), None))
+                    .await?;
+                let residual = subtract_names(body.sig().effects(), effects);
                 self.finish_comp(
                     CompSig::new(body.sig().result().clone(), residual),
-                    TypedCompKind::Mask(effects, Box::new(body)),
+                    TypedCompKind::Mask(mem::take(effects), Box::new(body)),
                     expected,
                 )
             }
-            Comp::StrBuiltin(op, args) => self.builtin(op, args, expected),
+            Comp::StrBuiltin(op, args) => self.builtin(stk, *op, mem::take(args), expected).await,
             Comp::Dup(_)
             | Comp::Drop(_)
             | Comp::WithReuse { .. }
@@ -713,8 +866,9 @@ impl<'a> Builder<'a> {
         }
     }
 
-    fn primitive(
+    async fn primitive(
         &mut self,
+        stk: &mut Stk,
         op: CoreOp,
         lhs: Value,
         rhs: Value,
@@ -729,8 +883,12 @@ impl<'a> Builder<'a> {
                 (operand, Type::Bool)
             }
         };
-        let lhs = self.value(lhs, Some(&operand))?;
-        let rhs = self.value(rhs, Some(&operand))?;
+        let lhs = stk
+            .descend(|stk| self.value(stk, lhs, Some(&operand)))
+            .await?;
+        let rhs = stk
+            .descend(|stk| self.value(stk, rhs, Some(&operand)))
+            .await?;
         self.finish_comp(
             CompSig::new(CoreType::Source(result), EffRow::Empty),
             TypedCompKind::Prim(op, lhs, rhs),
@@ -738,8 +896,9 @@ impl<'a> Builder<'a> {
         )
     }
 
-    fn call(
+    async fn call(
         &mut self,
+        stk: &mut Stk,
         callee: Sym,
         args: Vec<Value>,
         expected: Option<&CompSig>,
@@ -761,11 +920,14 @@ impl<'a> Builder<'a> {
                 expected: signature.params().len(),
             });
         }
-        let args = args
-            .into_iter()
-            .zip(signature.params())
-            .map(|(arg, expected)| self.value(arg, Some(expected)))
-            .collect::<Result<Vec<_>, _>>()?;
+        let args = try_map(
+            args.into_iter().zip(signature.params()),
+            async |(arg, expected)| {
+                stk.descend(|stk| self.value(stk, arg, Some(expected)))
+                    .await
+            },
+        )
+        .await?;
         self.finish_comp(
             signature.body().clone(),
             TypedCompKind::Call {
@@ -777,8 +939,9 @@ impl<'a> Builder<'a> {
         )
     }
 
-    fn io(
+    async fn io(
         &mut self,
+        stk: &mut Stk,
         op: IoOp,
         args: Vec<Value>,
         expected: Option<&CompSig>,
@@ -790,20 +953,16 @@ impl<'a> Builder<'a> {
                 expected: op.arity(),
             });
         }
-        let args = args
-            .into_iter()
-            .map(|arg| {
-                let ty = match op {
-                    IoOp::PrintF => Some(CoreType::Source(Type::Float)),
-                    IoOp::PrintS => Some(CoreType::Source(Type::Str)),
-                    IoOp::Srand => Some(CoreType::Source(Type::Int)),
-                    IoOp::Print | IoOp::PrintNl | IoOp::ReadInt | IoOp::ReadLine | IoOp::Rand => {
-                        None
-                    }
-                };
-                self.value(arg, ty.as_ref())
-            })
-            .collect::<Result<Vec<_>, _>>()?;
+        let args = try_map(args, async |arg| {
+            let ty = match op {
+                IoOp::PrintF => Some(CoreType::Source(Type::Float)),
+                IoOp::PrintS => Some(CoreType::Source(Type::Str)),
+                IoOp::Srand => Some(CoreType::Source(Type::Int)),
+                IoOp::Print | IoOp::PrintNl | IoOp::ReadInt | IoOp::ReadLine | IoOp::Rand => None,
+            };
+            stk.descend(|stk| self.value(stk, arg, ty.as_ref())).await
+        })
+        .await?;
         let result = match op {
             IoOp::ReadInt | IoOp::Rand => Type::Int,
             IoOp::ReadLine => Type::Str,
@@ -816,8 +975,9 @@ impl<'a> Builder<'a> {
         )
     }
 
-    fn builtin(
+    async fn builtin(
         &mut self,
+        stk: &mut Stk,
         op: Builtin,
         args: Vec<Value>,
         expected: Option<&CompSig>,
@@ -853,11 +1013,14 @@ impl<'a> Builder<'a> {
                 expected: signature.params().len(),
             });
         }
-        let args = args
-            .into_iter()
-            .zip(signature.params())
-            .map(|(arg, expected)| self.value(arg, Some(expected)))
-            .collect::<Result<Vec<_>, _>>()?;
+        let args = try_map(
+            args.into_iter().zip(signature.params()),
+            async |(arg, expected)| {
+                stk.descend(|stk| self.value(stk, arg, Some(expected)))
+                    .await
+            },
+        )
+        .await?;
         self.finish_comp(
             signature.body().clone(),
             TypedCompKind::StrBuiltin {
@@ -869,8 +1032,9 @@ impl<'a> Builder<'a> {
         )
     }
 
-    fn operation(
+    async fn operation(
         &mut self,
+        stk: &mut Stk,
         name: Sym,
         args: Vec<Value>,
         expected: Option<&CompSig>,
@@ -892,11 +1056,14 @@ impl<'a> Builder<'a> {
                 expected: operation.params.len(),
             });
         }
-        let args = args
-            .into_iter()
-            .zip(&operation.params)
-            .map(|(arg, expected)| self.value(arg, Some(expected)))
-            .collect::<Result<Vec<_>, _>>()?;
+        let args = try_map(
+            args.into_iter().zip(&operation.params),
+            async |(arg, expected)| {
+                stk.descend(|stk| self.value(stk, arg, Some(expected)))
+                    .await
+            },
+        )
+        .await?;
         self.finish_comp(
             CompSig::new(
                 operation.result,
@@ -911,8 +1078,9 @@ impl<'a> Builder<'a> {
         )
     }
 
-    fn case(
+    async fn case(
         &mut self,
+        stk: &mut Stk,
         scrutinee: Value,
         arms: Vec<(CorePat, Comp)>,
         expected: Option<&CompSig>,
@@ -920,7 +1088,7 @@ impl<'a> Builder<'a> {
         if arms.is_empty() {
             return Err(BuildError::CaseWithoutArms);
         }
-        let scrutinee = self.value(scrutinee, None)?;
+        let scrutinee = stk.descend(|stk| self.value(stk, scrutinee, None)).await?;
         let result = expected
             .map(CompSig::result)
             .cloned()
@@ -930,7 +1098,9 @@ impl<'a> Builder<'a> {
         for (pattern, body) in arms {
             let (pattern, raw_binders) = self.pattern(pattern, scrutinee.ty())?;
             let body_expected = CompSig::new(result.clone(), self.solver.fresh_row());
-            let body = self.comp(body, Some(&body_expected))?;
+            let body = stk
+                .descend(|stk| self.build_comp(stk, body, Some(&body_expected)))
+                .await?;
             for raw in raw_binders.into_iter().rev() {
                 self.unbind(raw);
             }
@@ -957,17 +1127,17 @@ impl<'a> Builder<'a> {
             )),
             CorePat::Tuple(fields) => {
                 let field_count = fields.len();
-                let resolved = self.solver.resolve_core(scrutinee);
-                let field_types = match resolved {
+                let mut resolved = self.solver.resolve_core(scrutinee);
+                let field_types = match &mut resolved {
                     CoreType::Source(Type::Tuple(types) | Type::UnboxedTuple(types))
                         if types.len() == fields.len() =>
                     {
-                        types
+                        std::mem::take(types)
                     }
                     CoreType::Source(Type::UnboxedRecord(record_fields))
                         if record_fields.len() == field_count =>
                     {
-                        record_fields.into_iter().map(|(_, ty)| ty).collect()
+                        record_fields.drain(..).map(|(_, ty)| ty).collect()
                     }
                     _ => {
                         let types: Vec<_> =
@@ -1032,8 +1202,10 @@ impl<'a> Builder<'a> {
         }
     }
 
-    fn handle(
+    #[allow(clippy::too_many_arguments)] // The stack is an explicit continuation parameter.
+    async fn handle(
         &mut self,
+        stk: &mut Stk,
         body: Comp,
         return_var: Option<Sym>,
         return_body: Option<Comp>,
@@ -1044,7 +1216,7 @@ impl<'a> Builder<'a> {
         if return_var.is_some() != return_body.is_some() {
             return Err(BuildError::IncompleteHandlerReturn);
         }
-        let body = self.comp(body, None)?;
+        let body = stk.descend(|stk| self.build_comp(stk, body, None)).await?;
         let result = expected
             .map(CompSig::result)
             .cloned()
@@ -1057,18 +1229,23 @@ impl<'a> Builder<'a> {
         // The cleanup clause runs once the handler has been left, so it sees
         // none of the handler's binders, answers unit, and performs only at the
         // handler's own row.
-        let finally_body = finally_body
-            .map(|finally_body| {
-                let cleanup = CompSig::new(CoreType::Source(Type::Unit), outer_effects.clone());
-                self.comp(finally_body, Some(&cleanup)).map(Box::new)
-            })
-            .transpose()?;
+        let finally_body = if let Some(finally_body) = finally_body {
+            let cleanup = CompSig::new(CoreType::Source(Type::Unit), outer_effects.clone());
+            Some(Box::new(
+                stk.descend(|stk| self.build_comp(stk, finally_body, Some(&cleanup)))
+                    .await?,
+            ))
+        } else {
+            None
+        };
         let mut clause_results = Vec::new();
 
         let (return_binder, return_body, mut clause_effects) =
             if let (Some(raw), Some(return_body)) = (return_var, return_body) {
                 let binder = self.bind(raw, body.sig().result().clone());
-                let return_body = self.comp(return_body, None)?;
+                let return_body = stk
+                    .descend(|stk| self.build_comp(stk, return_body, None))
+                    .await?;
                 self.unbind(raw);
                 clause_results.push(return_body.sig().result().clone());
                 let effects = return_body.sig().effects().clone();
@@ -1111,8 +1288,9 @@ impl<'a> Builder<'a> {
                 EffRow::Empty,
             )));
             let resume = self.bind(arm.resume, resume_ty);
-            let arm_body = self
-                .comp(arm.body, None)
+            let arm_body = stk
+                .descend(|stk| self.build_comp(stk, arm.body, None))
+                .await
                 .map_err(|error| error.at(BuildContext::HandlerOperationBody(arm.name)))?;
             self.unbind(arm.resume);
             for raw in arm.params.into_iter().rev() {
@@ -1171,7 +1349,7 @@ impl<'a> Builder<'a> {
             self.pending_handler_rows.push(PendingHandlerRow {
                 target: outer_effects.clone(),
                 body: body.sig().effects().clone(),
-                handled: handled.clone(),
+                handled,
                 clauses: clause_effects.clone(),
             });
         } else {

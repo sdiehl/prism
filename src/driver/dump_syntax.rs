@@ -1,3 +1,6 @@
+// These continuations borrow the current worker's heap stack and never migrate.
+#![allow(clippy::future_not_send)]
+
 //! The two versioned syntax seams: `dump syntax-tokens` and `dump surface-syntax`.
 //!
 //! Each is a deterministic, self-contained JSON export of what the lexer and
@@ -18,11 +21,15 @@
 //! treats absence as empty/default. Node ids are identity, not content, and are
 //! never emitted; the parse-sugar bit is emitted as `synth` only when set.
 
+use std::slice;
+
 use marginalia::{BuiltinKind, Trivia, TriviaTable};
 use prism_common::format::FormatTag;
+use prism_common::worklist::{Descend, Stack, Stk};
 use prism_syntax::coeffect::CoeffectFact;
 use serde::Serialize;
-use serde_json::{json, Map, Value};
+use serde_json::value::RawValue;
+use serde_json::{json, map, Map, Value};
 
 use crate::core::hash::hex;
 use crate::error::{Error, ErrorPhase, LexError, ParseError, SourceMap, SyntaxFault};
@@ -63,7 +70,136 @@ struct SurfaceSyntax {
     schema: FormatTag,
     compiler: &'static str,
     source: SourceInfo,
-    items: Vec<Value>,
+    items: Vec<Box<RawValue>>,
+}
+
+// An item sits inside the envelope object and its `items` array.
+const ITEM_DEPTH: usize = 2;
+const INDENT: &str = "  ";
+
+// Pretty JSON text for one subtree of an envelope, laid out the way the
+// envelope's own serializer lays out everything around it: one member per
+// line, two-space indent, an empty container closed in place. Writing it by
+// hand keeps the nesting of the subtree off the native stack.
+pub(super) struct Layout {
+    text: String,
+    depth: usize,
+}
+
+enum Members<'a> {
+    Array(slice::Iter<'a, Value>),
+    Object(map::Iter<'a>),
+}
+
+impl Layout {
+    // `depth` is the nesting of the position the text is spliced into.
+    pub(super) const fn at(depth: usize) -> Self {
+        Self {
+            text: String::new(),
+            depth,
+        }
+    }
+
+    pub(super) fn open(&mut self, bracket: char) {
+        self.text.push(bracket);
+        self.depth += 1;
+    }
+
+    pub(super) fn close(&mut self, bracket: char) {
+        self.depth -= 1;
+        self.line();
+        self.text.push(bracket);
+    }
+
+    // Start the next member of the innermost open container.
+    pub(super) fn member(&mut self, first: bool) {
+        if !first {
+            self.text.push(',');
+        }
+        self.line();
+    }
+
+    pub(super) fn key(&mut self, first: bool, key: &str) {
+        self.member(first);
+        self.scalar(key);
+        self.text.push_str(": ");
+    }
+
+    // A value with no nesting of its own: a scalar or an empty container.
+    pub(super) fn scalar<T: Serialize + ?Sized>(&mut self, value: &T) {
+        self.text
+            .push_str(&serde_json::to_string(value).unwrap_or_default());
+    }
+
+    fn line(&mut self) {
+        self.text.push('\n');
+        for _ in 0..self.depth {
+            self.text.push_str(INDENT);
+        }
+    }
+
+    fn value(&mut self, root: &Value) {
+        let mut open: Vec<(Members<'_>, bool)> = Vec::new();
+        let mut next = Some(root);
+        loop {
+            match next.take() {
+                Some(Value::Array(items)) if !items.is_empty() => {
+                    self.open('[');
+                    open.push((Members::Array(items.iter()), true));
+                }
+                Some(Value::Object(members)) if !members.is_empty() => {
+                    self.open('{');
+                    open.push((Members::Object(members.iter()), true));
+                }
+                Some(flat) => self.scalar(flat),
+                None => {}
+            }
+            let Some((members, first)) = open.last_mut() else {
+                return;
+            };
+            let bracket = match members {
+                Members::Array(items) => {
+                    next = items.next();
+                    if next.is_some() {
+                        self.member(*first);
+                    }
+                    ']'
+                }
+                Members::Object(members) => {
+                    next = members.next().map(|(key, value)| {
+                        self.key(*first, key);
+                        value
+                    });
+                    '}'
+                }
+            };
+            *first = false;
+            if next.is_none() {
+                self.close(bracket);
+                open.pop();
+            }
+        }
+    }
+
+    pub(super) fn finish(self) -> Box<RawValue> {
+        RawValue::from_string(self.text).unwrap_or_default()
+    }
+}
+
+// Render one item at its place in the envelope, then take the tree apart
+// without recursing through its nesting.
+fn item_text(item: Value) -> Box<RawValue> {
+    let mut text = Layout::at(ITEM_DEPTH);
+    text.value(&item);
+    let mut pending = vec![item];
+    while let Some(value) = pending.pop() {
+        match value {
+            Value::Array(items) => pending.extend(items),
+            Value::Object(members) => pending.extend(members.into_iter().map(|(_, v)| v)),
+            _ => {}
+        }
+    }
+    text.finish()
 }
 
 // The embedded source: exact text plus its digest, the identity every span
@@ -126,7 +262,7 @@ pub(super) fn surface_syntax(src: &str) -> Result<String, Error> {
         schema: SURFACE_SYNTAX_SCHEMA,
         compiler: COMPILER_VERSION,
         source: source_info(src),
-        items: items(&program),
+        items: items(&program).into_iter().map(item_text).collect(),
     };
     Ok(serde_json::to_string_pretty(&doc).unwrap_or_default())
 }
@@ -276,6 +412,27 @@ fn named(p: &Program, name: &str, mut v: Value) -> Value {
     v
 }
 
+// An object built from already-encoded members, each moved in. A nested value
+// is never encoded a second time, so depth costs neither time nor native stack.
+macro_rules! record {
+    ($($key:literal: $value:expr),* $(,)?) => {{
+        let mut m = Map::new();
+        $(put(&mut m, $key, $value);)*
+        Value::Object(m)
+    }};
+}
+
+// The encodings of a sequence, in order. A loop because a closure cannot await.
+macro_rules! each {
+    ($items:expr, $item:pat => $value:expr) => {{
+        let mut out = Vec::new();
+        for $item in $items {
+            out.push($value);
+        }
+        out
+    }};
+}
+
 // An object carrying its node kind; every AST encoder starts here.
 fn obj(kind: &str) -> Map<String, Value> {
     let mut m = Map::new();
@@ -362,7 +519,7 @@ fn ctor_value(c: &Ctor) -> Value {
                 Value::Array(
                     fields
                         .iter()
-                        .map(|(name, t)| json!({"name": name, "ty": ty_value(t)}))
+                        .map(|(name, t)| record!("name": json!(name), "ty": ty_value(t)))
                         .collect(),
                 ),
             );
@@ -427,7 +584,7 @@ fn class_item(d: &ClassDecl) -> Value {
         "methods",
         d.methods
             .iter()
-            .map(|m| json!({"name": m.name, "span": sp(m.span), "ty": ty_value(&m.ty)}))
+            .map(|m| record!("name": json!(m.name), "span": sp(m.span), "ty": ty_value(&m.ty)))
             .collect(),
     );
     put(&mut m, "span", sp(d.span));
@@ -535,7 +692,7 @@ fn converter_value(c: &Converter) -> Value {
         "overrides",
         c.overrides
             .iter()
-            .map(|(name, e)| json!({"name": name, "value": expr_value(e)}))
+            .map(|(name, e)| record!("name": json!(name), "value": expr_value(e)))
             .collect(),
     );
     put_strs(&mut m, "drop_loss", &c.drop_loss);
@@ -552,10 +709,10 @@ fn migration_value(mig: &Migration) -> Value {
         "route",
         match &mig.route {
             MigrationRoute::Auto => json!("auto"),
-            MigrationRoute::Version(v) => json!({
+            MigrationRoute::Version(v) => record!(
                 "upgrade": migration_dir(&v.upgrade),
                 "downgrade": migration_dir(&v.downgrade),
-            }),
+            ),
         },
     );
     put(&mut m, "span", sp(mig.span));
@@ -603,7 +760,7 @@ fn decl_value(d: &Decl, kind: &str) -> Value {
         "wheres",
         d.wheres
             .iter()
-            .map(|(name, e)| json!({"name": name, "value": expr_value(e)}))
+            .map(|(name, e)| record!("name": json!(name), "value": expr_value(e)))
             .collect(),
     );
     put_list(
@@ -616,7 +773,7 @@ fn decl_value(d: &Decl, kind: &str) -> Value {
         "ensures",
         d.ensures
             .iter()
-            .map(|(binder, e)| json!({"binder": binder, "expr": expr_value(e)}))
+            .map(|(binder, e)| record!("binder": json!(binder), "expr": expr_value(e)))
             .collect(),
     );
     if let Some(measure) = &d.decreases {
@@ -640,25 +797,29 @@ fn decl_value(d: &Decl, kind: &str) -> Value {
 }
 
 fn param_value(p: &Param) -> Value {
+    Stack::new().enter(|stk| param_in(stk, p)).finish()
+}
+
+async fn param_in(stk: &mut Stk, p: &Param) -> Value {
     let mut m = Map::new();
     put(&mut m, "name", json!(p.name));
     // A pattern parameter's name is synthesized, so the pattern rides alongside
     // it; a consumer reconstructing the source reads the pattern when present.
     if let Some(pat) = &p.pat {
-        put(&mut m, "pat", pattern_value(pat));
+        put(&mut m, "pat", pattern_in(stk, pat).await);
     }
     if let Some(t) = &p.ty {
-        put(&mut m, "ty", ty_value(t));
+        put(&mut m, "ty", ty_in(stk, t).await);
     }
     put_flag(&mut m, "borrow", p.borrow);
     if let Some(default) = &p.default {
-        put(&mut m, "default", expr_value(default));
+        put(&mut m, "default", expr_in(stk, default).await);
     }
     Value::Object(m)
 }
 
 fn constraint_value(c: &Constraint) -> Value {
-    json!({"class": c.class, "ty": ty_value(&c.ty), "span": sp(c.span)})
+    record!("class": json!(c.class), "ty": ty_value(&c.ty), "span": sp(c.span))
 }
 
 // -------------------------------------------------------------------------
@@ -666,31 +827,39 @@ fn constraint_value(c: &Constraint) -> Value {
 // -------------------------------------------------------------------------
 
 fn kind_value(k: &Kind) -> Value {
+    Stack::new().enter(|stk| kind_in(stk, k)).finish()
+}
+
+async fn kind_in(stk: &mut Stk, k: &Kind) -> Value {
     match k {
         Kind::Type => json!("type"),
         Kind::Row => json!("row"),
         Kind::Nat => json!("nat"),
-        Kind::Fun(a, b) => json!({"from": kind_value(a), "to": kind_value(b)}),
+        Kind::Fun(a, b) => record!(
+            "from": stk.descend(|stk| kind_in(stk, a)).await,
+            "to": stk.descend(|stk| kind_in(stk, b)).await,
+        ),
     }
 }
 
 fn eff_label(l: &EffLabel) -> Value {
+    Stack::new().enter(|stk| eff_label_in(stk, l)).finish()
+}
+
+async fn eff_label_in(stk: &mut Stk, l: &EffLabel) -> Value {
     let mut m = Map::new();
     put(&mut m, "name", json!(l.name));
-    put_list(&mut m, "args", l.args.iter().map(ty_value).collect());
+    put_list(&mut m, "args", each!(&l.args, t => ty_in(stk, t).await));
     Value::Object(m)
 }
 
-fn row_value(r: &Row) -> Value {
+async fn row_value(stk: &mut Stk, r: &Row) -> Value {
     let mut m = Map::new();
     match r {
         Row::Empty => put(&mut m, "labels", json!([])),
         Row::Cons(labels, tail) => {
-            put(
-                &mut m,
-                "labels",
-                Value::Array(labels.iter().map(eff_label).collect()),
-            );
+            let labels = each!(labels, l => eff_label_in(stk, l).await);
+            put(&mut m, "labels", Value::Array(labels));
             if let Some(t) = tail {
                 put(&mut m, "tail", json!(t));
             }
@@ -700,6 +869,15 @@ fn row_value(r: &Row) -> Value {
 }
 
 fn ty_value(t: &Ty) -> Value {
+    Stack::new().enter(|stk| ty_node(stk, t)).finish()
+}
+
+// Every nested type gets a heap frame, so type depth costs no native stack.
+async fn ty_in(stk: &mut Stk, t: &Ty) -> Value {
+    stk.descend(|stk| ty_node(stk, t)).await
+}
+
+async fn ty_node(stk: &mut Stk, t: &Ty) -> Value {
     match t {
         Ty::Int => json!({"kind": "int"}),
         Ty::I64 => json!({"kind": "i64"}),
@@ -713,48 +891,52 @@ fn ty_value(t: &Ty) -> Value {
         Ty::App(head, args) => {
             let mut m = obj("app");
             put(&mut m, "head", json!(head));
-            put_list(&mut m, "args", args.iter().map(ty_value).collect());
+            put_list(&mut m, "args", each!(args, a => ty_in(stk, a).await));
             Value::Object(m)
         }
         // Desugar-internal; can never appear in a parse-time type, encoded for
         // totality so a walker over this function needs no unreachable arm.
         Ty::State(n) => json!({"kind": "state", "cell": n}),
-        Ty::Forall(vars, body) => {
-            json!({"kind": "forall", "vars": vars, "ty": ty_value(body)})
-        }
+        Ty::Forall(vars, body) => record!(
+            "kind": json!("forall"),
+            "vars": json!(vars),
+            "ty": ty_in(stk, body).await,
+        ),
         Ty::Fun(params, row, ret) => {
             let mut m = obj("fun");
-            put_list(&mut m, "params", params.iter().map(ty_value).collect());
-            put(&mut m, "effects", row_value(row));
-            put(&mut m, "ret", ty_value(ret));
+            put_list(&mut m, "params", each!(params, p => ty_in(stk, p).await));
+            put(&mut m, "effects", row_value(stk, row).await);
+            put(&mut m, "ret", ty_in(stk, ret).await);
             Value::Object(m)
         }
         Ty::Con(name, args) => {
             let mut m = obj("con");
             put(&mut m, "name", json!(name));
-            put_list(&mut m, "args", args.iter().map(ty_value).collect());
+            put_list(&mut m, "args", each!(args, a => ty_in(stk, a).await));
             Value::Object(m)
         }
-        Ty::Tuple(items) => {
-            json!({"kind": "tuple", "items": items.iter().map(ty_value).collect::<Vec<_>>()})
-        }
-        Ty::UnboxedTuple(items) => {
-            json!({"kind": "unboxed-tuple", "items": items.iter().map(ty_value).collect::<Vec<_>>()})
-        }
-        Ty::UnboxedRecord(fields) => json!({
-            "kind": "unboxed-record",
-            "fields": fields
-                .iter()
-                .map(|(name, ty)| json!({"name": name, "ty": ty_value(ty)}))
-                .collect::<Vec<_>>(),
-        }),
-        Ty::RowLit(row) => json!({"kind": "row", "row": row_value(row)}),
+        Ty::Tuple(items) => record!(
+            "kind": json!("tuple"),
+            "items": Value::Array(each!(items, t => ty_in(stk, t).await)),
+        ),
+        Ty::UnboxedTuple(items) => record!(
+            "kind": json!("unboxed-tuple"),
+            "items": Value::Array(each!(items, t => ty_in(stk, t).await)),
+        ),
+        Ty::UnboxedRecord(fields) => record!(
+            "kind": json!("unboxed-record"),
+            "fields": Value::Array(each!(fields, (name, ty) => record!(
+                "name": json!(name),
+                "ty": ty_in(stk, ty).await,
+            ))),
+        ),
+        Ty::RowLit(row) => record!("kind": json!("row"), "row": row_value(stk, row).await),
         Ty::Nat(n) => json!({"kind": "nat", "value": n}),
-        Ty::Coeffect(body, row) => json!({
-            "kind": "usage",
-            "ty": ty_value(body),
-            "facts": row.facts().iter().map(|f| f.name()).collect::<Vec<_>>(),
-        }),
+        Ty::Coeffect(body, row) => record!(
+            "kind": json!("usage"),
+            "ty": ty_in(stk, body).await,
+            "facts": json!(row.facts().iter().map(|f| f.name()).collect::<Vec<_>>()),
+        ),
     }
 }
 
@@ -762,10 +944,16 @@ fn ty_value(t: &Ty) -> Value {
 // Expressions
 // -------------------------------------------------------------------------
 
+fn expr_value(e: &SExpr) -> Value {
+    Stack::new().enter(|stk| expr_in(stk, e)).finish()
+}
+
 // The spanned wrapper: every expression object carries its span; the
 // parse-sugar bit appears as `synth` only when set. Node ids never appear.
-fn expr_value(e: &SExpr) -> Value {
-    let mut v = expr_node(&e.node);
+// The node itself is encoded on a heap frame, so expression depth costs no
+// native stack.
+async fn expr_in(stk: &mut Stk, e: &SExpr) -> Value {
+    let mut v = stk.descend(|stk| expr_node(stk, &e.node)).await;
     if let Some(o) = v.as_object_mut() {
         o.insert("span".into(), sp(e.span));
         if e.synth {
@@ -775,8 +963,12 @@ fn expr_value(e: &SExpr) -> Value {
     v
 }
 
+async fn exprs(stk: &mut Stk, es: &[SExpr]) -> Vec<Value> {
+    each!(es, e => expr_in(stk, e).await)
+}
+
 #[allow(clippy::too_many_lines)] // one arm per expression form; splitting would scatter the node vocabulary
-fn expr_node(e: &Expr) -> Value {
+async fn expr_node(stk: &mut Stk, e: &Expr) -> Value {
     match e {
         Expr::Int(i) => {
             let mut m = obj("int");
@@ -798,114 +990,125 @@ fn expr_node(e: &Expr) -> Value {
         Expr::Str(s) => json!({"kind": "str", "value": s}),
         Expr::Var(name) => json!({"kind": "var", "name": name}),
         Expr::Hole(name) => json!({"kind": "hole", "name": name}),
-        Expr::Bin(op, lhs, rhs) => json!({
-            "kind": "bin",
-            "op": op.spelling(),
-            "lhs": expr_value(lhs),
-            "rhs": expr_value(rhs),
-        }),
-        Expr::Neg(a) => json!({"kind": "neg", "expr": expr_value(a)}),
-        Expr::If(c, t, f) => json!({
-            "kind": "if",
-            "cond": expr_value(c),
-            "then": expr_value(t),
-            "else": expr_value(f),
-        }),
-        Expr::Let(name, value, body) => json!({
-            "kind": "let",
-            "name": name,
-            "value": expr_value(value),
-            "body": expr_value(body),
-        }),
+        Expr::Bin(op, lhs, rhs) => record!(
+            "kind": json!("bin"),
+            "op": json!(op.spelling()),
+            "lhs": expr_in(stk, lhs).await,
+            "rhs": expr_in(stk, rhs).await,
+        ),
+        Expr::Neg(a) => record!("kind": json!("neg"), "expr": expr_in(stk, a).await),
+        Expr::If(c, t, f) => record!(
+            "kind": json!("if"),
+            "cond": expr_in(stk, c).await,
+            "then": expr_in(stk, t).await,
+            "else": expr_in(stk, f).await,
+        ),
+        Expr::Let(name, value, body) => record!(
+            "kind": json!("let"),
+            "name": json!(name),
+            "value": expr_in(stk, value).await,
+            "body": expr_in(stk, body).await,
+        ),
         Expr::Lam(params, body) => {
             let mut m = obj("lam");
-            put_list(&mut m, "params", params.iter().map(param_value).collect());
-            put(&mut m, "body", expr_value(body));
+            put_list(&mut m, "params", each!(params, p => param_in(stk, p).await));
+            put(&mut m, "body", expr_in(stk, body).await);
             Value::Object(m)
         }
         Expr::Call(head, args) => {
             let mut m = obj("call");
-            put(&mut m, "head", expr_value(head));
-            put_list(&mut m, "args", args.iter().map(expr_value).collect());
+            put(&mut m, "head", expr_in(stk, head).await);
+            put_list(&mut m, "args", exprs(stk, args).await);
             Value::Object(m)
         }
-        Expr::Pipe(lhs, rhs) => {
-            json!({"kind": "pipe", "lhs": expr_value(lhs), "rhs": expr_value(rhs)})
-        }
-        Expr::Match(scrut, arms) => json!({
-            "kind": "match",
-            "scrutinee": expr_value(scrut),
-            "arms": arms.iter().map(arm_value).collect::<Vec<_>>(),
-        }),
-        Expr::List(items) => json!({
-            "kind": "list",
-            "items": items.iter().map(expr_value).collect::<Vec<_>>(),
-        }),
-        Expr::Tuple(items) => json!({
-            "kind": "tuple",
-            "items": items.iter().map(expr_value).collect::<Vec<_>>(),
-        }),
-        Expr::FieldAccess(base, name) => {
-            json!({"kind": "field", "expr": expr_value(base), "name": name})
-        }
-        Expr::UnboxedTuple(items) => json!({
-            "kind": "unboxed-tuple",
-            "items": items.iter().map(expr_value).collect::<Vec<_>>(),
-        }),
-        Expr::UnboxedRecord(fields) => json!({
-            "kind": "unboxed-record",
-            "fields": named_exprs(fields),
-        }),
-        Expr::UnboxedField(base, name) => {
-            json!({"kind": "unboxed-field", "expr": expr_value(base), "name": name})
-        }
-        Expr::RecordCreate(name, fields) => json!({
-            "kind": "record",
-            "name": name,
-            "fields": named_exprs(fields),
-        }),
-        Expr::RecordUpdate(base, name, fields) => json!({
-            "kind": "record-update",
-            "base": expr_value(base),
-            "name": name,
-            "fields": named_exprs(fields),
-        }),
-        Expr::RecordUpdatePath(base, updates) => json!({
-            "kind": "path-update",
-            "base": expr_value(base),
-            "updates": updates
-                .iter()
-                .map(|(steps, op)| json!({
-                    "path": steps.iter().map(path_step).collect::<Vec<_>>(),
-                    "op": path_op(op),
-                }))
-                .collect::<Vec<_>>(),
-        }),
+        Expr::Pipe(lhs, rhs) => record!(
+            "kind": json!("pipe"),
+            "lhs": expr_in(stk, lhs).await,
+            "rhs": expr_in(stk, rhs).await,
+        ),
+        Expr::Match(scrut, arms) => record!(
+            "kind": json!("match"),
+            "scrutinee": expr_in(stk, scrut).await,
+            "arms": Value::Array(each!(arms, a => arm_value(stk, a).await)),
+        ),
+        Expr::List(items) => record!(
+            "kind": json!("list"),
+            "items": Value::Array(exprs(stk, items).await),
+        ),
+        Expr::Tuple(items) => record!(
+            "kind": json!("tuple"),
+            "items": Value::Array(exprs(stk, items).await),
+        ),
+        Expr::FieldAccess(base, name) => record!(
+            "kind": json!("field"),
+            "expr": expr_in(stk, base).await,
+            "name": json!(name),
+        ),
+        Expr::UnboxedTuple(items) => record!(
+            "kind": json!("unboxed-tuple"),
+            "items": Value::Array(exprs(stk, items).await),
+        ),
+        Expr::UnboxedRecord(fields) => record!(
+            "kind": json!("unboxed-record"),
+            "fields": named_exprs(stk, fields).await,
+        ),
+        Expr::UnboxedField(base, name) => record!(
+            "kind": json!("unboxed-field"),
+            "expr": expr_in(stk, base).await,
+            "name": json!(name),
+        ),
+        Expr::RecordCreate(name, fields) => record!(
+            "kind": json!("record"),
+            "name": json!(name),
+            "fields": named_exprs(stk, fields).await,
+        ),
+        Expr::RecordUpdate(base, name, fields) => record!(
+            "kind": json!("record-update"),
+            "base": expr_in(stk, base).await,
+            "name": json!(name),
+            "fields": named_exprs(stk, fields).await,
+        ),
+        Expr::RecordUpdatePath(base, updates) => record!(
+            "kind": json!("path-update"),
+            "base": expr_in(stk, base).await,
+            "updates": Value::Array(each!(updates, (steps, op) => record!(
+                "path": path_steps(stk, steps).await,
+                "op": path_op(stk, op).await,
+            ))),
+        ),
         Expr::Handle(body, arms, mode) => {
             let mut m = obj("handle");
-            put(&mut m, "body", expr_value(body));
-            put_list(&mut m, "arms", arms.iter().map(handler_arm).collect());
+            put(&mut m, "body", expr_in(stk, body).await);
+            put_list(&mut m, "arms", each!(arms, a => handler_arm(stk, a).await));
             put_flag(&mut m, "partial", *mode == HandlerMode::Partial);
             Value::Object(m)
         }
-        Expr::Mask(effect, body) => {
-            json!({"kind": "mask", "effect": effect, "body": expr_value(body)})
-        }
-        Expr::Inst(base, args) => {
-            json!({"kind": "inst", "expr": expr_value(base), "args": args})
-        }
-        Expr::Index(base, index) => {
-            json!({"kind": "index", "expr": expr_value(base), "index": expr_value(index)})
-        }
-        Expr::IndexSet(base, index, value) => json!({
-            "kind": "index-set",
-            "expr": expr_value(base),
-            "index": expr_value(index),
-            "value": expr_value(value),
-        }),
-        Expr::Ann(base, ty) => {
-            json!({"kind": "ann", "expr": expr_value(base), "ty": ty_value(ty)})
-        }
+        Expr::Mask(effect, body) => record!(
+            "kind": json!("mask"),
+            "effect": json!(effect),
+            "body": expr_in(stk, body).await,
+        ),
+        Expr::Inst(base, args) => record!(
+            "kind": json!("inst"),
+            "expr": expr_in(stk, base).await,
+            "args": json!(args),
+        ),
+        Expr::Index(base, index) => record!(
+            "kind": json!("index"),
+            "expr": expr_in(stk, base).await,
+            "index": expr_in(stk, index).await,
+        ),
+        Expr::IndexSet(base, index, value) => record!(
+            "kind": json!("index-set"),
+            "expr": expr_in(stk, base).await,
+            "index": expr_in(stk, index).await,
+            "value": expr_in(stk, value).await,
+        ),
+        Expr::Ann(base, ty) => record!(
+            "kind": json!("ann"),
+            "expr": expr_in(stk, base).await,
+            "ty": ty_in(stk, ty).await,
+        ),
         Expr::Marker(m) => json!({
             "kind": "marker",
             "marker": match m {
@@ -914,206 +1117,219 @@ fn expr_node(e: &Expr) -> Value {
                 Marker::Interp => "interp",
             },
         }),
-        Expr::Sugar(s) => sugar_node(s),
+        Expr::Sugar(s) => sugar_node(stk, s).await,
     }
 }
 
-fn named_exprs(fields: &[(String, SExpr)]) -> Vec<Value> {
-    fields
-        .iter()
-        .map(|(name, e)| json!({"name": name, "value": expr_value(e)}))
-        .collect()
+async fn named_exprs(stk: &mut Stk, fields: &[(String, SExpr)]) -> Value {
+    Value::Array(each!(fields, (name, e) => record!(
+        "name": json!(name),
+        "value": expr_in(stk, e).await,
+    )))
 }
 
 #[allow(clippy::too_many_lines)] // one arm per sugar form; splitting would scatter the node vocabulary
-fn sugar_node(s: &Sugar<Surface>) -> Value {
+async fn sugar_node(stk: &mut Stk, s: &Sugar<Surface>) -> Value {
     match s {
         Sugar::NamedHandle(name, body, arms) => {
             let mut m = obj("named-handle");
             put(&mut m, "name", json!(name));
-            put(&mut m, "body", expr_value(body));
-            put_list(&mut m, "arms", arms.iter().map(handler_arm).collect());
+            put(&mut m, "body", expr_in(stk, body).await);
+            put_list(&mut m, "arms", each!(arms, a => handler_arm(stk, a).await));
             Value::Object(m)
         }
-        Sugar::VarDecl(name, value, body) => json!({
-            "kind": "var-decl",
-            "name": name,
-            "value": expr_value(value),
-            "body": expr_value(body),
-        }),
-        Sugar::Assign(name, value) => {
-            json!({"kind": "assign", "name": name, "value": expr_value(value)})
-        }
-        Sugar::IndexAssign(base, index, value) => json!({
-            "kind": "index-assign",
-            "expr": expr_value(base),
-            "index": expr_value(index),
-            "value": expr_value(value),
-        }),
+        Sugar::VarDecl(name, value, body) => record!(
+            "kind": json!("var-decl"),
+            "name": json!(name),
+            "value": expr_in(stk, value).await,
+            "body": expr_in(stk, body).await,
+        ),
+        Sugar::Assign(name, value) => record!(
+            "kind": json!("assign"),
+            "name": json!(name),
+            "value": expr_in(stk, value).await,
+        ),
+        Sugar::IndexAssign(base, index, value) => record!(
+            "kind": json!("index-assign"),
+            "expr": expr_in(stk, base).await,
+            "index": expr_in(stk, index).await,
+            "value": expr_in(stk, value).await,
+        ),
         Sugar::Throw(name, args) => {
             let mut m = obj("throw");
             put(&mut m, "name", json!(name));
-            put_list(&mut m, "args", args.iter().map(expr_value).collect());
+            put_list(&mut m, "args", exprs(stk, args).await);
             Value::Object(m)
         }
-        Sugar::TryCatch(body, arms) => json!({
-            "kind": "try-catch",
-            "body": expr_value(body),
-            "arms": arms.iter().map(catch_arm).collect::<Vec<_>>(),
-        }),
+        Sugar::TryCatch(body, arms) => record!(
+            "kind": json!("try-catch"),
+            "body": expr_in(stk, body).await,
+            "arms": Value::Array(each!(arms, a => catch_arm(stk, a).await)),
+        ),
         Sugar::For(binder, seq, quals, body) => {
             let mut m = obj("for");
             put(&mut m, "binder", json!(binder));
-            put(&mut m, "seq", expr_value(seq));
-            put_list(&mut m, "quals", quals.iter().map(qualifier).collect());
-            put(&mut m, "body", expr_value(body));
+            put(&mut m, "seq", expr_in(stk, seq).await);
+            put_list(&mut m, "quals", each!(quals, q => qualifier(stk, q).await));
+            put(&mut m, "body", expr_in(stk, body).await);
             Value::Object(m)
         }
-        Sugar::While(Some(cond), body) => json!({
-            "kind": "while",
-            "cond": expr_value(cond),
-            "body": expr_value(body),
-        }),
-        Sugar::While(None, body) => json!({"kind": "loop", "body": expr_value(body)}),
+        Sugar::While(Some(cond), body) => record!(
+            "kind": json!("while"),
+            "cond": expr_in(stk, cond).await,
+            "body": expr_in(stk, body).await,
+        ),
+        Sugar::While(None, body) => {
+            record!("kind": json!("loop"), "body": expr_in(stk, body).await)
+        }
         Sugar::Break => json!({"kind": "break"}),
         Sugar::Continue => json!({"kind": "continue"}),
-        Sugar::Return(value) => json!({"kind": "return", "value": expr_value(value)}),
+        Sugar::Return(value) => {
+            record!("kind": json!("return"), "value": expr_in(stk, value).await)
+        }
         Sugar::Comp(head, binder, seq, quals) => {
             let mut m = obj("comprehension");
-            put(&mut m, "head", expr_value(head));
+            put(&mut m, "head", expr_in(stk, head).await);
             put(&mut m, "binder", json!(binder));
-            put(&mut m, "seq", expr_value(seq));
-            put_list(&mut m, "quals", quals.iter().map(qualifier).collect());
+            put(&mut m, "seq", expr_in(stk, seq).await);
+            put_list(&mut m, "quals", each!(quals, q => qualifier(stk, q).await));
             Value::Object(m)
         }
-        Sugar::Default(body, fallback) => json!({
-            "kind": "default",
-            "expr": expr_value(body),
-            "fallback": expr_value(fallback),
-        }),
-        Sugar::PathJoin(base, rest) => json!({
-            "kind": "path_join",
-            "base": expr_value(base),
-            "rest": expr_value(rest),
-        }),
-        Sugar::Cons(head, tail) => json!({
-            "kind": "cons",
-            "head": expr_value(head),
-            "tail": expr_value(tail),
-        }),
-        Sugar::Transact(body, fallback) => json!({
-            "kind": "transact",
-            "body": expr_value(body),
-            "fallback": expr_value(fallback),
-        }),
-        Sugar::Probe(name, body) => {
-            json!({"kind": "probe", "name": name, "body": expr_value(body)})
-        }
+        Sugar::Default(body, fallback) => record!(
+            "kind": json!("default"),
+            "expr": expr_in(stk, body).await,
+            "fallback": expr_in(stk, fallback).await,
+        ),
+        Sugar::PathJoin(base, rest) => record!(
+            "kind": json!("path_join"),
+            "base": expr_in(stk, base).await,
+            "rest": expr_in(stk, rest).await,
+        ),
+        Sugar::Cons(head, tail) => record!(
+            "kind": json!("cons"),
+            "head": expr_in(stk, head).await,
+            "tail": expr_in(stk, tail).await,
+        ),
+        Sugar::Transact(body, fallback) => record!(
+            "kind": json!("transact"),
+            "body": expr_in(stk, body).await,
+            "fallback": expr_in(stk, fallback).await,
+        ),
+        Sugar::Probe(name, body) => record!(
+            "kind": json!("probe"),
+            "name": json!(name),
+            "body": expr_in(stk, body).await,
+        ),
         Sugar::Reflect(kind, name) => {
             json!({"kind": "reflect", "decl": kind.as_str(), "name": name})
         }
-        Sugar::OptChain(base, name) => {
-            json!({"kind": "opt-chain", "expr": expr_value(base), "name": name})
-        }
-        Sugar::Range(prefix, end) => json!({
-            "kind": "range",
-            "prefix": prefix.iter().map(expr_value).collect::<Vec<_>>(),
-            "end": expr_value(end),
-        }),
-        Sugar::Compose(forward, lhs, rhs) => json!({
-            "kind": "compose",
-            "dir": if *forward { "forward" } else { "backward" },
-            "lhs": expr_value(lhs),
-            "rhs": expr_value(rhs),
-        }),
-        Sugar::ReadPath(base, steps) => json!({
-            "kind": "read-path",
-            "base": expr_value(base),
-            "path": steps.iter().map(path_step).collect::<Vec<_>>(),
-        }),
+        Sugar::OptChain(base, name) => record!(
+            "kind": json!("opt-chain"),
+            "expr": expr_in(stk, base).await,
+            "name": json!(name),
+        ),
+        Sugar::Range(prefix, end) => record!(
+            "kind": json!("range"),
+            "prefix": Value::Array(exprs(stk, prefix).await),
+            "end": expr_in(stk, end).await,
+        ),
+        Sugar::Compose(forward, lhs, rhs) => record!(
+            "kind": json!("compose"),
+            "dir": json!(if *forward { "forward" } else { "backward" }),
+            "lhs": expr_in(stk, lhs).await,
+            "rhs": expr_in(stk, rhs).await,
+        ),
+        Sugar::ReadPath(base, steps) => record!(
+            "kind": json!("read-path"),
+            "base": expr_in(stk, base).await,
+            "path": path_steps(stk, steps).await,
+        ),
     }
 }
 
-fn arm_value(a: &Arm) -> Value {
+async fn arm_value(stk: &mut Stk, a: &Arm) -> Value {
     let mut m = Map::new();
-    put(&mut m, "pat", pattern_value(&a.pat));
+    put(&mut m, "pat", pattern_in(stk, &a.pat).await);
     if let Some(g) = &a.guard {
-        put(&mut m, "guard", expr_value(g));
+        put(&mut m, "guard", expr_in(stk, g).await);
     }
-    put(&mut m, "body", expr_value(&a.body));
+    put(&mut m, "body", expr_in(stk, &a.body).await);
     Value::Object(m)
 }
 
-fn handler_arm(a: &HandlerArm) -> Value {
+async fn handler_arm(stk: &mut Stk, a: &HandlerArm) -> Value {
     match a {
-        HandlerArm::Return(binder, body) => json!({
-            "kind": "return",
-            "binder": binder,
-            "body": expr_value(body),
-        }),
-        HandlerArm::Op(op, params, resume, body) => json!({
-            "kind": "op",
-            "op": op,
-            "params": params,
-            "resume": resume,
-            "body": expr_value(body),
-        }),
-        HandlerArm::Sugar(SugarArm::Once(op, params, body)) => json!({
-            "kind": "once",
-            "op": op,
-            "params": params,
-            "body": expr_value(body),
-        }),
-        HandlerArm::Sugar(SugarArm::Val(name, body)) => json!({
-            "kind": "val",
-            "name": name,
-            "body": expr_value(body),
-        }),
-        HandlerArm::Finally(body) => json!({
-            "kind": "finally",
-            "body": expr_value(body),
-        }),
-        HandlerArm::Sugar(SugarArm::Never(op, params, body)) => json!({
-            "kind": "never",
-            "op": op,
-            "params": params,
-            "body": expr_value(body),
-        }),
+        HandlerArm::Return(binder, body) => record!(
+            "kind": json!("return"),
+            "binder": json!(binder),
+            "body": expr_in(stk, body).await,
+        ),
+        HandlerArm::Op(op, params, resume, body) => record!(
+            "kind": json!("op"),
+            "op": json!(op),
+            "params": json!(params),
+            "resume": json!(resume),
+            "body": expr_in(stk, body).await,
+        ),
+        HandlerArm::Sugar(SugarArm::Once(op, params, body)) => record!(
+            "kind": json!("once"),
+            "op": json!(op),
+            "params": json!(params),
+            "body": expr_in(stk, body).await,
+        ),
+        HandlerArm::Sugar(SugarArm::Val(name, body)) => record!(
+            "kind": json!("val"),
+            "name": json!(name),
+            "body": expr_in(stk, body).await,
+        ),
+        HandlerArm::Finally(body) => {
+            record!("kind": json!("finally"), "body": expr_in(stk, body).await)
+        }
+        HandlerArm::Sugar(SugarArm::Never(op, params, body)) => record!(
+            "kind": json!("never"),
+            "op": json!(op),
+            "params": json!(params),
+            "body": expr_in(stk, body).await,
+        ),
     }
 }
 
-fn catch_arm(a: &CatchArm) -> Value {
+async fn catch_arm(stk: &mut Stk, a: &CatchArm) -> Value {
     let mut m = Map::new();
     put(&mut m, "name", json!(a.name));
     put_strs(&mut m, "binders", &a.binders);
-    put(&mut m, "body", expr_value(&a.body));
+    put(&mut m, "body", expr_in(stk, &a.body).await);
     put(&mut m, "span", sp(a.span));
     Value::Object(m)
 }
 
-fn qualifier(q: &Qualifier) -> Value {
+async fn qualifier(stk: &mut Stk, q: &Qualifier) -> Value {
     match q {
-        Qualifier::Guard(e) => json!({"kind": "guard", "expr": expr_value(e)}),
-        Qualifier::Bind(name, e) => {
-            json!({"kind": "bind", "name": name, "value": expr_value(e)})
+        Qualifier::Guard(e) => {
+            record!("kind": json!("guard"), "expr": expr_in(stk, e).await)
         }
+        Qualifier::Bind(name, e) => record!(
+            "kind": json!("bind"),
+            "name": json!(name),
+            "value": expr_in(stk, e).await,
+        ),
     }
 }
 
-fn path_step(s: &PathStep) -> Value {
-    match s {
+async fn path_steps(stk: &mut Stk, steps: &[PathStep]) -> Value {
+    Value::Array(each!(steps, s => match s {
         PathStep::Field(name) => json!({"kind": "field", "name": name}),
         PathStep::Each => json!({"kind": "each"}),
         PathStep::Case(name) => json!({"kind": "case", "name": name}),
-        PathStep::Index(e) => json!({"kind": "index", "expr": expr_value(e)}),
-        PathStep::Where(e) => json!({"kind": "where", "expr": expr_value(e)}),
-    }
+        PathStep::Index(e) => record!("kind": json!("index"), "expr": expr_in(stk, e).await),
+        PathStep::Where(e) => record!("kind": json!("where"), "expr": expr_in(stk, e).await),
+    }))
 }
 
-fn path_op(op: &PathOp) -> Value {
+async fn path_op(stk: &mut Stk, op: &PathOp) -> Value {
     match op {
-        PathOp::Set(e) => json!({"kind": "set", "expr": expr_value(e)}),
-        PathOp::Modify(e) => json!({"kind": "modify", "expr": expr_value(e)}),
+        PathOp::Set(e) => record!("kind": json!("set"), "expr": expr_in(stk, e).await),
+        PathOp::Modify(e) => record!("kind": json!("modify"), "expr": expr_in(stk, e).await),
     }
 }
 
@@ -1121,8 +1337,8 @@ fn path_op(op: &PathOp) -> Value {
 // Patterns
 // -------------------------------------------------------------------------
 
-fn pattern_value(p: &S<Pattern>) -> Value {
-    let mut v = pattern_node(&p.node);
+async fn pattern_in(stk: &mut Stk, p: &S<Pattern>) -> Value {
+    let mut v = stk.descend(|stk| pattern_node(stk, &p.node)).await;
     if let Some(o) = v.as_object_mut() {
         o.insert("span".into(), sp(p.span));
         if p.synth {
@@ -1132,7 +1348,7 @@ fn pattern_value(p: &S<Pattern>) -> Value {
     v
 }
 
-fn pattern_node(p: &Pattern) -> Value {
+async fn pattern_node(stk: &mut Stk, p: &Pattern) -> Value {
     match p {
         Pattern::Wild => json!({"kind": "wild"}),
         Pattern::Var(name) => json!({"kind": "var", "name": name}),
@@ -1152,31 +1368,28 @@ fn pattern_node(p: &Pattern) -> Value {
         Pattern::Ctor(name, args) => {
             let mut m = obj("ctor");
             put(&mut m, "name", json!(name));
-            put_list(&mut m, "args", args.iter().map(pattern_value).collect());
+            put_list(&mut m, "args", each!(args, a => pattern_in(stk, a).await));
             Value::Object(m)
         }
-        Pattern::Tuple(items) => json!({
-            "kind": "tuple",
-            "items": items.iter().map(pattern_value).collect::<Vec<_>>(),
-        }),
+        Pattern::Tuple(items) => record!(
+            "kind": json!("tuple"),
+            "items": Value::Array(each!(items, p => pattern_in(stk, p).await)),
+        ),
         Pattern::Record(name, fields, rest) => {
             let mut m = obj("record");
             put(&mut m, "name", json!(name));
-            put_list(
-                &mut m,
-                "fields",
-                fields
-                    .iter()
-                    .map(|(field, pat)| json!({"name": field, "pat": pattern_value(pat)}))
-                    .collect(),
-            );
+            let fields = each!(fields, (field, pat) => record!(
+                "name": json!(field),
+                "pat": pattern_in(stk, pat).await,
+            ));
+            put_list(&mut m, "fields", fields);
             put_flag(&mut m, "rest", *rest);
             Value::Object(m)
         }
-        Pattern::Or(alts) => json!({
-            "kind": "or",
-            "alts": alts.iter().map(pattern_value).collect::<Vec<_>>(),
-        }),
+        Pattern::Or(alts) => record!(
+            "kind": json!("or"),
+            "alts": Value::Array(each!(alts, p => pattern_in(stk, p).await)),
+        ),
     }
 }
 

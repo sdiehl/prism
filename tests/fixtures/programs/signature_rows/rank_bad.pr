@@ -1,0 +1,3 @@
+fn higher(h : forall r. () -> Unit ! {| r}) : Unit = h()
+
+fn bad(g : () -> Unit ! {| e}) : Unit = higher(g)

@@ -1,3 +1,6 @@
+// These continuations borrow the current worker's heap stack and never migrate.
+#![allow(clippy::future_not_send)]
+
 //! Typed CBPV Core, the witness-carrying semantic spine.
 //!
 //! The frontend constructs this representation from checked declarations, runs
@@ -15,10 +18,12 @@ mod cse;
 #[cfg(feature = "test-hooks")]
 pub mod dead_let_probe;
 pub mod effect_lower;
+mod equality;
 mod exact_size;
 mod facts;
 mod fuse;
 mod inline;
+pub mod interchange;
 mod newtypes;
 mod ownership;
 mod rc;
@@ -60,9 +65,16 @@ pub use verify::{
 };
 pub use verify::{ConstructorSig, CoreViolation, OperationSig, TypedCorePhase, VerifyEnv};
 
+use prism_common::worklist::{self, Descend, Stack, Stk};
 use std::collections::BTreeSet;
-use std::fmt;
+use std::convert::Infallible;
+use std::future::Future;
+use std::ops::ControlFlow;
+use std::pin::pin;
+use std::task::{Context, Poll, Waker};
+use std::{fmt, mem};
 
+use crate::types::structure::at_native_depth;
 use crate::types::ty::{EffRow, Label};
 use crate::types::Type;
 use prism_common::sym::Sym;
@@ -71,7 +83,6 @@ use self::verify::{
     discard_comp_sig, discard_core_fn_sig, discard_core_instantiation, discard_core_type,
     discard_type,
 };
-pub(crate) use super::work::on_core_stack;
 use super::{builtins::Builtin, builtins::FloatOp};
 use super::{CheckedHandler, Comp, CoreFn, CoreOp, CorePat, HandleOp, IoOp, NegLane, Value};
 
@@ -80,7 +91,7 @@ use super::{CheckedHandler, Comp, CoreFn, CoreOp, CorePat, HandleOp, IoOp, NegLa
 /// Most values retain their checked source type. The other variants name
 /// representation-only values introduced after elaboration: suspended
 /// computations, local mutable cells, and linear reuse tokens.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Debug, Eq)]
 pub enum CoreType {
     /// A value whose type comes from the checked source language.
     Source(Type),
@@ -94,6 +105,221 @@ pub enum CoreType {
     ReuseToken(Box<Self>),
     /// A value in the phase-private effect-runtime ABI.
     Lowered(LoweredType),
+}
+
+impl PartialEq for CoreType {
+    fn eq(&self, other: &Self) -> bool {
+        let mut todo = Vec::new();
+        let mut pair = (self, other);
+        loop {
+            match pair {
+                (Self::Source(a), Self::Source(b)) if a == b => {}
+                (Self::Lowered(a), Self::Lowered(b)) if a == b => {}
+                (Self::Ref(a), Self::Ref(b)) | (Self::ReuseToken(a), Self::ReuseToken(b)) => {
+                    pair = (a, b);
+                    continue;
+                }
+                (Self::Thunk(a), Self::Thunk(b)) if a.effects == b.effects => {
+                    pair = (&a.result, &b.result);
+                    continue;
+                }
+                (Self::Function(a), Self::Function(b))
+                    if a.quantifiers == b.quantifiers
+                        && a.params.len() == b.params.len()
+                        && a.body.effects == b.body.effects =>
+                {
+                    todo.extend(a.params.iter().zip(&b.params));
+                    pair = (&a.body.result, &b.body.result);
+                    continue;
+                }
+                _ => return false,
+            }
+            let Some(next) = todo.pop() else { return true };
+            pair = next;
+        }
+    }
+}
+
+impl CoreType {
+    const fn take(&mut self) -> Self {
+        std::mem::replace(self, Self::Lowered(LoweredType::Word))
+    }
+
+    fn detach_children(&mut self, todo: &mut Vec<Self>) {
+        let child = match self {
+            Self::Source(_) | Self::Lowered(_) => return,
+            Self::Ref(inner) | Self::ReuseToken(inner) => &mut **inner,
+            Self::Thunk(sig) => &mut sig.result,
+            Self::Function(sig) => {
+                todo.append(&mut sig.params);
+                &mut sig.body.result
+            }
+        };
+        if !matches!(child, Self::Source(_) | Self::Lowered(_)) {
+            todo.push(child.take());
+        }
+    }
+}
+
+impl CoreType {
+    const fn is_leaf(&self) -> bool {
+        matches!(self, Self::Source(_) | Self::Lowered(_))
+    }
+
+    fn release_child(child: &mut Self) {
+        if !child.is_leaf() {
+            *child = Self::Lowered(LoweredType::Word);
+        }
+    }
+
+    /// Destroy the children in place, inside the caller's frame.
+    fn release(&mut self) {
+        match self {
+            Self::Source(_) | Self::Lowered(_) => {}
+            Self::Ref(inner) | Self::ReuseToken(inner) => Self::release_child(inner),
+            Self::Thunk(sig) => Self::release_child(&mut sig.result),
+            Self::Function(sig) => {
+                sig.params.clear();
+                Self::release_child(&mut sig.body.result);
+            }
+        }
+    }
+
+    fn release_on_heap(&mut self) {
+        let mut todo = Vec::new();
+        self.detach_children(&mut todo);
+        while let Some(mut child) = todo.pop() {
+            child.detach_children(&mut todo);
+        }
+    }
+}
+
+impl Drop for CoreType {
+    fn drop(&mut self) {
+        if !self.is_leaf() {
+            at_native_depth(self, Self::release, Self::release_on_heap);
+        }
+    }
+}
+
+/// Native frames one walk over a type may nest before the rest of it
+/// continues on a heap stack. Types are shallow in practice, so the common
+/// walk never reaches the heap.
+const NATIVE_DEPTH: u32 = 24;
+
+/// Where a walk whose depth follows a type is running: on the native stack
+/// with a budget of frames left, or on a heap stack.
+pub(crate) enum Depth<'a> {
+    Native(u32),
+    Heap(&'a mut Stk),
+}
+
+impl Depth<'_> {
+    pub(crate) const fn native() -> Self {
+        Self::Native(NATIVE_DEPTH)
+    }
+
+    /// Run `child` one level deeper. A native walk calls it in place while
+    /// frames remain and moves it to a heap stack when they run out, so the
+    /// steps and their order are the same on both.
+    #[allow(clippy::inline_always)] // One call per level of every walk; a call here is measurable.
+    #[inline(always)]
+    pub(crate) async fn descend<R>(&mut self, child: impl AsyncFnOnce(&mut Depth<'_>) -> R) -> R {
+        match self {
+            Self::Native(0) => Stack::new()
+                .enter(|stk| async move { child(&mut Depth::Heap(stk)).await })
+                .finish(),
+            Self::Native(frames) => run_native(child(&mut Depth::Native(*frames - 1))),
+            Self::Heap(stk) => {
+                stk.descend(|stk| async move { child(&mut Depth::Heap(stk)).await })
+                    .await
+            }
+        }
+    }
+}
+
+/// Finish a walk that started on the native stack. Such a walk never
+/// suspends: every level either completes in place or runs a heap stack to
+/// completion.
+#[allow(clippy::inline_always)] // One call per level of every walk; a call here is measurable.
+#[inline(always)]
+pub(crate) fn run_native<R>(walk: impl Future<Output = R>) -> R {
+    match pin!(walk).poll(&mut Context::from_waker(Waker::noop())) {
+        Poll::Ready(out) => out,
+        Poll::Pending => unreachable!("a native walk completes in place"),
+    }
+}
+
+/// One piece of a Core type, as [`CoreType::find_part`] meets it.
+pub(crate) enum CoreTypePart<'a> {
+    Source(&'a Type),
+    /// The effects of a computation, or the row of a lowered effect value.
+    Row(&'a EffRow),
+    /// A function signature opens: its parameters and body follow.
+    Bind,
+    /// The signature that bound these quantifiers is complete.
+    Unbind(&'a [CoreQuantifier]),
+}
+
+enum CoreTypeWalk<'a> {
+    Type(&'a CoreType),
+    Part(CoreTypePart<'a>),
+}
+
+impl CoreType {
+    /// Visit the source types, rows and quantifier scopes of this type in
+    /// written order: a computation's result before its effects, a function's
+    /// parameters before its body. The pending pieces wait on the heap, so
+    /// nesting costs no native stack. The first `Break` ends the walk.
+    pub(crate) fn find_part<'a, B>(
+        &'a self,
+        mut each: impl FnMut(CoreTypePart<'a>) -> ControlFlow<B>,
+    ) -> Option<B> {
+        let mut pending = Vec::new();
+        let mut next = Some(CoreTypeWalk::Type(self));
+        while let Some(walk) = next {
+            let part = match walk {
+                CoreTypeWalk::Part(part) => part,
+                CoreTypeWalk::Type(Self::Source(ty)) => CoreTypePart::Source(ty),
+                CoreTypeWalk::Type(Self::Thunk(sig)) => {
+                    pending.push(CoreTypeWalk::Part(CoreTypePart::Row(&sig.effects)));
+                    next = Some(CoreTypeWalk::Type(&sig.result));
+                    continue;
+                }
+                CoreTypeWalk::Type(Self::Function(sig)) => {
+                    pending.push(CoreTypeWalk::Part(CoreTypePart::Unbind(&sig.quantifiers)));
+                    pending.push(CoreTypeWalk::Part(CoreTypePart::Row(&sig.body.effects)));
+                    pending.push(CoreTypeWalk::Type(&sig.body.result));
+                    pending.extend(sig.params.iter().rev().map(CoreTypeWalk::Type));
+                    CoreTypePart::Bind
+                }
+                CoreTypeWalk::Type(Self::Ref(inner) | Self::ReuseToken(inner)) => {
+                    next = Some(CoreTypeWalk::Type(inner));
+                    continue;
+                }
+                CoreTypeWalk::Type(Self::Lowered(LoweredType::Word)) => {
+                    next = pending.pop();
+                    continue;
+                }
+                CoreTypeWalk::Type(Self::Lowered(
+                    LoweredType::Eff(row) | LoweredType::Queue(row) | LoweredType::QueueView(row),
+                )) => CoreTypePart::Row(row),
+            };
+            if let ControlFlow::Break(found) = each(part) {
+                return Some(found);
+            }
+            next = pending.pop();
+        }
+        None
+    }
+
+    /// [`Self::find_part`] for a walk that never stops early.
+    pub(crate) fn each_part<'a>(&'a self, mut each: impl FnMut(CoreTypePart<'a>)) {
+        let _: Option<Infallible> = self.find_part(|part| {
+            each(part);
+            ControlFlow::Continue(())
+        });
+    }
 }
 
 /// One closed representation in the phase-private effect-runtime ABI.
@@ -138,6 +364,13 @@ pub struct CompSig {
 }
 
 impl CompSig {
+    const fn take(&mut self) -> Self {
+        Self::new(
+            self.result.take(),
+            std::mem::replace(&mut self.effects, EffRow::Empty),
+        )
+    }
+
     /// The computation's result value type.
     #[must_use]
     pub const fn result(&self) -> &CoreType {
@@ -403,7 +636,7 @@ impl TypedPattern {
 /// construction does not check that a [`TypedValueKind`] matches its witness
 /// type. The pairing is checked after the fact by the typed-Core verifier,
 /// which the test gates run over every pass output.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Debug)]
 pub struct TypedValue {
     ty: CoreType,
     kind: TypedValueKind,
@@ -459,6 +692,98 @@ impl TypedValue {
     }
 }
 
+impl TypedValue {
+    const fn unit() -> Self {
+        Self::new(CoreType::Source(Type::Unit), TypedValueKind::Unit)
+    }
+
+    fn into_parts(mut self) -> (CoreType, TypedValueKind) {
+        (
+            mem::replace(&mut self.ty, CoreType::Source(Type::Unit)),
+            mem::replace(&mut self.kind, TypedValueKind::Unit),
+        )
+    }
+    const fn is_leaf(&self) -> bool {
+        matches!(
+            self.kind,
+            TypedValueKind::Unit
+                | TypedValueKind::Int(_)
+                | TypedValueKind::I64(_)
+                | TypedValueKind::U64(_)
+                | TypedValueKind::Bool(_)
+                | TypedValueKind::Float(_)
+                | TypedValueKind::Str(_)
+                | TypedValueKind::Var { .. }
+        )
+    }
+}
+
+impl TypedComp {
+    const fn unit() -> Self {
+        Self::new(
+            CompSig::new(CoreType::Source(Type::Unit), EffRow::Empty),
+            TypedCompKind::Return(TypedValue::unit()),
+        )
+    }
+    fn into_parts(mut self) -> (CompSig, TypedCompKind) {
+        (
+            mem::replace(
+                &mut self.sig,
+                CompSig::new(CoreType::Source(Type::Unit), EffRow::Empty),
+            ),
+            mem::replace(&mut self.kind, TypedCompKind::Return(TypedValue::unit())),
+        )
+    }
+}
+
+// Consume the same edges as erasure, without assembling any output. The
+// removed fields leave a unit leaf, so compiler-generated field drops stop.
+fn discard_term(root: EraseFrame) {
+    let mut leaves = Vec::new();
+    worklist::visit(root, |frame, work| match frame {
+        EraseFrame::Comp(comp) => erase_comp_frame(*comp, work),
+        EraseFrame::Value(value) => {
+            erase_value_frame(value, work, &mut leaves);
+            leaves.clear();
+        }
+        EraseFrame::FinishComp(_) | EraseFrame::FinishValue(_) => {}
+    });
+}
+
+impl TypedComp {
+    /// Move the term out, leaving a leaf for destruction.
+    const fn hollow(&mut self) -> Self {
+        mem::replace(self, Self::unit())
+    }
+}
+
+impl TypedValue {
+    /// Move the value out, leaving a leaf for destruction.
+    const fn hollow(&mut self) -> Self {
+        mem::replace(self, Self::unit())
+    }
+}
+
+impl Drop for TypedComp {
+    fn drop(&mut self) {
+        let leaf = matches!(&self.kind, TypedCompKind::Return(value) if value.is_leaf());
+        if !leaf && !worklist::drops_in_place() && !worklist::drops_rooted(self, Self::hollow) {
+            discard_term(EraseFrame::Comp(Box::new(self.hollow())));
+        }
+    }
+}
+
+impl Drop for TypedValue {
+    fn drop(&mut self) {
+        if !self.is_leaf()
+            && !worklist::drops_in_place()
+            && !worklist::drops_rooted(self, Self::hollow)
+        {
+            discard_term(EraseFrame::Value(self.hollow()));
+        }
+    }
+}
+
 fn discard_instantiations(instantiations: Vec<CoreInstantiation>) {
     for instantiation in instantiations {
         discard_core_instantiation(instantiation);
@@ -479,30 +804,48 @@ fn discard_forward(forward: TypedForward) {
     discard_label(effect);
 }
 
-fn erase_handle_op(arm: TypedHandleOp) -> HandleOp {
-    let TypedHandleOp {
-        name,
-        instantiation,
-        params,
-        resume,
-        body,
-    } = arm;
-    discard_instantiations(instantiation);
-    HandleOp {
-        name,
-        params: params.into_iter().map(TypedBinder::into_name).collect(),
-        resume: resume.into_name(),
-        body: body.erase(),
-    }
+struct ArmHeader {
+    name: Sym,
+    params: Vec<Sym>,
+    resume: Sym,
 }
 
-fn erase_handler(handler: TypedHandler) -> CheckedHandler {
-    let TypedHandler { arms, forwarded } = handler;
-    for forward in forwarded {
+fn split_handler(handler: TypedHandler) -> (Vec<ArmHeader>, Vec<TypedComp>) {
+    for forward in handler.forwarded {
         discard_forward(forward);
     }
-    CheckedHandler::new(arms.into_iter().map(erase_handle_op).collect())
-        .expect("typed handler uniqueness survives erasure")
+    handler
+        .arms
+        .into_iter()
+        .map(|arm| {
+            discard_instantiations(arm.instantiation);
+            (
+                ArmHeader {
+                    name: arm.name,
+                    params: arm.params.into_iter().map(TypedBinder::into_name).collect(),
+                    resume: arm.resume.into_name(),
+                },
+                arm.body,
+            )
+        })
+        .unzip()
+}
+
+fn finish_handler(
+    headers: Vec<ArmHeader>,
+    bodies: impl IntoIterator<Item = Comp>,
+) -> CheckedHandler {
+    let ops = headers
+        .into_iter()
+        .zip(bodies)
+        .map(|(header, body)| HandleOp {
+            name: header.name,
+            params: header.params,
+            resume: header.resume,
+            body,
+        })
+        .collect();
+    CheckedHandler::new(ops).expect("typed handler uniqueness survives erasure")
 }
 
 fn pop_value(results: &mut Vec<ErasedNode>) -> Value {
@@ -550,11 +893,7 @@ fn push_values(work: &mut Vec<EraseFrame>, values: Vec<TypedValue>) {
 }
 
 fn erase_node(root: EraseFrame) -> ErasedNode {
-    let mut work = vec![root];
-    let mut results = Vec::new();
-    while let Some(frame) = work.pop() {
-        erase_frame(frame, &mut work, &mut results);
-    }
+    let mut results = worklist::run(root, erase_frame);
     let result = results.pop().expect("erasure produces one raw node");
     debug_assert!(results.is_empty());
     result
@@ -571,7 +910,7 @@ fn erase_frame(frame: EraseFrame, work: &mut Vec<EraseFrame>, results: &mut Vec<
 }
 
 fn erase_value_frame(value: TypedValue, work: &mut Vec<EraseFrame>, results: &mut Vec<ErasedNode>) {
-    let TypedValue { ty, kind } = value;
+    let (ty, kind) = value.into_parts();
     discard_core_type(ty);
     match kind {
         TypedValueKind::Var {
@@ -900,7 +1239,8 @@ impl TypedHandler {
     }
 
     fn erase(self) -> CheckedHandler {
-        erase_handler(self)
+        let (headers, bodies) = split_handler(self);
+        finish_handler(headers, bodies.into_iter().map(TypedComp::erase))
     }
 }
 
@@ -910,7 +1250,7 @@ impl TypedHandler {
 /// construction does not check the result and effect witness against the node.
 /// The pairing is checked after the fact by the typed-Core verifier, which the
 /// test gates run over every pass output.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Debug)]
 pub struct TypedComp {
     sig: CompSig,
     kind: TypedCompKind,
@@ -1144,7 +1484,7 @@ enum CompFinish {
         return_var: Option<Sym>,
         has_return: bool,
         has_finally: bool,
-        ops: CheckedHandler,
+        ops: Vec<ArmHeader>,
     },
     Mask(Vec<Sym>),
     StrBuiltin(Builtin, usize),
@@ -1165,7 +1505,7 @@ enum ErasedNode {
 
 #[allow(clippy::too_many_lines)]
 fn erase_comp_frame(comp: TypedComp, work: &mut Vec<EraseFrame>) {
-    let TypedComp { sig, kind } = comp;
+    let (sig, kind) = comp.into_parts();
     discard_comp_sig(sig);
     match kind {
         TypedCompKind::Return(value) => {
@@ -1274,12 +1614,18 @@ fn erase_comp_frame(comp: TypedComp, work: &mut Vec<EraseFrame>) {
         } => {
             let has_return = return_body.is_some();
             let has_finally = finally_body.is_some();
+            let (ops, arms) = split_handler(ops);
             work.push(EraseFrame::FinishComp(CompFinish::Handle {
                 return_var: return_binder.map(TypedBinder::into_name),
                 has_return,
                 has_finally,
-                ops: ops.erase(),
+                ops,
             }));
+            work.extend(
+                arms.into_iter()
+                    .rev()
+                    .map(|arm| EraseFrame::Comp(Box::new(arm))),
+            );
             if let Some(finally_body) = finally_body {
                 work.push(EraseFrame::Comp(finally_body));
             }
@@ -1409,6 +1755,8 @@ fn finish_comp(finish: CompFinish, results: &mut Vec<ErasedNode>) {
             has_finally,
             ops,
         } => {
+            let bodies = pop_comps(results, ops.len());
+            let ops = finish_handler(ops, bodies);
             let finally_body = has_finally.then(|| Box::new(pop_comp(results)));
             let return_body = has_return.then(|| Box::new(pop_comp(results)));
             let body = Box::new(pop_comp(results));
@@ -1572,7 +1920,7 @@ pub enum ReuseLowered {}
 
 #[cfg(test)]
 mod tests {
-    use std::{collections::BTreeMap, mem, thread};
+    use std::collections::BTreeMap;
 
     use crate::core::hash::hash_program;
     use crate::core::Core;
@@ -1580,7 +1928,6 @@ mod tests {
     use super::*;
 
     const DEEP_ERASURE_DEPTH: usize = 20_000;
-    const ORDINARY_TEST_STACK: usize = 2 * 1024 * 1024;
 
     fn source(ty: Type) -> CoreType {
         CoreType::Source(ty)
@@ -1651,65 +1998,64 @@ mod tests {
     }
 
     #[test]
+    fn deep_core_types_copy_compare_and_drop_on_an_ordinary_stack() {
+        let ty = (0..DEEP_ERASURE_DEPTH).fold(source(Type::Int), |inner, level| {
+            if level % 2 == 0 {
+                CoreType::Ref(Box::new(inner))
+            } else {
+                CoreType::Thunk(Box::new(pure(inner)))
+            }
+        });
+        let copy = ty.clone();
+        assert_eq!(ty, copy);
+        drop(copy);
+    }
+
+    #[test]
     fn erasure_handles_deep_terms_values_and_witnesses_on_an_ordinary_stack() {
-        thread::Builder::new()
-            .name("deep-typed-erasure".into())
-            .stack_size(ORDINARY_TEST_STACK)
-            .spawn(|| {
-                let mut witness = Type::Int;
-                for _ in 0..DEEP_ERASURE_DEPTH {
-                    witness = Type::OrNull(Box::new(witness));
-                }
-                let mut value = TypedValue::new(CoreType::Source(witness), TypedValueKind::Int(0));
-                for _ in 0..DEEP_ERASURE_DEPTH {
-                    value = TypedValue::new(
-                        source(Type::Int),
-                        TypedValueKind::Reinterpret(Box::new(value)),
-                    );
-                }
-
-                let mut body =
-                    TypedComp::new(pure(source(Type::Int)), TypedCompKind::Return(value));
-                for _ in 0..DEEP_ERASURE_DEPTH {
-                    let first = TypedComp::new(
-                        pure(source(Type::Unit)),
-                        TypedCompKind::Return(TypedValue::new(
-                            source(Type::Unit),
-                            TypedValueKind::Unit,
-                        )),
-                    );
-                    body = TypedComp::new(
-                        pure(source(Type::Int)),
-                        TypedCompKind::Bind(
-                            Box::new(first),
-                            TypedBinder::new(Sym::new("_step"), source(Type::Unit)),
-                            Box::new(body),
-                        ),
-                    );
-                }
-
-                let function = TypedCoreFn::new(
-                    Sym::new("deep_erasure"),
-                    Vec::new(),
-                    body,
-                    CoreFnSig::new(Vec::new(), Vec::new(), pure(source(Type::Int))),
-                    0,
-                );
-                let erased = function.erase();
-                let mut cursor = &erased.body;
-                for _ in 0..DEEP_ERASURE_DEPTH {
-                    let Comp::Bind(first, binder, rest) = cursor else {
-                        panic!("erasure changed the deep bind spine");
-                    };
-                    assert!(matches!(first.as_ref(), Comp::Return(Value::Unit)));
-                    assert_eq!(binder.as_str(), "_step");
-                    cursor = rest;
-                }
-                assert!(matches!(cursor, Comp::Return(Value::Int(0))));
-                mem::forget(erased);
-            })
-            .expect("spawn deep typed erasure test")
-            .join()
-            .expect("deep typed erasure test panicked");
+        let mut witness = Type::Int;
+        for _ in 0..DEEP_ERASURE_DEPTH {
+            witness = Type::OrNull(Box::new(witness));
+        }
+        let mut value = TypedValue::new(CoreType::Source(witness), TypedValueKind::Int(0));
+        for _ in 0..DEEP_ERASURE_DEPTH {
+            value = TypedValue::new(
+                source(Type::Int),
+                TypedValueKind::Reinterpret(Box::new(value)),
+            );
+        }
+        let mut body = TypedComp::new(pure(source(Type::Int)), TypedCompKind::Return(value));
+        for _ in 0..DEEP_ERASURE_DEPTH {
+            let first = TypedComp::new(
+                pure(source(Type::Unit)),
+                TypedCompKind::Return(TypedValue::new(source(Type::Unit), TypedValueKind::Unit)),
+            );
+            body = TypedComp::new(
+                pure(source(Type::Int)),
+                TypedCompKind::Bind(
+                    Box::new(first),
+                    TypedBinder::new(Sym::new("_step"), source(Type::Unit)),
+                    Box::new(body),
+                ),
+            );
+        }
+        let function = TypedCoreFn::new(
+            Sym::new("deep_erasure"),
+            Vec::new(),
+            body,
+            CoreFnSig::new(Vec::new(), Vec::new(), pure(source(Type::Int))),
+            0,
+        );
+        let erased = function.erase();
+        let mut cursor = &erased.body;
+        for _ in 0..DEEP_ERASURE_DEPTH {
+            let Comp::Bind(first, binder, rest) = cursor else {
+                panic!("erasure changed the deep bind spine");
+            };
+            assert!(matches!(first.as_ref(), Comp::Return(Value::Unit)));
+            assert_eq!(binder.as_str(), "_step");
+            cursor = rest;
+        }
+        assert!(matches!(cursor, Comp::Return(Value::Int(0))));
     }
 }

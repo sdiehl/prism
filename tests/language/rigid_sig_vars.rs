@@ -108,7 +108,87 @@ fn recurse(g : () -> Unit ! {| e}, n : Int) : Unit =
 ",
     );
     assert!(
-        message.contains("IO") && !message.contains("E9996"),
+        message.contains("rigid row `e`")
+            && message.contains("recurse")
+            && !message.contains("E9996"),
         "{message}"
     );
+}
+
+#[test]
+fn signature_row_holes_preserve_sharing_and_round_trip() {
+    let src = include_str!("../fixtures/programs/signature_rows/holes.pr");
+    let formatted = prism::format(src).unwrap();
+    assert_eq!(
+        scheme_of(
+            include_str!("../fixtures/programs/signature_rows/latent.pr"),
+            "latent"
+        ),
+        "forall e0. (() -> Unit ! {IO, e0}) -> Unit ! {IO, e0}"
+    );
+    assert_eq!(prism::format(&formatted).unwrap(), formatted);
+    assert_eq!(
+        scheme_of(&formatted, "independent"),
+        "(() -> Unit, () -> Unit ! {IO}) -> Unit ! {IO}"
+    );
+    assert_eq!(
+        scheme_of(&formatted, "shared"),
+        "(() -> Unit, () -> Unit) -> Unit"
+    );
+}
+
+#[test]
+fn signature_rows_check_effect_boundaries() {
+    for src in [
+        include_str!("../fixtures/programs/signature_rows/handler.pr"),
+        include_str!("../fixtures/programs/signature_rows/instance.pr"),
+        include_str!("../cases/rowforall.pr"),
+    ] {
+        check(&prism::with_prelude(src)).unwrap();
+    }
+    for (src, name, reason) in [
+        (
+            include_str!("../fixtures/programs/signature_rows/extra.pr"),
+            "extra",
+            "IO",
+        ),
+        (
+            include_str!("../fixtures/programs/signature_rows/forward_bad.pr"),
+            "wrong",
+            "signature",
+        ),
+        (
+            include_str!("../fixtures/programs/signature_rows/distinct.pr"),
+            "both",
+            "rigid row",
+        ),
+        (
+            include_str!("../fixtures/programs/signature_rows/narrow.pr"),
+            "narrow",
+            "rigid row",
+        ),
+        (
+            include_str!("../fixtures/programs/signature_rows/rank_bad.pr"),
+            "bad",
+            "rigid row",
+        ),
+        (
+            include_str!("../fixtures/programs/signature_rows/instance_bad.pr"),
+            "actInt",
+            "IO",
+        ),
+        (
+            include_str!("../fixtures/programs/signature_rows/mask_bad.pr"),
+            "forward",
+            "Tick",
+        ),
+        (
+            include_str!("../fixtures/programs/signature_rows/handler_bad.pr"),
+            "consume",
+            "IO",
+        ),
+    ] {
+        let msg = rejection(src);
+        assert!(msg.contains(name) && msg.contains(reason), "{msg}");
+    }
 }

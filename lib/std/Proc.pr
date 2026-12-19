@@ -244,7 +244,7 @@ pub fn text(b : Buf) : Option(String) =
 -- ```prism,no_run
 -- run_proc(\() -> exec("true", []).status)
 -- ```
-pub fn run_proc(action : () -> a ! {Proc | e}) : a =
+pub fn run_proc(action : () -> a ! {Proc, IO | e}) : a =
   handle action() with
     collect(c) resume k =>
       if proc_well_formed(c) then

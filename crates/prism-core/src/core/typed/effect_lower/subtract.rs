@@ -11,6 +11,7 @@
 
 use crate::types::ty::EffRow;
 use prism_common::sym::Sym;
+use prism_common::worklist::{Descend, Stack, Stk};
 
 use super::super::specialize_support::Rewrite;
 use super::super::{CompSig, CoreFnSig, CoreInstantiation, CoreType, LoweredType, TypedCoreFn};
@@ -44,34 +45,84 @@ pub(crate) struct SubtractEffect {
 }
 
 impl SubtractEffect {
-    pub(crate) fn sig(&mut self, sig: &CompSig) -> CompSig {
+    pub(crate) fn sig(&self, sig: &CompSig) -> CompSig {
+        let label = self.label;
+        let result = sig.result();
         CompSig::new(
-            self.ty(sig.result()),
-            subtract_row(sig.effects(), self.label),
+            flat_type(result, label).unwrap_or_else(|| {
+                Stack::new()
+                    .enter(|stk| type_step(stk, result, label))
+                    .finish()
+            }),
+            subtract_row(sig.effects(), label),
         )
     }
 
-    pub(crate) fn ty(&mut self, ty: &CoreType) -> CoreType {
-        match ty {
-            CoreType::Thunk(sig) => CoreType::Thunk(Box::new(self.sig(sig))),
-            CoreType::Function(signature) => CoreType::Function(Box::new(CoreFnSig::new(
-                signature.quantifiers().to_vec(),
-                signature.params().iter().map(|p| self.ty(p)).collect(),
-                self.sig(signature.body()),
-            ))),
-            CoreType::Ref(inner) => CoreType::Ref(Box::new(self.ty(inner))),
-            CoreType::ReuseToken(inner) => CoreType::ReuseToken(Box::new(self.ty(inner))),
-            CoreType::Source(_) | CoreType::Lowered(LoweredType::Word) => ty.clone(),
-            CoreType::Lowered(kind) => CoreType::Lowered(match kind {
-                LoweredType::Eff(row) => LoweredType::Eff(subtract_row(row, self.label)),
-                LoweredType::Queue(row) => LoweredType::Queue(subtract_row(row, self.label)),
-                LoweredType::QueueView(row) => {
-                    LoweredType::QueueView(subtract_row(row, self.label))
-                }
-                LoweredType::Word => unreachable!("word handled above"),
-            }),
+    pub(crate) fn ty(&self, ty: &CoreType) -> CoreType {
+        let label = self.label;
+        flat_type(ty, label)
+            .unwrap_or_else(|| Stack::new().enter(|stk| type_step(stk, ty, label)).finish())
+    }
+
+    fn fun(&self, sig: &CoreFnSig) -> CoreFnSig {
+        let label = self.label;
+        Stack::new().enter(|stk| fun_step(stk, sig, label)).finish()
+    }
+}
+
+/// A type with no component types, discharged in place.
+fn flat_type(ty: &CoreType, label: Sym) -> Option<CoreType> {
+    match ty {
+        CoreType::Source(_) | CoreType::Lowered(LoweredType::Word) => Some(ty.clone()),
+        CoreType::Lowered(kind) => Some(CoreType::Lowered(match kind {
+            LoweredType::Eff(row) => LoweredType::Eff(subtract_row(row, label)),
+            LoweredType::Queue(row) => LoweredType::Queue(subtract_row(row, label)),
+            LoweredType::QueueView(row) => LoweredType::QueueView(subtract_row(row, label)),
+            LoweredType::Word => unreachable!("word handled above"),
+        })),
+        CoreType::Thunk(_) | CoreType::Function(_) | CoreType::Ref(_) | CoreType::ReuseToken(_) => {
+            None
         }
     }
+}
+
+async fn sig_step(stk: &mut Stk, sig: &CompSig, label: Sym) -> CompSig {
+    CompSig::new(
+        type_step(stk, sig.result(), label).await,
+        subtract_row(sig.effects(), label),
+    )
+}
+
+async fn fun_step(stk: &mut Stk, sig: &CoreFnSig, label: Sym) -> CoreFnSig {
+    let mut params = Vec::with_capacity(sig.params().len());
+    for param in sig.params() {
+        params.push(type_step(stk, param, label).await);
+    }
+    CoreFnSig::new(
+        sig.quantifiers().to_vec(),
+        params,
+        sig_step(stk, sig.body(), label).await,
+    )
+}
+
+async fn type_step(stk: &mut Stk, ty: &CoreType, label: Sym) -> CoreType {
+    if let Some(flat) = flat_type(ty, label) {
+        return flat;
+    }
+    stk.descend(|stk| async move {
+        match ty {
+            CoreType::Thunk(sig) => CoreType::Thunk(Box::new(sig_step(stk, sig, label).await)),
+            CoreType::Function(sig) => {
+                CoreType::Function(Box::new(fun_step(stk, sig, label).await))
+            }
+            CoreType::Ref(inner) => CoreType::Ref(Box::new(type_step(stk, inner, label).await)),
+            CoreType::ReuseToken(inner) => {
+                CoreType::ReuseToken(Box::new(type_step(stk, inner, label).await))
+            }
+            CoreType::Source(_) | CoreType::Lowered(_) => ty.clone(),
+        }
+    })
+    .await
 }
 
 impl Rewrite for SubtractEffect {
@@ -82,11 +133,7 @@ impl Rewrite for SubtractEffect {
     }
 
     fn fn_sig(&mut self, sig: &CoreFnSig, (): &()) -> CoreFnSig {
-        CoreFnSig::new(
-            sig.quantifiers().to_vec(),
-            sig.params().iter().map(|param| self.ty(param)).collect(),
-            self.sig(sig.body()),
-        )
+        self.fun(sig)
     }
 
     fn comp_sig(&mut self, sig: &CompSig, (): &()) -> CompSig {

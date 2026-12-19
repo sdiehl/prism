@@ -18,7 +18,7 @@ pub effect Fresh
 -- ```output
 -- [tmp0, tmp1]
 -- ```
-pub fn run_fresh(action : () -> a ! {Fresh | e}) : a = run_fresh_from(0, action)
+pub fn run_fresh(action : () -> a ! {Fresh | _}) : a = run_fresh_from(0, action)
 
 -- | Run `action` with the counter starting at `start`.
 --
@@ -28,7 +28,7 @@ pub fn run_fresh(action : () -> a ! {Fresh | e}) : a = run_fresh_from(0, action)
 -- ```output
 -- [10, 11]
 -- ```
-pub fn run_fresh_from(start : Int, action : () -> a ! {Fresh | e}) : a =
+pub fn run_fresh_from(start : Int, action : () -> a ! {Fresh | _}) : a =
   var n := start
   handle action() with
     fresh() resume k =>

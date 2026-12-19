@@ -10,6 +10,7 @@
 use super::super::super::checks::kind_name;
 use super::super::super::subtract::subtract_row;
 use crate::core::TypedHandleOp;
+use prism_common::worklist::{self, Descend, Stack, Stk};
 
 use super::super::super::super::specialize_support::free_comp_vars;
 use super::super::super::{union_effects, union_rows};
@@ -17,10 +18,10 @@ use super::super::resume::strip_resume;
 use super::super::{evidence_binders, value_abort, value_clause_type, value_scheme, Abort};
 use super::{
     associate_binds, binder_var, evidence_depth, flow, generic_quantifiers, instantiate_fn,
-    label_args, mem, names, on_core_stack, passes_return, producer_ops, produces, residual_row,
-    source_type, unit_source, unit_value, BTreeMap, BTreeSet, CompSig, CoreFnSig,
-    CoreInstantiation, CoreQuantifier, CoreType, EffRow, Evidence, Loc, Sig, StepAt, Sym, Threader,
-    Type, TypedBinder, TypedComp, TypedCompKind, TypedPattern, TypedValue, TypedValueKind,
+    label_args, mem, names, passes_return, producer_ops, produces, residual_row, source_type,
+    unit_source, unit_value, BTreeMap, BTreeSet, CompSig, CoreFnSig, CoreInstantiation,
+    CoreQuantifier, CoreType, EffRow, Evidence, Loc, Sig, StepAt, Sym, Threader, Type, TypedBinder,
+    TypedComp, TypedCompKind, TypedPattern, TypedValue, TypedValueKind,
 };
 
 /// An abort's payload: its parameters tupled, one alone, or unit.
@@ -58,15 +59,25 @@ impl Threader<'_> {
         loc: &Loc,
         early: bool,
     ) -> Option<TypedComp> {
-        // A bind spine is threaded a node at a time, so the recursion is as deep
-        // as the program's longest sequence; grow stack segments inside it, the
-        // same discipline the shared descent keeps.
-        let out = on_core_stack(|| self.thread_val_on_core_stack(c, evs, loc, early));
+        Stack::new()
+            .enter(|stk| self.thread_val_step(stk, c, evs, loc, early))
+            .finish()
+    }
+    pub(super) async fn thread_val_step(
+        &mut self,
+        stk: &mut Stk,
+        c: &TypedComp,
+        evs: &BTreeMap<Sym, Sym>,
+        loc: &Loc,
+        early: bool,
+    ) -> Option<TypedComp> {
+        let out = self.thread_val_inner_step(stk, c, evs, loc, early).await;
         self.dropped(c, out)
     }
 
-    fn thread_val_on_core_stack(
+    async fn thread_val_inner_step(
         &mut self,
+        stk: &mut Stk,
         c: &TypedComp,
         evs: &BTreeMap<Sym, Sym>,
         loc: &Loc,
@@ -78,19 +89,23 @@ impl Threader<'_> {
             // operations surface as flat producing binds.
             TypedCompKind::Bind(m, ..) if matches!(m.kind(), TypedCompKind::Bind(..)) => {
                 let flat = associate_binds(c);
-                self.thread_val(&flat, evs, loc, early)?
+                stk.descend(|stk| self.thread_val_step(stk, &flat, evs, loc, early))
+                    .await?
             }
             // A bind whose head performs an operation. A head that can abort
             // answers with a step, unwrapped here: its value continues, its
             // payload is this scope's answer.
             TypedCompKind::Bind(m, x, n)
-                if produces(m, loc, &ops, self.latent, self.flow) || self.can_abort(m, loc) =>
+                if produces(m, loc, &ops, self.latent, self.flow)
+                    || self.can_abort_step(stk, m, loc).await =>
             {
-                let head_early = self.can_abort(m, loc);
+                let head_early = self.can_abort_step(stk, m, loc).await;
                 if head_early && !early {
                     return self.bail("an aborting head in a scope that does not step");
                 }
-                let tm = self.thread_val(m, evs, loc, head_early)?;
+                let tm = stk
+                    .descend(|stk| self.thread_val_step(stk, m, evs, loc, head_early))
+                    .await?;
                 // A head answering a transformer defers its abort to the
                 // application that runs it: the step is the applied body's,
                 // so the binder follows the retyped thunk and the tail steps
@@ -108,7 +123,9 @@ impl Threader<'_> {
                     self.rebound(x, &tm)
                 };
                 let loc2 = flow::bind_loc(m, x, loc, self.latent, self.flow);
-                let tn = self.thread_val(n, evs, &loc2, early)?;
+                let tn = stk
+                    .descend(|stk| self.thread_val_step(stk, n, evs, &loc2, early))
+                    .await?;
                 if head_early {
                     let step = StepAt::new(source_type(x.ty()).ok()?, self.done()?);
                     if tm.sig().result() != &step.ty() {
@@ -149,10 +166,11 @@ impl Threader<'_> {
                     ));
                 };
                 let ev = self.value_evidence(evs, *operation)?;
-                let mut a: Vec<TypedValue> = args
-                    .iter()
-                    .map(|arg| self.rewrite_value(arg, loc, evs))
-                    .collect::<Option<_>>()?;
+                let mut a: Vec<TypedValue> = worklist::collect_some(args.iter(), async |arg| {
+                    stk.descend(|stk| self.rewrite_value_step(stk, arg, loc, evs))
+                        .await
+                })
+                .await?;
                 if a.is_empty() {
                     a.push(unit_value());
                 }
@@ -160,7 +178,9 @@ impl Threader<'_> {
                 self.lift(app, early, aborts)?
             }
             TypedCompKind::Return(v) => {
-                let v2 = self.rewrite_value(v, loc, evs)?;
+                let v2 = stk
+                    .descend(|stk| self.rewrite_value_step(stk, v, loc, evs))
+                    .await?;
                 if early {
                     let step = StepAt::new(source_type(v2.ty()).ok()?, self.done()?);
                     Self::returning(step.smore(v2), step.ty())
@@ -170,8 +190,12 @@ impl Threader<'_> {
                 }
             }
             TypedCompKind::If(v, t, e) => {
-                let t2 = self.thread_val(t, evs, loc, early)?;
-                let e2 = self.thread_val(e, evs, loc, early)?;
+                let t2 = stk
+                    .descend(|stk| self.thread_val_step(stk, t, evs, loc, early))
+                    .await?;
+                let e2 = stk
+                    .descend(|stk| self.thread_val_step(stk, e, evs, loc, early))
+                    .await?;
                 let sig = CompSig::new(
                     t2.sig().result().clone(),
                     union_effects(t2.sig().effects(), e2.sig().effects()),
@@ -183,9 +207,11 @@ impl Threader<'_> {
             }
             // A pure head passes through; its binder follows the head it binds.
             TypedCompKind::Bind(m, x, n) => {
-                let m2 = self.rewrite_head(m, x, n, loc, evs)?;
+                let m2 = self.rewrite_head_step(stk, m, x, n, loc, evs).await?;
                 let (x2, loc2) = self.rewritten_binding(m, x, &m2, loc);
-                let n2 = self.thread_val(n, evs, &loc2, early)?;
+                let n2 = stk
+                    .descend(|stk| self.thread_val_step(stk, n, evs, &loc2, early))
+                    .await?;
                 Self::bind(m2, x2, n2)
             }
             // A tail call to a producer: append this site's evidence in the
@@ -204,17 +230,24 @@ impl Threader<'_> {
                     ));
                 };
                 let (inst, applied) = self.value_application(*callee, instantiation)?;
-                let mut a = self.call_args(args, Some(&applied), Some(*callee), loc, evs)?;
+                let mut a = self
+                    .call_args_step(stk, args, Some(&applied), Some(*callee), loc, evs)
+                    .await?;
                 let callee_sig = self.latent.get(callee).cloned();
                 a.extend(self.evidence_args(evs, &callee_ops, callee_sig.as_ref(), None)?);
                 let call = Self::call(applied.body().clone(), *callee, inst, a);
                 self.lift(call, early, aborts)?
             }
             TypedCompKind::Case(v, arms) => {
-                let arms: Vec<_> = arms
-                    .iter()
-                    .map(|(p, b)| self.arm(p, |this| this.thread_val(b, evs, loc, early)))
-                    .collect::<Option<_>>()?;
+                let mut threaded = Vec::with_capacity(arms.len());
+                for (p, b) in arms {
+                    let arm = async |this: &mut Self| {
+                        stk.descend(|stk| this.thread_val_step(stk, b, evs, loc, early))
+                            .await
+                    };
+                    threaded.push(self.arm(p, arm).await?);
+                }
+                let arms = threaded;
                 let result = arms.first().map(|(_, b)| b.sig().result().clone())?;
                 let effects = arms.iter().fold(EffRow::Empty, |acc, (_, b)| {
                     union_effects(&acc, b.sig().effects())
@@ -235,7 +268,7 @@ impl Threader<'_> {
                     return None;
                 };
                 let v2 = self.retyped.rebuild_through(v);
-                let CoreType::Thunk(thunk) = v2.ty().clone() else {
+                let CoreType::Thunk(thunk) = v2.ty() else {
                     return None;
                 };
                 let CoreType::Function(fun) = thunk.result() else {
@@ -254,7 +287,9 @@ impl Threader<'_> {
                 };
                 let inst = self.producer_instantiation(fun, instantiation)?;
                 let applied = instantiate_fn(fun, &inst).ok()?;
-                let mut a = self.call_args(args, Some(&applied), None, loc, evs)?;
+                let mut a = self
+                    .call_args_step(stk, args, Some(&applied), None, loc, evs)
+                    .await?;
                 a.extend(self.evidence_args(evs, &carried, Some(&flowed), None)?);
                 let force = TypedComp::new(thunk.as_ref().clone(), TypedCompKind::Force(v2));
                 let app = TypedComp::new(
@@ -269,17 +304,23 @@ impl Threader<'_> {
             }
             // A handle whose clauses do not answer this scope's abort hands the
             // payload onward, so its answer already steps and nothing lifts it.
-            TypedCompKind::Handle { .. } if self.passes_abort(c, loc) => {
-                self.rewrite(c, loc, evs)?
+            TypedCompKind::Handle { .. }
+                if stk.descend(|stk| self.passes_abort_step(stk, c, loc)).await =>
+            {
+                stk.descend(|stk| self.rewrite_step(stk, c, loc, evs))
+                    .await?
             }
             // A tail that performs nothing fused yields its own value.
             _ if !produces(c, loc, &ops, self.latent, self.flow) => {
-                let c2 = self.rewrite(c, loc, evs)?;
+                let c2 = stk
+                    .descend(|stk| self.rewrite_step(stk, c, loc, evs))
+                    .await?;
                 self.lift(c2, early, false)?
             }
             TypedCompKind::Mask(masked, body) => {
                 let under = self.masked_evidence(evs, masked)?;
-                self.thread_val(body, &under, loc, early)?
+                stk.descend(|stk| self.thread_val_step(stk, body, &under, loc, early))
+                    .await?
             }
             // A handle inside a value-threaded scope is not fused yet.
             _ => return self.bail(format!("a {} in a value scope", kind_name(c.kind()))),
@@ -290,8 +331,9 @@ impl Threader<'_> {
     /// clause becomes a bound evidence thunk, the body is threaded under this
     /// handle's abort, and the answer runs the return clause on the body's
     /// value or the abort arm on the payload.
-    pub(super) fn lower_direct(
+    pub(super) async fn lower_direct_step(
         &mut self,
+        stk: &mut Stk,
         c: &TypedComp,
         evs: &BTreeMap<Sym, Sym>,
         loc: &Loc,
@@ -303,14 +345,15 @@ impl Threader<'_> {
         // scope's same-named evidence for exactly the extent they are bound
         // around; past the handle, the scope's evidence is in force again.
         let saved_evidence = self.evidence_types.clone();
-        let out = self.lower_direct_in(c, evs, loc, abort);
+        let out = self.lower_direct_in_step(stk, c, evs, loc, abort).await;
         self.evidence_types = saved_evidence;
         self.row = saved_row;
         out
     }
 
-    fn lower_direct_in(
+    async fn lower_direct_in_step(
         &mut self,
+        stk: &mut Stk,
         c: &TypedComp,
         evs: &BTreeMap<Sym, Sym>,
         loc: &Loc,
@@ -338,16 +381,18 @@ impl Threader<'_> {
         // handler's clause leaving through that abort steps the operation
         // everywhere, but a clause here that stays answers the step itself.
         let resumed: Vec<Sym> = if abort_arm.is_none() {
-            clauses
-                .arms()
-                .iter()
-                .filter(|arm| {
-                    self.plan.aborts.contains(&arm.name())
-                        || self.plan.taint.contains_key(&arm.name())
-                })
-                .filter(|arm| !self.clause_leaves(arm, loc))
-                .map(TypedHandleOp::name)
-                .collect()
+            let mut resumed = Vec::new();
+            for arm in clauses.arms() {
+                if (self.plan.aborts.contains(&arm.name())
+                    || self.plan.taint.contains_key(&arm.name()))
+                    && !stk
+                        .descend(|stk| self.clause_leaves_step(stk, arm, loc))
+                        .await
+                {
+                    resumed.push(arm.name());
+                }
+            }
+            resumed
         } else {
             Vec::new()
         };
@@ -392,9 +437,11 @@ impl Threader<'_> {
             let lam = if Some(clause.name()) == abort {
                 self.abort_clause(clause, done.as_ref()?)
             } else if Some(clause.name()) == resumed {
-                self.direct_clause(clause, &outer, loc, done.as_ref())
+                self.direct_clause_step(stk, clause, &outer, loc, done.as_ref())
+                    .await
             } else {
-                self.direct_clause(clause, &outer, loc, None)
+                self.direct_clause_step(stk, clause, &outer, loc, None)
+                    .await
             };
             let lam = lam?;
             bound.push(self.clause_evidence(*under.get(&clause.name())?, lam));
@@ -428,7 +475,9 @@ impl Threader<'_> {
             abort_arm.is_none() && (resumed.is_none() || inherited.is_some()) && live.is_some();
         let early = live.is_some();
         let saved_abort = mem::replace(&mut self.abort, live);
-        let threaded = self.thread_val(body, &under, loc, early);
+        let threaded = stk
+            .descend(|stk| self.thread_val_step(stk, body, &under, loc, early))
+            .await;
         self.abort = saved_abort;
         let threaded = threaded?;
 
@@ -440,12 +489,16 @@ impl Threader<'_> {
         );
         let rb = match return_body {
             Some(b) if produces(b, loc, &outer_ops, self.latent, self.flow) => {
-                if !passes && self.can_abort(b, loc) {
+                if !passes && self.can_abort_step(stk, b, loc).await {
                     return self.bail("a return clause escaping a local abort");
                 }
-                self.thread_val(b, &outer, loc, passes)?
+                stk.descend(|stk| self.thread_val_step(stk, b, &outer, loc, passes))
+                    .await?
             }
-            Some(b) => self.rewrite(b, loc, &outer)?,
+            Some(b) => {
+                stk.descend(|stk| self.rewrite_step(stk, b, loc, &outer))
+                    .await?
+            }
             None => Self::returning(binder_var(&rv), rv.ty().clone()),
         };
         // The cleanup runs outside the handle like the return clause, once on
@@ -453,12 +506,18 @@ impl Threader<'_> {
         // and on the abandoned one before the payload is answered or handed on.
         let cleanup = match finally_body {
             Some(f) if produces(f, loc, &outer_ops, self.latent, self.flow) => {
-                if self.can_abort(f, loc) {
+                if self.can_abort_step(stk, f, loc).await {
                     return self.bail("a cleanup that can abandon a pending answer");
                 }
-                Some(self.thread_val(f, &outer, loc, false)?)
+                Some(
+                    stk.descend(|stk| self.thread_val_step(stk, f, &outer, loc, false))
+                        .await?,
+                )
             }
-            Some(f) => Some(self.rewrite(f, loc, &outer)?),
+            Some(f) => Some(
+                stk.descend(|stk| self.rewrite_step(stk, f, loc, &outer))
+                    .await?,
+            ),
             None => None,
         };
         let rb = self.closing(rb, cleanup.as_ref());
@@ -494,7 +553,9 @@ impl Threader<'_> {
                         "an abort arm that performs an operation the enclosing scope threads",
                     );
                 }
-                let on_done = self.rewrite(arm.body(), loc, &outer)?;
+                let on_done = stk
+                    .descend(|stk| self.rewrite_step(stk, arm.body(), loc, &outer))
+                    .await?;
                 let step = StepAt::of(threaded.sig().result())?;
                 let fin = TypedBinder::new(self.mint("fin"), step.ty());
                 let (pattern, on_done) = self.payload_arm(&step, arm.params(), on_done);
@@ -523,8 +584,9 @@ impl Threader<'_> {
     /// operation for the extent of the handled body, exactly as the state
     /// channel does, except that a value clause takes only the operation's
     /// arguments: there is no accumulator to thread beside them.
-    pub(super) fn value_forward(
+    pub(super) async fn value_forward_step(
         &mut self,
+        stk: &mut Stk,
         c: &TypedComp,
         evs: &BTreeMap<Sym, Sym>,
         loc: &Loc,
@@ -567,15 +629,19 @@ impl Threader<'_> {
         // the operation, so it threads under the unshadowed map. A clause
         // that leaves through the abort live here answers with its step, as
         // any stepped clause of the operation does.
-        let aborts = self.can_abort(&stripped, loc);
-        let ev_body = self.thread_val(&stripped, evs, loc, aborts)?;
+        let aborts = self.can_abort_step(stk, &stripped, loc).await;
+        let ev_body = stk
+            .descend(|stk| self.thread_val_step(stk, &stripped, evs, loc, aborts))
+            .await?;
         let params = self.clause_binders(clause.params());
         let lam = Self::lam(params, ev_body);
         let (inner, evs2) = self.forwarding_evidence(evs, clause.name(), lam);
         // An abort this handle does not name stays live in the body, whose
         // answer already steps; the identity return passes that step on.
-        let early = self.passes_abort(c, loc);
-        let threaded = self.thread_val(body, &evs2, loc, early)?;
+        let early = stk.descend(|stk| self.passes_abort_step(stk, c, loc)).await;
+        let threaded = stk
+            .descend(|stk| self.thread_val_step(stk, body, &evs2, loc, early))
+            .await?;
         Some(inner.bind(threaded))
     }
 
@@ -583,8 +649,9 @@ impl Threader<'_> {
     /// resume stripped, threaded through the enclosing scope's evidence when it
     /// performs a fused operation there. A clause is a bare function, so it
     /// cannot answer the enclosing scope's abort.
-    pub(super) fn direct_clause(
+    pub(super) async fn direct_clause_step(
         &mut self,
+        stk: &mut Stk,
         clause: &TypedHandleOp,
         outer: &BTreeMap<Sym, Sym>,
         loc: &Loc,
@@ -609,11 +676,13 @@ impl Threader<'_> {
         // A clause that leaves through a further-out abort answers with that
         // scope's step, so it threads early and every perform site of the
         // operation guards, exactly as a perform site of the abort does.
-        let aborts = self.can_abort(&stripped, loc);
+        let aborts = self.can_abort_step(stk, &stripped, loc).await;
         let body = if produces(&stripped, loc, &outer_ops, self.latent, self.flow) || aborts {
-            self.thread_val(&stripped, outer, loc, aborts)?
+            stk.descend(|stk| self.thread_val_step(stk, &stripped, outer, loc, aborts))
+                .await?
         } else {
-            self.rewrite(&stripped, loc, outer)?
+            stk.descend(|stk| self.rewrite_step(stk, &stripped, loc, outer))
+                .await?
         };
         // An operation stepped by another handler's abort is stepped here too:
         // the answer this clause resumes with is the step's `SMore`.
@@ -734,11 +803,11 @@ impl Threader<'_> {
 
     /// Whether running `c` can perform the abort live in this scope, either by
     /// performing it or by handing it through a handle that does not answer it.
-    fn can_abort(&self, c: &TypedComp, loc: &Loc) -> bool {
+    async fn can_abort_step(&self, stk: &mut Stk, c: &TypedComp, loc: &Loc) -> bool {
         self.abort.as_ref().is_some_and(|(op, _)| {
             let raising = self.escaping_row(c, self.plan.raising(*op));
             produces(c, loc, &raising, self.latent, self.flow)
-        }) || self.passes_abort(c, loc)
+        }) || stk.descend(|stk| self.passes_abort_step(stk, c, loc)).await
     }
 
     /// The operations among `ops` that can leave `c`: a computation performs
@@ -765,7 +834,7 @@ impl Threader<'_> {
     /// handle stops an operation only by naming it in a clause that does not
     /// itself leave through the abort; a clause that does answers by aborting,
     /// so the abort escapes the handle and its answer is a step.
-    pub(super) fn passes_abort(&self, c: &TypedComp, loc: &Loc) -> bool {
+    pub(super) async fn passes_abort_step(&self, stk: &mut Stk, c: &TypedComp, loc: &Loc) -> bool {
         let TypedCompKind::Handle {
             body,
             return_body,
@@ -775,28 +844,29 @@ impl Threader<'_> {
         else {
             return false;
         };
-        self.abort.as_ref().is_some_and(|(abort, _)| {
-            if return_body.as_ref().is_some_and(|ret| {
-                let ops = self.escaping_row(ret, self.plan.raising(*abort));
-                produces(ret, loc, &ops, self.latent, self.flow)
-            }) {
-                return true;
+        let Some((abort, _)) = self.abort.as_ref() else {
+            return false;
+        };
+        if return_body.as_ref().is_some_and(|ret| {
+            let ops = self.escaping_row(ret, self.plan.raising(*abort));
+            produces(ret, loc, &ops, self.latent, self.flow)
+        }) {
+            return true;
+        }
+        let mut escaping = BTreeSet::new();
+        for op in self.plan.raising(*abort) {
+            if let Some(arm) = clauses.arms().iter().find(|arm| arm.name() == op) {
+                if !stk
+                    .descend(|stk| self.clause_leaves_step(stk, arm, loc))
+                    .await
+                {
+                    continue;
+                }
             }
-            let escaping: BTreeSet<Sym> = self
-                .plan
-                .raising(*abort)
-                .into_iter()
-                .filter(|op| {
-                    clauses
-                        .arms()
-                        .iter()
-                        .find(|arm| arm.name() == *op)
-                        .is_none_or(|arm| self.clause_leaves(arm, loc))
-                })
-                .collect();
-            let escaping = self.escaping_row(body, escaping);
-            !escaping.is_empty() && produces(body, loc, &escaping, self.latent, self.flow)
-        })
+            escaping.insert(op);
+        }
+        let escaping = self.escaping_row(body, escaping);
+        !escaping.is_empty() && produces(body, loc, &escaping, self.latent, self.flow)
     }
 
     /// Whether a clause's body leaves through the abort live here. Its resume
@@ -804,13 +874,20 @@ impl Threader<'_> {
     /// it leaves exactly where a head of that scope would; a body that never
     /// resumes is that computation already, and one that cannot be stripped
     /// is not read at all and is taken to leave.
-    pub(super) fn clause_leaves(&self, clause: &TypedHandleOp, loc: &Loc) -> bool {
+    pub(super) async fn clause_leaves_step(
+        &self,
+        stk: &mut Stk,
+        clause: &TypedHandleOp,
+        loc: &Loc,
+    ) -> bool {
         let resume = clause.resume().name();
         if !free_comp_vars(clause.body()).contains(&resume) {
-            return self.can_abort(clause.body(), loc);
+            return self.can_abort_step(stk, clause.body(), loc).await;
         }
-        strip_resume(clause.body(), &BTreeSet::from([resume]), self.drift)
-            .is_none_or(|stripped| self.can_abort(&stripped, loc))
+        match strip_resume(clause.body(), &BTreeSet::from([resume]), self.drift) {
+            Some(stripped) => self.can_abort_step(stk, &stripped, loc).await,
+            None => true,
+        }
     }
 
     /// Whether a head over `ops` aborts with this scope's abort (`Some(true)`),

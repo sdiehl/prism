@@ -171,11 +171,10 @@ impl<'a> Probe<'a> {
         }
         impl Rewrite for Apply<'_> {
             type Ctx = ();
-            fn comp(&mut self, c: &TypedComp, (): &()) -> TypedComp {
-                let rebuilt = self.descend_comp(c, &());
+            fn after_comp(&mut self, c: &TypedComp, rebuilt: TypedComp, (): &()) -> TypedComp {
                 if let TypedCompKind::Bind(_, x, _) = c.kind() {
                     if self.remove[self.ids[&ptr::from_ref(x)]] {
-                        let TypedCompKind::Bind(_, _, body) = rebuilt.kind else {
+                        let TypedCompKind::Bind(_, _, body) = rebuilt.into_parts().1 else {
                             unreachable!()
                         };
                         return *body;
@@ -202,7 +201,7 @@ impl<'a> Probe<'a> {
                 .expect("one binding range per captured function");
             let touched = apply.remove[start..end].contains(&true);
             start = end;
-            touched.then(|| apply.comp(body, &()))
+            touched.then(|| apply.rewrite_comp_from_hooks(body, &()))
         })
     }
 }

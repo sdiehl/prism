@@ -4,8 +4,9 @@ use super::{
     as_var, calls_in, copy_prop, is_unit, normalize, peel, subst, substitute_core_type,
     substitute_witnesses, unit_value, Arg, Arm, BTreeMap, BTreeSet, CompSig, CoreInstantiation,
     CoreType, Cx, EffRow, Role, StepCtors, StreamExpr, Sym, Type, TypedBinder, TypedComp,
-    TypedCompKind, TypedCoreFn, TypedPattern, TypedValue, TypedValueKind, Visit,
+    TypedCompKind, TypedCoreFn, TypedPattern, TypedValue, TypedValueKind, Visit, UNFOLD_BUDGET,
 };
+use prism_common::worklist::{Descend, Stack, Stk};
 
 // --- consumer recognition -------------------------------------------------------
 
@@ -71,6 +72,46 @@ pub(super) fn resolve_consumer(
     call_sig: &CompSig,
     cx: &mut Cx,
 ) -> Option<Consumer> {
+    let mut head = f;
+    let mut instantiation = instantiation.to_vec();
+    let mut args = args.to_vec();
+    // Each peeled wrapper is one unfolding; a chain that outlasts the budget
+    // (wrappers delegating in a cycle) is not a fold.
+    for _ in 0..UNFOLD_BUDGET {
+        match peel_consumer(head, &instantiation, &args, call_sig, cx)? {
+            Peeled::Fold(consumer) => return Some(*consumer),
+            Peeled::Delegate {
+                callee,
+                instantiation: inner,
+                args: inner_args,
+            } => {
+                head = callee;
+                instantiation = inner;
+                args = inner_args;
+            }
+        }
+    }
+    None
+}
+
+// One step of consumer resolution: the fold `f` itself is, or the single call
+// its wrapper body delegates to.
+enum Peeled {
+    Fold(Box<Consumer>),
+    Delegate {
+        callee: Sym,
+        instantiation: Vec<CoreInstantiation>,
+        args: Vec<TypedValue>,
+    },
+}
+
+fn peel_consumer(
+    f: Sym,
+    instantiation: &[CoreInstantiation],
+    args: &[TypedValue],
+    call_sig: &CompSig,
+    cx: &mut Cx,
+) -> Option<Peeled> {
     let def = cx.fns.get(&f)?.clone();
     if def.params.len() != args.len() {
         return None;
@@ -91,7 +132,7 @@ pub(super) fn resolve_consumer(
     // site names a parameter). A wrapper (`sum = fold(s, 0, add)`) needs the
     // arguments substituted to expose its single delegate call.
     if let Some(consumer) = fold_consumer(f, &inst_params, args, &inst_body, call_sig, cx) {
-        return Some(consumer);
+        return Some(Peeled::Fold(Box::new(consumer)));
     }
     let sub: BTreeMap<Sym, TypedValue> = inst_params
         .iter()
@@ -99,17 +140,18 @@ pub(super) fn resolve_consumer(
         .zip(args.iter().cloned())
         .collect();
     let body = normalize(&subst(&inst_body, &sub, cx), cx)?;
-    if let TypedCompKind::Call {
-        callee,
-        instantiation,
-        args,
-    } = body.kind()
-    {
-        if *callee != f {
-            return resolve_consumer(*callee, instantiation, args, call_sig, cx);
-        }
+    match body.kind() {
+        TypedCompKind::Call {
+            callee,
+            instantiation,
+            args,
+        } if *callee != f => Some(Peeled::Delegate {
+            callee: *callee,
+            instantiation: instantiation.clone(),
+            args: args.clone(),
+        }),
+        _ => None,
     }
-    None
 }
 
 // Match the canonical fold shape on the (copy-propagated) raw body and extract
@@ -235,9 +277,12 @@ fn match_step_arms(arms: &[Arm]) -> Option<(StepCtors, TypedComp, Sym, Sym, Type
 // The tail self-call reachable through the cons-arm's straight-line binds (the
 // recursion is the last computation).
 fn tail_self_call(body: &TypedComp, f: Sym) -> Option<(Sym, Vec<TypedValue>)> {
-    match body.kind() {
+    let mut cur = body;
+    while let TypedCompKind::Bind(_, _, rest) = cur.kind() {
+        cur = rest;
+    }
+    match cur.kind() {
         TypedCompKind::Call { callee, args, .. } if *callee == f => Some((*callee, args.clone())),
-        TypedCompKind::Bind(_, _, rest) => tail_self_call(rest, f),
         _ => None,
     }
 }
@@ -248,21 +293,28 @@ fn tail_self_call(body: &TypedComp, f: Sym) -> Option<(Sym, Vec<TypedValue>)> {
 // a placeholder; `graft_return` replaces the node wholesale before the body
 // reaches output, restoring the enclosing binds' stored sigs.
 fn strip_self_call(body: &TypedComp, f: Sym) -> TypedComp {
-    match body.kind() {
+    let mut spine = Vec::new();
+    let mut cur = body;
+    while let TypedCompKind::Bind(first, binder, rest) = cur.kind() {
+        spine.push((cur.sig(), first, binder));
+        cur = rest;
+    }
+    let end = match cur.kind() {
         TypedCompKind::Call { callee, .. } if *callee == f => TypedComp::new(
             CompSig::new(CoreType::Source(Type::Unit), EffRow::Empty),
             TypedCompKind::Return(unit_value()),
         ),
-        TypedCompKind::Bind(first, binder, rest) => TypedComp::new(
-            body.sig().clone(),
-            TypedCompKind::Bind(
-                first.clone(),
-                binder.clone(),
-                Box::new(strip_self_call(rest, f)),
-            ),
-        ),
-        _ => body.clone(),
-    }
+        _ => cur.clone(),
+    };
+    spine
+        .into_iter()
+        .rev()
+        .fold(end, |rest, (sig, first, binder)| {
+            TypedComp::new(
+                sig.clone(),
+                TypedCompKind::Bind(first.clone(), binder.clone(), Box::new(rest)),
+            )
+        })
 }
 
 // --- stream resolution ----------------------------------------------------------
@@ -274,16 +326,28 @@ pub(super) fn resolve_stream(
     env: &BTreeMap<Sym, TypedComp>,
     cx: &mut Cx,
 ) -> Option<StreamExpr> {
+    Stack::new()
+        .enter(|stk| resolve_stream_step(stk, seq, env, cx))
+        .finish()
+}
+
+async fn resolve_stream_step(
+    stk: &mut Stk,
+    seq: &TypedValue,
+    env: &BTreeMap<Sym, TypedComp>,
+    cx: &mut Cx,
+) -> Option<StreamExpr> {
     let v = as_var(seq)?;
     let def = env.get(&v)?.clone();
-    resolve_stream_comp(&def, env, cx)
+    resolve_stream_comp(stk, &def, env, cx).await
 }
 
 // Resolve a stream-valued computation to a pipeline tree. Elaboration nests a
 // whole pipeline as one `Bind`-chain leading to the outermost call, so
 // copy-propagate to inline the value aliases, flatten the chain into the
 // resolution environment, and resolve the trailing call.
-fn resolve_stream_comp(
+async fn resolve_stream_comp(
+    stk: &mut Stk,
     def: &TypedComp,
     env: &BTreeMap<Sym, TypedComp>,
     cx: &mut Cx,
@@ -300,9 +364,10 @@ fn resolve_stream_comp(
             callee,
             instantiation,
             args,
-        } => stream_of_call(*callee, instantiation, args, &local, cx),
+        } => stream_of_call(stk, *callee, instantiation, args, &local, cx).await,
         TypedCompKind::Return(value) if as_var(value).is_some() => {
-            resolve_stream(value, &local, cx)
+            stk.descend(|stk| resolve_stream_step(stk, value, &local, cx))
+                .await
         }
         _ => None,
     }
@@ -313,15 +378,22 @@ fn resolve_stream_comp(
 // so it is baked into the join as a value rather than a reference to a
 // caller-local.
 fn resolve_value(v: &TypedValue, env: &BTreeMap<Sym, TypedComp>) -> TypedValue {
-    if let Some(x) = as_var(v) {
-        if let Some(TypedCompKind::Return(inner)) = env.get(&x).map(TypedComp::kind) {
-            return resolve_value(inner, env);
-        }
+    // An acyclic chain visits each binding at most once, so a longer chase means
+    // a binder aliases itself and the chase stops where it stands.
+    let mut cur = v;
+    for _ in 0..env.len() {
+        let Some(TypedCompKind::Return(inner)) =
+            as_var(cur).and_then(|x| env.get(&x)).map(TypedComp::kind)
+        else {
+            break;
+        };
+        cur = inner;
     }
-    v.clone()
+    cur.clone()
 }
 
-fn stream_of_call(
+async fn stream_of_call(
+    stk: &mut Stk,
     comb: Sym,
     instantiation: &[CoreInstantiation],
     cargs: &[TypedValue],
@@ -335,7 +407,10 @@ fn stream_of_call(
     let mut args = Vec::with_capacity(cargs.len());
     for (i, a) in cargs.iter().enumerate() {
         if Some(i) == stream_idx {
-            args.push(Arg::Stream(Box::new(resolve_stream(a, env, cx)?)));
+            let inner = stk
+                .descend(|stk| resolve_stream_step(stk, a, env, cx))
+                .await?;
+            args.push(Arg::Stream(Box::new(inner)));
         } else {
             args.push(Arg::Val(resolve_value(a, env)));
         }

@@ -3,8 +3,9 @@
 use std::collections::BTreeSet;
 
 use prism_common::sym::Sym;
+use smallvec::smallvec;
 
-use crate::types::ty::EffRow;
+use crate::types::ty::{EffRow, Work};
 use crate::types::Type;
 
 use super::super::super::ownership::{SourceOwned, SourceReused};
@@ -137,62 +138,90 @@ impl<P: TypedCorePhase> Checker<'_, P> {
     }
 
     pub(super) fn check_core_type(&mut self, ty: &CoreType) {
-        match ty {
-            CoreType::Source(ty) => self.check_source_type(ty),
-            CoreType::Thunk(signature) => self.check_sig(signature),
-            CoreType::Function(signature) => {
-                let old_types = self.allowed_types.clone();
-                let old_rows = self.allowed_rows.clone();
-                let mut local_types = BTreeSet::new();
-                let mut local_rows = BTreeSet::new();
-                for quantifier in signature.quantifiers() {
-                    match quantifier {
-                        CoreQuantifier::Type(name) => {
-                            if local_rows.contains(name) || !local_types.insert(*name) {
-                                self.fail(Violation::DuplicateQuantifier {
-                                    kind: QuantifierKind::Type,
-                                    nested: true,
-                                    name: *name,
-                                });
+        enum Check<'a> {
+            Type(&'a CoreType),
+            Sig(&'a CompSig),
+            Row(&'a EffRow),
+            Restore(BTreeSet<Sym>, BTreeSet<Sym>),
+        }
+        let mut pending: Work<Check<'_>> = smallvec![Check::Type(ty)];
+        while let Some(check) = pending.pop() {
+            let ty = match check {
+                Check::Type(t) => t,
+                Check::Sig(sig) => {
+                    pending.push(Check::Row(sig.effects()));
+                    pending.push(Check::Type(sig.result()));
+                    continue;
+                }
+                Check::Row(row) => {
+                    self.check_row(row);
+                    continue;
+                }
+                Check::Restore(types, rows) => {
+                    self.allowed_types = types;
+                    self.allowed_rows = rows;
+                    continue;
+                }
+            };
+            match ty {
+                CoreType::Source(ty) => self.check_source_type(ty),
+                CoreType::Thunk(signature) => pending.push(Check::Sig(signature)),
+                CoreType::Function(signature) => {
+                    let old_types = self.allowed_types.clone();
+                    let old_rows = self.allowed_rows.clone();
+                    let mut local_types = BTreeSet::new();
+                    let mut local_rows = BTreeSet::new();
+                    for quantifier in signature.quantifiers() {
+                        match quantifier {
+                            CoreQuantifier::Type(name) => {
+                                if local_rows.contains(name) || !local_types.insert(*name) {
+                                    self.fail(Violation::DuplicateQuantifier {
+                                        kind: QuantifierKind::Type,
+                                        nested: true,
+                                        name: *name,
+                                    });
+                                }
+                                self.allowed_types.insert(*name);
                             }
-                            self.allowed_types.insert(*name);
-                        }
-                        CoreQuantifier::Row(name) => {
-                            if local_types.contains(name) || !local_rows.insert(*name) {
-                                self.fail(Violation::DuplicateQuantifier {
-                                    kind: QuantifierKind::Row,
-                                    nested: true,
-                                    name: *name,
-                                });
+                            CoreQuantifier::Row(name) => {
+                                if local_types.contains(name) || !local_rows.insert(*name) {
+                                    self.fail(Violation::DuplicateQuantifier {
+                                        kind: QuantifierKind::Row,
+                                        nested: true,
+                                        name: *name,
+                                    });
+                                }
+                                self.allowed_rows.insert(*name);
                             }
-                            self.allowed_rows.insert(*name);
                         }
                     }
+                    pending.push(Check::Restore(old_types, old_rows));
+                    pending.push(Check::Sig(signature.body()));
+                    pending.extend(signature.params().iter().rev().map(Check::Type));
                 }
-                self.check_fn_sig(signature);
-                self.allowed_types = old_types;
-                self.allowed_rows = old_rows;
-            }
-            CoreType::Ref(inner) | CoreType::ReuseToken(inner) => self.check_core_type(inner),
-            CoreType::Lowered(kind) => {
-                if !P::ALLOW_LOWERED_ABI {
-                    self.fail(Violation::LoweredAbiIllegal {
-                        phase: P::NAME,
-                        found: kind.clone(),
-                    });
+                CoreType::Ref(inner) | CoreType::ReuseToken(inner) => {
+                    pending.push(Check::Type(inner));
                 }
-                match kind {
-                    LoweredType::Word => {}
-                    LoweredType::Eff(row)
-                    | LoweredType::Queue(row)
-                    | LoweredType::QueueView(row) => self.check_row(row),
+                CoreType::Lowered(kind) => {
+                    if !P::ALLOW_LOWERED_ABI {
+                        self.fail(Violation::LoweredAbiIllegal {
+                            phase: P::NAME,
+                            found: kind.clone(),
+                        });
+                    }
+                    match kind {
+                        LoweredType::Word => {}
+                        LoweredType::Eff(row)
+                        | LoweredType::Queue(row)
+                        | LoweredType::QueueView(row) => self.check_row(row),
+                    }
                 }
             }
         }
     }
 
     pub(super) fn check_source_type(&mut self, ty: &Type) {
-        self.check_source_type_in(ty, &mut Vec::new());
+        self.source(CheckSource::Witness(ty));
     }
 
     /// The scoped worker behind [`Self::check_source_type`]. `bound` carries
@@ -200,7 +229,7 @@ impl<P: TypedCorePhase> Checker<'_, P> {
     /// subterm (the same scoping [`Type::free_row_vars`] applies): a row tail
     /// or label argument the type itself quantifies is legitimate even though
     /// no enclosing function quantifier admits it.
-    fn check_source_type_in(&mut self, ty: &Type, bound: &mut Vec<Sym>) {
+    fn source_witness(&mut self, ty: &Type, bound: &[Sym]) {
         let mut existentials = BTreeSet::new();
         ty.free_exist(&mut existentials);
         if !existentials.is_empty() {
@@ -244,14 +273,13 @@ impl<P: TypedCorePhase> Checker<'_, P> {
                 ty: ty.clone(),
             });
         }
-        check_type_rows(ty, bound, &mut |row, bound| self.check_row_in(row, bound));
     }
 
     pub(super) fn check_row(&mut self, row: &EffRow) {
-        self.check_row_in(row, &mut Vec::new());
+        self.source(CheckSource::Row(row));
     }
 
-    fn check_row_in(&mut self, row: &EffRow, bound: &mut Vec<Sym>) {
+    fn row_witness(&mut self, row: &EffRow, bound: &[Sym]) {
         if !row.is_canonical() {
             self.fail(Violation::RowNotCanonical { row: row.clone() });
         }
@@ -265,9 +293,66 @@ impl<P: TypedCorePhase> Checker<'_, P> {
                 self.fail(Violation::UnboundRigidRow { name: *name });
             }
         }
-        for label in row.labels() {
-            for argument in &label.args {
-                self.check_source_type_in(argument, bound);
+    }
+
+    fn source(&mut self, root: CheckSource<'_>) {
+        let mut pending: Work<CheckSource<'_>> = smallvec![root];
+        let mut bound: Work<Sym> = Work::new();
+        while let Some(task) = pending.pop() {
+            let ty = match task {
+                CheckSource::Witness(ty) => {
+                    self.source_witness(ty, &bound);
+                    ty
+                }
+                CheckSource::Inner(ty) => ty,
+                CheckSource::Leave => {
+                    bound.pop();
+                    continue;
+                }
+                CheckSource::Row(row) => {
+                    self.row_witness(row, &bound);
+                    for label in row.labels().into_iter().rev() {
+                        pending.extend(label.args.iter().rev().map(CheckSource::Witness));
+                    }
+                    continue;
+                }
+            };
+            match ty {
+                Type::RowForall(name, body) => {
+                    bound.push(*name);
+                    pending.push(CheckSource::Leave);
+                    pending.push(CheckSource::Inner(body));
+                }
+                Type::Forall(_, body) | Type::OrNull(body) | Type::Coeffect(body, _) => {
+                    pending.push(CheckSource::Inner(body));
+                }
+                Type::Fun(params, row, result) => {
+                    pending.push(CheckSource::Inner(result));
+                    pending.push(CheckSource::Row(row));
+                    pending.extend(params.iter().rev().map(CheckSource::Inner));
+                }
+                Type::Con(_, args) | Type::Tuple(args) | Type::UnboxedTuple(args) => {
+                    pending.extend(args.iter().rev().map(CheckSource::Inner));
+                }
+                Type::UnboxedRecord(fields) => {
+                    pending.extend(fields.iter().rev().map(|(_, t)| CheckSource::Inner(t)));
+                }
+                Type::App(head, arg) => {
+                    pending.push(CheckSource::Inner(arg));
+                    pending.push(CheckSource::Inner(head));
+                }
+                Type::Row(row) => pending.push(CheckSource::Row(row)),
+                Type::Unit
+                | Type::Int
+                | Type::I64
+                | Type::U64
+                | Type::Bool
+                | Type::Float
+                | Type::Char
+                | Type::Str
+                | Type::Var(_)
+                | Type::Exist(_)
+                | Type::Nat(_) => {}
             }
         }
     }
@@ -318,51 +403,9 @@ impl<P: TypedCorePhase> Checker<'_, P> {
     }
 }
 
-fn check_type_rows(ty: &Type, bound: &mut Vec<Sym>, f: &mut impl FnMut(&EffRow, &mut Vec<Sym>)) {
-    match ty {
-        // `RowForall` binds its variable for everything beneath it, exactly
-        // as `Type::walk_row_vars` scopes it; dropping the binder here would
-        // report a legitimately bound tail as an unbound rigid row.
-        Type::RowForall(name, body) => {
-            bound.push(*name);
-            check_type_rows(body, bound, f);
-            bound.pop();
-        }
-        Type::Forall(_, body) | Type::OrNull(body) | Type::Coeffect(body, _) => {
-            check_type_rows(body, bound, f);
-        }
-        Type::Fun(params, row, result) => {
-            for ty in params {
-                check_type_rows(ty, bound, f);
-            }
-            f(row, bound);
-            check_type_rows(result, bound, f);
-        }
-        Type::Con(_, arguments) | Type::Tuple(arguments) | Type::UnboxedTuple(arguments) => {
-            for ty in arguments {
-                check_type_rows(ty, bound, f);
-            }
-        }
-        Type::UnboxedRecord(fields) => {
-            for (_, ty) in fields {
-                check_type_rows(ty, bound, f);
-            }
-        }
-        Type::App(head, argument) => {
-            check_type_rows(head, bound, f);
-            check_type_rows(argument, bound, f);
-        }
-        Type::Row(row) => f(row, bound),
-        Type::Unit
-        | Type::Int
-        | Type::I64
-        | Type::U64
-        | Type::Bool
-        | Type::Float
-        | Type::Char
-        | Type::Str
-        | Type::Var(_)
-        | Type::Exist(_)
-        | Type::Nat(_) => {}
-    }
+enum CheckSource<'a> {
+    Witness(&'a Type),
+    Inner(&'a Type),
+    Row(&'a EffRow),
+    Leave,
 }

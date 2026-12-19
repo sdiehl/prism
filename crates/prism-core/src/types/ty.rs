@@ -1,10 +1,20 @@
 use std::collections::{BTreeMap, BTreeSet};
 
+use super::structure::{rebuild_row, rebuild_type, Rebuild, Step};
 use crate::types::coeffect::CoeffectRow;
 use prism_common::sym::Sym;
 use prism_syntax::kw;
+use smallvec::{smallvec, SmallVec};
 
 pub type Effects = BTreeSet<Sym>;
+
+/// Pending nodes a walk over one type keeps inline before its work list
+/// moves to the heap.
+pub(crate) const WORK_INLINE: usize = 16;
+
+/// The work list of a walk over one type. Types are shallow in practice, so
+/// the usual walk allocates nothing.
+pub(crate) type Work<T> = SmallVec<[T; WORK_INLINE]>;
 
 pub use prism_syntax::kind::Kind;
 
@@ -112,13 +122,12 @@ impl Label {
         if self.args.is_empty() {
             self.name.to_string()
         } else {
-            let args: Vec<_> = self.args.iter().map(Type::show).collect();
-            format!("{}({})", self.name, args.join(", "))
+            render(Show::Label(self), &BTreeSet::new())
         }
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Eq)]
 pub enum EffRow {
     Empty,
     Extend(Label, Box<Self>),
@@ -143,7 +152,7 @@ impl EffRow {
     // (this is what makes `mask<E>` a typing rule -- it adds a second `E` that an
     // extra enclosing handler must discharge). Canonicalisation therefore only
     // sorts; it never collapses repeats. This is exactly the normal form the row
-    // display (`show`/`show_row_p`) reduces every row to, and, through the shown
+    // display (`show`) reduces every row to, and, through the shown
     // type/row strings, the one the content hash commits to. Two multiset-equal
     // rows that are both canonical are therefore structurally identical.
     // `Var`/`Exist` carry no labels and are trivially canonical.
@@ -186,55 +195,54 @@ impl EffRow {
         row
     }
 
+    // `labels` in order over `tail`, keeping the shape the labels came in.
+    #[must_use]
+    pub fn over(labels: &[&Label], tail: Self) -> Self {
+        let extend = |rest, label: &&Label| Self::Extend((*label).clone(), Box::new(rest));
+        labels.iter().rev().fold(tail, extend)
+    }
+
     #[must_use]
     pub fn map_args(&self, f: &impl Fn(&Type) -> Type) -> Self {
-        match self {
-            Self::Extend(l, r) => Self::Extend(
-                Label {
-                    name: l.name,
-                    args: l.args.iter().map(f).collect(),
-                },
-                Box::new(r.map_args(f)),
-            ),
-            other => other.clone(),
+        let mut labels = Vec::new();
+        let mut cur = self;
+        while let Self::Extend(l, r) = cur {
+            labels.push(Label {
+                name: l.name,
+                args: l.args.iter().map(f).collect(),
+            });
+            cur = r;
+        }
+        let fold = |rest, label| Self::Extend(label, Box::new(rest));
+        labels.into_iter().rev().fold(cur.clone(), fold)
+    }
+
+    pub fn for_each_arg<'a>(&'a self, f: &mut impl FnMut(&'a Type)) {
+        let mut cur = self;
+        while let Self::Extend(l, r) = cur {
+            l.args.iter().for_each(&mut *f);
+            cur = r;
         }
     }
 
-    pub fn for_each_arg(&self, f: &mut impl FnMut(&Type)) {
-        if let Self::Extend(l, r) = self {
-            l.args.iter().for_each(&mut *f);
-            r.for_each_arg(f);
+    pub fn for_each_arg_mut<'a>(&'a mut self, f: &mut impl FnMut(&'a mut Type)) {
+        let mut cur = self;
+        while let Self::Extend(l, r) = cur {
+            l.args.iter_mut().for_each(&mut *f);
+            cur = r;
         }
     }
 
     pub fn free_exist_row(&self, acc: &mut BTreeSet<u32>) {
-        match self {
-            Self::Exist(v) => {
-                acc.insert(*v);
-            }
-            Self::Extend(l, r) => {
-                for a in &l.args {
-                    a.free_exist_row(acc);
-                }
-                r.free_exist_row(acc);
-            }
-            _ => {}
+        self.for_each_arg(&mut |t| t.free_exist_row(acc));
+        if let Self::Exist(v) = self.tail() {
+            acc.insert(*v);
         }
     }
 
     #[must_use]
     pub fn subst_row_exist(&self, v: u32, with: &Self) -> Self {
-        match self {
-            Self::Exist(w) if *w == v => with.clone(),
-            Self::Extend(l, r) => Self::Extend(
-                Label {
-                    name: l.name,
-                    args: l.args.iter().map(|a| a.subst_row_exist(v, with)).collect(),
-                },
-                Box::new(r.subst_row_exist(v, with)),
-            ),
-            other => other.clone(),
-        }
+        rebuild_row(&mut RowSolution(v, with), self)
     }
 
     #[must_use]
@@ -242,35 +250,17 @@ impl EffRow {
         self.replace_free(&|_| None, &|n| (n == name).then_some(with))
     }
 
-    fn replace_free<'a>(
+    pub(super) fn replace_free<'a>(
         &self,
         types: &dyn Fn(Sym) -> Option<&'a Type>,
         rows: &dyn Fn(Sym) -> Option<&'a Self>,
     ) -> Self {
-        match self {
-            Self::Var(n) => rows(*n).unwrap_or(self).clone(),
-            Self::Extend(label, tail) => Self::Extend(
-                Label {
-                    name: label.name,
-                    args: label
-                        .args
-                        .iter()
-                        .map(|arg| arg.replace_free(types, rows))
-                        .collect(),
-                },
-                Box::new(tail.replace_free(types, rows)),
-            ),
-            other => other.clone(),
-        }
+        rebuild_row(&mut Free::new(types, rows), self)
     }
 
     #[must_use]
     pub fn is_mono_row(&self) -> bool {
-        match self {
-            Self::Var(_) => false,
-            Self::Empty | Self::Exist(_) => true,
-            Self::Extend(_, r) => r.is_mono_row(),
-        }
+        !matches!(self.tail(), Self::Var(_))
     }
 
     #[must_use]
@@ -321,30 +311,13 @@ impl EffRow {
         }
     }
 
+    #[must_use]
     pub fn show(&self) -> String {
-        let labels = self.labels();
-        let tail_s = match self.tail() {
-            Self::Empty => String::new(),
-            Self::Var(v) => v.to_string(),
-            Self::Exist(v) => format!("?r{v}"),
-            Self::Extend(..) => unreachable!(),
-        };
-        // A row is a multiset, so render its labels in a canonical (name-sorted)
-        // order rather than the order inference happened to absorb them; the
-        // absorb order is not stable across runs (it follows interner state), and
-        // an unstable signature display would make snapshots flaky. Repeated
-        // labels are kept, not merged: `{E, E}` shows both copies. The tail row
-        // variable, if any, stays last.
-        let mut parts: Vec<String> = labels.into_iter().map(Label::show).collect();
-        parts.sort();
-        if !tail_s.is_empty() {
-            parts.push(tail_s);
-        }
-        format!("{{{}}}", parts.join(", "))
+        render(Show::Row(self, false), &BTreeSet::new())
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Eq)]
 pub enum Type {
     Unit,
     Int,
@@ -420,16 +393,16 @@ impl Type {
     /// head is a concrete constructor: `app(List, a) = List(a)`, but
     /// `app(f, a) = App(f, a)` while `f` is still a variable/existential.
     #[must_use]
-    pub fn app(head: Self, arg: Self) -> Self {
-        match head {
-            Self::Con(n, mut xs) => {
+    pub fn app(mut head: Self, arg: Self) -> Self {
+        match &mut head {
+            Self::Con(_, xs) => {
                 xs.push(arg);
-                Self::Con(n, xs)
+                head
             }
             // A surviving `App` always has a flexible head (a type variable, an
             // existential, or a further `App`): a concrete `Con` head is reduced
             // by the arm above, so the head class is enforced structurally here.
-            other => Self::App(Box::new(other), Box::new(arg)),
+            _ => Self::App(Box::new(head), Box::new(arg)),
         }
     }
 
@@ -468,91 +441,28 @@ impl Type {
     /// each call site.
     #[must_use]
     pub fn map_rows(&self, f: &impl Fn(&EffRow) -> EffRow) -> Self {
-        match self {
-            Self::Forall(n, b) => Self::Forall(*n, Box::new(b.map_rows(f))),
-            Self::RowForall(n, b) => Self::RowForall(*n, Box::new(b.map_rows(f))),
-            Self::Fun(ps, row, r) => Self::Fun(
-                ps.iter().map(|p| p.map_rows(f)).collect(),
-                f(row),
-                Box::new(r.map_rows(f)),
-            ),
-            Self::App(h, a) => Self::App(Box::new(h.map_rows(f)), Box::new(a.map_rows(f))),
-            Self::Con(n, ps) => Self::Con(*n, ps.iter().map(|p| p.map_rows(f)).collect()),
-            Self::Tuple(ts) => Self::Tuple(ts.iter().map(|t| t.map_rows(f)).collect()),
-            Self::UnboxedTuple(ts) => {
-                Self::UnboxedTuple(ts.iter().map(|t| t.map_rows(f)).collect())
-            }
-            Self::UnboxedRecord(fs) => {
-                Self::UnboxedRecord(fs.iter().map(|(n, t)| (*n, t.map_rows(f))).collect())
-            }
-            Self::OrNull(a) => Self::OrNull(Box::new(a.map_rows(f))),
-            Self::Coeffect(a, r) => Self::Coeffect(Box::new(a.map_rows(f)), r.clone()),
-            Self::Row(r) => Self::Row(f(r)),
-            other => other.clone(),
-        }
+        rebuild_type(&mut MapRows(f), self)
     }
 
     pub fn free_exist(&self, acc: &mut BTreeSet<u32>) {
-        match self {
-            Self::Exist(v) => {
-                acc.insert(*v);
-            }
-            Self::Forall(_, t) | Self::RowForall(_, t) => t.free_exist(acc),
-            Self::Fun(ps, row, r) => {
-                for p in ps {
-                    p.free_exist(acc);
+        self.visit_structure(
+            |t| {
+                if let Self::Exist(v) = t {
+                    acc.insert(*v);
                 }
-                row.for_each_arg(&mut |a| a.free_exist(acc));
-                r.free_exist(acc);
-            }
-            Self::Con(_, ps) | Self::Tuple(ps) | Self::UnboxedTuple(ps) => {
-                for p in ps {
-                    p.free_exist(acc);
-                }
-            }
-            Self::UnboxedRecord(fs) => {
-                for (_, t) in fs {
-                    t.free_exist(acc);
-                }
-            }
-            Self::App(h, a) => {
-                h.free_exist(acc);
-                a.free_exist(acc);
-            }
-            Self::OrNull(a) | Self::Coeffect(a, _) => a.free_exist(acc),
-            Self::Row(r) => r.for_each_arg(&mut |a| a.free_exist(acc)),
-            _ => {}
-        }
+            },
+            |_| {},
+        );
     }
-
     pub fn free_exist_row(&self, acc: &mut BTreeSet<u32>) {
-        match self {
-            Self::Fun(ps, row, r) => {
-                for p in ps {
-                    p.free_exist_row(acc);
+        self.visit_structure(
+            |_| {},
+            |r| {
+                if let EffRow::Exist(v) = r {
+                    acc.insert(*v);
                 }
-                row.free_exist_row(acc);
-                r.free_exist_row(acc);
-            }
-            Self::Forall(_, t) | Self::RowForall(_, t) => t.free_exist_row(acc),
-            Self::Con(_, ps) | Self::Tuple(ps) | Self::UnboxedTuple(ps) => {
-                for p in ps {
-                    p.free_exist_row(acc);
-                }
-            }
-            Self::UnboxedRecord(fs) => {
-                for (_, t) in fs {
-                    t.free_exist_row(acc);
-                }
-            }
-            Self::App(h, a) => {
-                h.free_exist_row(acc);
-                a.free_exist_row(acc);
-            }
-            Self::OrNull(a) | Self::Coeffect(a, _) => a.free_exist_row(acc),
-            Self::Row(r) => r.free_exist_row(acc),
-            _ => {}
-        }
+            },
+        );
     }
 
     // Free rigid type-variable (skolem) names, the `Uni`-kind dual of
@@ -577,7 +487,7 @@ impl Type {
     /// walker that recurses through this cannot silently drop a variant, and adding
     /// one forces an update here rather than a quiet miss at every hand-written
     /// `match`. Written without a catch-all arm for exactly that reason.
-    pub fn each_child(&self, f: &mut impl FnMut(&Self)) {
+    pub fn each_child<'a>(&'a self, f: &mut impl FnMut(&'a Self)) {
         match self {
             Self::Con(_, args) | Self::Tuple(args) | Self::UnboxedTuple(args) => {
                 for a in args {
@@ -618,64 +528,48 @@ impl Type {
         }
     }
 
-    #[must_use]
-    pub fn subst_exist(&self, v: u32, with: &Self) -> Self {
+    /// The children [`Type::each_child`] visits, as slots to rewrite in place.
+    pub fn each_child_mut<'a>(&'a mut self, f: &mut impl FnMut(&'a mut Self)) {
         match self {
-            Self::Exist(w) if *w == v => with.clone(),
-            Self::Forall(n, t) => Self::Forall(*n, Box::new(t.subst_exist(v, with))),
-            Self::RowForall(n, t) => Self::RowForall(*n, Box::new(t.subst_exist(v, with))),
-            Self::Fun(ps, row, r) => Self::Fun(
-                ps.iter().map(|p| p.subst_exist(v, with)).collect(),
-                row.map_args(&|a| a.subst_exist(v, with)),
-                Box::new(r.subst_exist(v, with)),
-            ),
-            Self::Con(n, ps) => Self::Con(*n, ps.iter().map(|p| p.subst_exist(v, with)).collect()),
-            // Re-reduce after substitution: the head may have become concrete.
-            Self::App(h, a) => Self::app(h.subst_exist(v, with), a.subst_exist(v, with)),
-            Self::Tuple(ts) => Self::Tuple(ts.iter().map(|t| t.subst_exist(v, with)).collect()),
-            Self::UnboxedTuple(ts) => {
-                Self::UnboxedTuple(ts.iter().map(|t| t.subst_exist(v, with)).collect())
+            Self::Con(_, args) | Self::Tuple(args) | Self::UnboxedTuple(args) => {
+                args.iter_mut().for_each(f);
             }
-            Self::UnboxedRecord(fs) => Self::UnboxedRecord(
-                fs.iter()
-                    .map(|(n, t)| (*n, t.subst_exist(v, with)))
-                    .collect(),
-            ),
-            Self::OrNull(a) => Self::OrNull(Box::new(a.subst_exist(v, with))),
-            Self::Coeffect(a, r) => Self::Coeffect(Box::new(a.subst_exist(v, with)), r.clone()),
-            Self::Row(r) => Self::Row(r.map_args(&|a| a.subst_exist(v, with))),
-            other => other.clone(),
+            Self::Fun(params, row, ret) => {
+                params.iter_mut().for_each(&mut *f);
+                row.for_each_arg_mut(f);
+                f(ret);
+            }
+            Self::UnboxedRecord(fields) => fields.iter_mut().for_each(|(_, t)| f(t)),
+            Self::App(head, arg) => {
+                f(head);
+                f(arg);
+            }
+            Self::Forall(_, t) | Self::RowForall(_, t) | Self::OrNull(t) | Self::Coeffect(t, _) => {
+                f(t);
+            }
+            Self::Row(row) => row.for_each_arg_mut(f),
+            _ => {}
+        }
+    }
+
+    /// The type itself and every type nested in it, parents first, in source
+    /// order. Label arguments of effect rows are included.
+    #[must_use]
+    pub fn subterms(&self) -> Subterms<'_> {
+        Subterms {
+            work: vec![self],
+            entered: None,
         }
     }
 
     #[must_use]
+    pub fn subst_exist(&self, v: u32, with: &Self) -> Self {
+        rebuild_type(&mut Solution(v, with), self)
+    }
+
+    #[must_use]
     pub fn subst_row_exist(&self, v: u32, with: &EffRow) -> Self {
-        match self {
-            Self::Fun(ps, row, r) => Self::Fun(
-                ps.iter().map(|p| p.subst_row_exist(v, with)).collect(),
-                row.subst_row_exist(v, with),
-                Box::new(r.subst_row_exist(v, with)),
-            ),
-            Self::Forall(n, t) => Self::Forall(*n, Box::new(t.subst_row_exist(v, with))),
-            Self::RowForall(n, t) => Self::RowForall(*n, Box::new(t.subst_row_exist(v, with))),
-            Self::Con(n, ps) => {
-                Self::Con(*n, ps.iter().map(|p| p.subst_row_exist(v, with)).collect())
-            }
-            Self::App(h, a) => Self::app(h.subst_row_exist(v, with), a.subst_row_exist(v, with)),
-            Self::Tuple(ts) => Self::Tuple(ts.iter().map(|t| t.subst_row_exist(v, with)).collect()),
-            Self::UnboxedTuple(ts) => {
-                Self::UnboxedTuple(ts.iter().map(|t| t.subst_row_exist(v, with)).collect())
-            }
-            Self::UnboxedRecord(fs) => Self::UnboxedRecord(
-                fs.iter()
-                    .map(|(n, t)| (*n, t.subst_row_exist(v, with)))
-                    .collect(),
-            ),
-            Self::OrNull(a) => Self::OrNull(Box::new(a.subst_row_exist(v, with))),
-            Self::Coeffect(a, r) => Self::Coeffect(Box::new(a.subst_row_exist(v, with)), r.clone()),
-            Self::Row(r) => Self::Row(r.subst_row_exist(v, with)),
-            other => other.clone(),
-        }
+        rebuild_type(&mut RowSolution(v, with), self)
     }
 
     #[must_use]
@@ -706,51 +600,33 @@ impl Type {
         types: &dyn Fn(Sym) -> Option<&'a Self>,
         rows: &dyn Fn(Sym) -> Option<&'a EffRow>,
     ) -> Self {
-        let subst = |ty: &Self| ty.replace_free(types, rows);
-        match self {
-            Self::Var(name) => types(*name).unwrap_or(self).clone(),
-            Self::Forall(n, t) => Self::Forall(
-                *n,
-                Box::new(t.replace_free(&|v| if v == *n { None } else { types(v) }, rows)),
-            ),
-            Self::RowForall(n, t) => Self::RowForall(
-                *n,
-                Box::new(t.replace_free(types, &|v| if v == *n { None } else { rows(v) })),
-            ),
-            Self::Fun(ps, row, result) => Self::Fun(
-                ps.iter().map(subst).collect(),
-                row.replace_free(types, rows),
-                Box::new(subst(result)),
-            ),
-            Self::Con(n, ps) => Self::Con(*n, ps.iter().map(subst).collect()),
-            Self::App(h, a) => Self::app(subst(h), subst(a)),
-            Self::Tuple(ts) => Self::Tuple(ts.iter().map(subst).collect()),
-            Self::UnboxedTuple(ts) => Self::UnboxedTuple(ts.iter().map(subst).collect()),
-            Self::UnboxedRecord(fs) => {
-                Self::UnboxedRecord(fs.iter().map(|(n, t)| (*n, subst(t))).collect())
-            }
-            Self::OrNull(a) => Self::OrNull(Box::new(subst(a))),
-            Self::Coeffect(a, r) => Self::Coeffect(Box::new(subst(a)), r.clone()),
-            Self::Row(r) => Self::Row(r.replace_free(types, rows)),
-            other => other.clone(),
-        }
+        rebuild_type(&mut Free::new(types, rows), self)
     }
 
+    // Row label arguments are not inspected: only a type former or an open
+    // row tail outside every label makes a type polymorphic here.
+    #[must_use]
     pub fn is_mono(&self) -> bool {
-        match self {
-            Self::Forall(..) | Self::RowForall(..) => false,
-            Self::Fun(ps, row, r) => {
-                ps.iter().all(Self::is_mono) && row.is_mono_row() && r.is_mono()
+        let mut work: Work<&Self> = smallvec![self];
+        while let Some(ty) = work.pop() {
+            match ty {
+                Self::Forall(..) | Self::RowForall(..) => return false,
+                Self::Row(row) if !row.is_mono_row() => return false,
+                Self::Fun(ps, row, r) => {
+                    if !row.is_mono_row() {
+                        return false;
+                    }
+                    work.extend(ps);
+                    work.push(r);
+                }
+                Self::Con(_, ps) | Self::Tuple(ps) | Self::UnboxedTuple(ps) => work.extend(ps),
+                Self::UnboxedRecord(fs) => work.extend(fs.iter().map(|(_, t)| t)),
+                Self::App(h, a) => work.extend([&**h, &**a]),
+                Self::OrNull(a) | Self::Coeffect(a, _) => work.push(a),
+                _ => {}
             }
-            Self::Con(_, ps) | Self::Tuple(ps) | Self::UnboxedTuple(ps) => {
-                ps.iter().all(Self::is_mono)
-            }
-            Self::UnboxedRecord(fs) => fs.iter().all(|(_, t)| t.is_mono()),
-            Self::App(h, a) => h.is_mono() && a.is_mono(),
-            Self::OrNull(a) | Self::Coeffect(a, _) => a.is_mono(),
-            Self::Row(r) => r.is_mono_row(),
-            _ => true,
         }
+        true
     }
 
     #[must_use]
@@ -768,7 +644,9 @@ impl Type {
     // polymorphism) or threaded through a `Row`-kinded data type (`Cmd(a, {e})`)
     // occurs more than once, or not as a bare tail, so it is never suppressed.
     // The structural type is untouched; only the rendering drops these.
-    fn phantom_rows(&self) -> BTreeSet<Sym> {
+    /// Outermost latent row binders suppressed by scheme display.
+    #[must_use]
+    pub fn phantom_rows(&self) -> BTreeSet<Sym> {
         // Only the scheme's own outermost quantifier prefix carries auto-opened
         // latent tails. An inner (rank-N) `forall e. (Int) -> Int ! {e}` the user
         // wrote on a parameter is a real constraint (the argument must be effect
@@ -799,197 +677,427 @@ impl Type {
     // `total`: every appearance of each row variable. `tail`: only appearances as
     // the trailing variable of an arrow's effect row. See `phantom_rows`.
     fn row_var_stats(&self, total: &mut BTreeMap<Sym, usize>, tail: &mut BTreeMap<Sym, usize>) {
+        self.visit_structure(
+            |t| {
+                if let Self::Fun(_, r, _) = t {
+                    if let EffRow::Var(name) = r.tail() {
+                        *tail.entry(*name).or_default() += 1;
+                    }
+                }
+            },
+            |r| {
+                if let EffRow::Var(name) = r {
+                    *total.entry(*name).or_default() += 1;
+                }
+            },
+        );
+    }
+    /// Visit types and each row cell, including type arguments inside labels.
+    pub fn visit_structure(
+        &self,
+        mut visit_type: impl FnMut(&Self),
+        mut visit_row: impl FnMut(&EffRow),
+    ) {
         enum Task<'a> {
             Type(&'a Type),
             Row(&'a EffRow),
         }
 
-        let mut work = vec![Task::Type(self)];
+        let mut work: Work<Task<'_>> = smallvec![Task::Type(self)];
         while let Some(task) = work.pop() {
             match task {
-                Task::Type(ty) => match ty {
-                    Self::Forall(_, body) | Self::RowForall(_, body) => {
-                        work.push(Task::Type(body));
-                    }
-                    Self::Fun(params, row, result) => {
-                        if let EffRow::Var(name) = row.tail() {
-                            *tail.entry(*name).or_default() += 1;
+                Task::Type(ty) => {
+                    visit_type(ty);
+                    match ty {
+                        Self::Forall(_, body) | Self::RowForall(_, body) => {
+                            work.push(Task::Type(body));
                         }
-                        work.push(Task::Type(result));
-                        work.push(Task::Row(row));
-                        work.extend(params.iter().rev().map(Task::Type));
+                        Self::Fun(params, row, result) => {
+                            work.push(Task::Type(result));
+                            work.push(Task::Row(row));
+                            work.extend(params.iter().rev().map(Task::Type));
+                        }
+                        Self::Con(_, arguments)
+                        | Self::Tuple(arguments)
+                        | Self::UnboxedTuple(arguments) => {
+                            work.extend(arguments.iter().rev().map(Task::Type));
+                        }
+                        Self::UnboxedRecord(fields) => {
+                            work.extend(fields.iter().rev().map(|(_, ty)| Task::Type(ty)));
+                        }
+                        Self::App(head, argument) => {
+                            work.push(Task::Type(argument));
+                            work.push(Task::Type(head));
+                        }
+                        Self::OrNull(inner) | Self::Coeffect(inner, _) => {
+                            work.push(Task::Type(inner));
+                        }
+                        Self::Row(row) => work.push(Task::Row(row)),
+                        Self::Unit
+                        | Self::Int
+                        | Self::I64
+                        | Self::U64
+                        | Self::Bool
+                        | Self::Float
+                        | Self::Char
+                        | Self::Str
+                        | Self::Var(_)
+                        | Self::Exist(_)
+                        | Self::Nat(_) => {}
                     }
-                    Self::Con(_, arguments)
-                    | Self::Tuple(arguments)
-                    | Self::UnboxedTuple(arguments) => {
-                        work.extend(arguments.iter().rev().map(Task::Type));
+                }
+                Task::Row(row) => {
+                    visit_row(row);
+                    match row {
+                        EffRow::Extend(label, rest) => {
+                            work.push(Task::Row(rest));
+                            work.extend(label.args.iter().rev().map(Task::Type));
+                        }
+                        EffRow::Empty | EffRow::Exist(_) | EffRow::Var(_) => {}
                     }
-                    Self::UnboxedRecord(fields) => {
-                        work.extend(fields.iter().rev().map(|(_, ty)| Task::Type(ty)));
-                    }
-                    Self::App(head, argument) => {
-                        work.push(Task::Type(argument));
-                        work.push(Task::Type(head));
-                    }
-                    Self::OrNull(inner) | Self::Coeffect(inner, _) => {
-                        work.push(Task::Type(inner));
-                    }
-                    Self::Row(row) => work.push(Task::Row(row)),
-                    Self::Unit
-                    | Self::Int
-                    | Self::I64
-                    | Self::U64
-                    | Self::Bool
-                    | Self::Float
-                    | Self::Char
-                    | Self::Str
-                    | Self::Var(_)
-                    | Self::Exist(_)
-                    | Self::Nat(_) => {}
-                },
-                Task::Row(row) => match row {
-                    EffRow::Var(name) => *total.entry(*name).or_default() += 1,
-                    EffRow::Extend(label, rest) => {
-                        work.push(Task::Row(rest));
-                        work.extend(label.args.iter().rev().map(Task::Type));
-                    }
-                    EffRow::Empty | EffRow::Exist(_) => {}
-                },
+                }
             }
         }
     }
 
     fn show_p(&self, phantom: &BTreeSet<Sym>) -> String {
-        enum Task<'a> {
-            Type(&'a Type),
-            Text(&'static str),
-            Owned(String),
-        }
-
-        fn push_fields<'a>(
-            work: &mut Vec<Task<'a>>,
-            fields: impl DoubleEndedIterator<Item = &'a Type>,
-        ) {
-            let fields: Vec<_> = fields.collect();
-            let count = fields.len();
-            for (index, field) in fields.into_iter().enumerate().rev() {
-                if index + 1 < count {
-                    work.push(Task::Text(", "));
-                }
-                work.push(Task::Type(field));
-            }
-        }
-
-        let mut rendered = String::new();
-        let mut work = vec![Task::Type(self)];
-        while let Some(task) = work.pop() {
-            match task {
-                Task::Text(text) => rendered.push_str(text),
-                Task::Owned(text) => rendered.push_str(&text),
-                Task::Type(ty) => match ty {
-                    Self::Unit => rendered.push_str(kw::TY_UNIT),
-                    Self::Int => rendered.push_str(kw::TY_INT),
-                    Self::I64 => rendered.push_str(kw::TY_I64),
-                    Self::U64 => rendered.push_str(kw::TY_U64),
-                    Self::Bool => rendered.push_str(kw::TY_BOOL),
-                    Self::Float => rendered.push_str(kw::TY_FLOAT),
-                    Self::Char => rendered.push_str(kw::TY_CHAR),
-                    Self::Str => rendered.push_str(kw::TY_STRING),
-                    Self::Var(name) => rendered.push_str(name.as_str()),
-                    Self::Exist(id) => {
-                        rendered.push('?');
-                        rendered.push_str(&id.to_string());
-                    }
-                    Self::Forall(..) | Self::RowForall(..) => {
-                        let mut names = Vec::new();
-                        let mut body = ty;
-                        while let Self::Forall(name, inner) | Self::RowForall(name, inner) = body {
-                            if !phantom.contains(name) {
-                                names.push(name.as_str());
-                            }
-                            body = inner;
-                        }
-                        if !names.is_empty() {
-                            rendered.push_str("forall ");
-                            rendered.push_str(&names.join(" "));
-                            rendered.push_str(". ");
-                        }
-                        work.push(Task::Type(body));
-                    }
-                    Self::Fun(params, row, result) => {
-                        rendered.push('(');
-                        let row = show_row_p(row, phantom)
-                            .map_or_else(String::new, |row| format!(" ! {row}"));
-                        work.push(Task::Owned(row));
-                        work.push(Task::Type(result));
-                        work.push(Task::Owned(format!(") {} ", kw::ARROW)));
-                        push_fields(&mut work, params.iter());
-                    }
-                    Self::App(..) => {
-                        let (head, arguments) = ty.spine();
-                        work.push(Task::Text(")"));
-                        push_fields(&mut work, arguments.into_iter());
-                        work.push(Task::Text("("));
-                        work.push(Task::Type(head));
-                    }
-                    Self::Con(name, arguments) if arguments.is_empty() => {
-                        rendered.push_str(name.as_str());
-                    }
-                    Self::Con(name, arguments) => {
-                        rendered.push_str(name.as_str());
-                        rendered.push('(');
-                        work.push(Task::Text(")"));
-                        push_fields(&mut work, arguments.iter());
-                    }
-                    Self::Tuple(fields) => {
-                        rendered.push('(');
-                        work.push(Task::Text(")"));
-                        push_fields(&mut work, fields.iter());
-                    }
-                    Self::UnboxedTuple(fields) => {
-                        rendered.push_str("#(");
-                        work.push(Task::Text(")"));
-                        push_fields(&mut work, fields.iter());
-                    }
-                    Self::UnboxedRecord(fields) => {
-                        rendered.push_str("#{ ");
-                        work.push(Task::Text(" }"));
-                        for (index, (name, field)) in fields.iter().enumerate().rev() {
-                            if index + 1 < fields.len() {
-                                work.push(Task::Text(", "));
-                            }
-                            work.push(Task::Type(field));
-                            work.push(Task::Text(" : "));
-                            work.push(Task::Owned(name.to_string()));
-                        }
-                    }
-                    Self::OrNull(inner) => {
-                        rendered.push_str(kw::TY_OR_NULL);
-                        rendered.push('(');
-                        work.push(Task::Text(")"));
-                        work.push(Task::Type(inner));
-                    }
-                    Self::Coeffect(inner, row) => {
-                        let parenthesized = matches!(
-                            **inner,
-                            Self::Fun(..) | Self::Forall(..) | Self::RowForall(..)
-                        );
-                        if parenthesized {
-                            rendered.push('(');
-                        }
-                        work.push(Task::Owned(format!(" {row}")));
-                        if parenthesized {
-                            work.push(Task::Text(")"));
-                        }
-                        work.push(Task::Type(inner));
-                    }
-                    Self::Row(row) => rendered.push_str(&row.show()),
-                    Self::Nat(value) => rendered.push_str(&value.to_string()),
-                },
-            }
-        }
-        rendered
+        render(Show::Type(self), phantom)
     }
+}
+
+/// A preorder walk of a type. See [`Type::subterms`].
+#[derive(Debug)]
+pub struct Subterms<'a> {
+    work: Vec<&'a Type>,
+    entered: Option<&'a Type>,
+}
+
+impl Subterms<'_> {
+    /// Leave out everything nested in the type just yielded.
+    pub const fn skip_children(&mut self) {
+        self.entered = None;
+    }
+}
+
+impl<'a> Iterator for Subterms<'a> {
+    type Item = &'a Type;
+
+    fn next(&mut self) -> Option<&'a Type> {
+        if let Some(parent) = self.entered.take() {
+            let start = self.work.len();
+            parent.each_child(&mut |child| self.work.push(child));
+            self.work[start..].reverse();
+        }
+        self.entered = self.work.pop();
+        self.entered
+    }
+}
+
+struct Solution<'w>(u32, &'w Type);
+
+impl<'a> Rebuild<'a> for Solution<'_> {
+    fn ty(&mut self, ty: &'a Type) -> Step<'a, Type> {
+        match ty {
+            Type::Exist(id) if *id == self.0 => Step::Done(self.1.clone()),
+            _ => Step::Walk,
+        }
+    }
+}
+
+struct RowSolution<'w>(u32, &'w EffRow);
+
+impl<'a> Rebuild<'a> for RowSolution<'_> {
+    fn row(&mut self, row: &'a EffRow) -> Step<'a, EffRow> {
+        match row {
+            EffRow::Exist(id) if *id == self.0 => Step::Done(self.1.clone()),
+            _ => Step::Walk,
+        }
+    }
+}
+
+struct MapRows<'f, F>(&'f F);
+
+impl<'a, F: Fn(&EffRow) -> EffRow> Rebuild<'a> for MapRows<'_, F> {
+    fn row(&mut self, row: &'a EffRow) -> Step<'a, EffRow> {
+        Step::Done((self.0)(row))
+    }
+    // A row rewrite never changes a head, so the application keeps its shape.
+    fn app(&mut self, head: Type, argument: Type) -> Type {
+        Type::App(Box::new(head), Box::new(argument))
+    }
+}
+
+/// Replaces free type and row variables. A quantifier hides its own name
+/// inside its body.
+struct Free<'f, 'w> {
+    types: &'f dyn Fn(Sym) -> Option<&'w Type>,
+    rows: &'f dyn Fn(Sym) -> Option<&'w EffRow>,
+    hidden_types: Vec<Sym>,
+    hidden_rows: Vec<Sym>,
+}
+
+impl<'f, 'w> Free<'f, 'w> {
+    fn new(
+        types: &'f dyn Fn(Sym) -> Option<&'w Type>,
+        rows: &'f dyn Fn(Sym) -> Option<&'w EffRow>,
+    ) -> Self {
+        Self {
+            types,
+            rows,
+            hidden_types: Vec::new(),
+            hidden_rows: Vec::new(),
+        }
+    }
+}
+
+impl<'a> Rebuild<'a> for Free<'_, '_> {
+    fn ty(&mut self, ty: &'a Type) -> Step<'a, Type> {
+        match ty {
+            Type::Var(name) if !self.hidden_types.contains(name) => {
+                (self.types)(*name).map_or(Step::Walk, |with| Step::Done(with.clone()))
+            }
+            _ => Step::Walk,
+        }
+    }
+
+    fn row(&mut self, row: &'a EffRow) -> Step<'a, EffRow> {
+        match row {
+            EffRow::Var(name) if !self.hidden_rows.contains(name) => {
+                (self.rows)(*name).map_or(Step::Walk, |with| Step::Done(with.clone()))
+            }
+            _ => Step::Walk,
+        }
+    }
+
+    fn scope(&mut self, binder: &'a Type, enter: bool) {
+        let (hidden, name) = match binder {
+            Type::Forall(name, _) => (&mut self.hidden_types, *name),
+            Type::RowForall(name, _) => (&mut self.hidden_rows, *name),
+            _ => return,
+        };
+        if enter {
+            hidden.push(name);
+        } else {
+            hidden.pop();
+        }
+    }
+}
+
+enum Show<'a> {
+    Type(&'a Type),
+    /// A label argument, shown as a scheme of its own.
+    Argument(&'a Type),
+    /// The end of a label argument.
+    Leave,
+    /// A row, and whether it annotates an arrow. An arrow's row drops a
+    /// phantom tail and prints nothing at all when nothing is left.
+    Row(&'a EffRow, bool),
+    Label(&'a Label),
+    /// Sort this many rendered labels and close the row over its tail.
+    Close(usize, String, bool),
+    Text(&'static str),
+    Owned(String),
+}
+
+fn push_fields<'a>(
+    work: &mut Vec<Show<'a>>,
+    fields: impl DoubleEndedIterator<Item = &'a Type>,
+    show: fn(&'a Type) -> Show<'a>,
+) {
+    let mut last = true;
+    for field in fields.rev() {
+        if !last {
+            work.push(Show::Text(", "));
+        }
+        last = false;
+        work.push(show(field));
+    }
+}
+
+// One renderer for types, rows and labels, so a row nested in a label
+// argument nested in a row costs heap work items, not native frames. Each
+// label is rendered into a buffer of its own because a row prints its labels
+// sorted by their rendered text.
+fn render(root: Show<'_>, phantom: &BTreeSet<Sym>) -> String {
+    let mut scopes: Vec<BTreeSet<Sym>> = Vec::new();
+    let mut buffers = vec![String::new()];
+    let mut work = vec![root];
+    while let Some(task) = work.pop() {
+        let phantom = scopes.last().unwrap_or(phantom);
+        let ty = match task {
+            Show::Type(ty) => ty,
+            Show::Argument(ty) => {
+                // Only a quantified argument has latent rows of its own.
+                scopes.push(if matches!(ty, Type::Forall(..) | Type::RowForall(..)) {
+                    ty.phantom_rows()
+                } else {
+                    BTreeSet::new()
+                });
+                work.extend([Show::Leave, Show::Type(ty)]);
+                continue;
+            }
+            Show::Leave => {
+                scopes.pop();
+                continue;
+            }
+            Show::Row(row, arrow) => {
+                let tail = match row.tail() {
+                    EffRow::Var(v) if arrow && phantom.contains(v) => String::new(),
+                    EffRow::Var(v) => v.to_string(),
+                    EffRow::Exist(v) => format!("?r{v}"),
+                    EffRow::Empty | EffRow::Extend(..) => String::new(),
+                };
+                let labels = row.labels();
+                work.push(Show::Close(labels.len(), tail, arrow));
+                work.extend(labels.into_iter().rev().map(Show::Label));
+                continue;
+            }
+            Show::Label(label) => {
+                buffers.push(label.name.to_string());
+                if !label.args.is_empty() {
+                    work.push(Show::Text(")"));
+                    push_fields(&mut work, label.args.iter(), Show::Argument);
+                    work.push(Show::Text("("));
+                }
+                continue;
+            }
+            // A row is a multiset, so its labels print in a canonical
+            // (name-sorted) order rather than the order inference happened to
+            // absorb them; the absorb order is not stable across runs (it
+            // follows interner state), and an unstable signature display would
+            // make snapshots flaky. Repeated labels are kept, not merged:
+            // `{E, E}` shows both copies. The tail row variable, if any, stays
+            // last.
+            Show::Close(count, tail, arrow) => {
+                let mut parts = buffers.split_off(buffers.len() - count);
+                parts.sort();
+                if !tail.is_empty() {
+                    parts.push(tail);
+                }
+                if !arrow || !parts.is_empty() {
+                    let rendered = buffers.last_mut().expect("a row renders into a buffer");
+                    rendered.push_str(if arrow { " ! {" } else { "{" });
+                    rendered.push_str(&parts.join(", "));
+                    rendered.push('}');
+                }
+                continue;
+            }
+            Show::Text(text) => {
+                buffers
+                    .last_mut()
+                    .expect("text has a buffer")
+                    .push_str(text);
+                continue;
+            }
+            Show::Owned(text) => {
+                buffers
+                    .last_mut()
+                    .expect("text has a buffer")
+                    .push_str(&text);
+                continue;
+            }
+        };
+        let rendered = buffers.last_mut().expect("a type renders into a buffer");
+        match ty {
+            Type::Unit => rendered.push_str(kw::TY_UNIT),
+            Type::Int => rendered.push_str(kw::TY_INT),
+            Type::I64 => rendered.push_str(kw::TY_I64),
+            Type::U64 => rendered.push_str(kw::TY_U64),
+            Type::Bool => rendered.push_str(kw::TY_BOOL),
+            Type::Float => rendered.push_str(kw::TY_FLOAT),
+            Type::Char => rendered.push_str(kw::TY_CHAR),
+            Type::Str => rendered.push_str(kw::TY_STRING),
+            Type::Var(name) => rendered.push_str(name.as_str()),
+            Type::Exist(id) => {
+                rendered.push('?');
+                rendered.push_str(&id.to_string());
+            }
+            Type::Forall(..) | Type::RowForall(..) => {
+                let mut names = Vec::new();
+                let mut body = ty;
+                while let Type::Forall(name, inner) | Type::RowForall(name, inner) = body {
+                    if !phantom.contains(name) {
+                        names.push(name.as_str());
+                    }
+                    body = inner;
+                }
+                if !names.is_empty() {
+                    rendered.push_str("forall ");
+                    rendered.push_str(&names.join(" "));
+                    rendered.push_str(". ");
+                }
+                work.push(Show::Type(body));
+            }
+            Type::Fun(params, row, result) => {
+                rendered.push('(');
+                work.push(Show::Row(row, true));
+                work.push(Show::Type(result));
+                work.push(Show::Owned(format!(") {} ", kw::ARROW)));
+                push_fields(&mut work, params.iter(), Show::Type);
+            }
+            Type::App(..) => {
+                let (head, arguments) = ty.spine();
+                work.push(Show::Text(")"));
+                push_fields(&mut work, arguments.into_iter(), Show::Type);
+                work.push(Show::Text("("));
+                work.push(Show::Type(head));
+            }
+            Type::Con(name, arguments) if arguments.is_empty() => {
+                rendered.push_str(name.as_str());
+            }
+            Type::Con(name, arguments) => {
+                rendered.push_str(name.as_str());
+                rendered.push('(');
+                work.push(Show::Text(")"));
+                push_fields(&mut work, arguments.iter(), Show::Type);
+            }
+            Type::Tuple(fields) => {
+                rendered.push('(');
+                work.push(Show::Text(")"));
+                push_fields(&mut work, fields.iter(), Show::Type);
+            }
+            Type::UnboxedTuple(fields) => {
+                rendered.push_str("#(");
+                work.push(Show::Text(")"));
+                push_fields(&mut work, fields.iter(), Show::Type);
+            }
+            Type::UnboxedRecord(fields) => {
+                rendered.push_str("#{ ");
+                work.push(Show::Text(" }"));
+                for (index, (name, field)) in fields.iter().enumerate().rev() {
+                    if index + 1 < fields.len() {
+                        work.push(Show::Text(", "));
+                    }
+                    work.push(Show::Type(field));
+                    work.push(Show::Text(" : "));
+                    work.push(Show::Owned(name.to_string()));
+                }
+            }
+            Type::OrNull(inner) => {
+                rendered.push_str(kw::TY_OR_NULL);
+                rendered.push('(');
+                work.push(Show::Text(")"));
+                work.push(Show::Type(inner));
+            }
+            Type::Coeffect(inner, row) => {
+                let parenthesized = matches!(
+                    **inner,
+                    Type::Fun(..) | Type::Forall(..) | Type::RowForall(..)
+                );
+                if parenthesized {
+                    rendered.push('(');
+                }
+                work.push(Show::Owned(format!(" {row}")));
+                if parenthesized {
+                    work.push(Show::Text(")"));
+                }
+                work.push(Show::Type(inner));
+            }
+            Type::Row(row) => work.push(Show::Row(row, false)),
+            Type::Nat(value) => rendered.push_str(&value.to_string()),
+        }
+    }
+    buffers.pop().expect("rendering leaves its result")
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1006,7 +1114,7 @@ enum FreeVarTask<'a> {
 
 fn collect_free_vars(ty: &Type, kind: RigidVarKind, acc: &mut BTreeSet<Sym>) {
     let mut bound: BTreeMap<Sym, usize> = BTreeMap::new();
-    let mut work = vec![FreeVarTask::Type(ty)];
+    let mut work: Work<FreeVarTask<'_>> = smallvec![FreeVarTask::Type(ty)];
     while let Some(task) = work.pop() {
         match task {
             FreeVarTask::Type(ty) => match ty {
@@ -1086,29 +1194,6 @@ fn collect_free_vars(ty: &Type, kind: RigidVarKind, acc: &mut BTreeSet<Sym>) {
     }
 }
 
-// Render an effect row, dropping a trailing phantom row variable. Returns `None`
-// when nothing is left to show (an empty row, or a bare phantom tail), so the
-// arrow prints with no `! {..}` annotation.
-fn show_row_p(row: &EffRow, phantom: &BTreeSet<Sym>) -> Option<String> {
-    let mut parts: Vec<String> = row.labels().into_iter().map(Label::show).collect();
-    parts.sort();
-    let tail_s = match row.tail() {
-        EffRow::Empty => String::new(),
-        EffRow::Var(v) if phantom.contains(v) => String::new(),
-        EffRow::Var(v) => v.to_string(),
-        EffRow::Exist(v) => format!("?r{v}"),
-        EffRow::Extend(..) => unreachable!(),
-    };
-    if !tail_s.is_empty() {
-        parts.push(tail_s);
-    }
-    if parts.is_empty() {
-        None
-    } else {
-        Some(format!("{{{}}}", parts.join(", ")))
-    }
-}
-
 #[must_use]
 pub fn show_effects(e: &Effects) -> String {
     if e.is_empty() {
@@ -1168,5 +1253,54 @@ mod tests {
                 Type::RowForall(a, Box::new(row(Type::Var(b), EffRow::Var(a)))),
             ])
         );
+    }
+
+    // Deep enough to overrun a native walk many times over, and mixed so
+    // every child position crosses the native depth limit.
+    const DEEP_TYPE_DEPTH: usize = 200_000;
+
+    fn deep_type(leaf: Type) -> Type {
+        nested(DEEP_TYPE_DEPTH, leaf)
+    }
+
+    fn nested(depth: usize, leaf: Type) -> Type {
+        let effect = Sym::from("State");
+        (0..depth).fold(leaf, |inner, level| match level % 4 {
+            0 => Type::OrNull(Box::new(inner)),
+            1 => Type::Tuple(vec![Type::Int, inner]),
+            2 => Type::Fun(vec![Type::Bool], EffRow::Empty, Box::new(inner)),
+            _ => Type::Row(EffRow::Extend(
+                Label {
+                    name: effect,
+                    args: vec![inner],
+                },
+                Box::new(EffRow::Empty),
+            )),
+        })
+    }
+
+    #[test]
+    fn deep_types_copy_compare_and_drop_on_an_ordinary_stack() {
+        let ty = deep_type(Type::Int);
+        let copy = ty.clone();
+        assert_eq!(ty, copy);
+        assert!(ty < deep_type(Type::Bool));
+        drop(copy);
+    }
+
+    // A printed label is spliced into the row around it, so rendering costs
+    // the square of the row nesting and gets a shallower type.
+    const RENDERED_DEPTH: usize = DEEP_TYPE_DEPTH / 10;
+
+    #[test]
+    fn deep_types_walk_substitute_and_render_on_an_ordinary_stack() {
+        let a = Sym::from("a");
+        let open = deep_type(Type::Var(a));
+        assert_eq!(open.subterms().filter(|t| **t == Type::Var(a)).count(), 1);
+        let closed = open.subst_var(a, &Type::Int);
+        assert!(closed == deep_type(Type::Int) && closed.is_mono());
+        assert_eq!(closed.map_rows(&EffRow::clone), closed);
+        let shown = nested(RENDERED_DEPTH, Type::Var(a)).show();
+        assert_eq!(shown.matches("State").count(), RENDERED_DEPTH / 4);
     }
 }

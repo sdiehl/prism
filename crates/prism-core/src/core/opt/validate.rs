@@ -13,7 +13,6 @@ use self::Stop::Unsupported;
 use super::CorePass;
 use crate::core::builtins::{Builtin, FloatOp};
 use crate::core::cbpv::{Comp, Core, CoreFn, CoreOp, CorePat, IoOp, NegLane, Value};
-use crate::core::work::on_core_stack;
 
 const LANGUAGE: &str = "strict-core-v4";
 const VALIDATOR: &str = "relational-v4";
@@ -752,7 +751,7 @@ pub fn verify(
     after: &Core,
 ) -> Result<(), String> {
     let mut r = Report::default();
-    let check = on_core_stack(|| r.check(pass, pipeline, before, after));
+    let check = r.check(pass, pipeline, before, after);
     let name = pass.name();
     eprintln!(
         "verify-opt pass={name} valid={} invalid={} unsupported={} limited={} infrastructure={} cached={} changed={} changed_valid={}",

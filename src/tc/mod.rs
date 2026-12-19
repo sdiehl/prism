@@ -1,4 +1,5 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
+use std::ffi::OsStr;
 
 use marginalia::Span;
 
@@ -35,7 +36,7 @@ pub(crate) use seed::{SeedClassMethod, TypecheckSeedBuilder};
 pub use seed::{TypecheckSeed, TypecheckSeedError};
 use session::{
     BodyWitness, EffectOperationUses, Entry, HandlerFrame, HoleSite, IndexOp, OperationUses,
-    RowScope, SelfRef, Tc, TcErr, Wanted,
+    RowScope, SelfRef, Session, Tc, TcErr, Wanted,
 };
 mod subsume;
 #[cfg(test)]
@@ -142,12 +143,17 @@ fn finalize_fn(
             *declared_counts.entry(Sym::from(&l.name)).or_default() += 1;
         }
         for (eff, demanded) in &inferred_counts {
-            if *demanded > declared_counts.get(eff).copied().unwrap_or_default() {
+            if !d
+                .eff_tail
+                .as_deref()
+                .is_some_and(|v| v.starts_with(names::WILD))
+                && *demanded > declared_counts.get(eff).copied().unwrap_or_default()
+            {
                 return Err(ErrKind::UndeclaredEffect {
                     name: d.name.clone(),
                     eff: eff.to_string(),
                 }
-                .at(d.body.span));
+                .at(d.span));
             }
         }
         // An open tail can supply missing occurrences through a callback.
@@ -198,18 +204,27 @@ pub fn check_allow_holes(prog: &Program<Core>) -> Result<Checked, TypeError> {
     check_seeded_allow_holes(prog, &TypecheckSeed::default())
 }
 
-/// Typecheck while collecting each expression node's canonical inferred type
-/// and evaluation-effect row. This is deliberately crate-private: it is the
+/// The judgment behind every entry point. `tooltips` also collects each
+/// expression node's canonical inferred type and evaluation-effect row: the
 /// analysis path for `dump typespans` and documentation tooltips, never an
-/// alternate compilation policy.
-pub(crate) fn check_tooltips(prog: &Program<Core>) -> Result<Checked, TypeError> {
-    // Tooltips are an observation surface, not a judgment: a typed hole is
-    // retained (its report carries the inferred type the hover shows) rather
-    // than promoted to the error `check` raises.
-    let seed = TypecheckSeed::default();
-    let checked = check_seeded_mode(prog, &seed, true)?;
-    check_portable_captures_checked(prog, &checked, &seed)?;
-    Ok(checked)
+/// alternate compilation policy. A typed hole is retained as a report under
+/// `holes` or `tooltips` (an observation surface shows the type inferred for
+/// it) and raised otherwise. `trace` names the file that receives one line per
+/// rule application.
+pub(crate) fn check_requested(
+    prog: &Program<Core>,
+    seed: &TypecheckSeed,
+    tooltips: bool,
+    holes: bool,
+    trace: Option<&OsStr>,
+) -> Result<Checked, TypeError> {
+    let checked = check_seeded_mode(prog, seed, tooltips, trace)?;
+    check_portable_captures_checked(prog, &checked, seed)?;
+    if holes || tooltips || checked.reports.holes.is_empty() {
+        Ok(checked)
+    } else {
+        Err(hole_error(&checked.reports.holes))
+    }
 }
 
 /// Typecheck one program against already checked dependency facts.
@@ -217,12 +232,7 @@ pub(crate) fn check_tooltips(prog: &Program<Core>) -> Result<Checked, TypeError>
 /// # Errors
 /// Fails when the local program or its use of an imported fact does not typecheck.
 pub fn check_seeded(prog: &Program<Core>, seed: &TypecheckSeed) -> Result<Checked, TypeError> {
-    let checked = check_seeded_allow_holes(prog, seed)?;
-    if checked.reports.holes.is_empty() {
-        Ok(checked)
-    } else {
-        Err(hole_error(&checked.reports.holes))
-    }
+    check_requested(prog, seed, false, false, None)
 }
 
 /// Seeded form of [`check_allow_holes`].
@@ -234,9 +244,7 @@ pub fn check_seeded_allow_holes(
     prog: &Program<Core>,
     seed: &TypecheckSeed,
 ) -> Result<Checked, TypeError> {
-    let checked = check_seeded_mode(prog, seed, false)?;
-    check_portable_captures_checked(prog, &checked, seed)?;
-    Ok(checked)
+    check_requested(prog, seed, false, true, None)
 }
 
 /// The signatures a program's own constructor and operation declarations put in
@@ -261,6 +269,7 @@ fn check_seeded_mode(
     prog: &Program<Core>,
     seed: &TypecheckSeed,
     track_tooltips: bool,
+    trace: Option<&OsStr>,
 ) -> Result<Checked, TypeError> {
     let (mut data, mut ctors, mut eff_ops, mut env) = env::build_data(prog, seed.data_types())?;
     // The seed is the ambient foundation: the prelude, the embedded standard
@@ -365,69 +374,22 @@ fn check_seeded_mode(
             },
         );
     }
-    let field_res;
-    let unboxed_field;
-    let shape_indexed;
-    let path_res;
-    let fixed;
-    let span_types;
-    let tooltip_rows;
-    let method_effects;
-    let handler_nodes;
-    let handler_residuals;
-    let generalized_lets;
-    let dicts;
-    let constrained_final;
-    let mut holes;
-    {
-        let mut tc = Tc {
-            ctx: (0..seeds).map(Entry::Ex).collect(),
-            next: seeds,
-            seeds,
-            ctors: &ctors,
-            data: &data,
-            eff_ops: &eff_ops,
-            field_res: BTreeMap::new(),
-            unboxed_field: BTreeMap::new(),
-            shape_indexed: BTreeMap::new(),
-            path_res: PathRes::new(),
-            fixed: BTreeMap::new(),
-            span_types: BTreeMap::new(),
-            track_tooltips,
-            pending_tooltip_rows: Vec::new(),
-            tooltip_rows: BTreeMap::new(),
-            method_effects: BTreeMap::new(),
-            touched_tooltip_rows: BTreeSet::new(),
-            tooltip_row_scaffolds: BTreeSet::new(),
-            body_witness: BTreeMap::new(),
-            pending: Vec::new(),
-            decl_renames: None,
-            decl_rows: None,
-            deferred_spans: std::collections::VecDeque::new(),
-            hole_sites: Vec::new(),
-            holes: Vec::new(),
-            or_null_sites: Vec::new(),
-            classes: &classes,
-            instances: &instances,
-            inst_keys: &inst_keys,
-            canonical: &canonical,
+    let mut facts = {
+        let mut tc = Tc::new(
+            Session {
+                ctors: &ctors,
+                data: &data,
+                eff_ops: &eff_ops,
+                classes: &classes,
+                instances: &instances,
+                inst_keys: &inst_keys,
+                canonical: &canonical,
+                seeds,
+                track_tooltips,
+                trace,
+            },
             constrained,
-            cur_self: None,
-            wanted: Vec::new(),
-            num_default: Vec::new(),
-            neg_default: Vec::new(),
-            index_ops: Vec::new(),
-            dicts: BTreeMap::new(),
-            row_ctx: Vec::new(),
-            cur_row: None,
-            handler_stack: Vec::new(),
-            pending_residuals: Vec::new(),
-            operation_uses: OperationUses::default(),
-            precise_calls: BTreeMap::new(),
-            handler_nodes: BTreeSet::new(),
-            handler_residuals: BTreeMap::new(),
-            generalized_lets: BTreeSet::new(),
-        };
+        );
         // Check each strongly-connected component after its callee components, so
         // a forward reference (notably one into a stdlib module merged after the
         // prelude) sees a generalized type, not a structure-free stub. A singleton
@@ -460,7 +422,7 @@ fn check_seeded_mode(
                     // in `check_instance`) read the same principal inferred row.
                     let ty = tc.infer_decl(&env, d).map_err(|e| e.in_fn(&d.name))?;
                     env.insert(Sym::from(&d.name), ty.clone());
-                    let witness = tc.body_witness.get(&d.name).ok_or_else(|| {
+                    let witness = tc.module.body_witness.get(&d.name).ok_or_else(|| {
                         TypeError::InternalInvariant {
                             msg: format!("no body-effect witness recorded for `{}`", d.name),
                         }
@@ -483,7 +445,7 @@ fn check_seeded_mode(
                             pure: true,
                         });
                     } else {
-                        let witness = tc.body_witness.get(&d.name).ok_or_else(|| {
+                        let witness = tc.module.body_witness.get(&d.name).ok_or_else(|| {
                             TypeError::InternalInvariant {
                                 msg: format!("no body-effect witness recorded for `{}`", d.name),
                             }
@@ -510,22 +472,11 @@ fn check_seeded_mode(
         }
         // Every `This(e)` element is now zonked; hold each to the non-null rule.
         tc.check_or_null_sites()?;
-        field_res = tc.field_res;
-        unboxed_field = tc.unboxed_field;
-        shape_indexed = tc.shape_indexed;
-        path_res = tc.path_res;
-        fixed = tc.fixed;
-        span_types = tc.span_types;
-        tooltip_rows = tc.tooltip_rows;
-        method_effects = std::mem::take(&mut tc.method_effects);
-        handler_nodes = tc.handler_nodes;
-        handler_residuals = tc.handler_residuals;
-        generalized_lets = tc.generalized_lets;
-        dicts = tc.dicts;
-        constrained_final = tc.constrained;
-        holes = tc.holes;
-    }
-    holes.sort_by_key(|h| (h.start, h.end, h.name.clone()));
+        tc.module
+    };
+    facts
+        .holes
+        .sort_by_key(|h| (h.start, h.end, h.name.clone()));
     // Restore declaration order: `infos` was filled in dependency order, but
     // consumers (signatures listing, snapshots) expect source order.
     {
@@ -546,17 +497,17 @@ fn check_seeded_mode(
             eff_ops,
         },
         facts: NodeFacts::from_tables(
-            field_res,
-            unboxed_field,
-            shape_indexed,
-            path_res,
-            fixed,
-            span_types,
-            dicts,
-            tooltip_rows,
-            handler_nodes,
-            handler_residuals,
-            generalized_lets,
+            facts.field_res,
+            facts.unboxed_field,
+            facts.shape_indexed,
+            facts.path_res,
+            facts.fixed,
+            facts.span_types,
+            facts.dicts,
+            facts.tooltip_rows,
+            facts.handler_nodes,
+            facts.handler_residuals,
+            facts.generalized_lets,
         ),
         dispatch: DispatchFacts {
             classes,
@@ -564,10 +515,13 @@ fn check_seeded_mode(
             inst_keys,
             canonical,
             methods,
-            method_effects,
-            constrained: constrained_final,
+            method_effects: facts.method_effects,
+            constrained: facts.constrained,
         },
-        reports: Reports { warnings, holes },
+        reports: Reports {
+            warnings,
+            holes: facts.holes,
+        },
     }))
 }
 
@@ -709,54 +663,21 @@ pub(crate) fn infer_in_scope(
     // Re-inference shares `eff_ops`, whose var-state markers lowered to the
     // pinned existentials below `seeds`. The fresh context must seed the same
     // floor, else subsume references existentials that do not exist.
-    let mut tc = Tc {
-        ctx: (0..checked.interface.seeds).map(Entry::Ex).collect(),
-        next: checked.interface.seeds,
-        seeds: checked.interface.seeds,
-        ctors: &checked.defs.ctors,
-        data: &checked.defs.data,
-        eff_ops: &checked.defs.eff_ops,
-        field_res: BTreeMap::new(),
-        unboxed_field: BTreeMap::new(),
-        shape_indexed: BTreeMap::new(),
-        path_res: PathRes::new(),
-        fixed: BTreeMap::new(),
-        span_types: BTreeMap::new(),
-        track_tooltips: false,
-        pending_tooltip_rows: Vec::new(),
-        tooltip_rows: BTreeMap::new(),
-        method_effects: BTreeMap::new(),
-        touched_tooltip_rows: BTreeSet::new(),
-        tooltip_row_scaffolds: BTreeSet::new(),
-        body_witness: BTreeMap::new(),
-        pending: Vec::new(),
-        decl_renames: None,
-        decl_rows: None,
-        deferred_spans: std::collections::VecDeque::new(),
-        hole_sites: Vec::new(),
-        holes: Vec::new(),
-        or_null_sites: Vec::new(),
-        classes: &checked.dispatch.classes,
-        instances: &checked.dispatch.instances,
-        inst_keys: &checked.dispatch.inst_keys,
-        canonical: &checked.dispatch.canonical,
-        constrained: checked.dispatch.constrained.clone(),
-        cur_self: None,
-        wanted: Vec::new(),
-        num_default: Vec::new(),
-        neg_default: Vec::new(),
-        index_ops: Vec::new(),
-        dicts: BTreeMap::new(),
-        row_ctx: Vec::new(),
-        cur_row: None,
-        handler_stack: Vec::new(),
-        pending_residuals: Vec::new(),
-        operation_uses: OperationUses::default(),
-        precise_calls: BTreeMap::new(),
-        handler_nodes: BTreeSet::new(),
-        handler_residuals: BTreeMap::new(),
-        generalized_lets: BTreeSet::new(),
-    };
+    let mut tc = Tc::new(
+        Session {
+            ctors: &checked.defs.ctors,
+            data: &checked.defs.data,
+            eff_ops: &checked.defs.eff_ops,
+            classes: &checked.dispatch.classes,
+            instances: &checked.dispatch.instances,
+            inst_keys: &checked.dispatch.inst_keys,
+            canonical: &checked.dispatch.canonical,
+            seeds: checked.interface.seeds,
+            track_tooltips: false,
+            trace: None,
+        },
+        checked.dispatch.constrained.clone(),
+    );
     let (t, effs) = tc.scoped_effects(|tc| {
         let t = tc.synth(env, e)?;
         tc.resolve_all()?;
@@ -766,28 +687,29 @@ pub(crate) fn infer_in_scope(
     tc.flush_holes();
     let t = tc.apply(&t);
     let g = tc.generalize(env, &t);
-    tc.holes.sort_by_key(|h| (h.start, h.end, h.name.clone()));
-    let dicts = tc.dicts;
-    #[cfg(feature = "native")]
-    let facts = NodeFacts::from_tables(
-        tc.field_res,
-        tc.unboxed_field,
-        tc.shape_indexed,
-        tc.path_res,
-        tc.fixed,
-        tc.span_types,
-        dicts.clone(),
-        tc.tooltip_rows,
-        tc.handler_nodes,
-        tc.handler_residuals,
-        tc.generalized_lets,
-    );
+    let mut facts = tc.module;
+    facts
+        .holes
+        .sort_by_key(|h| (h.start, h.end, h.name.clone()));
+    let dicts = facts.dicts;
     Ok(CheckedExpr {
         ty: g,
         effects: effs,
         #[cfg(feature = "native")]
-        facts,
-        holes: tc.holes,
+        facts: NodeFacts::from_tables(
+            facts.field_res,
+            facts.unboxed_field,
+            facts.shape_indexed,
+            facts.path_res,
+            facts.fixed,
+            facts.span_types,
+            dicts.clone(),
+            facts.tooltip_rows,
+            facts.handler_nodes,
+            facts.handler_residuals,
+            facts.generalized_lets,
+        ),
+        holes: facts.holes,
         dicts,
     })
 }
@@ -798,54 +720,21 @@ pub(crate) fn infer_in_scope(
 // Native-only with its two callers below: the CLI drives every type query.
 #[cfg(feature = "native")]
 fn query_tc(seed: &TypecheckSeed) -> Tc<'_> {
-    Tc {
-        ctx: session::Context::default(),
-        next: 0,
-        seeds: 0,
-        ctors: seed.constructors(),
-        data: seed.data_types(),
-        eff_ops: seed.effect_operations(),
-        field_res: BTreeMap::new(),
-        unboxed_field: BTreeMap::new(),
-        shape_indexed: BTreeMap::new(),
-        path_res: PathRes::new(),
-        fixed: BTreeMap::new(),
-        span_types: BTreeMap::new(),
-        track_tooltips: false,
-        pending_tooltip_rows: Vec::new(),
-        tooltip_rows: BTreeMap::new(),
-        method_effects: BTreeMap::new(),
-        touched_tooltip_rows: BTreeSet::new(),
-        tooltip_row_scaffolds: BTreeSet::new(),
-        body_witness: BTreeMap::new(),
-        pending: Vec::new(),
-        decl_renames: None,
-        decl_rows: None,
-        deferred_spans: std::collections::VecDeque::new(),
-        hole_sites: Vec::new(),
-        holes: Vec::new(),
-        or_null_sites: Vec::new(),
-        classes: seed.classes(),
-        instances: seed.instances(),
-        inst_keys: seed.instance_keys(),
-        canonical: seed.canonical_instances(),
-        constrained: seed.constrained().clone(),
-        cur_self: None,
-        wanted: Vec::new(),
-        num_default: Vec::new(),
-        neg_default: Vec::new(),
-        index_ops: Vec::new(),
-        dicts: BTreeMap::new(),
-        row_ctx: Vec::new(),
-        cur_row: None,
-        handler_stack: Vec::new(),
-        pending_residuals: Vec::new(),
-        operation_uses: OperationUses::default(),
-        precise_calls: BTreeMap::new(),
-        handler_nodes: BTreeSet::new(),
-        handler_residuals: BTreeMap::new(),
-        generalized_lets: BTreeSet::new(),
-    }
+    Tc::new(
+        Session {
+            ctors: seed.constructors(),
+            data: seed.data_types(),
+            eff_ops: seed.effect_operations(),
+            classes: seed.classes(),
+            instances: seed.instances(),
+            inst_keys: seed.instance_keys(),
+            canonical: seed.canonical_instances(),
+            seeds: 0,
+            track_tooltips: false,
+            trace: None,
+        },
+        seed.constrained().clone(),
+    )
 }
 
 /// Whether `actual` can be used where `expected` is required.
@@ -873,22 +762,22 @@ pub fn application_params(function: &Type, expected: &Type) -> Option<Vec<Type>>
     let mut tc = query_tc(&seed);
     let mut current = function.clone();
     let opened = loop {
-        current = match current {
+        current = match &current {
             Type::Forall(name, body) => {
                 let fresh = tc.push_ex();
-                body.subst_var(name, &Type::Exist(fresh))
+                body.subst_var(*name, &Type::Exist(fresh))
             }
             Type::RowForall(name, body) => {
                 let fresh = tc.push_ex_row();
-                body.subst_row_var(name, &EffRow::Exist(fresh))
+                body.subst_row_var(*name, &EffRow::Exist(fresh))
             }
-            other => break other,
+            _ => break current,
         };
     };
-    let Type::Fun(params, _effects, result) = opened else {
+    let Type::Fun(params, _effects, result) = &opened else {
         return None;
     };
-    tc.subtype(&result, expected).ok()?;
+    tc.subtype(result, expected).ok()?;
     let applied = Type::Tuple(params.iter().map(|param| tc.apply(param)).collect());
     let generalized = tc.generalize(&Env::new(), &applied);
     let mut body = &generalized;

@@ -188,6 +188,49 @@ pub fn each_var<'a>(c: &'a TypedComp, f: &mut impl FnMut(&'a TypedValue)) {
     }
 }
 
+pub(super) fn any_subcomp(root: &TypedComp, mut matches: impl FnMut(&TypedComp) -> bool) -> bool {
+    let mut pending = vec![root];
+    while let Some(comp) = pending.pop() {
+        if matches(comp) {
+            return true;
+        }
+        each_subcomp(comp, &mut |child| pending.push(child));
+    }
+    false
+}
+
+/// `root` and every computation beneath it that `children` enumerates, each
+/// parent before its children and siblings in the order they are enumerated.
+fn preorder<'a>(
+    root: &'a TypedComp,
+    children: impl Fn(&'a TypedComp, &mut Vec<&'a TypedComp>),
+) -> impl Iterator<Item = &'a TypedComp> {
+    let mut pending = vec![root];
+    std::iter::from_fn(move || {
+        let comp = pending.pop()?;
+        let start = pending.len();
+        children(comp, &mut pending);
+        pending[start..].reverse();
+        Some(comp)
+    })
+}
+
+/// Preorder over a computation and its nested sub-computations, thunk bodies
+/// excluded.
+pub fn subcomps(root: &TypedComp) -> impl Iterator<Item = &TypedComp> {
+    preorder(root, |comp, out| {
+        each_subcomp(comp, &mut |sub| out.push(sub));
+    })
+}
+
+/// Preorder over a computation and every subterm beneath it, thunk bodies
+/// included.
+pub fn subterms(root: &TypedComp) -> impl Iterator<Item = &TypedComp> {
+    preorder(root, |comp, out| {
+        each_subterm(comp, &mut |sub| out.push(sub));
+    })
+}
+
 pub fn each_subcomp<'a>(c: &'a TypedComp, f: &mut impl FnMut(&'a TypedComp)) {
     match c.kind() {
         TypedCompKind::Bind(m, _, n) => {
@@ -330,7 +373,6 @@ impl Visit for OpCollector<'_> {
 
 #[cfg(test)]
 mod tests {
-    use std::{mem, thread};
 
     use super::*;
     use crate::core::typed::{CompSig, CoreType, TypedBinder};
@@ -338,7 +380,6 @@ mod tests {
     use crate::types::Type;
 
     const DEEP_NODE_COUNT: usize = 50_000;
-    const ORDINARY_TEST_STACK: usize = 2 * 1024 * 1024;
 
     fn unit_value() -> TypedValue {
         TypedValue::new(CoreType::Source(Type::Unit), TypedValueKind::Unit)
@@ -353,74 +394,60 @@ mod tests {
 
     #[test]
     fn walk_queries_handle_deep_terms_on_an_ordinary_stack() {
-        thread::Builder::new()
-            .name("deep-effect-query-walks".into())
-            .stack_size(ORDINARY_TEST_STACK)
-            .spawn(|| {
-                let pure_thunk_type = CoreType::Thunk(Box::new(unit_return().sig().clone()));
-                let mut wrapped = TypedValue::new(
-                    pure_thunk_type.clone(),
-                    TypedValueKind::Thunk(Box::new(unit_return())),
-                );
-                for _ in 0..DEEP_NODE_COUNT {
-                    wrapped = TypedValue::new(
-                        pure_thunk_type.clone(),
-                        TypedValueKind::Reinterpret(Box::new(wrapped)),
-                    );
-                }
-                assert!(is_thunk(&wrapped));
-                mem::forget(wrapped);
-
-                let operation = Sym::new("Deep.perform");
-                let effect = TypedComp::new(
-                    CompSig::new(CoreType::Source(Type::Unit), EffRow::singleton(operation)),
-                    TypedCompKind::Do {
-                        operation,
-                        instantiation: Vec::new(),
-                        args: Vec::new(),
-                    },
-                );
-                let thunk_type = CoreType::Thunk(Box::new(effect.sig().clone()));
-                let mut nested =
-                    TypedValue::new(thunk_type, TypedValueKind::Thunk(Box::new(effect)));
-                for _ in 0..DEEP_NODE_COUNT {
-                    nested = TypedValue::new(
-                        CoreType::Source(Type::Unit),
-                        TypedValueKind::Tuple(vec![nested]),
-                    );
-                }
-                let mut top = Vec::new();
-                top_thunks_in_value(&nested, &mut top);
-                assert_eq!(top.len(), 1);
-                drop(top);
-
-                let mut body = TypedComp::new(
-                    CompSig::new(CoreType::Source(Type::Unit), EffRow::Empty),
-                    TypedCompKind::Return(nested),
-                );
-                for _ in 0..DEEP_NODE_COUNT {
-                    let sig = body.sig().clone();
-                    body = TypedComp::new(
-                        sig,
-                        TypedCompKind::Bind(
-                            Box::new(unit_return()),
-                            TypedBinder::new(Sym::new("ignored"), CoreType::Source(Type::Unit)),
-                            Box::new(body),
-                        ),
-                    );
-                }
-
-                let mut thunks = Vec::new();
-                thunks_in_comp(&body, &mut thunks);
-                assert_eq!(thunks.len(), 1);
-                let mut operations = BTreeSet::new();
-                collect_ops(&body, &mut operations);
-                assert_eq!(operations, BTreeSet::from([operation]));
-                assert!(!contains_mask(&body));
-                mem::forget(body);
-            })
-            .expect("spawn deep effect-query test")
-            .join()
-            .expect("deep effect-query test panicked");
+        let pure_thunk_type = CoreType::Thunk(Box::new(unit_return().sig().clone()));
+        let mut wrapped = TypedValue::new(
+            pure_thunk_type.clone(),
+            TypedValueKind::Thunk(Box::new(unit_return())),
+        );
+        for _ in 0..DEEP_NODE_COUNT {
+            wrapped = TypedValue::new(
+                pure_thunk_type.clone(),
+                TypedValueKind::Reinterpret(Box::new(wrapped)),
+            );
+        }
+        assert!(is_thunk(&wrapped));
+        let operation = Sym::new("Deep.perform");
+        let effect = TypedComp::new(
+            CompSig::new(CoreType::Source(Type::Unit), EffRow::singleton(operation)),
+            TypedCompKind::Do {
+                operation,
+                instantiation: Vec::new(),
+                args: Vec::new(),
+            },
+        );
+        let thunk_type = CoreType::Thunk(Box::new(effect.sig().clone()));
+        let mut nested = TypedValue::new(thunk_type, TypedValueKind::Thunk(Box::new(effect)));
+        for _ in 0..DEEP_NODE_COUNT {
+            nested = TypedValue::new(
+                CoreType::Source(Type::Unit),
+                TypedValueKind::Tuple(vec![nested]),
+            );
+        }
+        let mut top = Vec::new();
+        top_thunks_in_value(&nested, &mut top);
+        assert_eq!(top.len(), 1);
+        drop(top);
+        let mut body = TypedComp::new(
+            CompSig::new(CoreType::Source(Type::Unit), EffRow::Empty),
+            TypedCompKind::Return(nested),
+        );
+        for _ in 0..DEEP_NODE_COUNT {
+            let sig = body.sig().clone();
+            body = TypedComp::new(
+                sig,
+                TypedCompKind::Bind(
+                    Box::new(unit_return()),
+                    TypedBinder::new(Sym::new("ignored"), CoreType::Source(Type::Unit)),
+                    Box::new(body),
+                ),
+            );
+        }
+        let mut thunks = Vec::new();
+        thunks_in_comp(&body, &mut thunks);
+        assert_eq!(thunks.len(), 1);
+        let mut operations = BTreeSet::new();
+        collect_ops(&body, &mut operations);
+        assert_eq!(operations, BTreeSet::from([operation]));
+        assert!(!contains_mask(&body));
     }
 }

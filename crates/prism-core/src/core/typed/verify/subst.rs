@@ -1,5 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 
+use crate::core::typed::{run_native, Depth};
 use prism_common::sym::Sym;
 use prism_syntax::names;
 
@@ -10,372 +11,10 @@ use super::super::build::lower_owned_value_type;
 use super::super::{CompSig, CoreFnSig, CoreInstantiation, CoreQuantifier, CoreType, LoweredType};
 use super::compat::union_rows;
 
-#[derive(Clone, Copy)]
-enum RawRename {
-    None,
-    Type { old: Sym, fresh: Sym, active: bool },
-    Row { old: Sym, fresh: Sym, active: bool },
-}
-
-impl RawRename {
-    fn under_type_binder(self, binder: Sym) -> Self {
-        match self {
-            Self::Type { old, fresh, .. } if old == binder => Self::Type {
-                old,
-                fresh,
-                active: false,
-            },
-            other => other,
-        }
-    }
-
-    fn under_row_binder(self, binder: Sym) -> Self {
-        match self {
-            Self::Row { old, fresh, .. } if old == binder => Self::Row {
-                old,
-                fresh,
-                active: false,
-            },
-            other => other,
-        }
-    }
-
-    const fn reduces_apps(self) -> bool {
-        !matches!(self, Self::None)
-    }
-}
-
-enum TypeCloneTask<'a> {
-    Type(&'a Type, RawRename),
-    Row(&'a EffRow, RawRename),
-    Forall(Sym),
-    RowForall(Sym),
-    Fun(usize),
-    Con(Sym, usize),
-    App(bool),
-    Tuple(usize),
-    UnboxedTuple(usize),
-    UnboxedRecord(Vec<Sym>),
-    OrNull,
-    TypeRow,
-    Coeffect(crate::types::coeffect::CoeffectRow),
-    RowExtend(Sym, usize),
-}
-
-enum ClonedTypeNode {
-    Type(Type),
-    Row(EffRow),
-}
-
-impl ClonedTypeNode {
-    fn into_row(self) -> EffRow {
-        let Self::Row(row) = self else {
-            unreachable!("row root produces a row")
-        };
-        row
-    }
-}
-
-fn pop_cloned_type(output: &mut Vec<ClonedTypeNode>) -> Type {
-    let Some(ClonedTypeNode::Type(ty)) = output.pop() else {
-        unreachable!("type-clone worklist preserves result kinds")
-    };
-    ty
-}
-
-fn pop_cloned_row(output: &mut Vec<ClonedTypeNode>) -> EffRow {
-    let Some(ClonedTypeNode::Row(row)) = output.pop() else {
-        unreachable!("type-clone worklist preserves result kinds")
-    };
-    row
-}
-
-fn pop_cloned_types(output: &mut Vec<ClonedTypeNode>, count: usize) -> Vec<Type> {
-    let start = output.len() - count;
-    output
-        .drain(start..)
-        .map(|node| {
-            let ClonedTypeNode::Type(ty) = node else {
-                unreachable!("type-clone worklist preserves result kinds")
-            };
-            ty
-        })
-        .collect()
-}
-
-fn clone_type_or_row(root: TypeCloneTask<'_>) -> ClonedTypeNode {
-    let mut work = vec![root];
-    let mut output = Vec::new();
-    while let Some(task) = work.pop() {
-        match task {
-            TypeCloneTask::Type(ty, rename) => match ty {
-                Type::Unit => output.push(ClonedTypeNode::Type(Type::Unit)),
-                Type::Int => output.push(ClonedTypeNode::Type(Type::Int)),
-                Type::I64 => output.push(ClonedTypeNode::Type(Type::I64)),
-                Type::U64 => output.push(ClonedTypeNode::Type(Type::U64)),
-                Type::Bool => output.push(ClonedTypeNode::Type(Type::Bool)),
-                Type::Float => output.push(ClonedTypeNode::Type(Type::Float)),
-                Type::Char => output.push(ClonedTypeNode::Type(Type::Char)),
-                Type::Str => output.push(ClonedTypeNode::Type(Type::Str)),
-                Type::Var(name) => {
-                    let name = match rename {
-                        RawRename::Type {
-                            old,
-                            fresh,
-                            active: true,
-                        } if *name == old => fresh,
-                        _ => *name,
-                    };
-                    output.push(ClonedTypeNode::Type(Type::Var(name)));
-                }
-                Type::Exist(id) => output.push(ClonedTypeNode::Type(Type::Exist(*id))),
-                Type::Forall(name, body) => {
-                    work.push(TypeCloneTask::Forall(*name));
-                    work.push(TypeCloneTask::Type(body, rename.under_type_binder(*name)));
-                }
-                Type::RowForall(name, body) => {
-                    work.push(TypeCloneTask::RowForall(*name));
-                    work.push(TypeCloneTask::Type(body, rename.under_row_binder(*name)));
-                }
-                Type::Fun(params, effects, result) => {
-                    work.push(TypeCloneTask::Fun(params.len()));
-                    work.push(TypeCloneTask::Type(result, rename));
-                    work.push(TypeCloneTask::Row(effects, rename));
-                    work.extend(
-                        params
-                            .iter()
-                            .rev()
-                            .map(|param| TypeCloneTask::Type(param, rename)),
-                    );
-                }
-                Type::Con(name, arguments) => {
-                    work.push(TypeCloneTask::Con(*name, arguments.len()));
-                    work.extend(
-                        arguments
-                            .iter()
-                            .rev()
-                            .map(|argument| TypeCloneTask::Type(argument, rename)),
-                    );
-                }
-                Type::App(head, argument) => {
-                    work.push(TypeCloneTask::App(rename.reduces_apps()));
-                    work.push(TypeCloneTask::Type(argument, rename));
-                    work.push(TypeCloneTask::Type(head, rename));
-                }
-                Type::Tuple(fields) => {
-                    work.push(TypeCloneTask::Tuple(fields.len()));
-                    work.extend(
-                        fields
-                            .iter()
-                            .rev()
-                            .map(|field| TypeCloneTask::Type(field, rename)),
-                    );
-                }
-                Type::UnboxedTuple(fields) => {
-                    work.push(TypeCloneTask::UnboxedTuple(fields.len()));
-                    work.extend(
-                        fields
-                            .iter()
-                            .rev()
-                            .map(|field| TypeCloneTask::Type(field, rename)),
-                    );
-                }
-                Type::UnboxedRecord(fields) => {
-                    work.push(TypeCloneTask::UnboxedRecord(
-                        fields.iter().map(|(name, _)| *name).collect(),
-                    ));
-                    work.extend(
-                        fields
-                            .iter()
-                            .rev()
-                            .map(|(_, field)| TypeCloneTask::Type(field, rename)),
-                    );
-                }
-                Type::OrNull(inner) => {
-                    work.push(TypeCloneTask::OrNull);
-                    work.push(TypeCloneTask::Type(inner, rename));
-                }
-                Type::Row(row) => {
-                    work.push(TypeCloneTask::TypeRow);
-                    work.push(TypeCloneTask::Row(row, rename));
-                }
-                Type::Nat(value) => output.push(ClonedTypeNode::Type(Type::Nat(*value))),
-                Type::Coeffect(inner, row) => {
-                    work.push(TypeCloneTask::Coeffect(row.clone()));
-                    work.push(TypeCloneTask::Type(inner, rename));
-                }
-            },
-            TypeCloneTask::Row(row, rename) => match row {
-                EffRow::Empty => output.push(ClonedTypeNode::Row(EffRow::Empty)),
-                EffRow::Var(name) => {
-                    let name = match rename {
-                        RawRename::Row {
-                            old,
-                            fresh,
-                            active: true,
-                        } if *name == old => fresh,
-                        _ => *name,
-                    };
-                    output.push(ClonedTypeNode::Row(EffRow::Var(name)));
-                }
-                EffRow::Exist(id) => output.push(ClonedTypeNode::Row(EffRow::Exist(*id))),
-                EffRow::Extend(label, rest) => {
-                    work.push(TypeCloneTask::RowExtend(label.name, label.args.len()));
-                    work.push(TypeCloneTask::Row(rest, rename));
-                    work.extend(
-                        label
-                            .args
-                            .iter()
-                            .rev()
-                            .map(|argument| TypeCloneTask::Type(argument, rename)),
-                    );
-                }
-            },
-            TypeCloneTask::Forall(name) => {
-                let body = pop_cloned_type(&mut output);
-                output.push(ClonedTypeNode::Type(Type::Forall(name, Box::new(body))));
-            }
-            TypeCloneTask::RowForall(name) => {
-                let body = pop_cloned_type(&mut output);
-                output.push(ClonedTypeNode::Type(Type::RowForall(name, Box::new(body))));
-            }
-            TypeCloneTask::Fun(param_count) => {
-                let result = pop_cloned_type(&mut output);
-                let effects = pop_cloned_row(&mut output);
-                let params = pop_cloned_types(&mut output, param_count);
-                output.push(ClonedTypeNode::Type(Type::Fun(
-                    params,
-                    effects,
-                    Box::new(result),
-                )));
-            }
-            TypeCloneTask::Con(name, argument_count) => {
-                let arguments = pop_cloned_types(&mut output, argument_count);
-                output.push(ClonedTypeNode::Type(Type::Con(name, arguments)));
-            }
-            TypeCloneTask::App(reduce) => {
-                let argument = pop_cloned_type(&mut output);
-                let head = pop_cloned_type(&mut output);
-                output.push(ClonedTypeNode::Type(if reduce {
-                    Type::app(head, argument)
-                } else {
-                    Type::App(Box::new(head), Box::new(argument))
-                }));
-            }
-            TypeCloneTask::Tuple(field_count) => {
-                let fields = pop_cloned_types(&mut output, field_count);
-                output.push(ClonedTypeNode::Type(Type::Tuple(fields)));
-            }
-            TypeCloneTask::UnboxedTuple(field_count) => {
-                let fields = pop_cloned_types(&mut output, field_count);
-                output.push(ClonedTypeNode::Type(Type::UnboxedTuple(fields)));
-            }
-            TypeCloneTask::UnboxedRecord(names) => {
-                let fields = pop_cloned_types(&mut output, names.len());
-                output.push(ClonedTypeNode::Type(Type::UnboxedRecord(
-                    names.into_iter().zip(fields).collect(),
-                )));
-            }
-            TypeCloneTask::OrNull => {
-                let inner = pop_cloned_type(&mut output);
-                output.push(ClonedTypeNode::Type(Type::OrNull(Box::new(inner))));
-            }
-            TypeCloneTask::TypeRow => {
-                let row = pop_cloned_row(&mut output);
-                output.push(ClonedTypeNode::Type(Type::Row(row)));
-            }
-            TypeCloneTask::Coeffect(row) => {
-                let inner = pop_cloned_type(&mut output);
-                output.push(ClonedTypeNode::Type(Type::Coeffect(Box::new(inner), row)));
-            }
-            TypeCloneTask::RowExtend(name, argument_count) => {
-                let rest = pop_cloned_row(&mut output);
-                let args = pop_cloned_types(&mut output, argument_count);
-                output.push(ClonedTypeNode::Row(EffRow::Extend(
-                    Label { name, args },
-                    Box::new(rest),
-                )));
-            }
-        }
-    }
-    output
-        .pop()
-        .expect("type-clone worklist produces one result")
-}
-
-#[must_use]
-pub(crate) fn clone_type(ty: &Type) -> Type {
-    let ClonedTypeNode::Type(ty) = clone_type_or_row(TypeCloneTask::Type(ty, RawRename::None))
-    else {
-        unreachable!("type root produces a type")
-    };
-    ty
-}
-
-#[must_use]
-pub(crate) fn clone_effect_row(row: &EffRow) -> EffRow {
-    let ClonedTypeNode::Row(row) = clone_type_or_row(TypeCloneTask::Row(row, RawRename::None))
-    else {
-        unreachable!("row root produces a row")
-    };
-    row
-}
-
-pub(crate) fn rename_type_variable(ty: &Type, old: Sym, fresh: Sym) -> Type {
-    let ClonedTypeNode::Type(ty) = clone_type_or_row(TypeCloneTask::Type(
-        ty,
-        RawRename::Type {
-            old,
-            fresh,
-            active: true,
-        },
-    )) else {
-        unreachable!("type root produces a type")
-    };
-    ty
-}
-
-pub(crate) fn rename_row_variable_in_type(ty: &Type, old: Sym, fresh: Sym) -> Type {
-    let ClonedTypeNode::Type(ty) = clone_type_or_row(TypeCloneTask::Type(
-        ty,
-        RawRename::Row {
-            old,
-            fresh,
-            active: true,
-        },
-    )) else {
-        unreachable!("type root produces a type")
-    };
-    ty
-}
-
-pub(crate) fn rename_type_variable_in_row(row: &EffRow, old: Sym, fresh: Sym) -> EffRow {
-    let ClonedTypeNode::Row(row) = clone_type_or_row(TypeCloneTask::Row(
-        row,
-        RawRename::Type {
-            old,
-            fresh,
-            active: true,
-        },
-    )) else {
-        unreachable!("row root produces a row")
-    };
-    row
-}
-
-pub(crate) fn rename_row_variable_in_row(row: &EffRow, old: Sym, fresh: Sym) -> EffRow {
-    let ClonedTypeNode::Row(row) = clone_type_or_row(TypeCloneTask::Row(
-        row,
-        RawRename::Row {
-            old,
-            fresh,
-            active: true,
-        },
-    )) else {
-        unreachable!("row root produces a row")
-    };
-    row
-}
+pub(crate) use crate::types::structure::{
+    clone_effect_row, clone_type, rename_row_variable_in_row, rename_row_variable_in_type,
+    rename_type_variable, rename_type_variable_in_row,
+};
 
 #[derive(Clone, Copy)]
 enum CoreRename {
@@ -385,19 +24,11 @@ enum CoreRename {
 }
 
 impl CoreRename {
-    const fn raw(self) -> RawRename {
+    fn row(self, row: &EffRow) -> EffRow {
         match self {
-            Self::None => RawRename::None,
-            Self::Type { old, fresh } => RawRename::Type {
-                old,
-                fresh,
-                active: true,
-            },
-            Self::Row { old, fresh } => RawRename::Row {
-                old,
-                fresh,
-                active: true,
-            },
+            Self::None => row.clone(),
+            Self::Type { old, fresh } => rename_type_variable_in_row(row, old, fresh),
+            Self::Row { old, fresh } => rename_row_variable_in_row(row, old, fresh),
         }
     }
 
@@ -470,25 +101,15 @@ fn clone_core_node(root: CoreCloneTask<'_>) -> ClonedCoreNode {
                 CoreType::Lowered(kind) => {
                     let kind = match kind {
                         LoweredType::Word => LoweredType::Word,
-                        LoweredType::Eff(row) => LoweredType::Eff(
-                            clone_type_or_row(TypeCloneTask::Row(row, rename.raw())).into_row(),
-                        ),
-                        LoweredType::Queue(row) => LoweredType::Queue(
-                            clone_type_or_row(TypeCloneTask::Row(row, rename.raw())).into_row(),
-                        ),
-                        LoweredType::QueueView(row) => LoweredType::QueueView(
-                            clone_type_or_row(TypeCloneTask::Row(row, rename.raw())).into_row(),
-                        ),
+                        LoweredType::Eff(row) => LoweredType::Eff(rename.row(row)),
+                        LoweredType::Queue(row) => LoweredType::Queue(rename.row(row)),
+                        LoweredType::QueueView(row) => LoweredType::QueueView(rename.row(row)),
                     };
                     output.push(ClonedCoreNode::Type(CoreType::Lowered(kind)));
                 }
             },
             CoreCloneTask::Sig(signature, rename) => {
-                let ClonedTypeNode::Row(effects) =
-                    clone_type_or_row(TypeCloneTask::Row(signature.effects(), rename.raw()))
-                else {
-                    unreachable!("row root produces a row")
-                };
+                let effects = rename.row(signature.effects());
                 work.push(CoreCloneTask::FinishSig(effects));
                 work.push(CoreCloneTask::Type(signature.result(), rename));
             }
@@ -602,124 +223,24 @@ pub(crate) fn clone_core_instantiation(instantiation: &CoreInstantiation) -> Cor
     }
 }
 
-enum TypeDiscardTask {
-    Type(Type),
-    Row(EffRow),
-}
-
-fn discard_type_or_row(root: TypeDiscardTask) {
-    let mut work = vec![root];
-    while let Some(task) = work.pop() {
-        match task {
-            TypeDiscardTask::Type(ty) => match ty {
-                Type::Forall(_, body)
-                | Type::RowForall(_, body)
-                | Type::OrNull(body)
-                | Type::Coeffect(body, _) => work.push(TypeDiscardTask::Type(*body)),
-                Type::Fun(params, effects, result) => {
-                    work.push(TypeDiscardTask::Type(*result));
-                    work.push(TypeDiscardTask::Row(effects));
-                    work.extend(params.into_iter().rev().map(TypeDiscardTask::Type));
-                }
-                Type::Con(_, arguments)
-                | Type::Tuple(arguments)
-                | Type::UnboxedTuple(arguments) => {
-                    work.extend(arguments.into_iter().rev().map(TypeDiscardTask::Type));
-                }
-                Type::App(head, argument) => {
-                    work.push(TypeDiscardTask::Type(*argument));
-                    work.push(TypeDiscardTask::Type(*head));
-                }
-                Type::UnboxedRecord(fields) => work.extend(
-                    fields
-                        .into_iter()
-                        .rev()
-                        .map(|(_, ty)| TypeDiscardTask::Type(ty)),
-                ),
-                Type::Row(row) => work.push(TypeDiscardTask::Row(row)),
-                Type::Unit
-                | Type::Int
-                | Type::I64
-                | Type::U64
-                | Type::Bool
-                | Type::Float
-                | Type::Char
-                | Type::Str
-                | Type::Var(_)
-                | Type::Exist(_)
-                | Type::Nat(_) => {}
-            },
-            TypeDiscardTask::Row(row) => match row {
-                EffRow::Extend(label, rest) => {
-                    work.push(TypeDiscardTask::Row(*rest));
-                    work.extend(label.args.into_iter().rev().map(TypeDiscardTask::Type));
-                }
-                EffRow::Empty | EffRow::Var(_) | EffRow::Exist(_) => {}
-            },
-        }
-    }
-}
-
 pub(crate) fn discard_type(ty: Type) {
-    discard_type_or_row(TypeDiscardTask::Type(ty));
+    drop(ty);
 }
 
 pub(crate) fn discard_effect_row(row: EffRow) {
-    discard_type_or_row(TypeDiscardTask::Row(row));
-}
-
-enum CoreDiscardTask {
-    Type(CoreType),
-    Sig(CompSig),
-    FnSig(CoreFnSig),
-}
-
-fn discard_core_node(root: CoreDiscardTask) {
-    let mut work = vec![root];
-    while let Some(task) = work.pop() {
-        match task {
-            CoreDiscardTask::Type(ty) => match ty {
-                CoreType::Source(ty) => discard_type(ty),
-                CoreType::Thunk(signature) => work.push(CoreDiscardTask::Sig(*signature)),
-                CoreType::Function(signature) => work.push(CoreDiscardTask::FnSig(*signature)),
-                CoreType::Ref(inner) | CoreType::ReuseToken(inner) => {
-                    work.push(CoreDiscardTask::Type(*inner));
-                }
-                CoreType::Lowered(kind) => match kind {
-                    LoweredType::Word => {}
-                    LoweredType::Eff(row)
-                    | LoweredType::Queue(row)
-                    | LoweredType::QueueView(row) => discard_effect_row(row),
-                },
-            },
-            CoreDiscardTask::Sig(signature) => {
-                let CompSig { result, effects } = signature;
-                discard_effect_row(effects);
-                work.push(CoreDiscardTask::Type(result));
-            }
-            CoreDiscardTask::FnSig(signature) => {
-                let CoreFnSig {
-                    quantifiers: _,
-                    params,
-                    body,
-                } = signature;
-                work.push(CoreDiscardTask::Sig(body));
-                work.extend(params.into_iter().rev().map(CoreDiscardTask::Type));
-            }
-        }
-    }
+    drop(row);
 }
 
 pub(crate) fn discard_core_type(ty: CoreType) {
-    discard_core_node(CoreDiscardTask::Type(ty));
+    drop(ty);
 }
 
 pub(crate) fn discard_comp_sig(signature: CompSig) {
-    discard_core_node(CoreDiscardTask::Sig(signature));
+    drop(signature);
 }
 
 pub(crate) fn discard_core_fn_sig(signature: CoreFnSig) {
-    discard_core_node(CoreDiscardTask::FnSig(signature));
+    drop(signature);
 }
 
 pub(crate) fn discard_core_instantiation(instantiation: CoreInstantiation) {
@@ -874,45 +395,48 @@ fn substitute_core_node(root: CoreSubstitutionTask<'_>) -> ClonedCoreNode {
     let mut output = Vec::new();
     while let Some(task) = work.pop() {
         match task {
-            CoreSubstitutionTask::Type(ty, substitution) => match ty {
+            CoreSubstitutionTask::Type(mut ty, substitution) => match &mut ty {
                 CoreType::Source(ty) => {
-                    let substituted = substitute_type_in(&ty, &substitution);
-                    discard_type(ty);
+                    let substituted = substitute_type_in(ty, &substitution);
                     let lowered = lower_owned_value_type(substituted);
                     output.push(ClonedCoreNode::Type(lowered));
                 }
                 CoreType::Thunk(signature) => {
                     work.push(CoreSubstitutionTask::Thunk);
-                    work.push(CoreSubstitutionTask::Sig(*signature, substitution));
+                    work.push(CoreSubstitutionTask::Sig(signature.take(), substitution));
                 }
                 CoreType::Function(signature) => {
                     work.push(CoreSubstitutionTask::Function);
-                    work.push(CoreSubstitutionTask::FnSig(*signature, substitution));
+                    work.push(CoreSubstitutionTask::FnSig(
+                        CoreFnSig::new(
+                            std::mem::take(&mut signature.quantifiers),
+                            std::mem::take(&mut signature.params),
+                            signature.body.take(),
+                        ),
+                        substitution,
+                    ));
                 }
                 CoreType::Ref(inner) => {
                     work.push(CoreSubstitutionTask::Ref);
-                    work.push(CoreSubstitutionTask::Type(*inner, substitution));
+                    work.push(CoreSubstitutionTask::Type(inner.take(), substitution));
                 }
                 CoreType::ReuseToken(inner) => {
                     work.push(CoreSubstitutionTask::ReuseToken);
-                    work.push(CoreSubstitutionTask::Type(*inner, substitution));
+                    work.push(CoreSubstitutionTask::Type(inner.take(), substitution));
                 }
                 CoreType::Lowered(kind) => {
                     let kind = match kind {
                         LoweredType::Word => LoweredType::Word,
                         LoweredType::Eff(row) => {
-                            let substituted = substitute_row_in(&row, &substitution);
-                            discard_effect_row(row);
+                            let substituted = substitute_row_in(row, &substitution);
                             LoweredType::Eff(substituted)
                         }
                         LoweredType::Queue(row) => {
-                            let substituted = substitute_row_in(&row, &substitution);
-                            discard_effect_row(row);
+                            let substituted = substitute_row_in(row, &substitution);
                             LoweredType::Queue(substituted)
                         }
                         LoweredType::QueueView(row) => {
-                            let substituted = substitute_row_in(&row, &substitution);
-                            discard_effect_row(row);
+                            let substituted = substitute_row_in(row, &substitution);
                             LoweredType::QueueView(substituted)
                         }
                     };
@@ -1136,6 +660,43 @@ fn substitute_type_with(
     ty: &Type,
     types: &BTreeMap<Sym, Type>,
     rows: &BTreeMap<Sym, EffRow>,
+    bound_types: &BTreeSet<Sym>,
+    bound_rows: &BTreeSet<Sym>,
+) -> Type {
+    run_native(substitute_type_step(
+        &mut Depth::native(),
+        ty,
+        types,
+        rows,
+        bound_types,
+        bound_rows,
+    ))
+}
+
+fn substitute_row_with(
+    row: &EffRow,
+    types: &BTreeMap<Sym, Type>,
+    rows: &BTreeMap<Sym, EffRow>,
+    bound_types: &BTreeSet<Sym>,
+    bound_rows: &BTreeSet<Sym>,
+) -> EffRow {
+    run_native(substitute_row_step(
+        &mut Depth::native(),
+        row,
+        types,
+        rows,
+        bound_types,
+        bound_rows,
+    ))
+}
+
+// A type nested through constructors is rebuilt on the local work list. A
+// type nested through effect-label arguments re-enters on the heap stack.
+async fn substitute_type_step(
+    depth: &mut Depth<'_>,
+    ty: &Type,
+    types: &BTreeMap<Sym, Type>,
+    rows: &BTreeMap<Sym, EffRow>,
     initial_bound_types: &BTreeSet<Sym>,
     initial_bound_rows: &BTreeSet<Sym>,
 ) -> Type {
@@ -1175,7 +736,8 @@ fn substitute_type_with(
                 }
                 Type::Fun(params, effects, result) => {
                     let effects =
-                        substitute_row_with(effects, types, rows, &bound_types, &bound_rows);
+                        substitute_row_step(depth, effects, types, rows, &bound_types, &bound_rows)
+                            .await;
                     work.push(SubstitutionTask::Fun(params.len(), effects));
                     work.push(SubstitutionTask::Type(result));
                     work.extend(params.iter().rev().map(SubstitutionTask::Type));
@@ -1212,13 +774,9 @@ fn substitute_type_with(
                     work.push(SubstitutionTask::OrNull);
                     work.push(SubstitutionTask::Type(inner));
                 }
-                Type::Row(row) => output.push(Type::Row(substitute_row_with(
-                    row,
-                    types,
-                    rows,
-                    &bound_types,
-                    &bound_rows,
-                ))),
+                Type::Row(row) => output.push(Type::Row(
+                    substitute_row_step(depth, row, types, rows, &bound_types, &bound_rows).await,
+                )),
                 Type::Nat(value) => output.push(Type::Nat(*value)),
                 Type::Coeffect(inner, row) => {
                     work.push(SubstitutionTask::Coeffect(row.clone()));
@@ -1287,7 +845,8 @@ fn substitute_type_with(
     output.pop().expect("substitution produces one type")
 }
 
-fn substitute_row_with(
+async fn substitute_row_step(
+    depth: &mut Depth<'_>,
     row: &EffRow,
     types: &BTreeMap<Sym, Type>,
     rows: &BTreeMap<Sym, EffRow>,
@@ -1308,13 +867,27 @@ fn substitute_row_with(
     loop {
         match cur {
             EffRow::Extend(label, rest) => {
+                let mut args = Vec::with_capacity(label.args.len());
+                for ty in &label.args {
+                    args.push(
+                        depth
+                            .descend(async |depth| {
+                                substitute_type_step(
+                                    depth,
+                                    ty,
+                                    types,
+                                    rows,
+                                    bound_types,
+                                    bound_rows,
+                                )
+                                .await
+                            })
+                            .await,
+                    );
+                }
                 head.push(Label {
                     name: label.name,
-                    args: label
-                        .args
-                        .iter()
-                        .map(|ty| substitute_type_with(ty, types, rows, bound_types, bound_rows))
-                        .collect(),
+                    args,
                 });
                 cur = rest;
             }
@@ -1385,11 +958,27 @@ pub fn substitute_label(
 }
 
 fn normalize_row(row: &EffRow) -> EffRow {
-    EffRow::canonical(
-        row.labels().into_iter().map(|label| Label {
+    run_native(normalize_row_step(&mut Depth::native(), row))
+}
+
+async fn normalize_row_step(depth: &mut Depth<'_>, row: &EffRow) -> EffRow {
+    let mut labels = Vec::new();
+    for label in row.labels() {
+        let mut args = Vec::with_capacity(label.args.len());
+        for ty in &label.args {
+            args.push(
+                depth
+                    .descend(async |depth| normalize_type_step(depth, ty).await)
+                    .await,
+            );
+        }
+        labels.push(Label {
             name: label.name,
-            args: label.args.iter().map(normalize_type_rows).collect(),
-        }),
+            args,
+        });
+    }
+    EffRow::canonical(
+        labels,
         match row.tail() {
             EffRow::Empty => EffRow::Empty,
             EffRow::Var(name) => EffRow::Var(*name),
@@ -1414,6 +1003,10 @@ enum NormalizeTask<'a> {
 }
 
 fn normalize_type_rows(ty: &Type) -> Type {
+    run_native(normalize_type_step(&mut Depth::native(), ty))
+}
+
+async fn normalize_type_step(depth: &mut Depth<'_>, ty: &Type) -> Type {
     let mut work = vec![NormalizeTask::Type(ty)];
     let mut output = Vec::new();
     while let Some(task) = work.pop() {
@@ -1438,7 +1031,10 @@ fn normalize_type_rows(ty: &Type) -> Type {
                     work.push(NormalizeTask::Type(body));
                 }
                 Type::Fun(params, row, result) => {
-                    work.push(NormalizeTask::Fun(params.len(), normalize_row(row)));
+                    work.push(NormalizeTask::Fun(
+                        params.len(),
+                        normalize_row_step(depth, row).await,
+                    ));
                     work.push(NormalizeTask::Type(result));
                     work.extend(params.iter().rev().map(NormalizeTask::Type));
                 }
@@ -1469,7 +1065,7 @@ fn normalize_type_rows(ty: &Type) -> Type {
                     work.push(NormalizeTask::OrNull);
                     work.push(NormalizeTask::Type(inner));
                 }
-                Type::Row(row) => output.push(Type::Row(normalize_row(row))),
+                Type::Row(row) => output.push(Type::Row(normalize_row_step(depth, row).await)),
                 Type::Nat(value) => output.push(Type::Nat(*value)),
                 Type::Coeffect(inner, row) => {
                     work.push(NormalizeTask::Coeffect(row.clone()));

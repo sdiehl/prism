@@ -53,7 +53,7 @@ fn reuse_comp(comp: TypedComp) -> TypedComp {
     while let Some(frame) = work.pop() {
         match frame {
             ReuseFrame::Comp(comp) => {
-                let TypedComp { sig, kind } = comp;
+                let (sig, kind) = comp.into_parts();
                 match kind {
                     TypedCompKind::Bind(first, binder, rest) => {
                         work.push(ReuseFrame::FinishBind { sig, binder });
@@ -508,13 +508,13 @@ fn apply_plan(comp: TypedComp, root: PlanId, plans: &[Plan], token: &TypedBinder
     while let Some(frame) = work.pop() {
         match frame {
             ApplyFrame::Comp(comp, id) => {
-                let TypedComp { sig, kind } = comp;
+                let (sig, kind) = comp.into_parts();
                 match &plans[id] {
                     Plan::TryDrop { consume } => {
                         let TypedCompKind::Bind(drop, _, rest) = kind else {
                             unreachable!("a drop plan applies to a bind");
                         };
-                        let TypedCompKind::Drop(freed) = drop.kind else {
+                        let TypedCompKind::Drop(freed) = drop.into_parts().1 else {
                             unreachable!("a drop plan applies to a drop computation");
                         };
                         work.push(ApplyFrame::FinishDrop { sig, freed });
@@ -823,7 +823,6 @@ pub(crate) fn rebuild_arity(value: &TypedValue) -> Option<usize> {
 
 #[cfg(test)]
 mod tests {
-    use std::{mem, thread};
 
     use crate::core::fbip::{balanced, Sigs};
     use crate::core::{Comp, Core, Value};
@@ -835,7 +834,6 @@ mod tests {
     use super::*;
 
     const DEEP_REUSE_DEPTH: usize = 20_000;
-    const ORDINARY_TEST_STACK: usize = 2 * 1024 * 1024;
 
     fn sym(name: &str) -> Sym {
         Sym::new(name)
@@ -1392,81 +1390,71 @@ mod tests {
 
     #[test]
     fn reuse_handles_deep_successful_control_and_values_on_an_ordinary_stack() {
-        thread::Builder::new()
-            .name("deep-typed-reuse".into())
-            .stack_size(ORDINARY_TEST_STACK)
-            .spawn(|| {
-                let shape = source(Type::Con(sym("Shape"), Vec::new()));
-                let mut field = int(0);
-                for _ in 0..DEEP_REUSE_DEPTH {
-                    field = TypedValue::new(
-                        source(Type::Int),
-                        TypedValueKind::Reinterpret(Box::new(field)),
-                    );
-                }
-                let mut body = ret(ctor("Narrow", 1, shape.clone(), vec![field]));
-                for depth in 0..DEEP_REUSE_DEPTH {
-                    body = if depth % 2 == 0 {
-                        bind(
-                            ret(int(0)),
-                            TypedBinder::new(sym("_"), source(Type::Int)),
-                            body,
-                        )
-                    } else {
-                        TypedComp::new(
-                            pure(shape.clone()),
-                            TypedCompKind::If(
-                                bool_(true),
-                                Box::new(body),
-                                Box::new(ret(ctor("Narrow", 1, shape.clone(), vec![int(0)]))),
-                            ),
-                        )
-                    };
-                }
-                let body = case(
-                    var("cell", shape.clone()),
-                    pattern("Wide", 2),
-                    after_drop("cell", shape, body),
-                );
-                // Semantic fixtures above exercise the verified public phase
-                // transition. This hostile-depth fixture isolates its owned
-                // term worklist from the verifier's independent traversal.
-                let output = reuse_comp(body);
-
-                let TypedCompKind::Case(_, arms) = output.kind() else {
-                    panic!("reuse changed the enclosing case");
+        let shape = source(Type::Con(sym("Shape"), Vec::new()));
+        let mut field = int(0);
+        for _ in 0..DEEP_REUSE_DEPTH {
+            field = TypedValue::new(
+                source(Type::Int),
+                TypedValueKind::Reinterpret(Box::new(field)),
+            );
+        }
+        let mut body = ret(ctor("Narrow", 1, shape.clone(), vec![field]));
+        for depth in 0..DEEP_REUSE_DEPTH {
+            body = if depth % 2 == 0 {
+                bind(
+                    ret(int(0)),
+                    TypedBinder::new(sym("_"), source(Type::Int)),
+                    body,
+                )
+            } else {
+                TypedComp::new(
+                    pure(shape.clone()),
+                    TypedCompKind::If(
+                        bool_(true),
+                        Box::new(body),
+                        Box::new(ret(ctor("Narrow", 1, shape.clone(), vec![int(0)]))),
+                    ),
+                )
+            };
+        }
+        let body = case(
+            var("cell", shape.clone()),
+            pattern("Wide", 2),
+            after_drop("cell", shape, body),
+        );
+        // Semantic fixtures above exercise the verified public phase
+        // transition. This hostile-depth fixture isolates its owned
+        // term worklist from the verifier's independent traversal.
+        let output = reuse_comp(body);
+        let TypedCompKind::Case(_, arms) = output.kind() else {
+            panic!("reuse changed the enclosing case");
+        };
+        let TypedCompKind::WithReuse { token, body, .. } = arms[0].1.kind() else {
+            panic!("the deep path did not reuse its freed shell");
+        };
+        let mut cursor = body.as_ref();
+        for depth in (0..DEEP_REUSE_DEPTH).rev() {
+            if depth % 2 == 0 {
+                let TypedCompKind::Bind(first, binder, rest) = cursor.kind() else {
+                    panic!("reuse changed the deep bind spine");
                 };
-                let TypedCompKind::WithReuse { token, body, .. } = arms[0].1.kind() else {
-                    panic!("the deep path did not reuse its freed shell");
+                assert!(matches!(first.kind(), TypedCompKind::Return(_)));
+                assert_eq!(binder.name.as_str(), "_");
+                cursor = rest;
+            } else {
+                let TypedCompKind::If(_, yes, no) = cursor.kind() else {
+                    panic!("reuse changed the deep control spine");
                 };
-                let mut cursor = body.as_ref();
-                for depth in (0..DEEP_REUSE_DEPTH).rev() {
-                    if depth % 2 == 0 {
-                        let TypedCompKind::Bind(first, binder, rest) = cursor.kind() else {
-                            panic!("reuse changed the deep bind spine");
-                        };
-                        assert!(matches!(first.kind(), TypedCompKind::Return(_)));
-                        assert_eq!(binder.name.as_str(), "_");
-                        cursor = rest;
-                    } else {
-                        let TypedCompKind::If(_, yes, no) = cursor.kind() else {
-                            panic!("reuse changed the deep control spine");
-                        };
-                        assert!(matches!(
-                            no.kind(),
-                            TypedCompKind::Reuse(spent, _) if spent.name == token.name
-                        ));
-                        cursor = yes;
-                    }
-                }
                 assert!(matches!(
-                    cursor.kind(),
+                    no.kind(),
                     TypedCompKind::Reuse(spent, _) if spent.name == token.name
                 ));
-                mem::forget(output);
-            })
-            .expect("spawn deep typed reuse test")
-            .join()
-            .expect("deep typed reuse test panicked");
+                cursor = yes;
+            }
+        }
+        assert!(matches!(
+            cursor.kind(),
+            TypedCompKind::Reuse(spent, _) if spent.name == token.name
+        ));
     }
 }

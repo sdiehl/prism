@@ -1,0 +1,12 @@
+# Runnable corpus path, configuration and reason, separated by tabs.
+# Only explicit unsupported lowering shapes qualify. Interpreter exclusions
+# and platform requirements live in CORPUS_SKIPS in tests/support/mod.rs.
+examples/arena.pr	cells	`build`: a direct init-at the reified rewrite does not cover
+examples/life.pr	cells	`step`: an argument the callee's parameter does not accept (Thunk((Int) -> Int ! {IO} ! {}) at Thunk((Int) -> Int ! {} ! {}))
+examples/optionals.pr	cells	`main`: a direct handler the reified rewrite does not cover
+tests/cases/run/arena_mixed.pr	cells	`label`: a direct init-at the reified rewrite does not cover
+tests/cases/run/cleanup_parameter.pr	selective	`main`: cannot thread handler (Int ! {IO, Read})
+tests/cases/run/cleanup_parameter_once.pr	selective	`main`: cannot thread handler (Int ! {IO, Read})
+tests/cases/run/default_or.pr	cells	`pick`: a direct handler the reified rewrite does not cover
+tests/cases/run/stable_ladder.pr	cells	`body`: an argument the callee's parameter does not accept (Thunk((Order) -> Bool ! {IO} ! {}) at Thunk((Order) -> Bool ! {} ! {}))
+tests/cases/run/wire_laws.pr	cells	`body`: an argument the callee's parameter does not accept (Thunk((Point) -> Bool ! {IO} ! {}) at Thunk((Point) -> Bool ! {} ! {}))

@@ -28,6 +28,7 @@
 //! Widening stops at the `with_arena` thunk, whose type already includes `Alloc`.
 //! Programs whose `alloc` escapes all matching handlers are rejected.
 
+use prism_common::worklist::{self, Stk};
 use std::collections::{BTreeMap, BTreeSet};
 use std::{iter, ptr};
 
@@ -47,7 +48,7 @@ use super::super::{
     UncheckedTypedCore,
 };
 use super::peel;
-use super::walk::{each_subcomp, each_value};
+use super::walk::{any_subcomp, each_subcomp, each_value};
 
 /// The binder hint for a cell an allocator handed out.
 const ARENA_CELL: &str = "arena_cell";
@@ -194,12 +195,7 @@ fn installers(fns: &[TypedCoreFn]) -> BTreeSet<Sym> {
 /// function this recognizes so an installer's callable stays a distinct thunk
 /// argument for [`arena_roots`] to find.
 pub(crate) fn handles_alloc(c: &TypedComp) -> bool {
-    if nested_alloc_handler(c) {
-        return true;
-    }
-    let mut found = false;
-    each_subcomp(c, &mut |sc| found |= handles_alloc(sc));
-    found
+    any_subcomp(c, nested_alloc_handler)
 }
 
 /// Whether `c` (or a sub-computation) installs a handler, i.e. is a `Handle`.
@@ -212,12 +208,42 @@ pub(crate) fn handles_alloc(c: &TypedComp) -> bool {
 /// inlines the thunk away, which the erasures fuse over on the fast tiers but
 /// which faults on the reified tier, so the clone would make a tier observable.
 pub(crate) fn installs_handler(c: &TypedComp) -> bool {
-    if matches!(c.kind(), TypedCompKind::Handle { .. }) {
-        return true;
+    any_subcomp(c, |node| {
+        matches!(node.kind(), TypedCompKind::Handle { .. })
+    })
+}
+
+// Arena discovery follows thunks stored in boxed data. An installer
+// entry may be excluded without excluding other uses of the same name.
+fn walk_arena<'a>(
+    root: &'a TypedComp,
+    include: impl Fn(&TypedComp) -> bool,
+    mut visit: impl FnMut(&'a TypedComp),
+) {
+    enum Node<'a> {
+        C(&'a TypedComp),
+        V(&'a TypedValue),
     }
-    let mut found = false;
-    each_subcomp(c, &mut |sc| found |= installs_handler(sc));
-    found
+    worklist::visit(Node::C(root), |node, pending| {
+        let start = pending.len();
+        match node {
+            Node::C(c) => {
+                visit(c);
+                each_value(c, &mut |v| pending.push(Node::V(v)));
+                each_subcomp(c, &mut |child| pending.push(Node::C(child)));
+            }
+            Node::V(v) => match v.kind() {
+                TypedValueKind::Thunk(body) if include(body) => pending.push(Node::C(body)),
+                TypedValueKind::Reinterpret(inner)
+                | TypedValueKind::NewtypeRepr { value: inner, .. } => pending.push(Node::V(inner)),
+                TypedValueKind::Ctor { fields, .. } | TypedValueKind::Tuple(fields) => {
+                    pending.extend(fields.iter().map(Node::V));
+                }
+                _ => {}
+            },
+        }
+        pending[start..].reverse();
+    });
 }
 
 /// The arena roots: the entry functions of the thunks passed to an installer at
@@ -243,30 +269,19 @@ fn arena_roots(fns: &[TypedCoreFn], installers: &BTreeSet<Sym>) -> BTreeSet<Sym>
 /// post-elaboration binder names are fresh, so one flat map per function cannot
 /// collide across scopes.
 fn thunk_bindings<'a>(c: &'a TypedComp, out: &mut BTreeMap<Sym, &'a TypedComp>) {
-    if let TypedCompKind::Bind(m, x, _) = c.kind() {
-        if let TypedCompKind::Return(v) = m.kind() {
-            if let TypedValueKind::Thunk(body) = &peel(v).kind {
-                out.insert(x.name(), body);
+    walk_arena(
+        c,
+        |_| true,
+        |c| {
+            if let TypedCompKind::Bind(m, x, _) = c.kind() {
+                if let TypedCompKind::Return(v) = m.kind() {
+                    if let TypedValueKind::Thunk(body) = &peel(v).kind {
+                        out.insert(x.name(), body);
+                    }
+                }
             }
-        }
-    }
-    each_value(c, &mut |v| thunk_bindings_value(v, out));
-    each_subcomp(c, &mut |sc| thunk_bindings(sc, out));
-}
-
-fn thunk_bindings_value<'a>(v: &'a TypedValue, out: &mut BTreeMap<Sym, &'a TypedComp>) {
-    match &v.kind {
-        TypedValueKind::Thunk(c) => thunk_bindings(c, out),
-        TypedValueKind::Reinterpret(inner) | TypedValueKind::NewtypeRepr { value: inner, .. } => {
-            thunk_bindings_value(inner, out);
-        }
-        TypedValueKind::Ctor { fields, .. } | TypedValueKind::Tuple(fields) => {
-            for f in fields {
-                thunk_bindings_value(f, out);
-            }
-        }
-        _ => {}
-    }
+        },
+    );
 }
 
 /// Find installer calls anywhere in `c`, descending into thunk values: a
@@ -278,77 +293,52 @@ fn collect_roots<'a>(
     thunks: &BTreeMap<Sym, &'a TypedComp>,
     out: &mut BTreeSet<Sym>,
 ) {
-    if let TypedCompKind::Call { callee, args, .. } = c.kind() {
-        if installers.contains(callee) {
-            for a in args {
-                match &peel(a).kind {
-                    TypedValueKind::Thunk(body) => calls_deep(body, out),
-                    TypedValueKind::Var { name, .. } => {
-                        if let Some(body) = thunks.get(name) {
-                            calls_deep(body, out);
+    walk_arena(
+        c,
+        |_| true,
+        |c| {
+            if let TypedCompKind::Call { callee, args, .. } = c.kind() {
+                if installers.contains(callee) {
+                    for a in args {
+                        match &peel(a).kind {
+                            TypedValueKind::Thunk(body) => calls_deep(body, out),
+                            TypedValueKind::Var { name, .. } => {
+                                if let Some(body) = thunks.get(name) {
+                                    calls_deep(body, out);
+                                }
+                            }
+                            _ => {}
                         }
                     }
-                    _ => {}
                 }
             }
-        }
-    }
-    each_value(c, &mut |v| collect_roots_value(v, installers, thunks, out));
-    each_subcomp(c, &mut |sc| collect_roots(sc, installers, thunks, out));
-}
-
-fn collect_roots_value<'a>(
-    v: &'a TypedValue,
-    installers: &BTreeSet<Sym>,
-    thunks: &BTreeMap<Sym, &'a TypedComp>,
-    out: &mut BTreeSet<Sym>,
-) {
-    match &v.kind {
-        TypedValueKind::Thunk(c) => collect_roots(c, installers, thunks, out),
-        TypedValueKind::Reinterpret(inner) | TypedValueKind::NewtypeRepr { value: inner, .. } => {
-            collect_roots_value(inner, installers, thunks, out);
-        }
-        TypedValueKind::Ctor { fields, .. } | TypedValueKind::Tuple(fields) => {
-            for f in fields {
-                collect_roots_value(f, installers, thunks, out);
-            }
-        }
-        _ => {}
-    }
+        },
+    );
 }
 
 /// Every direct call head anywhere in `c`, descending through thunks (unlike
 /// [`all_calls`]), so a root nested in a lambda inside the thunk is still found.
 fn calls_deep(c: &TypedComp, out: &mut BTreeSet<Sym>) {
-    if let TypedCompKind::Call { callee, .. } = c.kind() {
-        out.insert(*callee);
-    }
-    each_value(c, &mut |v| calls_deep_value(v, out));
-    each_subcomp(c, &mut |sc| calls_deep(sc, out));
-}
-
-fn calls_deep_value(v: &TypedValue, out: &mut BTreeSet<Sym>) {
-    match &v.kind {
-        TypedValueKind::Thunk(c) => calls_deep(c, out),
-        TypedValueKind::Reinterpret(inner) | TypedValueKind::NewtypeRepr { value: inner, .. } => {
-            calls_deep_value(inner, out);
-        }
-        TypedValueKind::Ctor { fields, .. } | TypedValueKind::Tuple(fields) => {
-            for f in fields {
-                calls_deep_value(f, out);
+    walk_arena(
+        c,
+        |_| true,
+        |c| {
+            if let TypedCompKind::Call { callee, .. } = c.kind() {
+                out.insert(*callee);
             }
-        }
-        _ => {}
-    }
+        },
+    );
 }
 
 /// Every direct call head in `c`'s own body, not descending into thunk values (a
 /// thunk is a deferred computation, not a call the enclosing function makes).
 fn all_calls(c: &TypedComp, out: &mut BTreeSet<Sym>) {
-    if let TypedCompKind::Call { callee, .. } = c.kind() {
-        out.insert(*callee);
-    }
-    each_subcomp(c, &mut |sc| all_calls(sc, out));
+    worklist::visit(c, |c, pending| {
+        if let TypedCompKind::Call { callee, .. } = c.kind() {
+            out.insert(*callee);
+        }
+        each_subcomp(c, &mut |child| pending.push(child));
+    });
 }
 
 /// The direct call graph.
@@ -401,78 +391,43 @@ fn installer_entry_bodies<'a>(
     thunks: &BTreeMap<Sym, &'a TypedComp>,
     out: &mut BTreeSet<usize>,
 ) {
-    if let TypedCompKind::Call { callee, args, .. } = c.kind() {
-        if installers.contains(callee) {
-            for a in args {
-                match &peel(a).kind {
-                    TypedValueKind::Thunk(body) => {
-                        out.insert(body_id(body));
-                    }
-                    TypedValueKind::Var { name, .. } => {
-                        if let Some(body) = thunks.get(name) {
-                            out.insert(body_id(body));
+    walk_arena(
+        c,
+        |_| true,
+        |c| {
+            if let TypedCompKind::Call { callee, args, .. } = c.kind() {
+                if installers.contains(callee) {
+                    for a in args {
+                        match &peel(a).kind {
+                            TypedValueKind::Thunk(body) => {
+                                out.insert(body_id(body));
+                            }
+                            TypedValueKind::Var { name, .. } => {
+                                if let Some(body) = thunks.get(name) {
+                                    out.insert(body_id(body));
+                                }
+                            }
+                            _ => {}
                         }
                     }
-                    _ => {}
                 }
             }
-        }
-    }
-    each_value(c, &mut |v| {
-        installer_entry_value(v, installers, thunks, out);
-    });
-    each_subcomp(c, &mut |sc| {
-        installer_entry_bodies(sc, installers, thunks, out);
-    });
-}
-
-fn installer_entry_value<'a>(
-    v: &'a TypedValue,
-    installers: &BTreeSet<Sym>,
-    thunks: &BTreeMap<Sym, &'a TypedComp>,
-    out: &mut BTreeSet<usize>,
-) {
-    match &v.kind {
-        TypedValueKind::Thunk(c) => installer_entry_bodies(c, installers, thunks, out),
-        TypedValueKind::Reinterpret(inner) | TypedValueKind::NewtypeRepr { value: inner, .. } => {
-            installer_entry_value(inner, installers, thunks, out);
-        }
-        TypedValueKind::Ctor { fields, .. } | TypedValueKind::Tuple(fields) => {
-            for f in fields {
-                installer_entry_value(f, installers, thunks, out);
-            }
-        }
-        _ => {}
-    }
+        },
+    );
 }
 
 /// Every named call head in `c`, descending into thunk values except the
 /// carved-out installer entries.
 fn calls_outside_arenas(c: &TypedComp, skip: &BTreeSet<usize>, out: &mut BTreeSet<Sym>) {
-    if let TypedCompKind::Call { callee, .. } = c.kind() {
-        out.insert(*callee);
-    }
-    each_value(c, &mut |v| calls_outside_value(v, skip, out));
-    each_subcomp(c, &mut |sc| calls_outside_arenas(sc, skip, out));
-}
-
-fn calls_outside_value(v: &TypedValue, skip: &BTreeSet<usize>, out: &mut BTreeSet<Sym>) {
-    match &v.kind {
-        TypedValueKind::Thunk(c) => {
-            if !skip.contains(&body_id(c)) {
-                calls_outside_arenas(c, skip, out);
+    walk_arena(
+        c,
+        |body| !skip.contains(&body_id(body)),
+        |c| {
+            if let TypedCompKind::Call { callee, .. } = c.kind() {
+                out.insert(*callee);
             }
-        }
-        TypedValueKind::Reinterpret(inner) | TypedValueKind::NewtypeRepr { value: inner, .. } => {
-            calls_outside_value(inner, skip, out);
-        }
-        TypedValueKind::Ctor { fields, .. } | TypedValueKind::Tuple(fields) => {
-            for f in fields {
-                calls_outside_value(f, skip, out);
-            }
-        }
-        _ => {}
-    }
+        },
+    );
 }
 
 /// Transitive closure of `roots` over `graph`.
@@ -529,15 +484,16 @@ fn gains(
 /// Whether [`Widen`] has a rewrite site in this body: the same recursion it
 /// performs, so the two never disagree about who allocates.
 fn rewrites(c: &TypedComp) -> bool {
-    if is_rewrite_site(c) {
-        return true;
+    let mut pending = vec![c];
+    while let Some(node) = pending.pop() {
+        if is_rewrite_site(node) {
+            return true;
+        }
+        if !nested_alloc_handler(node) {
+            each_subcomp(node, &mut |child| pending.push(child));
+        }
     }
-    if nested_alloc_handler(c) {
-        return false;
-    }
-    let mut found = false;
-    each_subcomp(c, &mut |sc| found |= rewrites(sc));
-    found
+    false
 }
 
 /// `Return` of a boxed constructor or boxed tuple: the shape an allocator can
@@ -623,30 +579,47 @@ impl Alloc {
     /// introduces moves, and only where the operand carries it; every other
     /// part of the target is left exactly as elaboration wrote it.
     fn widen_like(&self, target: &CoreType, operand: &CoreType) -> CoreType {
-        match (target, operand) {
-            (CoreType::Thunk(target), CoreType::Thunk(operand)) => {
-                CoreType::Thunk(Box::new(self.widen_sig_like(target, operand)))
-            }
-            (CoreType::Function(target), CoreType::Function(operand))
-                if target.params().len() == operand.params().len() =>
-            {
-                CoreType::Function(Box::new(CoreFnSig::new(
-                    target.quantifiers().to_vec(),
-                    target.params().to_vec(),
-                    self.widen_sig_like(target.body(), operand.body()),
-                )))
-            }
-            _ => target.clone(),
+        // Only the answer of each signature is paired with the operand's, so
+        // the two types are walked down that one spine and rebuilt back up it.
+        let (mut target, mut operand) = (target, operand);
+        let mut spine = Vec::new();
+        loop {
+            let (below, beside, function) = match (target, operand) {
+                (CoreType::Thunk(target), CoreType::Thunk(operand)) => {
+                    (&**target, &**operand, None)
+                }
+                (CoreType::Function(target), CoreType::Function(operand))
+                    if target.params().len() == operand.params().len() =>
+                {
+                    (target.body(), operand.body(), Some(&**target))
+                }
+                _ => break,
+            };
+            spine.push((self.widen_effects_like(below, beside), function));
+            (target, operand) = (below.result(), beside.result());
         }
+        spine
+            .into_iter()
+            .rev()
+            .fold(target.clone(), |result, (effects, function)| {
+                let sig = CompSig::new(result, effects);
+                match function {
+                    Some(function) => CoreType::Function(Box::new(CoreFnSig::new(
+                        function.quantifiers().to_vec(),
+                        function.params().to_vec(),
+                        sig,
+                    ))),
+                    None => CoreType::Thunk(Box::new(sig)),
+                }
+            })
     }
 
-    fn widen_sig_like(&self, target: &CompSig, operand: &CompSig) -> CompSig {
-        let effects = if self.present(operand.effects()) {
+    fn widen_effects_like(&self, target: &CompSig, operand: &CompSig) -> EffRow {
+        if self.present(operand.effects()) {
             self.widen(target.effects())
         } else {
             target.effects().clone()
-        };
-        CompSig::new(self.widen_like(target.result(), operand.result()), effects)
+        }
     }
 
     /// Whether a closure witness now abstracts the operation.
@@ -693,15 +666,16 @@ impl Rewrite for Widen<'_> {
     /// closure whose body allocates reaches its binder through a
     /// representation-preserving relabelling, and a target left at the row
     /// elaboration wrote would coerce the widened closure back to a pure one.
-    fn value(&mut self, value: &TypedValue, cx: &Cx) -> TypedValue {
-        let out = self.descend_value(value, cx);
+    async fn value_step(&mut self, stk: &mut Stk, value: &TypedValue, cx: &Cx) -> TypedValue {
+        let out = self.descend_value_step(stk, value, cx).await;
         match &out.kind {
-            TypedValueKind::Thunk(body) => {
-                TypedValue::new(CoreType::Thunk(Box::new(body.sig().clone())), out.kind)
-            }
+            TypedValueKind::Thunk(body) => TypedValue::new(
+                CoreType::Thunk(Box::new(body.sig().clone())),
+                out.into_parts().1,
+            ),
             TypedValueKind::Reinterpret(operand) => {
                 let ty = self.alloc.widen_like(out.ty(), operand.ty());
-                TypedValue::new(ty, out.kind)
+                TypedValue::new(ty, out.into_parts().1)
             }
             // A reference is witnessed by its binder, so one naming a binder
             // this pass retyped follows it. Only the introduced label moves:
@@ -711,7 +685,7 @@ impl Rewrite for Widen<'_> {
             TypedValueKind::Var { name, .. } => match self.locals.get(name) {
                 Some(bound) => {
                     let ty = self.alloc.widen_like(out.ty(), bound);
-                    TypedValue::new(ty, out.kind)
+                    TypedValue::new(ty, out.into_parts().1)
                 }
                 None => out,
             },
@@ -719,7 +693,7 @@ impl Rewrite for Widen<'_> {
         }
     }
 
-    fn comp(&mut self, comp: &TypedComp, cx: &Cx) -> TypedComp {
+    async fn comp_step(&mut self, stk: &mut Stk, comp: &TypedComp, cx: &Cx) -> TypedComp {
         if cx.rewriting && is_rewrite_site(comp) {
             let TypedCompKind::Return(ctor) = comp.kind() else {
                 unreachable!("a rewrite site is a Return by construction")
@@ -734,8 +708,8 @@ impl Rewrite for Widen<'_> {
             installer: cx.installer,
         };
         let out = match comp.kind() {
-            TypedCompKind::Bind(..) => self.bind(comp, &inner),
-            _ => self.descend_comp(comp, &inner),
+            TypedCompKind::Bind(..) => self.bind(stk, comp, &inner).await,
+            _ => self.descend_comp_step(stk, comp, &inner).await,
         };
         let out = self.retype(out);
         // Each alloc-handling `Handle` in an installer is one region activation:
@@ -877,14 +851,14 @@ impl Widen<'_> {
     /// reference inside the body witnessed by a type the binder no longer has,
     /// which the verifier refuses; ordering the two is the whole point of
     /// handling this form here rather than in the generic descent.
-    fn bind(&mut self, comp: &TypedComp, cx: &Cx) -> TypedComp {
+    async fn bind(&mut self, stk: &mut Stk, comp: &TypedComp, cx: &Cx) -> TypedComp {
         let TypedCompKind::Bind(first, binder, rest) = comp.kind() else {
             unreachable!("bind called on a non-Bind computation")
         };
-        let first = self.comp(first, cx);
+        let first = self.comp_child(stk, first, cx).await;
         let binder = TypedBinder::new(binder.name(), first.sig().result().clone());
         let shadowed = self.locals.insert(binder.name(), binder.ty().clone());
-        let rest = self.comp(rest, cx);
+        let rest = self.comp_child(stk, rest, cx).await;
         match shadowed {
             Some(ty) => self.locals.insert(binder.name(), ty),
             None => self.locals.remove(&binder.name()),
@@ -902,7 +876,7 @@ impl Widen<'_> {
     /// absent: it is pure by rule, and the thunk it suspends carries the label in
     /// its witness instead.
     fn retype(&self, comp: TypedComp) -> TypedComp {
-        let TypedComp { sig, kind } = comp;
+        let (sig, kind) = comp.into_parts();
         let widened = match &kind {
             // A direct call's row is exactly its callee's declared row.
             TypedCompKind::Call { callee, .. } => self.gains.contains(callee),

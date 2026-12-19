@@ -1,11 +1,16 @@
+// These continuations borrow the current worker's heap stack and never migrate.
+#![allow(clippy::future_not_send)]
+
 //! Type synonym expansion.
 
 use std::collections::BTreeMap;
+use std::mem;
 
 use marginalia::Span;
 
 use crate::error::{ErrKind, TypeError};
 use crate::syntax::ast::{Decl, Program, Ty};
+use prism_common::worklist::{Descend, Stack, Stk};
 
 // Type synonyms are purely syntactic: each names a parameterized type and is
 // expanded (with its arguments substituted for its parameters) here, before
@@ -21,7 +26,10 @@ pub(super) fn expand_synonyms(prog: &mut Program) -> Result<(), TypeError> {
     let mut map = SynMap::new();
     let names: Vec<String> = prog.synonyms.iter().map(|s| s.name.clone()).collect();
     for n in &names {
-        resolve_synonym(n, prog, &mut map, &mut Vec::new())?;
+        let mut path = Vec::new();
+        Stack::new()
+            .enter(|stk| resolve_synonym(stk, n, prog, &mut map, &mut path))
+            .finish()?;
     }
     for d in &mut prog.fns {
         apply_syn_decl(d, &map)?;
@@ -65,7 +73,8 @@ pub(super) fn expand_synonyms(prog: &mut Program) -> Result<(), TypeError> {
 
 // Resolve one synonym's body to a fully expanded type, recursing through nested
 // synonyms and detecting cycles along `path`.
-fn resolve_synonym(
+async fn resolve_synonym(
+    stk: &mut Stk,
     name: &str,
     prog: &Program,
     map: &mut SynMap,
@@ -88,46 +97,91 @@ fn resolve_synonym(
     }
     path.push(name.into());
     let mut body = s.ty.clone();
-    expand_syn_ty(&mut body, prog, map, path)?;
+    stk.descend(|stk| expand_syn_ty(stk, &mut body, prog, map, path))
+        .await?;
     path.pop();
     map.insert(name.into(), (s.params.clone(), body.clone(), s.span));
     Ok((s.params.clone(), body))
 }
 
+// A type with no children and no synonym head has nothing to expand.
+fn settled(t: &Ty, is_synonym: impl Fn(&str) -> bool) -> bool {
+    match t {
+        Ty::Con(name, args) => args.is_empty() && !is_synonym(name),
+        Ty::App(..)
+        | Ty::Forall(..)
+        | Ty::Fun(..)
+        | Ty::Tuple(_)
+        | Ty::UnboxedTuple(_)
+        | Ty::UnboxedRecord(_)
+        | Ty::RowLit(_)
+        | Ty::Coeffect(..) => false,
+        Ty::Int
+        | Ty::I64
+        | Ty::U64
+        | Ty::Bool
+        | Ty::Unit
+        | Ty::Float
+        | Ty::Char
+        | Ty::Str
+        | Ty::Var(_)
+        | Ty::State(_)
+        | Ty::Nat(_) => true,
+    }
+}
+
 // Expand synonyms inside `t` during table construction (may resolve as-yet
-// unseen synonyms via `resolve_synonym`).
-fn expand_syn_ty(
+// unseen synonyms via `resolve_synonym`). Each nested type gets a heap frame,
+// so neither type depth nor a long synonym chain costs native stack.
+async fn expand_syn_ty(
+    stk: &mut Stk,
     t: &mut Ty,
     prog: &Program,
     map: &mut SynMap,
     path: &mut Vec<String>,
 ) -> Result<(), TypeError> {
+    let is_synonym = |name: &str| prog.synonyms.iter().any(|s| s.name == name);
     // Only `Con` is node-specific (its head may name a synonym to expand); every
     // other variant just recurses into its children, so route the whole rest
     // through the structural spine and stay total as `Ty` grows.
-    if let Ty::Con(name, args) = t {
-        for a in args.iter_mut() {
-            expand_syn_ty(a, prog, map, path)?;
+    let mut children = Vec::new();
+    t.each_child_mut(&mut |c| children.push(c));
+    for c in children {
+        if !settled(c, is_synonym) {
+            stk.descend(|stk| expand_syn_ty(stk, c, prog, map, path))
+                .await?;
         }
-        if prog.synonyms.iter().any(|s| &s.name == name) {
-            let (params, body) = resolve_synonym(name, prog, map, path)?;
+    }
+    if let Ty::Con(name, args) = t {
+        if is_synonym(name) {
+            let (params, body) = resolve_synonym(stk, name, prog, map, path).await?;
             check_arity(name, params.len(), args.len(), prog)?;
             let sub = params.into_iter().zip(args.iter().cloned()).collect();
             *t = subst_ty(&body, &sub);
         }
-        return Ok(());
     }
-    t.try_each_child_mut(&mut |c| expand_syn_ty(c, prog, map, path))
+    Ok(())
 }
 
 // Rewrite `t` against the completed synonym table.
 fn apply_syn(t: &mut Ty, map: &SynMap) -> Result<(), TypeError> {
+    if settled(t, |name| map.contains_key(name)) {
+        return Ok(());
+    }
+    Stack::new().enter(|stk| apply_syn_in(stk, t, map)).finish()
+}
+
+async fn apply_syn_in(stk: &mut Stk, t: &mut Ty, map: &SynMap) -> Result<(), TypeError> {
     // As in `expand_syn_ty`, only `Con` is node-specific; the rest recurse through
     // the structural spine so a new `Ty` variant cannot be silently skipped.
-    if let Ty::Con(name, args) = t {
-        for a in args.iter_mut() {
-            apply_syn(a, map)?;
+    let mut children = Vec::new();
+    t.each_child_mut(&mut |c| children.push(c));
+    for c in children {
+        if !settled(c, |name| map.contains_key(name)) {
+            stk.descend(|stk| apply_syn_in(stk, c, map)).await?;
         }
+    }
+    if let Ty::Con(name, args) = t {
         if let Some((params, body, span)) = map.get(name) {
             if params.len() != args.len() {
                 return Err(ErrKind::SynonymArity {
@@ -140,9 +194,8 @@ fn apply_syn(t: &mut Ty, map: &SynMap) -> Result<(), TypeError> {
             let sub = params.iter().cloned().zip(args.iter().cloned()).collect();
             *t = subst_ty(body, &sub);
         }
-        return Ok(());
     }
-    t.try_each_child_mut(&mut |c| apply_syn(c, map))
+    Ok(())
 }
 
 fn apply_syn_decl(d: &mut Decl, map: &SynMap) -> Result<(), TypeError> {
@@ -181,37 +234,59 @@ fn check_arity(name: &str, want: usize, got: usize, prog: &Program) -> Result<()
 // with `deriving (Plate)`, which instantiates a carrier type's field types the
 // same way before walking them.
 pub(super) fn subst_ty(t: &Ty, sub: &BTreeMap<String, Ty>) -> Ty {
-    match t {
-        Ty::Var(n) => sub.get(n).cloned().unwrap_or_else(|| t.clone()),
-        // A higher-kinded application `f(a)`: the head may itself be a synonym
-        // parameter, so substitute it, distributing over the head's arg list when
-        // the argument is another application/constructor.
-        Ty::App(n, args) => {
-            let args: Vec<Ty> = args.iter().map(|a| subst_ty(a, sub)).collect();
-            match sub.get(n) {
-                Some(Ty::Var(h)) => Ty::App(h.clone(), args),
+    let mut out = t.clone();
+    // What a binder leaves of the substitution, for the types under it.
+    let mut shadowed: Vec<BTreeMap<String, Ty>> = Vec::new();
+    let mut pending = vec![(&mut out, None)];
+    while let Some((t, mut scope)) = pending.pop() {
+        let sub = scope.map_or(sub, |at: usize| &shadowed[at]);
+        // How many leading arguments came from the substitution itself, and so
+        // are not substituted again.
+        let spliced = match &mut *t {
+            Ty::Var(n) => {
+                if let Some(to) = sub.get(n.as_str()) {
+                    *t = to.clone();
+                }
+                continue;
+            }
+            // A higher-kinded application `f(a)`: the head may itself be a
+            // synonym parameter, so substitute it, distributing over the head's
+            // arg list when the argument is another application/constructor.
+            Ty::App(n, args) => match sub.get(n.as_str()) {
+                Some(Ty::Var(h)) => {
+                    n.clone_from(h);
+                    0
+                }
                 Some(Ty::Con(h, hargs)) => {
-                    Ty::Con(h.clone(), hargs.iter().cloned().chain(args).collect())
+                    let args = hargs.iter().cloned().chain(mem::take(args)).collect();
+                    *t = Ty::Con(h.clone(), args);
+                    hargs.len()
                 }
                 Some(Ty::App(h, hargs)) => {
-                    Ty::App(h.clone(), hargs.iter().cloned().chain(args).collect())
+                    n.clone_from(h);
+                    args.splice(0..0, hargs.iter().cloned());
+                    hargs.len()
                 }
-                _ => Ty::App(n.clone(), args),
+                _ => 0,
+            },
+            Ty::Forall(vs, _) => {
+                if vs.iter().any(|v| sub.contains_key(v)) {
+                    let mut inner = sub.clone();
+                    for v in vs.iter() {
+                        inner.remove(v);
+                    }
+                    scope = Some(shadowed.len());
+                    shadowed.push(inner);
+                }
+                0
             }
-        }
-        Ty::Forall(vs, b) => {
-            let mut s2 = sub.clone();
-            for v in vs {
-                s2.remove(v);
-            }
-            Ty::Forall(vs.clone(), Box::new(subst_ty(b, &s2)))
-        }
-        // Con / Tuple / Fun / RowLit / leaves: no node-specific rewrite, so recurse
-        // into every child (including row-label argument types) through the spine.
-        other => {
-            let mut out = other.clone();
-            out.each_child_mut(&mut |c| *c = subst_ty(c, sub));
-            out
-        }
+            // Con / Tuple / Fun / RowLit / leaves: no node-specific rewrite.
+            _ => 0,
+        };
+        // Every child, row-label argument types included, through the spine.
+        let start = pending.len();
+        t.each_child_mut(&mut |c| pending.push((c, scope)));
+        pending.drain(start..start + spliced);
     }
+    out
 }
