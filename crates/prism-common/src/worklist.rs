@@ -52,7 +52,7 @@ fn frame_address() -> usize {
 /// A work stack for walks whose depth follows their input.
 ///
 /// A walk starts on the native stack and moves to heap frames once it has
-/// used [`NATIVE_STACK_BYTES`], so its native depth is bounded whatever the
+/// used `NATIVE_STACK_BYTES`, so its native depth is bounded whatever the
 /// input.
 #[derive(Debug)]
 pub struct Stack(Stk);

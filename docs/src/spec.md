@@ -1640,7 +1640,7 @@ effect KvV2
   get_v2(Int) : Option(Int)
   put_v2(Int, Int) : Unit
 
-fn adapt_v1_to_v2(action : () -> a ! {KvV1 | e}) =
+fn adapt_v1_to_v2(action : () -> a ! {KvV1, KvV2 | e}) =
   handle action() with
     get_v1(key) resume k =>
       match get_v2(key) of

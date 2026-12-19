@@ -1,6 +1,6 @@
 prepared	prism-prepared-prelude-v1
 stdlib	ed882244a9932ee6d7884839c68d04052530317167dd472139134ebba1edb7b9
-compiler	9dfa2d9f20141c305e5c038e35cdc176cf3e22d94daeceb8d624316747331554
+compiler	8ca1292b975cc0aa03e9cfe5e2fc2f88bc07a35cc223bebe133de84e412bf60e
 checksum	d463678277b4f60d8c754869684189f8de126cd2d997ddd0dff147991d7bafb1
 scheme	prism-core-hash-v2
 version	0.31.0
