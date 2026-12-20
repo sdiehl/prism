@@ -1,0 +1,16 @@
+import Syntax.Source (..)
+import Syntax.Token (..)
+
+fn make_span(start : Int, end_offset : Int) : Span =
+  Span { lo = start, hi = end_offset }
+
+fn width(s : Span) : Int =
+  match s of
+    Span { lo = start, hi = finish } => finish - start
+
+fn punctuation(s : String) : TokenKind = TFixed(s)
+
+fn is_ident(k : TokenKind) : Bool =
+  match k of
+    TIdent => true
+    _ => false

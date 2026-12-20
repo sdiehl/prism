@@ -12,16 +12,18 @@ use std::time::{Duration, Instant};
 use prism_common::format::FormatTag;
 use serde::{Deserialize, Serialize};
 
+use super::type_query::module_path;
 use super::{file_name, resolve_input, tool_package_source, CmdError, CmdResult};
-use crate::driver::{check_on_in, node_evidence, PRELUDE};
+use crate::driver::{builtin_sigs, check_on_in, module_inputs, node_evidence, PRELUDE};
 use crate::error::{Error, SourceMap};
 use crate::lex::{lex_raw, Token};
-use crate::names::bare_name;
+use crate::names::{bare_name, module_of, parse_scoped_escape, ScopedEscape, POW_METHOD};
 use crate::parse::parse;
 use crate::resolve::{module_source, resolve_modules_seeing};
 use crate::scheme_canon::{decode_scheme, display_scheme, schemes_agree, SCHEME_CANON_CONTRACT};
 use crate::syntax::ast::{Decl, ImportDecl, Ty};
-use crate::types::ty::Type;
+use crate::syntax::desugar::entry_handler;
+use crate::types::ty::{Type, EQ_CLASS, ORD_CLASS};
 use crate::{dump_on, with_prelude, Config, OptLevel, Root};
 
 const NATIVE_CHECKER: &str = "prism-bootstrap";
@@ -88,7 +90,7 @@ const SHADOW_NAME: &str = "prism-t1";
 const AUTHORITY: &str = "rust";
 const STATUS_PARITY: &str = "parity";
 const STATUS_DISAGREEMENT: &str = "disagreement";
-const PROTOCOL_VERSION: &str = "4";
+const PROTOCOL_VERSION: &str = "5";
 const RECORD_HEADER: &str = "BOOTSTRAP";
 const RECORD_COVERAGE: &str = "COVERAGE";
 const RECORD_UNSUPPORTED: &str = "UNSUPPORTED";
@@ -106,6 +108,7 @@ const TC_SRC: &str = include_str!("../../../../packages/tc/src/Tc.pr");
 
 #[derive(Default)]
 struct RustFacts {
+    handler: Option<&'static str>,
     types: HashMap<String, Type>,
     nodes: BTreeMap<u32, Vec<String>>,
     references: HashMap<String, Vec<Reference>>,
@@ -203,18 +206,24 @@ fn constraints(d: &Decl) -> Vec<String> {
 fn references(
     src: &str,
     roots: &[Root],
+    module: &str,
     resolved: Resolved,
     facts: &mut RustFacts,
 ) -> Result<HashMap<String, Vec<Reference>>, Error> {
-    let base = SourceMap::new(src).prelude_len();
+    let base = if module.is_empty() {
+        SourceMap::new(src).prelude_len()
+    } else {
+        0
+    };
     let program = parse(src)?.program;
     let (program, seen) = resolve_modules_seeing(program, src, roots)?;
     facts.constraints = program
         .fns
         .iter()
-        .filter(|d| d.span.start >= base)
-        .map(|d| (d.name.clone(), constraints(d)))
+        .filter(|d| module_of(&d.name) == module && d.span.start >= base)
+        .map(|d| (bare_name(&d.name).to_owned(), constraints(d)))
         .collect();
+    facts.handler = entry_handler(program).map_err(Error::Type)?;
     let mut result = HashMap::new();
     for f in resolved.functions {
         let mut refs = Vec::new();
@@ -224,7 +233,11 @@ fn references(
         let mut occurrences = seen
             .refs
             .iter()
-            .filter(|r| r.module.is_empty() && r.owner == f.name && r.binder != Some(r.span.start))
+            .filter(|r| {
+                r.module == module
+                    && bare_name(&r.owner) == f.name
+                    && r.binder != Some(r.span.start)
+            })
             .collect::<Vec<_>>();
         occurrences.sort_by_key(|r| r.span.start);
         let mut occurrences = occurrences.into_iter().peekable();
@@ -235,7 +248,13 @@ fn references(
             }
             if let Some(r) = occurrences.next_if(|r| r.span.start == start) {
                 row.target = r.binder.map_or_else(
-                    || r.target.clone(),
+                    || {
+                        if !module.is_empty() && module_of(&r.target) == module {
+                            bare_name(&r.target).to_owned()
+                        } else {
+                            r.target.clone()
+                        }
+                    },
                     |binder| {
                         let index = locals.len();
                         format!("#{}", locals.entry(binder).or_insert(index))
@@ -285,6 +304,7 @@ struct ShadowFact {
     #[serde(skip)]
     ty: Option<Type>,
     constraints: Vec<String>,
+    rules: Vec<String>,
     uses: Vec<Reference>,
     name: String,
     error: String,
@@ -293,6 +313,7 @@ struct ShadowFact {
 #[derive(Debug, Serialize)]
 struct FactReport {
     constraints: Vec<String>,
+    rules: Vec<String>,
     uses: Vec<Reference>,
     name: String,
     rust: Option<String>,
@@ -327,7 +348,13 @@ struct TargetEvidence {
 /// Run the pure Prism T1 checker as evidence after Rust has accepted `files`.
 ///
 /// Unsupported declarations count against coverage. Disagreements fail the check.
-pub fn check_cmd(files: &[PathBuf], json: bool, native: bool, cfg: &Config) -> CmdResult {
+pub fn check_cmd(
+    files: &[PathBuf],
+    json: bool,
+    native: bool,
+    library_root: Option<&Path>,
+    cfg: &Config,
+) -> CmdResult {
     if files.is_empty() {
         return Err(command_error(
             "bootstrap check requires at least one target".into(),
@@ -338,7 +365,7 @@ pub fn check_cmd(files: &[PathBuf], json: bool, native: bool, cfg: &Config) -> C
     let mut targets = Vec::with_capacity(files.len());
     for file in files {
         let started = Instant::now();
-        let target = target_evidence(file, cfg)?;
+        let target = target_evidence(file, library_root, cfg)?;
         bootstrap_timing(
             cfg,
             "target_artifacts",
@@ -426,6 +453,28 @@ pub fn check_cmd(files: &[PathBuf], json: bool, native: bool, cfg: &Config) -> C
     Ok(())
 }
 
+// Close over private helpers before selecting the type, effect and primitive
+// declarations their bodies need. A recursive call never expands twice.
+fn function_dependencies(
+    text: &str,
+    functions: &[Decl],
+    mut pending: Vec<String>,
+    needed: &mut BTreeSet<String>,
+) -> Result<BTreeSet<String>, Error> {
+    let mut selected = BTreeSet::new();
+    while let Some(name) = pending.pop() {
+        let Some(d) = functions.iter().find(|d| d.name == name) else {
+            continue;
+        };
+        if selected.insert(name) {
+            let refs = identifiers(&text[d.span.start..d.span.end])?;
+            pending.extend(refs.iter().cloned());
+            needed.extend(refs);
+        }
+    }
+    Ok(selected)
+}
+
 // Follow source dependencies within a module, including private helpers.
 // The checker still infers the selected bodies and opens imports itself.
 fn support_imports(
@@ -445,19 +494,63 @@ fn support_imports(
         if import.glob || import.alias.is_some() || pending.is_empty() {
             pending.extend(module.exports.intersection(referenced).cloned());
         }
-        let mut selected = BTreeSet::new();
+        let classes: Vec<_> = module
+            .classes
+            .iter()
+            .filter(|class| module.exports.contains(&class.name) && pending.contains(&class.name))
+            .collect();
         let mut needed = BTreeSet::new();
-        while let Some(name) = pending.pop() {
-            let Some(d) = module.fns.iter().find(|d| d.name == name) else {
-                continue;
-            };
-            if !selected.insert(name) {
-                continue;
-            }
-            let refs = identifiers(&text[d.span.start..d.span.end])?;
-            pending.extend(refs.iter().cloned());
-            needed.extend(refs);
+        let mut selected = function_dependencies(&text, &module.fns, pending, &mut needed)?;
+        for class in &classes {
+            selected.insert(class.name.clone());
+            needed.extend(identifiers(&text[class.span.start..class.span.end])?);
         }
+        let effects: Vec<_> = module
+            .effects
+            .iter()
+            .filter(|effect| {
+                let used = |name: &String| needed.contains(name) || referenced.contains(name);
+                used(&effect.name) || effect.ops.iter().any(|op| used(&op.name))
+            })
+            .collect();
+        for effect in &effects {
+            selected.insert(effect.name.clone());
+            needed.extend(identifiers(&text[effect.span.start..effect.span.end])?);
+        }
+        // Helpers can construct a private type whose fields refer to another
+        // imported type. Close this set before pruning the dependency imports.
+        // Keep alias bodies in the source packet. Their parameters can
+        // determine the sort of a variable in a helper signature.
+        let aliases: Vec<_> = module
+            .synonyms
+            .iter()
+            .map(|d| (&d.name, d.span))
+            .chain(module.aliases.iter().map(|d| (&d.name, d.span)))
+            .collect();
+        let mut data = BTreeSet::new();
+        loop {
+            let before = data.len();
+            for decl in &module.types {
+                let used = |name: &String| {
+                    needed.contains(name)
+                        || (module.exports.contains(&decl.name) && referenced.contains(name))
+                };
+                if (used(&decl.name) || decl.ctors.iter().any(|ctor| used(&ctor.name)))
+                    && data.insert(&decl.name)
+                {
+                    needed.extend(identifiers(&text[decl.span.start..decl.span.end])?);
+                }
+            }
+            for &(name, span) in &aliases {
+                if needed.contains(name) && data.insert(name) {
+                    needed.extend(identifiers(&text[span.start..span.end])?);
+                }
+            }
+            if before == data.len() {
+                break;
+            }
+        }
+        selected.extend(data.iter().copied().cloned());
         if selected.is_empty()
             || selected
                 .iter()
@@ -469,15 +562,64 @@ fn support_imports(
         let mut parts = Vec::new();
         let mut dependencies = module.imports;
         for dep in &mut dependencies {
-            parts.push(&text[dep.span.start..dep.span.end]);
+            let body = &text[dep.span.start..dep.span.end];
+            parts.push(if dep.reexport {
+                needed.extend(referenced.iter().cloned());
+                format!("{} {body}", Token::Pub.text())
+            } else {
+                body.to_owned()
+            });
             if let Some(names) = &mut dep.names {
                 names.retain(|name| needed.contains(name));
             }
         }
         dependencies.retain(|dep| dep.names.as_ref().is_none_or(|names| !names.is_empty()));
         support_imports(dependencies, roots, &needed, seen, out)?;
+        for (name, span) in aliases {
+            if data.contains(name) {
+                parts.push(text[span.start..span.end].to_owned());
+            }
+        }
+        for class in &classes {
+            let body = &text[class.span.start..class.span.end];
+            parts.push(format!("{} {body}", Token::Pub.text()));
+        }
+        for effect in effects {
+            let body = &text[effect.span.start..effect.span.end];
+            parts.push(if module.exports.contains(&effect.name) {
+                format!("{} {body}", Token::Pub.text())
+            } else {
+                body.to_owned()
+            });
+        }
+        // Instances on the module's own exported types are in scope even
+        // when the importer only names a value returning that type.
+        for instance in &module.instances {
+            if matches!(&instance.head, Ty::Con(name, _) if data.contains(name))
+                || classes.iter().any(|class| class.name == instance.class)
+            {
+                parts.push(text[instance.span.start..instance.span.end].to_owned());
+            }
+        }
+        for decl in module.types.iter().filter(|decl| data.contains(&decl.name)) {
+            // Data spans start at the type keyword. Preserve visibility so
+            // the worker opens constructors only for transparent exports.
+            let body = &text[decl.span.start..decl.span.end];
+            parts.push(if module.opaques.contains(&decl.name) {
+                format!("{} {body}", Token::Opaque.text())
+            } else if module.exports.contains(&decl.name) {
+                format!("{} {body}", Token::Pub.text())
+            } else {
+                body.to_owned()
+            });
+        }
         for decl in module.fns.iter().filter(|d| selected.contains(&d.name)) {
-            parts.push(&text[decl.span.start..decl.span.end]);
+            let body = &text[decl.span.start..decl.span.end];
+            parts.push(if module.exports.contains(&decl.name) {
+                format!("{} {body}", Token::Pub.text())
+            } else {
+                body.to_owned()
+            });
         }
         out.push((path, parts.join("\n")));
     }
@@ -491,64 +633,149 @@ fn identifiers(src: &str) -> Result<BTreeSet<String>, Error> {
         .filter_map(|(_, token, _)| match token {
             Token::Ident(name) | Token::UIdent(name) => Some(name),
             Token::QualName(name) => Some(bare_name(&name).to_owned()),
+            Token::Lt | Token::Gt | Token::Le | Token::Ge => Some(ORD_CLASS.to_owned()),
+            Token::Caret => Some(POW_METHOD.to_owned()),
+            Token::EqEq | Token::Ne => Some(EQ_CLASS.to_owned()),
             _ => None,
         })
         .collect())
 }
 
+// The private effect can remain visible in a callback's row after the
+// cell handler discharges it. Send only declaration identities. Repeated
+// spellings are ambiguous, so never guess which shadowed binder was meant.
+fn cell_identities<'a>(
+    labels: impl Iterator<Item = &'a str>,
+) -> BTreeMap<&'a str, Option<&'a str>> {
+    let mut cells = BTreeMap::new();
+    for label in labels {
+        if let Some(ScopedEscape::Var { name }) = parse_scoped_escape(label) {
+            let entry = cells.entry(name).or_insert(Some(label));
+            if *entry != Some(label) {
+                *entry = None;
+            }
+        }
+    }
+    cells
+}
+
 // Keep module sources separate. The same spelling may have unrelated
 // schemes in two imports, and neither module opens the other's helpers.
-fn support_declarations(src: &str, roots: &[Root], cfg: &Config) -> Result<Vec<String>, Error> {
+fn support_declarations(
+    src: &str,
+    roots: &[Root],
+    cfg: &Config,
+    cells: &BTreeMap<&str, Option<&str>>,
+    handler: Option<&str>,
+    module: &str,
+) -> Result<Vec<String>, Error> {
     let src = SourceMap::new(src).user();
     let mut modules = Vec::new();
     let mut referenced = identifiers(src)?;
+    referenced.extend(handler.map(str::to_owned));
+    let mut seen = BTreeSet::new();
     support_imports(
         parse(src)?.program.imports,
         roots,
         &referenced,
-        &mut BTreeSet::new(),
+        &mut seen,
         &mut modules,
     )?;
     for (_, text) in &modules {
         referenced.extend(identifiers(text)?);
     }
     let prelude = parse(PRELUDE)?.program;
+    let mut helpers = BTreeSet::new();
+    let selected = function_dependencies(
+        PRELUDE,
+        &prelude.fns,
+        referenced.iter().cloned().collect(),
+        &mut helpers,
+    )?;
+    referenced.extend(helpers.iter().cloned());
+    let offset = modules.len();
+    if !helpers.is_empty() {
+        support_imports(
+            prelude.imports.clone(),
+            roots,
+            &helpers,
+            &mut seen,
+            &mut modules,
+        )?;
+        for (_, text) in &modules[offset..] {
+            referenced.extend(identifiers(text)?);
+        }
+    }
+    let functions = prelude
+        .fns
+        .iter()
+        .filter(|d| selected.contains(&d.name))
+        .map(|d| &PRELUDE[d.span.start..d.span.end]);
+    let mut classes = BTreeSet::new();
+    let mut pending: Vec<_> = prelude
+        .classes
+        .iter()
+        .filter(|c| {
+            referenced.contains(&c.name) || c.methods.iter().any(|m| referenced.contains(&m.name))
+        })
+        .map(|c| &c.name)
+        .collect();
+    while let Some(name) = pending.pop() {
+        if classes.insert(name) {
+            if let Some(class) = prelude.classes.iter().find(|c| &c.name == name) {
+                pending.extend(&class.supers);
+            }
+        }
+    }
     let declarations = prelude
-        .types
+        .imports
         .iter()
         .map(|d| &PRELUDE[d.span.start..d.span.end])
         .chain(
             prelude
-                .fns
+                .types
                 .iter()
-                .filter(|d| referenced.contains(&d.name))
+                .map(|d| &PRELUDE[d.span.start..d.span.end]),
+        )
+        .chain(functions)
+        .chain(
+            prelude
+                .effects
+                .iter()
+                .filter(|d| d.ops.iter().any(|op| referenced.contains(&op.name)))
                 .map(|d| &PRELUDE[d.span.start..d.span.end]),
         )
         .chain(
             prelude
                 .classes
                 .iter()
-                .filter(|c| {
-                    c.methods
-                        .iter()
-                        .any(|m| referenced.contains(&m.name) || referenced.contains(&c.name))
-                })
+                .filter(|c| classes.contains(&c.name))
                 .map(|c| &PRELUDE[c.span.start..c.span.end]),
         )
         .chain(
             prelude
                 .instances
                 .iter()
-                .filter(|i| {
-                    prelude.classes.iter().any(|c| {
-                        c.name == i.class && c.methods.iter().any(|m| referenced.contains(&m.name))
-                    })
-                })
+                .filter(|i| classes.contains(&i.class))
                 .map(|i| &PRELUDE[i.span.start..i.span.end]),
         )
         .collect::<Vec<_>>()
         .join("\n");
-    let mut args = vec![dump_on(DumpPhase::SurfaceSyntax, &declarations, &[], cfg)?];
+    // Only declared primitive signatures cross this boundary. The worker
+    // parses them and instantiates their quantifiers independently.
+    referenced.extend(identifiers(&declarations)?);
+    let builtins: BTreeMap<_, _> = builtin_sigs()
+        .filter(|(name, _)| referenced.contains(*name))
+        .collect();
+    let mut args = vec![
+        dump_on(DumpPhase::SurfaceSyntax, &declarations, &[], cfg)?,
+        if module.is_empty() {
+            serde_json::to_string(&(builtins, cells, handler))
+        } else {
+            serde_json::to_string(&(builtins, cells, handler, module))
+        }
+        .expect("declaration maps"),
+    ];
     for (path, text) in modules {
         args.push(path);
         args.push(dump_on(DumpPhase::SurfaceSyntax, &text, &[], cfg)?);
@@ -556,34 +783,85 @@ fn support_declarations(src: &str, roots: &[Root], cfg: &Config) -> Result<Vec<S
     Ok(args)
 }
 
-fn target_evidence(file: &Path, cfg: &Config) -> Result<TargetEvidence, CmdError> {
-    let (src, roots, name, _out) = resolve_input(file, cfg)?;
-
-    // These dumps all pass through the normal Rust checker. If it refuses, the
-    // command stops here: the shadow never grants or denies compilation.
-    let tc_input = dump_on(DumpPhase::TcInput, &src, &roots, cfg)
-        .map_err(|error| (error, src.clone(), name.clone()))?;
-    let resolved = dump_on(DumpPhase::ResolvedSyntax, &src, &roots, cfg)
-        .map_err(|error| (error, src.clone(), name.clone()))?;
+fn target_evidence(
+    file: &Path,
+    library_root: Option<&Path>,
+    cfg: &Config,
+) -> Result<TargetEvidence, CmdError> {
+    let (src, mut roots, name, _out) = resolve_input(file, cfg)?;
+    let user = SourceMap::new(&src).user();
+    let module = match library_root {
+        None => String::new(),
+        Some(root) => {
+            let path = module_path(root, file)
+                .filter(|m| {
+                    m.split('.').all(|part| {
+                        part.starts_with(char::is_uppercase)
+                            && part.chars().all(|c| c.is_alphanumeric() || c == '_')
+                    })
+                })
+                .ok_or_else(|| {
+                    command_error(
+                        "expected a module under the library root".into(),
+                        &src,
+                        &name,
+                    )
+                })?;
+            roots.insert(0, Root::Dir(root.to_owned()));
+            if module_source(&path, &roots).as_deref() != Some(user) {
+                return Err(command_error(
+                    "module does not resolve to the supplied source".into(),
+                    &src,
+                    &name,
+                ));
+            }
+            path
+        }
+    };
+    let client = if module.is_empty() {
+        src.clone()
+    } else {
+        with_prelude(&format!("import {module}\n"))
+    };
+    // Both modes require ordinary Rust acceptance before comparison.
+    let checked =
+        check_on_in(&client, &roots, cfg).map_err(|error| (error, client.clone(), name.clone()))?;
+    let (tc_input, resolved) = if module.is_empty() {
+        let dump = |phase| {
+            dump_on(phase, &src, &roots, cfg).map_err(|error| (error, src.clone(), name.clone()))
+        };
+        (dump(DumpPhase::TcInput)?, dump(DumpPhase::ResolvedSyntax)?)
+    } else {
+        let inputs = module_inputs(&client, &roots, cfg, &module, user)
+            .map_err(|error| (error, client.clone(), name.clone()))?;
+        (inputs.declarations, inputs.resolved)
+    };
     let surface = dump_on(DumpPhase::SurfaceSyntax, &src, &roots, cfg)
         .map_err(|error| (error, src.clone(), name.clone()))?;
-    let checked =
-        check_on_in(&src, &roots, cfg).map_err(|error| (error, src.clone(), name.clone()))?;
+
     let mut rust_facts = RustFacts {
         types: checked
             .defs
             .decls
             .iter()
-            .map(|d| (d.name.clone(), d.ty.clone()))
+            .filter(|d| module_of(&d.name) == module)
+            .map(|d| (bare_name(&d.name).to_owned(), d.ty.clone()))
             .collect(),
         nodes: node_evidence(&checked),
         ..RustFacts::default()
     };
     let tree = serde_json::from_str(&resolved)
         .map_err(|e| command_error(format!("invalid resolved syntax: {e}"), &src, &name))?;
-    rust_facts.references = references(&src, &roots, tree, &mut rust_facts)
+    rust_facts.references = references(&client, &roots, &module, tree, &mut rust_facts)
         .map_err(|error| (error, src.clone(), name.clone()))?;
-    let support = support_declarations(&src, &roots, cfg)
+    let cells = cell_identities(
+        checked
+            .defs
+            .eff_ops
+            .values()
+            .map(|op| op.effect_name.as_str()),
+    );
+    let support = support_declarations(&src, &roots, cfg, &cells, rust_facts.handler, &module)
         .map_err(|error| (error, src.clone(), name.clone()))?;
     let mut args = vec![tc_input, resolved, surface];
     args.extend(support);
@@ -705,6 +983,7 @@ fn report_for(
             }
             FactReport {
                 constraints: fact.constraints,
+                rules: fact.rules,
                 uses: fact.uses,
                 name: fact.name,
                 rust,
@@ -805,7 +1084,7 @@ fn parse_protocol(text: &str) -> Result<Protocol, String> {
                     dictionaries: ds.split_terminator(';').map(str::to_owned).collect(),
                 });
             }
-            [RECORD_FACT, name, error, wire, goals] => {
+            [RECORD_FACT, name, error, wire, goals, rules] => {
                 let ty = decode_scheme(wire)?;
                 if ty.is_some() != error.is_empty() {
                     return Err("expected one shadow scheme or checker error".into());
@@ -813,6 +1092,7 @@ fn parse_protocol(text: &str) -> Result<Protocol, String> {
                 report.facts.push(ShadowFact {
                     ty,
                     constraints: goals.split_terminator(';').map(str::to_owned).collect(),
+                    rules: rules.split_terminator(';').map(str::to_owned).collect(),
                     uses: Vec::new(),
                     name: (*name).to_owned(),
                     error: (*error).to_owned(),
@@ -872,30 +1152,50 @@ fn render_text(report: &BootstrapReport) {
 #[cfg(test)]
 mod tests {
     use super::{
-        fs, parse_protocol, report_for, target_evidence, Config, Path, RustFacts, Type,
-        STATUS_DISAGREEMENT,
+        cell_identities, fs, parse_protocol, report_for, target_evidence, Config, Path, RustFacts,
+        Type, STATUS_DISAGREEMENT,
     };
+    use crate::names::var_effect;
+
+    #[test]
+    fn private_cell_labels_do_not_merge_shadowed_binders() {
+        let first = var_effect("counter", 0);
+        let second = var_effect("counter", 1);
+        // Read and write both name the same effect.
+        let repeated = cell_identities([first.as_str(), first.as_str()].into_iter());
+        assert_eq!(repeated["counter"], Some(first.as_str()));
+        let shadowed = cell_identities([first.as_str(), second.as_str()].into_iter());
+        assert_eq!(shadowed["counter"], None);
+    }
 
     // Measure the native worker without charging the Rust producer or clang.
     #[test]
     #[ignore = "writes the input packet for just bootstrap-perf"]
     fn capture_checker_packet() {
-        let source = Path::new("../../lib/std/Data/Map.pr");
-        let target = target_evidence(source, &Config::default()).unwrap();
-        let dir = Path::new("../../target/checker-packet");
-        fs::create_dir_all(dir).unwrap();
-        fs::write(dir.join("count"), target.args.len().to_string()).unwrap();
-        for (index, data) in target.args.iter().enumerate() {
-            fs::write(dir.join(index.to_string()), data).unwrap();
+        let root = Path::new("../..");
+        let coverage =
+            fs::read_to_string(root.join("tests/fixtures/bootstrap/coverage.tsv")).unwrap();
+        for line in coverage.lines() {
+            let (source, _) = line.split_once('\t').unwrap();
+            if !source.starts_with("lib/std/") {
+                continue;
+            }
+            let target = target_evidence(&root.join(source), None, &Config::default()).unwrap();
+            let dir = root.join("target/checker-packet").join(source);
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(dir.join("count"), target.args.len().to_string()).unwrap();
+            for (index, data) in target.args.iter().enumerate() {
+                fs::write(dir.join(index.to_string()), data).unwrap();
+            }
         }
     }
 
-    const HEADER: &str = "BOOTSTRAP\t4\tprism-scheme-structural-v3";
+    const HEADER: &str = "BOOTSTRAP\t5\tprism-scheme-structural-v6";
 
     #[test]
     fn protocol_requires_and_decodes_every_singleton_record() {
         let protocol = parse_protocol(&format!(
-            "{HEADER}\nCOVERAGE\t7\t9\nFACT\tmain\t\t[[],[],\"Int\"]\t\nEND\n"
+            "{HEADER}\nCOVERAGE\t7\t9\nFACT\tmain\t\t[[],[],\"Int\"]\t\tInt\nEND\n"
         ))
         .expect("complete protocol");
         assert_eq!(protocol.supported_nodes, 7);
@@ -911,7 +1211,7 @@ mod tests {
         facts.constraints.insert("f".into(), Vec::new());
         facts.references.insert("f".into(), Vec::new());
         let output = format!(
-            "{HEADER}\nCOVERAGE\t1\t1\nFACT\tf\t\t[[],[],\"Int\"]\t\nUSE\tf\t0\tcmp\tParam(0)\nEND\n"
+            "{HEADER}\nCOVERAGE\t1\t1\nFACT\tf\t\t[[],[],\"Int\"]\t\tInt\nUSE\tf\t0\tcmp\tParam(0)\nEND\n"
         );
         let report = report_for(String::new(), &facts, parse_protocol(&output).unwrap());
         assert_eq!(report.status, STATUS_DISAGREEMENT);
@@ -932,7 +1232,7 @@ mod tests {
 
     #[test]
     fn protocol_rejects_a_foreign_scheme_contract() {
-        let foreign = "BOOTSTRAP\t4\tprism-scheme-canon-v0\nCOVERAGE\t1\t1\nEND\n";
+        let foreign = "BOOTSTRAP\t5\tprism-scheme-canon-v0\nCOVERAGE\t1\t1\nEND\n";
         let Err(error) = parse_protocol(foreign) else {
             panic!("mismatched contract must refuse");
         };

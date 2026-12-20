@@ -8,7 +8,7 @@
 -- diffed, never used as a silent fallback.
 --
 -- The pipeline mirrors the compiler exactly: `lex_raw` (Syntax.Lex) yields the
--- decoded raw tokens; `inject` splices a zero-width head opener after every
+-- decoded raw tokens. The driver inserts a zero-width head opener after every
 -- declaration head (the head runs to the last token on the keyword's line); the
 -- offside driver walks the injected stream with an indent stack, a bracket
 -- depth, and a carried-opener flag, emitting the virtual delimiters at zero-width
@@ -66,10 +66,6 @@ type CloseR = CloseR { stack: List(Int), out: List(Token) }
 -- One indent-stack action at a fresh line: pop a deeper frame, separate a
 -- sibling at the same column, or do nothing.
 type Close3 = CPop | CSep | CNone
-
--- The result of scanning a declaration head: the tokens after the head, the
--- head's end offset, and the reversed entries with the head tokens appended.
-type HeadR = HeadR { rest: List(Token), endoff: Int, acc: List(LEntry) }
 
 -- What crossing the gap [a, b) does to the driver's line bookkeeping: the number
 -- of newlines in it, and the start of the line `b` sits on, which is the byte
@@ -229,42 +225,6 @@ fn ly_same_line(text : String, prev_hi : Int, next_lo : Int) : Bool =
     false
   else
     true
-
--- Splice a synthetic head opener after each declaration head. The head runs to
--- the last token sharing the keyword's line; the opener is a zero-width entry at
--- the head's end. In brace form the `{` is the head's last token, so the opener
--- lands inside the bracket group where the driver ignores it.
-fn ly_inject(text : String, toks : List(Token)) : List(LEntry) =
-  reverse(ly_inject_go(text, toks, Nil))
-
-fn ly_inject_go(
-  text : String,
-  toks : List(Token),
-  acc : List(LEntry)
-) : List(LEntry) =
-  match toks of
-    [] => acc
-    t :: rest =>
-      if ly_opens_decl(t.kind) then
-        match ly_head_run(text, rest, t.span.hi, Cons(LTok(t), acc)) of
-          HeadR { rest = rest2, endoff = endoff, acc = acc2 } =>
-            ly_inject_go(text, rest2, Cons(LHead(endoff), acc2))
-      else
-        ly_inject_go(text, rest, Cons(LTok(t), acc))
-
-fn ly_head_run(
-  text : String,
-  toks : List(Token),
-  endoff : Int,
-  acc : List(LEntry)
-) : HeadR =
-  match toks of
-    [] => HeadR { rest = Nil, endoff = endoff, acc = acc }
-    t :: rest =>
-      if ly_same_line(text, endoff, t.span.lo) then
-        ly_head_run(text, rest, t.span.hi, Cons(LTok(t), acc))
-      else
-        HeadR { rest = toks, endoff = endoff, acc = acc }
 
 -- The indent-stack action at column `col`: pop a deeper frame above the floor,
 -- separate a sibling at the same column, else nothing. The floor frames are
@@ -429,21 +389,35 @@ fn ly_drain(stack : List(Int), last_hi : Int, out : List(Token)) : List(Token) =
     [] => reverse(out)
     _ :: rest => ly_drain(rest, last_hi, Cons(ly_vclose(last_hi), out))
 
+-- Only the next gap can end a declaration head. Emit the opener here
+-- instead of allocating and reversing a second stream of entries.
 fn ly_run(
   text : String,
-  entries : List(LEntry),
+  toks : List(Token),
+  in_head : Bool,
   st : LState,
   out : List(Token)
 ) : List(Token) =
-  match entries of
+  match toks of
     [] => ly_drain(st.stack, st.last_hi, out)
-    e :: rest =>
-      match ly_step(text, e, st, out) of
-        StepR(st2, out2) => ly_run(text, rest, st2, out2)
+    t :: rest =>
+      match ly_step(text, LTok(t), st, out) of
+        StepR(st2, out2) =>
+          if in_head || ly_opens_decl(t.kind) then
+            let continues =
+              match rest of
+                [] => false
+                next :: _ => ly_same_line(text, t.span.hi, next.span.lo)
+            if continues then
+              ly_run(text, rest, true, st2, out2)
+            else
+              match ly_step(text, LHead(t.span.hi), st2, out2) of
+                StepR(st3, out3) => ly_run(text, rest, false, st3, out3)
+          else
+            ly_run(text, rest, false, st2, out2)
 
--- Run the offside driver over the injected entries from a clean initial state.
-fn ly_layout(text : String, toks : List(Token)) : List(Token) =
-  let entries = ly_inject(text, toks)
+-- | Apply layout to the raw tokens of the same source text.
+pub fn layout_tokens(text : String, toks : List(Token)) : List(Token) =
   let st0 =
     LState {
       stack = Nil,
@@ -455,7 +429,7 @@ fn ly_layout(text : String, toks : List(Token)) : List(Token) =
       line_off = 0,
       last_hi = 0
     }
-  ly_run(text, entries, st0, Nil)
+  ly_run(text, toks, false, st0, Nil)
 
 -- | Tokenize and lay out `text`, reproducing the compiler's post-layout `parse`
 -- stream: the raw tokens with the virtual block delimiters spliced in and the
@@ -463,4 +437,4 @@ fn ly_layout(text : String, toks : List(Token)) : List(Token) =
 pub fn layout(text : String) : Result(List(Token), LexError) =
   match lex_raw(text) of
     Err(e) => Err(e)
-    Ok(r) => Ok(ly_layout(text, r.tokens))
+    Ok(r) => Ok(layout_tokens(text, r.tokens))

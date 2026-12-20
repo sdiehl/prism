@@ -26,7 +26,7 @@ Allocate (`sv_fresh`), look up (`sv_find`), solve (`sv_assign`), and join (`sv_u
 
 ### `run_solve`
 
-```prism,sig,h-3e2abcef38d56d09d3b199c54ee4dad526a4f706ecce522e106df62b8dc98743
+```prism,sig,h-f1e90a11d601b88652ec24008f823278952325c506d985df95d217af0d7b22b0
 run_solve : forall e0 a b. ((a, a) -> a, () -> b ! {Control.Solve.Solve(a), Var@forest@61, Var@next@62, e0}) -> (b, Data.UnionFind.Payload.UnionFind(Int, a)) ! {e0}
 ```
 
@@ -45,11 +45,11 @@ ufp_roots(forest)
 
 ### `eval_solve`
 
-```prism,sig,h-42046eca5ffc06cb095056cdb80eb373d6b0922b382dfa26de194a3d60613425
-eval_solve : forall e0 a b. ((a, a) -> a, () -> b ! {Control.Solve.Solve(a), Var@forest@61, Var@next@62, e0}) -> b ! {e0}
+```prism,sig,h-9f9e337e9166e225bf1bd4983a19746aad0808a69ac999476cf4ed99357eb29b
+eval_solve : forall e0 a b. ((a, a) -> a, () -> b ! {Control.Solve.Solve(a), Var@size@64, Var@slots@63, e0}) -> b ! {e0}
 ```
 
-Run `action` for its result only, discarding the final forest.
+Run `action` for its result only, using a private paged array of descriptors. Retained solver snapshots share untouched pages.
 
 ```prism,mod=Control.Solve
 eval_solve(concat, \() -> sv_find(sv_fresh("root")))

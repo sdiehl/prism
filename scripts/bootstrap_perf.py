@@ -16,7 +16,16 @@ import lexperf as lex
 from bootstrap_shadow import core_session
 
 INPUTS = ("lib/std/Data/List.pr", "lib/std/Data/Map.pr")
-CHECKS = [f"tests/fixtures/bootstrap/t{i}.pr" for i in range(1, 4)] + list(INPUTS)
+COVERAGE = lex.ROOT / "tests/fixtures/bootstrap/coverage.tsv"
+MODULES = tuple(
+    line.split("\t")[0]
+    for line in COVERAGE.read_text().splitlines()
+    if line.startswith("lib/std/")
+)
+CHECKS = [f"tests/fixtures/bootstrap/t{i}.pr" for i in range(1, 4)] + list(MODULES)
+PACKETS = Path("target/checker-packet")
+DEPTHS = (8, 32, 64, 128, 256, 512)
+DEEP_PHASES = ("tc-input", "resolved-syntax", "surface-syntax")
 FRAMES = ("fixture", "list", "tc", "bootstrap")
 DEFAULT_REPS = 3
 SWEEPS = 500
@@ -30,16 +39,7 @@ def run(args, **env):
     )
 
 
-def measure(cmd, reps, normalize=lambda data: data):
-    expected = normalize(run(cmd).stdout)
-    samples = []
-    for _ in range(reps):
-        start = time.perf_counter()
-        output = run(cmd).stdout
-        samples.append(time.perf_counter() - start)
-        if normalize(output) != expected:
-            raise ValueError(f"unstable result for {cmd}")
-    rss, insns = lex.process_cost(cmd)
+def counters(cmd, normalize, expected):
     counted = run(cmd, PRISM_ALLOC_STATS="1", PRISM_CHECK_LEAKS="1", PRISM_RC_STATS="1")
     if normalize(counted.stdout) != expected:
         raise ValueError(f"instrumentation changed result for {cmd}")
@@ -53,16 +53,31 @@ def measure(cmd, reps, normalize=lambda data: data):
     if native and counter("cells leaked") != 0:
         raise ValueError(f"worker leaked for {cmd}")
     return dict(
-        seconds=samples,
-        median_seconds=statistics.median(samples),
-        max_rss_bytes=rss,
-        instructions=insns,
         increments=counter("rc increments"),
         decrements=counter("rc decrements"),
         cell_increments=counter("rc increments on cells"),
         cell_decrements=counter("rc decrements on cells"),
         cells=counter("cells allocated"),
         cell_bytes=counter("cell bytes allocated"),
+    )
+
+
+def measure(cmd, reps, normalize=lambda data: data):
+    expected = normalize(run(cmd).stdout)
+    samples = []
+    for _ in range(reps):
+        start = time.perf_counter()
+        output = run(cmd).stdout
+        samples.append(time.perf_counter() - start)
+        if normalize(output) != expected:
+            raise ValueError(f"unstable result for {cmd}")
+    rss, insns = lex.process_cost(cmd)
+    return dict(
+        seconds=samples,
+        median_seconds=statistics.median(samples),
+        max_rss_bytes=rss,
+        instructions=insns,
+        **counters(cmd, normalize, expected),
         result=lex.bytes_identity(expected, "normalized stdout"),
     )
 
@@ -110,6 +125,7 @@ def qualify(rust, native, directory):
                     rust_instructions=a[1],
                     prism_rss_bytes=b[0],
                     prism_instructions=b[1],
+                    prism_counters=counters(right, lambda s: s.split()[0], count),
                     ratio=ratio,
                     passes=ratio is not None and ratio <= HANDOVER_RATIO,
                 )
@@ -120,6 +136,119 @@ def qualify(rust, native, directory):
         limit=HANDOVER_RATIO,
         passes=all(row["passes"] for row in rows),
     )
+
+
+def checker_packet(path):
+    folder = PACKETS / path
+    return [folder / str(i) for i in range(int((folder / "count").read_text()))]
+
+
+def checked_facts(output):
+    lines = output.splitlines()
+    if not lines or not lines[0].startswith(b"BOOTSTRAP\t") or lines[-1] != b"END":
+        raise ValueError(f"incomplete checker output: {output[:100]}")
+    facts = []
+    coverage = False
+    for line in lines[1:-1]:
+        fields = line.split(b"\t")
+        if fields[0] == b"FACT":
+            if len(fields) != 6 or fields[2]:
+                raise ValueError(f"checker error: {line[:100]}")
+            facts.append(fields[1].decode())
+        elif fields[0] == b"COVERAGE":
+            if coverage or len(fields) != 3 or fields[1] != fields[2]:
+                raise ValueError("incomplete checker coverage")
+            coverage = True
+        elif fields[0] != b"USE":
+            raise ValueError(f"unexpected checker record: {line[:100]}")
+    if not coverage or not facts:
+        raise ValueError("no checker facts")
+    return facts
+
+
+def instruction_totals(rows):
+    totals = {}
+    for side in ("rust", "prism", "decode"):
+        counts = [row[side] for row in rows]
+        totals[side] = sum(counts) if counts and all(counts) else None
+    totals["ratio"] = (
+        totals["prism"] / totals["rust"] if totals["rust"] and totals["prism"] else None
+    )
+    return totals
+
+
+def checker_cost(rust, native, decoder, reports):
+    # Fresh Rust processes pay for the full prelude. Measure that fixed cost
+    # separately, alongside the shadow worker's artifact transport.
+    with tempfile.TemporaryDirectory() as tmp:
+        blank = Path(tmp) / "empty.pr"
+        blank.write_text("")
+        control = [rust, blank]
+        run(control)
+        base = lex.process_cost(control)[1]
+    rows = []
+    for path in MODULES:
+        packet = checker_packet(path)
+        left = [rust, path]
+        right = [native, "--artifact-files", *packet]
+        transport = [decoder, *packet]
+        if not run(transport).stdout.strip().isdigit():
+            raise ValueError(f"decoder rejected {path}")
+        run(left)
+        facts = checked_facts(run(right).stdout)
+        if facts != reports[path]:
+            raise ValueError(f"checker packet disagrees with report: {path}")
+        rows.append(
+            dict(
+                source=lex.file_identity(path),
+                packet_bytes=sum(p.stat().st_size for p in packet),
+                declarations=len(facts),
+                rust=lex.process_cost(left)[1],
+                prism=lex.process_cost(right)[1],
+                decode=lex.process_cost(transport)[1],
+            )
+        )
+    return dict(
+        rows=rows,
+        totals=instruction_totals(rows),
+        rust_empty=base,
+        decoder=lex.file_identity(decoder),
+        rust_driver=lex.file_identity(rust),
+    )
+
+
+def deep_checker(cli, native, directory):
+    # Keep Rust's recursive report decoder outside the worker depth probe.
+    # The arithmetic expression uses no imports or prelude functions.
+    source = directory / "deep.pr"
+    packet = [directory / phase for phase in DEEP_PHASES]
+    prelude = checker_packet(INPUTS[-1])[len(DEEP_PHASES)]
+    builtins = directory / "empty-builtins.json"
+    builtins.write_text("[{},{},null]")
+    rows = []
+    for depth in DEPTHS:
+        source.write_text("fn deep(x : Int) : Int = x" + " + 1" * depth + "\n")
+        for phase, dest in zip(DEEP_PHASES, packet):
+            dest.write_bytes(run([cli, "dump", phase, source]).stdout)
+        try:
+            result = subprocess.run(
+                [native, "--artifact-files", *packet, prelude, builtins],
+                timeout=30,
+                capture_output=True,
+            )
+        except subprocess.TimeoutExpired:
+            outcome = "timeout"
+        else:
+            if result.returncode:
+                outcome = f"exit {result.returncode}"
+            elif result.stdout.startswith(b"ERROR\t"):
+                outcome = result.stdout[:120].decode(errors="replace").strip()
+            elif checked_facts(result.stdout) == ["deep"]:
+                outcome = "accepted"
+            else:
+                raise ValueError("wrong declaration in depth probe")
+        rows.append(dict(depth=depth, outcome=outcome))
+    return rows
 
 
 def checker(cli):
@@ -133,7 +262,7 @@ def checker(cli):
         raise ValueError("checker facts disagree with Rust")
     for path, report in zip(CHECKS, reports):
         coverage = report["coverage"]
-        if path in INPUTS and (
+        if path in MODULES and (
             not report["facts"]
             or report["unsupported"]
             or coverage["supported_nodes"] != coverage["total_nodes"]
@@ -151,6 +280,7 @@ def checker(cli):
     if not phases:
         raise ValueError("missing checker timings")
     return dict(
+        declarations={r["source"]: [f["name"] for f in r["facts"]] for r in reports},
         inputs=list(map(lex.file_identity, CHECKS)),
         phases=phases,
         reports=lex.bytes_identity(reference, "checker reports"),
@@ -268,7 +398,7 @@ def workers(cli, directory, reps, frame, packet, source, syntax_driver, rust):
         reps,
         Path(INPUTS[-1]).stat().st_size,
         "source byte",
-        lambda out: b"\nFACT\t" in out and out.endswith(b"DIFF\tNONE\n"),
+        checked_facts,
     )
     rows["checker"]["packet"] = list(map(lex.file_identity, packet))
     rows["checker"]["source"] = lex.file_identity(INPUTS[-1])
@@ -346,6 +476,9 @@ def main():
                     [
                         "benches/lexbench.pr",
                         "benches/lexbench.rs",
+                        "benches/checkbench.rs",
+                        "benches/checker_decode.pr",
+                        COVERAGE,
                         "benches/coreprobe.pr",
                         "benches/ProbeWord.pr",
                         "packages/tc/src/Bootstrap.pr",
@@ -374,8 +507,7 @@ def main():
                 "--ignored",
             ]
         )
-        folder = Path("target/checker-packet")
-        packet = [folder / str(i) for i in range(int((folder / "count").read_text()))]
+        packet = checker_packet(INPUTS[-1])
         source = directory / "stdlib.pr"
         source.write_text(lex.classes("parse")[0][2](lex.SIZES[-1]))
         frame = Path("target/coreprobe-bootstrap.bin")
@@ -383,6 +515,15 @@ def main():
         receipt["workers"] = workers(
             cli, directory, args.reps, frame, packet, source, native, rust
         )
+        check = directory / "checker"
+        decoder = directory / "checker-decode"
+        run([cli, "benches/checker_decode.pr", "-o", decoder])
+        authority, _ = lex.build_drivers(False, "checkbench")
+        receipt["checker"]["cost"] = checker_cost(
+            authority, check, decoder, receipt["checker"]["declarations"]
+        )
+        receipt["checker"]["deep"] = deep_checker(cli, check, directory)
+        print("Checker instructions:", receipt["checker"]["cost"]["totals"])
         if args.baseline:
             root = args.baseline.resolve()
             cli = root / "target/release/prism"

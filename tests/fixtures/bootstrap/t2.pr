@@ -70,13 +70,10 @@ fn no_call_effectful() : Unit ! {Tick} =
     let _ticked = tick()
     ()
 
--- Open rows in local lambda annotations need their own lexical row scope,
--- which K1d does not model. The authority accepts this declaration, while the
--- shadow must keep the nested annotation on its strict refusal path.
+-- The lambda annotation binds a local row.
 fn nested_open() : Unit = (\(action : () -> Unit ! {| e}) -> ())(\() -> ())
 
--- Expression ascriptions are a second local scope. They remain fail-closed
--- independently of the declaration-signature support added in K1d.
+-- An ascription gets its own row scope.
 fn annotated_open() : Unit = (\() -> () : () -> Unit ! {| e})()
 
 -- The field tail is bound by the datatype.
@@ -172,11 +169,7 @@ fn use_pair() : (Bool, Int) ! {Pair(Int, Bool)} = (right(), left())
 -- label retains the effect declaration's positional argument mapping.
 fn borrowed_pair() = (right(), left())
 
--- An operation naming a type variable that is not one of the effect's own
--- parameters is deliberately outside the checked subset: `b` needs a binder the
--- effect does not supply. It stays out of the typed environment but remains in
--- the declaration table, so a use is named operation coverage. Admission is
--- decided one operation at a time, so `hold` is unaffected by its neighbour.
+-- Each call freshens b independently of the effect parameter a.
 effect Loose(a)
   stray() : b
   hold(a) : Unit
@@ -185,25 +178,18 @@ fn holds() : Unit ! {Loose(Int)} = hold(1)
 
 fn strays() : Int ! {Loose(Int)} = stray()
 
--- Operation schemes that the shadow cannot represent stay in the raw name
--- table, so their uses are explicit operation coverage rather than missing
--- bindings. The first carries an open row through a higher-order argument.
+-- A callback's open row belongs to the operation scheme.
 effect Run
   run(() -> Int ! {| e}) : Int
 
 fn run_pure() : Int ! {Run} = run(\() -> 1)
 
--- A row literal is a Row-kinded argument. VTy has no Row node, so admitting
--- this operation would erase `{Tick}` to a nominal placeholder.
+-- A phantom row defaults closed at construction. A written row stays
+-- quantified, and an operation can specialize it to a concrete label.
 type Task(e : Row) = Task(Int)
 
--- Constructor lookup follows the same fail-closed Row-kind boundary as a
--- written Task type. This prevents a constructor scheme from erasing its row
--- parameter even when the result annotation does not mention it explicitly.
 fn make_task() = Task(0)
 
--- VTy has no Row-kinded data argument. This accepted authority declaration is
--- deliberately refused by the shadow before it can erase `e` to a type var.
 fn task_id(task : Task(e)) : Task(e) = task
 
 effect Launch
@@ -216,6 +202,5 @@ fn launch_tick() : Unit ! {Launch} = launch(Task(0))
 -- representation, so this declaration remains deliberately uncovered.
 fn unboxed_label() : Unit ! {Cell(#(Int))} = ()
 
--- Usage facts carry representation/calling constraints that VTy cannot store;
--- they are refused rather than silently erased inside an applied label.
+-- A usage qualifier inside a label argument survives annotation checking.
 fn usage_label() : Unit ! {Cell(((Int) -> Int) @ once)} = ()

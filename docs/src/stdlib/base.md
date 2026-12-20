@@ -146,6 +146,15 @@ The law every combinator above these two relies on is that they are inverse on o
 
 The derivation is structural rather than compositional, so it differs from the other derived classes in two visible ways. It puts no constraint on the type's parameters, because a `Plate(T(a))` yields `T` occurrences and never an `a`; and it asks nothing of a component's own instances, because it takes the component apart by its declaration rather than by dispatch. A field it cannot take apart, and that could still lead back to the derived type (a function, a container with no declaration in the program), is a compile error at the `deriving` clause naming the field, never a silently dropped subterm. Both methods come from one walk of the declaration, read forwards and backwards, so the derived pair satisfies the law by construction. Unlike `Wire.Stable`, whose method is a compiler-injected constant, nothing here is unforgeable: a hand-written instance is an ordinary instance and is accepted, which is the escape hatch for an abstract type whose children the compiler cannot see, and which is also where the law becomes the author's to keep.
 
+### `Traverse`
+
+```prism,def,h-f7dde8b307d585aa14e7f26554810cf57f2526872e894c724522e0b736e8ec46
+class Traverse(a)
+  traverse_children : (a, (a) -> a ! {| e}) -> a ! {| e}
+```
+
+Apply a visitor to each immediate child of the same type, in field order. The visitor chooses whether to descend further. A leaf is unchanged.
+
 ### `Pow`
 
 ```prism,def,h-f01ae68a35bcdd2a6efe5c7942184fc316ca56862edb7869d34828c763b0ac68
@@ -2042,6 +2051,54 @@ hm_get_or(0, hm_adjust(\(x) -> x + 100, hm_from_list([("a", 1)]), "a"), "a")
 ```output
 101
 ```
+
+### `hashmap_lookup`
+
+```prism,sig,h-d1d5c3974914d55ca38bdaa7605e6cddfa18121295acbef097669742986712db
+hashmap_lookup : forall a. (String, HashMap(a)) -> Option(a)
+```
+
+Look up a string key. Like `map_lookup` and `intmap_lookup`, takes the map last.
+
+### `hashmap_insert`
+
+```prism,sig,h-5e8224b32f1474671941a92b95f94346613c0152b3ce58a53c1b81643a553daa
+hashmap_insert : forall a. (String, a, HashMap(a)) -> HashMap(a)
+```
+
+Insert or replace a binding, taking the map last as in `map_insert`.
+
+### `hashmap_member`
+
+```prism,sig,h-7358a03a1f4949ad560f6386e42867af391c8e612303f835474fdb9dd719dafa
+hashmap_member : forall a. (String, HashMap(a)) -> Bool
+```
+
+Test membership, taking the map last.
+
+### `hashmap_delete`
+
+```prism,sig,h-3c331226b4e6deaa986e6aff6e2725974ddf4f78743190aace0b2e4a880103cf
+hashmap_delete : forall a. (String, HashMap(a)) -> HashMap(a)
+```
+
+Remove a binding, taking the map last.
+
+### `hashmap_get_or`
+
+```prism,sig,h-86d205ca69aefb5a2fa7a2768636e61d3e0afce6c867cde4ff6ae3fedc37f5de
+hashmap_get_or : forall a. (a, String, HashMap(a)) -> a
+```
+
+Return the value at `k` or the default `d`, taking the map last.
+
+### `hashmap_adjust`
+
+```prism,sig,h-3d24c0dcc6825135baa36552b731d3ad998b01af030cf5958e6fc605e1ccdae8
+hashmap_adjust : forall e0 a. ((a) -> a ! {e0}, String, HashMap(a)) -> HashMap(a) ! {e0}
+```
+
+Update an existing binding, taking the map last.
 
 ### `array_foldl_go`
 

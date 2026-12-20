@@ -1,0 +1,8 @@
+-- Supply the one-layer visitor on compilers that derive Plate only.
+import Control.Layer (lay_descend, plate_layer)
+
+pub fn traverse_children(
+  x : a,
+  visit : (a) -> a ! {| e}
+) : a ! { | e} given Plate(a) =
+  lay_descend(plate_layer(), visit, x)

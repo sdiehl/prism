@@ -1,7 +1,10 @@
 //! Branches share a lexical environment. Check the condition before either
 //! arm, carrying the first arm's synthesized type into the second.
 use prism_common::worklist::Stk;
+use std::borrow::Cow;
 use std::rc::Rc;
+
+use super::rule::{Rule, RuleOut};
 
 use super::{Core, Env, Expr, RowScope, Tc, Type, TypeError, S};
 
@@ -11,6 +14,7 @@ enum Step<'a> {
     Synth(&'a Term),
     Expect(&'a Term),
     Apply,
+    Trace(&'a Term, Option<Rc<Type>>, usize),
     Leave(&'a Term, bool),
 }
 
@@ -48,6 +52,13 @@ impl Tc<'_> {
                                     scopes.push(self.start_tooltip());
                                     steps.push(Step::Leave(node, false));
                                 }
+                                if self.trace.is_some() {
+                                    steps.push(Step::Trace(
+                                        node,
+                                        Some(Rc::clone(&ty)),
+                                        self.decl.wanted.len(),
+                                    ));
+                                }
                                 steps.push(Step::Check(f, Rc::clone(&ty)));
                                 steps.push(Step::Check(t, ty));
                                 steps.push(Step::Check(c, Rc::clone(&boolean)));
@@ -62,6 +73,9 @@ impl Tc<'_> {
                                 scopes.push(self.start_tooltip());
                             }
                             steps.push(Step::Leave(node, true));
+                            if self.trace.is_some() {
+                                steps.push(Step::Trace(node, None, self.decl.wanted.len()));
+                            }
                             steps.push(Step::Apply);
                             steps.push(Step::Expect(f));
                             steps.push(Step::Synth(t));
@@ -78,6 +92,20 @@ impl Tc<'_> {
                     Step::Apply => {
                         let ty = types.last_mut().expect("branch result");
                         *ty = self.apply(ty);
+                    }
+                    Step::Trace(node, expected, start) => {
+                        let ty = expected.as_deref().map_or_else(
+                            || Cow::Owned(types.last().expect("synthesized branch").clone()),
+                            Cow::Borrowed,
+                        );
+                        self.trace_rule(
+                            node,
+                            &RuleOut {
+                                rule: Rule::If,
+                                ty,
+                                wanted: start..self.decl.wanted.len(),
+                            },
+                        );
                     }
                     Step::Leave(node, synthesized) => {
                         if self.session.track_tooltips {

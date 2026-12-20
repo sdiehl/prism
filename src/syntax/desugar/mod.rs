@@ -1121,11 +1121,37 @@ pub fn desugar_with_scope(
 }
 
 pub(crate) fn desugar_seeded(
-    mut prog: Program,
+    prog: Program,
     external_classes: &BTreeMap<String, String>,
     external_values: &BTreeMap<String, String>,
     seed: &TypecheckSeed,
 ) -> Result<Program<Core>, TypeError> {
+    lower_program(prog, external_classes, external_values, seed).map(|(program, _)| program)
+}
+
+/// The implicit handler installed on a resolved entry point, before inference.
+///
+/// # Errors
+/// Returns the same lowering errors as [`desugar`].
+pub fn entry_handler(prog: Program) -> Result<Option<&'static str>, TypeError> {
+    if !prog.fns.iter().any(|f| f.name == names::ENTRY_POINT) {
+        return Ok(None);
+    }
+    lower_program(
+        prog,
+        &BTreeMap::new(),
+        &BTreeMap::new(),
+        &TypecheckSeed::default(),
+    )
+    .map(|(_, handler)| handler)
+}
+
+fn lower_program(
+    mut prog: Program,
+    external_classes: &BTreeMap<String, String>,
+    external_values: &BTreeMap<String, String>,
+    seed: &TypecheckSeed,
+) -> Result<(Program<Core>, Option<&'static str>), TypeError> {
     for (_, inject) in INJECTIONS {
         inject(&mut prog);
     }
@@ -1211,7 +1237,7 @@ pub(crate) fn desugar_seeded(
         fold_wheres(&mut d);
         fns.push(core_decl(d, &mut cx)?);
     }
-    wrap_main_world(&mut fns);
+    let handler = wrap_main_world(&mut fns);
     let mut instances = Vec::with_capacity(prog.instances.len());
     for i in prog.instances {
         let mut methods = Vec::with_capacity(i.methods.len());
@@ -1254,7 +1280,7 @@ pub(crate) fn desugar_seeded(
     };
     assign_ids(&mut out);
     effects::check_noescape_contracts(&out)?;
-    Ok(out)
+    Ok((out, handler))
 }
 
 // Wrap `main` in the default world handler `run_io` so top-level capability IO
@@ -1270,10 +1296,10 @@ pub(crate) fn desugar_seeded(
 // installs its own handler (`run_io(\() -> rng_rand())`) is left unwrapped. The
 // wrapper names and the Replay/output names are single-sourced in `names`/
 // `builtins`, and a drift guard test checks each to its prelude definition.
-fn wrap_main_world(fns: &mut [Decl<Core>]) {
+fn wrap_main_world(fns: &mut [Decl<Core>]) -> Option<&'static str> {
     let names: BTreeSet<&str> = fns.iter().map(|d| d.name.as_str()).collect();
     if !names.contains(names::RUN_IO) || !names.contains(names::ENTRY_POINT) {
-        return;
+        return None;
     }
     let mut edges: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     for d in fns.iter() {
@@ -1305,14 +1331,16 @@ fn wrap_main_world(fns: &mut [Decl<Core>]) {
                 .is_some_and(|refs| OUTPUT_BUILTINS.iter().any(|o| refs.contains(*o)))
         });
     if !reaches_cap && !reaches_output {
-        return;
+        return None;
     }
     if let Some(d) = fns.iter_mut().find(|d| d.name == names::ENTRY_POINT) {
         let span = d.body.span;
         let body = mem::replace(&mut d.body, sp(Expr::Unit, span));
         let action = lam1(names::UNIT_ARG, body, span);
         d.body = call(evar(names::RUN_IO, span), vec![action], span);
+        return Some(names::RUN_IO);
     }
+    None
 }
 
 // Retarget the policy-neutral `run_cooperative` to a concrete scheduler chosen by

@@ -21,6 +21,7 @@
 
 static long prism_taq_leaf(long arrow) {
     long *p = prism_alloc(1);
+    prism_queue_leaves++;
     p[PRISM_TAG_W] = PRISM_TAQ_LEAF;
     prism_rc_inc(arrow);
     p[PRISM_HDR_WORDS] = arrow;
@@ -31,6 +32,7 @@ static long prism_taq_leaf(long arrow) {
  * references in). */
 static long prism_taq_node_own(long l, long r) {
     long *p = prism_alloc(2);
+    prism_queue_nodes++;
     p[PRISM_TAG_W] = PRISM_TAQ_NODE;
     p[PRISM_HDR_WORDS] = l;
     p[PRISM_HDR_WORDS + 1] = r;

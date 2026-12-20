@@ -528,6 +528,8 @@ pub struct Machine<'a> {
     // machine at a deterministic point, the basis of the `kont` snapshot.
     step_budget: Option<usize>,
     steps: usize,
+    // A bounded call also stops once its continuation stack passes this depth.
+    frame_budget: Option<usize>,
     // The step ruler: when armed, every observation (capability read or output
     // boundary) is marked with the machine step at which it fired. Diagnostic
     // only: marks are collected in every tape mode, never enter the tape or the
@@ -724,6 +726,7 @@ impl<'a> Machine<'a> {
             events: None,
             observations: None,
             step_budget: None,
+            frame_budget: None,
             steps: 0,
             identity: Mobility::Unarmed,
             ruler: None,
@@ -1313,7 +1316,8 @@ impl<'a> Machine<'a> {
             // the transition so the resumed run re-performs exactly the step the
             // suspend stopped short of, never skipping or repeating one.
             if let Some(budget) = self.step_budget {
-                if self.steps >= budget {
+                let deep = self.frame_budget.is_some_and(|frames| stack.len() > frames);
+                if self.steps >= budget || deep {
                     return Ok(Outcome::Suspended { stack, state });
                 }
             }
@@ -2085,13 +2089,23 @@ pub fn run_io_with_args<'a>(
     )
 }
 
+/// The limits of one bounded run. A missing frame limit leaves the stack free.
+#[derive(Clone, Copy, Debug)]
+pub struct Budget {
+    pub steps: usize,
+    pub frames: Option<usize>,
+}
+
+/// How a bounded run reports a continuation stack past its frame limit.
+pub const STACK_OVERFLOW: &str = "test overflowed its stack";
+
 pub(crate) fn run_io_limited<'a>(
     core: &Core,
     out_sink: &'a mut dyn io::Write,
     input: &'a mut dyn io::BufRead,
     args: Vec<String>,
     identity: Option<Identity<'a>>,
-    budget: Option<usize>,
+    budget: Option<Budget>,
     entry: Sym,
 ) -> Result<Run, String> {
     let g = globals(core);
@@ -2100,9 +2114,14 @@ pub(crate) fn run_io_limited<'a>(
     if let Some(identity) = identity {
         m.arm_mobility(identity);
     }
-    let value = if let Some(steps) = budget {
-        m.bounded_call(main, EnvMap::default(), steps)?
-            .map_err(|_| format!("test exhausted its budget of {steps} interpreter steps"))?
+    let value = if let Some(Budget { steps, frames }) = budget {
+        m.frame_budget = frames;
+        let called = m.bounded_call(main, EnvMap::default(), steps)?;
+        let spent = m.steps >= steps;
+        called.map_err(|_| match frames {
+            Some(frames) if !spent => format!("{STACK_OVERFLOW} of {frames} frames"),
+            _ => format!("test exhausted its budget of {steps} interpreter steps"),
+        })?
     } else {
         m.comp(&Env::default(), &main.body)?
     };

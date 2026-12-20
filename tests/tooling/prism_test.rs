@@ -1044,3 +1044,75 @@ fn property_search_and_execution_are_bounded() {
     );
     assert_eq!(fault, property_cli(&flags));
 }
+
+const UNBOUNDED_STEPS: &str = "100000000000";
+// Long enough for the overflowing test to exhaust its frames on a loaded machine.
+const FAULT_TIMEOUT_SECS: &str = "10";
+
+fn fault_report(filter: &str) -> Vec<String> {
+    let output = prism()
+        .arg("test")
+        .arg(case("faults.pr"))
+        .arg(filter)
+        .args([
+            "--max-steps",
+            UNBOUNDED_STEPS,
+            "--timeout",
+            FAULT_TIMEOUT_SECS,
+        ])
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    stdout.lines().map(str::to_string).collect()
+}
+
+fn fault_reason(report: &[String], test: &str) -> String {
+    let row = format!("test faults::{test} ... ");
+    let at = report.iter().position(|l| l.starts_with(&row));
+    let at = at.unwrap_or_else(|| panic!("no row for `{test}` in {report:?}"));
+    let reason = report.get(at + 1).filter(|l| l.starts_with("  "));
+    format!(
+        "{} {}",
+        &report[at][row.len()..],
+        reason.map_or("", |l| l.trim())
+    )
+}
+
+// A test that never returns and a test that recurses without bound each fail
+// alone, with the reason named, while the tests on either side still run.
+#[test]
+fn a_hanging_or_overflowing_test_fails_alone() {
+    let report = fault_report("faults::");
+    assert_eq!(fault_reason(&report, "before"), "ok ");
+    assert_eq!(
+        fault_reason(&report, "hangs"),
+        format!("TIMEOUT test exceeded its deadline of {FAULT_TIMEOUT_SECS}s")
+    );
+    let overflow = fault_reason(&report, "overflows");
+    assert!(
+        overflow.starts_with("OVERFLOW test overflowed its stack"),
+        "{overflow}"
+    );
+    assert_eq!(fault_reason(&report, "settled"), "ok ");
+    assert!(report.contains(&"test result: FAILED. 2 passed; 2 failed".to_string()));
+
+    let alone = fault_report("hangs");
+    assert!(alone.contains(&"test result: FAILED. 0 passed; 1 failed".to_string()));
+}
+
+// A suite with no tests warns and succeeds, and fails only under the strict flag.
+#[test]
+fn an_empty_suite_is_a_warning_unless_strict() {
+    let run = |flags: &[&str]| {
+        let mut cmd = prism();
+        cmd.arg("test").arg(case("empty.pr")).args(flags);
+        cmd.output().unwrap()
+    };
+    let lax = run(&[]);
+    assert!(lax.status.success());
+    assert!(String::from_utf8_lossy(&lax.stderr).contains("no tests matched"));
+    assert!(lax.stdout.is_empty());
+    let strict = run(&["--fail-if-no-tests"]);
+    assert!(!strict.status.success());
+}

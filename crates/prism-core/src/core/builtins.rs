@@ -717,7 +717,9 @@ impl Builtin {
                 | Self::BufCmp
                 | Self::BufUtf8Valid
                 | Self::TbufLen
+                | Self::TbufGet
                 | Self::IbufLen
+                | Self::IbufGet
                 | Self::I64Cmp
                 | Self::U64Cmp
         )

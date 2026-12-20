@@ -24,6 +24,7 @@ use crate::support::{
     require_cc, stat_build_counters, ALLOCATED_BYTES_SUFFIX, ALLOCATED_SUFFIX, ALLOC_STATS,
 };
 
+const PERF_REIFIED_PREFIX: &str = include_str!("../cases/perf/pure_reified_prefix.pr");
 const PERF_FLAT_VAR_WHILE: &str = include_str!("../cases/perf/flat_var_while.pr");
 const PERF_FLAT_VAR_FOR: &str = include_str!("../cases/perf/flat_var_for.pr");
 const PERF_FLAT_EARLY_RETURN: &str = include_str!("../cases/perf/flat_early_return.pr");
@@ -183,6 +184,55 @@ fn stat_build_many(
     build: impl Fn(&str, &Path) -> Result<(), prism::error::Error>,
 ) -> Result<Vec<i64>, String> {
     stat_build_counters(full, tag, &[stat_env], suffixes, build)
+}
+
+#[test]
+fn pure_prefix_of_a_reified_loop_allocates_no_per_step_closures() {
+    require_cc();
+    let measure = |steps| {
+        stat_build_many(
+            &perf_src_n(PERF_REIFIED_PREFIX, steps),
+            "pure reified prefix",
+            "PRISM_EFFOP_STATS",
+            &["closures allocated", "continuation leaves allocated"],
+            prism::build,
+        )
+        .unwrap()
+    };
+    let small = measure(10);
+    let large = measure(1_000);
+    assert!(matches!(small.as_slice(), [_, leaves] if *leaves > 0));
+    assert_eq!(small, large, "only the final operation may suspend");
+}
+
+#[test]
+fn effect_profile_accounts_for_multishot_envelopes() {
+    require_cc();
+    let full = prism::with_prelude(include_str!("../cases/run/local_mono_multishot.pr"));
+    let plan = prism::dump(DumpPhase::EffectPlan, &full).unwrap();
+    let id = plan
+        .lines()
+        .find_map(|line| line.strip_prefix("op ")?.strip_suffix(" peek"))
+        .expect("peek operation id");
+    let counts = stat_build_many(
+        &full,
+        "multishot profile",
+        "PRISM_EFFOP_STATS",
+        &[
+            "eff ops allocated",
+            &format!("op envelopes id={id}"),
+            "dynamic op envelopes",
+            "closures allocated",
+            "continuation leaves allocated",
+        ],
+        prism::build,
+    )
+    .unwrap();
+    let [total, peek, dynamic, closures, leaves] = counts[..] else {
+        unreachable!()
+    };
+    assert_eq!(total, peek + dynamic);
+    assert!(peek > 0 && closures > 0 && leaves > 0, "{counts:?}");
 }
 
 // The fusion corpus: each program drives a different path to the zero-allocation
@@ -387,14 +437,14 @@ fn or_null_values_allocate_no_cells() {
         &perf_src_n(PERF_OR_NULL_LIST, small),
         "or_null_list_lo",
         "PRISM_ALLOC_STATS",
-        "cells allocated",
+        ALLOCATED_SUFFIX,
     )
     .unwrap_or_else(|e| panic!("{e}"));
     let hi = stat_src_o2(
         &perf_src_n(PERF_OR_NULL_LIST, big),
         "or_null_list_hi",
         "PRISM_ALLOC_STATS",
-        "cells allocated",
+        ALLOCATED_SUFFIX,
     )
     .unwrap_or_else(|e| panic!("{e}"));
     let per = (hi - lo) / (big - small);
@@ -431,14 +481,14 @@ fn arena_region_fill_allocates_zero_cells_per_element() {
         &perf_src_n(PERF_ARENA_REGION_FILL, small),
         "arena_region_fill_lo",
         "PRISM_ALLOC_STATS",
-        "cells allocated",
+        ALLOCATED_SUFFIX,
     )
     .unwrap_or_else(|e| panic!("{e}"));
     let hi = stat_src_o2(
         &perf_src_n(PERF_ARENA_REGION_FILL, big),
         "arena_region_fill_hi",
         "PRISM_ALLOC_STATS",
-        "cells allocated",
+        ALLOCATED_SUFFIX,
     )
     .unwrap_or_else(|e| panic!("{e}"));
     let per = (hi - lo) / (big - small);
@@ -463,14 +513,14 @@ fn arena_region_loop_allocates_only_activation_constants() {
         &perf_src_n(PERF_ARENA_REGION_LOOP, small),
         "arena_region_loop_lo",
         "PRISM_ALLOC_STATS",
-        "cells allocated",
+        ALLOCATED_SUFFIX,
     )
     .unwrap_or_else(|e| panic!("{e}"));
     let hi = stat_src_o2(
         &perf_src_n(PERF_ARENA_REGION_LOOP, big),
         "arena_region_loop_hi",
         "PRISM_ALLOC_STATS",
-        "cells allocated",
+        ALLOCATED_SUFFIX,
     )
     .unwrap_or_else(|e| panic!("{e}"));
     let per = (hi - lo) / (big - small);
@@ -699,7 +749,7 @@ fn alloc_cells_o2(template: &str, tag: &str, n: i64) -> i64 {
         &perf_src_n(template, n),
         tag,
         "PRISM_ALLOC_STATS",
-        "cells allocated",
+        ALLOCATED_SUFFIX,
     )
     .unwrap_or_else(|e| panic!("{e}"))
 }
@@ -1069,6 +1119,37 @@ fn float_updates_allocate_only_setup_and_result_cells() {
     let cells =
         |n, tag| stat_src_o2(&perf_src_n(template, n), tag, ALLOC_STATS, ALLOCATED_SUFFIX).unwrap();
     assert_eq!(cells(10, "short-update"), cells(10_000, "long-update"));
+}
+
+// A sweep reads one buffer and writes the other in place. Reference-count
+// traffic must not depend on the grid, and cells may grow only with the
+// boundary fill, which is linear in the side.
+#[test]
+fn stencil_sweep_costs_no_cells_or_rc_traffic_per_point() {
+    require_cc();
+    let template = include_str!("../cases/perf/stencil.pr");
+    let suffixes = &[ALLOCATED_SUFFIX, "rc increments on cells"];
+    let counters = |n, tag| {
+        let stats = &[ALLOC_STATS, "PRISM_RC_STATS"];
+        let build = |src: &str, bin: &Path| {
+            let mut cfg = prism::Config::from_env();
+            cfg.update_flags(|flags| flags.opt_level = prism::OptLevel::O2);
+            prism::build_on(src, &prism::default_roots(Path::new(".")), bin, &cfg)
+        };
+        stat_build_counters(&perf_src_n(template, n), tag, stats, suffixes, build)
+            .unwrap_or_else(|e| panic!("{e}"))
+    };
+    let (small, large) = (8, 64);
+    let (few, many) = (
+        counters(small, "stencil-small"),
+        counters(large, "stencil-large"),
+    );
+    let buffers = 2;
+    assert!(
+        many[0] - few[0] <= buffers * (large - small),
+        "{few:?} {many:?}"
+    );
+    assert_eq!(few[1], many[1]);
 }
 
 #[test]

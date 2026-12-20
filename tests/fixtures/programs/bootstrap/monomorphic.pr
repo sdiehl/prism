@@ -1,0 +1,3 @@
+fn consume(g : forall a. (a) -> a) : Bool = g(true)
+
+fn bad(g : (Int) -> Int) : Bool = consume(g)

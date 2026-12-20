@@ -205,7 +205,7 @@ pub(super) const ENTRIES: &[Explanation] = &[
         title: "class cannot be derived",
         prose: "The named class exists but has no derivation rule. Deriving is a \
                 closed set: the compiler knows how to generate Eq, Ord, Show, Hash, \
-                Serialize, Stable, Arbitrary, ToJson, FromJson, Plate, and Lens, \
+                Serialize, Stable, Arbitrary, ToJson, FromJson, Plate, Traverse, and Lens, \
                 and nothing else. Any other class needs an instance written by hand.",
         example: "class Nudge(c)\n  nudge : (c) -> c\n\ntype Point = Point { x : Int } deriving (Nudge)\n\nfn main() = println(1)",
         fix: "Remove the class from the `deriving` clause and write an `instance` \
@@ -758,15 +758,15 @@ pub(super) const ENTRIES: &[Explanation] = &[
     },
     Explanation {
         code: "E6070",
-        title: "Plate cannot traverse a field",
-        prose: "A derived `Plate` traversal walks lists, optionals, tuples, and the \
+        title: "Cannot traverse a field",
+        prose: "`Plate` and `Traverse` walk lists, optionals, tuples, and the \
                 data types declared alongside the type being derived. The field here \
                 reaches something outside that set, such as a function, a built-in \
                 container, or a recursive occurrence at different type arguments, so \
                 no traversal can be generated for it.",
         example: "type Node = Leaf(Int) | Thunk((Int) -> Node) deriving (Plate)\n\nfn main() = println(1)",
         fix: "Remove the untraversable field from the derived type, or write the \
-              `Plate` instance by hand and choose what the traversal visits.",
+              instance by hand and choose what the traversal visits.",
     },
     Explanation {
         code: "E6071",

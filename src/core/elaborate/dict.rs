@@ -247,21 +247,35 @@ impl Elab<'_> {
                 return Ok(Comp::StrBuiltin(Builtin::SortPrim, args));
             }
         }
-        if let Some(method) = self.checked.dispatch.methods.get(&Sym::from(name)).copied() {
-            let (class, idx) = (method.class, method.index);
-            let (_, arity) = self.method_sig(class, idx)?;
-            if vals.len() == arity {
-                return self.method_invoke(class, idx, first_dict(&ds, name)?, vals);
-            }
-        } else if let Some(n) = self.arity.get(name).copied() {
-            if vals.len() == n {
+        let method = self.checked.dispatch.methods.get(&Sym::from(name)).copied();
+        let arity = match method {
+            Some(m) => Some(self.method_sig(m.class, m.index)?.1),
+            None => self.arity.get(name).copied(),
+        };
+        // Like ordinary named calls, keep the Core call saturated. Dictionary
+        // arguments precede the user parameters and are captured once.
+        if let Some(n) = arity.filter(|&n| vals.len() <= n) {
+            let missing: Vec<Sym> = (vals.len()..n)
+                .map(names::generated_param)
+                .map(Sym::from)
+                .collect();
+            let mut args = vals;
+            args.extend(missing.iter().copied().map(Value::Var));
+            let body = if let Some(m) = method {
+                self.method_invoke(m.class, m.index, first_dict(&ds, name)?, args)?
+            } else {
                 let mut all: Vec<Value> = ds
                     .iter()
                     .map(|d| self.dict_value(d, binds))
                     .collect::<Result<_, _>>()?;
-                all.extend(vals);
-                return Ok(Comp::Call(name.into(), all));
-            }
+                all.extend(args);
+                Comp::Call(name.into(), all)
+            };
+            return Ok(if missing.is_empty() {
+                body
+            } else {
+                Comp::Return(Value::Thunk(Box::new(Comp::Lam(missing, Box::new(body)))))
+            });
         }
         let cf = self.constrained_value(name, id)?;
         let fv = self.fresh();

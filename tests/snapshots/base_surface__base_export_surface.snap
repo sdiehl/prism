@@ -16,6 +16,7 @@ class Plate
 class Pow
 class Show
 class Traversable
+class Traverse
 ctor  Bin
 ctor  Cons
 ctor  Err
@@ -197,6 +198,12 @@ value Data.String.str_slice
 value Data.String.to_lower
 value Data.String.to_upper
 value Data.String.trim
+value Data.String@collect_chars
+value Data.String@find_char
+value Data.String@scalar_at
+value Data.String@scalar_width
+value Data.String@skip_chars
+value Data.String@split_scan
 value abs
 value and
 value arg
@@ -247,6 +254,12 @@ value fst
 value gcd
 value getenv
 value guard
+value hashmap_adjust
+value hashmap_delete
+value hashmap_get_or
+value hashmap_insert
+value hashmap_lookup
+value hashmap_member
 value hm_adjust
 value hm_delete
 value hm_from_list

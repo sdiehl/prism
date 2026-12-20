@@ -19,21 +19,19 @@ fn tokens(d : TokensDoc) : Result(String, String) =
   match lex_raw(d.source.text) of
     Err(e) => Err(lex_code(e))
     Ok(r) =>
-      match layout(d.source.text) of
-        Err(e) => Err(lex_code(e))
-        Ok(ts) =>
-          Ok(
-              encode_tokens(
-                  TokensDoc {
-                    schema = tokens_schema(),
-                    compiler = d.compiler,
-                    source = d.source,
-                    raw = map(exported, r.tokens),
-                    parse = map(exported, ts),
-                    trivia = r.trivia
-                  },
-                ),
-            )
+      let ts = layout_tokens(d.source.text, r.tokens)
+      Ok(
+          encode_tokens(
+              TokensDoc {
+                schema = tokens_schema(),
+                compiler = d.compiler,
+                source = d.source,
+                raw = map(exported, r.tokens),
+                parse = map(exported, ts),
+                trivia = r.trivia
+              },
+            ),
+        )
 
 fn surface(d : TokensDoc) : Result(String, String) =
   match parse_source(d.source.text) of

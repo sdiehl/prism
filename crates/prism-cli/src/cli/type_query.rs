@@ -363,7 +363,7 @@ fn valid_module_path(module: &str) -> bool {
     })
 }
 
-fn module_path(base: &Path, path: &Path) -> Option<String> {
+pub(super) fn module_path(base: &Path, path: &Path) -> Option<String> {
     let relative = path.strip_prefix(base).ok()?;
     let mut no_ext = PathBuf::from(relative);
     no_ext.set_extension("");

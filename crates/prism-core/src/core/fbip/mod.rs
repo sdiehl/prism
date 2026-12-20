@@ -15,6 +15,7 @@ mod borrow;
 mod callable;
 mod check;
 mod imbalance;
+pub(crate) mod ref_updates;
 
 pub use balance::balanced;
 pub use borrow::{check_borrow_sigs, infer_borrow_sigs};

@@ -19,8 +19,8 @@ use context::Renames;
 
 mod coverage;
 mod env;
-pub use env::Env;
-pub(crate) use env::{builtin_sigs, is_builtin_effect};
+pub(crate) use env::is_builtin_effect;
+pub use env::{builtin_sigs, Env};
 mod infer;
 mod pat;
 mod product;

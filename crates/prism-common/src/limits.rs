@@ -33,6 +33,12 @@ pub const DEFAULT_STEPS: usize = 1_000_000;
 /// Default interpreter fuel for one test.
 pub const DEFAULT_TEST_STEPS: usize = 10_000_000;
 
+/// Default interpreter stack depth for one test, in continuation frames.
+pub const DEFAULT_TEST_FRAMES: usize = 500_000;
+
+/// Default wall-clock deadline for one test, in seconds.
+pub const DEFAULT_TEST_DEADLINE_SECS: u64 = 60;
+
 /// A runaway guard: a correct fixed point converges far below this, so exceeding
 /// it means a rewrite is fighting itself.
 pub const MAX_TICKS: u64 = 5_000_000;

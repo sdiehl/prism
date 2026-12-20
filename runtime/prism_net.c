@@ -117,12 +117,66 @@ static long prism_net_errno(void) {
     return prism_net_err(prism_net_code(errno));
 }
 
+#define PRISM_NET_MS_PER_SEC 1000
+#define PRISM_NET_NS_PER_MS 1000000
+
+static long prism_net_now_ms(void) {
+    struct timespec now;
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    return now.tv_sec * PRISM_NET_MS_PER_SEC + now.tv_nsec / PRISM_NET_NS_PER_MS;
+}
+
+/* Match OP_TIMEOUT in eval/net.rs. The deadline covers all interrupted
+ * calls and readiness races, and all resolved addresses of a connect. */
+#ifndef PRISM_NET_TIMEOUT_MS
+#define PRISM_NET_TIMEOUT_MS (30L * PRISM_NET_MS_PER_SEC)
+#endif
+
+static int prism_net_nonblocking(int fd) {
+    int flags = fcntl(fd, F_GETFL);
+    return flags < 0 ? -1 : fcntl(fd, F_SETFL, flags | O_NONBLOCK);
+}
+
+static int prism_net_wait(int fd, short events, long deadline) {
+    struct pollfd p = {.fd = fd, .events = events};
+    for (;;) {
+        long left = deadline - prism_net_now_ms();
+        if (left <= 0) break;
+        int n = poll(&p, 1, (int)left);
+        if (n > 0) return 0;
+        if (n == 0) break;
+        if (errno != EINTR) return -1;
+    }
+    errno = ETIMEDOUT;
+    return -1;
+}
+
+static int prism_net_retry(int fd, short events, long deadline) {
+    if (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) return 0;
+    return prism_net_wait(fd, events, deadline) == 0;
+}
+
+/* A connect interrupted after submission is still in progress. Wait for
+ * completion and read SO_ERROR instead of submitting a second connect. */
+static int prism_net_dial(int fd, const struct addrinfo *a, long deadline) {
+    if (prism_net_nonblocking(fd) < 0) return -1;
+    if (connect(fd, a->ai_addr, a->ai_addrlen) == 0) return 0;
+    if (errno != EINPROGRESS && errno != EINTR && errno != EALREADY) return -1;
+    if (prism_net_wait(fd, POLLOUT, deadline) < 0) return -1;
+    int error = 0;
+    socklen_t len = sizeof error;
+    if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &error, &len) != 0) return -1;
+    if (!error) return 0;
+    errno = error;
+    return -1;
+}
+
 /* Take a slot for `fd` and return its handle, or -1 with the descriptor closed
  * if the table is full: a caller that cannot name a socket must not leak it. */
 static long prism_net_intern(int fd, int kind) {
     /* All creation and child spawning runs on the same capability thread.
      * Set the flag before publishing any socket, including accepted peers. */
-    if (fcntl(fd, F_SETFD, FD_CLOEXEC) < 0) {
+    if (fcntl(fd, F_SETFD, FD_CLOEXEC) < 0 || prism_net_nonblocking(fd) < 0) {
         close(fd);
         return -1;
     }
@@ -244,8 +298,9 @@ long prism_prim_net_listen(long host, long port, long backlog) {
 long prism_prim_net_accept(long handle) {
     int fd = prism_net_fd_of(handle, PRISM_NET_LISTENER);
     if (fd < 0) return prism_net_err(PRISM_NET_CLOSED);
+    long deadline = prism_net_now_ms() + PRISM_NET_TIMEOUT_MS;
     int peer;
-    do { peer = accept(fd, NULL, NULL); } while (peer < 0 && errno == EINTR);
+    do { peer = accept(fd, NULL, NULL); } while (peer < 0 && prism_net_retry(fd, POLLIN, deadline));
     if (peer < 0) return prism_net_errno();
     prism_net_nosigpipe(peer);
     long h = prism_net_intern(peer, PRISM_NET_STREAM);
@@ -258,6 +313,7 @@ long prism_prim_net_connect(long host, long port) {
     struct addrinfo *list = NULL;
     if (prism_net_resolve(node, port, &list) != 0) return prism_net_err(PRISM_NET_INVALID);
 
+    long deadline = prism_net_now_ms() + PRISM_NET_TIMEOUT_MS;
     int last = EINVAL;
     for (struct addrinfo *a = list; a != NULL; a = a->ai_next) {
         int fd = socket(a->ai_family, a->ai_socktype, a->ai_protocol);
@@ -266,15 +322,17 @@ long prism_prim_net_connect(long host, long port) {
             continue;
         }
         prism_net_nosigpipe(fd);
-        int rc;
-        do { rc = connect(fd, a->ai_addr, a->ai_addrlen); } while (rc != 0 && errno == EINTR);
-        if (rc == 0) {
+        if (prism_net_dial(fd, a, deadline) == 0) {
             freeaddrinfo(list);
             long h = prism_net_intern(fd, PRISM_NET_STREAM);
             return h < 0 ? prism_net_err(PRISM_NET_LIMIT) : prism_net_ok(prism_int_of_long(h));
         }
         last = errno;
         close(fd);
+        if (prism_net_now_ms() >= deadline) {
+            last = ETIMEDOUT;
+            break;
+        }
     }
     freeaddrinfo(list);
     return prism_net_err(prism_net_code(last));
@@ -291,11 +349,13 @@ long prism_prim_net_recv(long handle, long max) {
     size_t want = (size_t)max;
     char *tmp = (char *)malloc(want);
     if (tmp == NULL) return prism_net_err(PRISM_NET_LIMIT);
+    long deadline = prism_net_now_ms() + PRISM_NET_TIMEOUT_MS;
     ssize_t got;
-    do { got = recv(fd, tmp, want, 0); } while (got < 0 && errno == EINTR);
+    do { got = recv(fd, tmp, want, 0); } while (got < 0 && prism_net_retry(fd, POLLIN, deadline));
     if (got < 0) {
+        int error = errno;
         free(tmp);
-        return prism_net_errno();
+        return prism_net_err(prism_net_code(error));
     }
     long s = prism_str_lit(tmp, (long)got);
     free(tmp);
@@ -314,8 +374,9 @@ long prism_prim_net_send(long handle, long buf, long off) {
     size_t want = (size_t)(len - off);
     if (want == 0) return prism_net_ok(prism_int_of_long(0));
     const unsigned char *p = prism_buf_ptr(buf) + off;
+    long deadline = prism_net_now_ms() + PRISM_NET_TIMEOUT_MS;
     ssize_t put;
-    do { put = send(fd, p, want, PRISM_NET_SEND_FLAGS); } while (put < 0 && errno == EINTR);
+    do { put = send(fd, p, want, PRISM_NET_SEND_FLAGS); } while (put < 0 && prism_net_retry(fd, POLLOUT, deadline));
     if (put < 0) return prism_net_errno();
     return prism_net_ok(prism_int_of_long((long)put));
 }
@@ -379,15 +440,6 @@ long prism_prim_net_peer_addr(long handle) {
     socklen_t len = (socklen_t)sizeof ss;
     if (getpeername(fd, (struct sockaddr *)&ss, &len) != 0) return prism_net_errno();
     return prism_net_addr_text((const struct sockaddr *)&ss, len);
-}
-
-#define PRISM_NET_MS_PER_SEC 1000
-#define PRISM_NET_NS_PER_MS 1000000
-
-static long prism_net_now_ms(void) {
-    struct timespec now;
-    clock_gettime(CLOCK_MONOTONIC, &now);
-    return now.tv_sec * PRISM_NET_MS_PER_SEC + now.tv_nsec / PRISM_NET_NS_PER_MS;
 }
 
 /* Match eval/net.rs. The bitmap has no kernel-dependent traversal order. */

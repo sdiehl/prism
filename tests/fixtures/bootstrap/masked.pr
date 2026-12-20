@@ -1,0 +1,13 @@
+effect Tick
+  tick() : Int
+
+fn repeated() = mask<Tick>(tick())
+
+fn tunnel() =
+  handle mask<Tick>(tick()) with
+    tick() resume k => k(2)
+    return r => r
+
+fn twice() = mask<Tick>(mask<Tick>(tick()))
+
+fn invoke(f : ((Int) -> Int) @ once) = f(41)

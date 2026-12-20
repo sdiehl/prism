@@ -35,6 +35,35 @@ pub fn insert_rc(core: TypedCore<EffectLowered>, sigs: &Sigs) -> UncheckedTypedC
     worklist::insert(core, sigs)
 }
 
+/// Keep the calling convention but retain borrowed aliases explicitly in
+/// functions where the shorter loan-based insertion was refused.
+#[must_use]
+pub fn insert_rc_except(
+    core: TypedCore<EffectLowered>,
+    sigs: &Sigs,
+    conservative: &Set,
+) -> UncheckedTypedCore<Owned> {
+    worklist::insert_except(core, sigs, conservative)
+}
+
+#[cfg(feature = "test-hooks")]
+pub(super) fn inject_surplus_token(functions: &mut [super::TypedCoreFn]) {
+    for function in functions {
+        if let Some(param) = function.params.first() {
+            let witness = TypedValue::new(
+                param.ty.clone(),
+                TypedValueKind::Var {
+                    name: param.name,
+                    instantiation: Vec::new(),
+                },
+            );
+            let body = std::mem::replace(&mut function.body, super::TypedComp::unit());
+            function.body = ops::dup(witness, body);
+            break;
+        }
+    }
+}
+
 fn borrowed_at(mask: Option<&[bool]>, index: usize) -> bool {
     mask.is_some_and(|entries| entries.get(index).copied().unwrap_or(false))
 }

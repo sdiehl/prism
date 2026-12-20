@@ -1575,13 +1575,7 @@ impl Reifier<'_> {
     async fn lift_step(&mut self, stk: &mut Stk, direct: TypedComp) -> Option<TypedComp> {
         let result = direct.sig().result().clone();
         let binder = TypedBinder::new(self.mint("p"), result);
-        let value = TypedValue::new(
-            binder.ty().clone(),
-            TypedValueKind::Var {
-                name: binder.name(),
-                instantiation: Vec::new(),
-            },
-        );
+        let value = var(binder.name(), binder.ty().clone());
         let pure = abi::epure(self.word_step(stk, &value).await?, self.row.clone());
         Some(TypedComp::new(
             self.cells(),
@@ -1622,7 +1616,7 @@ impl Reifier<'_> {
                 Some(abi::epure(word, self.row.clone()))
             }
             TypedCompKind::Bind(head, binder, tail) => {
-                let cell = TypedBinder::new(self.mint("m"), self.eff());
+                let cell = self.mint("m");
                 // A name bound to a carrying parameter carries too, and so
                 // does one bound to a thunk literal the tail hands to a cells
                 // position: that literal is rebuilt as cells here.
@@ -1697,31 +1691,12 @@ impl Reifier<'_> {
                 } else {
                     (TypedBinder::new(binder.name(), abi::word()), tail)
                 };
-                let lambda = lam(vec![parameter], tail);
-                let continuation = TypedValue::new(
-                    CoreType::Thunk(Box::new(lambda.sig().clone())),
-                    TypedValueKind::Thunk(Box::new(lambda)),
-                );
-                let bind = TypedComp::new(
-                    self.cells(),
-                    TypedCompKind::Call {
-                        callee: Sym::from("ebind"),
-                        instantiation: abi::row_instantiation(self.row.clone()),
-                        args: vec![
-                            TypedValue::new(
-                                cell.ty().clone(),
-                                TypedValueKind::Var {
-                                    name: cell.name(),
-                                    instantiation: Vec::new(),
-                                },
-                            ),
-                            continuation,
-                        ],
-                    },
-                );
-                Some(TypedComp::new(
-                    bind.sig().clone(),
-                    TypedCompKind::Bind(Box::new(head), cell, Box::new(bind)),
+                Some(abi::ebind_then(
+                    head,
+                    cell,
+                    parameter,
+                    tail,
+                    self.row.clone(),
                 ))
             }
             TypedCompKind::Do {
@@ -2683,7 +2658,12 @@ impl Rewrite for Runners<'_, '_> {
     type Ctx = ();
 
     async fn comp_step(&mut self, stk: &mut Stk, comp: &TypedComp, cx: &Self::Ctx) -> TypedComp {
-        let TypedCompKind::Call { callee, .. } = comp.kind() else {
+        let TypedCompKind::Call {
+            callee,
+            instantiation,
+            ..
+        } = comp.kind()
+        else {
             return self.descend_comp_step(stk, comp, cx).await;
         };
         if !self.reifier.members.contains(callee)
@@ -2691,7 +2671,24 @@ impl Rewrite for Runners<'_, '_> {
         {
             return self.descend_comp_step(stk, comp, cx).await;
         }
-        let island = self.reifier.island.clone();
+        // A call inside a polymorphic thunk can supply its own open row.
+        // The driver must match the producer's instantiated result, including
+        // that tail, even when the enclosing definition has a closed row.
+        let mut island = self.reifier.island.clone();
+        if let Some(tail) = self.reifier.answering_quantifier(*callee) {
+            let signature = &self.reifier.sigs[callee];
+            if let Some((_, CoreInstantiation::Row(actual))) = signature
+                .quantifiers()
+                .iter()
+                .zip(instantiation)
+                .find(|(q, _)| **q == CoreQuantifier::Row(tail))
+            {
+                island = EffRow::canonical(
+                    island.labels().into_iter().chain(actual.labels()).cloned(),
+                    actual.tail().clone(),
+                );
+            }
+        }
         let call = TypedComp::new(
             CompSig::new(abi::eff(island.clone()), comp.sig().effects().clone()),
             comp.kind().clone(),

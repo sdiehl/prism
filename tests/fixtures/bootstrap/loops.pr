@@ -1,0 +1,41 @@
+fn count(n : Int) : Int =
+  var i := 0
+  while i < n do
+    i += 1
+  i
+
+fn until(n : Int) : Int =
+  var i := 0
+  loop
+    if i >= n then
+      break
+    i += 1
+    continue
+  i
+
+fn sum_to(n : Int) : Int =
+  var total := 0
+  for k in srange(0, n) do
+    total += k
+  total
+
+fn select(n : Int) : Unit =
+  for k in srange(0, n),
+      let v = k + 1,
+      if v > 2 do
+    if v == 3 then
+      continue
+    if v == 5 then
+      break
+
+fn guarded(x : Int) : Int =
+  match x of
+    n if n > 0 => n
+    _ => 0
+
+fn first(xs : List(Int)) : Int ! {Fail} = xs[0]
+
+fn replace(xs : List(Int), n : Int) : List(Int) =
+  var ys := xs
+  ys[0] := n
+  ys

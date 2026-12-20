@@ -134,6 +134,30 @@ test fn zonk_is_idempotent() =
     Passed(_n) => ()
     Failed(_x, _i, _s, _z) => fail()
 
+-- The inner occurrence is a different key for the same solver class.
+fn cyclic_alias() : Unit ! {Solve(Sol), TcFail} =
+  let x = fresh_ty_meta()
+  let y = fresh_ty_meta()
+  unify_v(x, y)
+  unify_v(x, VTuple([VCon("List", [y])]))
+
+test fn occurs_check_rejects_nested_alias() =
+  match run_tc(\() -> cyclic_alias()) of
+    Err(OccursV(_, _)) => ()
+    _ => fail()
+
+fn zonk_nested() : VTy ! {Solve(Sol), TcFail} =
+  let m = fresh_ty_meta()
+  unify_v(m, VInt)
+  zonk_v(VTuple([VCon("List", [m]), VUsage(m, []), m]))
+
+-- Idempotence alone would also hold if a walk skipped every child.
+test fn zonk_visits_nested_children() =
+  match run_tc(\() -> zonk_nested()) of
+    Ok(t) =>
+      expect_equal(VTuple([VCon("List", [VInt]), VUsage(VInt, []), VInt]), t)
+    Err(_) => fail()
+
 -- Law: unification is order-independent modulo canonical meta naming. The
 -- probe unifies a chain of metas against a generated type in both orders and
 -- compares the canonicalized rendering of the chain's head.
@@ -231,6 +255,22 @@ test fn generalize_skips_ambient() =
       else
         fail()
     Err(_e) => fail()
+
+-- Following the solved variable leaves no generalization candidates.
+-- An unnecessary environment query would consume another solver id.
+fn closed_generalization() : Bool ! {Solve(Sol), TcFail, Fresh} =
+  let t = fresh_ty_meta()
+  unify_v(t, VInt)
+  let scheme =
+    generalize_with(t, \() -> let _probe = fresh_ty_meta() in ([], []))
+  match (t, fresh_ty_meta()) of
+    (VMeta(before), VMeta(after)) => after == before + 1 && scheme.body == VInt
+    _ => false
+
+test fn closed_generalization_skips_environment() =
+  match run_fresh(\() -> run_tc(\() -> closed_generalization())) of
+    Ok(true) => ()
+    _ => fail()
 
 fn held_row_witness() : (Int, Int) ! {Solve(Sol), Fresh} =
   let held = fresh_row_meta()
@@ -574,6 +614,17 @@ test fn discharge_removes_exactly_the_handled() =
   match (quickcheck(gen_pair(gen_row_any(), gen_names()), prop_discharge)) of
     Passed(_n) => ()
     Failed(_x, _i, _s, _z) => fail()
+
+-- A pure use places no constraint on the ambient tail.
+fn absorb_pure() : Bool ! {Solve(Sol), TcFail} =
+  let have = row_open([], fresh_row_meta())
+  row_absorb(have, row_closed([]))
+  zonk_row(have) == have
+
+test fn pure_use_preserves_open_tail() =
+  match run_tc(\() -> absorb_pure()) of
+    Ok(true) => ()
+    _ => fail()
 
 -- Law: absorption is containment, not equality. A written-down row admits a
 -- use exactly when it already carries every label used, and admitting one

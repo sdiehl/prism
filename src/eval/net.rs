@@ -17,15 +17,14 @@
 
 use std::cell::RefCell;
 use std::collections::BTreeMap;
-use std::io::{ErrorKind, Read as _, Write as _};
-use std::net::{TcpListener, TcpStream};
+use std::io::{self, ErrorKind, Read as _, Write as _};
+use std::net::{TcpListener, TcpStream, ToSocketAddrs};
 
 #[cfg(unix)]
 use rustix::{
     event::{poll, PollFd, PollFlags, Timespec},
     io::Errno,
 };
-#[cfg(unix)]
 use std::time::{Duration, Instant};
 
 use super::{event_args, Obs, Rv};
@@ -47,6 +46,10 @@ const LIMIT: i64 = 9;
 // The same bound the native table declares, so a program that exhausts the
 // socket table fails at the same point in both tiers.
 const SLOTS: usize = 256;
+// Same deadline as PRISM_NET_TIMEOUT_MS in prism_net.c, after name resolution.
+const OP_TIMEOUT: Duration = Duration::from_secs(30);
+#[cfg(not(unix))]
+const RETRY_INTERVAL: Duration = Duration::from_millis(1);
 
 enum Socket {
     Listener(TcpListener),
@@ -137,7 +140,53 @@ fn intern(t: &mut Table, s: Socket) -> Option<i64> {
 }
 
 fn interned(t: &mut Table, s: Socket) -> Rv {
+    let configured = match &s {
+        Socket::Listener(l) => l.set_nonblocking(true),
+        Socket::Stream(stream) => stream.set_nonblocking(true),
+    };
+    if let Err(e) = configured {
+        return failed(&e);
+    }
     intern(t, s).map_or_else(|| err(LIMIT), |h| ok(Rv::Int(h)))
+}
+
+// Readiness is advisory. Retry the nonblocking operation under the same
+// deadline after a signal or a stale wakeup.
+fn retry<T>(
+    socket: &Socket,
+    write: bool,
+    deadline: Instant,
+    mut attempt: impl FnMut() -> io::Result<T>,
+) -> io::Result<T> {
+    loop {
+        match attempt() {
+            Err(e) if matches!(e.kind(), ErrorKind::Interrupted | ErrorKind::WouldBlock) => {}
+            result => return result,
+        }
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err(ErrorKind::TimedOut.into());
+        }
+        #[cfg(unix)]
+        {
+            let events = if write { PollFlags::OUT } else { PollFlags::IN };
+            let fd = match socket {
+                Socket::Listener(l) => PollFd::new(l, events),
+                Socket::Stream(s) => PollFd::new(s, events),
+            };
+            let timeout = Timespec::try_from(left).map_err(|_| ErrorKind::InvalidInput)?;
+            match poll(&mut [fd], Some(&timeout)) {
+                Ok(0) => return Err(ErrorKind::TimedOut.into()),
+                Ok(_) | Err(Errno::INTR) => {}
+                Err(e) => return Err(e.into()),
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = (socket, write);
+            std::thread::sleep(left.min(RETRY_INTERVAL));
+        }
+    }
 }
 
 /// The host must be given explicitly, even for a listener: see the matching note
@@ -167,7 +216,9 @@ pub(super) fn listen(host: &str, port: i64, _backlog: i64) -> Rv {
 
 pub(super) fn accept(handle: i64) -> Rv {
     let accepted = TABLE.with_borrow(|t| match t.open.get(&handle) {
-        Some(Socket::Listener(l)) => Some(l.accept().map(|(s, _)| s)),
+        Some(socket @ Socket::Listener(l)) => {
+            Some(retry(socket, false, Instant::now() + OP_TIMEOUT, || l.accept()).map(|(s, _)| s))
+        }
         // A stream is a live handle that cannot accept. Native answers `Closed`
         // here too: its table carries the same listener/stream distinction, so
         // the syscall is never reached with a connected descriptor.
@@ -184,10 +235,28 @@ pub(super) fn connect(host: &str, port: i64) -> Rv {
     let Some(addr) = endpoint(host, port) else {
         return err(INVALID);
     };
-    match TcpStream::connect(addr) {
-        Ok(s) => TABLE.with_borrow_mut(|t| interned(t, Socket::Stream(s))),
-        Err(e) => failed(&e),
+    let Ok(addresses) = addr.to_socket_addrs() else {
+        return err(INVALID);
+    };
+    let deadline = Instant::now() + OP_TIMEOUT;
+    let mut last = INVALID;
+    for address in addresses {
+        loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return err(TIMED_OUT);
+            }
+            match TcpStream::connect_timeout(&address, left) {
+                Ok(s) => return TABLE.with_borrow_mut(|t| interned(t, Socket::Stream(s))),
+                Err(e) if e.kind() == ErrorKind::Interrupted => {}
+                Err(e) => {
+                    last = code_of(&e);
+                    break;
+                }
+            }
+        }
     }
+    err(last)
 }
 
 /// At most `max` bytes, however many have arrived. An empty buffer is the peer's
@@ -200,8 +269,8 @@ pub(super) fn connect(host: &str, port: i64) -> Rv {
 /// first question, so a call that is wrong in both ways is `Closed` in both
 /// tiers rather than whichever check that tier happened to run first.
 pub(super) fn recv(handle: i64, max: i64) -> Rv {
-    TABLE.with_borrow_mut(|t| {
-        let Some(Socket::Stream(s)) = t.open.get_mut(&handle) else {
+    TABLE.with_borrow(|t| {
+        let Some(socket @ Socket::Stream(s)) = t.open.get(&handle) else {
             return err(CLOSED);
         };
         let Ok(cap) = usize::try_from(max) else {
@@ -218,15 +287,15 @@ pub(super) fn recv(handle: i64, max: i64) -> Rv {
             return err(LIMIT);
         }
         buf.resize(cap, 0u8);
-        loop {
-            match s.read(&mut buf) {
-                Ok(n) => {
-                    buf.truncate(n);
-                    return ok(Rv::Buf(buf.into()));
-                }
-                Err(e) if e.kind() == ErrorKind::Interrupted => {}
-                Err(e) => return failed(&e),
+        let mut s = s;
+        match retry(socket, false, Instant::now() + OP_TIMEOUT, || {
+            s.read(&mut buf)
+        }) {
+            Ok(n) => {
+                buf.truncate(n);
+                ok(Rv::Buf(buf.into()))
             }
+            Err(e) => failed(&e),
         }
     })
 }
@@ -234,8 +303,8 @@ pub(super) fn recv(handle: i64, max: i64) -> Rv {
 /// Write what the kernel accepts from `off` onward and report how much that was;
 /// a short write is an ordinary outcome, not an error, and the caller advances.
 pub(super) fn send(handle: i64, bytes: &[u8], off: i64) -> Rv {
-    TABLE.with_borrow_mut(|t| {
-        let Some(Socket::Stream(s)) = t.open.get_mut(&handle) else {
+    TABLE.with_borrow(|t| {
+        let Some(socket @ Socket::Stream(s)) = t.open.get(&handle) else {
             return err(CLOSED);
         };
         let Ok(from) = usize::try_from(off) else {
@@ -248,12 +317,10 @@ pub(super) fn send(handle: i64, bytes: &[u8], off: i64) -> Rv {
         if rest.is_empty() {
             return ok(Rv::Int(0));
         }
-        loop {
-            match s.write(rest) {
-                Ok(n) => return ok(Rv::Int(i64::try_from(n).unwrap_or(i64::MAX))),
-                Err(e) if e.kind() == ErrorKind::Interrupted => {}
-                Err(e) => return failed(&e),
-            }
+        let mut s = s;
+        match retry(socket, true, Instant::now() + OP_TIMEOUT, || s.write(rest)) {
+            Ok(n) => ok(Rv::Int(i64::try_from(n).unwrap_or(i64::MAX))),
+            Err(e) => failed(&e),
         }
     })
 }
@@ -391,9 +458,27 @@ pub(super) fn replay(op: CapOp, vals: &[Rv], frame: Obs) -> Result<Rv, String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{frame, replay, REFUSED, RESET, TIMED_OUT};
+    use super::{
+        frame, replay, retry, Duration, ErrorKind, Instant, Socket, TcpListener, REFUSED, RESET,
+        TIMED_OUT,
+    };
     use crate::eval::{net_outcome, Rv};
     use crate::lineage::provenance::{CapEvent, CapOp, EventValue};
+
+    #[test]
+    fn interrupted_socket_wait_shares_the_original_deadline() {
+        const SHORT: Duration = Duration::from_millis(25);
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let socket = Socket::Listener(listener);
+        let deadline = Instant::now() + SHORT;
+        let error = retry(&socket, false, deadline, || {
+            Err::<(), _>(ErrorKind::Interrupted.into())
+        })
+        .unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::TimedOut);
+        assert!(Instant::now() >= deadline);
+    }
 
     #[test]
     fn replay_preserves_errors_and_rejects_different_writes() {

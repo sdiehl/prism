@@ -31,8 +31,9 @@ pub mod walk;
 use crate::core::effect_abi::{
     add_synthetic_ctor, EBOUNCE, EOP, EPURE, ERESUME, PEND, SDONE, SMORE, TQCONS, TQNIL,
 };
+use crate::core::fbip::ref_updates;
 use crate::core::{EffectStrategy, LoweredCore, NativeSignature, OpGrades};
-use crate::flags::{DynFlags, EffectLowerOptions, EffectRoute, PassFuel};
+use crate::flags::{CheckedPass, DynFlags, EffectLowerOptions, EffectRoute, PassFuel, Proposal};
 use crate::types::ty::{EffRow, Label};
 use crate::types::{CtorInfo, Type};
 use prism_common::sym::Sym;
@@ -40,13 +41,14 @@ use prism_syntax::error::TypedCoreEffectLoweringFailure;
 use prism_syntax::names::ENTRY_POINT;
 
 use super::inline::calls_in;
+use super::specialize::specialize;
 use super::specialize_support::free_comp_vars;
-use super::traverse::Visit;
+use super::traverse::{Rewrite, Visit};
 use super::verify::{union_rows, VerifyEnv};
 use super::{
-    audit, verify, CompSig, CoreType, CoreViolation, EffectLowered, Elaborated, ReuseLowered,
-    TypedBinder, TypedComp, TypedCompKind, TypedCore, TypedCoreFn, TypedCorePhase, TypedPattern,
-    TypedValue, TypedValueKind, UncheckedTypedCore,
+    audit, verify, ArenaPrepared, CompSig, CoreInstantiation, CoreType, CoreViolation,
+    EffectLowered, Elaborated, ReuseLowered, TypedBinder, TypedComp, TypedCompKind, TypedCore,
+    TypedCoreFn, TypedCorePhase, TypedPattern, TypedValue, TypedValueKind, UncheckedTypedCore,
 };
 use diagnostics::DriftLog;
 pub use plan::{raw_effects, EffectPlan};
@@ -60,6 +62,7 @@ pub struct TypedLowering {
     ctors: BTreeMap<String, CtorInfo>,
     strategy: EffectStrategy,
     cell_reason: Option<String>,
+    refusal: Option<String>,
 }
 
 #[derive(Debug)]
@@ -68,6 +71,7 @@ struct LoweringFacts {
     ctors: BTreeMap<String, CtorInfo>,
     strategy: EffectStrategy,
     cell_reason: Option<String>,
+    refusal: Option<String>,
 }
 
 /// A downstream pass failed, or its output did not verify under the lowering's
@@ -94,6 +98,14 @@ pub struct FinishedLowering {
 }
 
 impl FinishedLowering {
+    /// Attach optional ownership evidence after the driver checks RC balance.
+    ///
+    /// # Errors
+    /// In strict mode, returns the owner of the first invalid proposal.
+    pub fn certify_ref_updates(&mut self, mode: Proposal) -> Result<usize, Sym> {
+        ref_updates::certify(&mut self.core, mode)
+    }
+
     /// The validated erased program at the final lowering stage.
     #[must_use]
     pub const fn core(&self) -> &LoweredCore {
@@ -126,6 +138,12 @@ impl FinishedLowering {
 }
 
 impl TypedLowering {
+    /// A failed verification is distinct from an ordinary construction decline.
+    #[must_use]
+    pub fn refusal(&self) -> Option<&str> {
+        self.refusal.as_deref()
+    }
+
     fn into_core_and_facts(self) -> (TypedCore<EffectLowered>, LoweringFacts) {
         (
             self.core,
@@ -134,6 +152,7 @@ impl TypedLowering {
                 ctors: self.ctors,
                 strategy: self.strategy,
                 cell_reason: self.cell_reason,
+                refusal: self.refusal,
             },
         )
     }
@@ -234,6 +253,7 @@ impl LoweringFacts {
             ctors: self.ctors,
             strategy: self.strategy,
             cell_reason: self.cell_reason,
+            refusal: self.refusal,
         }
     }
 
@@ -346,6 +366,7 @@ mod transition_tests {
             ctors: BTreeMap::new(),
             strategy: EffectStrategy::Pure,
             cell_reason: None,
+            refusal: None,
         }
     }
 
@@ -459,7 +480,7 @@ impl Prepared {
             Ok((result, report, fuel))
         } else {
             // Pure lowering verifies the prepared functions without rewriting them.
-            let result = lowered(self.fns, self.env, self.ctors, EffectStrategy::Pure)?;
+            let result = lowered(self.fns, self.env, self.ctors, EffectStrategy::Pure, false)?;
             let report = render(result.core.functions(), &result);
             Ok((result, report, fuel))
         }
@@ -515,6 +536,34 @@ pub fn prepare_with_options(
     prepare_inner(core, env, ctors, *options, grades)
 }
 
+// An indirect row-polymorphic method can be called at both a direct
+// and a reified callback convention. Expose known implementations before
+// splitting conventions, even when optional specialization is disabled.
+fn resolve_methods(
+    core: TypedCore<ArenaPrepared>,
+    env: &VerifyEnv,
+) -> Result<TypedCore<ArenaPrepared>, TypedCoreEffectLoweringFailure> {
+    let applies_row = |comp: &TypedComp| match comp.kind() {
+        TypedCompKind::App { instantiation, .. } => instantiation
+            .iter()
+            .any(|arg| matches!(arg, CoreInstantiation::Row(_))),
+        _ => false,
+    };
+    if !core
+        .functions()
+        .iter()
+        .any(|f| f.dict_arity() > 0 && walk::any_subcomp(f.body(), applies_row))
+    {
+        return Ok(core);
+    }
+    let (output, _) = specialize(core).map_err(|err| TypedCoreEffectLoweringFailure::Internal {
+        msg: err.to_string(),
+    })?;
+    let mut functions = output.into_functions();
+    retain_reachable(&mut functions);
+    verify(UncheckedTypedCore::new(functions), env).map_err(|errors| verification_failure(&errors))
+}
+
 fn prepare_inner(
     core: TypedCore<Elaborated>,
     env: &VerifyEnv,
@@ -523,15 +572,8 @@ fn prepare_inner(
     grades: &OpGrades,
 ) -> Result<Prepared, TypedCoreEffectLoweringFailure> {
     // Dead prelude code must not introduce unreachable operations.
-    let fns = core.into_unchecked().into_functions();
-    let fns: Vec<TypedCoreFn> = if fns.iter().any(|f| f.name().as_str() == ENTRY_POINT) {
-        let live = reachable(&fns);
-        fns.into_iter()
-            .filter(|f| live.contains(&f.name()))
-            .collect()
-    } else {
-        fns
-    };
+    let mut fns = core.into_unchecked().into_functions();
+    retain_reachable(&mut fns);
 
     // Scope-directed arena lowering precedes convention selection. A
     // constructor built under a `with_arena` scope becomes `alloc` + `init_at`,
@@ -546,7 +588,7 @@ fn prepare_inner(
     options.fuel.spend("arena");
     let arena = arena::prepare(fns, &env)?;
     options.fuel.spend("convention");
-    let fns = convention::split(arena, &env)?
+    let fns = convention::split(resolve_methods(arena, &env)?, &env)?
         .into_unchecked()
         .into_functions();
 
@@ -715,8 +757,9 @@ fn lower_effectful(
     let state_analysis = state::StateAnalysis::new(&ops, &state_latent, &state_flow, env, entry);
 
     // Keep the same typed builder and operation identities when an evidence
-    // parameter cannot cross a value boundary. Only construction can decline.
-    // A verifier error is always final.
+    // parameter cannot cross a value boundary. Retry from the untouched
+    // inputs and fresh names, never from a rejected candidate.
+    let mut refusal = None;
     for cells_only in [false, true] {
         // Cells are the mandatory fallback when no optional rung remains.
         if cells_only {
@@ -726,7 +769,10 @@ fn lower_effectful(
                 });
             }
             fuel.spend("cells");
-        } else if options.effect_route == EffectRoute::Cells || !fuel.spend("thread-state") {
+        } else if options.effect_route == EffectRoute::Cells
+            || options.state == Proposal::Disable
+            || !fuel.spend("thread-state")
+        {
             continue;
         }
         let reason = cells_only.then(|| state_analysis.take_decline());
@@ -748,6 +794,9 @@ fn lower_effectful(
             install_step_runtime(&functions, &mut env, &mut constructors);
             constructors
         } else {
+            for function in &mut functions {
+                *function = abi::PureBinds.rewrite_function_from_hooks(function, &());
+            }
             functions.push(abi::ebind_fn());
             functions.push(abi::qapply_fn());
             functions = trampoline::trampolinize(&functions, &mut fresh).ok_or_else(|| {
@@ -760,9 +809,32 @@ fn lower_effectful(
             env = extended;
             constructors
         };
-        let mut result = lowered(functions, env, constructors, EffectStrategy::StateFusion)?;
-        result.cell_reason = reason;
+        let force = options.state == Proposal::Refuse
+            && (!cells_only || options.effect_route == EffectRoute::Cells);
+        let candidate = lowered(
+            functions,
+            env,
+            constructors,
+            EffectStrategy::StateFusion,
+            force,
+        );
+        let mut result = match candidate {
+            Err(error @ TypedCoreEffectLoweringFailure::Verification { .. })
+                if !cells_only
+                    && options.effect_route == EffectRoute::Auto
+                    && options.state != Proposal::Strict =>
+            {
+                refusal = Some(error.to_string());
+                continue;
+            }
+            other => other?,
+        };
+        result.cell_reason = refusal.clone().or(reason);
+        result.refusal = refusal;
         return Ok(result);
+    }
+    if let Some(msg) = refusal {
+        return Err(TypedCoreEffectLoweringFailure::Internal { msg });
     }
     Err(state_analysis.declined().map_or_else(
         || TypedCoreEffectLoweringFailure::Internal {
@@ -860,20 +932,32 @@ fn lowered(
     env: VerifyEnv,
     ctors: BTreeMap<String, CtorInfo>,
     strategy: EffectStrategy,
+    force: bool,
 ) -> Result<TypedLowering, TypedCoreEffectLoweringFailure> {
-    let out = verify(UncheckedTypedCore::<EffectLowered>::new(fns), &env)
-        .map_err(|violations| verification_failure(&violations))?;
+    let out = verify(
+        UncheckedTypedCore::<EffectLowered>::new(fns).for_check(CheckedPass::State, force),
+        &env,
+    )
+    .map_err(|violations| verification_failure(&violations))?;
     Ok(TypedLowering {
         core: out,
         env,
         ctors,
         strategy,
         cell_reason: None,
+        refusal: None,
     })
 }
 
 // The functions reachable from the entry point, over direct calls and
 // first-class references to top-level names.
+fn retain_reachable(functions: &mut Vec<TypedCoreFn>) {
+    if functions.iter().any(|f| f.name().as_str() == ENTRY_POINT) {
+        let live = reachable(functions);
+        functions.retain(|f| live.contains(&f.name()));
+    }
+}
+
 fn reachable(fns: &[TypedCoreFn]) -> BTreeSet<Sym> {
     reachable_from(fns, vec![Sym::new(ENTRY_POINT)])
 }

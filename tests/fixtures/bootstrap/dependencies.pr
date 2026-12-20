@@ -1,0 +1,44 @@
+import Control.Solve (Solve, sv_fresh, sv_root)
+import Control.Fresh (Fresh, fresh)
+import Syntax.Source (Span)
+
+effect Refuse
+  never refuse(String) : a
+
+fn alloc(x : Int) : Int ! {Solve(Int)} = sv_fresh(x)
+
+fn root(x : Int) : Int ! {Solve(Int)} = sv_root(x)
+
+fn get() : Int ! {Fresh} = fresh()
+
+fn local_get() : Int =
+  handle fresh() with
+    fresh() resume k => k(4)
+    return n => n
+
+fn abort_pair() : (Int, Bool) ! {Refuse} = (refuse("x"), refuse("y"))
+
+fn recover() : Int =
+  handle refuse("missing") with
+    never refuse(_msg) => 0
+    return value => value
+
+fn nope() : Int ! {Fail} = fail()
+
+fn build(xs : List(Int)) : Array(Int) = array_of_list(xs)
+
+fn positioned(s : Span, n : Int) : Span = Span { ..s, lo = n }
+
+fn label(s : Span) : String = "[{s.lo}, {s.hi})"
+
+fn even_here(n : Int) : Bool =
+  if n == 0 then
+    true
+  else
+    odd_here(n - 1)
+
+fn odd_here(n : Int) : Bool =
+  if n == 0 then
+    false
+  else
+    even_here(n - 1)

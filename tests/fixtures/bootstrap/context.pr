@@ -1,0 +1,24 @@
+-- Byte offsets count the entire UTF-8 prefix, including λ → α.
+fn seed() : Float = 0
+
+fn choose_float(flag : Bool) : Float =
+  if flag then
+    1
+  else
+    -2
+
+fn seeds() : (Float, List(Float)) = (0, [1, 2])
+
+fn generic_seed() : a given Num(a) = 1
+
+fn with_value(g : (a) -> a, value : a) : a = g(value)
+
+fn from_sibling() = with_value(\(x) -> if true then x else 0, 1.5)
+
+fn through_let(n : Int) : Float =
+  let flag = n == 0
+  match flag of
+    true => 1
+    false => 2
+
+fn wrap_map(m : Map(Int, Bool)) : (Map(Int, Bool), Bool) = (m, true)

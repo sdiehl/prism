@@ -2,12 +2,13 @@
 
 use crate::kw;
 use crate::sym::Sym;
+use crate::types::coeffect::CoeffectRow;
 use crate::types::ty::{EffRow, Label, Type};
 use prism_common::format::FormatTag;
 use serde::Deserialize;
 
 /// Structural wire contract shared with the bootstrap checker.
-pub const SCHEME_CANON_CONTRACT: FormatTag = FormatTag::new("prism-scheme-structural-v3");
+pub const SCHEME_CANON_CONTRACT: FormatTag = FormatTag::new("prism-scheme-structural-v6");
 
 // The interchange has no printed binders. Numeric references belong to one
 // packet and one sort only. Reject an escaped variable or unsolved meta.
@@ -27,7 +28,10 @@ enum WireType {
     Con(String, Vec<Self>),
     App(Box<Self>, Vec<Self>),
     Tuple(Vec<Self>),
+    Usage(Box<Self>, Vec<String>),
     Var(u64),
+    Forall(u64, Box<Self>),
+    Row(Vec<(String, Vec<Self>)>, Option<u64>),
     Fun(Vec<Self>, Vec<(String, Vec<Self>)>, Option<u64>, Box<Self>),
 }
 
@@ -42,6 +46,15 @@ type Binder = (Sort, Sym);
 struct Names(Vec<(Sort, u64, Sym)>);
 
 impl Names {
+    fn bind_fresh(&mut self, sort: Sort, id: u64) -> Result<Sym, String> {
+        if self.resolve(sort, id).is_ok() {
+            return Err(format!("duplicate {sort:?} binder {id}"));
+        }
+        let name = Sym::fresh();
+        self.0.push((sort, id, name));
+        Ok(name)
+    }
+
     fn resolve(&self, sort: Sort, id: u64) -> Result<Sym, String> {
         self.0
             .iter()
@@ -52,6 +65,27 @@ impl Names {
 
     fn types(&self, types: Vec<WireType>) -> Result<Vec<Type>, String> {
         types.into_iter().map(|t| self.ty(t)).collect()
+    }
+
+    fn row(
+        &self,
+        labels: Vec<(String, Vec<WireType>)>,
+        tail: Option<u64>,
+    ) -> Result<EffRow, String> {
+        let tail = match tail {
+            Some(id) => EffRow::Var(self.resolve(Sort::Row, id)?),
+            None => EffRow::Empty,
+        };
+        let labels = labels
+            .into_iter()
+            .map(|(n, args)| {
+                Ok(Label {
+                    name: Sym::from(n),
+                    args: self.types(args)?,
+                })
+            })
+            .collect::<Result<Vec<_>, String>>()?;
+        Ok(EffRow::canonical(labels, tail))
     }
 
     fn ty(&self, t: WireType) -> Result<Type, String> {
@@ -70,26 +104,19 @@ impl Names {
             },
             WireType::App(h, args) => Type::apps(self.ty(*h)?, self.types(args)?),
             WireType::Tuple(ts) => Type::Tuple(self.types(ts)?),
+            WireType::Usage(body, facts) => Type::Coeffect(
+                Box::new(self.ty(*body)?),
+                CoeffectRow::new(&facts).map_err(|e| e.to_string())?,
+            ),
             WireType::Var(id) => Type::Var(self.resolve(Sort::Value, id)?),
+            WireType::Forall(id, body) => {
+                let mut nested = Self(self.0.clone());
+                let name = nested.bind_fresh(Sort::Value, id)?;
+                Type::Forall(name, Box::new(nested.ty(*body)?))
+            }
+            WireType::Row(labels, tail) => Type::Row(self.row(labels, tail)?),
             WireType::Fun(ps, labels, tail, ret) => {
-                let tail = match tail {
-                    Some(id) => EffRow::Var(self.resolve(Sort::Row, id)?),
-                    None => EffRow::Empty,
-                };
-                let labels = labels
-                    .into_iter()
-                    .map(|(n, args)| {
-                        Ok(Label {
-                            name: Sym::from(n),
-                            args: self.types(args)?,
-                        })
-                    })
-                    .collect::<Result<Vec<_>, String>>()?;
-                Type::fun_eff(
-                    self.types(ps)?,
-                    EffRow::canonical(labels, tail),
-                    self.ty(*ret)?,
-                )
+                Type::fun_eff(self.types(ps)?, self.row(labels, tail)?, self.ty(*ret)?)
             }
         })
     }
@@ -108,10 +135,7 @@ pub fn decode_scheme(text: &str) -> Result<Option<Type>, String> {
     let mut env = Names(Vec::new());
     for (sort, ids) in [(Sort::Row, rows), (Sort::Value, types)] {
         for id in ids {
-            if env.resolve(sort, id).is_ok() {
-                return Err(format!("duplicate {sort:?} binder {id}"));
-            }
-            env.0.push((sort, id, Sym::fresh()));
+            env.bind_fresh(sort, id)?;
         }
     }
     let mut ty = env.ty(body)?;
@@ -359,6 +383,26 @@ pub fn display_scheme(ty: &Type) -> String {
         };
         names.push((sort, name));
     }
+    // Nested quantifiers keep their lexical scope. Give them stable names
+    // after the outer prefix so reports never expose fresh symbol IDs.
+    let mut next = names.len();
+    let mut work = vec![&mut result];
+    while let Some(node) = work.pop() {
+        let value_binder = matches!(node, Type::Forall(..));
+        if let Type::Forall(n, inner) | Type::RowForall(n, inner) = node {
+            let name = Sym::from(format!("${next}"));
+            next += 1;
+            **inner = if value_binder {
+                inner.subst_var(*n, &Type::Var(name))
+            } else {
+                inner.subst_row_var(*n, &EffRow::Var(name))
+            };
+            *n = name;
+        }
+        let start = work.len();
+        node.each_child_mut(&mut |child| work.push(child));
+        work[start..].reverse();
+    }
     for binder in names.into_iter().rev() {
         result = bind(binder, result);
     }
@@ -372,6 +416,28 @@ mod tests {
 
     fn scheme(packet: &str) -> Type {
         decode_scheme(packet).unwrap().unwrap()
+    }
+
+    #[test]
+    fn row_arguments_keep_their_sort_and_applied_labels() {
+        let left = scheme(r#"[[],[1],{"Row":[[["Store",["Int"]]],1]}]"#);
+        let right = scheme(r#"[[],[2],{"Row":[[["Store",["Int"]]],2]}]"#);
+        let closed = scheme(r#"[[],[],{"Row":[[["Store",["Int"]]],null]}]"#);
+        assert!(schemes_agree(&left, &right));
+        assert!(!schemes_agree(&left, &closed));
+        assert!(decode_scheme(r#"[[1],[],{"Row":[[],1]}]"#).is_err());
+    }
+
+    #[test]
+    fn nested_wire_binders_are_lexically_scoped() {
+        let a = scheme(r#"[[1],[],{"Tuple":[{"Forall":[2,{"Var":2}]},{"Var":1}]}]"#);
+        let b = scheme(r#"[[2],[],{"Tuple":[{"Forall":[1,{"Var":1}]},{"Var":2}]}]"#);
+        assert!(schemes_agree(&a, &b));
+        assert_eq!(display_scheme(&a), display_scheme(&b));
+        assert!(decode_scheme(r#"[[1],[],{"Forall":[1,{"Var":1}]}]"#).is_err());
+        assert!(
+            decode_scheme(r#"[[],[],{"Tuple":[{"Forall":[1,{"Var":1}]},{"Var":1}]}]"#).is_err()
+        );
     }
 
     #[test]

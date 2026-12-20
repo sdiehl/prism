@@ -1,0 +1,25 @@
+effect ReadKey
+  read_key() : Int
+
+effect WriteKey
+  write_key(Int) : Unit
+
+alias Lookup = {ReadKey}
+
+alias Edit = {Lookup, WriteKey, ReadKey}
+
+fn update(f : (Int) -> Int ! {Lookup}) : Unit ! {Edit} =
+  write_key(f(read_key()))
+
+fn shadow(x : Int) : (Bool, Int) =
+  let inner = \(x : Bool) -> x
+  (inner(true), x)
+
+fn sibling(x : Int, item : Option(Bool)) : Int =
+  match item of
+    Some(x) =>
+      if x then
+        1
+      else
+        0
+    None => x

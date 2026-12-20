@@ -17,6 +17,7 @@
 -- count. Builder bounds assume the accumulator is threaded linearly.
 
 import Data.Char (is_space, to_upper_c, to_lower_c)
+import Data.List (reverse)
 
 -- | Join a list of strings, placing `sep` between adjacent elements.
 -- Time complexity: O(kN) in the worst case for `k` strings and `N` output bytes,
@@ -265,39 +266,80 @@ pub fn str_slice(s : String, lo : Int, hi : Int) : String =
 pub fn trim(s : String) : String =
   str_slice(s, ltrim_idx(s, 0), rtrim_idx(s, byte_len(s)))
 
--- | The index of character `c` in `s` at or after position `i`, or `-1` if absent.
---
--- The codepoint index is the answer, so the walk that finds it is the walk this
--- returns a position into. Each `char_at` starts at the beginning, however, so
--- the repeated walks are quadratic on an ASCII string. `index_of` is the
--- byte-offset counterpart. Time complexity: O(nc), worst-case O(n^2), for `c`
--- codepoints examined.
--- lint: allow(L0109)
-pub fn index_of_from(c, s, i) =
-  if i >= str_len(s) then
+-- String is valid UTF-8. Advance only from a leading byte and decode
+-- non-ASCII scalars through the same primitive as indexed character access.
+-- lint: allow(L0108)
+fn scalar_width(b : Int) : Int =
+  if b < 128 then
+    1
+  elif b < 224 then
+    2
+  elif b < 240 then
+    3
+  else
+    4
+
+fn scalar_at(s, pos, b, width) =
+  if width == 1 then
+    b
+  else
+    char_at(str_slice(s, pos, pos + width), 0)
+
+fn skip_chars(s, pos, count) =
+  if count <= 0 || pos >= byte_len(s) then
+    pos
+  else
+    skip_chars(s, pos + scalar_width(byte_at(s, pos)), count - 1)
+
+fn find_char(c, s, pos, i) =
+  if pos >= byte_len(s) then
     -1
-  elif char_at(s, i) == c then
+  else
+    let b = byte_at(s, pos)
+    let width = scalar_width(b)
+    if scalar_at(s, pos, b, width) == c then
+      i
+    else
+      find_char(c, s, pos + width, i + 1)
+
+-- | The character index of `c` at or after character `i`, or `-1` if absent.
+-- Use `index_of` for byte offsets. Time complexity: O(n).
+pub fn index_of_from(c, s, i) =
+  if i < 0 && c == -1 then
     i
   else
-    index_of_from(c, s, i + 1)
+    find_char(c, s, skip_chars(s, 0, i), max(i, 0))
 
--- | Helper for `split`: split `s` on `c`, starting from position `i`.
---
--- Splits at a character, so it addresses the string the way `index_of_from`
--- answers. A caller splitting a large document wants byte offsets from
--- `index_of` and slices from `str_slice`.
--- Time complexity: O(nc), worst-case O(n^2), including the codepoint-indexed
--- search and substrings.
+-- lint: allow(L0105)
+fn split_scan(c, s, start, pos, parts) =
+  if pos >= byte_len(s) then
+    reverse(Cons(str_slice(s, start, pos), parts))
+  else
+    let b = byte_at(s, pos)
+    let width = scalar_width(b)
+    let next = pos + width
+    if scalar_at(s, pos, b, width) == c then
+      split_scan(c, s, next, next, Cons(str_slice(s, start, pos), parts))
+    else
+      split_scan(c, s, start, next, parts)
+
+-- | Split `s` on `c` starting at character `i`. Time complexity: O(n).
+-- Only a negative start takes the indexed path. Every other start scans once.
 -- lint: allow(L0109)
 pub fn split_from(c, s, i) =
-  let j = index_of_from(c, s, i)
-  if j < 0 then
-    Cons(substring(s, i, str_len(s) - i), Nil)
+  if i < 0 then
+    -- Preserve substring's clamped start and original count.
+    let j = index_of_from(c, s, i)
+    if j < 0 then
+      Cons(substring(s, i, str_len(s) - i), Nil)
+    else
+      Cons(substring(s, i, j - i), split_from(c, s, j + 1))
   else
-    Cons(substring(s, i, j - i), split_from(c, s, j + 1))
+    let start = skip_chars(s, 0, i)
+    split_scan(c, s, start, start, Nil)
 
 -- | Split `s` into the pieces between each occurrence of character `c`.
--- Time complexity: O(nc), worst-case O(n^2).
+-- Empty pieces are retained. Time complexity: O(n).
 --
 -- ```prism
 -- split(char_at(",", 0), "a,b,c")
@@ -318,22 +360,25 @@ pub fn split(c, s) = split_from(c, s, 0)
 -- ```
 pub fn str_of_char(c) = show_char(c)
 
--- | Helper for `chars`: the characters of `s` from position `i` onward.
---
--- Decoding every character is what this is for, and each one is asked for by
--- its character position; a byte-level pass would have to decode the encoding
--- itself to answer the same question.
--- Time complexity: O(nc), worst-case O(n^2), because each `char_at` restarts at
--- the beginning.
--- lint: allow(L0109)
-pub fn chars_from(s : String, i : Int) : List(Char) =
-  if i >= str_len(s) then
-    Nil
+-- lint: allow(L0105)
+fn collect_chars(s, pos, acc) =
+  if pos >= byte_len(s) then
+    reverse(acc)
   else
-    Cons(chr(char_at(s, i)), chars_from(s, i + 1))
+    let b = byte_at(s, pos)
+    let width = scalar_width(b)
+    let ch = chr(scalar_at(s, pos, b, width))
+    collect_chars(s, pos + width, Cons(ch, acc))
+
+-- | The characters of `s` from character index `i`. Time complexity: O(n) for nonnegative indices.
+pub fn chars_from(s : String, i : Int) : List(Char) =
+  if i < 0 then
+    Cons(chr(-1), chars_from(s, i + 1))
+  else
+    collect_chars(s, skip_chars(s, 0, i), Nil)
 
 -- | The list of characters in `s`.
--- Time complexity: O(nc), worst-case O(n^2).
+-- Time complexity: O(n).
 --
 -- ```prism
 -- chars("hi")

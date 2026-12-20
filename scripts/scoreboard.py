@@ -57,6 +57,23 @@ def count(patterns):
     return raw, code, paths
 
 
+def checker_verdict(ratio):
+    coverage = ROOT / "tests/fixtures/bootstrap/coverage.tsv"
+    rows = [
+        line.split("\t")
+        for line in coverage.read_text().splitlines()
+        if line.startswith("lib/std/")
+    ]
+    declarations = sum(int(row[1]) for row in rows)
+    dictionaries = sum(int(row[4]) for row in rows)
+    return (
+        f"recorded at {ratio:.2f} across {declarations} functions and constants in"
+        f" {len(rows)} standard library modules. The parity tests compare bindings,"
+        f" schemes, constraints and {dictionaries} dictionary arguments. The Prism"
+        " count includes types and artifact decoding. The Rust count covers inference"
+    )
+
+
 # The lint package's rule codes, one `pub let fd_lNNNN` constant per rule in its
 # findings module, so the count is read from the rules rather than typed here.
 LINT_FINDINGS = ROOT / "packages" / "lint" / "src" / "Findings.pr"
@@ -204,21 +221,20 @@ ROWS = [
         rust=["src/tc/*.rs", "src/tc/infer/*.rs"],
         prism=["packages/tc/src/Tc.pr", "packages/tc/src/Bootstrap.pr"],
         threshold=f"ratio {CHECKER_RATIO:.2f} or lower at full coverage",
-        verdict=lambda ratio: (
-            f"recorded at {ratio:.2f} across 95 functions and constants in seven"
-            " standard library modules. The parity tests compare bindings, schemes,"
-            " constraints and 55 dictionary arguments. The Prism count includes"
-            " types and artifact decoding. The Rust count covers inference"
-        ),
-        cost="on 2026-12-17, a release build on Apple silicon ran the three"
-        " bootstrap fixtures t1, t2 and t3 followed by Data.List and Data.Map."
-        " With the compiler cache off, the native checker took 26.34 s to build"
-        " once and 132 to 219 ms per target. The interpreter took 1.76 s to"
-        " prepare and 2.39 to 8.41 s per target. All five JSON reports matched"
-        " byte for byte. Repeat with `prism bootstrap check --time-compile --json`"
-        " on the same files with and without `--native`. These are single runs."
-        " Native times include artifact transfer, launch and decoding. Neither"
-        " measurement isolates inference or establishes a ratio to Rust",
+        verdict=checker_verdict,
+        cost="on 2026-12-20 the 31 modules took 6.686 billion retired"
+        " instructions in the native worker and 9.184 billion in Rust"
+        " (0.73×, ratio of totals). Each module starts a fresh process."
+        " Rust reads source, loads the full prelude and calls `check_on_in`."
+        " Prism reads prepared packets and emits facts. Packet generation,"
+        " compilation and report comparison are excluded. This measures"
+        " different entry points. An empty Rust input alone costs 276.3 million"
+        " instructions. Reading and decoding the same packets separately"
+        " costs 5.402 billion (81% of worker cost). Subtracting these controls"
+        " gives roughly 2.1×. This estimate includes work outside inference."
+        " Native checks of left-associated sums passed at depths"
+        " 8, 32, 64 and 128. The resolved syntax decoder rejected 256 and"
+        " 512 at its JSON nesting limit before inference",
     ),
 ]
 
@@ -269,26 +285,30 @@ COST_ROWS = [
 ]
 
 QUALIFICATION_ROWS = [
-    ("stdlib", "raw", "4,194,486", "684,176", "437,678,824", "4,104,672,025", "9.378x", "fail"),
-    ("example", "raw", "4,194,299", "1,004,372", "580,062,613", "6,569,793,457", "11.326x", "fail"),
-    ("flat", "raw", "4,194,335", "1,472,185", "802,814,480", "8,030,979,810", "10.004x", "fail"),
-    ("comments", "raw", "4,194,322", "0", "141,824,953", "507,766,074", "3.580x", "fail"),
-    ("nesting", "raw", "4,195,200", "4,142,880", "1,118,965,817", "16,221,422,241", "14.497x", "fail"),
-    ("interp", "raw", "4,194,309", "1,342,155", "2,062,760,087", "34,017,697,655", "16.491x", "fail"),
-    ("stdlib", "layout", "4,194,486", "772,283", "1,094,044,064", "7,830,974,411", "7.158x", "fail"),
-    ("example", "layout", "4,194,299", "1,142,929", "1,535,060,970", "12,007,672,048", "7.822x", "fail"),
-    ("flat", "layout", "4,194,335", "1,585,431", "2,141,733,824", "16,204,611,457", "7.566x", "fail"),
-    ("comments", "layout", "4,194,322", "0", "169,030,159", "508,181,682", "3.006x", "fail"),
-    ("nesting", "layout", "4,195,200", "4,146,991", "4,208,600,384", "35,793,763,173", "8.505x", "fail"),
-    ("interp", "layout", "4,194,309", "1,431,633", "3,297,527,164", "41,285,972,380", "12.520x", "fail"),
+    ("stdlib", "raw", "4,194,486", "684,176", "435,428,122", "4,056,926,191", "9.317x", "fail"),
+    ("example", "raw", "4,194,299", "1,004,372", "564,287,432", "5,642,741,042", "10.000x", "fail"),
+    ("flat", "raw", "4,194,335", "1,472,185", "769,714,410", "8,107,622,785", "10.533x", "fail"),
+    ("comments", "raw", "4,194,322", "0", "144,289,047", "511,474,615", "3.545x", "fail"),
+    ("nesting", "raw", "4,195,200", "4,142,880", "976,846,685", "16,356,801,045", "16.744x", "fail"),
+    ("interp", "raw", "4,194,309", "1,342,155", "2,157,803,274", "8,696,695,916", "4.030x", "fail"),
+    ("stdlib", "layout", "4,194,486", "772,283", "1,074,461,441", "7,183,387,952", "6.686x", "fail"),
+    ("example", "layout", "4,194,299", "1,142,929", "1,547,664,185", "10,286,798,727", "6.647x", "fail"),
+    ("flat", "layout", "4,194,335", "1,585,431", "2,125,817,308", "14,939,278,427", "7.028x", "fail"),
+    ("comments", "layout", "4,194,322", "0", "169,174,216", "510,571,984", "3.018x", "fail"),
+    ("nesting", "layout", "4,195,200", "4,146,991", "4,027,868,425", "32,470,437,559", "8.061x", "fail"),
+    ("interp", "layout", "4,194,309", "1,431,633", "3,376,455,307", "14,756,118,171", "4.370x", "fail"),
 ]
 
 COST_NOTES = [
-    "All twelve counts agreed. All twelve instruction ratios exceeded 3×."
-    " Across the same six inputs, dividing total Prism instructions by total"
-    " Rust instructions gives 13.50× raw and 9.13× through layout. Comments"
-    " through layout missed by less than 1%. Qualification uses the full"
-    " counts before rounding. Interpolation remains the largest gap.",
+    "All twelve token counts agreed on 2026-12-20. 0 of 12 instruction"
+    " ratios met the 3× limit. Ratios of totals were 8.59× raw and"
+    " 6.50× through layout. The gate uses unrounded ratios.",
+    "On 4 MiB of interpolation, sharing the token accumulator and lookup"
+    " tables across holes cut raw allocations from 62.7 million cells to"
+    " 13.0 million. Applying layout as tokens arrive cut the combined"
+    " count from 75.2 million to 22.7 million. Cell decrements fell from"
+    " 207.7 million to 43.8 million raw and from 258.0 million to"
+    " 81.1 million through layout.",
     "The corpus row concatenates 117 committed modules. These timings"
     " overlapped other test runs. Treat wall time as indicative. The"
     " instruction counts include launch and file I/O. Layout includes"
@@ -298,9 +318,7 @@ COST_NOTES = [
     "The native runtime still owns the largest measured costs. On complete"
     " standard-library units, named heap operations took 32.3% of raw samples"
     " and 27.5% through layout. Reference counting and final release took"
-    " 12.1% and 17.3%. The next runtime work is to reduce materialized cells"
-    " and child releases. The syntax team should measure the token and layout"
-    " representations against those same counters.",
+    " 12.1% and 17.3% in that earlier profile.",
     "The native syntax worker matched Rust on 118 files in both orders."
     " Each session returned 75,904,010 bytes of raw tokens, trivia, layout"
     " and canonical syntax. Peak resident sizes were 415 and 424 MiB."

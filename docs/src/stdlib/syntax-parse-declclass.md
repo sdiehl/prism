@@ -56,7 +56,7 @@ Parse a class declaration, including marker classes without a body and layout bo
 
 ### `parse_instance_item`
 
-```prism,sig,h-79ea79eec483c88b17d029d95bbe8a2e658ccfa5efd50253e0355a2f6adc4b9e
+```prism,sig,h-ef8986fa97834015dfda60731a49343c6865a797fdf273f8c8886d31ab40814e
 parse_instance_item : (Syntax.Cursor.Cursor, Int, Option(String)) -> Syntax.Parse.Support.Parsed(Syntax.Ast.Item)
 ```
 

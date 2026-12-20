@@ -19,7 +19,7 @@ use crate::eval::kont::{decode_kont, encode_kont};
 use crate::eval::{
     globals, resume_kont, resume_kont_observed, run, run_io_limited,
     run_observed_lowered_with_args, run_observed_with_args, run_ruler, run_suspending_at_cut,
-    run_suspending_in, run_suspending_ruled, run_traced, run_traced_with_args, Checkpoint,
+    run_suspending_in, run_suspending_ruled, run_traced, run_traced_with_args, Budget, Checkpoint,
     CutPredicate, Run, StepMark, Tape,
 };
 use crate::lineage::provenance::{cap_op_label, cap_op_labels, CapEvent, ObservationTrace};
@@ -207,7 +207,7 @@ pub fn interpret_io_on_with_args_deferred_holes(
 #[derive(Clone, Copy, Debug)]
 pub enum IoPolicy {
     Checked(Option<usize>),
-    Test { entry: Sym, steps: usize },
+    Test { entry: Sym, budget: Budget },
     DeferHoles,
 }
 
@@ -227,11 +227,17 @@ pub fn interpret_io_on_with_args_policy(
         _ => cfg.execution_entry(),
     };
     let (core, budget) = match policy {
-        IoPolicy::Test { steps, .. } => (
+        IoPolicy::Test { budget, .. } => (
             prepared_core(src, roots, &cfg.clone().with_test_entry(entry))?,
-            Some(steps),
+            Some(budget),
         ),
-        IoPolicy::Checked(budget) => (prepared_core(src, roots, cfg)?, budget),
+        IoPolicy::Checked(steps) => (
+            prepared_core(src, roots, cfg)?,
+            steps.map(|steps| Budget {
+                steps,
+                frames: None,
+            }),
+        ),
         IoPolicy::DeferHoles => (prepared_core_deferred_holes(src, roots, cfg)?, None),
     };
     let identity = identity_of(src, roots, cfg);

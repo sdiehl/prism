@@ -13,6 +13,7 @@ import Syntax.Source (..)
 import Syntax.Diagnostic (..)
 import Syntax.Codec (..)
 import Syntax.Lex (..)
+import Syntax.Layout (layout)
 
 -- The compiler classifies a fault as incomplete (an interactive reader should
 -- keep reading) exactly when a string literal or interpolation hole ran off the
@@ -49,7 +50,14 @@ fn check_one(d : Diagnostic, text : String) : String =
     DPLex =>
       match lex_raw(text) of
         Ok(_) => "mismatch: prism lexer accepted a source the compiler refused"
-        Err(le) => agree(le, d, text)
+        Err(le) =>
+          match layout(text) of
+            Ok(_) => "mismatch: layout accepted a lexical fault"
+            Err(other) =>
+              if le == other then
+                agree(le, d, text)
+              else
+                "mismatch: layout changed the lexical fault"
 
 fn report(doc : DiagnosticsDoc) : String =
   match doc.diagnostics of

@@ -1230,6 +1230,26 @@ fn hm_adjust(f, hm : HashMap(v), k : String) : HashMap(v) =
     None => hm
     Some(x) => hm_insert(hm, k, f(x))
 
+-- | Look up a string key. Like `map_lookup` and `intmap_lookup`, takes the map last.
+fn hashmap_lookup(k : String, hm : HashMap(v)) : Option(v) = hm_lookup(hm, k)
+
+-- | Insert or replace a binding, taking the map last as in `map_insert`.
+fn hashmap_insert(k : String, x : v, hm : HashMap(v)) : HashMap(v) =
+  hm_insert(hm, k, x)
+
+-- | Test membership, taking the map last.
+fn hashmap_member(k : String, hm : HashMap(v)) : Bool = hm_member(hm, k)
+
+-- | Remove a binding, taking the map last.
+fn hashmap_delete(k : String, hm : HashMap(v)) : HashMap(v) = hm_delete(hm, k)
+
+-- | Return the value at `k` or the default `d`, taking the map last.
+fn hashmap_get_or(d, k : String, hm : HashMap(v)) : v = hm_get_or(d, hm, k)
+
+-- | Update an existing binding, taking the map last.
+fn hashmap_adjust(f, k : String, hm : HashMap(v)) : HashMap(v) =
+  hm_adjust(f, hm, k)
+
 -- | Helper for `array_foldl`.
 fn array_foldl_go(f, acc, arr, i) =
   if i >= array_len(arr) then
@@ -1389,6 +1409,11 @@ class Hash(a)
 class Plate(a)
   children : (a) -> List(a)
   rebuild : (a, List(a)) -> a ! {Fail | e}
+
+-- | Apply a visitor to each immediate child of the same type, in field
+-- order. The visitor chooses whether to descend further. A leaf is unchanged.
+class Traverse(a)
+  traverse_children : (a, (a) -> a ! {| e}) -> a ! {| e}
 
 -- | Exponentiation, the class `a ^ b` desugars to. `Int` and `Float` instances
 -- cover homogeneous powers; a mixed `Int ^ Float` is a type error.

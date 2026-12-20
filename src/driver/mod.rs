@@ -1,12 +1,15 @@
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::convert::Infallible;
+use std::fmt::Write;
 use std::path::Path;
 use std::sync::OnceLock;
 
 use crate::core::fbip::{borrow_sigs, check_borrow_sigs, infer_borrow_sigs, Fips, Sigs};
 use crate::core::opt::PassStage;
 use crate::core::traverse::Visit;
-use crate::core::typed::effect_lower::{FinishedLowering, TypedLoweringTransitionError};
+use crate::core::typed::effect_lower::{
+    operation_ids, FinishedLowering, TypedLoweringTransitionError,
+};
 use crate::core::typed::{
     explain_effect_tiers, explain_suspension, insert_rc as insert_typed_rc, prepare_effects,
     reuse as reuse_typed, source_ownership, EffectPlan, TypedLowering,
@@ -18,6 +21,7 @@ use crate::core::{
     TypedElaborated, TypedReuseLowered, VerifyEnv,
 };
 use crate::error::{render_warning, Error, SourceMap, TypeError};
+use crate::flags::CheckedPass;
 use crate::names::ENTRY_POINT;
 use crate::parse::{parse, ParseResult};
 use crate::resolve::{default_roots, imported_paths, lint_bindings, resolve, Root};
@@ -28,6 +32,7 @@ use crate::sym::Sym;
 use crate::syntax::ast::{Core as CorePhase, Fip, Program};
 use crate::syntax::desugar::desugar_seeded;
 use crate::syntax::reflect::parse_unit;
+pub use crate::tc::builtin_sigs;
 use crate::tc::{check_seeded, Warning};
 use crate::types::{show_effects, show_type_with_effects, Checked, CtorInfo, TypecheckSeed};
 
@@ -57,6 +62,7 @@ mod native;
 mod prepared;
 mod prune;
 mod query;
+mod refusals;
 mod report;
 mod scheduler;
 mod semantic_patch;
@@ -87,7 +93,9 @@ pub use diff::{
     diff_on, source_diff_on, DiffChangedDef, DiffNamedDef, SourceDiff, SOURCE_DIFF_FORMAT,
 };
 pub use diff::{diff_on_roots, render_source_diff, source_diff_on_roots};
-pub use dump::{dump, dump_at, dump_on, node_evidence, DumpPhase, UnknownPhase};
+pub use dump::{
+    dump, dump_at, dump_on, module_inputs, node_evidence, DumpPhase, ModuleInputs, UnknownPhase,
+};
 pub use execution::{
     debug_on, durable_run_on, interpret, interpret_at, interpret_deferred_holes, interpret_io_at,
     interpret_io_on, interpret_io_on_with_args, interpret_io_on_with_args_deferred_holes,
@@ -703,6 +711,7 @@ fn lower_opt(
                         cfg,
                         fuel,
                     )
+                    .map(|(core, _)| core)
                 })
                 .map_err(lowering_transition_error)
         },
@@ -715,17 +724,40 @@ fn finish_lowered(
     sigs: &Sigs,
     cfg: &Config,
 ) -> Result<FinishedLowering, Error> {
+    let (finished, refusals) = finish_counted(lowered, sigs, cfg)?;
+    if refusals.any() && !cfg.flags().quiet {
+        eprintln!("optimizer refusals: {refusals:?}");
+    }
+    Ok(finished)
+}
+
+fn finish_counted(
+    lowered: TypedLowering,
+    sigs: &Sigs,
+    cfg: &Config,
+) -> Result<(FinishedLowering, refusals::Refusals), Error> {
+    let mut refusals = refusals::Refusals {
+        state: usize::from(lowered.refusal().is_some()),
+        ..Default::default()
+    };
     timing::timed_res(
         cfg.timing(),
         timing::Phase::Rc,
         "",
         || {
-            let finished = lowered
-                .try_finish_core(|core, env| finish_lowered_typed(core, env, sigs))
+            let mut finished = lowered
+                .try_finish_core(|core, env| refusals.finish(core, env, sigs, cfg))
                 .map_err(lowering_transition_error)?;
             balanced(finished.core(), sigs)
                 .map_err(|error| Error::CodegenBackend(format!("ICE: rc imbalance: {error}")))?;
-            Ok(finished)
+            if refusals.ownership == 0 && refusals.reuse == 0 {
+                refusals.ref_update = finished
+                    .certify_ref_updates(cfg.flags().proposal(CheckedPass::RefUpdate))
+                    .map_err(|name| {
+                        Error::InternalInvariant(format!("invalid reference update in {name}"))
+                    })?;
+            }
+            Ok((finished, refusals))
         },
         |_| timing::RowExtras::default(),
     )
@@ -770,8 +802,14 @@ fn lowered_front(
     roots: &[Root],
     cfg: &Config,
 ) -> Result<(Checked, Sigs, TypedLowering), Error> {
-    let (program, checked, core, typed, verify_env) =
-        run_front(src, roots, cfg, FrontRequest::Full)?.into_typed_pre();
+    lower_prepared_front(run_front(src, roots, cfg, FrontRequest::Full)?, cfg)
+}
+
+fn lower_prepared_front(
+    front: Front,
+    cfg: &Config,
+) -> Result<(Checked, Sigs, TypedLowering), Error> {
+    let (program, checked, core, typed, verify_env) = front.into_typed_pre();
     let sigs = rc_borrow_sigs(&program, &checked, &core, cfg)?;
     let lowered = lower_opt(
         typed,
@@ -888,8 +926,13 @@ pub(crate) fn typed_effect_plan(src: &str, roots: &[Root], cfg: &Config) -> Resu
         let plan = EffectPlan::analyze(functions);
         let mut text = plan.render_verified(lowering);
         explain_suspension(functions, &plan, &mut text);
-        text
-    })
+        let mut operations = operation_ids(functions)?.iter().collect::<Vec<_>>();
+        operations.sort_unstable_by_key(|&(_, id)| id);
+        for (name, id) in operations {
+            writeln!(text, "op {id} {name}").expect("writing to a string");
+        }
+        Ok(text)
+    })?
 }
 
 /// The same facts in prose for each reachable definition.

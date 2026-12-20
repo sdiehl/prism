@@ -1,0 +1,3 @@
+import Bootstrap (signature_probe)
+
+fn main() = println(signature_probe(arg(0)))

@@ -170,6 +170,18 @@ impl Specializer {
         }
     }
 
+    // A program specialized once already holds clones under the names a
+    // fresh count would produce. Skip those.
+    fn clone_name(&mut self, callee: Sym) -> Sym {
+        loop {
+            self.counter += 1;
+            let name = Sym::from(&names::specialized_clone(callee.as_str(), self.counter));
+            if !self.bodies.contains_key(&name) {
+                return name;
+            }
+        }
+    }
+
     async fn request(
         &mut self,
         stk: &mut Stk,
@@ -197,8 +209,7 @@ impl Specializer {
             }
         };
 
-        self.counter += 1;
-        let clone = Sym::from(&names::specialized_clone(callee.as_str(), self.counter));
+        let clone = self.clone_name(callee);
         let entry = MemoEntry {
             clone,
             plan: plan.clone(),

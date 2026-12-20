@@ -80,7 +80,7 @@ Render a codec error as one line.
 
 ### `decode_tokens`
 
-```prism,sig,h-78a881b0da3b64c147ec329df8d30e1a9eb974d4d12c703d70a902b43cc37add
+```prism,sig,h-a7186824ebe32b6673e199ad0e8a8d210954bb1d15c0cb14066f74ce7b7d6609
 decode_tokens : (String) -> Result(Syntax.Codec.TokensDoc, Syntax.Codec.CodecError)
 ```
 
@@ -160,7 +160,7 @@ Run a decoding computation, turning a `fail_decode` into `Err` and a completed d
 
 ### `decode_resolved`
 
-```prism,sig,h-253ea6c2705128e0744d72bc3b60d07798cfec589b07713cb0ee824a2307ba9b
+```prism,sig,h-0f72bb6f3c2ed63e2b2cc118420ca830338ba7c9faf769b7f86918c2f40e0a9d
 decode_resolved : (String) -> Result(Syntax.Resolved.ResolvedDoc, Syntax.Codec.CodecError)
 ```
 

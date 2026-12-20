@@ -958,7 +958,7 @@ _lam4180332117194187166:                          ; preds = %entry
   br label %_merge
 
 _lam6217696733472061813:                          ; preds = %entry
-  %_ac6217696733472061813 = call ptr @prism_alloc(i64 1)
+  %_ac6217696733472061813 = call ptr @prism_alloc_closure(i64 1)
   %_atp6217696733472061813 = getelementptr inbounds i8, ptr %_ac6217696733472061813, i64 8
   store i64 4526294491531849704, ptr %_atp6217696733472061813, align 8
   %_afp6217696733472061813_0 = getelementptr inbounds i8, ptr %_ac6217696733472061813, i64 24
@@ -971,7 +971,7 @@ _lam7170891667029511803:                          ; preds = %entry
   br label %_merge
 
 _lam7743101094664659736:                          ; preds = %entry
-  %_ac7743101094664659736 = call ptr @prism_alloc(i64 1)
+  %_ac7743101094664659736 = call ptr @prism_alloc_closure(i64 1)
   %_atp7743101094664659736 = getelementptr inbounds i8, ptr %_ac7743101094664659736, i64 8
   store i64 1616227615631620365, ptr %_atp7743101094664659736, align 8
   %_afp7743101094664659736_0 = getelementptr inbounds i8, ptr %_ac7743101094664659736, i64 24
@@ -1057,11 +1057,11 @@ entry:
   store i64 15, ptr %t15, align 8
   %t16 = ptrtoint ptr %t11 to i64
   call void @prism_rc_inc.word(i64 %t16)
-  %t19 = call ptr @prism_alloc(i64 0)
+  %t19 = call ptr @prism_alloc_closure(i64 0)
   %t20 = getelementptr inbounds i8, ptr %t19, i64 8
   store i64 4180332117194187166, ptr %t20, align 8
   %t22 = ptrtoint ptr %t19 to i64
-  %t24 = call ptr @prism_alloc(i64 0)
+  %t24 = call ptr @prism_alloc_closure(i64 0)
   %t25 = getelementptr inbounds i8, ptr %t24, i64 8
   store i64 6217696733472061813, ptr %t25, align 8
   %t27 = ptrtoint ptr %t24 to i64
@@ -1071,11 +1071,11 @@ entry:
   call void @prism_print_int(i64 %t29)
   call void @prism_rc_dec.word(i64 %t29)
   call void @prism_print_nl()
-  %t36 = call ptr @prism_alloc(i64 0)
+  %t36 = call ptr @prism_alloc_closure(i64 0)
   %t37 = getelementptr inbounds i8, ptr %t36, i64 8
   store i64 7170891667029511803, ptr %t37, align 8
   %t39 = ptrtoint ptr %t36 to i64
-  %t41 = call ptr @prism_alloc(i64 0)
+  %t41 = call ptr @prism_alloc_closure(i64 0)
   %t42 = getelementptr inbounds i8, ptr %t41, i64 8
   store i64 7743101094664659736, ptr %t42, align 8
   %t44 = ptrtoint ptr %t41 to i64
@@ -1087,6 +1087,9 @@ entry:
   call void @prism_print_nl()
   ret i64 0
 }
+
+; Function Attrs: nounwind
+declare ptr @prism_alloc_closure(i64) #0
 
 ; Function Attrs: nounwind
 declare void @prism_print_int(i64) #0

@@ -28,6 +28,7 @@ class cc1aa1b48361a650  Data.Monoid.Semigroup
 class e42d9c4b7095c26b  Data.Checked@Checked
 class e861e7442ca67a67  Data.Lattice.Semilattice
 class f01ae68a35bcdd2a  Pow
+class f7dde8b307d585aa  Traverse
 class fc8b7f82e758186e  Wire.Stable
 inst  0009065ea7a33a5d  fromJsonString
 inst  00b4fc9a5561c2d0  showData.Scope.ScopeError
@@ -68,6 +69,7 @@ inst  1e2136aedb09fff2  flatI64
 inst  1fafaa30e093d018  showProc.StageFailure
 inst  2313595426d0d3ae  ordU64
 inst  250ad4e22e091083  semigroupAny
+inst  25581e8753408b77  eqSyntax.Ast.CField
 inst  26830b2b5a60cd8d  showProc.ExitStatus
 inst  27434c51cfdeb201  fromJsonInt
 inst  276c486c7867c8eb  eqCli.Tokens
@@ -99,6 +101,7 @@ inst  3a75cb766dd93ed0  showData.Validation.Validation
 inst  3c4a64f86714f291  numU64
 inst  3cce3edaf0be461a  showSyntax.Token.TokenKind
 inst  3df19ff1bde256ed  eqSyntax.Diagnostic.DiagPhase
+inst  3e28356a47b2d066  eqSyntax.Ast.EffLabel
 inst  3f52388c5667bea6  semigroupStr
 inst  3f84426512e21179  eqSyntax.TcInput.TcConstraint
 inst  3ffb9a8b30a9fd9e  showUnit
@@ -179,6 +182,7 @@ inst  6c691e411010c0cc  eqProc.StdStream
 inst  6d5e31da94f4778b  eqCli.CliError
 inst  6fca85e1a30c79a6  monoidPath
 inst  6fcbf2461615a5f1  eqBinder
+inst  70c60d807f53ffc5  eqSyntax.Ast.Row
 inst  72e91ca1e2f7ef94  showPath.PathError
 inst  73385fccffce175c  hashI64
 inst  73dbcb4eb02f74d9  ordInt
@@ -190,6 +194,7 @@ inst  771a3525c4de1f5b  latUnit
 inst  778974430a2f68f4  powInt
 inst  796e55a895811093  showWire.Policy
 inst  7a486d1ae36b621b  ordBool
+inst  7b165ca7a89ce3cc  eqSyntax.Ast.Ty
 inst  7da1ea6c3b1625ab  eqQuickcheck.Config
 inst  7dfa206b0a5496aa  serializeIncr@Snap
 inst  7e00a37cdc210523  showSyntax.Source.Span
@@ -352,6 +357,7 @@ shape 01877d6a9301f9ac  Data.Pretty@SDoc
 shape 01f7e293ff78ef0c  Syntax.Rename.RenameError
 shape 0438e033d3447b22  Syntax.Parse.GeneratedType@GeneratedUsageParts
 shape 048a20401300e0b7  Data.Optic.Lens
+shape 0548ee81e631f5ed  Control.Solve@Slots
 shape 06c9f32b5c18876f  Syntax.Ast.CatchArm
 shape 083a4a02e61c5ae1  Syntax.Parse.DeclStable@PatternClause
 shape 0a25803bb32e1cf5  Data.IntSet.IntSet
@@ -486,6 +492,7 @@ shape 75813e248aa381fb  Syntax.Rename.RenameRefusal
 shape 75d6605fee843dd4  Proc.PipelineResult
 shape 760791b9c74d91c3  Net.Net
 shape 779ed35b9dc8f081  Var@j@19
+shape 77ef8483cd7563ef  Var@size@64
 shape 7bcb863ee188ecb5  Syntax.Parse.DeclClass.DeclClaims
 shape 7db470a4f0f7b24a  Map
 shape 7e6a1ea832afe769  Syntax.Diagnostic.Diagnostic
@@ -515,7 +522,6 @@ shape 8c768fcc5d8737e5  Path.PathError
 shape 8d09783bbfedea47  Shell.ShellError
 shape 8d6af495d835dfa6  Var@ok@59
 shape 8e469503fd74c3ee  Incr.IncrRaw
-shape 8efe804d8702c979  Syntax.Layout@HeadR
 shape 8fb9e4e01c9ca15b  Continue
 shape 9046b0a2f691b65a  Syntax.TcInput.TcFunction
 shape 90d3887042330586  Cli.Outcome
@@ -529,6 +535,7 @@ shape 983b858995a43f68  Syntax.TcInput.TcParam
 shape 984bea95a568c8c3  Syntax.Codec.SurfaceDoc
 shape 985d3d2b7351c11f  Syntax.Lex@LxStep
 shape 9a295bb08f8db461  Syntax.Ast.PatField
+shape 9aa6c61358f94d3f  Var@slots@63
 shape 9b0c3c94beb59c44  Var@seen@31
 shape 9cba36a20b428a3a  Syntax.TcInput.TcClass
 shape 9e9d1fa84d0aa229  Proc.StdStream
@@ -569,6 +576,7 @@ shape b5b1849d5839da04  Quickcheck.Outcome
 shape b726933aed1c751d  Proc.Outcome
 shape b919d0ad7d545b6c  Proc.StageFailure
 shape b93c585b3ea2a617  Var@next@62
+shape baf87d652d6d369c  Control.Solve@Slot
 shape bafa06fe00875352  Cli.Command
 shape bbbf28de7083eb11  Proc.Pipeline
 shape bbcab38c15670c7b  Var@log@17

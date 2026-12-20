@@ -9,6 +9,7 @@ use crate::types::Type;
 use prism_common::sym::Sym;
 use prism_syntax::kw;
 use prism_syntax::names::reuse_token;
+use std::collections::BTreeSet;
 
 use super::ownership::{HandlerFrame, SourceOwned, SourceReused};
 use super::traverse::{pattern_binders, rebuild_bind};
@@ -22,19 +23,31 @@ use super::{
 /// any type witnesses.
 #[must_use]
 pub fn reuse(core: TypedCore<Owned>) -> UncheckedTypedCore<ReuseLowered> {
-    reuse_functions(core)
+    reuse_except(core, &BTreeSet::new())
+}
+
+/// Keep ordinary drops and allocations for refused functions.
+#[must_use]
+pub fn reuse_except(
+    core: TypedCore<Owned>,
+    skip: &BTreeSet<Sym>,
+) -> UncheckedTypedCore<ReuseLowered> {
+    reuse_functions(core, skip)
 }
 
 pub(super) fn reuse_source(core: TypedCore<SourceOwned>) -> UncheckedTypedCore<SourceReused> {
-    reuse_functions(core)
+    reuse_functions(core, &BTreeSet::new())
 }
 
-fn reuse_functions<P, Q>(core: TypedCore<P>) -> UncheckedTypedCore<Q> {
+fn reuse_functions<P, Q>(core: TypedCore<P>, skip: &BTreeSet<Sym>) -> UncheckedTypedCore<Q> {
     UncheckedTypedCore::new(
         core.into_unchecked()
             .into_functions()
             .into_iter()
             .map(|function| {
+                if skip.contains(&function.name) {
+                    return function;
+                }
                 TypedCoreFn::new(
                     function.name,
                     function.params,

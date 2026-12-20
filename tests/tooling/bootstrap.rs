@@ -1,39 +1,25 @@
+use std::collections::BTreeMap;
+use std::fmt::Write as _;
 use std::fs;
 use std::path::Path;
 
+use prism::driver::prepared_oracle_core;
+use prism::eval::run_io_with_args;
+use prism::{default_roots, with_prelude, Config, DumpPhase, OptLevel};
 use serde_json::Value;
 
-use crate::support::{assert_success, prism};
+use crate::support::{assert_success, prism, TempDir};
 
-/// The pure first-order fixture and its pinned fail-closed boundary: a list,
-/// and three rank-n paths stay uncovered.
+/// Includes nested quantifiers in a parameter, ascription and constructor.
 const PURE_FIXTURE: &str = "tests/fixtures/bootstrap/t1.pr";
-const PURE_SUPPORTED: u64 = 82;
+const PURE_SUPPORTED: u64 = PURE_TOTAL;
 const PURE_TOTAL: u64 = 94;
-const PURE_UNCOVERED: &[(&str, &str)] = &[
-    ("later", "list"),
-    ("nested", "nested-forall"),
-    ("annotated_nested", "nested-forall"),
-    ("rankn_field", "nested-forall"),
-];
 
 /// The effect-row fixture and its pinned coverage: operation schemes or label
 /// arguments the shadow cannot represent remain explicit, named refusals.
 const ROW_FIXTURE: &str = "tests/fixtures/bootstrap/t2.pr";
-const ROW_SUPPORTED: u64 = 133;
+const ROW_SUPPORTED: u64 = 162;
 const ROW_TOTAL: u64 = 163;
-const ROW_UNCOVERED: &[(&str, &str)] = &[
-    ("nested_open", "effect-row-open"),
-    ("annotated_open", "effect-row-open"),
-    ("make_runner", "row-kinded-data-argument"),
-    ("strays", "external-operation"),
-    ("run_pure", "external-operation"),
-    ("make_task", "row-kinded-data-argument"),
-    ("task_id", "row-kinded-data-argument"),
-    ("launch_tick", "external-operation"),
-    ("unboxed_label", "unboxed-type"),
-    ("usage_label", "usage-qualified-type"),
-];
 
 const BARE_ROW_LABEL_FIXTURE: &str = "tests/fixtures/bootstrap/t2_bare_row_label.pr";
 
@@ -45,7 +31,6 @@ const BARE_ROW_LABEL_FIXTURE: &str = "tests/fixtures/bootstrap/t2_bare_row_label
 const HANDLER_FIXTURE: &str = "tests/fixtures/bootstrap/t3.pr";
 const HANDLER_SUPPORTED: u64 = 299;
 const HANDLER_TOTAL: u64 = 299;
-const HANDLER_UNCOVERED: &[(&str, &str)] = &[];
 
 /// A byte copy of the pure fixture, in a directory that also defines the two
 /// modules the shadow itself imports.
@@ -60,13 +45,13 @@ const MAP: &str = "lib/std/Data/Map.pr";
 #[test]
 fn bootstrap_covers_list_and_map() {
     let list = check(LIST);
-    assert_parity(&list, 468, 468, &[]);
+    assert_parity(&list, 468, 468);
     assert_eq!(
         scheme(&list, "map"),
         "forall $0 $1 $2. (($0) -> $1 ! {$2}, List($0)) -> List($1) ! {$2}"
     );
     let map = check(MAP);
-    assert_parity(&map, 424, 424, &[]);
+    assert_parity(&map, 424, 424);
     assert_eq!(
         scheme(&map, "map_insert"),
         "forall $0 $1 $2. ($0, $1, Map($0, $1, $2)) -> Map($0, $1, $2)"
@@ -75,6 +60,78 @@ fn bootstrap_covers_list_and_map() {
         scheme(&map, "map_empty"),
         "forall $0 $1 $2. Map($0, $1, $2)"
     );
+}
+
+// A Rust rejection has no checked tree. Give Prism only the surface document
+// and require the refusal to identify the declaration that violated its signature.
+#[test]
+fn signature_rejections() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let roots = default_roots(&root.join("packages/tc/src"));
+    let probe = with_prelude(include_str!("../fixtures/bootstrap/row_probe.pr"));
+    let core =
+        prepared_oracle_core(&probe, &roots, &Config::default().with_opt(OptLevel::O0)).unwrap();
+    for (file, expected) in [
+        ("bootstrap/monomorphic", "type mismatch in bad"),
+        ("bootstrap/escape", "escaping type in bad"),
+        ("bootstrap/unconstrained", "type mismatch in bad"),
+        ("signature_rows/narrow", "row mismatch in narrow"),
+        ("signature_rows/distinct", "row mismatch in both"),
+        ("signature_rows/forward_bad", "row mismatch in wrong"),
+        ("signature_rows/mask_bad", "row mismatch in forward"),
+        ("signature_rows/holes", "accepted"),
+    ] {
+        let path = root.join(format!("tests/fixtures/programs/{file}.pr"));
+        let source = with_prelude(&fs::read_to_string(path).unwrap());
+        let rust = prism::check(&source);
+        assert_eq!(rust.is_ok(), expected == "accepted", "{file}");
+        if let Err(error) = rust {
+            let message = error.to_string();
+            if expected.starts_with("row mismatch") {
+                assert!(
+                    message.contains("row") || message.contains("not declared in annotation"),
+                    "{file}: {error}"
+                );
+            } else {
+                assert!(message.contains("type mismatch"), "{file}: {error}");
+            }
+        }
+        let surface = prism::dump(DumpPhase::SurfaceSyntax, &source).unwrap();
+        let mut output = Vec::new();
+        run_io_with_args(&core, &mut output, &mut &b""[..], vec![surface], None).unwrap();
+        assert_eq!(
+            String::from_utf8(output).unwrap().trim(),
+            expected,
+            "{file}"
+        );
+    }
+}
+
+#[test]
+fn library_targets_include_private_helpers_and_qualified_types() {
+    let output = prism()
+        .current_dir(env!("CARGO_MANIFEST_DIR"))
+        .env_remove("PRISM_TOOL_PACKAGES_ROOT")
+        .args([
+            "bootstrap",
+            "check",
+            "--json",
+            "--library-root",
+            "lib/std",
+            "lib/std/Arena.pr",
+            "lib/std/Json.pr",
+        ])
+        .output()
+        .expect("run library comparison");
+    assert_success(&output);
+    let reports: [Value; 2] = serde_json::from_slice(&output.stdout).expect("library reports");
+    for (report, minimum) in reports.iter().zip([1, 52]) {
+        let total = report["coverage"]["total_nodes"].as_u64().unwrap();
+        assert_parity(report, total, total);
+        assert!(report["facts"].as_array().unwrap().len() >= minimum);
+    }
+    assert!(scheme(&reports[0], "with_arena").contains("Arena.Alloc"));
+    assert!(scheme(&reports[1], "encode_member").contains("Json.Json"));
 }
 
 fn check(fixture: &str) -> Value {
@@ -96,19 +153,107 @@ fn check(fixture: &str) -> Value {
 // Minimum declaration, node, reference and evidence counts. These inputs
 // must also remain fully covered when the library gains new declarations.
 const CLASSES: &str = "tests/fixtures/bootstrap/classes.pr";
-const COVERAGE: &[(&str, usize, u64, usize, usize)] = &[
-    (CLASSES, 10, 56, 33, 10),
-    (LIST, 38, 468, 291, 0),
-    (MAP, 24, 424, 269, 11),
-    ("lib/std/Data/Set.pr", 10, 66, 42, 9),
-    ("lib/std/Data/Lattice.pr", 10, 120, 75, 21),
-    ("lib/std/Data/Contravariant.pr", 5, 24, 15, 1),
-    ("lib/std/Data/Bifunctor.pr", 3, 24, 15, 2),
-    ("lib/std/Data/Monad.pr", 5, 66, 41, 11),
-];
+fn coverage() -> Vec<(&'static str, usize, u64, usize, usize)> {
+    include_str!("../fixtures/bootstrap/coverage.tsv")
+        .lines()
+        .map(|line| {
+            let fields: Vec<_> = line.split('\t').collect();
+            let [source, decls, nodes, uses, dictionaries] = fields.as_slice() else {
+                panic!("invalid coverage row {line}");
+            };
+            (
+                *source,
+                decls.parse().unwrap(),
+                nodes.parse().unwrap(),
+                uses.parse().unwrap(),
+                dictionaries.parse().unwrap(),
+            )
+        })
+        .collect()
+}
+
+const DECLINES: &str = include_str!("../fixtures/bootstrap/declines.tsv");
+
+/// Compare the complete batch so a removed module, stale exemption, duplicate
+/// or change of refusal category also fails. Ignore source order and offsets.
+fn declines(batch: &[Value]) -> String {
+    let mut rows = Vec::new();
+    for report in batch {
+        let source = report[SOURCE_FIELD].as_str().unwrap();
+        for row in report["unsupported"].as_array().unwrap() {
+            let name = row["function"].as_str().unwrap();
+            let kind = row["kind"].as_str().unwrap();
+            rows.push((source, name, kind));
+        }
+    }
+    rows.sort_unstable();
+    let mut text = String::new();
+    for (source, name, kind) in rows {
+        writeln!(text, "{source}\t{name}\t{kind}").unwrap();
+    }
+    text
+}
+
+// Compare syntax-directed rule applications in tree order. Rust also emits
+// checking wrappers around those same nodes, which Prism does not materialize.
+fn assert_rules(report: &Value) {
+    let source = report["source"].as_str().unwrap();
+    let dir = TempDir::new("bootstrap", "rules");
+    let trace = dir.path().join("rules.jsonl");
+    let output = prism()
+        .current_dir(env!("CARGO_MANIFEST_DIR"))
+        .env("PRISM_DUMP_TC_TRACE", &trace)
+        .args(["dump", "resolved-syntax", source])
+        .output()
+        .unwrap();
+    assert_success(&output);
+    let tree: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let mut rules = BTreeMap::new();
+    for line in fs::read_to_string(trace).unwrap().lines() {
+        let entry: Value = serde_json::from_str(line).unwrap();
+        let rule = entry["rule"].as_str().unwrap();
+        if !matches!(rule, "Sub" | "Forall" | "RowForall") {
+            rules.insert(entry["node"].as_u64().unwrap(), rule.to_owned());
+        }
+    }
+    for fact in report["facts"].as_array().unwrap() {
+        let name = fact["name"].as_str().unwrap();
+        let decl = tree["functions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|d| d["name"] == name)
+            .unwrap();
+        let mut pending = vec![&decl["body"]];
+        let mut actual = fact["rules"].as_array().unwrap().iter();
+        while let Some(node) = pending.pop() {
+            let id = node["id"].as_u64().unwrap();
+            let rule = rules
+                .get(&id)
+                .unwrap_or_else(|| panic!("{source} {name} missing rule at {id}"));
+            assert_eq!(
+                actual.next().and_then(Value::as_str),
+                Some(rule.as_str()),
+                "{source} {name} at {id}"
+            );
+            if let Some(children) = node["children"].as_array() {
+                // The numeric rule checks the signed literal in one step.
+                if rule == "Neg"
+                    && matches!(children.as_slice(), [n] if n["kind"] == "int" || n["kind"] == "float")
+                {
+                    continue;
+                }
+                pending.extend(children.iter().rev());
+            }
+        }
+        assert_eq!(actual.next(), None, "{source} {name} extra rule");
+    }
+}
 
 #[test]
 fn native_checker_reproduces_interpreted_batch() {
+    let coverage = coverage();
+    assert_eq!(coverage[0].0, CLASSES);
     let reports = |native: bool| {
         let mut cmd = prism();
         cmd.current_dir(env!("CARGO_MANIFEST_DIR"))
@@ -118,22 +263,43 @@ fn native_checker_reproduces_interpreted_batch() {
             cmd.arg("--native");
         }
         let output = cmd
-            .args(COVERAGE.iter().map(|row| row.0))
-            .args([HOSTILE_FIXTURE, ROW_FIXTURE, HANDLER_FIXTURE])
+            .args(coverage.iter().map(|row| row.0))
+            .args([PURE_FIXTURE, ROW_FIXTURE, HANDLER_FIXTURE, HOSTILE_FIXTURE])
             .output()
             .expect("run bootstrap batch");
         assert_success(&output);
         output.stdout
     };
     let native = reports(true);
-    assert_eq!(native, reports(false));
-    let batch: Vec<Value> = serde_json::from_slice(&native).expect("batch JSON");
-    for (i, &(source, decls, nodes, uses, dictionaries)) in COVERAGE.iter().enumerate() {
+    let interpreted = reports(false);
+    if native != interpreted {
+        let at = native
+            .iter()
+            .zip(&interpreted)
+            .take_while(|(a, b)| a == b)
+            .count();
+        panic!("native and interpreted reports differ at byte {at}");
+    }
+    let mut batch: Vec<Value> = serde_json::from_slice(&native).expect("batch JSON");
+    // Both modes must also isolate the checker from hostile project modules.
+    let mut hostile = batch.pop().expect("hostile copy");
+    assert_eq!(hostile[SOURCE_FIELD], HOSTILE_FIXTURE);
+    hostile[SOURCE_FIELD] = Value::from(PURE_FIXTURE);
+    assert_eq!(hostile, batch[coverage.len()]);
+    for report in &batch {
+        assert_rules(report);
+    }
+    assert_eq!(
+        declines(&batch),
+        DECLINES,
+        "unexpected or stale shadow declines"
+    );
+    for (i, &(source, decls, nodes, uses, dictionaries)) in coverage.iter().enumerate() {
         let report = &batch[i];
         assert_eq!(report["source"], source);
         let total = report["coverage"]["total_nodes"].as_u64().unwrap();
         assert!(total >= nodes, "{source} lost resolved nodes");
-        assert_parity(report, total, total, &[]);
+        assert_parity(report, total, total);
         let facts = report["facts"].as_array().unwrap();
         assert!(facts.len() >= decls, "{source} lost declarations");
         let refs: Vec<_> = facts
@@ -180,7 +346,7 @@ fn native_checker_reproduces_interpreted_batch() {
 
 /// The report's shape, its parity verdict, and the contract it speaks, checked
 /// the same way for every fixture.
-fn assert_parity(report: &Value, supported: u64, total: u64, uncovered: &[(&str, &str)]) {
+fn assert_parity(report: &Value, supported: u64, total: u64) {
     assert_eq!(report["schema"], "prism-bootstrap-check-v2");
     assert_eq!(
         report["scheme_contract"],
@@ -195,16 +361,11 @@ fn assert_parity(report: &Value, supported: u64, total: u64, uncovered: &[(&str,
         Some(supported)
     );
     assert_eq!(report["coverage"]["total_nodes"].as_u64(), Some(total));
-    if uncovered.is_empty() {
+    let rows = report["unsupported"].as_array().expect("unsupported");
+    if rows.is_empty() {
         assert_eq!(supported, total);
     } else {
         assert!(supported < total);
-    }
-    let rows = report["unsupported"].as_array().expect("unsupported");
-    assert_eq!(rows.len(), uncovered.len());
-    for (row, (function, kind)) in rows.iter().zip(uncovered) {
-        assert_eq!(row["function"], *function);
-        assert_eq!(row["kind"], *kind);
     }
     let facts = report["facts"].as_array().expect("facts");
     assert!(facts
@@ -218,7 +379,7 @@ fn assert_parity(report: &Value, supported: u64, total: u64, uncovered: &[(&str,
 #[test]
 fn bootstrap_check_reports_parity_and_coverage() {
     let report = check(PURE_FIXTURE);
-    assert_parity(&report, PURE_SUPPORTED, PURE_TOTAL, PURE_UNCOVERED);
+    assert_parity(&report, PURE_SUPPORTED, PURE_TOTAL);
     // A written type variable is one of the declaration's quantifiers, so the
     // canonical spelling places it by position rather than by the name it was
     // written with.
@@ -253,7 +414,7 @@ fn bootstrap_check_reports_parity_and_coverage() {
 #[test]
 fn bootstrap_check_agrees_on_effect_rows() {
     let report = check(ROW_FIXTURE);
-    assert_parity(&report, ROW_SUPPORTED, ROW_TOTAL, ROW_UNCOVERED);
+    assert_parity(&report, ROW_SUPPORTED, ROW_TOTAL);
     // The row is what is under test, so pin the spellings that carry one: an
     // annotation narrowed to what the body performs, a row inferred without an
     // annotation, and a body that performs nothing staying pure.
@@ -295,6 +456,17 @@ fn bootstrap_check_agrees_on_effect_rows() {
         scheme(&report, "ticked_cell"),
         "() -> Int ! {Cell(Int), Tick}"
     );
+    assert_eq!(scheme(&report, "make_runner"), "() -> Runner({})");
+    assert_eq!(scheme(&report, "make_task"), "() -> Task({})");
+    assert_eq!(
+        scheme(&report, "task_id"),
+        "forall $0. (Task({$0})) -> Task({$0})"
+    );
+    assert_eq!(scheme(&report, "launch_tick"), "() -> Unit ! {Launch}");
+    assert_eq!(scheme(&report, "nested_open"), "() -> Unit");
+    assert_eq!(scheme(&report, "annotated_open"), "() -> Unit");
+    assert_eq!(scheme(&report, "strays"), "() -> Int ! {Loose(Int)}");
+    assert_eq!(scheme(&report, "run_pure"), "() -> Int ! {Run}");
     assert_eq!(scheme(&report, "holds"), "() -> Unit ! {Loose(Int)}");
     // Written row variables are branded after inference. One spelling shares
     // within a declaration, different spellings and declarations stay fresh,
@@ -356,7 +528,7 @@ fn bootstrap_open_row_requires_tail_syntax() {
 #[test]
 fn bootstrap_check_agrees_on_handlers() {
     let report = check(HANDLER_FIXTURE);
-    assert_parity(&report, HANDLER_SUPPORTED, HANDLER_TOTAL, HANDLER_UNCOVERED);
+    assert_parity(&report, HANDLER_SUPPORTED, HANDLER_TOTAL);
     // Discharge is what is under test, so pin the spellings that turn on it: a
     // handled effect leaving the row entirely, an unhandled one staying in it,
     // and a clause's own effects landing where the handler is installed.
@@ -410,7 +582,7 @@ fn bootstrap_shadow_ignores_target_modules_named_like_its_own() {
     );
 
     let mut hostile = check(HOSTILE_FIXTURE);
-    assert_parity(&hostile, PURE_SUPPORTED, PURE_TOTAL, PURE_UNCOVERED);
+    assert_parity(&hostile, PURE_SUPPORTED, PURE_TOTAL);
 
     // Everything but the file it was run on is identical, so no field of the
     // verdict can drift with a module the target happened to define.

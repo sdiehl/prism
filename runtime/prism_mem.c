@@ -644,14 +644,57 @@ __attribute__((destructor)) static void prism_reuse_report(void) {
  * escaping effect's fallback count stays observable. */
 static long prism_effop_allocs = 0;
 
-__attribute__((destructor)) static void prism_effop_report(void) {
-    if (getenv("PRISM_EFFOP_STATS")) {
-        fprintf(stderr, "prism: %ld eff ops allocated\n", prism_effop_allocs);
-    }
+long prism_queue_leaves = 0;
+long prism_queue_nodes = 0;
+static long prism_closures = 0;
+static long prism_dynamic_ops = 0;
+static long *prism_op_counts = NULL;
+static size_t prism_op_capacity = 0;
+static int prism_effop_stats = 0;
+
+__attribute__((constructor)) static void prism_effop_init(void) {
+    prism_effop_stats = getenv("PRISM_EFFOP_STATS") != NULL;
 }
 
-void prism_effop_alloc(void) {
+void *prism_alloc_closure(long n_words) {
+    prism_closures++;
+    return prism_alloc(n_words);
+}
+
+__attribute__((destructor)) static void prism_effop_report(void) {
+    if (!prism_effop_stats) return;
+    fprintf(stderr, "prism: %ld eff ops allocated\n", prism_effop_allocs);
+    fprintf(stderr, "prism: %ld closures allocated\n", prism_closures);
+    fprintf(stderr, "prism: %ld continuation leaves allocated\n", prism_queue_leaves);
+    fprintf(stderr, "prism: %ld continuation nodes allocated\n", prism_queue_nodes);
+    fprintf(stderr, "prism: %ld dynamic op envelopes\n", prism_dynamic_ops);
+    for (size_t i = 0; i < prism_op_capacity; i++) {
+        if (prism_op_counts[i]) {
+            fprintf(stderr, "prism: %ld op envelopes id=%zu\n", prism_op_counts[i], i);
+        }
+    }
+    free(prism_op_counts);
+}
+
+void prism_effop_alloc(long op) {
+    if (!prism_effop_stats) return;
     prism_effop_allocs++;
+    if (op < 0) {
+        prism_dynamic_ops++;
+        return;
+    }
+    /* Dense ids come from the compiler's operation table. */
+    size_t id = (size_t)op;
+    if (id >= prism_op_capacity) {
+        size_t cap = id + 1;
+        if (cap > SIZE_MAX / sizeof(long)) abort();
+        long *counts = realloc(prism_op_counts, cap * sizeof(long));
+        if (!counts) abort();
+        memset(counts + prism_op_capacity, 0, (cap - prism_op_capacity) * sizeof(long));
+        prism_op_counts = counts;
+        prism_op_capacity = cap;
+    }
+    prism_op_counts[id]++;
 }
 
 /* Driver work-step counter: every structural reduction turn of the residual

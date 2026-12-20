@@ -1,0 +1,25 @@
+-- Double the input each round. Input construction and printing are untimed.
+-- Native medians in microseconds, five runs on Apple M5.
+-- Input   Scalars   index_of_from   split   chars
+-- ASCII      4096              50     106     123
+-- ASCII      8192              77     168     232
+-- ASCII     16384             152     306     450
+-- Mixed      4096              92     118     157
+-- Mixed      8192             162     238     304
+-- Mixed     16384             367     496     596
+fn measure(s : String, left : Int) : Unit ! {IO} =
+  if left > 0 then
+    let t0 = prim_mono_now()
+    let found = index_of_from(33, s, 1)
+    let t1 = prim_mono_now()
+    let pieces = split(44, s)
+    let t2 = prim_mono_now()
+    let letters = chars(s)
+    let t3 = prim_mono_now()
+    println(show((byte_len(s), found, length(pieces), length(letters))))
+    println(show((t1 - t0, t2 - t1, t3 - t2)))
+    measure(concat(s, s), left - 1)
+
+fn main() : Unit ! {IO} =
+  measure("abc,", 13)
+  measure("é漢🌿,", 13)

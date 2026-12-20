@@ -33,8 +33,8 @@ use crate::support::have;
 use crate::support::{
     assert_success, build_quiet, check_native_parity, check_native_parity_costed, cleanup_bin,
     corpus_candidates, corpus_drops, corpus_is_sharded, interpreted, leak_free, parallel_collect,
-    quiet_cfg, require_cc, shard_by, sharded_corpus, source, temp_bin, CaseCost, CHECK_LEAKS,
-    CORPUS_SKIPS,
+    parallel_each, quiet_cfg, require_cc, shard_by, sharded_corpus, source, temp_bin, CaseCost,
+    CHECK_LEAKS, CORPUS_SKIPS,
 };
 #[cfg(feature = "mlir")]
 use prism::build_mlir_on;
@@ -121,6 +121,43 @@ fn native_matches_interpreter() {
     require_cc();
     let run = run_corpus("llvm", build_quiet);
     check_cost_manifest(&run);
+    if let Some(compiler) = env::var_os(RELEASE_COMPILER) {
+        compare_release_cells(&run, Path::new(&compiler));
+    }
+}
+
+// Historical manifest ceilings can predate the previous release. Measure
+// both binaries on the same input and require zero growth for every program.
+fn compare_release_cells(run: &CorpusRun, compiler: &Path) {
+    assert!(!corpus_is_sharded());
+    assert_eq!(
+        run.costs.len(),
+        run.cases,
+        "release comparison requires a cold run"
+    );
+    let (failures, _) = parallel_each(&run.costs, |candidate| {
+        let case = Path::new(&candidate.label);
+        let old = check_native_parity_costed(case, "release", |_, bin| {
+            let build = Command::new(compiler)
+                .arg(case)
+                .arg("-o")
+                .arg(bin)
+                .output()
+                .map_err(Error::Io)?;
+            assert_success(&build);
+            Ok(())
+        })?
+        .expect("release comparison requires uncached measurements");
+        if candidate.native_cells > old.native_cells {
+            return Err(format!(
+                "{}: {NATIVE_CELLS_UNIT} {} -> {}",
+                candidate.label, old.native_cells, candidate.native_cells
+            ));
+        }
+        Ok(())
+    });
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+    eprintln!("{} programs passed release cell comparison", run.cases);
 }
 
 // Build `full` natively, run it under the leak check, and require the
@@ -840,6 +877,7 @@ fn systemf_dk_witnesses_pinned() {
 //
 // Each baseline limits increases. A cheaper implementation always passes.
 const COST_MANIFEST: &str = "tests/cost_manifest.txt";
+const RELEASE_COMPILER: &str = "PRISM_RELEASE_COMPILER";
 const COST_MANIFEST_ACCEPT: &str = "PRISM_ACCEPT_COST_MANIFEST";
 /// Update just the program set on a general acceptance run.
 const REFRESH_MEMBERSHIP: &str = "membership";

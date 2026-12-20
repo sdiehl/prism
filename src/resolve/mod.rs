@@ -1198,6 +1198,14 @@ impl<'a> Rw<'a> {
         for c in &mut d.constraints {
             self.constraint(c);
         }
+        // Trailing helpers wrap the body as nested, nonrecursive lets.
+        // Resolve each value before exposing its binder to later helpers.
+        let mut start = d.body.span.end;
+        for (name, value) in &mut d.wheres {
+            self.expr(value);
+            self.bind_in(name, &mut (start..value.span.start));
+            start = value.span.end;
+        }
         self.expr(&mut d.body);
         self.locals.truncate(base);
         if let Some(outer) = outer {

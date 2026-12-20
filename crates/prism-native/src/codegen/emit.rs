@@ -66,9 +66,14 @@ use prism_syntax::names::generated_param;
 struct Regs {
     floats: BTreeSet<Sym>,
     bindings: BTreeMap<Sym, (String, bool)>,
-    // A verified dup immediately spent by one read-only instruction.
-    loan: Option<Sym>,
+    // Verified dups spent by the read-only instruction being lowered.
+    loan: BTreeSet<Sym>,
+    // Cancelled dups whose read is further along the bind spine.
+    pending: BTreeMap<Sym, usize>,
 }
+
+// How many steps past a dup the emitter looks for the read that spends it.
+const LOAN_WINDOW: usize = 32;
 
 // A form that holds computations of its own, as opposed to one whose operands
 // are all values.
@@ -93,24 +98,62 @@ fn first_step(c: &Comp) -> &Comp {
     }
 }
 
-// The ownership pass has made every operand live through the builtin.
-// If its result immediately replaces a cell, the cell's old ownership can
-// end before the call. Only cross the retain of the destination itself.
-// Never look through another computation (including a handler or cleanup).
-fn overwrite_cell(result: Sym, rest: &Comp) -> Option<Sym> {
-    let (retain, store) = match (rest, first_step(rest)) {
-        (Comp::Bind(_, binder, tail), Comp::Dup(Value::Var(dst))) => {
-            if binder == dst || *binder == result {
-                return None;
-            }
-            (Some(dst), first_step(tail))
+// Whether `head` observes `x` exactly once without capturing or consuming it.
+fn reads_once(head: &Comp, x: Sym) -> bool {
+    let is_x = |v: &Value| matches!(v, Value::Var(y) if *y == x);
+    match head {
+        Comp::StrBuiltin(op, args) if op.reads_arguments() => {
+            args.iter().filter(|v| is_x(v)).count() == 1
         }
-        (_, store) => (None, store),
-    };
-    let Comp::RefSet(Value::Var(cell), Value::Var(value)) = store else {
-        return None;
-    };
-    (*value == result && *cell != result && retain.is_none_or(|x| x == cell)).then_some(*cell)
+        Comp::Prim(_, a, b) => is_x(a) != is_x(b),
+        Comp::RefGet(v) => is_x(v),
+        _ => false,
+    }
+}
+
+// A step that cannot suspend, branch or release a cell it does not name.
+const fn loan_transparent(head: &Comp) -> bool {
+    match head {
+        Comp::Prim(..)
+        | Comp::FloatBuiltin(..)
+        | Comp::Neg(..)
+        | Comp::Dup(_)
+        | Comp::Return(_) => true,
+        Comp::StrBuiltin(op, _) => op.reads_arguments(),
+        _ => false,
+    }
+}
+
+// RC insertion has proved a live owner by emitting a dup. Find the read
+// that spends it, counting steps along the bind spine. Dups and reads of
+// the same name pair innermost first. Any other mention of the name, or a
+// step that could suspend, keeps the retain. Only the adjacent step may be
+// the tail of the spine.
+fn loan_distance(x: Sym, rest: &Comp) -> Option<usize> {
+    let mut depth = 0_usize;
+    let mut c = rest;
+    for distance in 0..LOAN_WINDOW {
+        let (head, next) = match c {
+            Comp::Bind(head, name, tail) => (&**head, Some((*name, &**tail))),
+            _ => (c, None),
+        };
+        if matches!(head, Comp::Dup(Value::Var(y)) if *y == x) {
+            depth += 1;
+        } else if reads_once(head, x) {
+            if depth == 0 {
+                return (distance == 0 || next.is_some()).then_some(distance);
+            }
+            depth -= 1;
+        } else if !loan_transparent(head) || fv::comp(head).contains(&x) {
+            return None;
+        }
+        let (name, tail) = next?;
+        if name == x {
+            return None;
+        }
+        c = tail;
+    }
+    None
 }
 
 impl Regs {
@@ -124,7 +167,26 @@ impl Regs {
     }
 
     fn loaned(&self, v: &Value) -> bool {
-        matches!(v, Value::Var(x) if Some(*x) == self.loan)
+        matches!(v, Value::Var(x) if self.loan.contains(x))
+    }
+
+    // Hand `head` every pending loan it reads. A name the adjacent dup
+    // already lent keeps its pending count for a later read.
+    fn lend(&self, head: &Comp) -> Self {
+        let mut next = self.clone();
+        for name in self.pending.keys() {
+            if self.loan.contains(name) || !reads_once(head, *name) {
+                continue;
+            }
+            next.loan.insert(*name);
+            if let Some(count) = next.pending.get_mut(name) {
+                *count -= 1;
+                if *count == 0 {
+                    next.pending.remove(name);
+                }
+            }
+        }
+        next
     }
 
     fn immediate(&self, v: &Value) -> bool {
@@ -182,7 +244,7 @@ impl Regs {
             _ => false,
         };
         let mut next = self.clone();
-        next.loan = None;
+        next.loan.clear();
         next.floats.remove(&name);
         next.bindings.insert(name, (reg, immediate));
         next
@@ -277,13 +339,14 @@ pub(crate) struct Cg<'a, I> {
     // an undefined symbol at link time.
     pub used_apply: BTreeSet<usize>,
     current_owner: Option<Sym>,
+    ref_updates: &'a BTreeMap<Sym, BTreeMap<Sym, Sym>>,
     owner_ordinals: BTreeMap<Sym, usize>,
     used_closure_tags: BTreeSet<usize>,
     trmc: Option<TrmcCtx>,
 }
 
 impl<'a, I: Isa> Cg<'a, I> {
-    fn new(isa: &'a I, ctors: &'a BTreeMap<String, CtorInfo>, core: &LoweredCore) -> Self {
+    fn new(isa: &'a I, ctors: &'a BTreeMap<String, CtorInfo>, core: &'a LoweredCore) -> Self {
         let fn_arities = core
             .fns
             .iter()
@@ -308,6 +371,7 @@ impl<'a, I: Isa> Cg<'a, I> {
             used_fcall: BTreeSet::new(),
             used_apply: BTreeSet::new(),
             current_owner: None,
+            ref_updates: core.ref_updates(),
             owner_ordinals: BTreeMap::new(),
             used_closure_tags: BTreeSet::new(),
             trmc: None,
@@ -374,7 +438,8 @@ impl<'a, I: Isa> Cg<'a, I> {
     }
 
     fn alloc_closure_obj(&mut self, tag: i64, fields: &[String]) -> String {
-        let ptr = self.alloc_ptr(fields.len(), None);
+        let n = self.isa.const_int(&mut self.b, idx64(fields.len()));
+        let ptr = self.dst(|i, b, d| i.call_ptr(b, d, rt::ALLOC_CLOSURE, &[n]));
         self.fill_tagged_obj(&ptr, tag, fields)
     }
 
@@ -560,7 +625,7 @@ impl<'a, I: Isa> Cg<'a, I> {
                     let fvs = done.split_off(done.len() - arity);
                     // The word entry materializes escaping products as tuples.
                     // Direct aggregate calls use the separate verified lane plan.
-                    let Value::Ctor(name, tag, _) = v else {
+                    let Value::Ctor(name, tag, fields) = v else {
                         done.push(self.alloc_obj(0, &fvs));
                         continue;
                     };
@@ -568,7 +633,14 @@ impl<'a, I: Isa> Cg<'a, I> {
                     // Count the EOp cell each `do op` builds (stderr-only under
                     // PRISM_EFFOP_STATS, so stdout is untouched).
                     if name.as_str() == EOP {
-                        self.isa.call_void(&mut self.b, rt::EFFOP_ALLOC, &[]);
+                        // A literal id originates an operation. Handler forwarding
+                        // rebuilds the envelope with an id read from the payload.
+                        let id = match fields.first() {
+                            Some(Value::Int(id)) => *id,
+                            _ => rt::DYNAMIC_OP_ID,
+                        };
+                        let op = self.isa.const_int(&mut self.b, id);
+                        self.isa.call_void(&mut self.b, rt::EFFOP_ALLOC, &[op]);
                     }
                 }
             }
@@ -690,9 +762,9 @@ impl<'a, I: Isa> Cg<'a, I> {
         Ok(self.isa.const_int(&mut self.b, 0))
     }
 
-    // RC insertion has proved a live owner by emitting a dup. For an
-    // adjacent non-capturing read the original token lasts through the
-    // instruction. Cancel exactly one retain and its matching release.
+    // For a non-capturing read on the same straight-line path the original
+    // token lasts through the instruction. Cancel exactly one retain and
+    // its matching release.
     async fn lower_binding(
         &mut self,
         stk: &mut Stk,
@@ -702,28 +774,42 @@ impl<'a, I: Isa> Cg<'a, I> {
         rest: &Comp,
     ) -> Result<Regs, String> {
         if let Comp::Dup(Value::Var(x)) = head {
-            let read = first_step(rest);
-            let is_x = |v: &Value| matches!(v, Value::Var(y) if x == y);
-            let once = match read {
-                Comp::StrBuiltin(op, args) if op.reads_arguments() => {
-                    args.iter().filter(|v| is_x(v)).count() == 1
-                }
-                Comp::Prim(_, a, b) => is_x(a) != is_x(b),
-                Comp::RefGet(v) => is_x(v),
-                _ => false,
+            let distance = if *x == name {
+                None
+            } else {
+                loan_distance(*x, rest)
             };
-            if *x != name && once {
+            if let Some(distance) = distance {
                 let mut next = regs.bind(name, self.isa.fresh_zero(&mut self.b), head);
-                next.loan = Some(*x);
+                if distance == 0 {
+                    next.loan.insert(*x);
+                } else {
+                    *next.pending.entry(*x).or_default() += 1;
+                }
                 return Ok(next);
             }
         }
+        let lent;
+        let regs = if regs.pending.is_empty() {
+            regs
+        } else {
+            lent = regs.lend(head);
+            let carried = |x: &Sym| reads_once(head, *x) || loan_transparent(head);
+            if !lent.pending.keys().all(carried) {
+                return Err(format!("unspent loan reaches `{name}`"));
+            }
+            &lent
+        };
         if let Some(raw) = self.float_binding(regs, head, name, rest)? {
             let mut next = regs.bind(name, raw, head);
             next.floats.insert(name);
             return Ok(next);
         }
-        let dst = overwrite_cell(name, rest).and_then(|cell| regs.get(&cell));
+        let dst = self
+            .current_owner
+            .and_then(|owner| self.ref_updates.get(&owner))
+            .and_then(|updates| updates.get(&name))
+            .and_then(|cell| regs.get(cell));
         let r = self
             .lower_child(stk, regs, head, dst.map(String::as_str))
             .await?;
@@ -1110,28 +1196,23 @@ impl<'a, I: Isa> Cg<'a, I> {
                 owned.push(v);
             }
         }
+        // An owned buffer moves into the in-place result. Only the copy
+        // path releases it.
+        let moved = b == Builtin::TbufSet && args.first().is_some_and(|a| !regs.loaned(a));
+        if moved {
+            owned.remove(0);
+        }
         // All reads and possible exits precede this point. Release
         // the cell's owner just for a non-reentrant buffer update.
         // The owned argument survives and real aliases still copy.
-        if let Some(cell) = dst.filter(|_| {
-            matches!(
-                b,
-                Builtin::TbufSet
-                    | Builtin::IbufSet
-                    | Builtin::BufSet
-                    | Builtin::TbufStore2
-                    | Builtin::IbufStore2
-                    | Builtin::TbufBlit
-                    | Builtin::IbufBlit
-            )
-        }) {
+        if let Some(cell) = dst {
             let empty = self.isa.const_int(&mut self.b, NULL_WORD);
             self.isa
                 .call_void(&mut self.b, rt::REF_SET, &[cell.to_owned(), empty]);
         }
         let t = match (b, avs.as_slice()) {
             (Builtin::TbufSet, [buffer, index, bits]) => {
-                self.buffer_store(buffer, index, bits, &sym)
+                self.buffer_store(buffer, index, bits, &sym, moved)
             }
             _ => self.dst(|i, b, d| i.call(b, d, &sym, &avs)),
         };

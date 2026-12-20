@@ -1,0 +1,35 @@
+import Data.Lattice (Semilattice)
+import Control.Rewrite (rw_apply)
+
+alias Trail = List(Int)
+
+type TraceBox = TraceBox(Trail)
+
+alias Edit(t, e) = (t) -> Option(t) ! {| e}
+
+fn first(box : TraceBox) =
+  match box of
+    TraceBox(xs) => Cons(1, xs)
+
+fn edit(f : Edit(a, r), x : a) = rw_apply(f, x)
+
+fn bottom() : a given Semilattice(a) = lat_bottom()
+
+effect Work
+  submit(() -> Int ! {Work | e}) : Int
+
+fn send(task : () -> Int ! {Work | e}) = submit(task)
+
+effect Read
+  once ask() : Int
+
+fn supply(action) =
+  handle action() with
+    once ask() => 3
+    return x => x
+
+-- The recursive signature belongs to the active solver. The local alias
+-- must constrain the argument of the enclosing function to Int.
+fn recursive_alias(x) =
+  let again = recursive_alias
+  again(1)

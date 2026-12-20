@@ -80,6 +80,36 @@ pub enum EffectRoute {
     Cells,
 }
 
+/// Optional proposals with independently checked fallbacks.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CheckedPass {
+    Fusion,
+    State,
+    Ownership,
+    Reuse,
+    RefUpdate,
+}
+
+/// Shipping builds keep verifier failures fatal. Tests can also compare
+/// a rejected proposal with the same optimization disabled.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Proposal {
+    Strict,
+    Recover,
+    Refuse,
+    Disable,
+}
+
+impl Default for Proposal {
+    fn default() -> Self {
+        if cfg!(any(debug_assertions, feature = "test-hooks")) {
+            Self::Recover
+        } else {
+            Self::Strict
+        }
+    }
+}
+
 /// The complete behavior and diagnostic policy observable by typed effect
 /// lowering.
 ///
@@ -90,6 +120,7 @@ pub enum EffectRoute {
 pub struct EffectLowerOptions {
     pub(crate) fuel: PassFuel,
     pub(crate) effect_route: EffectRoute,
+    pub(crate) state: Proposal,
     quiet: bool,
     erasures: bool,
     thread_nontail: bool,
@@ -100,6 +131,7 @@ impl Default for EffectLowerOptions {
         Self {
             fuel: PassFuel::default(),
             effect_route: EffectRoute::Auto,
+            state: Proposal::default(),
             quiet: false,
             erasures: true,
             thread_nontail: true,
@@ -139,6 +171,7 @@ impl From<&DynFlags> for EffectLowerOptions {
         Self {
             fuel: flags.pass_fuel,
             effect_route: flags.effect_route,
+            state: flags.proposal(CheckedPass::State),
             quiet: flags.quiet,
             erasures: flags.erasures,
             thread_nontail: flags.thread_nontail,
@@ -256,6 +289,8 @@ pub struct DynFlags {
     pub pass_fuel: PassFuel,
     /// Restrict lowering for the differential oracle.
     pub effect_route: EffectRoute,
+    #[cfg(feature = "test-hooks")]
+    pub test_proposal: Option<(CheckedPass, Proposal)>,
     /// `PRISM_CORE_LINT` (default off): run Core Lint between optimization passes,
     /// panicking (naming the pass) if one produces ill-formed Core.
     ///
@@ -481,6 +516,8 @@ impl Default for DynFlags {
             erasures: true,
             pass_fuel: PassFuel::default(),
             effect_route: EffectRoute::Auto,
+            #[cfg(feature = "test-hooks")]
+            test_proposal: None,
             thread_nontail: true,
             compiler_cache: true,
             prepared_prelude: true,
@@ -500,6 +537,26 @@ impl Default for DynFlags {
 }
 
 impl DynFlags {
+    #[must_use]
+    pub fn proposal(&self, pass: CheckedPass) -> Proposal {
+        #[cfg(feature = "test-hooks")]
+        if let Some((selected, action)) = self.test_proposal {
+            if pass == selected {
+                return action;
+            }
+        }
+        let _ = pass;
+        Proposal::default()
+    }
+
+    #[must_use]
+    pub const fn testing_proposal(&self) -> bool {
+        #[cfg(feature = "test-hooks")]
+        return self.test_proposal.is_some();
+        #[cfg(not(feature = "test-hooks"))]
+        false
+    }
+
     /// Parse the process environment into a [`DynFlags`], starting from
     /// [`Default`]. This is the single site that reads the environment for these
     /// knobs; call it once at process start and thread the result down.
@@ -558,6 +615,8 @@ impl DynFlags {
                     .or(base.pass_fuel.0),
             ),
             effect_route: base.effect_route,
+            #[cfg(feature = "test-hooks")]
+            test_proposal: base.test_proposal,
             thread_nontail: env_bool("PRISM_THREAD_NONTAIL", base.thread_nontail),
             compiler_cache: env_bool("PRISM_COMPILER_CACHE", base.compiler_cache),
             prepared_prelude: env_bool("PRISM_PREPARED_PRELUDE", base.prepared_prelude),

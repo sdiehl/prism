@@ -13,6 +13,10 @@ const fn status(kind: Option<OutcomeKind>) -> &'static str {
         Some(OutcomeKind::Fault) => "FAULT",
         Some(OutcomeKind::UnhandledEffect) => "UNHANDLED EFFECT",
         Some(OutcomeKind::Exit) => "EXIT",
+        Some(OutcomeKind::Overflow) => "OVERFLOW",
+        Some(OutcomeKind::Panic) => "PANIC",
+        Some(OutcomeKind::Timeout) => "TIMEOUT",
+        Some(OutcomeKind::Signal) => "SIGNAL",
         Some(OutcomeKind::Infrastructure) => "HARNESS ERROR",
     }
 }

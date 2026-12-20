@@ -6,6 +6,7 @@
 use std::path::Path;
 
 use super::CmdResult;
+pub use crate::testing::Isolation;
 
 /// The `prism test` invocation options, mirrored from the CLI surface.
 ///
@@ -40,6 +41,10 @@ pub struct TestOptions {
     pub tags: Vec<String>,
     /// Also write a `JUnit` XML report to this path.
     pub junit: Option<std::path::PathBuf>,
+    /// Run the tests in a worker process. `None` runs them in this one.
+    pub isolation: Option<Isolation>,
+    /// Serve as a worker, skipping this many selected tests.
+    pub worker: Option<usize>,
 }
 
 /// Run the `prism test` command.

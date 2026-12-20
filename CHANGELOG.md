@@ -1,5 +1,27 @@
 # Changelog
 
+## 0.32.0 - Wintergreen
+
+- The Prism checker matches Rust inference across all 95 standard library modules.
+- It now infers recursive groups, rigid and row-kinded types, nested quantifiers and effect operations.
+- Use `bootstrap check --library-root` to check modules with qualified names.
+- Derive `Traverse` to visit recursive children in order with an effectful callback.
+- Reified handlers skip continuations for pure results across branches.
+- `dump optimizer-facts` reports verifier refusals by pass.
+- Core verifies when a buffer update can release the old cell contents early.
+- Native effect stats break down operation, closure and continuation cells.
+- Fixed resolution of shadowed names in sequential `where` bindings.
+- The bootstrap checker allocates 26% fewer cells during stdlib inference.
+- String splitting, character search and conversion to lists now scan UTF-8 once.
+- Use map-last `hashmap_*` functions alongside the existing map-first `hm_*` API.
+- Fixed partial application of functions with class constraints.
+- TCP operations retry interruptions within a 30-second deadline.
+- Raw lexing allocated 79% fewer cells on the 4 MiB interpolation benchmark.
+- `prism test` runs each test in a worker process. A hang or stack overflow fails that test alone and names the reason.
+- Use `prism test --timeout` to bound each test.
+- Native loops that read buffer elements no longer adjust reference counts per read.
+- Fixed a type mismatch in test builds when a specialized function was specialized again during effect lowering.
+
 ## 0.31.0 - Holly
 
 - Function bodies can no longer narrow named effect rows in their signatures.

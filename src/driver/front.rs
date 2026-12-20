@@ -350,7 +350,7 @@ pub(super) struct ElaboratedFront {
     checked: CheckedFront,
     // The Core selected for this consumer (pre-optimizer for identity/check,
     // optimized for the full compile path), paired with its typed authority.
-    typed_pre: TypedFront,
+    typed_pre: Box<TypedFront>,
     core: ElaboratedCore,
     // The pre-optimizer identity Core, retained on the full path so hashing and
     // native metadata never re-run the frontend merely to recover it.
@@ -360,11 +360,19 @@ pub(super) struct ElaboratedFront {
 
 #[derive(Clone, Debug)]
 struct TypedFront {
+    fusion_refusals: usize,
     core: TypedCore<TypedElaborated>,
     verify_env: VerifyEnv,
 }
 
 impl Front {
+    pub(super) const fn fusion_refusals(&self) -> usize {
+        match self {
+            Self::Elaborated(front) => front.typed_pre.fusion_refusals,
+            Self::Checked(_) => 0,
+        }
+    }
+
     const fn checked_front(&self) -> &CheckedFront {
         match self {
             Self::Checked(front) => front,
@@ -476,7 +484,7 @@ fn run_front_located(
     request: FrontRequest,
 ) -> Result<Front, Error> {
     let opts = request.policy();
-    let Some(session) = cfg.session() else {
+    let Some(session) = cfg.session().filter(|_| !cfg.flags().testing_proposal()) else {
         return run_front_uncached(src, roots, cfg, opts);
     };
     let loaded = if cfg.timing().is_none() {
@@ -855,6 +863,7 @@ fn finish_front(
     #[cfg(feature = "native")]
     let identity_core = core.clone();
     let core = core.into_core();
+    let mut fusion_refusals = 0;
     let (core, typed) = if opts.pre_opt {
         timing::timed_res(
             timer,
@@ -876,7 +885,7 @@ fn finish_front(
                 } else {
                     typed
                 };
-                let typed = run_typed_opt_queries(
+                let (typed, refused) = run_typed_opt_queries(
                     typed,
                     &verify_env,
                     &nt,
@@ -884,6 +893,7 @@ fn finish_front(
                     cfg,
                     cfg.flags().pass_fuel,
                 )?;
+                fusion_refusals = refused;
                 Ok((typed.clone().erase(), typed))
             },
             |_| RowExtras::default(),
@@ -893,10 +903,11 @@ fn finish_front(
     };
     Ok(Front::Elaborated(ElaboratedFront {
         checked: CheckedFront { program, checked },
-        typed_pre: TypedFront {
+        typed_pre: Box::new(TypedFront {
+            fusion_refusals,
             core: typed,
             verify_env,
-        },
+        }),
         core: validated_elaborated_core(core)?,
         #[cfg(feature = "native")]
         identity_core,

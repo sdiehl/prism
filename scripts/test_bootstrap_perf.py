@@ -1,16 +1,39 @@
 """Small checks for workload construction and profile accounting."""
 
 import copy
+import json
 import os
 import unittest
 from unittest.mock import patch
 from types import SimpleNamespace
 from subprocess import CompletedProcess
 
+import bootstrap_coverage as coverage
 import bootstrap_loops as loops
 import bootstrap_perf as perf
 import bootstrap_sample as sampling
 import bootstrap_shadow as shadow
+
+
+class CheckerCoverage(unittest.TestCase):
+    def test_incomplete_reports_cannot_count_as_complete(self):
+        report = dict(status="parity", unsupported=[], coverage=dict(
+            supported_nodes=1, total_nodes=2
+        ))
+        self.assertEqual(coverage.outcome(report), "partial")
+        report["coverage"]["supported_nodes"] = 2
+        self.assertEqual(coverage.outcome(report), "complete")
+        report["unsupported"].append({"function": "omitted"})
+        self.assertEqual(coverage.outcome(report), "partial")
+
+    @patch.object(coverage, "invoke")
+    def test_bad_artifact_cannot_hide_another_disagreement(self, invoke):
+        failed = CompletedProcess([], 1, "", "bad artifact")
+        mismatch = dict(source="other.pr", status="disagreement")
+        invoke.side_effect = [failed, failed, CompletedProcess([], 1, json.dumps(mismatch), "")]
+        reports = list(coverage.compare(["bad.pr", "other.pr"]))
+        self.assertEqual([coverage.outcome(r) for r in reports], ["failed", "disagreement"])
+        self.assertEqual(reports[0]["error"], "bad artifact")
 
 
 class WorkerFrames(unittest.TestCase):
@@ -41,6 +64,24 @@ class WorkerFrames(unittest.TestCase):
 
 
 class BootstrapPerf(unittest.TestCase):
+    def test_ratio_weights_instruction_totals_and_keeps_missing_counts_unknown(self):
+        rows = [dict(rust=2, prism=8, decode=3), dict(rust=8, prism=12, decode=4)]
+        self.assertEqual(perf.instruction_totals(rows)["ratio"], 2)
+        rows[1]["rust"] = None
+        self.assertIsNone(perf.instruction_totals(rows)["ratio"])
+
+    def test_checker_cost_requires_complete_accepted_facts(self):
+        data = b"BOOTSTRAP\t5\tv4\nCOVERAGE\t3\t3\nFACT\tf\t\tInt\t\tInt\nEND\n"
+        self.assertEqual(perf.checked_facts(data), ["f"])
+        for bad in (
+            data.replace(b"3\t3", b"2\t3"),
+            data.replace(b"f\t\t", b"f\terror\t"),
+            data.replace(b"END", b"DIFF\tNONE"),
+            data.replace(b"FACT", b"UNSUPPORTED"),
+        ):
+            with self.assertRaises(ValueError):
+                perf.checked_facts(bad)
+
     def test_for_keeps_setup_and_the_pivot_check(self):
         rows = {name: source for name, source, _ in loops.lu()}
         direct, counted = rows["lu-direct"], rows["lu-for"]
