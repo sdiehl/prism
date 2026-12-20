@@ -237,11 +237,11 @@ source_filename = "prism"
 ; Function Attrs: nounwind
 define i64 @prismfn_main() #0 {
 entry:
-  %t1 = call ptr @prism_alloc(i64 0)
+  %t1 = call ptr @prism_alloc_closure(i64 0)
   %t2 = getelementptr inbounds i8, ptr %t1, i64 8
   store i64 4180332117194187166, ptr %t2, align 8
   %t4 = ptrtoint ptr %t1 to i64
-  %t6 = call ptr @prism_alloc(i64 0)
+  %t6 = call ptr @prism_alloc_closure(i64 0)
   %t7 = getelementptr inbounds i8, ptr %t6, i64 8
   store i64 6217696733472061813, ptr %t7, align 8
   %t9 = ptrtoint ptr %t6 to i64
@@ -254,7 +254,7 @@ entry:
 }
 
 ; Function Attrs: nounwind
-declare ptr @prism_alloc(i64) #0
+declare ptr @prism_alloc_closure(i64) #0
 
 ; Function Attrs: nounwind
 define i64 @prismap_2(i64 %_clos, i64 %_a0, i64 %_a1) #0 {
@@ -355,7 +355,7 @@ entry:
   ]
 
 _lam4180332117194187166:                          ; preds = %entry
-  %_ac4180332117194187166 = call ptr @prism_alloc(i64 1)
+  %_ac4180332117194187166 = call ptr @prism_alloc_closure(i64 1)
   %_atp4180332117194187166 = getelementptr inbounds i8, ptr %_ac4180332117194187166, i64 8
   store i64 7170891667029511803, ptr %_atp4180332117194187166, align 8
   %_afp4180332117194187166_0 = getelementptr inbounds i8, ptr %_ac4180332117194187166, i64 24

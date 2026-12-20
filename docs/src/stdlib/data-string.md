@@ -275,31 +275,27 @@ hi
 
 ### `index_of_from`
 
-```prism,sig,h-c7facd40daf769c7b5268db47665de70b9484ff93583c101515255976f5c30cd
+```prism,sig,h-f60a73d039041f1d1b2ee03d38bcf953e6e39a4a95dbb48dbdd65501a150a275
 index_of_from : (Int, String, Int) -> Int
 ```
 
-The index of character `c` in `s` at or after position `i`, or `-1` if absent.
-
-The codepoint index is the answer, so the walk that finds it is the walk this returns a position into. Each `char_at` starts at the beginning, however, so the repeated walks are quadratic on an ASCII string. `index_of` is the byte-offset counterpart. Time complexity: O(nc), worst-case O(n^2), for `c` codepoints examined.
+The character index of `c` at or after character `i`, or `-1` if absent. Use `index_of` for byte offsets. Time complexity: O(n).
 
 ### `split_from`
 
-```prism,sig,h-343d6472fed1f270a11c26df85acc9153a55a6940fda62a4cbe3a73d41ee1fdc
+```prism,sig,h-3396374c63188627fe01ca22bd7303ef9328075fd11f8df908dbe6f0d866d227
 split_from : (Int, String, Int) -> List(String)
 ```
 
-Helper for `split`: split `s` on `c`, starting from position `i`.
-
-Splits at a character, so it addresses the string the way `index_of_from` answers. A caller splitting a large document wants byte offsets from `index_of` and slices from `str_slice`. Time complexity: O(nc), worst-case O(n^2), including the codepoint-indexed search and substrings.
+Split `s` on `c` starting at character `i`. Time complexity: O(n). Only a negative start takes the indexed path. Every other start scans once.
 
 ### `split`
 
-```prism,sig,h-c106dfed2880989735ba7e4e23c3445ce5a33758e12b7e4509c54136430a16f0
+```prism,sig,h-c591ceae75d8cba2339ce121b981b2d1042605e5291ea3c391517bf2744113f1
 split : (Int, String) -> List(String)
 ```
 
-Split `s` into the pieces between each occurrence of character `c`. Time complexity: O(nc), worst-case O(n^2).
+Split `s` into the pieces between each occurrence of character `c`. Empty pieces are retained. Time complexity: O(n).
 
 ```prism,mod=Data.String
 split(char_at(",", 0), "a,b,c")
@@ -327,21 +323,19 @@ A
 
 ### `chars_from`
 
-```prism,sig,h-d26101fe95dec44ebc5de7764ef048495fd95a9c2c0d7e5028cdd7e33f6fc1c2
+```prism,sig,h-6e03b5bffdd23a6b449eacde8c5220fe24feb39613bcd0a24e4cdbe90bbe3f98
 chars_from : (String, Int) -> List(Char)
 ```
 
-Helper for `chars`: the characters of `s` from position `i` onward.
-
-Decoding every character is what this is for, and each one is asked for by its character position; a byte-level pass would have to decode the encoding itself to answer the same question. Time complexity: O(nc), worst-case O(n^2), because each `char_at` restarts at the beginning.
+The characters of `s` from character index `i`. Time complexity: O(n) for nonnegative indices.
 
 ### `chars`
 
-```prism,sig,h-cf617f2ae5a8a32ac311e5e0cf91d2968476a3a004e1f2bb1a703d640bfb8c23
+```prism,sig,h-d81aba85ff6feca9f8146d1f278d8d64ecd2a739f9b56c312c3ab5cc1c78f63f
 chars : (String) -> List(Char)
 ```
 
-The list of characters in `s`. Time complexity: O(nc), worst-case O(n^2).
+The list of characters in `s`. Time complexity: O(n).
 
 ```prism,mod=Data.String
 chars("hi")

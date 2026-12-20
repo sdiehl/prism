@@ -35,13 +35,6 @@ pub type UfError = UfDuplicate | UfAbsent deriving (Eq, Show)
 pub let ufp_empty : UnionFind(k, a) =
   Ufp { parents = map_empty, payloads = map_empty }
 
--- The canonical root of `x`, which must be a member. Walks parent links; the
--- chain is as long as the joins that built it, never compressed.
-fn root_of(borrow uf : UnionFind(k, a), x : k) : k given Ord(k) =
-  match map_lookup(x, uf.parents) of
-    None => x
-    Some(p) => root_of(uf, p)
-
 -- Whether `x` was ever inserted: members are exactly the keys that either
 -- carry a descriptor (roots) or a parent link (absorbed members).
 fn member(borrow uf : UnionFind(k, a), x : k) : Bool given Ord(k) =
@@ -81,13 +74,12 @@ pub fn ufp_insert(
 -- None
 -- ```
 pub fn ufp_find(borrow uf : UnionFind(k, a), x : k) : Option((k, a)) given Ord(k) =
-  if member(uf, x) then
-    let r = root_of(uf, x)
-    match map_lookup(r, uf.payloads) of
-      Some(a) => Some((r, a))
-      None => None
-  else
-    None
+  match map_lookup(x, uf.payloads) of
+    Some(a) => Some((x, a))
+    None =>
+      match map_lookup(x, uf.parents) of
+        Some(parent) => ufp_find(uf, parent)
+        None => None
 
 -- | Replace the descriptor of `x`'s class, or `UfAbsent` when `x` was never
 -- inserted. The class and its root are unchanged.
@@ -96,11 +88,9 @@ pub fn ufp_set(
   x : k,
   a : a
 ) : Result(UnionFind(k, a), UfError) given Ord(k) =
-  if member(uf, x) then
-    let r = root_of(uf, x)
-    Ok(Ufp { ..uf, payloads = map_insert(r, a, uf.payloads) })
-  else
-    Err(UfAbsent)
+  match ufp_find(uf, x) of
+    Some((r, _)) => Ok(Ufp { ..uf, payloads = map_insert(r, a, uf.payloads) })
+    None => Err(UfAbsent)
 
 -- | Join the classes of `x` and `y`. The smaller root by `Ord` stays the
 -- root; `combine` receives the kept root's descriptor first and the absorbed
@@ -123,35 +113,25 @@ pub fn ufp_union_with(
   x : k,
   y : k
 ) : Result(UnionFind(k, a), UfError) ! { | e} given Ord(k) =
-  if not(member(uf, x)) || not(member(uf, y)) then
-    Err(UfAbsent)
-  else
-    let rx = root_of(uf, x)
-    let ry = root_of(uf, y)
-    let c = cmp(rx, ry)
-    if c == 0 then
-      Ok(uf)
-    else
-      let kept =
-        if c < 0 then
-          rx
-        else
-          ry
-      let lost =
-        if c < 0 then
-          ry
-        else
-          rx
-      match ((map_lookup(kept, uf.payloads), map_lookup(lost, uf.payloads))) of
-        (Some(ka), Some(la)) =>
-          let joined = combine(ka, la)
-          Ok(
-              Ufp {
-                parents = map_insert(lost, kept, uf.parents),
-                payloads = map_insert(kept, joined, map_delete(lost, uf.payloads))
-              },
-            )
-        _ => Err(UfAbsent)
+  match (ufp_find(uf, x), ufp_find(uf, y)) of
+    (Some((rx, ax)), Some((ry, ay))) =>
+      let c = cmp(rx, ry)
+      if c == 0 then
+        Ok(uf)
+      else
+        let (kept, lost, ka, la) =
+          if c < 0 then
+            (rx, ry, ax, ay)
+          else
+            (ry, rx, ay, ax)
+        let joined = combine(ka, la)
+        Ok(
+            Ufp {
+              parents = map_insert(lost, kept, uf.parents),
+              payloads = map_insert(kept, joined, map_delete(lost, uf.payloads))
+            },
+          )
+    _ => Err(UfAbsent)
 
 -- | The logical partition: every canonical root paired with its class
 -- descriptor, in ascending key order. This is the rendering to compare or
@@ -176,7 +156,6 @@ pub fn ufp_equiv(
   x : k,
   y : k
 ) : Option(Bool) given Ord(k) =
-  if member(uf, x) && member(uf, y) then
-    Some(cmp(root_of(uf, x), root_of(uf, y)) == 0)
-  else
-    None
+  match (ufp_find(uf, x), ufp_find(uf, y)) of
+    (Some((rx, _)), Some((ry, _))) => Some(cmp(rx, ry) == 0)
+    _ => None

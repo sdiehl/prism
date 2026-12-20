@@ -7,7 +7,7 @@
 -- instantiation. The grammar mirrors the statics sketch: value types and
 -- computation types are split in the call-by-push-value style, a computation
 -- is a returned value with an effect row or a function into a computation, and
--- rows are unordered sets of distinct labels over a closed, rigid, or
+-- rows are unordered multisets of labels over a closed, rigid, or
 -- metavariable tail.
 --
 -- Identities follow the front end's discipline: rigid type and row variables
@@ -35,11 +35,12 @@
 -- Bool
 -- ```
 
-import Control.Solve (Solve, eval_solve, sv_assign, sv_equiv, sv_fresh, sv_root, sv_solution, sv_union)
+import Control.Solve (Solve, eval_solve, sv_assign, sv_equiv, sv_find, sv_fresh, sv_root, sv_union)
 import Control.Fresh (Fresh)
+import Data.String (str_join)
 import Data.Name (Name, Binder, fresh_binder, bound_name, name_id)
 import Data.List (map, reverse, foldl, append, filter)
-import Data.Map (map_empty, map_lookup, map_insert, map_to_list)
+import Data.Map (map_empty, map_delete, map_lookup, map_insert, map_to_list)
 import Data.Set (set_insert, set_member)
 
 -- The two rigid-variable namespaces, branded so a type identity can never
@@ -67,12 +68,15 @@ pub type VTy
   | VString
   | VNat(Int)
   | VCon(String, List(VTy))
+  | VRow(Row)
   | VApp(VTy, List(VTy))
   | VTuple(List(VTy))
+  | VUsage(VTy, List(String))
   | VThunk(CTy)
+  | VForall(Binder(TyVarSpace), VTy)
   | VVar(Name(TyVarSpace))
   | VMeta(Int)
-  deriving (Eq, Show)
+  deriving (Eq, Show, Traverse)
 
 -- | A computation type: a value returned against an effect row, or a
 -- function from value types into a further computation.
@@ -88,8 +92,8 @@ pub type Tail
   | TailMeta(Int)
   deriving (Eq, Show)
 
--- | An effect row: labels over a tail. `row_normalize` is the canonical form;
--- every function below that consumes a row normalizes first.
+-- | An effect row: labels over a tail. Unification pairs repeated labels in
+-- order. Use `row_normalize` when the caller requires distinct labels.
 pub type Row = Row { labels: List(Label), tail: Tail } deriving (Eq, Show)
 
 -- | A polymorphic scheme: rigid type and row binders over a value type.
@@ -177,16 +181,6 @@ pub fn fresh_ty_meta() : VTy ! {Solve(Sol)} = VMeta(sv_fresh(TyUnsolved))
 -- | Allocate an unsolved row metavariable, ready to stand as a row tail.
 pub fn fresh_row_meta() : Tail ! {Solve(Sol)} = TailMeta(sv_fresh(RowUnsolved))
 
-fn ty_solution(a : Int) : Option(VTy) ! {Solve(Sol)} =
-  match sv_solution(a) of
-    Some(TySolved(t)) => Some(t)
-    _ => None
-
-fn row_solution(a : Int) : Option(Row) ! {Solve(Sol)} =
-  match sv_solution(a) of
-    Some(RowSolved(r)) => Some(r)
-    _ => None
-
 -- Zonking: chase every solved metavariable to its current knowledge. Zonking
 -- twice is the same as zonking once, because a zonked term contains only
 -- unsolved roots.
@@ -202,15 +196,20 @@ fn applied(head : VTy, args : List(VTy)) : VTy =
 pub fn zonk_v(ty : VTy) : VTy ! {Solve(Sol)} =
   match ty of
     VMeta(a) =>
-      let r = sv_root(a)
-      match ty_solution(r) of
-        None => VMeta(r)
-        Some(t) => zonk_v(t)
+      match sv_find(a) of
+        Some((_, TySolved(t))) => zonk_v(t)
+        Some((root, _)) => VMeta(root)
+        None => ty
     VApp(h, args) => applied(zonk_v(h), zonk_each(args))
+    -- Reuse the direct list traversal for the frequent variadic cases.
+    -- Avoid building a callback for leaves with no recursive children.
+    VCon(_, []) => ty
     VCon(name, args) => VCon(name, zonk_each(args))
     VTuple(items) => VTuple(zonk_each(items))
+    VRow(r) => VRow(zonk_row(r))
     VThunk(c) => VThunk(zonk_c(c))
-    other => other
+    VInt | VFloat | VBool | VUnit | VString | VNat(_) | VVar(_) => ty
+    other => traverse_children(other, zonk_v)
 
 fn zonk_each(tys : List(VTy)) : List(VTy) ! {Solve(Sol)} =
   match tys of
@@ -228,15 +227,19 @@ pub fn zonk_c(c : CTy) : CTy ! {Solve(Sol)} =
 pub fn zonk_row(r : Row) : Row ! {Solve(Sol)} =
   match r.tail of
     TailMeta(a) =>
-      let root = sv_root(a)
-      match row_solution(root) of
-        None => Row { labels = zonk_labels(r.labels), tail = TailMeta(root) }
-        Some(solved) =>
-          let deeper = zonk_row(solved)
-          Row {
-            labels = append(zonk_labels(r.labels), deeper.labels),
-            tail = deeper.tail
-          }
+      match sv_find(a) of
+        Some((_, RowSolved(solved))) =>
+          match r.labels of
+            [] => zonk_row(solved)
+            labels =>
+              let deeper = zonk_row(solved)
+              Row {
+                labels = append(zonk_labels(labels), deeper.labels),
+                tail = deeper.tail
+              }
+        Some((root, _)) =>
+          Row { labels = zonk_labels(r.labels), tail = TailMeta(root) }
+        None => Row { labels = zonk_labels(r.labels), tail = r.tail }
     _ => Row { labels = zonk_labels(r.labels), tail = r.tail }
 
 fn zonk_labels(ls : List(Label)) : List(Label) ! {Solve(Sol)} =
@@ -277,7 +280,11 @@ pub fn apply_v(s : Subst, ty : VTy) : VTy =
         None => ty
     VApp(h, args) => applied(apply_v(s, h), map(\(t) -> apply_v(s, t), args))
     VCon(name, args) => VCon(name, map(\(t) -> apply_v(s, t), args))
+    VUsage(body, facts) => VUsage(apply_v(s, body), facts)
+    VForall(b, body) =>
+      VForall(b, apply_v({ s | tys = map_delete(bound_name(b), s.tys) }, body))
     VTuple(items) => VTuple(map(\(t) -> apply_v(s, t), items))
+    VRow(r) => VRow(apply_row(s, r))
     VThunk(c) => VThunk(apply_c(s, c))
     other => other
 
@@ -436,7 +443,10 @@ fn fm_v(ty : VTy, acc : FreeMetas) : FreeMetas =
     VMeta(a) => add_ty_meta(acc, a)
     VApp(h, args) => fm_each(Cons(h, args), acc)
     VCon(_name, args) => fm_each(args, acc)
+    VUsage(body, _) => fm_v(body, acc)
+    VForall(_, body) => fm_v(body, acc)
     VTuple(items) => fm_each(items, acc)
+    VRow(r) => fm_row(r, acc)
     VThunk(c) => fm_c(c, acc)
     _ => acc
 
@@ -504,28 +514,31 @@ pub fn row_normalize(r : Row) : Row ! {TcFail} =
     Some(name) => tc_fail(DuplicateLabel(name))
     None => sorted
 
--- Occurs checks: a metavariable class must not appear in its own solution.
-
-fn occurs_v(a : Int, ty : VTy) : Bool ! {Solve(Sol)} =
-  match zonk_v(ty) of
-    VMeta(b) => sv_equiv(a, b)
-    VApp(h, args) => occurs_each(a, Cons(h, args))
+-- unify_v has zonked both operands in the same solver state. Every
+-- remaining metavariable is a root, including those under nested binders.
+fn occurs_v(a : Int, ty : VTy) : Bool =
+  match ty of
+    VMeta(b) => a == b
+    VApp(h, args) => occurs_v(a, h) || occurs_each(a, args)
     VCon(_name, args) => occurs_each(a, args)
+    VUsage(body, _) => occurs_v(a, body)
+    VForall(_, body) => occurs_v(a, body)
     VTuple(items) => occurs_each(a, items)
+    VRow(r) => occurs_labels(a, r.labels)
     VThunk(c) => occurs_c(a, c)
     _ => false
 
-fn occurs_each(a : Int, tys : List(VTy)) : Bool ! {Solve(Sol)} =
+fn occurs_each(a : Int, tys : List(VTy)) : Bool =
   match tys of
     [] => false
     t :: rest => occurs_v(a, t) || occurs_each(a, rest)
 
-fn occurs_c(a : Int, c : CTy) : Bool ! {Solve(Sol)} =
+fn occurs_c(a : Int, c : CTy) : Bool =
   match c of
     CRet(v, r) => occurs_v(a, v) || occurs_labels(a, r.labels)
     CFun(params, body) => occurs_each(a, params) || occurs_c(a, body)
 
-fn occurs_labels(a : Int, ls : List(Label)) : Bool ! {Solve(Sol)} =
+fn occurs_labels(a : Int, ls : List(Label)) : Bool =
   match ls of
     [] => false
     l :: rest => occurs_each(a, l.args) || occurs_labels(a, rest)
@@ -538,8 +551,7 @@ fn row_occurs(a : Int, r : Row) : Bool ! {Solve(Sol)} =
 
 -- Unification.
 
-fn solve_ty(a : Int, ty : VTy) : Unit ! {Solve(Sol), TcFail} =
-  let t = zonk_v(ty)
+fn solve_ty(a : Int, t : VTy) : Unit ! {Solve(Sol), TcFail} =
   if occurs_v(a, t) then
     tc_fail(OccursV(a, show_vty(t)))
   else
@@ -551,7 +563,7 @@ pub fn unify_v(left : VTy, right : VTy) : Unit ! {Solve(Sol), TcFail} =
   let b = zonk_v(right)
   match (a, b) of
     (VMeta(x), VMeta(y)) =>
-      if sv_equiv(x, y) then
+      if x == y then
         ()
       else
         sv_union(x, y)
@@ -567,6 +579,9 @@ pub fn unify_v(left : VTy, right : VTy) : Unit ! {Solve(Sol), TcFail} =
     (VBool, VBool) => ()
     (VUnit, VUnit) => ()
     (VString, VString) => ()
+    (VForall(x, lhs), VForall(y, rhs)) =>
+      let rename = subst_ty(subst_empty, bound_name(y), VVar(bound_name(x)))
+      unify_v(lhs, apply_v(rename, rhs))
     (VVar(x), VVar(y)) =>
       if x == y then
         ()
@@ -583,7 +598,13 @@ pub fn unify_v(left : VTy, right : VTy) : Unit ! {Solve(Sol), TcFail} =
         unify_each(a, b, args1, args2)
       else
         mismatch(a, b)
+    (VUsage(x, xs), VUsage(y, ys)) =>
+      if xs == ys then
+        unify_v(x, y)
+      else
+        mismatch(a, b)
     (VTuple(items1), VTuple(items2)) => unify_each(a, b, items1, items2)
+    (VRow(r), VRow(s)) => unify_row(r, s)
     (VThunk(c1), VThunk(c2)) => unify_c(c1, c2)
     _ => mismatch(a, b)
 
@@ -661,8 +682,8 @@ fn solve_row_tail(
 -- | Unify two rows: shared labels pairwise, then each side's leftovers
 -- against the other side's tail.
 pub fn unify_row(left : Row, right : Row) : Unit ! {Solve(Sol), TcFail} =
-  let a = row_normalize(zonk_row(left))
-  let b = row_normalize(zonk_row(right))
+  let a = row_sorted(zonk_row(left))
+  let b = row_sorted(zonk_row(right))
   match split_common(a.labels, b.labels) of
     (both, extra_a, extra_b) =>
       unify_label_args(both)
@@ -722,10 +743,28 @@ fn extra_b2_closed(extra : List(Label)) : Bool = closed_only(extra)
 -- that soaks up whatever `have` admits beyond it; an open `used` has no fixed
 -- extent to contain and unifies outright, growing both sides to their union.
 pub fn row_absorb(have : Row, used : Row) : Unit ! {Solve(Sol), TcFail} =
-  let u = zonk_row(used)
-  match u.tail of
-    TailClosed => unify_row(have, row_open(u.labels, fresh_row_meta()))
-    _ => unify_row(have, u)
+  match zonk_row(used) of
+    Row { labels = [], tail = TailClosed } => ()
+    u => absorb_nonempty(have, u)
+
+fn absorb_nonempty(have : Row, u : Row) : Unit ! {Solve(Sol), TcFail} =
+  -- A recursive call may already refer to this ambient tail. Reopening
+  -- that same existential would create a cycle. Fixed prefix labels
+  -- still constrain the arguments of the corresponding operations.
+  match have.tail of
+    TailMeta(m) if elem_int(free_row_metas_row(u), m) => ()
+    _ =>
+      match (split_common(sort_labels(have.labels), sort_labels(u.labels))) of
+        (shared, _, needed) =>
+          unify_label_args(shared)
+          let tail = row_open([], have.tail)
+          match u.tail of
+            TailClosed =>
+              if have.tail == TailClosed then
+                unify_row(tail, row_closed(needed))
+              else
+                unify_row(tail, row_open(needed, fresh_row_meta()))
+            _ => unify_row(tail, row_open(needed, u.tail))
 
 -- | The pure part of handling: drop every label whose effect name is in
 -- `handled`, keeping the tail, so an open row stays open to whatever its tail
@@ -773,7 +812,10 @@ fn close_tails_v(ty : VTy) : VTy =
   match ty of
     VApp(h, args) => VApp(close_tails_v(h), map(close_tails_v, args))
     VCon(name, args) => VCon(name, map(close_tails_v, args))
+    VUsage(body, facts) => VUsage(close_tails_v(body), facts)
+    VForall(b, body) => VForall(b, close_tails_v(body))
     VTuple(items) => VTuple(map(close_tails_v, items))
+    VRow(r) => VRow(close_tails_row(r))
     VThunk(c) => VThunk(close_tails_c(c))
     other => other
 
@@ -800,8 +842,11 @@ fn close_tails_except_v(keep : List(Int), ty : VTy) : VTy =
         )
     VCon(name, args) =>
       VCon(name, map(\(arg) -> close_tails_except_v(keep, arg), args))
+    VUsage(body, facts) => VUsage(close_tails_except_v(keep, body), facts)
+    VForall(b, body) => VForall(b, close_tails_except_v(keep, body))
     VTuple(items) =>
       VTuple(map(\(item) -> close_tails_except_v(keep, item), items))
+    VRow(r) => VRow(close_tails_except_row(keep, r))
     VThunk(c) => VThunk(close_tails_except_c(keep, c))
     other => other
 
@@ -842,13 +887,45 @@ pub fn generalize(
   held_row : List(Int),
   ty : VTy
 ) : Scheme ! {Solve(Sol), Fresh} =
+  generalize_with(ty, \() -> (held_ty, held_row))
+
+-- | Compute the surrounding roots only when the solved type has a
+-- candidate for generalization. Collect both kinds in one traversal.
+pub fn generalize_with(
+  ty : VTy,
+  held : () -> (List(Int), List(Int)) ! {Solve(Sol)}
+) : Scheme ! {Solve(Sol), Fresh} =
   let z = zonk_v(ty)
-  let held_ty_roots = root_ids(held_ty)
-  let held_row_roots = root_ids(held_row)
-  let tys = filter(\(m) -> not(elem_int(held_ty_roots, m)), free_ty_metas_v(z))
-  let rows =
-    filter(\(m) -> not(elem_int(held_row_roots, m)), free_row_metas_v(z))
-  gen_rows(rows, [], tys, z)
+  let free = fm_v(z, free_empty())
+  match free.all.order of
+    [] => Scheme { tyvars = [], rowvars = [], body = z }
+    _ =>
+      let (held_ty, held_row) = held()
+      let held_ty_roots = root_ids(held_ty)
+      let held_row_roots = root_ids(held_row)
+      let tys =
+        filter(\(m) -> not(elem_int(held_ty_roots, m)), seen_ids(free.tys))
+      let rows =
+        filter(\(m) -> not(elem_int(held_row_roots, m)), seen_ids(free.rows))
+      gen_rows(rows, [], tys, z)
+
+-- | Generalize one closed declaration without assigning its binders to
+-- sibling declarations. Only roots still unsolved after zonking are touched.
+pub fn generalize_member(ty : VTy) : Scheme ! {Solve(Sol), Fresh} =
+  let body = zonk_v(ty)
+  let rows = free_row_metas_v(body)
+  let values = free_ty_metas_v(body)
+  let result = gen_rows(rows, [], values, body)
+  restore_roots(rows, RowUnsolved)
+  restore_roots(values, TyUnsolved)
+  result
+
+fn restore_roots(ids : List(Int), unsolved : Sol) : Unit ! {Solve(Sol)} =
+  match ids of
+    [] => ()
+    id :: rest =>
+      sv_assign(id, unsolved)
+      restore_roots(rest, unsolved)
 
 fn root_ids(ids : List(Int)) : List(Int) ! {Solve(Sol)} =
   match ids of
@@ -929,7 +1006,10 @@ pub fn show_vty(ty : VTy) : String =
     VApp(h, args) => "{show_vty(h)}({join_tys(args)})"
     VCon(name, []) => name
     VCon(name, args) => "{name}({join_tys(args)})"
+    VUsage(body, facts) => "{show_vty(body)} @ {str_join(", ", facts)}"
+    VForall(b, body) => "forall a{name_id(bound_name(b))}. {show_vty(body)}"
     VTuple(items) => "({join_tys(items)})"
+    VRow(r) => show_row(r)
     VThunk(c) => show_cty(c)
     VVar(v) => "a{name_id(v)}"
     VMeta(a) => "?{a}"

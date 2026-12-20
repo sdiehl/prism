@@ -13,7 +13,7 @@ use std::{ffi::OsString, io};
 use crate::core::opt::{
     CorePass, OptLevel, OptimizationPlan, OptimizerOptions, PassSet, PipelineError,
 };
-use crate::flags::{DynFlags, EffectLowerOptions};
+use crate::flags::{CheckedPass, DynFlags, EffectLowerOptions, Proposal};
 use crate::names::ENTRY_POINT;
 use crate::store::disk::{resolve_store_path, Store};
 use crate::sym::Sym;
@@ -39,6 +39,7 @@ pub enum BuildMode {
 /// execution settings accidentally.
 #[derive(Clone, Debug, Default)]
 pub(super) struct OptimizerDiagnostics {
+    pub fusion: Proposal,
     pub core_lint: bool,
     /// Compare verified late Core before and after each pass.
     pub verify_opt: bool,
@@ -286,6 +287,7 @@ impl Config {
     #[must_use]
     pub(super) fn optimizer_diagnostics(&self) -> OptimizerDiagnostics {
         OptimizerDiagnostics {
+            fusion: self.flags.proposal(CheckedPass::Fusion),
             core_lint: self.flags.core_lint,
             verify_opt: self.flags.verify_opt,
             dump_core: self.flags.dump_core.clone(),

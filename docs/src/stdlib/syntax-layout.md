@@ -6,13 +6,21 @@ The Prism-language reimplementation of the compiler's layout pass: the offside r
 
 It turns the raw token stream into the post-layout `parse` stream by splicing `VOpen`/`VClose`/`VSemi` and by opening a bare-indent body after each `class`/`instance`/`effect` head. The Rust `lex` pipeline stays the authoritative oracle; this module reproduces its output so the two can be diffed, never used as a silent fallback.
 
-The pipeline mirrors the compiler exactly: `lex_raw` (Syntax.Lex) yields the decoded raw tokens; `inject` splices a zero-width head opener after every declaration head (the head runs to the last token on the keyword's line); the offside driver walks the injected stream with an indent stack, a bracket depth, and a carried-opener flag, emitting the virtual delimiters at zero-width spans; and the synthetic head openers are dropped from the result. The whole file is one Eager top-level block, opened at the first token and closed at end of input, and a block only opens after an opener that begins a deeper new line (the Conditional opener rule), so a one-line `let x = e` stays flat.
+The pipeline mirrors the compiler exactly: `lex_raw` (Syntax.Lex) yields the decoded raw tokens. The driver inserts a zero-width head opener after every declaration head (the head runs to the last token on the keyword's line); the offside driver walks the injected stream with an indent stack, a bracket depth, and a carried-opener flag, emitting the virtual delimiters at zero-width spans; and the synthetic head openers are dropped from the result. The whole file is one Eager top-level block, opened at the first token and closed at end of input, and a block only opens after an opener that begins a deeper new line (the Conditional opener rule), so a one-line `let x = e` stays flat.
 
 ## Functions and Values
 
+### `layout_tokens`
+
+```prism,sig,h-faf0d92c5fbfa9c1e1902d9735fd99cb43b93a51c7a36650c080a6a756175eda
+layout_tokens : (String, List(Syntax.Token.Token)) -> List(Syntax.Token.Token)
+```
+
+Apply layout to the raw tokens of the same source text.
+
 ### `layout`
 
-```prism,sig,h-92daeee08b1ae9f989fb9d2aff657362f06b307ff112d6a17cb7d5c8b26b9650
+```prism,sig,h-2cf8f814d72c82ba8a281d255de4fbf6de61d413b70a00dc1e8ebb157678311d
 layout : (String) -> Result(List(Syntax.Token.Token), Syntax.Lex.LexError)
 ```
 

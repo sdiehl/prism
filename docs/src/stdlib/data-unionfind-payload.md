@@ -56,7 +56,7 @@ Some((1, one))
 
 ### `ufp_find`
 
-```prism,sig,h-55a9d98ec5e3d00213bc7c36fba96dc524d26166baaca8e11056b46498ca5f0b
+```prism,sig,h-a8e3d5959fcec8072daa4cf10ea2437703c0750831e4341118f77d5a92518126
 ufp_find : forall a b. (Data.UnionFind.Payload.UnionFind(a, b), a) -> Option((a, b)) given Ord(a)
 ```
 
@@ -72,7 +72,7 @@ None
 
 ### `ufp_set`
 
-```prism,sig,h-3c422e196f11773f833d1d4a5fcfadafdbe1179031dd529bbc86ebe56946915d
+```prism,sig,h-cce80bdf1ee730ffa7cff09837f21cec4e991f34914df3c4776a58db656e7630
 ufp_set : forall a b. (Data.UnionFind.Payload.UnionFind(a, b), a, b) -> Result(Data.UnionFind.Payload.UnionFind(a, b), Data.UnionFind.Payload.UfError) given Ord(a)
 ```
 
@@ -80,7 +80,7 @@ Replace the descriptor of `x`'s class, or `UfAbsent` when `x` was never inserted
 
 ### `ufp_union_with`
 
-```prism,sig,h-46f6aa97e2f1240c04c7a67b351f16404bda1b950281eb119d4ace2f8b559b6c
+```prism,sig,h-db749b22fe9933c5e402472ce4594a0ecc584b6f6e0434d1a76435169be41adb
 ufp_union_with : forall e0 a b. ((a, a) -> a ! {e0}, Data.UnionFind.Payload.UnionFind(b, a), b, b) -> Result(Data.UnionFind.Payload.UnionFind(b, a), Data.UnionFind.Payload.UfError) ! {e0} given Ord(b)
 ```
 
@@ -116,7 +116,7 @@ ufp_roots(result_or(ufp_empty, ufp_union_with(concat, uf2, 1, 2)))
 
 ### `ufp_equiv`
 
-```prism,sig,h-6152e8b276dabe69a09ec83ec5ebc4f508b0aeec51ea56ad24876b46b8c42cf3
+```prism,sig,h-de8753b3ead363a583fed22d7ad6971e04fcb970143b26a6f2c8ce4e175e7d6e
 ufp_equiv : forall a b. (Data.UnionFind.Payload.UnionFind(a, b), a, a) -> Option(Bool) given Ord(a)
 ```
 

@@ -352,8 +352,8 @@ const TRACE_OUTPUT: &str =
 const SUMMARY_OUTPUT: &str = "total=15  count=3  avg=5\n";
 // Snapshot decoding can cost more than recomputing these tiny examples.
 // Bound the additional cells by the largest observed delta across levels.
-const TRACE_WARM_OVERHEAD: i64 = 769;
-const SUMMARY_WARM_OVERHEAD: i64 = 614;
+const TRACE_WARM_OVERHEAD: i64 = 1039;
+const SUMMARY_WARM_OVERHEAD: i64 = 872;
 
 fn check_memo_run(bin: &Path, dir: &Path, expected: &str, tag: &str) -> i64 {
     let run = Command::new(bin)

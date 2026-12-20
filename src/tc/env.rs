@@ -1329,12 +1329,10 @@ const NON_ENUM_SIGS: &[(&str, &str)] = &[
     ("chr", "(Int) -> Char"),
 ];
 
-/// Every builtin's `(name, signature)`: the non-enum surface builtins, the
-/// signature each runtime-call `Builtin` carries on its registry row, and the
-/// signature each inline `FloatOp` carries on its registry row. `base_env` seeds
-/// the type environment from this; `Env` is keyed by `Sym`, so the order the
-/// sources arrive in does not matter.
-pub(crate) fn builtin_sigs() -> impl Iterator<Item = (&'static str, &'static str)> {
+/// Declared names and signatures for the compiler's primitive environment.
+///
+/// Includes surface builtins, runtime calls and inline floating-point operations.
+pub fn builtin_sigs() -> impl Iterator<Item = (&'static str, &'static str)> {
     NON_ENUM_SIGS
         .iter()
         .map(|&(n, s)| (n, s))

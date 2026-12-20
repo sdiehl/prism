@@ -30,10 +30,10 @@ examples/replay_concurrent.pr
 examples/same_fringe.pr
 examples/scheduler.pr
 examples/scheduler_policy.pr
+examples/stencil.pr
 examples/systemf.pr
 examples/systemf_dk.pr
 examples/trmc.pr
-examples/world.pr
 tests/cases/run/big_drop.pr
 tests/cases/run/big_show_overflow.pr
 tests/cases/run/cleanup_outer_abort.pr

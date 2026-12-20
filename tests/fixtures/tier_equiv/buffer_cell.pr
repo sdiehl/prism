@@ -1,0 +1,20 @@
+error Stop
+
+fn update(original : FloatBuf, stop : Bool) =
+  var b := original
+  let v =
+    try
+      b := tbuf_set(b, 0, tbuf_get(b, 0) + 1.0)
+      if stop then
+        throw Stop
+      tbuf_get(b, 0)
+    catch
+      Stop => tbuf_get(b, 0)
+  println(v)
+  println(tbuf_get(b, 0))
+
+fn main() =
+  let original = tbuf_new(2, 3.0)
+  update(original, true)
+  update(original, false)
+  println(tbuf_get(original, 0))

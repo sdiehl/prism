@@ -1,0 +1,3 @@
+import Syntax.Cursor (span_at)
+
+fn offset(n : Int) : Int = span_at(n).lo

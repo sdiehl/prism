@@ -1,0 +1,15 @@
+fn deep(n : Int) : Int =
+  if n == 0 then
+    0
+  else
+    1 + deep(n - 1)
+
+fn spin(n : Int) : Int = spin(n + 1)
+
+test fn before() = guard(1 + 1 == 2)
+
+test fn hangs() = guard(spin(0) == 0)
+
+test fn overflows() = guard(deep(100000000) == 0)
+
+test fn settled() = guard(2 + 2 == 4)

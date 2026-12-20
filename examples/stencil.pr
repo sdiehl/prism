@@ -1,0 +1,44 @@
+-- Jacobi relaxation on a square plate. The top edge is held at 1.0 and the
+-- other edges at 0.0. Each sweep replaces an interior point with the mean of
+-- its four neighbours, reading one buffer and writing the other.
+-- Try more sweeps to watch the centre approach 0.25.
+
+fn sweep(src : FloatBuf, dst : FloatBuf, n : Int) : FloatBuf =
+  var out := dst
+  var i := 1
+  while i < n - 1 do
+    var j := 1
+    while j < n - 1 do
+      let p = i * n + j
+      let s = tbuf_get(src, p - n)
+        + tbuf_get(src, p + n)
+        + tbuf_get(src, p - 1)
+        + tbuf_get(src, p + 1)
+      out := tbuf_set(out, p, 0.25 * s)
+      j += 1
+    i += 1
+  out
+
+fn jacobi(n : Int, sweeps : Int) : FloatBuf =
+  var a := tbuf_new(n * n, 0.0)
+  var b := tbuf_new(n * n, 0.0)
+  var k := 0
+  while k < n do
+    a := tbuf_set(a, k, 1.0)
+    b := tbuf_set(b, k, 1.0)
+    k += 1
+  var t := 0
+  while t < sweeps do
+    let next = sweep(a, b, n)
+    b := a
+    a := next
+    t += 1
+  a
+
+fn main() =
+  let n = 16
+  let plate = jacobi(n, 200)
+  let mid = n / 2
+  println("below the hot edge: {tbuf_get(plate, n + mid)}")
+  println("centre: {tbuf_get(plate, mid * n + mid)}")
+  println("above the cold edge: {tbuf_get(plate, (n - 2) * n + mid)}")

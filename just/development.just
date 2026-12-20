@@ -29,6 +29,11 @@ check FILE:
 tc +FILES: build-release
     PRISM_TOOL_PACKAGES_ROOT=packages ./target/release/prism bootstrap check {{ FILES }} --json
 
+# Report all checker gaps and exit nonzero until every source agrees.
+[group('development')]
+tc-coverage: build-release
+    @python3 scripts/bootstrap_coverage.py
+
 # Run the full test suite with compact output.
 [group('development')]
 t:

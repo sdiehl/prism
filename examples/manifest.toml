@@ -615,6 +615,11 @@ title = "Explicit state threading"
 category = "Functions"
 
 [[example]]
+path = "stencil.pr"
+title = "Jacobi stencil over two buffers"
+category = "Numerics"
+
+[[example]]
 path = "stlc.pr"
 title = "Simply typed lambda calculus"
 category = "Languages"

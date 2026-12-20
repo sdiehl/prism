@@ -339,6 +339,14 @@ fn scc_key(
         direct.extend(dependencies.direct_deps(*member));
     }
     for name in members.iter().chain(&direct) {
+        if let Some(updates) = core.ref_updates().get(name) {
+            field(&mut hasher, name.as_str().as_bytes());
+            field(
+                &mut hasher,
+                &serde_json::to_vec(updates)
+                    .map_err(|e| Error::InternalInvariant(e.to_string()))?,
+            );
+        }
         if let Some(sig) = core.aggregate_signatures().get(name) {
             field(&mut hasher, name.as_str().as_bytes());
             field(&mut hasher, shallow[name].as_bytes());

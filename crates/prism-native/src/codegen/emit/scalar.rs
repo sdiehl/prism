@@ -158,6 +158,7 @@ impl<I: Isa> Cg<'_, I> {
         index: &str,
         bits: &str,
         sym: &str,
+        moved: bool,
     ) -> String {
         let element = self.buffer_element(buffer, index);
         let header = self.dst(|i, b, d| i.inttoptr(b, d, buffer));
@@ -169,15 +170,20 @@ impl<I: Isa> Cg<'_, I> {
         let done = self.b.label();
         self.isa.cond_br(&mut self.b, &unique, &fast, &copy);
         self.isa.open_block(&mut self.b, &fast);
-        // The builtin borrows its input. Keep the result alive through
-        // the caller's release, just like the runtime's unique path.
-        self.isa
-            .call_void(&mut self.b, rt::RC_INC, &[buffer.into()]);
+        // A lent input stays with its owner, so the result takes a
+        // token of its own, just like the runtime's unique path.
+        if !moved {
+            self.isa
+                .call_void(&mut self.b, rt::RC_INC, &[buffer.into()]);
+        }
         self.isa.store(&mut self.b, bits, &element);
         self.isa.jump_merge(&mut self.b, &done, buffer);
         self.isa.open_block(&mut self.b, &copy);
         let fresh =
             self.dst(|i, b, d| i.call(b, d, sym, &[buffer.into(), index.into(), bits.into()]));
+        if moved {
+            self.rc_dec(buffer);
+        }
         self.isa.jump_merge(&mut self.b, &done, &fresh);
         let out = self.b.tmp();
         self.isa.open_merge(

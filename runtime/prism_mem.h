@@ -53,7 +53,10 @@ long prism_ref_get(long c);
 void prism_ref_set(long c, long v);
 long prism_tag(void *p);
 long prism_field(void *p, long i);
-void prism_effop_alloc(void);
+void *prism_alloc_closure(long n_words);
+void prism_effop_alloc(long op);
+extern long prism_queue_leaves;
+extern long prism_queue_nodes;
 void prism_drive_step(void);
 
 #endif /* PRISM_MEM_H */

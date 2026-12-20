@@ -559,7 +559,7 @@ b2:                                               ; preds = %entry
   %t4 = load i64, ptr %t3, align 8
   call void @prism_rc_inc.word(i64 %t4)
   %t6 = call i64 @prism_reuse_token(i64 %a0)
-  %t8 = call ptr @prism_alloc(i64 1)
+  %t8 = call ptr @prism_alloc_closure(i64 1)
   %t9 = getelementptr inbounds i8, ptr %t8, i64 8
   store i64 4254598669854025665, ptr %t9, align 8
   %t11 = getelementptr inbounds i8, ptr %t8, i64 24
@@ -647,15 +647,18 @@ done:                                             ; preds = %runtime, %bump, %en
 declare i64 @prism_reuse_token(i64) #0
 
 ; Function Attrs: nounwind
-declare ptr @prism_alloc(i64) #0
+declare ptr @prism_alloc_closure(i64) #0
 
 ; Function Attrs: nounwind
 declare ptr @prism_reuse_alloc(i64, i64) #0
 
 ; Function Attrs: nounwind
+declare ptr @prism_alloc(i64) #0
+
+; Function Attrs: nounwind
 define i64 @prismfn_main() #0 {
 entry:
-  %t1 = call ptr @prism_alloc(i64 0)
+  %t1 = call ptr @prism_alloc_closure(i64 0)
   %t2 = getelementptr inbounds i8, ptr %t1, i64 8
   store i64 4180332117194187166, ptr %t2, align 8
   %t4 = ptrtoint ptr %t1 to i64
@@ -680,7 +683,7 @@ b2:                                               ; preds = %entry
   %t18 = load i64, ptr %t17, align 8
   call void @prism_rc_inc.word(i64 %t18)
   call void @prism_rc_dec.word(i64 %t13)
-  %t22 = call ptr @prism_alloc(i64 0)
+  %t22 = call ptr @prism_alloc_closure(i64 0)
   %t23 = getelementptr inbounds i8, ptr %t22, i64 8
   store i64 6217696733472061813, ptr %t23, align 8
   %t25 = ptrtoint ptr %t22 to i64
@@ -821,7 +824,7 @@ entry:
   ]
 
 _lam4180332117194187166:                          ; preds = %entry
-  %_ac4180332117194187166 = call ptr @prism_alloc(i64 1)
+  %_ac4180332117194187166 = call ptr @prism_alloc_closure(i64 1)
   %_atp4180332117194187166 = getelementptr inbounds i8, ptr %_ac4180332117194187166, i64 8
   store i64 7170891667029511803, ptr %_atp4180332117194187166, align 8
   %_afp4180332117194187166_0 = getelementptr inbounds i8, ptr %_ac4180332117194187166, i64 24
@@ -833,7 +836,7 @@ _lam4254598669854025665:                          ; preds = %entry
   %_fp4254598669854025665_0 = getelementptr inbounds i8, ptr %_cp, i64 24
   %_fv4254598669854025665_0 = load i64, ptr %_fp4254598669854025665_0, align 8
   call void @prism_rc_inc.word(i64 %_fv4254598669854025665_0)
-  %_ac4254598669854025665 = call ptr @prism_alloc(i64 2)
+  %_ac4254598669854025665 = call ptr @prism_alloc_closure(i64 2)
   %_atp4254598669854025665 = getelementptr inbounds i8, ptr %_ac4254598669854025665, i64 8
   store i64 6383443721983455069, ptr %_atp4254598669854025665, align 8
   %_afp4254598669854025665_0 = getelementptr inbounds i8, ptr %_ac4254598669854025665, i64 24

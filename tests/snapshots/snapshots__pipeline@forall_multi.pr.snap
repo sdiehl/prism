@@ -296,7 +296,7 @@ source_filename = "prism"
 ; Function Attrs: nounwind
 define i64 @prismfn_main() #0 {
 entry:
-  %t1 = call ptr @prism_alloc(i64 0)
+  %t1 = call ptr @prism_alloc_closure(i64 0)
   %t2 = getelementptr inbounds i8, ptr %t1, i64 8
   store i64 4180332117194187166, ptr %t2, align 8
   %t4 = ptrtoint ptr %t1 to i64
@@ -305,7 +305,7 @@ entry:
   call void @prism_rc_dec.word(i64 %t4)
   %t10 = call i64 @prismap_2(i64 %t4, i64 %t8, i64 ptrtoint (ptr @.str0 to i64))
   call void @prism_rc_dec.word(i64 %t4)
-  %t12 = call ptr @prism_alloc(i64 0)
+  %t12 = call ptr @prism_alloc_closure(i64 0)
   %t13 = getelementptr inbounds i8, ptr %t12, i64 8
   store i64 6217696733472061813, ptr %t13, align 8
   %t15 = ptrtoint ptr %t12 to i64
@@ -318,7 +318,7 @@ entry:
 }
 
 ; Function Attrs: nounwind
-declare ptr @prism_alloc(i64) #0
+declare ptr @prism_alloc_closure(i64) #0
 
 ; Function Attrs: nounwind
 declare void @prism_rc_inc(i64) #0

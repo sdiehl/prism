@@ -589,9 +589,19 @@ impl ElaboratedCore {
 /// let _ = LoweredCore::new(Core { fns: Vec::new() });
 /// ```
 #[derive(Clone, Debug)]
-pub struct LoweredCore(Core, pub(super) BTreeMap<Sym, NativeSignature>);
+pub struct LoweredCore(
+    Core,
+    pub(super) BTreeMap<Sym, NativeSignature>,
+    pub(super) BTreeMap<Sym, BTreeMap<Sym, Sym>>,
+);
 
 impl LoweredCore {
+    /// Verified early releases, keyed by owning function and unique result binder.
+    #[must_use]
+    pub const fn ref_updates(&self) -> &BTreeMap<Sym, BTreeMap<Sym, Sym>> {
+        &self.2
+    }
+
     /// Monomorphic aggregate witnesses retained at verified erasure.
     /// Structural input has no witnesses and uses the ordinary word ABI.
     #[must_use]
@@ -602,7 +612,7 @@ impl LoweredCore {
     /// Wrap output that the checked public transition already validated.
     #[must_use]
     pub(super) const fn new(core: Core) -> Self {
-        Self(core, BTreeMap::new())
+        Self(core, BTreeMap::new(), BTreeMap::new())
     }
 }
 

@@ -18,7 +18,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use imbl::OrdMap;
 use prism_common::sym::Sym;
-use prism_syntax::names::{self, ENTRY_POINT};
+use prism_syntax::names;
 
 use super::super::specialize_support::Rewrite;
 use super::super::verify::VerifyEnv;
@@ -707,13 +707,7 @@ pub(super) fn split(
         output.push(rewriter.rewritten_function(source, names[&instance], &loc));
     }
 
-    if output
-        .iter()
-        .any(|function| function.name().as_str() == ENTRY_POINT)
-    {
-        let live = super::reachable(&output);
-        output.retain(|function| live.contains(&function.name()));
-    }
+    super::retain_reachable(&mut output);
     verify(UncheckedTypedCore::<ArenaPrepared>::new(output), env).map_err(|violations| {
         TypedCoreEffectLoweringFailure::Verification {
             first: violations

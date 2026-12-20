@@ -128,7 +128,7 @@ impl NativeArtifactCache {
         roots: &[Root],
         cfg: &Config,
     ) -> Result<Option<Self>, Error> {
-        if !cfg.flags().compiler_cache || cfg.flags().store {
+        if !cfg.flags().compiler_cache || cfg.flags().store || cfg.flags().testing_proposal() {
             return Ok(None);
         }
         let store = cfg.open_store()?;
@@ -156,7 +156,7 @@ impl NativeArtifactCache {
         native_kont_table: &str,
         cfg: &Config,
     ) -> Result<Option<Self>, Error> {
-        if !cfg.flags().compiler_cache || cfg.flags().store {
+        if !cfg.flags().compiler_cache || cfg.flags().store || cfg.flags().testing_proposal() {
             return Ok(None);
         }
         let store = cfg.open_store()?;
@@ -441,7 +441,7 @@ fn lowered_core_identity(core: &LoweredCore) -> Result<Vec<u8>, Error> {
         .iter()
         .map(|(n, s)| (n.as_str(), s))
         .collect::<BTreeMap<_, _>>();
-    serde_json::to_vec(&(&**core, signatures)).map_err(|error| {
+    serde_json::to_vec(&(&**core, signatures, core.ref_updates())).map_err(|error| {
         Error::InternalInvariant(format!("serialize lowered core for cache key: {error}"))
     })
 }
@@ -598,7 +598,7 @@ impl SummaryCache {
         roots: &[Root],
         cfg: &Config,
     ) -> Result<Option<Self>, Error> {
-        if !cfg.flags().compiler_cache || cfg.flags().store {
+        if !cfg.flags().compiler_cache || cfg.flags().store || cfg.flags().testing_proposal() {
             return Ok(None);
         }
         let store = cfg.open_store()?;

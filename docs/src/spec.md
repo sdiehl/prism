@@ -643,7 +643,7 @@ A `type` declaration introduces an **algebraic data type**: a **sum** of constru
 
 A **`newtype`** is a data type with exactly one single-field constructor: a type distinct from its payload, with no runtime wrapper. An `alias` on a type expression is a transparent synonym, interchangeable with its definition. An `alias` whose body is a row literal is a **row alias**, the same transparency for a set of effect labels: usable wherever a row is written, expanded before checking, and composable with other aliases ([composing rows](#composing-rows)); a row alias takes no parameters.
 
-A `deriving (C, ...)` clause generates the named instances structurally from the declaration. `Eq`, `Ord`, `Show`, `Hash`, `Lens`, and `Plate` derive everywhere; `Serialize`, `Stable`, `ToJson`, `FromJson`, and `Arbitrary` derive against their opt-in modules; `Identifiable` abbreviates the identity bundle. Each mechanism, its laws, and the instance a clause stands for are specified in [deriving](#deriving).
+A `deriving (C, ...)` clause generates the named instances structurally from the declaration. `Eq`, `Ord`, `Show`, `Hash`, `Lens`, `Plate`, and `Traverse` derive everywhere; `Serialize`, `Stable`, `ToJson`, `FromJson`, and `Arbitrary` derive against their opt-in modules; `Identifiable` abbreviates the identity bundle. Each mechanism, its laws, and the instance a clause stands for are specified in [deriving](#deriving).
 
 ### 6.10 Records {#record-types}
 
@@ -747,7 +747,7 @@ Classes remain single-parameter; multi-parameter classes are not supported.
 
 A `deriving (C, ...)` clause on a `type` or `newtype` declaration generates the named instances structurally from the declaration.[^deriving-lineage] Derived code is ordinary checked code: a derived instance and its hand-written equivalent are indistinguishable downstream, in coherence, in dispatch, and in behavior. Each subsection below shows a clause beside the instance it stands for, the same program written both ways; both tabs typecheck and print the same thing, which is the whole claim.
 
-Most derivations are **compositional**: they convert each component through the component's own instance, so a field whose type lacks the instance is a compile error at that field. `Plate` alone is **structural**, taking components apart by their declarations instead of by dispatch ([below](#deriving-plate)). `Eq`, `Ord`, `Show`, `Hash`, `Lens`, and `Plate` derive everywhere; `Serialize` and `Stable` derive against `import Wire`, `ToJson` and `FromJson` against `import Json`, and `Arbitrary` against `import Test`.
+Most derivations are **compositional**: they convert each component through the component's own instance, so a field whose type lacks the instance is a compile error at that field. `Plate` and `Traverse` are **structural**, taking components apart by their declarations instead of by dispatch ([below](#deriving-plate)). `Eq`, `Ord`, `Show`, `Hash`, `Lens`, `Plate`, and `Traverse` derive everywhere; `Serialize` and `Stable` derive against `import Wire`, `ToJson` and `FromJson` against `import Json`, and `Arbitrary` against `import Test`.
 
 [^deriving-lineage]: `deriving` continues the long tradition of datatype-generic programming in Haskell, where the language report blessed a small fixed list of derivable classes and decades of research grew around generalizing it: scrapped boilerplate, generic representation types, generic deriving. Prism keeps to the GHC tradition rather than going full generics: every derivation is a fixed, compiler-owned schema over the declaration, with no representation type, no user-programmable deriving, and nothing to import before a clause works. What is lost in extensibility is kept in coherence and determinism, one canonical instance per clause, identical on every backend. See Lämmel and Peyton Jones, "Scrap Your Boilerplate" (TLDI 2003); Magalhães, Dijkstra, Jeuring, and Löh, "A Generic Deriving Mechanism for Haskell" (Haskell Symposium 2010); and, for the ancestor `Plate` most directly continues, Mitchell and Runciman, "Uniform Boilerplate and List Processing" (Haskell Workshop 2007).
 
@@ -939,6 +939,25 @@ fn main() =
 {{#endtab }}
 
 {{#endtabs }}
+
+#### deriving (Traverse) {#deriving-traverse}
+
+`traverse_children(x, visit)` replaces each immediate child of the same type as `x`, threading the visitor's effects in left-to-right field and list order. It follows the same paths through tuples, options and mutually recursive declarations as [Plate](#deriving-plate). It skips the root and leaves each replacement alone. A leaf invokes the visitor zero times.
+
+```prism
+type Tree = Tip(Int) | Fork(Tree, Tree) deriving (Traverse, Show)
+
+fn number(t : Tree) : Tree ! {IO} =
+  match t of
+    Tip(n) =>
+      println(show(n))
+      Tip(n + 1)
+    branch => traverse_children(branch, number)
+
+fn main() = println(show(number(Fork(Tip(1), Tip(2)))))
+```
+
+The example prints `1`, then `2`, then `Fork(Tip(2), Tip(3))`. The recursive call controls descent, so a checker can extend its scope at a binder or skip a subtree. The method has type `(a, (a) -> a ! {| e}) -> a ! {| e}` given `Traverse(a)`. The separate `Traversable` class visits container elements.
 
 #### deriving (Plate) {#deriving-plate}
 
@@ -1700,6 +1719,8 @@ Both calls print `released` before their answers: `6` on the normal path and `-1
 The cleanup's own effects are ordinary events. A recorded run logs the capability reads its cleanups perform, and the replay of that run runs each cleanup exactly once, as the recorded run did. A cleanup still owed is an obligation of the process that installed the handler, so a continuation that owes one does not travel: [sealing](#suspend-and-resume) it is refused as `Bracketed`. A handler that carries the clause and owes nothing moves like any other. Every lowering either honours the clause or declines the program in favour of one that does, so the interpreter and a native build print the same cleanups in the same order.
 
 ### 8.21 TCP readiness and replay {#tcp-readiness-and-replay}
+
+The default TCP handler gives each accept, connect, receive or send 30 seconds. The connect deadline starts after name resolution and covers all returned addresses. Interrupted calls share the original deadline. Expiry returns `TimedOut`.
 
 For TCP readiness, call `Net.run_reactor` inside `Net.with_sources`. The group owns its sockets until the scheduler returns. Give each worker a zero-based index into the group. A worker calls `Concurrent.await_ready(i)` and asks the owner to accept or read on its behalf. Opening a connection and writing to it can still block.
 
@@ -2702,6 +2723,8 @@ test fn double_of_three_is_six() =
 ```
 
 `prism test` accepts a project, one source file, or the enclosing project by default. Project discovery includes tests in every project-owned module, even modules unreachable from the executable entry point, and integration modules are checked as package consumers that see only the public API. Logical test identities and execution order are deterministic; the positional `FILTER` argument with `--exact`, plus `--list`, `--no-run`, `--format human|json`, `--show-output`, and `--fail-if-no-tests`, select or report the same manifest without changing it. Each test runs in a fresh interpreter world with captured output, so state and effects cannot leak between tests.
+
+The command line runs tests in a worker process. A test that outlives `--timeout SECONDS` (default 60) is stopped and reported as `TIMEOUT`, and the remaining tests continue in a fresh worker. A test whose interpreter stack passes 500,000 frames is reported as `OVERFLOW`. A worker that dies is reported against the test it was running as `PANIC`, `OVERFLOW` when it ran out of stack or memory, or `SIGNAL` with the signal number. These are distinct from `FAILED`, which means an assertion did not hold, and from `FAULT`, which means the program raised a runtime fault or spent its step budget.
 
 The `Test` module's assertions fail a test with a structured report rather than a bare `fail()`: `fail_with(message)`, `expect(cond, message)`, `expect_equal(expected, actual)` for any type with `Eq` and `Show`, and `expect_text(expected, actual)` for strings. A failing equality reports both values and, when either spans lines, a line diff; the JSON events carry the same fields. A comment `-- test: skip(reason)` directly above a `test fn` reports the test as skipped with its reason instead of running it, and `-- test: tags(a, b)` labels it for `--tag a`, which selects the tests carrying any requested tag. An unrecognized `-- test:` line is an error. `--junit PATH` additionally writes the results as JUnit XML, one suite per module, with no timings, so the file is deterministic.
 

@@ -10,17 +10,22 @@ import tempfile
 
 import lexperf as lex
 
-VERSION = "0.30.0"
-REVISION = "3b608ca42dd670da82849a6a7772773daa60768a"
+VERSION = "0.31.0"
+REVISION = "e23401d14c84b6bb045319727e0a8debf8703dfc"
 TARGET = lex.ROOT / "target/bootstrap-previous"
 REPORT = TARGET / "compatibility.json"
 COMPONENTS = ("syntax_worker", "Bootstrap", "coreprobe")
+SOLVER = Path("packages/tc/src/Tc.pr")
+# Only the pinned prelude lacks traverse_children.
+PLATE_ADAPTER = Path("benches/compat/PlateTraverse.pr.in")
+ADAPTER_MODULE = PLATE_ADAPTER.with_suffix("")
 SOURCES = (
     Path("benches/syntax_worker.pr"),
     Path("benches/coreprobe.pr"),
     Path("benches/compat/ProbeWord.pr"),
     Path("packages/tc/src/Bootstrap.pr"),
-    Path("packages/tc/src/Tc.pr"),
+    SOLVER,
+    PLATE_ADAPTER,
 )
 BUILD_TIMEOUT = 900
 
@@ -49,6 +54,9 @@ def compiler(tmp):
     root = tmp / "release"
     root.mkdir()
     run(["tar", "-xf", archive, "-C", root], tmp)
+    # The pinned build script embeds its extraction directory with env!.
+    # Archive mtimes let Cargo reuse a script pointing at a deleted checkout.
+    (root / "crates/prism-compiler/build.rs").touch()
     print("Building pinned Prism", VERSION, flush=True)
     run(
         [
@@ -67,6 +75,18 @@ def compiler(tmp):
     if run([cli, "--version"], root).decode().strip() != f"prism {VERSION}":
         raise ValueError("wrong compiler version")
     return cli
+
+
+def adapt_solver(path):
+    """Keep the solver body intact and supply its visitor through v0.31 Plate."""
+    source = path.read_text()
+    clause = "  deriving (Eq, Show, Traverse)"
+    if source.count(clause) != 1:
+        raise ValueError("review the VTy derivation for the pinned compiler")
+    adapted = source.replace(clause, "  deriving (Eq, Show, Plate)")
+    adapter = f"import {ADAPTER_MODULE.stem} (traverse_children)"
+    path.write_text(f"{adapter}\n{adapted}")
+    return lex.bytes_identity(path.read_bytes(), path.name)
 
 
 def check():
@@ -89,8 +109,12 @@ def check():
             dest = src / (
                 path.relative_to(syntax.parent) if syntax in path.parents else path.name
             )
+            if path == PLATE_ADAPTER:
+                dest = src / ADAPTER_MODULE.name
             dest.parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(path, dest)
+        print("Using the Plate adapter for VTy in the temporary solver", flush=True)
+        solver = adapt_solver(src / SOLVER.name)
         library = run([cli, "dump", "stdlib-hash", "syntax_worker.pr"], src)
         outputs = {}
         for component in COMPONENTS:
@@ -123,6 +147,7 @@ def check():
             compiler=lex.file_identity(cli),
             library=lex.bytes_identity(library, "stdlib"),
             sources=inputs,
+            compatibility=dict(adapter=str(PLATE_ADAPTER), solver=solver),
             components=outputs,
             frame=lex.file_identity(frame) | {"path": "frame"},
         )

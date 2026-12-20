@@ -10,7 +10,7 @@ The ordinary productions below are direct recursive descent.  Only the prefix/in
 
 ### `parse_expr`
 
-```prism,sig,h-0336e7c21b89575e3a95629620718cbd19525b3f418348db07c6dc1079bde68e
+```prism,sig,h-096e386d3de156198bce7c0c7dc9f590c3d880e553a5902fbb4ff5d7efb97441
 parse_expr : (Syntax.Cursor.Cursor, Int) -> Syntax.Parse.Support.Parsed(Syntax.Ast.Sp(Syntax.Ast.Expr))
 ```
 
@@ -18,7 +18,7 @@ Parse one expression from `c`, leaving the first following token unconsumed. The
 
 ### `parse_expr_or_block`
 
-```prism,sig,h-7dcaf6cfa3b14d0c6d29c0fd1a97e0d88ac56f5c32f71fb8a07eb319d6da92ae
+```prism,sig,h-4dce767c5c6ee3eb3f6a56a7e681260482907aecc565fb1ecdf172bccd2a07c2
 parse_expr_or_block : (Syntax.Cursor.Cursor, Int) -> Syntax.Parse.Support.Parsed(Syntax.Ast.Sp(Syntax.Ast.Expr))
 ```
 

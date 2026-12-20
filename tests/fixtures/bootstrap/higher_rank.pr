@@ -1,0 +1,19 @@
+fn both(g : forall a. (a) -> a) : (Int, Bool) = (g(1), g(true))
+
+fn use_both() : (Int, Bool) = both(\(x) -> x)
+
+fn shadow(x : a, g : forall a. (a) -> a) : (a, Bool) = (x, g(false))
+
+type Poly = Poly(forall a. (a) -> a)
+
+fn unpack(p : Poly) : (Int, Bool) =
+  match p of
+    Poly(f) => (f(1), f(true))
+
+fn pack() : Poly = Poly(\(x) -> x)
+
+fn apply_int(g : (Int) -> Int) : Int = g(1)
+
+fn narrow_domain(use : (forall a. (a) -> a) -> Int) : Int = use(\(x) -> x)
+
+fn from_concrete() : Int = narrow_domain(apply_int)

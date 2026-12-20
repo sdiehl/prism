@@ -57,8 +57,8 @@ pub use effect_lower::{
     prepare_with_options as prepare_effects_with_options, EffectPlan, Prepared, TypedLowering,
 };
 pub use ownership::source_ownership;
-pub use rc::insert_rc;
-pub use reuse::reuse;
+pub use rc::{insert_rc, insert_rc_except};
+pub use reuse::{reuse, reuse_except};
 pub use verify::{
     instantiate_constructor, instantiate_fn, instantiate_operation, instantiate_value_scheme,
     scheme_to_fn_sig,

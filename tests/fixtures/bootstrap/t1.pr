@@ -76,24 +76,18 @@ fn duplicate(x) =
   let y = x
   (y, y)
 
--- Lists are deliberately outside T1. They count as uncovered syntax without
--- turning an otherwise matching shadow run into a disagreement.
 fn later() : List(Int) = [1, 2]
 
--- So is a quantifier written inside a signature: the canonical spelling
--- normalizes one leading `forall` and nothing deeper, so an inner binder would
--- keep its written name and two alpha-variants would compare unequal.
+-- Keep the inner quantifier scoped to the parameter.
 fn nested(g : forall a. (a) -> a) : Int = 1
 
 -- The applied head is a quantified variable shared by the argument and result.
 fn higher_kinded(x : f(Int)) : f(Int) = x
 
--- Rank-n types are refused at every annotation site, not only in a declaration
--- signature, so the compatibility conversion in the checker cannot erase one.
+-- An expression annotation opens its own binder.
 fn annotated_nested() : Int = (\(value) -> value : forall a. (a) -> a)(1)
 
--- Constructor metadata is another route into type conversion. Using a
--- constructor with a rank-n field must be uncovered for the same reason.
+-- The constructor field preserves its polymorphic type.
 fn rankn_field(value : Ranked) : Int =
   match value of
     Ranked(_f) => 1

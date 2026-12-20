@@ -1,5 +1,7 @@
 //! Test runner: resolve, discover/check, select, then execute each selected test
-//! serially in logical-ID order, each in a fresh interpreter world.
+//! serially in logical-ID order, each in a fresh interpreter world. The command
+//! line runs them in a worker process (see `worker`), so a test that hangs or
+//! takes its process down fails alone.
 //!
 //! Per test the runner synthesizes a private harness entry that calls the test
 //! under a `Fail` handler and yields an `Int` sentinel (0 pass, 1 `fail()`), runs
@@ -11,7 +13,8 @@
 // Both write traits are in scope: `io::Write` for the byte sinks (stdout, the
 // event buffer) and `fmt::Write` (anonymously, to avoid the name clash) so
 // `writeln!` can render the `--list` output into a `String`.
-use prism_common::limits::DEFAULT_TEST_STEPS;
+use prism_common::limits::{DEFAULT_TEST_FRAMES, DEFAULT_TEST_STEPS};
+use serde::{Deserialize, Serialize};
 use std::fmt::Write as _;
 use std::io::{self, Cursor, Write};
 use std::panic::{catch_unwind, AssertUnwindSafe};
@@ -21,17 +24,18 @@ use crate::cli::test::TestOptions;
 use crate::cli::{enclosing_project, is_project, CmdError, CmdResult, TEST_WITHOUT_PATH};
 use crate::driver::{interpret_io_on_with_args_policy, IoPolicy};
 use crate::error::Error;
-use crate::eval::{Run, Rv};
+use crate::eval::{Budget, Run, Rv, STACK_OVERFLOW};
 use crate::names::bare_name;
 use crate::sym::Sym;
 use crate::Config;
 
 use super::discovery::{self, TestPlan, TestTarget};
+use super::worker::{self, Pool};
 use super::{decode_failure, events, junit, report, Failure, TEST_FAILURE_SCHEMA};
 
 /// How a test finished. `None` kind is a pass; a `Some(kind)` is a failure of
 /// that class.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) enum OutcomeKind {
     /// The built-in `fail()` operation (or a structured test failure) fired.
     Fail,
@@ -43,6 +47,15 @@ pub(crate) enum OutcomeKind {
     UnhandledEffect,
     /// The test called `exit(code)`; any exit, even zero, is a failure.
     Exit,
+    /// The test ran out of room: its stack passed the frame limit, or its
+    /// worker exhausted the host stack or heap.
+    Overflow,
+    /// The runner panicked while it ran the test.
+    Panic,
+    /// The test outlived its wall-clock deadline and was stopped.
+    Timeout,
+    /// A signal killed the test's worker.
+    Signal,
     /// The harness itself could not be built or run (a compile/harness fault),
     /// reported separately from a test failure.
     Infrastructure,
@@ -84,7 +97,7 @@ impl Outcome {
         }
     }
 
-    const fn fail(kind: OutcomeKind, message: String, output: String) -> Self {
+    pub(crate) const fn fail(kind: OutcomeKind, message: String, output: String) -> Self {
         Self {
             kind: Some(kind),
             message,
@@ -126,6 +139,14 @@ pub(crate) fn run(file: Option<&Path>, options: &TestOptions, cfg: &Config) -> C
     let input = resolve_input(file)?;
     let plan = discover(&input, cfg).map_err(|e| (e, String::new(), input.display_name()))?;
     let selected = select(&plan, options).map_err(|e| (e, String::new(), input.display_name()))?;
+
+    if let Some(skip) = options.worker {
+        let stdout = io::stdout();
+        let _ = worker::serve(&mut stdout.lock(), skip, selected.len(), |index| {
+            run_one(selected[index], cfg, options)
+        });
+        return Ok(());
+    }
 
     if options.list {
         list(&selected, options);
@@ -330,8 +351,10 @@ fn execute(
 
     let mut tally = Tally::default();
     let mut results = Vec::with_capacity(selected.len());
-    for target in selected {
-        let outcome = run_one(target, cfg, options);
+    let mut pool = options.isolation.as_ref().map(Pool::new);
+    for (index, target) in selected.iter().enumerate() {
+        let isolated = pool.as_mut().map(|pool| pool.outcome(index));
+        let outcome = isolated.unwrap_or_else(|| run_one(target, cfg, options));
         tally.record(&outcome);
         if options.json {
             let _ = events::emit_outcome(
@@ -350,6 +373,9 @@ fn execute(
             );
         }
         results.push((target.descriptor.logical_id.clone(), outcome));
+    }
+    if let Some(pool) = pool {
+        pool.close();
     }
 
     if let Some(path) = &options.junit {
@@ -400,6 +426,10 @@ pub(crate) const fn public_status(outcome: &Outcome) -> super::TestStatus {
         Some(OutcomeKind::Fault) => super::TestStatus::Fault,
         Some(OutcomeKind::UnhandledEffect) => super::TestStatus::UnhandledEffect,
         Some(OutcomeKind::Exit) => super::TestStatus::Exit,
+        Some(OutcomeKind::Overflow) => super::TestStatus::Overflow,
+        Some(OutcomeKind::Panic) => super::TestStatus::Panic,
+        Some(OutcomeKind::Timeout) => super::TestStatus::Timeout,
+        Some(OutcomeKind::Signal) => super::TestStatus::Signal,
         Some(OutcomeKind::Infrastructure) => super::TestStatus::Infrastructure,
     }
 }
@@ -474,7 +504,7 @@ pub(crate) fn event_bytes(
 fn run_one(target: &TestTarget, cfg: &Config, options: &TestOptions) -> Outcome {
     catch_unwind(AssertUnwindSafe(|| execute_one(target, cfg, options))).unwrap_or_else(|_| {
         Outcome::fail(
-            OutcomeKind::Infrastructure,
+            OutcomeKind::Panic,
             "test runner panicked".into(),
             String::new(),
         )
@@ -497,7 +527,10 @@ fn execute_one(target: &TestTarget, cfg: &Config, options: &TestOptions) -> Outc
         super::property::arguments(options),
         IoPolicy::Test {
             entry,
-            steps: options.max_steps.unwrap_or(DEFAULT_TEST_STEPS),
+            budget: Budget {
+                steps: options.max_steps.unwrap_or(DEFAULT_TEST_STEPS),
+                frames: Some(DEFAULT_TEST_FRAMES),
+            },
         },
     );
     let output = String::from_utf8_lossy(&sink).into_owned();
@@ -527,6 +560,8 @@ fn error_kind(error: &Error) -> OutcomeKind {
         Error::RuntimeEvaluation(m) | Error::RuntimeReplay(m) | Error::RuntimeDebugger(m) => {
             if m.contains("unhandled effect") {
                 OutcomeKind::UnhandledEffect
+            } else if m.starts_with(STACK_OVERFLOW) {
+                OutcomeKind::Overflow
             } else {
                 OutcomeKind::Fault
             }

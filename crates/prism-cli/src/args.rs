@@ -441,6 +441,9 @@ enum Cmd {
         /// Bound interpreter transitions per test, including generation and shrinking (default 10,000,000)
         #[arg(long)]
         max_steps: Option<usize>,
+        /// Stop a test after this many wall-clock seconds (default 60)
+        #[arg(long, value_name = "SECONDS")]
+        timeout: Option<u64>,
         /// Make an empty selection a command failure
         #[arg(long)]
         fail_if_no_tests: bool,
@@ -453,6 +456,9 @@ enum Cmd {
         /// Keep the compiler session alive and re-run tests when sources change
         #[arg(long)]
         watch: bool,
+        /// Serve as a test worker, skipping this many selected tests
+        #[arg(long, hide = true, value_name = "SKIP")]
+        worker: Option<usize>,
     },
     /// Content-addressed store verbs
     #[command(subcommand)]
@@ -477,6 +483,9 @@ enum BootstrapCmd {
         /// One or more `.pr` files or projects to shadow-check
         #[arg(required = true)]
         files: Vec<PathBuf>,
+        /// Check files as imported modules relative to this library directory
+        #[arg(long)]
+        library_root: Option<PathBuf>,
         /// Compile the Prism checker once and run it natively on each target
         #[arg(long)]
         native: bool,
@@ -966,6 +975,8 @@ fn test_dispatch(cmd: Cmd, cfg: &crate::Config) -> CmdResult {
         tags,
         junit,
         watch,
+        timeout,
+        worker,
     } = cmd
     else {
         unreachable!("test_dispatch takes a test command")
@@ -984,8 +995,13 @@ fn test_dispatch(cmd: Cmd, cfg: &crate::Config) -> CmdResult {
         fail_if_no_tests,
         tags,
         junit,
+        isolation: worker
+            .is_none()
+            .then(|| cli::test::Isolation::current(timeout))
+            .flatten(),
+        worker,
     };
-    if watch {
+    if watch && worker.is_none() {
         cli::watch_test_cmd(file.as_deref(), &options, cfg)
     } else {
         cli::test::test_cmd(file.as_deref(), &options, cfg)
@@ -1187,7 +1203,8 @@ fn dispatch(cmd: Cmd, cfg: &crate::Config) -> CmdResult {
             files,
             json,
             native,
-        }) => cli::bootstrap::check_cmd(&files, json, native, cfg),
+            library_root,
+        }) => cli::bootstrap::check_cmd(&files, json, native, library_root.as_deref(), cfg),
         Cmd::Explain { code } => cli::explain::explain_cmd(&code),
         cmd @ Cmd::Test { .. } => test_dispatch(cmd, cfg),
         Cmd::Verify {

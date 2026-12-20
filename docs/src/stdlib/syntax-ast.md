@@ -39,7 +39,7 @@ A kind: the classifier of a type parameter. Ground kinds classify types, rows, a
 ### `EffLabel`
 
 ```prism,def,h-6e73853e631348715f3a7b909d5326292a6b831024158048de94f33b6bef8cd4
-type EffLabel = EffLabel { name: String, args: List(Ty) }
+type EffLabel = EffLabel { name: String, args: List(Ty) } deriving (Eq)
 ```
 
 One effect label: an effect name applied to zero or more type arguments, as it appears in an effect row or an effect alias.
@@ -47,7 +47,7 @@ One effect label: an effect name applied to zero or more type arguments, as it a
 ### `Row`
 
 ```prism,def,h-17dabfed861d18e5124521168495cc6347a19a3baab4f7b90e7306ca5f8da635
-type Row = Row { labels: List(EffLabel), tail: Option(String) }
+type Row = Row { labels: List(EffLabel), tail: Option(String) } deriving (Eq)
 ```
 
 An effect row: the labels present plus an optional row-variable tail. The empty row and a tail-less label list share this one shape.
@@ -76,6 +76,7 @@ type Ty
   | TyRowLit(Row)
   | TyNat(Int)
   | TyUsage(Ty, List(String))
+  deriving (Eq)
 ```
 
 A surface type. Ground types, type variables, applications, function types with an effect row, saturated constructors, tuples, unboxed aggregates, row literals, type-level naturals, and usage-qualified types.
@@ -83,7 +84,7 @@ A surface type. Ground types, type variables, applications, function types with 
 ### `CField`
 
 ```prism,def,h-21d12a4db0bb1933d5c71ce932e8574295b9938269fb4edd8eb5c76362d4ed55
-type CField = CField { name: String, ty: Ty }
+type CField = CField { name: String, ty: Ty } deriving (Eq)
 ```
 
 A named field carrying a type: a record constructor field or an unboxed record field.

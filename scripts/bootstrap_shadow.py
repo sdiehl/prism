@@ -24,6 +24,16 @@ SELF = (
     "lib/std/Syntax/Parse.pr",
     SOURCE,
 )
+PACKAGE_INPUTS = (
+    "packages/lint/src/Pragma.pr",
+    "packages/spectra/src/Theme.pr",
+    "packages/tc/src/Tc.pr",
+    "packages/typst/src/Typst.pr",
+    "packages/tzdb/src/Tzdb.pr",
+)
+BLOCK_DEPTH = 128
+BRACKET_DEPTH = 2048
+INTERPOLATION_DEPTH = 64
 TIMEOUT = 60
 MAX_RESPONSE = 1024
 MAX_INPUT = 4 * 1024 * 1024
@@ -193,7 +203,79 @@ def check_lex_errors(client, source, output, schemas, doc):
     return checked
 
 
-def session(binary, identity, paths, schemas, directory, *, streams=None):
+def stress_inputs(directory):
+    brackets = directory / "brackets.pr"
+    brackets.write_text(
+        "fn deep() = " + "(" * BRACKET_DEPTH + "1" + ")" * BRACKET_DEPTH + "\n"
+    )
+    interpolation = directory / "interpolation.pr"
+    interpolation.write_text(
+        "fn deep() = "
+        + '"λ{' * INTERPOLATION_DEPTH
+        + '"x"'
+        + '}"' * INTERPOLATION_DEPTH
+        + "\n"
+    )
+    blocks = directory / "blocks.pr"
+    lines = ["fn blocks() ="]
+    for level in range(1, BLOCK_DEPTH + 1):
+        indent = "    " * (level - 1)
+        lines.append(indent + "  match 1 of")
+        lines.append(indent + "    _ =>")
+    lines.append("    " * BLOCK_DEPTH + "  0")
+    blocks.write_text("\n".join(lines) + "\n")
+    return [*PACKAGE_INPUTS, brackets, interpolation, blocks]
+
+
+def diagnostics(directory, paths):
+    # Move the known faults across real module boundaries and deep expressions.
+    # The Rust diagnostic supplies the byte offset and message for each new text.
+    fixtures = lex.ROOT / "tests/fixtures/syntax"
+    harness = directory / "diagnose"
+    subprocess.run(
+        [CLI, fixtures / "consumers/diag_check.pr", "-o", harness],
+        check=True,
+        timeout=TIMEOUT,
+    )
+    source = directory / "invalid.pr"
+    frame = directory / "diagnostic.json"
+    rows = []
+    for fixture in sorted(fixtures.glob("malformed_*.syntax-diagnostics.json")):
+        fault = json.loads(fixture.read_bytes())
+        diag = fault["diagnostics"][0]
+        if diag["phase"] != "lex":
+            continue
+        for path in paths:
+            prefix = Path(path).read_bytes() + "\n-- λ\r\n".encode()
+            source.write_bytes(prefix + fault["source"]["text"].encode())
+            frame.write_bytes(dump("syntax-diagnostics", source))
+            [actual] = json.loads(frame.read_bytes())["diagnostics"]
+            if (
+                actual["code"] != diag["code"]
+                or actual["span"][0] != len(prefix) + diag["span"][0]
+            ):
+                raise ValueError(f"wrong Rust rejection for {path} + {fixture.name}")
+            verdict = subprocess.check_output(
+                [harness, frame], timeout=TIMEOUT
+            ).decode()
+            if not verdict.startswith(f"ok {diag['code']} "):
+                raise ValueError(f"{path} + {fixture.name}: {verdict}")
+            rows.append(
+                dict(
+                    source=lex.file_identity(source),
+                    prefix=str(path),
+                    code=actual["code"],
+                    offset=actual["span"][0],
+                )
+            )
+    if not rows:
+        raise ValueError("no generated diagnostic cases")
+    return rows
+
+
+def session(
+    binary, identity, paths, schemas, directory, *, streams=None, tokens_only=False
+):
     source, output = directory / "source", directory / "output"
     if lex.file_identity(binary) != identity:
         raise ValueError("worker binary changed since build")
@@ -219,6 +301,8 @@ def session(binary, identity, paths, schemas, directory, *, streams=None):
                 )
             for phase, schema in zip(PHASES, schemas):
                 if phase == SURFACE_PHASE:
+                    if tokens_only:
+                        continue
                     expected = dump(phase, path)
                 output.unlink(missing_ok=True)
                 start = time.perf_counter()
@@ -273,6 +357,14 @@ def main():
             schemas=schemas,
             stdlib=lex.bytes_identity(dump("stdlib-hash", SELF[0]), "stdlib"),
             sessions=[],
+        )
+        stress = stress_inputs(root)
+        receipt["diagnostics"] = diagnostics(root, stress)
+        receipt["tokens"] = session(
+            binary, identity, stress, schemas, root, tokens_only=True
+        )
+        print(
+            f"{len(stress)} token streams matched, {len(receipt['diagnostics'])} generated diagnostics matched"
         )
         for label, order in (("forward", paths), ("reverse", reversed(paths))):
             directory = root / label

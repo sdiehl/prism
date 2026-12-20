@@ -97,6 +97,7 @@ type CoreTypeSlot = super::super::CoreType;
 
 struct Inserter<'a> {
     sigs: &'a Sigs,
+    borrow_aliases: bool,
     scope: Scope,
     fresh: Fresh,
     tasks: Vec<Task>,
@@ -109,6 +110,7 @@ impl<'a> Inserter<'a> {
         Self {
             sigs,
             scope: Scope::new(),
+            borrow_aliases: true,
             fresh: Fresh::new(),
             tasks: Vec::new(),
             comps: Vec::new(),
@@ -424,7 +426,8 @@ impl<'a> Inserter<'a> {
             .filter(|name| state.live.contains(name))
             .copied()
             .collect();
-        let alias = step.binder.name.as_str() != "_"
+        let alias = self.borrow_aliases
+            && step.binder.name.as_str() != "_"
             && alias_source(step.first.as_ref().expect("spine first is present"))
                 .is_some_and(|name| state.borrowed.contains(&name));
         let shared_ops = shared
@@ -809,9 +812,18 @@ fn rebind_borrowed_temporaries(comp: TypedComp, sigs: &Sigs, fresh: &mut Fresh) 
 }
 
 pub(super) fn insert<P, Q>(core: TypedCore<P>, sigs: &Sigs) -> UncheckedTypedCore<Q> {
+    insert_except(core, sigs, &Set::new())
+}
+
+pub(super) fn insert_except<P, Q>(
+    core: TypedCore<P>,
+    sigs: &Sigs,
+    conservative: &Set,
+) -> UncheckedTypedCore<Q> {
     let mut inserter = Inserter::new(sigs);
     let mut functions = Vec::new();
     for function in core.into_unchecked().into_functions() {
+        inserter.borrow_aliases = !conservative.contains(&function.name);
         let mask = sigs.get(&function.name).map(Vec::as_slice);
         let owned = function
             .params

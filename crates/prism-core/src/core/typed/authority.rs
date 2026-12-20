@@ -12,6 +12,7 @@ use prism_common::sym::Sym;
 use super::verify::{check_functions, CoreViolation, TypedCorePhase, VerifyEnv};
 use super::{TypedComp, TypedCoreFn};
 use crate::core::Core;
+use crate::flags::CheckedPass;
 
 /// Whole-program typed Core awaiting independent verification at phase `P`.
 ///
@@ -40,6 +41,31 @@ impl<P> UncheckedTypedCore<P> {
             fns,
             phase: PhantomData,
         }
+    }
+
+    /// Inject a defect into an unchecked proposal in differential tests.
+    /// The verifier and balance checker always see the actual candidate.
+    #[must_use]
+    #[allow(clippy::missing_const_for_fn)] // one signature with and without test hooks
+    pub fn for_check(self, pass: CheckedPass, force: bool) -> Self {
+        #[cfg(feature = "test-hooks")]
+        if force {
+            let mut functions = self.into_functions();
+            match pass {
+                CheckedPass::State | CheckedPass::Fusion => {
+                    if let Some(first) = functions.first_mut() {
+                        first.dict_arity = first.params.len() + 1;
+                    }
+                }
+                CheckedPass::RefUpdate => {} // Checked on the erased ownership evidence.
+                CheckedPass::Ownership | CheckedPass::Reuse => {
+                    super::rc::inject_surplus_token(&mut functions);
+                }
+            }
+            return Self::new(functions);
+        }
+        let _ = (pass, force);
+        self
     }
 
     /// Functions in deterministic program order.

@@ -1,0 +1,37 @@
+import Data.IntMap (..)
+
+fn scans() =
+  let s = "é🌿漢🌿🌿"
+  let leaf = char_at(s, 1)
+  index_of_from(leaf, s, 2) == 3
+    && index_of_from(leaf, s, 5) == -1
+    && split(leaf, s) == ["é", "漢", "", ""]
+    && split_from(leaf, s, 2) == ["漢", "", ""]
+    && split_from(leaf, s, 8) == [""]
+    && split(44, "") == [""]
+    && chars_from(s, 4) == [chr(leaf)]
+    && chars("aé漢🌿") == [chr(97), chr(233), chr(28450), chr(127807)]
+
+fn maps() =
+  let put = hashmap_insert("x", 42)
+  let get = hashmap_lookup("x")
+  let old_put = hm_insert(hm_new(), "x")
+  let old_get = hm_lookup(old_put(42))
+  let m = put(hm_new())
+  let inc = hashmap_adjust(\(x) -> x + 1, "x")
+  let del = hashmap_delete("x")
+  let has = hashmap_member("x")
+  let defaulted = hashmap_get_or(0, "x")
+  let ordered = map_insert("x", 42)
+  let integers = intmap_insert(1i64, 42)
+  get(m) == old_get("x")
+    && get(m) == map_lookup("x", ordered(Tip))
+    && get(m) == intmap_lookup(1i64, integers(intmap_empty))
+    && has(m)
+    && defaulted(inc(m)) == 43
+    && defaulted(del(m)) == 0
+    && get(m) == Some(42)
+
+fn main() =
+  println(scans())
+  println(maps())

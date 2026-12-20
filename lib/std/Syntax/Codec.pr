@@ -143,7 +143,7 @@ fn decode_tokens_doc(text : String) : TokensDoc ! {Decode} =
 -- is refused here rather than handed to a consumer that slices on it. The
 -- inverted-or-negative refusal already fired per span while decoding.
 fn validate_tokens(d : TokensDoc) : TokensDoc ! {Decode} =
-  let len = str_len(d.source.text)
+  let len = byte_len(d.source.text)
   check_span_ends(map(\(t) -> t.span, d.raw), len, "$.raw")
   check_span_ends(map(\(t) -> t.span, d.parse), len, "$.parse")
   check_span_ends(map(trivia_span, d.trivia), len, "$.trivia")
@@ -2744,7 +2744,7 @@ fn validate_resolved(d : ResolvedDoc) : ResolvedDoc ! {Decode} =
   check_unique_ids(sort(map(\(n) -> n.id, nodes)))
   check_span_ends(
       map(\(n) -> n.span, nodes),
-      str_len(d.source.text),
+      byte_len(d.source.text),
       "$.functions",
     )
   d

@@ -1,6 +1,6 @@
 [package]
 name = "prism"
-version = "0.31.0"
+version = "0.32.0"
 authors = ["Stephen Diehl <stephen.m.diehl@gmail.com>"]
 categories = ["compilers"]
 default-run = "prism"
@@ -49,6 +49,10 @@ harness = false
 # same shape as its natively compiled Prism twin.
 [[bench]]
 name = "lexbench"
+harness = false
+
+[[bench]]
+name = "checkbench"
 harness = false
 
 # `native` (the LLVM backend, the `prism` CLI, and the REPL) is the default.
@@ -170,7 +174,7 @@ exclude = ["tools/prismup"]
 resolver = "2"
 
 [workspace.package]
-version = "0.31.0"
+version = "0.32.0"
 authors = ["Stephen Diehl <stephen.m.diehl@gmail.com>"]
 edition = "2021"
 license = "MIT"

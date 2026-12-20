@@ -1187,7 +1187,14 @@ impl Threader<'_> {
         };
         // A position still spelling a reified label holds a value the reified
         // rewrite typed without it: cells already, and nothing to thread.
-        if target == *v.ty() || residual_type(&target, &self.reified, self.env) == *v.ty() {
+        // A verified field and operand may already differ (for example
+        // List(Int) and List(Char)). Preserve that store when neither
+        // convention changes. Only a widened store needs a new carrier.
+        if target == *v.ty()
+            || residual_type(&target, &self.reified, self.env) == *v.ty()
+            || (target == *declared
+                && widen_stored(v.ty(), self.plan, self.ids, self.env).as_ref() == Ok(v.ty()))
+        {
             return stk
                 .descend(|stk| self.rewrite_value_step(stk, v, loc, evs))
                 .await;

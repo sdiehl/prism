@@ -4,7 +4,7 @@
 
 The type-and-row core of a Prism typechecker, written in Prism.
 
-This library is the Prism-written type-and-row heart of the shadow checker: the type, row, scheme, and error ADTs, the free-variable collectors, rigid substitution with composition, metavariable zonking, row normalization, type and row unification with occurs checks, and generalization and instantiation. The grammar mirrors the statics sketch: value types and computation types are split in the call-by-push-value style, a computation is a returned value with an effect row or a function into a computation, and rows are unordered sets of distinct labels over a closed, rigid, or metavariable tail.
+This library is the Prism-written type-and-row heart of the shadow checker: the type, row, scheme, and error ADTs, the free-variable collectors, rigid substitution with composition, metavariable zonking, row normalization, type and row unification with occurs checks, and generalization and instantiation. The grammar mirrors the statics sketch: value types and computation types are split in the call-by-push-value style, a computation is a returned value with an effect row or a function into a computation, and rows are unordered multisets of labels over a closed, rigid, or metavariable tail.
 
 Identities follow the front end's discipline: rigid type and row variables are branded `Data.Name` identities minted by resolution, never spellings, and metavariable classes live in a payload-carrying union-find, so solving a class solves every alias of it. The solver is written in the effects style: `Control.Solve` carries fresh-meta allocation, substitution lookup, and class joining as one effect, discharged once at `run_tc` together with the aborting refusal, so every rule below reads as direct style and the structural operations stay pure.
 
@@ -54,12 +54,15 @@ type VTy
   | VString
   | VNat(Int)
   | VCon(String, List(VTy))
+  | VRow(Row)
   | VApp(VTy, List(VTy))
   | VTuple(List(VTy))
+  | VUsage(VTy, List(String))
   | VThunk(CTy)
+  | VForall(Binder(TyVarSpace), VTy)
   | VVar(Name(TyVarSpace))
   | VMeta(Int)
-  deriving (Eq, Show)
+  deriving (Eq, Show, Traverse)
 ```
 
 A value type: the primitives, a saturated constructor application, a tuple, a thunked computation, a rigid variable, or a metavariable class.
@@ -98,7 +101,7 @@ A row tail: closed, a rigid row variable, or a row metavariable.
 type Row = Row { labels: List(Label), tail: Tail } deriving (Eq, Show)
 ```
 
-An effect row: labels over a tail. `row_normalize` is the canonical form; every function below that consumes a row normalizes first.
+An effect row: labels over a tail. Unification pairs repeated labels in order. Use `row_normalize` when the caller requires distinct labels.
 
 ### `Scheme`
 
@@ -214,7 +217,7 @@ The row of `labels` over `tail`, open to whatever the tail admits.
 ### `run_tc`
 
 ```prism,sig
-run_tc : forall e0 a. (() -> a ! {Control.Solve.Solve(Sol), TcFail, Var@forest@0, Var@next@1, e0}) -> Result(a, TcError) ! {e0}
+run_tc : forall e0 a. (() -> a ! {Control.Solve.Solve(Sol), TcFail, Var@size@3, Var@slots@2, e0}) -> Result(a, TcError) ! {e0}
 ```
 
 Run a checking computation against a fresh solver, catching refusals.
@@ -222,7 +225,7 @@ Run a checking computation against a fresh solver, catching refusals.
 ### `run_tc_with`
 
 ```prism,sig
-run_tc_with : forall e0 a. ((Sol, Sol) -> Sol, () -> a ! {Control.Solve.Solve(Sol), TcFail, Var@forest@0, Var@next@1, e0}) -> Result(a, TcError) ! {e0}
+run_tc_with : forall e0 a. ((Sol, Sol) -> Sol, () -> a ! {Control.Solve.Solve(Sol), TcFail, Var@size@3, Var@slots@2, e0}) -> Result(a, TcError) ! {e0}
 ```
 
 `run_tc` with an explicit join policy: the solver strategy is the handler, so a different `combine` swaps the strategy without touching a single rule.
@@ -462,6 +465,22 @@ generalize : (List(Int), List(Int), VTy) -> Scheme ! {Control.Fresh.Fresh, Contr
 ```
 
 Generalize a value type over every type and row metavariable free in it and not held by the surrounding environment or ambient effect row.
+
+### `generalize_with`
+
+```prism,sig
+generalize_with : (VTy, () -> (List(Int), List(Int)) ! {Control.Solve.Solve(Sol)}) -> Scheme ! {Control.Fresh.Fresh, Control.Solve.Solve(Sol)}
+```
+
+Compute the surrounding roots only when the solved type has a candidate for generalization. Collect both kinds in one traversal.
+
+### `generalize_member`
+
+```prism,sig
+generalize_member : (VTy) -> Scheme ! {Control.Fresh.Fresh, Control.Solve.Solve(Sol)}
+```
+
+Generalize one closed declaration without assigning its binders to sibling declarations. Only roots still unsolved after zonking are touched.
 
 ### `instantiate`
 

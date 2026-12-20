@@ -1,4 +1,4 @@
-//! Deriving Eq, Ord, and Show instances.
+//! Structural derivations for data declarations.
 
 use prism_common::limits::PLATE_MAX_SHAPES;
 use prism_common::worklist::{Descend, Stack, Stk};
@@ -16,8 +16,8 @@ use crate::names::{
     self, ARBITRARY_METHOD, CHILDREN_METHOD, DECODE_METHOD, ENCODE_METHOD, EQ_METHOD, FAIL_OP,
     FROM_JSON_METHOD, HASH_METHOD, INT_CMP, JSON_FIELD_FN, JSON_OBJ, JSON_POS_KEY, JSON_STR,
     JSON_TAG_KEY, ORD_METHOD, QC_ARB_GEN, QC_GEN_BIND, QC_GEN_CHOOSE, QC_GEN_CONST, QC_GEN_RESIZE,
-    QC_GEN_RUN, REBUILD_METHOD, SHAPE_DIGEST_METHOD, SHOW_METHOD, TO_JSON_METHOD, WIRE_CAT,
-    WIRE_EMPTY, WIRE_GET_TAG, WIRE_TAG,
+    QC_GEN_RUN, REBUILD_METHOD, SHAPE_DIGEST_METHOD, SHOW_METHOD, TO_JSON_METHOD,
+    TRAVERSE_CHILDREN_METHOD, WIRE_CAT, WIRE_EMPTY, WIRE_GET_TAG, WIRE_TAG,
 };
 use crate::syntax::ast::{
     Arm, BigInt, BinOp, Constraint, Ctor, CtorShape, DataDecl, Decl, Expr, Fip, InstanceDecl,
@@ -27,7 +27,7 @@ use crate::types::properties::PORTABLE_DERIVE;
 use crate::types::{
     ARBITRARY_CLASS, CONS, EQ_CLASS, FROM_JSON_CLASS, HASH_CLASS, IDENTIFIABLE,
     IDENTIFIABLE_BUNDLE, LENS, LIST, NIL, NONE, OPTION, ORD_CLASS, PLATE_CLASS, SERIALIZE_CLASS,
-    SHOW_CLASS, SOME, STABLE_CLASS, TO_JSON_CLASS,
+    SHOW_CLASS, SOME, STABLE_CLASS, TO_JSON_CLASS, TRAVERSE_CLASS,
 };
 
 // `deriving (Eq, Ord, Show)` synthesizes ordinary named instances here, so the
@@ -192,8 +192,8 @@ pub(super) fn derive_instances(
                 ARBITRARY_CLASS => derive_arbitrary(d, canon, &lib),
                 TO_JSON_CLASS => derive_to_json(d, canon, &lib),
                 FROM_JSON_CLASS => derive_from_json(d, canon, &lib),
-                PLATE_CLASS => {
-                    let (inst, helpers) = derive_plate(d, canon, &decls, *cspan)?;
+                PLATE_CLASS | TRAVERSE_CLASS => {
+                    let (inst, helpers) = derive_traversal(d, canon, &decls, *cspan)?;
                     fns.extend(helpers);
                     inst
                 }
@@ -1400,6 +1400,17 @@ const PLATE_REST: &str = "_r";
 const PLATE_HOLE: &str = "_g";
 const PLATE_OUT: &str = "_y";
 
+const VISITOR: &str = "_visit";
+const VISITOR_ROW: &str = "visit@";
+
+// Both derivations have exactly the same child positions. Plate consumes
+// replacements from a list, Traverse computes each replacement in place.
+#[derive(Clone, Copy)]
+enum Reconstruction {
+    Replace,
+    Visit,
+}
+
 // What one component of a walked shape contributes to the children list.
 #[derive(Clone, Copy)]
 enum Comp {
@@ -1723,6 +1734,7 @@ impl Plate<'_> {
         &self,
         ks: &[Option<Comp>],
         r: &[bool],
+        mode: Reconstruction,
         make: impl Fn(&[S<Expr>]) -> S<Expr>,
     ) -> S<Expr> {
         let mut outs: Vec<S<Expr>> = Vec::with_capacity(ks.len());
@@ -1740,6 +1752,20 @@ impl Plate<'_> {
             } else {
                 outs.push(evar(&format!("{FIELD_BINDER}{j}"), Z));
             }
+        }
+        if matches!(mode, Reconstruction::Visit) {
+            for (j, component, _) in steps {
+                let field = evar(&format!("{FIELD_BINDER}{j}"), Z);
+                outs[j] = match component {
+                    Comp::Node => call(evar(VISITOR, Z), vec![field], Z),
+                    Comp::Shape(i) => call(
+                        evar(&names::traversal_helper(self.target, i), Z),
+                        vec![field, evar(VISITOR, Z)],
+                        Z,
+                    ),
+                };
+            }
+            return make(&outs);
         }
         let mut body = sp(Expr::Tuple(vec![make(&outs), rest_var(steps.len())]), Z);
         for (j, c, at) in steps.into_iter().rev() {
@@ -1792,7 +1818,13 @@ impl Plate<'_> {
 
     // The arms of a rebuild over a data type's constructors: the same shapes
     // `data_arms` took apart, in the same declaration order, put back positionally.
-    fn rebuild_arms(&self, ctors: &[Ctor], kids: &[Vec<Option<Comp>>], r: &[bool]) -> Vec<Arm> {
+    fn rebuild_arms(
+        &self,
+        ctors: &[Ctor],
+        kids: &[Vec<Option<Comp>>],
+        r: &[bool],
+        mode: Reconstruction,
+    ) -> Vec<Arm> {
         ctors
             .iter()
             .zip(kids)
@@ -1802,7 +1834,7 @@ impl Plate<'_> {
                     Z,
                 ),
                 guard: None,
-                body: self.regroup(ks, r, |outs| apply(&c.name, outs)),
+                body: self.regroup(ks, r, mode, |outs| apply(&c.name, outs)),
                 alt: false,
             })
             .collect()
@@ -1812,12 +1844,12 @@ impl Plate<'_> {
     // over)`. Threading the leftovers is what keeps the two directions in step,
     // since each rebuilder consumes exactly what the matching traversal helper
     // produced, in the same order.
-    fn rebuilder(&self, i: usize, r: &[bool], list_ty: &Ty) -> Decl {
+    fn rebuilder(&self, i: usize, r: &[bool], mode: Reconstruction, input: &Ty) -> Decl {
         let s = &self.shapes[i];
         let empty = |name: &'static str| Arm {
             pat: spat(Pattern::Ctor(name.into(), Vec::new()), Z),
             guard: None,
-            body: self.regroup(&[], r, |_| evar(name, Z)),
+            body: self.regroup(&[], r, mode, |_| evar(name, Z)),
             alt: false,
         };
         let arms = match &s.form {
@@ -1828,8 +1860,9 @@ impl Plate<'_> {
                     guard: None,
                     // The tail is the same shape, so this helper rebuilds the
                     // rest of the list itself, head first as the traversal read it.
-                    body: self
-                        .regroup(&[s.kids[0][0], Some(Comp::Shape(i))], r, |o| apply(CONS, o)),
+                    body: self.regroup(&[s.kids[0][0], Some(Comp::Shape(i))], r, mode, |o| {
+                        apply(CONS, o)
+                    }),
                     alt: false,
                 },
             ],
@@ -1838,22 +1871,25 @@ impl Plate<'_> {
                 Arm {
                     pat: spat(Pattern::Ctor(SOME.into(), fvars(FIELD_BINDER, 1, Z)), Z),
                     guard: None,
-                    body: self.regroup(&s.kids[0], r, |o| apply(SOME, o)),
+                    body: self.regroup(&s.kids[0], r, mode, |o| apply(SOME, o)),
                     alt: false,
                 },
             ],
             Form::Tuple => vec![Arm {
                 pat: spat(Pattern::Tuple(fvars(FIELD_BINDER, s.kids[0].len(), Z)), Z),
                 guard: None,
-                body: self.regroup(&s.kids[0], r, |o| sp(Expr::Tuple(o.to_vec()), Z)),
+                body: self.regroup(&s.kids[0], r, mode, |o| sp(Expr::Tuple(o.to_vec()), Z)),
                 alt: false,
             }],
             Form::Data(n) => {
                 let d = self.decls[n.as_str()];
-                self.rebuild_arms(&d.ctors, &s.kids, r)
+                self.rebuild_arms(&d.ctors, &s.kids, r, mode)
             }
         };
         let body = sp(Expr::Match(Box::new(evar(SELF_BINDER, Z)), arms), Z);
+        if matches!(mode, Reconstruction::Visit) {
+            return visit_worker(&names::traversal_helper(self.target, i), &s.ty, input, body);
+        }
         let rest0 = rest_name(0);
         let mut f = mdecl(
             &names::plate_rebuilder(self.target, i),
@@ -1862,8 +1898,8 @@ impl Plate<'_> {
             Z,
         );
         f.params[0].ty = Some(s.ty.clone());
-        f.params[1].ty = Some(list_ty.clone());
-        f.ret = Some(Ty::Tuple(vec![s.ty.clone(), list_ty.clone()]));
+        f.params[1].ty = Some(input.clone());
+        f.ret = Some(Ty::Tuple(vec![s.ty.clone(), input.clone()]));
         f
     }
 }
@@ -1888,8 +1924,16 @@ fn apply(name: &str, args: &[S<Expr>]) -> S<Expr> {
     }
 }
 
-// The `Plate` instance for one type, plus the traversal helpers its method calls.
-fn derive_plate<'a>(
+fn visit_worker(name: &str, input: &Ty, visitor: &Ty, body: S<Expr>) -> Decl {
+    let mut worker = mdecl(name, &[SELF_BINDER, VISITOR], body, Z);
+    worker.params[0].ty = Some(input.clone());
+    worker.params[1].ty = Some(visitor.clone());
+    worker.ret = Some(input.clone());
+    worker
+}
+
+// Both instances share the graph of carrier types and the order of child positions.
+fn derive_traversal<'a>(
     d: &'a DataDecl,
     class: &str,
     decls: &'a BTreeMap<&'a str, &'a DataDecl>,
@@ -1910,6 +1954,7 @@ fn derive_plate<'a>(
         for (i, a) in c.args.iter().enumerate() {
             row.push(plate.intern(a).map_err(|reached| {
                 ErrKind::PlateNotTraversable {
+                    class: names::bare_name(class).to_string(),
                     ty: names::bare_name(&d.name).to_string(),
                     field: field_label(c, i),
                     reached,
@@ -1920,10 +1965,42 @@ fn derive_plate<'a>(
         kids.push(row);
     }
     let r = plate.reachable();
-    let list_ty = Ty::Con(
-        LIST.into(),
-        vec![Ty::Con(d.name.clone(), plate.self_args.clone())],
-    );
+    let target = Ty::Con(d.name.clone(), plate.self_args.clone());
+    if names::bare_name(class) == TRAVERSE_CLASS {
+        let visitor = Ty::Fun(
+            vec![target.clone()],
+            Row::Cons(Vec::new(), Some(VISITOR_ROW.into())),
+            Box::new(target.clone()),
+        );
+        let mode = Reconstruction::Visit;
+        let arms = plate.rebuild_arms(&d.ctors, &kids, &r, mode);
+        let body = sp(Expr::Match(Box::new(evar(SELF_BINDER, Z)), arms), Z);
+        // Like fmap, keep the dictionary entry a forwarder. The ordinary
+        // worker owns both the callback row and the match that invokes it.
+        let root = names::traversal_helper(&d.name, plate.shapes.len());
+        let worker = visit_worker(&root, &target, &visitor, body);
+        let forward = call(
+            evar(&root, Z),
+            vec![evar(SELF_BINDER, Z), evar(VISITOR, Z)],
+            Z,
+        );
+        let method = mdecl(
+            TRAVERSE_CHILDREN_METHOD,
+            &[SELF_BINDER, VISITOR],
+            forward,
+            Z,
+        );
+        let mut helpers: Vec<_> = (0..plate.shapes.len())
+            .filter(|i| r[*i])
+            .map(|i| plate.rebuilder(i, &r, mode, &visitor))
+            .collect();
+        helpers.push(worker);
+        return Ok((
+            inst_with_ctx(d, class, "traverse", vec![method], Z, None),
+            helpers,
+        ));
+    }
+    let list_ty = Ty::Con(LIST.into(), vec![target]);
     let arms = plate.data_arms(&d.ctors, &kids, &r, &evar(NIL, Z));
     let body = sp(Expr::Match(Box::new(evar(SELF_BINDER, Z)), arms), Z);
     let children = mdecl(CHILDREN_METHOD, &[SELF_BINDER], body, Z);
@@ -1934,7 +2011,7 @@ fn derive_plate<'a>(
     let put = sp(
         Expr::Match(
             Box::new(evar(SELF_BINDER, Z)),
-            plate.rebuild_arms(&d.ctors, &kids, &r),
+            plate.rebuild_arms(&d.ctors, &kids, &r, Reconstruction::Replace),
         ),
         Z,
     );
@@ -1968,7 +2045,7 @@ fn derive_plate<'a>(
         .flat_map(|i| {
             [
                 plate.helper(i, &r, &list_ty),
-                plate.rebuilder(i, &r, &list_ty),
+                plate.rebuilder(i, &r, Reconstruction::Replace, &list_ty),
             ]
         })
         .collect();

@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use prism::driver::{effect_strategy_on, observe_lowered_run_on, observe_run_on};
 use prism::error::{Error, TypedCoreEffectLoweringFailure};
-use prism::flags::EffectRoute;
+use prism::flags::{CheckedPass, EffectRoute, Proposal};
 use prism::{
     build_on, default_roots, BackendOpt, Config, EffectStrategy, ObservationTrace, OptLevel, Root,
 };
@@ -50,6 +50,7 @@ const FIXTURE_CASES: &[&str] = &[
     "tests/fixtures/tier_cross/paired_fold_take.pr",
     "tests/fixtures/tier_cross/recursive_mapper_handlers.pr",
     "tests/fixtures/tier_cross/branch_forwarded_resume.pr",
+    "tests/fixtures/tier_cross/reified_branch_answers.pr",
     "tests/fixtures/tier_cross/abort_split_handlers.pr",
     "tests/fixtures/tier_cross/abort_nested_payloads.pr",
     "tests/fixtures/tier_cross/abort_skips_effects.pr",
@@ -322,6 +323,20 @@ fn tiers_match_each_other_on_the_corpus() {
     );
 }
 
+#[test]
+fn solver_snapshots_match_the_ordered_forest_on_every_tier() {
+    require_cc();
+    let case = Path::new("tests/fixtures/tier_cross/solver_snapshots.pr");
+    let roots = default_roots(Path::new("."));
+    let full = source(case);
+    let expected = ObservationTrace::from_process(b"true\n", b"", 0);
+    for (label, cfg) in grid() {
+        let run = tier_run(case, &full, &roots, &label, &cfg).unwrap();
+        assert_eq!(run.trace, expected, "{label}");
+        assert!(run.leak_clean, "{label}: {}", run.leak_report);
+    }
+}
+
 // Run every grid point even when two configurations lower identically.
 #[test]
 fn tiers_match_each_other_on_adversarial_fixtures() {
@@ -450,5 +465,113 @@ fn handler_exit_and_shared_state_order() {
                 assert_eq!(native.trace, expected, "{label}");
             }
         }
+    }
+}
+
+#[test]
+fn derived_traversal_preserves_visitor_order_across_tiers() {
+    require_cc();
+    let case = Path::new("tests/fixtures/tier_cross/derive_traverse.pr");
+    let full = source(case);
+    let roots = default_roots(Path::new("."));
+    let expected = reference(&full).unwrap();
+    for (label, config) in grid() {
+        let run = tier_run(case, &full, &roots, &label, &config).unwrap();
+        assert!(run.leak_clean, "{label}: {}", run.leak_report);
+        assert_eq!(run.trace, expected, "{label}");
+    }
+}
+
+#[test]
+fn refused_proposals_match_disabled_passes() {
+    require_cc();
+    let case = Path::new("tests/fixtures/tier_cross/reified_branch_answers.pr");
+    let full = source(case);
+    let roots = default_roots(Path::new("."));
+    for (pass, key) in [
+        (CheckedPass::Fusion, "fusion"),
+        (CheckedPass::State, "state"),
+        (CheckedPass::Ownership, "ownership"),
+        (CheckedPass::Reuse, "reuse"),
+        (CheckedPass::RefUpdate, "ref_update"),
+    ] {
+        let case = if pass == CheckedPass::Fusion {
+            Path::new("tests/cases/fuse/map_filter_sum.pr")
+        } else if pass == CheckedPass::RefUpdate {
+            Path::new("tests/fixtures/tier_equiv/buffer_cell.pr")
+        } else {
+            case
+        };
+        let full = source(case);
+        let expected = reference(&full).unwrap();
+        for mode in [Proposal::Refuse, Proposal::Disable] {
+            let mut cfg = Config::default();
+            cfg.update_flags(|flags| {
+                flags.fuse = pass == CheckedPass::Fusion;
+                flags.test_proposal = Some((pass, mode));
+            });
+            let facts = dump_on(DumpPhase::OptimizerFacts, &full, &roots, &cfg).unwrap();
+            let facts: serde_json::Value = serde_json::from_str(&facts).unwrap();
+            let counts = facts["refusals"].as_object().unwrap();
+            for name in ["fusion", "state", "ownership", "reuse", "ref_update"] {
+                assert_eq!(
+                    counts[name],
+                    usize::from(name == key && mode == Proposal::Refuse),
+                    "{pass:?} {mode:?}"
+                );
+            }
+            let run = tier_run(case, &full, &roots, key, &cfg).unwrap();
+            assert_eq!(run.trace, expected, "{pass:?} {mode:?}");
+            assert!(run.leak_clean, "{}", run.leak_report);
+        }
+    }
+    let mut cfg = Config::default();
+    cfg.update_flags(|flags| {
+        flags.test_proposal = Some((CheckedPass::State, Proposal::Refuse));
+        flags.effect_route = EffectRoute::Cells;
+    });
+    assert!(matches!(
+        dump_on(DumpPhase::OptimizerFacts, &full, &roots, &cfg),
+        Err(Error::TypedCoreEffectLowering(
+            TypedCoreEffectLoweringFailure::Verification { .. }
+        ))
+    ));
+}
+
+#[test]
+fn corpus_has_no_verifier_refusals() {
+    if heavy_corpus_delegated() {
+        return;
+    }
+    let cfg = crate::configured(OptLevel::O2, true);
+    let roots = default_roots(Path::new("."));
+    let failures = parallel_check(&sharded_corpus(), |case| {
+        let raw = dump_on(DumpPhase::OptimizerFacts, &source(case), &roots, &cfg)
+            .map_err(|error| format!("{}: {error}", case.display()))?;
+        let doc: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        let counts = doc["refusals"].as_object().unwrap();
+        if counts.values().all(|value| value.as_u64() == Some(0)) {
+            Ok(())
+        } else {
+            Err(format!("{}: {counts:?}", case.display()))
+        }
+    });
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+#[test]
+fn string_offsets_and_partial_map_applications() {
+    require_cc();
+    let case = Path::new("tests/fixtures/tier_cross/string_map_boundaries.pr");
+    let full = source(case);
+    let roots = default_roots(Path::new("."));
+    let expected = reference(&full).unwrap();
+    assert_eq!(
+        expected,
+        ObservationTrace::from_process(b"true\ntrue\n", b"", 0)
+    );
+    for (label, config) in grid() {
+        let run = tier_run(case, &full, &roots, &label, &config).unwrap();
+        assert!(run.leak_clean, "{label}: {}", run.leak_report);
+        assert_eq!(run.trace, expected, "{label}");
     }
 }

@@ -222,16 +222,16 @@ def command_version(cmd):
     }
 
 
-def build_drivers(quiet):
+def build_drivers(quiet, bench="lexbench"):
     """Build both drivers, returning (rust_driver, prism_cli) paths."""
     if not quiet:
-        print("building the compiler and both drivers...", file=sys.stderr)
+        print(f"building the compiler and {bench}...", file=sys.stderr)
     # Build the compiler binary in the same invocation as the Rust driver. A
     # pre-existing target/release/prism may belong to another tree, which would
     # make an otherwise well-identified receipt compile the Prism twin with a
     # stale compiler.
     r = run([
-        "cargo", "build", "--release", "--bin", "prism", "--bench", "lexbench",
+        "cargo", "build", "--release", "--bin", "prism", "--bench", bench,
         "--message-format=json",
     ])
     if r.returncode != 0:
@@ -244,10 +244,10 @@ def build_drivers(quiet):
             continue
         if msg.get("reason") != "compiler-artifact":
             continue
-        if msg.get("target", {}).get("name") == "lexbench" and msg.get("executable"):
+        if msg.get("target", {}).get("name") == bench and msg.get("executable"):
             rust = Path(msg["executable"])
     if rust is None:
-        sys.exit("could not locate the lexbench executable in cargo's output")
+        sys.exit(f"could not locate the {bench} executable in cargo's output")
     prism_cli = ROOT / "target" / "release" / "prism"
     if not prism_cli.exists():
         sys.exit(f"{prism_cli} is missing; run `just build-release` first")

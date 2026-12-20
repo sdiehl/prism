@@ -1,0 +1,33 @@
+fn sweep(src : FloatBuf, dst : FloatBuf, n : Int) : FloatBuf =
+  var out := dst
+  var i := 1
+  while i < n - 1 do
+    var j := 1
+    while j < n - 1 do
+      let p = i * n + j
+      let s = tbuf_get(src, p - n)
+        + tbuf_get(src, p + n)
+        + tbuf_get(src, p - 1)
+        + tbuf_get(src, p + 1)
+      out := tbuf_set(out, p, 0.25 * s)
+      j += 1
+    i += 1
+  out
+
+fn jacobi(n : Int, steps : Int) : Float =
+  var a := tbuf_new(n * n, 0.0)
+  var b := tbuf_new(n * n, 0.0)
+  var k := 0
+  while k < n do
+    a := tbuf_set(a, k, 1.0)
+    b := tbuf_set(b, k, 1.0)
+    k += 1
+  var t := 0
+  while t < steps do
+    let next = sweep(a, b, n)
+    b := a
+    a := next
+    t += 1
+  tbuf_get(a, n + n / 2)
+
+fn main() = println(jacobi(__N__, 8))

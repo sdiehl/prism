@@ -1,0 +1,43 @@
+-- A suspended lookup retains the descriptor it saw. Both handlers must
+-- agree on which solver updates the second resumption observes.
+import Control.Solve (..)
+
+effect Choose
+  choose() : String
+
+fn fill(n : Int) : Unit ! {Solve(String)} =
+  if n > 0 then
+    let _id = sv_fresh("item")
+    fill(n - 1)
+
+fn exercise() : String ! {Solve(String), Choose} =
+  let first = sv_fresh("a")
+  let second = sv_fresh("b")
+  fill(1024)
+  let last = sv_fresh("z")
+  sv_union(last, second)
+  sv_union(second, first)
+  sv_union(first, last)
+  sv_union(first, -1)
+  sv_assign(last + 1, "missing")
+  let before = sv_find(last)
+  let choice = choose()
+  let seen = sv_find(first)
+  sv_assign(second, choice)
+  show((before, seen, sv_find(last), sv_find(-1), sv_find(last + 1)))
+
+fn choose_store(use_index : Bool) : String ! {Choose} =
+  if use_index then
+    eval_solve(concat, exercise)
+  else
+    fst(run_solve(concat, exercise))
+
+fn compare(use_index : Bool) =
+  handle choose_store(use_index) with
+    choose() resume k => concat(k("left"), k("right"))
+    return answer => answer
+
+fn main() =
+  let ordered = compare(false)
+  let indexed = compare(true)
+  println(indexed == ordered)

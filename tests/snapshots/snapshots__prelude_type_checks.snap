@@ -142,6 +142,12 @@ Data.String.str_slice : (String, Int, Int) -> String
 Data.String.to_lower : (String) -> String
 Data.String.to_upper : (String) -> String
 Data.String.trim : (String) -> String
+Data.String@collect_chars : (String, Int, List(Char)) -> List(Char)
+Data.String@find_char : (Int, String, Int, Int) -> Int
+Data.String@scalar_at : (String, Int, Int, Int) -> Int
+Data.String@scalar_width : (Int) -> Int
+Data.String@skip_chars : (String, Int, Int) -> Int
+Data.String@split_scan : (Int, String, Int, Int, List(String)) -> List(String)
 abs : (Int) -> Int
 and : (Bool, Bool) -> Bool
 arg : (Int) -> String ! {Env} ! {Env}
@@ -192,6 +198,12 @@ fst : forall a b. ((a, b)) -> a
 gcd : (Int, Int) -> Int
 getenv : (String) -> String ! {Env} ! {Env}
 guard : (Bool) -> Unit ! {Fail} ! {Fail}
+hashmap_adjust : forall e0 a. ((a) -> a ! {e0}, String, HashMap(a)) -> HashMap(a) ! {e0}
+hashmap_delete : forall a. (String, HashMap(a)) -> HashMap(a)
+hashmap_get_or : forall a. (a, String, HashMap(a)) -> a
+hashmap_insert : forall a. (String, a, HashMap(a)) -> HashMap(a)
+hashmap_lookup : forall a. (String, HashMap(a)) -> Option(a)
+hashmap_member : forall a. (String, HashMap(a)) -> Bool
 hm_adjust : forall e0 a. ((a) -> a ! {e0}, HashMap(a), String) -> HashMap(a) ! {e0}
 hm_delete : forall a. (HashMap(a), String) -> HashMap(a)
 hm_from_list : forall a. (List((String, a))) -> HashMap(a)

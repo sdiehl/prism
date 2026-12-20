@@ -98,6 +98,7 @@ pub const LENS: &str = "Lens";
 // fold, count, transform) are written once for every type instead of once per
 // constructor. Declared in the prelude beside the other structural classes.
 pub const PLATE_CLASS: &str = "Plate";
+pub const TRAVERSE_CLASS: &str = "Traverse";
 
 // A row label: an effect name plus its instantiation arguments (zero for
 // non-parametric effects). `Emit(Int)` and `Emit(String)` are distinct labels

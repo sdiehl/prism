@@ -27,6 +27,7 @@ fn buffer_write_preserves_snapshots_across_resumptions() {
         "tests/fixtures/tier_equiv/counted_exit.pr",
         "tests/fixtures/tier_equiv/buffer_resume.pr",
         "tests/fixtures/tier_equiv/buffer_alias.pr",
+        "tests/fixtures/tier_equiv/buffer_cell.pr",
         "tests/fixtures/language/finally/buffer_write.pr",
         "tests/fixtures/language/finally/buffer_local.pr",
     ] {

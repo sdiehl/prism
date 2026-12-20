@@ -102,6 +102,11 @@ impl Tc<'_> {
         }
         let wanted = start..self.decl.wanted.len();
         let out = RuleOut { rule, ty, wanted };
+        self.trace_rule(e, &out);
+        Ok(out)
+    }
+
+    pub(super) fn trace_rule(&mut self, e: &S<Expr<Core>>, out: &RuleOut<'_>) {
         if self.trace.is_some() {
             let row = self.expr.cur_row.as_ref().map(|scope| scope.tail);
             let line = json!({
@@ -115,6 +120,5 @@ impl Tc<'_> {
             // A trace that cannot be written must not change the judgment.
             let _ = self.trace.as_mut().map(|sink| writeln!(sink, "{line}"));
         }
-        Ok(out)
     }
 }

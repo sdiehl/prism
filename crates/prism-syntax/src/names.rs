@@ -237,6 +237,8 @@ pub const HASH_METHOD: &str = "hash";
 // here.
 pub const CHILDREN_METHOD: &str = "children";
 pub const REBUILD_METHOD: &str = "rebuild";
+// The effectful one-layer visitor supplied by Traverse.
+pub const TRAVERSE_CHILDREN_METHOD: &str = "traverse_children";
 // The prelude `Functor` method the optic-path lowering (`each`) rewrites to, and
 // the `Pow` method the `^` operator desugars to. The desugarer calls both by
 // name like the operator methods above, so they are pinned to their prelude class
@@ -670,6 +672,15 @@ pub fn plate_helper(ty: &str, index: usize) -> String {
 #[must_use]
 pub fn plate_rebuilder(ty: &str, index: usize) -> String {
     private(module_of(ty), &format!("replate${}${index}", bare_name(ty)))
+}
+
+// One private helper per recursive carrier of the derived traversal.
+#[must_use]
+pub fn traversal_helper(ty: &str, index: usize) -> String {
+    private(
+        module_of(ty),
+        &format!("traverse${}${index}", bare_name(ty)),
+    )
 }
 
 // The module a prepended prelude's definitions belong to. The prelude arrives as
@@ -1381,8 +1392,9 @@ mod tests {
         QC_ARB_GEN, QC_GEN_BIND, QC_GEN_CHOOSE, QC_GEN_CONST, QC_GEN_RESIZE, QC_GEN_RUN,
         REBUILD_METHOD, REPEAT_WHILE, REPLAY_DRIVERS, RUN_IO, SCOLLECT_FN, SHAPE_DIGEST_METHOD,
         SHOW_METHOD, SMAP_FN, SORT_BY_ORD_FN, SORT_FN, SORT_PRIM_INSTANCES, STR_ESCAPE_FN,
-        SUCCEEDS_FN, TO_JSON_METHOD, WIRE_CAT, WIRE_DECODE_VALUE_WITH_DIGEST, WIRE_EMPTY,
-        WIRE_ENCODE_VALUE_WITH_DIGEST, WIRE_GET_TAG, WIRE_IS_EMPTY, WIRE_OPEN_VALUE_ANY, WIRE_TAG,
+        SUCCEEDS_FN, TO_JSON_METHOD, TRAVERSE_CHILDREN_METHOD, WIRE_CAT,
+        WIRE_DECODE_VALUE_WITH_DIGEST, WIRE_EMPTY, WIRE_ENCODE_VALUE_WITH_DIGEST, WIRE_GET_TAG,
+        WIRE_IS_EMPTY, WIRE_OPEN_VALUE_ANY, WIRE_TAG,
     };
 
     #[test]
@@ -1561,6 +1573,7 @@ mod tests {
             SHOW_METHOD,
             HASH_METHOD,
             CHILDREN_METHOD,
+            TRAVERSE_CHILDREN_METHOD,
             REBUILD_METHOD,
             FMAP_METHOD,
             POW_METHOD,

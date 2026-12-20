@@ -112,6 +112,7 @@ examples/simd.pr	187	27
 examples/smallest_free.pr	1624	23
 examples/sort.pr	4901	82
 examples/state.pr	458	17
+examples/stencil.pr	12427332	36
 examples/stlc.pr	1654	96
 examples/streams.pr	2713	78
 examples/superclass.pr	81	5

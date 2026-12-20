@@ -169,7 +169,7 @@ impl<I: Isa> Cg<'_, I> {
                     let nf = self.isa.const_int(&mut b, idx64(fields.len()));
                     let cp = format!("%_ac{tag}");
                     self.isa
-                        .call_ptr(&mut b, &cp, rt::ALLOC, slice::from_ref(&nf));
+                        .call_ptr(&mut b, &cp, rt::ALLOC_CLOSURE, slice::from_ref(&nf));
                     let tp = format!("%_atp{tag}");
                     self.isa.gep(&mut b, &tp, &cp, TAG_OFF);
                     let tv = self.isa.const_int(&mut b, idx64(self.lams[adapter].tag));

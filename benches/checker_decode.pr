@@ -1,0 +1,58 @@
+-- Measure packet transport separately from inference. Read every compiler
+-- artifact and demand a successful decode before reporting its item count.
+import Syntax.Codec (decode_tc_input, decode_resolved, decode_surface)
+import Json (decode, JObj, JArr)
+import Data.Foldable (length)
+
+let input_slot = 0
+
+let resolved_slot = 1
+
+let surface_slot = 2
+
+let prelude_slot = 3
+
+let builtin_slot = 4
+
+let module_stride = 2
+
+fn reject(message : String) =
+  println(message)
+  0
+
+fn surface_count(index : Int) =
+  match decode_surface(read_file(arg(index))) of
+    Ok(doc) => length(doc.items)
+    Err(_) => reject("invalid surface document")
+
+fn module_count(index : Int, end : Int, count : Int) =
+  if index >= end then
+    count
+  else
+    let path = read_file(arg(index))
+    let items = surface_count(index + 1)
+    module_count(index + module_stride, end, count + byte_len(path) + items)
+
+fn main() =
+  let primitives =
+    match decode(read_file(arg(builtin_slot))) of
+      Ok(JArr([JObj(entries), JObj(cells)])) => length(entries) + length(cells)
+      _ => reject("invalid primitive signatures")
+  let support = module_count(builtin_slot + 1, args_count(), primitives)
+  let inputs =
+    match decode_tc_input(read_file(arg(input_slot))) of
+      Ok(doc) => length(doc.functions)
+      Err(_) => reject("invalid checker input")
+  let resolved =
+    match decode_resolved(read_file(arg(resolved_slot))) of
+      Ok(doc) => length(doc.functions)
+      Err(_) => reject("invalid resolved document")
+  println(
+      show_int(
+          inputs
+            + resolved
+            + surface_count(surface_slot)
+            + surface_count(prelude_slot)
+            + support,
+        ),
+    )

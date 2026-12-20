@@ -30,12 +30,12 @@ pub type Kind
 -- | One effect label: an effect name applied to zero or more type arguments,
 -- as it appears in an effect row or an effect alias.
 -- lint: allow(L0203)
-pub type EffLabel = EffLabel { name: String, args: List(Ty) }
+pub type EffLabel = EffLabel { name: String, args: List(Ty) } deriving (Eq)
 
 -- | An effect row: the labels present plus an optional row-variable tail. The
 -- empty row and a tail-less label list share this one shape.
 -- lint: allow(L0203)
-pub type Row = Row { labels: List(EffLabel), tail: Option(String) }
+pub type Row = Row { labels: List(EffLabel), tail: Option(String) } deriving (Eq)
 
 -- | A surface type. Ground types, type variables, applications, function types
 -- with an effect row, saturated constructors, tuples, unboxed aggregates, row
@@ -62,11 +62,12 @@ pub type Ty
   | TyRowLit(Row)
   | TyNat(Int)
   | TyUsage(Ty, List(String))
+  deriving (Eq)
 
 -- | A named field carrying a type: a record constructor field or an unboxed
 -- record field.
 -- lint: allow(L0203)
-pub type CField = CField { name: String, ty: Ty }
+pub type CField = CField { name: String, ty: Ty } deriving (Eq)
 
 -- | A named field carrying an expression: a record literal field, a record
 -- update field, a where binding, or a converter override.

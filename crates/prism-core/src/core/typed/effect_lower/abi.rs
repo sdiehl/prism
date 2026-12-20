@@ -10,11 +10,13 @@ use crate::types::Type;
 use prism_common::sym::Sym;
 use prism_syntax::names;
 
+use super::super::traverse::Rewrite;
 use super::super::verify::{lowered_representation_conversion, ConstructorSig, VerifyEnv};
 use super::super::{
     CompSig, CoreFnSig, CoreInstantiation, CoreQuantifier, CoreType, LoweredType, TypedBinder,
     TypedComp, TypedCompKind, TypedCoreFn, TypedPattern, TypedValue, TypedValueKind,
 };
+use super::binder_var;
 
 const ABI_ROW: &str = "rho_eff@";
 
@@ -429,6 +431,119 @@ pub fn epure(value: TypedValue, row: EffRow) -> TypedComp {
             result,
         )),
     )
+}
+
+/// The temporary cell is fresh and occurs only as the first argument
+/// to ebind. A suspending head queues the continuation for later.
+pub(super) fn ebind_then(
+    head: TypedComp,
+    name: Sym,
+    parameter: TypedBinder,
+    tail: TypedComp,
+    row: EffRow,
+) -> TypedComp {
+    let result = TypedBinder::new(name, eff(row.clone()));
+    let lambda = lam(vec![parameter], tail);
+    let continuation = TypedValue::new(
+        CoreType::Thunk(Box::new(lambda.sig().clone())),
+        TypedValueKind::Thunk(Box::new(lambda)),
+    );
+    let sig = CompSig::new(result.ty().clone(), row.clone());
+    let call = TypedComp::new(
+        sig.clone(),
+        TypedCompKind::Call {
+            callee: Sym::from(EBIND),
+            instantiation: row_instantiation(row),
+            args: vec![binder_var(&result), continuation],
+        },
+    );
+    TypedComp::new(
+        sig,
+        TypedCompKind::Bind(Box::new(head), result, Box::new(call)),
+    )
+}
+
+/// Contract only after threading has fixed the calling conventions of
+/// captured thunks, and before the trampoline computes the tail-call graph.
+pub(super) struct PureBinds;
+
+impl Rewrite for PureBinds {
+    type Ctx = ();
+
+    fn after_comp(&mut self, _: &TypedComp, mut comp: TypedComp, (): &()) -> TypedComp {
+        if let TypedCompKind::Bind(head, cell, rest) = &mut comp.kind {
+            contract_pure_bind(head, cell, rest);
+        }
+        comp
+    }
+}
+
+/// ebind(EPure(x), k) enters k immediately. Keep its word binder and
+/// body together to preserve carrier conversions and shadowing.
+fn contract_pure_bind(head: &mut TypedComp, cell: &mut TypedBinder, rest: &mut TypedComp) {
+    let TypedCompKind::Call { callee, args, .. } = &mut rest.kind else {
+        return;
+    };
+    if callee.as_str() != EBIND {
+        return;
+    }
+    let [input, continuation] = args.as_mut_slice() else {
+        return;
+    };
+    if !matches!(input.kind(), TypedValueKind::Var { name, .. } if *name == cell.name()) {
+        return;
+    }
+    let TypedValueKind::Thunk(lambda) = &mut continuation.kind else {
+        return;
+    };
+    let TypedCompKind::Lam(params, body) = &mut lambda.kind else {
+        return;
+    };
+    let [parameter] = params.as_slice() else {
+        return;
+    };
+    if expose_pure_word(head) {
+        *cell = parameter.clone();
+        *rest = std::mem::replace(body.as_mut(), TypedComp::unit());
+    }
+}
+
+/// Follow only answer positions, preserving any effects in bind prefixes.
+/// Collect edits before applying them. One potentially suspended arm needs
+/// the original continuation and cell signatures throughout the choice.
+fn expose_pure_word(head: &mut TypedComp) -> bool {
+    let mut pending = vec![head];
+    let mut results = Vec::new();
+    let mut answers = Vec::new();
+    while let Some(node) = pending.pop() {
+        results.push(&mut node.sig.result);
+        match &mut node.kind {
+            TypedCompKind::Bind(_, _, tail) => pending.push(tail),
+            TypedCompKind::If(_, yes, no) => pending.extend([yes.as_mut(), no.as_mut()]),
+            TypedCompKind::Case(_, arms) if !arms.is_empty() => {
+                pending.extend(arms.iter_mut().map(|(_, arm)| arm));
+            }
+            TypedCompKind::Return(value) => {
+                if !matches!(value.kind(), TypedValueKind::Ctor { name, tag: PURE_TAG, fields, .. }
+                    if name.as_str() == EPURE && fields.len() == 1)
+                {
+                    return false;
+                }
+                answers.push(value);
+            }
+            _ => return false,
+        }
+    }
+    for result in results {
+        *result = word();
+    }
+    for value in answers {
+        let TypedValueKind::Ctor { fields, .. } = &mut value.kind else {
+            unreachable!()
+        };
+        *value = fields.pop().expect("one EPure payload");
+    }
+    true
 }
 
 #[must_use]

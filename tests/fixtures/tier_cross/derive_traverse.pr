@@ -1,0 +1,33 @@
+import Control.Writer (Writer, run_writer, tell)
+
+type Arm = Arm { tag: Int, body: Expr } deriving (Show)
+
+type Expr
+  = Lit(Int)
+  | Pair(Expr, Expr)
+  | Block(List(Arm), Option((Expr, Expr)))
+  deriving (Show, Traverse, Plate)
+
+type Rose(a) = Rose(a, List(Rose(a))) deriving (Show, Traverse)
+
+type Leaf = Leaf(Int) deriving (Show, Traverse)
+
+fn bottom_up(x : a, visit : (a) -> a ! {| e}) : a ! { | e} given Traverse(a) =
+  visit(traverse_children(x, \(child) -> bottom_up(child, visit)))
+
+fn bump(t : Expr) : Expr ! {Writer(Int)} =
+  match t of
+    Lit(n) =>
+      tell(n)
+      Lit(n + 10)
+    _ => t
+
+fn main() =
+  let tree = Block([Arm(8, Lit(1)), Arm(9, Pair(Lit(2), Lit(3)))], Some((
+      Lit(4),
+      Lit(5),
+    )))
+  println(show(run_writer(\() -> traverse_children(tree, bump))))
+  println(show(run_writer(\() -> bottom_up(tree, bump))))
+  println(show(traverse_children(Rose(0, [Rose(1, [])]), \(_) -> Rose(2, []))))
+  println(show(traverse_children(Leaf(7), \(_) -> Leaf(0))))

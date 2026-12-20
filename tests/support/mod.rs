@@ -105,6 +105,14 @@ const RC_INCS_SUFFIX: &str = " rc increments";
 const RC_CELL_INCS_SUFFIX: &str = " rc increments on cells";
 const RC_DECS_SUFFIX: &str = " rc decrements";
 const RC_CELL_DECS_SUFFIX: &str = " rc decrements on cells";
+const CLOSURES_SUFFIX: &str = " closures allocated";
+const QUEUE_LEAVES_SUFFIX: &str = " continuation leaves allocated";
+const QUEUE_NODES_SUFFIX: &str = " continuation nodes allocated";
+const DYNAMIC_OPS_SUFFIX: &str = " dynamic op envelopes";
+/// One line per operation. The runtime appends the operation id.
+const OP_ENVELOPES_SUFFIX: &str = " op envelopes id=%zu";
+/// Opens a format argument inside a registered suffix.
+const FORMAT_ARGUMENT: char = '%';
 const COUNTER_SUFFIXES: &[&str] = &[
     LEAKED_SUFFIX,
     ALLOCATED_SUFFIX,
@@ -120,6 +128,11 @@ const COUNTER_SUFFIXES: &[&str] = &[
     RC_CELL_INCS_SUFFIX,
     RC_DECS_SUFFIX,
     RC_CELL_DECS_SUFFIX,
+    CLOSURES_SUFFIX,
+    QUEUE_LEAVES_SUFFIX,
+    QUEUE_NODES_SUFFIX,
+    DYNAMIC_OPS_SUFFIX,
+    OP_ENVELOPES_SUFFIX,
 ];
 /// A balanced run leaks nothing.
 const NO_LEAKED_CELLS: i64 = 0;
@@ -130,7 +143,15 @@ const COUNTER_VALUE_FIELD: usize = 1;
 /// program itself wrote.
 fn is_counter_report(line: &str) -> bool {
     let line = line.trim_end();
-    line.starts_with(COUNTER_PREFIX) && COUNTER_SUFFIXES.iter().any(|s| line.ends_with(s))
+    line.starts_with(COUNTER_PREFIX) && COUNTER_SUFFIXES.iter().any(|s| ends_report(line, s))
+}
+
+/// Whether `line` ends in `suffix`, reading a format argument as any tail.
+fn ends_report(line: &str, suffix: &str) -> bool {
+    match suffix.split_once(FORMAT_ARGUMENT) {
+        Some((fixed, _)) => line.contains(fixed),
+        None => line.ends_with(suffix),
+    }
 }
 
 /// Directory holding the C runtime sources, relative to the crate root tests run

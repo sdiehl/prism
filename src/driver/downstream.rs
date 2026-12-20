@@ -13,7 +13,7 @@ use crate::core::{
     TypedCorePhase, VerifyEnv,
 };
 use crate::error::Error;
-use crate::flags::{DynFlags, PassFuel};
+use crate::flags::{CheckedPass, DynFlags, PassFuel, Proposal};
 use crate::sym::Sym;
 
 use super::config::OptimizerDiagnostics;
@@ -45,7 +45,7 @@ pub(super) fn run_typed_opt_queries<P: TypedCorePhase>(
     stage: PassStage,
     cfg: &Config,
     mut fuel: PassFuel,
-) -> Result<TypedCore<P>, Error> {
+) -> Result<(TypedCore<P>, usize), Error> {
     let passes = cfg
         .optimization_plan()
         .passes(stage, cfg.optimizer_options());
@@ -68,7 +68,7 @@ fn run_typed_stage_plain<P: TypedCorePhase>(
     stage: PassStage,
     passes: &[CorePass],
     diagnostics: &OptimizerDiagnostics,
-) -> Result<TypedCore<P>, Error> {
+) -> Result<(TypedCore<P>, usize), Error> {
     let mut current = VerifiedStage::check(uniquify(typed.into_unchecked()), env)
         .map_err(typed_verification_error)?;
     let lint = |core: &Core, after: &str| {
@@ -85,6 +85,7 @@ fn run_typed_stage_plain<P: TypedCorePhase>(
     let dump_run = next_dump_run();
     let mut ord = 0;
     let mut stats = PassStats::default();
+    let mut refusals = 0;
     let verify = diagnostics.verify_opt && stage == PassStage::Late;
     let inspect = dump_sink.is_some() || diagnostics.core_lint || verify;
     let mut previous = None;
@@ -101,7 +102,8 @@ fn run_typed_stage_plain<P: TypedCorePhase>(
     }
     for &pass in passes {
         reject_off_stage(pass, stage)?;
-        let (next, ticks) = run_typed_pass(pass, current, newtype_ctors, diagnostics.opt_stats)?;
+        let (next, ticks) =
+            run_typed_pass(pass, current, newtype_ctors, diagnostics, &mut refusals)?;
         stats.record(pass.name(), ticks);
         if inspect {
             let erased = next.core().clone().erase();
@@ -123,7 +125,7 @@ fn run_typed_stage_plain<P: TypedCorePhase>(
     if diagnostics.opt_stats {
         eprint!("{}", stats.report());
     }
-    Ok(current.into_core())
+    Ok((current.into_core(), refusals))
 }
 
 // A pass outside its stage is a driver routing bug, never a user error.
@@ -142,10 +144,26 @@ fn run_typed_pass<'a, P: TypedCorePhase>(
     pass: CorePass,
     stage: VerifiedStage<'a, P>,
     newtype_ctors: &BTreeSet<Sym>,
-    report_declines: bool,
+    diagnostics: &OptimizerDiagnostics,
+    refusals: &mut usize,
 ) -> Result<(VerifiedStage<'a, P>, u64), Error> {
     let env = stage.env();
     let (next, ticks) = match pass {
+        // A fusion can introduce mutually dependent helpers. Discard the
+        // entire proposal together if its independent check fails.
+        CorePass::Fuse if diagnostics.fusion != Proposal::Strict => {
+            if diagnostics.fusion == Proposal::Disable {
+                return Ok((stage, 0));
+            }
+            let (draft, stats) = fuse_typed(stage.core().clone());
+            let force = diagnostics.fusion == Proposal::Refuse && stats.ticks() != 0;
+            let Ok(next) = VerifiedStage::check(draft.for_check(CheckedPass::Fusion, force), env)
+            else {
+                *refusals += 1;
+                return Ok((stage, 0));
+            };
+            return Ok((next, stats.ticks()));
+        }
         CorePass::Fuse => {
             let (next, stats) = fuse_typed(stage.into_core());
             (next, stats.ticks())
@@ -155,8 +173,8 @@ fn run_typed_pass<'a, P: TypedCorePhase>(
             (next, stats.ticks())
         }
         CorePass::HoSpecialize => {
-            let (next, stats) =
-                ho_specialize_typed(stage.into_core(), report_declines).map_err(Error::from)?;
+            let (next, stats) = ho_specialize_typed(stage.into_core(), diagnostics.opt_stats)
+                .map_err(Error::from)?;
             (next, stats.ticks())
         }
         CorePass::ExactSize => {

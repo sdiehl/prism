@@ -39,6 +39,7 @@
 // Reseat with `PRISM_ACCEPT_RESOLVED_FIXTURES=1`.
 
 use crate::fixtures::fixture_dir;
+use prism::names::module_of;
 use prism::DumpPhase;
 use std::collections::HashSet;
 use std::env;
@@ -221,6 +222,20 @@ stem_tests! {
     resolved_roundtrip_decls, resolved_traversal_decls, resolved_join_decls => "decls",
     resolved_roundtrip_patterns, resolved_traversal_patterns, resolved_join_patterns => "patterns",
     resolved_roundtrip_stable, resolved_traversal_stable, resolved_join_stable => "stable",
+}
+
+#[test]
+fn resolved_spans_belong_to_the_entry_source() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("lib/std/Syntax");
+    let source = fs::read_to_string(root.join("Identity.pr")).unwrap();
+    let dump = dump_at(ARTIFACT, &with_prelude(&source), &root).unwrap();
+    let doc: Value = serde_json::from_str(&dump).unwrap();
+    let functions = doc["functions"].as_array().unwrap();
+    assert!(!functions.is_empty());
+    for function in functions {
+        assert_eq!(module_of(function["name"].as_str().unwrap()), "");
+        assert!(function["body"]["span"][1].as_u64().unwrap() <= source.len() as u64);
+    }
 }
 
 // Every positive golden is a shape this compiler still writes. The round trip

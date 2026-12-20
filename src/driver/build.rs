@@ -15,11 +15,11 @@ use crate::error::Error;
 use crate::lineage::FactOutcome;
 use crate::resolve::default_roots;
 
+use super::{finish_counted, lower_prepared_front, run_front, Config, FrontRequest};
 #[cfg(feature = "native")]
 use super::{
     finish_lowered, lowered_core_with_identity, lowered_spine_with_identity, stage_validation_error,
 };
-use super::{reuse_lowered_core, Config};
 
 #[cfg(feature = "native")]
 use std::collections::BTreeMap;
@@ -549,9 +549,25 @@ pub fn emit_ir(src: &str) -> Result<String, Error> {
 }
 
 /// # Errors
-/// Fails on front-end errors or an unbalanced rc insertion.
+/// Fails on front-end errors, verifier refusals or unbalanced RC insertion.
 pub fn rc_balanced(src: &str) -> Result<(), Error> {
-    reuse_lowered_core(src, &default_roots(Path::new(".")), &Config::from_env()).map(|_| ())
+    let cfg = Config::from_env();
+    let front = run_front(
+        src,
+        &default_roots(Path::new(".")),
+        &cfg,
+        FrontRequest::Full,
+    )?;
+    let fusion = front.fusion_refusals();
+    let (_, sigs, lowered) = lower_prepared_front(front, &cfg)?;
+    let (_, mut refusals) = finish_counted(lowered, &sigs, &cfg)?;
+    refusals.fusion = fusion;
+    if refusals.any() {
+        return Err(Error::InternalInvariant(format!(
+            "optimizer refusals: {refusals:?}"
+        )));
+    }
+    Ok(())
 }
 
 /// # Errors

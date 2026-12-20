@@ -110,7 +110,7 @@ Fail the running test with `message` unless `cond` holds.
 
 ### `expect_equal`
 
-```prism,sig,h-7b7ef17d2d05e4cb29a96f4a6229e09f6eab6ca83ddedffbfbbc6fc46249f917
+```prism,sig,h-e8d98ca1cc1b0ef48221434ecc5b0212f52be8423484ee8e1567f5e6f2f7b9c3
 expect_equal : forall a. (a, a) -> Unit ! {Fail, Output} given Eq(a), Show(a)
 ```
 
@@ -122,7 +122,7 @@ test fn adds() = expect_equal(4, 2 + 2)
 
 ### `expect_text`
 
-```prism,sig,h-d0f5c67151d7723f41bad44dcb256fbe6ac7be9122ed54e4aa8377946d516c17
+```prism,sig,h-9110266ec13ece65d5b7f5d1ee4dbfabf13d778be32e0036747b6a536d6e58ea
 expect_text : (String, String) -> Unit ! {Fail, Output}
 ```
 

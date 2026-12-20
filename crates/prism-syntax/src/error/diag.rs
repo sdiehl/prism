@@ -609,16 +609,17 @@ pub enum ErrKind {
     UnknownDerivingClass { class: String },
     #[error(
         "cannot derive {class} for {ty}; derivable are Eq, Ord, Show, Hash, \
-         Serialize, Stable, Arbitrary, ToJson, FromJson, Plate, Lens"
+         Serialize, Stable, Arbitrary, ToJson, FromJson, Plate, Traverse, Lens"
     )]
     NotDerivable { class: String, ty: String },
     #[error(
-        "cannot derive Plate for {ty}: {field} reaches `{reached}`, which cannot be traversed. \
+        "cannot derive {class} for {ty}: {field} reaches `{reached}`, which cannot be traversed. \
          A derived traversal walks lists, optionals, tuples, and the data types declared \
          alongside `{ty}`; it cannot see inside a function, a built-in container, or a \
          recursive occurrence at different type arguments."
     )]
     PlateNotTraversable {
+        class: String,
         ty: String,
         field: String,
         reached: String,
@@ -1554,7 +1555,12 @@ mod tests {
             StableHandWritten { head },
             UnknownDerivingClass { class },
             NotDerivable { class, ty },
-            PlateNotTraversable { ty, field, reached },
+            PlateNotTraversable {
+                class,
+                ty,
+                field,
+                reached
+            },
             LensNeedsRecord { ty },
             LensNeedsNamedFields { ty, ctor },
             LensAccessorCollision {

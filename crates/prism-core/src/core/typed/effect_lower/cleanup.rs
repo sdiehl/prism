@@ -15,7 +15,7 @@ use super::super::{
 };
 use super::{abi, binder_var, union_effects};
 use crate::core::builtins::Builtin;
-use crate::core::effect_abi::{FreeMonadDriver, EBIND};
+use crate::core::effect_abi::FreeMonadDriver;
 use crate::types::ty::EffRow;
 use crate::types::Type;
 
@@ -152,35 +152,6 @@ impl ExitDrivers<'_> {
         )
     }
 
-    /// Bind a cell's answer to `parameter` and continue with `tail` through
-    /// the monadic bind, so an operation the head performs carries the tail in
-    /// its queue.
-    fn ebind_then(
-        &mut self,
-        head: TypedComp,
-        parameter: TypedBinder,
-        tail: TypedComp,
-    ) -> TypedComp {
-        let result = TypedBinder::new(self.mint("m"), abi::eff(self.row.clone()));
-        let lambda = abi::lam(vec![parameter], tail);
-        let continuation = TypedValue::new(
-            CoreType::Thunk(Box::new(lambda.sig().clone())),
-            TypedValueKind::Thunk(Box::new(lambda)),
-        );
-        let call = TypedComp::new(
-            CompSig::new(abi::eff(self.row.clone()), self.row.clone()),
-            TypedCompKind::Call {
-                callee: Sym::from(EBIND),
-                instantiation: abi::row_instantiation(self.row.clone()),
-                args: vec![binder_var(&result), continuation],
-            },
-        );
-        TypedComp::new(
-            call.sig().clone(),
-            TypedCompKind::Bind(Box::new(head), result, Box::new(call)),
-        )
-    }
-
     /// A clause can itself be abandoned, as can any cleanup it starts.
     /// Hold the remaining queue across each operation using the same armed
     /// entry a source bracket uses. Resumption disarms the entry and returns
@@ -225,7 +196,13 @@ impl ExitDrivers<'_> {
         self.exit_driver(captures, |this, _, value| {
             let ignored = TypedBinder::new(this.mint("u"), abi::word());
             let answer = abi::epure(binder_var(value), this.row.clone());
-            Some(this.ebind_then(cleanup.clone(), ignored, answer))
+            Some(abi::ebind_then(
+                cleanup.clone(),
+                this.mint("m"),
+                ignored,
+                answer,
+                this.row.clone(),
+            ))
         })
     }
 

@@ -1001,22 +1001,16 @@ fn lx_value(text : String, k : TokenKind, lo : Int, hi : Int) : Option(String) =
     TChar => Some(lx_char_value(text, lo, hi))
     _ => None
 
--- Reverse `xs` onto `acc`: append the reversed list, used to splice a
--- forward-order token run onto the reversed accumulator.
-fn lx_rev_append(xs : List(Token), acc : List(Token)) : List(Token) =
-  match xs of
-    [] => acc
-    x :: rest => lx_rev_append(rest, Cons(x, acc))
-
--- Re-lex the hole expression text[lo, hi) at its absolute source offsets. The
--- range is bounded at `hi`, so lookahead never reads past the closing brace; a
--- nested interpolated string inside recurses through the same driver.
+-- Splice each hole directly into the enclosing reverse token stream.
+-- Reuse the fixed vocabulary and keep hole trivia private to the hole.
 fn lx_hole_tokens(
   text : String,
   lo : Int,
-  hi : Int
+  hi : Int,
+  acc : List(Token),
+  tb : LxTabs
 ) : Result(List(Token), LexError) =
-  match lx_loop(text, hi, lo, lo, Nil, Nil, lx_tabs()) of
+  match lx_loop(text, hi, lo, lo, acc, Nil, tb) of
     Err(e) => Err(e)
     Ok(r) => Ok(r.tokens)
 
@@ -1028,9 +1022,11 @@ fn lx_hole_tokens(
 fn lx_interp(
   text : String,
   oq : Int,
-  endq : Int
+  endq : Int,
+  acc : List(Token),
+  tb : LxTabs
 ) : Result(List(Token), LexError) =
-  lx_interp_go(text, oq + 1, endq - 1, endq, buf_empty(), oq, true, Nil)
+  lx_interp_go(text, oq + 1, endq - 1, endq, buf_empty(), oq, true, acc, tb)
 
 -- lint: allow(L0103, L0105)
 fn lx_interp_go(
@@ -1041,7 +1037,8 @@ fn lx_interp_go(
   seg : Buf,
   seg_from : Int,
   first : Bool,
-  acc : List(Token)
+  acc : List(Token),
+  tb : LxTabs
 ) : Result(List(Token), LexError) =
   if p >= hi then
     let iend =
@@ -1050,7 +1047,7 @@ fn lx_interp_go(
         span = Span { lo = seg_from, hi = endq },
         value = Some(string_of_buf(seg))
       }
-    Ok(reverse(Cons(iend, acc)))
+    Ok(Cons(iend, acc))
   else
     let b = byte_at(text, p)
     if b == lx_b("\\") then
@@ -1068,6 +1065,7 @@ fn lx_interp_go(
                 seg_from,
                 first,
                 acc,
+                tb,
               )
           None => Err(LxInvalid(p + 1))
     elif b == lx_b("\{") then
@@ -1088,10 +1086,9 @@ fn lx_interp_go(
                 span = Span { lo = seg_from, hi = p + 1 },
                 value = Some(string_of_buf(seg))
               }
-            match lx_hole_tokens(text, p + 1, close) of
+            match (lx_hole_tokens(text, p + 1, close, Cons(segtok, acc), tb)) of
               Err(e) => Err(e)
-              Ok(htoks) =>
-                let acc2 = lx_rev_append(htoks, Cons(segtok, acc))
+              Ok(acc2) =>
                 lx_interp_go(
                     text,
                     close + 1,
@@ -1101,6 +1098,7 @@ fn lx_interp_go(
                     close,
                     false,
                     acc2,
+                    tb,
                   )
     else
       lx_interp_go(
@@ -1112,13 +1110,17 @@ fn lx_interp_go(
           seg_from,
           first,
           acc,
+          tb,
         )
 
 -- | Tokenize `text` into the raw token stream and its interleaved trivia,
 -- reproducing the compiler's `lex_raw` layer: kinds, byte spans, decoded values,
 -- interpolation splitting, comments, and blank-line runs. No layout virtuals.
 pub fn lex_raw(text : String) : Result(LexRaw, LexError) =
-  lx_loop(text, byte_len(text), 0, 0, Nil, Nil, lx_tabs())
+  match lx_loop(text, byte_len(text), 0, 0, Nil, Nil, lx_tabs()) of
+    Err(e) => Err(e)
+    Ok(LexRaw { tokens = tokens, trivia = trivia }) =>
+      Ok(LexRaw { tokens = reverse(tokens), trivia = reverse(trivia) })
 
 -- | Whether `text` fails to lex only because a string literal or interpolation
 -- hole runs off the end: the lexer-observable half of the compiler's
@@ -1146,7 +1148,7 @@ fn lx_loop(
   tb : LxTabs
 ) : Result(LexRaw, LexError) =
   if i >= n then
-    Ok(LexRaw { tokens = reverse(toks), trivia = reverse(trivs) })
+    Ok(LexRaw { tokens = toks, trivia = trivs })
   else
     let c = byte_at(text, i)
     if lx_ws(c) then
@@ -1177,18 +1179,9 @@ fn lx_loop(
         Ok(endq) =>
           let trivs2 = lx_add_blank(trivs, text, cursor, i)
           if lx_has_hole(text, i + 1, endq - 1) then
-            match lx_interp(text, i, endq) of
+            match lx_interp(text, i, endq, toks, tb) of
               Err(e) => Err(e)
-              Ok(itoks) =>
-                lx_loop(
-                    text,
-                    n,
-                    endq,
-                    endq,
-                    lx_rev_append(itoks, toks),
-                    trivs2,
-                    tb,
-                  )
+              Ok(itoks) => lx_loop(text, n, endq, endq, itoks, trivs2, tb)
           else
             match lx_cook(text, i, i + 1, endq - 1) of
               Err(e) => Err(e)

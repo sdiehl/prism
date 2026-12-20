@@ -22,10 +22,12 @@ mod manifest;
 mod property;
 mod report;
 mod runner;
+mod worker;
 
 pub use discovery::TestDescriptor;
 pub use failure::{decode_failure, encode_failure, Failure};
 pub use manifest::{decode_manifest, encode_manifest, ManifestError};
+pub use worker::Isolation;
 
 /// The versioned test manifest schema tag.
 pub const TEST_MANIFEST_SCHEMA: FormatTag = FormatTag::new("prism-test-manifest-v1");
@@ -79,6 +81,14 @@ pub enum TestStatus {
     UnhandledEffect,
     /// The test called `exit(code)` (any code, even zero).
     Exit,
+    /// The test ran out of stack or heap.
+    Overflow,
+    /// The runner panicked while it ran the test.
+    Panic,
+    /// The test outlived its deadline.
+    Timeout,
+    /// A signal killed the test's worker.
+    Signal,
     /// The harness could not be built or run.
     Infrastructure,
     /// A `skip` pragma kept the test from running.

@@ -332,6 +332,7 @@ pub fn write_libm_archive(dir: &Path) -> io::Result<PathBuf> {
 
 // Allocation and reference counting.
 pub const ALLOC: &str = "prism_alloc";
+pub const ALLOC_CLOSURE: &str = "prism_alloc_closure";
 pub const REUSE_ALLOC: &str = "prism_reuse_alloc";
 pub const REUSE_TOKEN: &str = "prism_reuse_token";
 pub const RC_INC: &str = "prism_rc_inc";
@@ -380,6 +381,8 @@ pub const INT_OF_LONG: &str = "prism_int_of_long";
 
 // Effect-machine instrumentation and the two miscompile traps: the
 // over-application trap and the non-exhaustive-`case` trap.
+/// Literal operation ids are nonnegative. Dynamic envelopes have no static id.
+pub const DYNAMIC_OP_ID: i64 = -1;
 pub const EFFOP_ALLOC: &str = "prism_effop_alloc";
 pub const DRIVE_STEP: &str = "prism_drive_step";
 pub const APPLY_ERROR: &str = "prism_apply_error";
@@ -444,6 +447,7 @@ pub static SIGNATURES: LazyLock<BTreeMap<String, Signature>> = LazyLock::new(|| 
 
 const INTRINSICS: &[(&str, &[AbiType], AbiType)] = &[
     (ALLOC, &[Word], Pointer),
+    (ALLOC_CLOSURE, &[Word], Pointer),
     (REUSE_ALLOC, &[Word, Word], Pointer),
     (REUSE_TOKEN, &[Word], Word),
     (RC_INC, &[Word], Void),
@@ -471,7 +475,7 @@ const INTRINSICS: &[(&str, &[AbiType], AbiType)] = &[
     (INT_REM, &[Word, Word], Word),
     (INT_CMP, &[Word, Word], Word),
     (INT_OF_LONG, &[Word], Word),
-    (EFFOP_ALLOC, &[], Void),
+    (EFFOP_ALLOC, &[Word], Void),
     (DRIVE_STEP, &[], Void),
     (APPLY_ERROR, &[], Void),
     (MATCH_ERROR, &[], Void),

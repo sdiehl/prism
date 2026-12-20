@@ -292,7 +292,7 @@ pub(crate) fn plan_closures_with_isa<I: Isa>(
 
 fn cg_from_closure_plan<'a, I: Isa>(
     isa: &'a I,
-    core: &LoweredCore,
+    core: &'a LoweredCore,
     ctors: &'a BTreeMap<String, CtorInfo>,
     plan: &ClosurePlan,
 ) -> Cg<'a, I> {

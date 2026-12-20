@@ -4,4 +4,14 @@
 
 Bootstrap checker workbench.
 
-The Rust compiler exports the authoritative artifacts. This module decodes their declaration, resolved-tree, and rich surface views, checks the pure first-order subset with `Tc`, and exports its own quantified type trees.
+The Rust compiler exports the authoritative artifacts. This module decodes their declaration, resolved-tree, and rich surface views, checks the supported declarations with `Tc`, and exports its own quantified type trees.
+
+## Functions and Values
+
+### `signature_probe`
+
+```prism,sig
+signature_probe : (String) -> String
+```
+
+Check closed signature fixtures from syntax alone. A rejected source has no Rust checker artifacts and cannot use the normal comparison path.

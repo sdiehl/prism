@@ -1,0 +1,28 @@
+-- The branches and pattern fields return directly. Only the final
+-- operation needs a continuation because the handler resumes twice.
+effect Pick
+  pick(Int) : Int
+
+type Step = Add(Int) | Sub(Int)
+
+fn walk(n : Int, acc : Int) : Int ! {Pick} =
+  if n == 0 then
+    pick(acc) + 1
+  else
+    let step =
+      if n % 2 == 0 then
+        Add(n)
+      else
+        Sub(n)
+    let next =
+      match step of
+        Add(x) => acc + x
+        Sub(x) => acc - x
+    walk(n - 1, next)
+
+fn main() =
+  let answer =
+    handle walk(__N__, 0) with
+      pick(x) resume k => k(x) + k(x + 1)
+      return r => r
+  println(answer)

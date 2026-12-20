@@ -1,0 +1,14 @@
+fn helpers(x : Int) =
+    (after, before)
+  where
+    before = x
+    x = before + 1
+    after = x
+
+fn list_pair(x, y) = [x, y]
+
+fn prepend(x, xs) = x :: xs
+
+fn poly() =
+  let same = \(x) -> x
+  (same([1]), same([true]))

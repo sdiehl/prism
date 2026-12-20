@@ -58,11 +58,13 @@ use super::identity::{module_interface, namespace_root_of};
 use super::identity::{native_kont_table_of, NativeKontIdentityRows};
 use super::module_graph::module_graph;
 use super::prepared::encode_prepared;
+use super::refusals::Refusals;
 use super::report::types_section;
 use super::{
-    check_on, elaborated, fbip_core, front_verdict_on, frontend, hash_meta, lowered_core,
-    prelude_fn_names, stdlib_hash, strip_prelude, tooltip_checked_on, typed_effect_facts,
-    typed_effect_plan, typed_tier_explain, Config, WireKind, NAMESPACE_FORMAT,
+    check_on, elaborated, fbip_core, finish_counted, front_verdict_on, frontend, hash_meta,
+    lower_opt, lowered_core, prelude_fn_names, rc_borrow_sigs, stdlib_hash, strip_prelude,
+    tooltip_checked_on, typed_effect_facts, typed_effect_plan, typed_tier_explain, Config,
+    WireKind, NAMESPACE_FORMAT,
 };
 
 /// Format tag shared by all three usage-summary projections (`usage-summary`,
@@ -355,7 +357,7 @@ pub fn dump_on(phase: DumpPhase, src: &str, roots: &[Root], cfg: &Config) -> Res
             let doc = TcInput {
                 schema: TC_INPUT_SCHEMA,
                 compiler: COMPILER_VERSION,
-                body: tc_input_body(&program, &checked, src),
+                body: tc_input_body(&program, &checked, src, None),
             };
             pretty_json(&doc)
         }
@@ -368,16 +370,7 @@ pub fn dump_on(phase: DumpPhase, src: &str, roots: &[Root], cfg: &Config) -> Res
         DumpPhase::ResolvedSyntax => {
             let (program, _checked) = tooltip_checked_on(src, roots, cfg)?;
             let user = SourceMap::new(src).user();
-            let doc = ResolvedSyntax {
-                schema: RESOLVED_SYNTAX_SCHEMA,
-                compiler: COMPILER_VERSION,
-                source: ResolvedSource {
-                    digest: hash_hex(user).to_string(),
-                    text: user.to_string(),
-                },
-                functions: resolved_syntax_body(&program, src),
-            };
-            pretty_json(&doc)
+            resolved_document(&program, user, "", SourceMap::new(src).prelude_len())
         }
         // The checker's verdict as an artifact, for the program it refused as
         // much as for the one it accepted. Every other front-end seam requires
@@ -431,7 +424,7 @@ pub fn dump_on(phase: DumpPhase, src: &str, roots: &[Root], cfg: &Config) -> Res
             let doc = ElabInput {
                 schema: ELAB_INPUT_SCHEMA,
                 compiler: COMPILER_VERSION,
-                input: tc_input_body(&program, &checked, src),
+                input: tc_input_body(&program, &checked, src, None),
                 facts: tc_facts_body(&checked),
             };
             pretty_json(&doc)
@@ -734,8 +727,9 @@ pub fn dump_on(phase: DumpPhase, src: &str, roots: &[Root], cfg: &Config) -> Res
         // capture state, invoked-callable parameter slots, and collection
         // cardinality. Diagnostic only; changes no output.
         DumpPhase::OptimizerFacts => {
-            let (_, _, core, typed, _) =
-                run_front(src, roots, cfg, FrontRequest::Full)?.into_typed_pre();
+            let front = run_front(src, roots, cfg, FrontRequest::Full)?;
+            let fusion = front.fusion_refusals();
+            let (program, checked, core, typed, env) = front.into_typed_pre();
             let (summaries, stats) = summarize_counted(typed.functions());
             // Scalability counters on stderr only, so the pinned dump schema
             // and the stored byte-identity check never see them.
@@ -756,8 +750,12 @@ pub fn dump_on(phase: DumpPhase, src: &str, roots: &[Root], cfg: &Config) -> Res
             if let Some(cache) = SummaryCache::for_subject(src, roots, cfg)? {
                 cache.reconcile(&encode_summaries(&summaries))?;
             }
+            let sigs = rc_borrow_sigs(&program, &checked, &core, cfg)?;
+            let lowered = lower_opt(typed, &env, &checked.defs.ctors, &checked.op_grades(), cfg)?;
+            let (_, mut refusals) = finish_counted(lowered, &sigs, cfg)?;
+            refusals.fusion = fusion;
             let core = strip_prelude(core.into_core(), &prelude_fn_names()?);
-            optimizer_facts(&core, &summaries)
+            optimizer_facts(&core, &summaries, refusals)
         }
         // One row per top-level definition of the usage facts the compiler already
         // holds: the allocation certificate, the fip/fbip discipline, the
@@ -1029,6 +1027,7 @@ const OPTIMIZER_FACTS_SCHEMA: FormatTag = FormatTag::new("prism-optimizer-facts-
 // own (non-prelude, non-synthesized) definition, name-sorted.
 #[derive(Serialize)]
 struct OptimizerFactsDoc {
+    refusals: Refusals,
     schema: FormatTag,
     compiler: &'static str,
     functions: Vec<OptimizerFnFacts>,
@@ -1167,6 +1166,7 @@ fn tail_result(c: &Comp, params: &[Sym]) -> String {
 fn optimizer_facts(
     core: &Core,
     summaries: &BTreeMap<Sym, FunctionSummary>,
+    refusals: Refusals,
 ) -> Result<String, Error> {
     let mut functions: Vec<OptimizerFnFacts> = core
         .fns
@@ -1194,6 +1194,7 @@ fn optimizer_facts(
         .collect::<Result<_, Error>>()?;
     functions.sort_by(|a, b| a.name.cmp(&b.name));
     pretty_json(&OptimizerFactsDoc {
+        refusals,
         schema: OPTIMIZER_FACTS_SCHEMA,
         compiler: COMPILER_VERSION,
         functions,
@@ -1715,6 +1716,17 @@ fn user_imports(src: &str) -> Vec<TcImport> {
     imports
 }
 
+// A private declaration has a qualified name with a private separator.
+// Test the local spelling for synthesis only after checking its owner.
+fn source_key<'a>(name: &'a str, owner: Option<&str>) -> Option<&'a str> {
+    let key = match owner {
+        Some(module) if names::module_of(name) != module => return None,
+        Some(_) => names::bare_name(name),
+        None => name,
+    };
+    (!names::is_synthesized(key)).then_some(key)
+}
+
 // Build the resolved declaration interface. Structural shape (names, parameters,
 // constructor field labels, operation grades, deriving, node ids, spans) comes
 // from the resolved surface `program`; declared types (constructor field types,
@@ -1723,7 +1735,12 @@ fn user_imports(src: &str) -> Vec<TcImport> {
 // fixture uses. Iteration follows the program's source order, so nothing depends
 // on a `Sym`-keyed map's iteration order; the checked tables are only ever indexed by
 // name.
-fn tc_input_body(program: &Program<CorePhase>, checked: &Checked, src: &str) -> TcInputBody {
+fn tc_input_body(
+    program: &Program<CorePhase>,
+    checked: &Checked,
+    src: &str,
+    owner: Option<&str>,
+) -> TcInputBody {
     let user_start = SourceMap::new(src).prelude_len();
 
     let types = program
@@ -1844,8 +1861,8 @@ fn tc_input_body(program: &Program<CorePhase>, checked: &Checked, src: &str) -> 
     let functions = program
         .fns
         .iter()
-        .filter(|decl| !names::is_synthesized(&decl.name))
-        .map(|decl| {
+        .filter_map(|decl| {
+            let name = source_key(&decl.name, owner)?;
             let params = decl
                 .params
                 .iter()
@@ -1857,13 +1874,13 @@ fn tc_input_body(program: &Program<CorePhase>, checked: &Checked, src: &str) -> 
             let mut constraints: Vec<String> =
                 decl.constraints.iter().map(|c| c.class.clone()).collect();
             constraints.sort_unstable();
-            TcFunction {
-                name: decl.name.clone(),
+            Some(TcFunction {
+                name: name.to_owned(),
                 params,
                 constraints,
                 body: decl.body.id.0,
                 span: rel_span(decl.span, user_start),
-            }
+            })
         })
         .collect();
 
@@ -2068,30 +2085,85 @@ fn resolved_node(e: &S<Expr<CorePhase>>, user_start: usize) -> Box<RawValue> {
     text.finish()
 }
 
+/// Source-relative checker artifacts for a module loaded by a library client.
+#[derive(Debug)]
+pub struct ModuleInputs {
+    pub declarations: String,
+    pub resolved: String,
+}
+
+/// Select the module by resolved owner, retaining its own byte coordinates.
+/// Only declaration keys become local. Types and effect labels stay qualified.
+///
+/// # Errors
+/// Propagates frontend and artifact encoding failures.
+pub fn module_inputs(
+    client: &str,
+    roots: &[Root],
+    cfg: &Config,
+    module: &str,
+    source: &str,
+) -> Result<ModuleInputs, Error> {
+    let (program, checked) = tooltip_checked_on(client, roots, cfg)?;
+    let body = tc_input_body(&program, &checked, source, Some(module));
+    let declarations = pretty_json(&TcInput {
+        schema: TC_INPUT_SCHEMA,
+        compiler: COMPILER_VERSION,
+        body,
+    })?;
+    let resolved = resolved_document(&program, source, module, 0)?;
+    Ok(ModuleInputs {
+        declarations,
+        resolved,
+    })
+}
+
+fn resolved_document(
+    program: &Program<CorePhase>,
+    user: &str,
+    module: &str,
+    base: usize,
+) -> Result<String, Error> {
+    let doc = ResolvedSyntax {
+        schema: RESOLVED_SYNTAX_SCHEMA,
+        compiler: COMPILER_VERSION,
+        source: ResolvedSource {
+            digest: hash_hex(user).to_string(),
+            text: user.to_string(),
+        },
+        functions: resolved_functions(program, module, base),
+    };
+    pretty_json(&doc)
+}
+
 fn resolved_syntax_body(program: &Program<CorePhase>, src: &str) -> Vec<ResolvedFunction> {
-    let user_start = SourceMap::new(src).prelude_len();
+    resolved_functions(program, "", SourceMap::new(src).prelude_len())
+}
+
+fn resolved_functions(
+    program: &Program<CorePhase>,
+    module: &str,
+    user_start: usize,
+) -> Vec<ResolvedFunction> {
     program
         .fns
         .iter()
-        // The entry program's own functions. The prepended prelude's definitions
-        // sit below `user_start` in the same source buffer and are dropped here;
-        // this is the whole-program resolved view its join companions `tc-input`
-        // and `tc-facts` share, so an entry file that imports modules whose
-        // definitions survive optimization surfaces those too (a self-contained
-        // module, the common case, resolves to exactly the user's functions).
+        // Only the selected module has spans in the embedded source.
+        // Imported spans are offsets in an independent module buffer.
         .filter(|decl| decl.span.start >= user_start)
-        .filter(|decl| !names::is_synthesized(&decl.name))
-        .map(|decl| ResolvedFunction {
-            name: decl.name.clone(),
-            params: decl
-                .params
-                .iter()
-                .map(|p| TcParam {
-                    name: p.name.clone(),
-                    borrow: p.borrow,
-                })
-                .collect(),
-            body: resolved_node(&decl.body, user_start),
+        .filter_map(|decl| {
+            Some(ResolvedFunction {
+                name: source_key(&decl.name, Some(module))?.to_owned(),
+                params: decl
+                    .params
+                    .iter()
+                    .map(|p| TcParam {
+                        name: p.name.clone(),
+                        borrow: p.borrow,
+                    })
+                    .collect(),
+                body: resolved_node(&decl.body, user_start),
+            })
         })
         .collect()
 }

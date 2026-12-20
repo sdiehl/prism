@@ -20,6 +20,10 @@ const fn kind_tag(kind: OutcomeKind) -> &'static str {
         OutcomeKind::Fault => "fault",
         OutcomeKind::UnhandledEffect => "unhandled_effect",
         OutcomeKind::Exit => "exit",
+        OutcomeKind::Overflow => "overflow",
+        OutcomeKind::Panic => "panic",
+        OutcomeKind::Timeout => "timeout",
+        OutcomeKind::Signal => "signal",
         OutcomeKind::Infrastructure => "infrastructure",
     }
 }
@@ -202,6 +206,10 @@ mod tests {
             OutcomeKind::Fault,
             OutcomeKind::UnhandledEffect,
             OutcomeKind::Exit,
+            OutcomeKind::Overflow,
+            OutcomeKind::Panic,
+            OutcomeKind::Timeout,
+            OutcomeKind::Signal,
             OutcomeKind::Infrastructure,
         ];
         let tags: std::collections::BTreeSet<&str> = kinds.iter().map(|k| kind_tag(*k)).collect();
