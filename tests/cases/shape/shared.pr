@@ -1,0 +1,3 @@
+type Grid(s : Shape) = Grid
+
+fn bad(t : Grid({x: n}), value : n) = t

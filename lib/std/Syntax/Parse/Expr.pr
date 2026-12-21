@@ -2250,7 +2250,8 @@ fn finish_ident_let_stmt(
 ) : Sp(Expr) =
   match try_scrutinee(value) of
     Some(scrutinee) =>
-      let binder = authored(PVar(name), scrutinee.span.lo, scrutinee.span.hi)
+      let at = cursor_span(cursor_advance(saved))
+      let binder = authored(PVar(name), at.lo, at.hi)
       build_try_stmt(Some(binder), scrutinee, rest, cursor_span(saved).lo)
     None => made(saved, c, ELet(name, value, rest))
 

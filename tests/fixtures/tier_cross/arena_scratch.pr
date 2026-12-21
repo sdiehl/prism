@@ -1,0 +1,10 @@
+import Arena (..)
+
+fn local_size() = array_len(array_new(128, "ok"))
+
+fn keep() = tbuf_new(2, 3.0)
+
+fn main() =
+  println(with_arena(local_size))
+  let xs = with_arena(keep)
+  println(tbuf_get(xs, 1))

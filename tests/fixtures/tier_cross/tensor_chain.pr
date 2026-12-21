@@ -1,0 +1,48 @@
+import Data.Tensor (..)
+
+fn fused(a : Tensor, b : Tensor, c : Tensor) = add(mul(a, b), c)
+
+fn chain(a : Tensor, b : Tensor, c : Tensor) = fused(a, b, c)
+
+-- Arbitrary callbacks must stay eager. This is the independent two-buffer oracle.
+fn eager(a : Tensor, b : Tensor, c : Tensor) =
+  let ab = zip_with_tensor(\(x, y) -> x * y, a, b)
+  zip_with_tensor(\(x, y) -> x + y, ab, c)
+
+fn observe_chain(a : Tensor, b : Tensor, c : Tensor) =
+  let t = chain(a, b, c)
+  println(sum_all(t))
+  println(sum_axis(t, "1")[[0]])
+  println(sum_axis(t, "0")[[1]])
+  println(tbuf_get(buf(t), 0))
+  println(1.0 / t[[0, 0]])
+  println(tensor_set(t, [0, 0], 42.0)[[0, 0]])
+  println(transpose(t, "1", "0")[[0, 0]])
+
+fn main() =
+  let sh = [2, 3]
+  let one = new(sh, 1.0)
+  let zero = new(sh, 0.0)
+  let neg = (0.0 - 1.0) * 0.0
+  observe_chain(from_list(sh, [1.0e16, 1.0, -1.0e16, 5.0e-324]), one, zero)
+  observe_chain(new(sh, neg), one, new(sh, neg))
+  observe_chain(new(sh, 0.0 / 0.0), one, zero)
+  -- A contracted multiply-add would give a nonzero answer.
+  observe_chain(
+      new(sh, 1.0000000000000002),
+      new(sh, 0.9999999999999998),
+      new(sh, -1.0),
+    )
+  let x = from_list([2, 2, 2], [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0])
+  let mid = sum_axis(chain(x, x, x), "1")
+  println(mid[[1, 1]])
+  let empty = new([2, 0, 3], 0.0)
+  let z = chain(empty, empty, empty)
+  println(sum_axis(z, "1")[[1, 2]])
+  println(size(sum_axis(z, "0")))
+  println(default(\() -> size(mul(one, x)), -1))
+  println(default(\() -> size(add(mul(one, one), x)), -2))
+  println(
+      default(\() -> size(mul(transpose(one, "0", "1"), new([3, 2], 0.0))), -3),
+    )
+  println(default(\() -> size(sum_axis(chain(one, one, one), "bad")), -4))

@@ -479,7 +479,7 @@ pub fn elaborate_typed(
                     Error::InternalInvariant(format!("no class signature for `{}`", m.name))
                 })?
                 .1;
-            let expected = sig.subst_var(class.param, &info.head);
+            let expected = info.method_type(class, sig);
             let doms = match &expected {
                 Type::Fun(d, _, _) => d.clone(),
                 _ => vec![],

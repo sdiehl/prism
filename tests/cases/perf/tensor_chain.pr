@@ -1,0 +1,10 @@
+import Data.Tensor (..)
+
+fn main() =
+  let sh = [256, __N__]
+  let a = new(sh, 1.5)
+  let b = new(sh, 3.0)
+  let c = new(sh, 0.25)
+  println(sum_all(add(mul(a, b), c)))
+  let rows = sum_axis(add(mul(a, b), c), "1")
+  println(sum_all(rows))

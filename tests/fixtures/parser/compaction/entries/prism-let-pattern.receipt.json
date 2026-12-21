@@ -109,7 +109,7 @@
   "status": "exact",
   "subject": {
     "backend": "handwritten Prism",
-    "harness_source_blake3": "5011fafe2da58c198d45b5168be436f88a7a8d831f5cf75830044890fc64ed51",
-    "harness_executable_blake3": "cd5d32bac4393e502f3d203c51a252856b3b1f14d494e27c8c302eec8d7724bb"
+    "harness_source_blake3": "c9850205fc4486b9021eb5185596a3f93da0c97e497a30d282f0aa4d33776d0d",
+    "harness_executable_blake3": "32cc4f3e2b3e2123a83851189518204c133555b0f05ab9af87c4ca4080712ec9"
   }
 }

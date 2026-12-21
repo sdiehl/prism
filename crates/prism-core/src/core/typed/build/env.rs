@@ -345,7 +345,7 @@ fn hygienic_nested_fn(
 
 const fn declared_argument(param: Sym, kind: &Kind) -> Type {
     match kind {
-        Kind::Row => Type::Row(EffRow::Var(param)),
+        Kind::Shape | Kind::Row => Type::Row(EffRow::Var(param)),
         Kind::Type | Kind::Nat | Kind::Fun(_, _) => Type::Var(param),
     }
 }
@@ -368,7 +368,7 @@ pub fn build_verify_env(
             .iter()
             .zip(&info.param_kinds)
             .map(|(param, kind)| match kind {
-                Kind::Row => CoreQuantifier::Row(*param),
+                Kind::Shape | Kind::Row => CoreQuantifier::Row(*param),
                 Kind::Type | Kind::Nat | Kind::Fun(_, _) => CoreQuantifier::Type(*param),
             })
             .collect();

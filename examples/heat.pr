@@ -1,0 +1,55 @@
+-- Steady state on a square plate. Hold the top edge at one and the
+-- other edges at zero. The two buffers exchange roles after each sweep.
+import Data.Grid (..)
+import Arena (..)
+
+alias Plate = Tensor(Float, {y: 13, x: 13})
+
+effect Progress
+  progress(Int, Float) : Unit
+
+error NonFinite(Float)
+
+fn plate(edge : Float) : Plate =
+  var u := grid(13, 13, 0.0)
+  var j := 0
+  while j < 13 do
+    u[0, j] := edge
+    j += 1
+  u
+
+fn sweep(src : Plate, dst : Plate) =
+  var out := dst
+  var i := 1
+  while i < 12 do
+    var j := 1
+    while j < 12 do
+      let s = src[i - 1, j] + src[i + 1, j] + src[i, j - 1] + src[i, j + 1]
+      out[i, j] := 0.25 * s
+      j += 1
+    i += 1
+  out
+
+fn iterate(a : Plate, b : Plate, step : Int, tolerance : Float) =
+  let next = sweep(a, b)
+  let change = with_arena(\() -> tbuf_max_abs_diff(cells(a), cells(next)))
+  progress(step, change)
+  if change <= tolerance then
+    next
+  else
+    iterate(next, a, step + 1, tolerance)
+
+fn solve(edge : Float, tolerance : Float) =
+  if not(edge - edge == 0.0) then
+    throw NonFinite(edge)
+  iterate(plate(edge), plate(edge), 1, tolerance)
+
+fn main() =
+  try
+    let result =
+      handle solve(1.0, 0.001) with
+        once progress(_step, _change) => ()
+        return r => r
+    println(tbuf_sum(cells(result)))
+  catch
+    NonFinite(_) => println("Boundary must be finite")

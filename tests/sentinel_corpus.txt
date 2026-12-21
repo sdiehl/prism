@@ -18,6 +18,7 @@ examples/eff_writer.pr
 examples/effectful_traverse.pr
 examples/errors.pr
 examples/hangman.pr
+examples/heat.pr
 examples/interp.pr
 examples/lambda.pr
 examples/memo.pr
@@ -52,7 +53,6 @@ tests/cases/run/handler_implicit_return.pr
 tests/cases/run/handler_partial_forward.pr
 tests/cases/run/intmap.pr
 tests/cases/run/law_checked.pr
-tests/cases/run/law_names.pr
 tests/cases/run/law_reader.pr
 tests/cases/run/law_ufp.pr
 tests/cases/run/local_mono_effectful_helper.pr

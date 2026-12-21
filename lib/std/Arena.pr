@@ -35,6 +35,9 @@ opaque newtype Cell = Cell(Int)
 -- result keeps is promoted to ordinary reference-counted cells at the boundary.
 -- A `body` that allocates nothing runs unchanged, and code that never calls
 -- `with_arena` allocates exactly as before.
+-- Other effects pass through. A thrown error releases scratch storage through
+-- `finally`. Scopes that can suspend use ordinary storage so a continuation
+-- can safely outlive the call.
 --
 -- ```prism
 -- with_arena(\() -> [1, 2, 3])
@@ -42,7 +45,7 @@ opaque newtype Cell = Cell(Int)
 -- ```output
 -- [1, 2, 3]
 -- ```
-pub fn with_arena(body : () -> a ! {Alloc}) : a =
+pub fn with_arena(body : () -> a ! {Alloc | e}) : a ! { | e} =
   handle body() with
     once alloc(n) => prim_arena_bump(n)
     return r => r

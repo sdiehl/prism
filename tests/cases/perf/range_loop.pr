@@ -1,0 +1,11 @@
+fn sum_cells(xs : FloatBuf, n : Int) =
+  var i := 0
+  var total := 0.0
+  while i < n do
+    total := total + tbuf_get(xs, i)
+    i += 1
+  total
+
+fn main() =
+  println(sum_cells(tbuf_new(13, 1.5), 13))
+  println(sum_cells(tbuf_new(13, 1.5), 0))

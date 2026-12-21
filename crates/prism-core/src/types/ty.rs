@@ -635,6 +635,13 @@ impl Type {
         self.show_p(&self.phantom_rows())
     }
 
+    /// Print row arguments using source syntax without changing the
+    /// canonical scheme rendering used for stored hashes.
+    #[must_use]
+    pub fn show_signature(&self) -> String {
+        render(Show::Signature(self), &self.phantom_rows())
+    }
+
     // The row variables this scheme keeps open only for unification: a
     // `RowForall`-bound variable that occurs exactly once, as one arrow's effect
     // tail. That is a function's own latent row, quantified so a pure value fits
@@ -885,6 +892,7 @@ impl<'a> Rebuild<'a> for Free<'_, '_> {
 }
 
 enum Show<'a> {
+    Signature(&'a Type),
     Type(&'a Type),
     /// A label argument, shown as a scheme of its own.
     Argument(&'a Type),
@@ -922,11 +930,12 @@ fn push_fields<'a>(
 fn render(root: Show<'_>, phantom: &BTreeSet<Sym>) -> String {
     let mut scopes: Vec<BTreeSet<Sym>> = Vec::new();
     let mut buffers = vec![String::new()];
+    let surface = matches!(root, Show::Signature(_));
     let mut work = vec![root];
     while let Some(task) = work.pop() {
         let phantom = scopes.last().unwrap_or(phantom);
         let ty = match task {
-            Show::Type(ty) => ty,
+            Show::Type(ty) | Show::Signature(ty) => ty,
             Show::Argument(ty) => {
                 // Only a quantified argument has latent rows of its own.
                 scopes.push(if matches!(ty, Type::Forall(..) | Type::RowForall(..)) {
@@ -955,7 +964,18 @@ fn render(root: Show<'_>, phantom: &BTreeSet<Sym>) -> String {
             }
             Show::Label(label) => {
                 buffers.push(label.name.to_string());
-                if !label.args.is_empty() {
+                // Only an axis can take an argument after an unqualified
+                // lower-case identifier in the surface row grammar.
+                if label.args.len() == 1
+                    && label
+                        .name
+                        .as_str()
+                        .starts_with(|c: char| c.is_lowercase() || c == '_')
+                    && !label.name.as_str().contains(['.', '@'])
+                {
+                    work.push(Show::Argument(&label.args[0]));
+                    work.push(Show::Text(": "));
+                } else if !label.args.is_empty() {
                     work.push(Show::Text(")"));
                     push_fields(&mut work, label.args.iter(), Show::Argument);
                     work.push(Show::Text("("));
@@ -973,7 +993,13 @@ fn render(root: Show<'_>, phantom: &BTreeSet<Sym>) -> String {
                 let mut parts = buffers.split_off(buffers.len() - count);
                 parts.sort();
                 if !tail.is_empty() {
-                    parts.push(tail);
+                    if surface && !arrow && !parts.is_empty() {
+                        let last = parts.last_mut().expect("nonempty row");
+                        last.push_str(" | ");
+                        last.push_str(&tail);
+                    } else {
+                        parts.push(tail);
+                    }
                 }
                 if !arrow || !parts.is_empty() {
                     let rendered = buffers.last_mut().expect("a row renders into a buffer");
@@ -1094,6 +1120,7 @@ fn render(root: Show<'_>, phantom: &BTreeSet<Sym>) -> String {
                 }
                 work.push(Show::Type(inner));
             }
+            Type::Row(EffRow::Var(name)) if surface => rendered.push_str(name.as_str()),
             Type::Row(row) => work.push(Show::Row(row, false)),
             Type::Nat(value) => rendered.push_str(&value.to_string()),
         }

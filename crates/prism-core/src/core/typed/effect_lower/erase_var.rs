@@ -34,7 +34,7 @@ use super::super::{
     TypedHandleOp,
 };
 use super::diagnostics::DriftLog;
-use super::plan::EffectPlan;
+use super::plan::{Behaviors, EffectPlan};
 use super::subtract::SubtractEffect;
 use super::walk::each_subterm;
 use super::{as_var, binder_var, union_effects, unit_value};
@@ -43,33 +43,16 @@ use super::{as_var, binder_var, union_effects, unit_value};
 /// function, leaving any function from which a genuinely multishot op is
 /// reachable untouched (the cell would share state across resumptions that
 /// pure State keeps independent).
-pub(crate) fn erase_local_vars(
+pub(super) fn erase_local_vars(
     fns: &[TypedCoreFn],
     grades: &OpGrades,
     plan: &EffectPlan,
+    behavior: &Behaviors,
     env: &VerifyEnv,
     drift: &DriftLog,
 ) -> Vec<TypedCoreFn> {
     let multishot = multishot_ops(fns, grades, drift);
-    // No genuinely multishot handler anywhere: every var is safe to erase.
-    let unsafe_fns: BTreeSet<Sym> = if multishot.is_empty() {
-        BTreeSet::new()
-    } else {
-        // Reachability includes what flowed into thunk-valued parameters, so an
-        // op arriving inside a thunk and forced (a call no by-name graph sees)
-        // declines the function it reaches, one function at a time.
-        //
-        // Deliberately not widened by the plan's opaque-thunk flag. This tree is
-        // the pre-erasure one, where every `var` block is itself an effectful
-        // thunk handed to a runner, so that flag is true of precisely the state
-        // this pass exists to remove: reading it here refuses the erasure
-        // because the erasure has not happened yet, and costs an unrelated
-        // component its cheap tier.
-        fns.iter()
-            .filter(|f| plan.ops(f.name()).intersection(&multishot).next().is_some())
-            .map(TypedCoreFn::name)
-            .collect()
-    };
+    let unsafe_fns = plan.multishot_reach(behavior, &multishot, env);
     let mut eraser = Eraser {
         fresh: Fresh::new(),
         env,

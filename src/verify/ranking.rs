@@ -276,32 +276,14 @@ fn analyze(
             // Call-site precondition: discharge the callee's `requires` at the
             // instantiated arguments, so consuming the callee's totality is sound.
             let callee = callee.expect("checked is_none_or above");
-            let Some(callee_params) = check::logical_param_sorts(callee) else {
-                return RankStatus::Pending(format!(
-                    "cannot discharge `{}`'s precondition: its parameters are outside the fragment",
-                    site.callee
-                ));
-            };
-            if site.args.len() != callee_params.len() {
-                return RankStatus::Pending(format!(
-                    "call to `{}` does not match its arity for precondition checking",
-                    site.callee
-                ));
-            }
-            let callee_reqs = match elab_clauses(checker, callee, &callee_params, &callee.requires)
-            {
-                Ok(r) => r,
+            let goals = match instantiated_requires(checker, d, &params, site, callee) {
+                Ok(goals) => goals,
                 Err(reason) => return RankStatus::Pending(reason),
             };
-            let args = match elab_args(checker, d, &params, &site.args, &callee_params) {
-                Ok(a) => a,
-                Err(reason) => return RankStatus::Pending(reason),
-            };
-            for req in &callee_reqs {
-                let inst = check::subst(req, &args);
+            for goal in goals {
                 obligations.push(RankObligation {
                     kind: RankKind::CallPrecondition(site.callee.clone()),
-                    ob: implication(&params, &requires, &path, inst),
+                    ob: implication(&params, &requires, &path, goal),
                 });
             }
         }
@@ -322,6 +304,74 @@ fn analyze(
         edges: edge,
         obligations,
     }
+}
+
+fn instantiated_requires(
+    checker: &Checker,
+    owner: &Decl,
+    params: &[LogicSort],
+    site: &Site,
+    callee: &Decl,
+) -> Result<Vec<LogicExpr>, String> {
+    let expected = check::logical_param_sorts(callee)
+        .ok_or_else(|| format!("non-scalar parameters of `{}`", site.callee))?;
+    if site.args.len() != expected.len() {
+        return Err(format!("partial or defaulted call to `{}`", site.callee));
+    }
+    let args = elab_args(checker, owner, params, &site.args, &expected)?;
+    let requires = elab_clauses(checker, callee, &expected, &callee.requires)?;
+    Ok(requires
+        .iter()
+        .map(|req| check::subst(req, &args))
+        .collect())
+}
+
+/// Every use of a constrained function must be a direct, fully supplied
+/// application. A first-class escape has no statically known arguments.
+pub(super) fn call_preconditions(
+    checker: &Checker,
+    d: &Decl,
+    callees: &BTreeMap<&str, &Decl>,
+) -> Result<Vec<Obligation>, String> {
+    let references = |e: &S<Expr>| {
+        Expr::walk(e)
+            .filter(
+                |node| matches!(&node.node, Expr::Var(name) if callees.contains_key(name.as_str())),
+            )
+            .count()
+    };
+    if d.params
+        .iter()
+        .filter_map(|p| p.default.as_ref())
+        .any(|e| references(e) != 0)
+    {
+        return Err("a parameter default references a constrained function".into());
+    }
+    let uses = references(&d.body);
+    if uses == 0 {
+        return Ok(Vec::new());
+    }
+    first_order_body(&d.body)?;
+    let mut sites = Vec::new();
+    collect_sites(&d.body, &mut Vec::new(), &mut sites);
+    sites.retain(|site| callees.contains_key(site.callee.as_str()));
+    if sites.len() != uses {
+        return Err("a constrained function escapes as a value".into());
+    }
+    let params =
+        check::logical_param_sorts(d).ok_or("caller parameters are outside the scalar fragment")?;
+    let requires = elab_clauses(checker, d, &params, &d.requires)?;
+    let mut out = Vec::new();
+    for site in sites {
+        let path = elab_path(checker, d, &params, &site.conds)?;
+        let callee = callees[site.callee.as_str()];
+        for goal in instantiated_requires(checker, d, &params, &site, callee)? {
+            let ob = implication(&params, &requires, &path, goal);
+            wf::check(&ob).map_err(|e| format!("ill-sorted call precondition: {e:?}"))?;
+            out.push(ob);
+        }
+    }
+    Ok(out)
 }
 
 /// Lexical resolution already identified named local calls. Also reject

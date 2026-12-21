@@ -18,6 +18,7 @@
 -- whole run to direct state updates. Opt-in: not in Base.
 
 import Data.UnionFind.Payload (UnionFind, ufp_empty, ufp_find, ufp_insert, ufp_set, ufp_union_with)
+import Data.PagedArray (PagedArray, paged_empty, paged_length, paged_get, paged_push, paged_set)
 import Data.Result (result_or)
 
 -- | Allocate (`sv_fresh`), look up (`sv_find`), solve (`sv_assign`), and
@@ -81,50 +82,11 @@ fn join_classes(
 -- descriptors. Parent links always point to a smaller key.
 type Slot(d) = Root(d) | Parent(Int)
 
--- A shared array update copies its storage. Limit each copy to a page
--- even when a handler continuation keeps the previous solver alive.
-let page_width = 32
-
-type Slots(d) = Page(Array(Slot(d))) | Branch(Int, Array(Slots(d)))
-
-fn capacity(tree : Slots(d)) : Int =
-  match tree of
-    Page(_) => page_width
-    Branch(stride, _) => stride * page_width
-
-fn slot_at(borrow tree : Slots(d), id : Int) : Slot(d) =
-  match tree of
-    Page(items) => array_get(items, id)
-    Branch(stride, pages) => slot_at(array_get(pages, id / stride), id % stride)
-
--- Insertion is always at the dense frontier. A new child may start
--- small and grow to its parent's stride before its next sibling starts.
-fn store_slot(tree : Slots(d), id : Int, value : Slot(d)) : Slots(d) =
-  let limit = capacity(tree)
-  if id == limit then
-    Branch(limit, array_of_list([tree, Page(array_new(1, value))]))
-  else
-    match tree of
-      Page(items) =>
-        if id == array_len(items) then
-          Page(array_push(items, value))
-        else
-          Page(array_set(items, id, value))
-      Branch(stride, pages) =>
-        let i = id / stride
-        if i == array_len(pages) then
-          Branch(stride, array_push(pages, Page(array_new(1, value))))
-        else
-          let child = store_slot(array_get(pages, i), id % stride, value)
-          Branch(stride, array_set(pages, i, child))
-
-fn find_slot(borrow slots : Slots(d), size : Int, x : Int) : Option((Int, d)) =
-  if x < 0 || x >= size then
-    None
-  else
-    match slot_at(slots, x) of
-      Root(desc) => Some((x, desc))
-      Parent(p) => find_slot(slots, size, p)
+fn find_slot(borrow slots : PagedArray(Slot(d)), x : Int) : Option((Int, d)) =
+  match paged_get(slots, x) of
+    None => None
+    Some(Root(desc)) => Some((x, desc))
+    Some(Parent(p)) => find_slot(slots, p)
 
 -- | Run `action` for its result only, using a private paged array of
 -- descriptors. Retained solver snapshots share untouched pages.
@@ -136,22 +98,20 @@ fn find_slot(borrow slots : Slots(d), size : Int, x : Int) : Option((Int, d)) =
 -- Some((0, root))
 -- ```
 pub fn eval_solve(combine : (d, d) -> d, action : () -> a ! {Solve(d) | _}) : a =
-  var slots := Page(array_empty())
-  var size := 0
+  var slots := paged_empty()
   handle action() with
     sv_fresh(desc) resume k =>
-      let id = size
-      size := id + 1
-      slots := store_slot(slots, id, Root(desc))
+      let id = paged_length(slots)
+      slots := paged_push(slots, Root(desc))
       k(id)
-    sv_find(x) resume k => k(find_slot(slots, size, x))
+    sv_find(x) resume k => k(find_slot(slots, x))
     sv_assign(x, desc) resume k =>
-      match find_slot(slots, size, x) of
-        Some((r, _)) => slots := store_slot(slots, r, Root(desc))
+      match find_slot(slots, x) of
+        Some((r, _)) => slots := paged_set(slots, r, Root(desc))
         None => ()
       k(())
     sv_union(x, y) resume k =>
-      match (find_slot(slots, size, x), find_slot(slots, size, y)) of
+      match (find_slot(slots, x), find_slot(slots, y)) of
         (Some((rx, dx)), Some((ry, dy))) if not(rx == ry) =>
           let (keep, lose, a, b) =
             if rx < ry then
@@ -159,8 +119,8 @@ pub fn eval_solve(combine : (d, d) -> d, action : () -> a ! {Solve(d) | _}) : a 
             else
               (ry, rx, dy, dx)
           let joined = combine(a, b)
-          slots := store_slot(slots, keep, Root(joined))
-          slots := store_slot(slots, lose, Parent(keep))
+          slots := paged_set(slots, keep, Root(joined))
+          slots := paged_set(slots, lose, Parent(keep))
         _ => ()
       k(())
     return result => result

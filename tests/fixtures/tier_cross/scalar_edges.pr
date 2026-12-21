@@ -1,0 +1,16 @@
+import Time (..)
+
+fn valid(s) =
+  match parse_rfc3339(s) of
+    Some(_) => true
+    None => false
+
+fn main() =
+  let c = '}'
+  println("{c == '}'}")
+  println(length(replicate(-1, 7)))
+  println(valid("1900-02-29T00:00:00Z"))
+  println(valid("2000-02-29T00:00:00Z"))
+  println(valid("2024-02-31T00:00:00Z"))
+  println(valid("2024-04-31T00:00:00Z"))
+  println(show(-9223372036854775808i64))

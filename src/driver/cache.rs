@@ -441,7 +441,14 @@ fn lowered_core_identity(core: &LoweredCore) -> Result<Vec<u8>, Error> {
         .iter()
         .map(|(n, s)| (n.as_str(), s))
         .collect::<BTreeMap<_, _>>();
-    serde_json::to_vec(&(&**core, signatures, core.ref_updates())).map_err(|error| {
+    serde_json::to_vec(&(
+        &**core,
+        signatures,
+        core.ref_updates(),
+        core.entry_ranges(),
+        core.arena_facts(),
+    ))
+    .map_err(|error| {
         Error::InternalInvariant(format!("serialize lowered core for cache key: {error}"))
     })
 }

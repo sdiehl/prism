@@ -164,14 +164,18 @@ fn calls_edges_are_the_core_dependency_graph() {
     for name in ["double", "quad", "main"] {
         // An instance-method target (`i@showInt@show`) is retargeted to its
         // instance declaration, so the expectation folds Core's lowered names
-        // through the same canonical inverse the index applies.
+        // through the owning instance declaration.
         let mut expected: Vec<String> = graph
             .direct_deps(Sym::new(name))
             .iter()
             .map(|s| {
                 let raw = s.as_str();
-                crate::names::parse_instance_method(raw)
-                    .map_or_else(|| raw.to_string(), |(instance, _)| instance.to_string())
+                surface
+                    .checked
+                    .dispatch
+                    .lowered_methods
+                    .get(s)
+                    .map_or_else(|| raw.to_string(), |method| method.owner.to_string())
             })
             .collect();
         let mut found: Vec<String> = targets(&index, EdgeKind::Calls, name)

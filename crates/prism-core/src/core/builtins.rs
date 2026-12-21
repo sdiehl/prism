@@ -488,7 +488,7 @@ builtins! {
     Arg "prim_arg" "Arg" 23 IMM0 surface 1 Str "(Int) -> String ! {IO}";
     WallNow "prim_wall_now" "WallNow" 92 RETAG surface 0 Str "() -> Int ! {IO}";
     MonoNow "prim_mono_now" "MonoNow" 93 RETAG surface 0 Str "() -> Int ! {IO}";
-    Entropy "prim_entropy" "Entropy" 122 RETAG surface 0 Str "() -> Int ! {IO}";
+    Entropy "prim_entropy" "Entropy" 122 RAW surface 0 Str "() -> Int ! {IO}";
     // The stream-socket boundary, behind `Std.Net`. A handle is a logical
     // identity allocated from a per-process counter, never a file descriptor:
     // both tiers number their sockets the same way, so a recorded observation
@@ -670,6 +670,12 @@ builtins! {
     IbufStore2 "ibuf_store2" "IbufStore2" 157 IDX1 surface 3 Str "(IntBuf, Int, I64x2) -> IntBuf";
     // Four bytes at an arbitrary byte offset, zero-extended into a small Int.
     BufLoadU32Le "buf_load_u32_le" "BufLoadU32Le" 158 IDX1_RETAG surface 2 Str "(Buf, Int) -> Int";
+    // Ordered sum over three buffers, with independent rounding of each operation.
+    TbufSumMulAdd "tbuf_sum_mul_add" "TbufSumMulAdd" 159 RAW surface 6 Str "(FloatBuf, FloatBuf, FloatBuf, Int, Int, Int) -> Float";
+    TbufMatmul "tbuf_matmul" "TbufMatmul" 160 RAW surface 5 Str "(FloatBuf, FloatBuf, Int, Int, Int) -> FloatBuf";
+    TbufSum "tbuf_sum" "TbufSum" 161 RAW surface 1 Str "(FloatBuf) -> Float";
+    TbufPrefixSum "tbuf_prefix_sum" "TbufPrefixSum" 162 RAW surface 1 Str "(FloatBuf) -> FloatBuf";
+    TbufMaxAbsDiff "tbuf_max_abs_diff" "TbufMaxAbsDiff" 163 RAW surface 2 Str "(FloatBuf, FloatBuf) -> Float";
     ]
 }
 
@@ -718,6 +724,9 @@ impl Builtin {
                 | Self::BufUtf8Valid
                 | Self::TbufLen
                 | Self::TbufGet
+                | Self::TbufMaxAbsDiff
+                | Self::TbufSum
+                | Self::TbufSumMulAdd
                 | Self::IbufLen
                 | Self::IbufGet
                 | Self::I64Cmp
@@ -1014,6 +1023,11 @@ mod tag_tests {
                 (Builtin::IbufLoad2, "IbufLoad2"),
                 (Builtin::IbufStore2, "IbufStore2"),
                 (Builtin::BufLoadU32Le, "BufLoadU32Le"),
+                (Builtin::TbufSumMulAdd, "TbufSumMulAdd"),
+                (Builtin::TbufMatmul, "TbufMatmul"),
+                (Builtin::TbufMaxAbsDiff, "TbufMaxAbsDiff"),
+                (Builtin::TbufSum, "TbufSum"),
+                (Builtin::TbufPrefixSum, "TbufPrefixSum"),
             ],
             Builtin::hash_tag,
         );

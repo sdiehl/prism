@@ -1,0 +1,4 @@
+import Data.Grid (..)
+
+fn build(n : Int) : Tensor(Float, {y: 1073741824, x: 3}) =
+  grid(1073741824, 3, 0.0)

@@ -1,0 +1,22 @@
+-- Only the terminal arm constructs a result. Each unsuccessful probe
+-- should pass the next link to the same read-only search without a retain.
+fn find_key(xs : List(Int), key : Int) : Option(Int) =
+  match xs of
+    [] => None
+    x :: rest =>
+      if x == key then
+        Some(x)
+      else
+        find_key(rest, key)
+
+fn searches(xs, n, acc) =
+  if n == 0 then
+    acc
+  else
+    let value =
+      match find_key(xs, 999) of
+        None => 0
+        Some(x) => x
+    searches(xs, n - 1, acc + value)
+
+fn main() = println(searches(range(0, 1000), 20, 0))

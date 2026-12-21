@@ -1,4 +1,4 @@
--- | The typed vocabulary of the `prism-resolved-syntax-v1` artifact.
+-- | The typed vocabulary of the `prism-resolved-syntax-v2` artifact.
 --
 -- One document per source file: the embedded source identity and every user
 -- function's resolved body as a node-id-carrying tree. Each node's `id` is the
@@ -28,6 +28,14 @@ pub type RParam = RParam { name: String, is_borrow: Bool } deriving (Eq, Show)
 -- lint: allow(L0203)
 pub type RFunction = RFunction { name: String, params: List(RParam), body: RNode }
 
+-- | A document-local identity, its declaration token and each resolved use.
+pub type RBinding = RBinding {
+  id: Int,
+  name: String,
+  span: Span,
+  uses: List(Span)
+} deriving (Eq, Show)
+
 -- | A decoded resolved-syntax document: the envelope identity, the embedded
 -- source every span indexes into, and the user functions in source order.
 -- lint: allow(L0203)
@@ -35,12 +43,17 @@ pub type ResolvedDoc = ResolvedDoc {
   schema: String,
   compiler: String,
   source: SourceFile,
-  functions: List(RFunction)
+  functions: List(RFunction),
+  bindings: List(RBinding)
 }
 
 -- | The schema tag this vocabulary decodes.
 -- lint: allow(L0204)
-pub fn resolved_schema() : String = "prism-resolved-syntax-v1"
+pub fn resolved_schema() : String = "prism-resolved-syntax-v2"
+
+-- | Older documents carry no local binding evidence.
+-- lint: allow(L0204)
+pub fn resolved_schema_v1() : String = "prism-resolved-syntax-v1"
 
 -- | The node kinds the artifact spells, one function per form, so a consumer
 -- matches on a named kind rather than retyping a bare string at each use site.

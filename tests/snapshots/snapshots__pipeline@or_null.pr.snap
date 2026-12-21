@@ -397,7 +397,6 @@ b2:                                               ; preds = %entry
   ret i64 %a1
 
 b3:                                               ; preds = %entry
-  call void @prism_rc_dec.word(i64 %a1)
   call void @prism_rc_inc.word(i64 %a0)
   ret i64 %a0
 
@@ -408,43 +407,6 @@ b1:                                               ; preds = %entry
 
 ; Function Attrs: nounwind
 declare void @prism_match_error() #0
-
-; Function Attrs: nounwind
-declare void @prism_rc_dec(i64) #0
-
-; Function Attrs: alwaysinline nounwind
-define internal void @prism_rc_dec.word(i64 %0) #1 {
-entry:
-  %1 = and i64 %0, 1
-  %2 = icmp eq i64 %1, 0
-  %3 = icmp ne i64 %0, 0
-  %4 = and i1 %2, %3
-  br i1 %4, label %cell, label %done
-
-cell:                                             ; preds = %entry
-  %5 = inttoptr i64 %0 to ptr
-  %6 = load i64, ptr %5, align 8
-  %7 = sub i64 %6, 2
-  %8 = icmp ult i64 %7, 576460752303423486
-  br i1 %8, label %plain, label %runtime
-
-plain:                                            ; preds = %cell
-  %9 = load i64, ptr @prism_rc_stats, align 8
-  %10 = icmp eq i64 %9, 0
-  br i1 %10, label %bump, label %runtime
-
-bump:                                             ; preds = %plain
-  %11 = sub i64 %6, 1
-  store i64 %11, ptr %5, align 8
-  br label %done
-
-runtime:                                          ; preds = %plain, %cell
-  call void @prism_rc_dec(i64 %0)
-  br label %done
-
-done:                                             ; preds = %runtime, %bump, %entry
-  ret void
-}
 
 ; Function Attrs: nounwind
 declare void @prism_rc_inc(i64) #0
@@ -519,6 +481,43 @@ b2:                                               ; preds = %b1, %b3
   call void @prism_rc_dec.word(i64 %t3)
   call void @prism_rc_dec.word(i64 %t8)
   ret i64 %t25
+}
+
+; Function Attrs: nounwind
+declare void @prism_rc_dec(i64) #0
+
+; Function Attrs: alwaysinline nounwind
+define internal void @prism_rc_dec.word(i64 %0) #1 {
+entry:
+  %1 = and i64 %0, 1
+  %2 = icmp eq i64 %1, 0
+  %3 = icmp ne i64 %0, 0
+  %4 = and i1 %2, %3
+  br i1 %4, label %cell, label %done
+
+cell:                                             ; preds = %entry
+  %5 = inttoptr i64 %0 to ptr
+  %6 = load i64, ptr %5, align 8
+  %7 = sub i64 %6, 2
+  %8 = icmp ult i64 %7, 576460752303423486
+  br i1 %8, label %plain, label %runtime
+
+plain:                                            ; preds = %cell
+  %9 = load i64, ptr @prism_rc_stats, align 8
+  %10 = icmp eq i64 %9, 0
+  br i1 %10, label %bump, label %runtime
+
+bump:                                             ; preds = %plain
+  %11 = sub i64 %6, 1
+  store i64 %11, ptr %5, align 8
+  br label %done
+
+runtime:                                          ; preds = %plain, %cell
+  call void @prism_rc_dec(i64 %0)
+  br label %done
+
+done:                                             ; preds = %runtime, %bump, %entry
+  ret void
 }
 
 ; Function Attrs: nounwind

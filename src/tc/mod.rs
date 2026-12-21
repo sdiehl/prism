@@ -515,7 +515,7 @@ fn check_seeded_mode(
             inst_keys,
             canonical,
             methods,
-            method_effects: facts.method_effects,
+            lowered_methods: facts.lowered_methods,
             constrained: facts.constrained,
         },
         reports: Reports {

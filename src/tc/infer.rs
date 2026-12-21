@@ -8,6 +8,7 @@ use std::{mem, slice};
 use marginalia::Span;
 
 use super::env::{collect_type_vars, demand_var_kinds};
+use super::DataInfo;
 use super::{
     ConstrainedScheme, EffectOperationUses, Entry, Env, FieldRef, HandlerFrame, HoleSite, IndexOp,
     OperationUses, RowScope, Tc, Wanted,
@@ -22,7 +23,7 @@ use crate::syntax::ast::{self, Core, Expr, Grade, HandlerArm, HandlerMode, NodeI
 use crate::syntax::desugar::referenced_names;
 use crate::types::ty::{EffRow, Kind, Label, Type, LIST, NUM_CLASS, SHOW_CLASS};
 use crate::types::EffOpInfo;
-use crate::wired::{self, Indexable};
+use crate::wired::{Indexable, WiredType, MAX_GRID_AXIS};
 
 mod branches;
 mod checking;
@@ -344,7 +345,7 @@ impl Tc<'_> {
         let Type::Con(head, args) = ty else {
             return None;
         };
-        if head.as_str() != wired::TY_VEC || args.len() != 2 {
+        if args.len() != 2 {
             return None;
         }
         // The declaration is known, so this is a sanity check rather than a way of
@@ -352,7 +353,7 @@ impl Tc<'_> {
         // rather than assumed, so a re-declaration retires the form rather than
         // misreading it.
         let info = self.session.data.get(head.as_str())?;
-        if info.ctors.len() != 1 {
+        if info.wired != Some(WiredType::Vector) || info.ctors.len() != 1 {
             return None;
         }
         let kinds = info.param_kinds();
@@ -436,6 +437,27 @@ impl Tc<'_> {
         ty: &Type,
     ) -> Result<Rule, TypeError> {
         let span = e.span;
+        if let (Expr::Int(lit), Type::Con(head, args)) = (&e.node, ty) {
+            if let (ast::Suffix::None, [dim], Some(info)) = (
+                lit.suffix,
+                args.as_slice(),
+                self.session.data.get(head.as_str()),
+            ) {
+                if info.wired == Some(WiredType::Dimension) {
+                    if let ([ctor], Some(n)) = (
+                        info.ctors.as_slice(),
+                        u64::try_from(lit.value.clone())
+                            .ok()
+                            .filter(|n| *n <= MAX_GRID_AXIS),
+                    ) {
+                        let ctor = Sym::from(ctor.as_str());
+                        self.subtype_at(&Type::Nat(n), dim, span)?;
+                        self.module.shape_indexed.insert(e.id, ctor);
+                        return Ok(Rule::Int);
+                    }
+                }
+            }
+        }
         if let (Expr::List(elems), Type::Con(_, args), Some(shape)) =
             (&e.node, ty, self.shape_indexed_ctor(ty))
         {
@@ -1154,7 +1176,7 @@ impl Tc<'_> {
         let fail = EffRow::singleton(Sym::from(names::FAIL_EFFECT));
         self.note_opaque_row(&fail);
         self.absorb_row(&fail).map_err(|e| e.at(span))?;
-        if let Some((kty, elem, _)) = index_container(&recv_ty) {
+        if let Some((kty, elem, _)) = index_container(&recv_ty, self.session.data) {
             self.check_child(stk, env, key, &kty).await?;
             Ok(self.apply(&elem))
         } else if matches!(recv_ty, Type::Exist(_)) {
@@ -1187,7 +1209,7 @@ impl Tc<'_> {
     ) -> Result<Type, TypeError> {
         let recv_ty = self.synth_child(stk, env, recv).await?;
         let recv_ty = self.apply(&recv_ty);
-        match index_container(&recv_ty) {
+        match index_container(&recv_ty, self.session.data) {
             Some((kty, elem, true)) => {
                 self.check_child(stk, env, key, &kty).await?;
                 let elem = self.apply(&elem);
@@ -1929,6 +1951,9 @@ fn mentions_row(row: &EffRow, x: u32) -> bool {
 // For a known indexable container head, the (expected key type, element type,
 // writable) triple; `None` for any other (or not-yet-resolved) type. `Array`/
 // `HashMap` are writable; `List`/`String` are read-only.
-pub(super) fn index_container(ty: &Type) -> Option<(Type, Type, bool)> {
-    Indexable::classify(ty).map(|kind| kind.signature(ty))
+pub(super) fn index_container(
+    ty: &Type,
+    data: &BTreeMap<String, DataInfo>,
+) -> Option<(Type, Type, bool)> {
+    Indexable::classify(ty, data).map(|kind| kind.signature(ty))
 }

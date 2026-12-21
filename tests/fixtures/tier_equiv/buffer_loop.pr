@@ -1,0 +1,16 @@
+-- The first write separates two aliases. A zero-trip loop returns its input.
+fn fill(a : FloatBuf, b : FloatBuf, n : Int) =
+  var left := a
+  var right := b
+  var i := 0
+  while i < n do
+    left := tbuf_set(left, i, 1.25)
+    right := tbuf_set(right, i, -0.0)
+    i += 1
+  (left, right)
+
+fn main() =
+  let original = tbuf_new(8, 3.0)
+  let (a, b) = fill(original, original, 8)
+  let (x, y) = fill(a, b, 0)
+  println((tbuf_get(original, 7), tbuf_get(x, 7), tbuf_get(y, 7)))

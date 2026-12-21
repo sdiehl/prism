@@ -3,7 +3,7 @@
 //! those contents are made of. Assembly stays in `tc`; this module owns the
 //! shapes consumers read.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Deref;
 
 use marginalia::Span;
@@ -11,11 +11,13 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::HoleReport;
 use crate::hir::NodeFacts;
+use crate::names;
 use crate::sym::Sym;
 use crate::syntax::ast::{Grade, NodeId};
 use crate::syntax::ast::{Phase, Program};
 use crate::types::properties::{Evidence, Properties};
 use crate::types::ty::{Effects, Kind, Type};
+use crate::wired::WiredType;
 
 use super::Env;
 
@@ -50,6 +52,7 @@ pub struct TypeParameter {
 
 #[derive(Clone, Debug)]
 pub struct DataInfo {
+    pub(crate) wired: Option<WiredType>,
     pub evidence: Evidence,
     pub params: Vec<TypeParameter>,
     pub ctors: Vec<String>,
@@ -147,6 +150,26 @@ pub struct InstInfo {
     pub supers: Vec<(Sym, Type)>,
 }
 
+impl InstInfo {
+    /// Class methods quantify their own variables independently of the
+    /// instance. Substitute simultaneously so the head stays unrenamed.
+    pub(crate) fn method_type(&self, class: &ClassInfo, sig: &Type) -> Type {
+        let mut head = BTreeSet::new();
+        self.head.free_ty_vars(&mut head);
+        for (_, ty) in &self.context {
+            ty.free_ty_vars(&mut head);
+        }
+        let mut method = BTreeSet::new();
+        sig.free_ty_vars(&mut method);
+        method.remove(&class.param);
+        let mut subst = vec![(class.param, self.head.clone())];
+        for &var in method.intersection(&head) {
+            subst.push((var, Type::Var(names::method_quantifier(var))));
+        }
+        sig.instantiate(&subst, &[])
+    }
+}
+
 /// One record-field resolution step.
 ///
 /// Names the constructor, the field's index, and the constructor arity.
@@ -239,6 +262,13 @@ pub struct ConstrainedScheme {
 /// Every constrained scheme, keyed by the declaration it types.
 pub type ConstrainedSchemes = BTreeMap<Sym, ConstrainedScheme>;
 
+/// Source ownership and effects of a lifted instance method.
+#[derive(Clone, Debug)]
+pub struct LoweredMethod {
+    pub owner: Sym,
+    pub effects: Effects,
+}
+
 /// Everything class-and-instance: declarations, dispatch keys, canonical
 /// designations, method identities, and the constrained schemes whose evidence
 /// elaboration threads.
@@ -256,7 +286,7 @@ pub struct DispatchFacts {
     /// instance rather than as a top-level function, so its row was computed,
     /// held to the class signature's declared labels, and dropped. Instances have
     /// no `DeclInfo`, and Core carries no rows, so consumers read this table.
-    pub method_effects: BTreeMap<Sym, Effects>,
+    pub lowered_methods: BTreeMap<Sym, LoweredMethod>,
     pub constrained: ConstrainedSchemes,
 }
 
@@ -400,7 +430,7 @@ impl Checked {
     /// (`hash_meta`) deliberately does not: its rendering is pinned.
     #[must_use]
     pub fn show_sig(&self, d: &DeclInfo) -> String {
-        let base = d.ty.show();
+        let base = d.ty.show_signature();
         match self.dispatch.constrained.get(&Sym::from(&d.name)) {
             Some(constrained) if !constrained.constraints.is_empty() => {
                 let given: Vec<String> = constrained

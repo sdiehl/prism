@@ -1,0 +1,3 @@
+fn main() =
+  let f = \(x := undefined_name) -> x
+  println(f(1))

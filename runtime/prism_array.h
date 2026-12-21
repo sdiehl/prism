@@ -10,6 +10,7 @@
 _Noreturn void prism_array_oob(void);
 long prism_array_empty(void);
 long prism_array_new(long n, long init);
+long prism_array_scratch(long n, long init);
 long prism_array_len(long a);
 long prism_array_get(long a, long i);
 long prism_array_set(long a, long i, long x);

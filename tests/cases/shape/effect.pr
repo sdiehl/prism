@@ -1,0 +1,3 @@
+type Action(e : Row) = Action
+
+fn bad(t : Action({x: 3})) = t

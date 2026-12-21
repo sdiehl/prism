@@ -1,0 +1,11 @@
+import Arena (..)
+
+type Ticket = Ticket(Int)
+
+fn inspect(visit : (Ticket @ noescape) -> Int) : Int = visit(Ticket(7))
+
+fn read(ticket : Ticket) : Int =
+  match ticket of
+    Ticket(n) => n + 1
+
+fn main() = println(with_arena(\() -> inspect(read)))

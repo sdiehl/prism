@@ -1,0 +1,9 @@
+logic fn bound(x: Int): Int = x + 1
+
+fn bound(x: Int): Int = x - 100
+
+fn g(x: Int): Int
+  ensures |r| r > x
+  = bound(x)
+
+fn main() = println(show(g(5)))

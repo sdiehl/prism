@@ -106,16 +106,6 @@ fn stmt_op_surface(op: &PathOp) -> Option<(String, &S<Expr>)> {
     }
 }
 
-// A leading index step attaches to the root with no dot (`x[i].hp`), a field
-// step follows a dot (`x.hp`).
-const fn stmt_dot(steps: &[PathStep]) -> &'static str {
-    if matches!(steps.first(), Some(PathStep::Index(_))) {
-        ""
-    } else {
-        kw::DOT
-    }
-}
-
 // The surface spelling of a path update's terminal: `=`, `~`, or the restored
 // compound `<op>=`, paired with the expression printed after it.
 pub(super) fn path_op_surface(op: &PathOp) -> (String, &S<Expr>) {
@@ -233,6 +223,37 @@ impl Fmt<'_> {
     // The restored statement form of a synth path assignment
     // (`x.a[i].b := e` / `x.a[i].b <op>= e`), or `None` when the value is not
     // one; the caller then falls back to the plain `:=` print.
+    // In an expression, indexing binds tighter than field projection.
+    // Preserve the grouping in `(r.field)[key]` when restoring statements.
+    async fn statement_target(
+        &self,
+        stk: &mut Stk,
+        mut base: String,
+        steps: &[PathStep],
+    ) -> Option<String> {
+        let mut projected = false;
+        for step in steps {
+            match step {
+                PathStep::Field(field) => {
+                    base.push_str(kw::DOT);
+                    base.push_str(field);
+                    projected = true;
+                }
+                PathStep::Index(key) => {
+                    if projected {
+                        base = format!("({base})");
+                    }
+                    base.push('[');
+                    base.push_str(&self.index_key_inline_step(stk, key).await?);
+                    base.push(']');
+                    projected = false;
+                }
+                _ => return None,
+            }
+        }
+        Some(base)
+    }
+
     pub(super) async fn fmt_path_assign_step(
         &self,
         stk: &mut Stk,
@@ -240,10 +261,10 @@ impl Fmt<'_> {
         v: &S<Expr>,
     ) -> Option<String> {
         let (steps, op) = as_path_assign(x, v)?;
-        let path = self.fmt_path_step(stk, steps).await?;
+        let path = self.statement_target(stk, x.to_owned(), steps).await?;
         let (sigil, rhs) = stmt_op_surface(op)?;
         let rhs_s = self.fmt_expr_inline_child(stk, rhs, Mode::Flat).await?;
-        Some(format!("{x}{}{path} {sigil} {rhs_s}", stmt_dot(steps)))
+        Some(format!("{path} {sigil} {rhs_s}"))
     }
 
     // The restored ambient-state statement `get().a.b := e` / `<op>= e` from
@@ -255,14 +276,12 @@ impl Fmt<'_> {
         args: &[S<Expr>],
     ) -> Option<String> {
         let (steps, op) = state_assign_parts(f, args)?;
-        let path = self.fmt_path_step(stk, steps).await?;
+        let path = self
+            .statement_target(stk, format!("{}()", names::STATE_GET), steps)
+            .await?;
         let (sigil, rhs) = stmt_op_surface(op)?;
         let rhs_s = self.fmt_expr_inline_child(stk, rhs, Mode::Flat).await?;
-        Some(format!(
-            "{}(){}{path} {sigil} {rhs_s}",
-            names::STATE_GET,
-            stmt_dot(steps)
-        ))
+        Some(format!("{path} {sigil} {rhs_s}"))
     }
 
     // The bracket-key text of an index expression. A multi-index bracket

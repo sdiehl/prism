@@ -1,0 +1,19 @@
+effect Choice
+  choose() : Int
+
+fn invoke(task : (() -> Int ! {Choice}, Int)) =
+  let (f, n) = task
+  f() + n
+
+fn run(task : (() -> Int ! {Choice}, Int)) =
+  var x := 0
+  let n = invoke(task)
+  x += 1
+  x + n
+
+fn main() =
+  let result =
+    handle run((\() -> choose(), 10)) with
+      choose() resume k => append(k(1), k(0))
+      return x => [x]
+  println(result)

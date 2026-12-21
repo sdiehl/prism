@@ -109,6 +109,7 @@ pub(crate) fn type_projection(ty: &Ty) -> Value {
                 .map(|(name, ty)| json!({"name": name, "ty": type_projection(ty)}))
                 .collect::<Vec<_>>(),
         }),
+        Ty::Shape(row) => json!({"kind": "shape", "row": row_projection(row)}),
         Ty::RowLit(row) => json!({"kind": "row", "row": row_projection(row)}),
         Ty::Nat(value) => json!({"kind": "nat", "value": value}),
         Ty::Coeffect(body, row) => json!({

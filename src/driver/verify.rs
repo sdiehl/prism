@@ -12,9 +12,7 @@ use crate::core::{
 };
 use crate::error::{ErrKind, Error, TypeError};
 use crate::kw::AT;
-use crate::names::{
-    is_instance_method, EXN_EFFECT, FAIL_EFFECT, INPUT_CAPABILITY_EFFECTS, OUTPUT_EFFECT,
-};
+use crate::names::{EXN_EFFECT, FAIL_EFFECT, INPUT_CAPABILITY_EFFECTS, OUTPUT_EFFECT};
 use crate::sym::Sym;
 use crate::syntax::ast::{Core as CorePhase, Fip, Program};
 use crate::types::coeffect::CoeffectFact;
@@ -153,7 +151,7 @@ pub(super) fn reconcile_effects(checked: &Checked, core: &Core) -> Result<(), Er
         // legitimately perform the effects flowing through its row variable. It
         // has no standalone inferred row to reconcile against, so validating it
         // here against an empty row would spuriously flag that permitted effect.
-        if is_instance_method(f.name.as_str()) {
+        if checked.dispatch.lowered_methods.contains_key(&f.name) {
             continue;
         }
         let inferred = inferred_rows

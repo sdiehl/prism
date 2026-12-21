@@ -71,6 +71,7 @@ pub(super) struct Scanner {
     depth: Vec<usize>,
     quotes: Vec<usize>,
     braces: Vec<usize>,
+    in_char: bool,
     esc: bool,
     hole: bool,
 }
@@ -81,6 +82,7 @@ impl Scanner {
             depth: vec![0],
             quotes: vec![open_quote],
             braces: Vec::new(),
+            in_char: false,
             esc: false,
             hole: false,
         }
@@ -91,6 +93,7 @@ impl Scanner {
             depth: vec![1],
             quotes: Vec::new(),
             braces: Vec::new(),
+            in_char: false,
             esc: false,
             hole: true,
         }
@@ -109,6 +112,8 @@ impl Scanner {
         };
         match c {
             '\\' => self.esc = true,
+            '\'' if top > 0 => self.in_char = !self.in_char,
+            _ if self.in_char => {}
             '"' if top == 0 => {
                 self.depth.pop();
                 self.quotes.pop();

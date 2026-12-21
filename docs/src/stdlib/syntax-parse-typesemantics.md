@@ -10,8 +10,16 @@ This module deliberately knows nothing about Type grammar control flow. Generate
 
 ### `validate_usage`
 
-```prism,sig,h-81097d472e7ff936d09df88cf7522972b950954274f48d689be95fb1690911a1
+```prism,sig,h-89673e0d149f66a01faedcca253c3b2ec4e7d442023c72a4e4b51231c02a9944
 validate_usage : (Syntax.Cursor.Cursor, Syntax.Ast.Ty, List(String), Bool, Syntax.Cursor.Cursor) -> Syntax.Parse.Support.Parsed(Syntax.Ast.Ty)
 ```
 
 Check a usage row against the fact vocabulary, refusing an open tail and any unknown or repeated fact.
+
+### `validate_shape`
+
+```prism,sig,h-ed217aa3f1965ecedbf060662041b6cd8e66cbb773b4b064be9b98180926110a
+validate_shape : (Syntax.Cursor.Cursor, Syntax.Ast.Row, Syntax.Cursor.Cursor) -> Syntax.Parse.Support.Parsed(Syntax.Ast.Ty)
+```
+
+Shape labels are unique, independently of their dimensions.

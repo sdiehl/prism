@@ -404,7 +404,7 @@ Some(1)
 
 ### `replicate`
 
-```prism,sig,h-c6d7d884aa4c72fd7667b308f3a3208bc44fa83d02c8d0c65de621a1c5c04b5c
+```prism,sig,h-adbf21e6ec3211524256741b67b41a5769bfe511e2d1459f83aebccd79c0a931
 replicate : forall a. (Int, a) -> List(a)
 ```
 

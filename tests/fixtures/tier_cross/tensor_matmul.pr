@@ -1,0 +1,71 @@
+import Data.StaticTensor (..)
+import Data.Tensor
+
+fn observe(t : Tensor(Float, {j: 2, i: 2})) =
+  println(t[0, 0])
+  println(t[0, 1])
+  println(t[1, 0])
+  println(t[1, 1])
+
+fn keep(t : Tensor(Float, {i: m | rest})) : Tensor(Float, {i: m | rest}) = t
+
+fn main() =
+  let a = left([[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]])
+  let b = right([[7.0, 8.0], [9.0, 10.0], [11.0, 12.0]])
+  observe(keep(matmul(a, b)))
+  -- Exercise vector lanes and the odd tail. Reassociation or contraction
+  -- changes the first or second row respectively.
+  let x = Data.Tensor.from_list([2, 3], [
+      1e20,
+      1.0,
+      -1e20,
+      -1.0,
+      1.0000000000000002,
+      0.0,
+    ])
+  let y = Data.Tensor.from_list([3, 9], [
+      1.0,
+      1.0,
+      1.0,
+      1.0,
+      1.0,
+      1.0,
+      1.0,
+      1.0,
+      1.0,
+      0.9999999999999998,
+      1.0,
+      1.0,
+      1.0,
+      1.0,
+      1.0,
+      1.0,
+      1.0,
+      0.9999999999999998,
+      1.0,
+      1.0,
+      1.0,
+      1.0,
+      1.0,
+      1.0,
+      1.0,
+      1.0,
+      1.0,
+    ])
+  let z = Data.Tensor.matmul(x, y)
+  println(Data.Tensor.at_tensor(z, [0, 0]))
+  println(Data.Tensor.at_tensor(z, [1, 0]))
+  println(Data.Tensor.at_tensor(z, [1, 8]))
+  let empty = Data.Tensor.matmul(
+      Data.Tensor.new([2, 0], 0.0),
+      Data.Tensor.new([0, 3], 0.0),
+    )
+  println(Data.Tensor.at_tensor(empty, [1, 2]))
+  let values = Data.Tensor.from_list([2, 2], [1e20, 1.0, -1e20, 3.0])
+  let scan = Data.Tensor.prefix_sum(values)
+  println(Data.Tensor.at_tensor(scan, [1, 0]))
+  println(Data.Tensor.at_tensor(scan, [1, 1]))
+  println(Data.Tensor.sum_all(values))
+  println(
+      Data.Tensor.sum_all(Data.Tensor.prefix_sum(Data.Tensor.new([0], 0.0))),
+    )

@@ -1,0 +1,79 @@
+-- | A persistent vector for dense, consecutive IDs. Each write copies at
+-- most one 32-entry page per level. Retained versions share the other pages.
+-- Prefer Array for a single owner and IntMap for sparse keys.
+
+-- | Zero-based, growable storage with a cached length.
+opaque type PagedArray(a) = Page(Array(a)) | Branch(Int, Int, Array(PagedArray(a)))
+
+let page_width = 32
+
+fn capacity(tree : PagedArray(a)) : Int =
+  match tree of
+    Page(_) => page_width
+    Branch(_, stride, _) => stride * page_width
+
+fn read_page(borrow tree : PagedArray(a), id : Int) : a =
+  match tree of
+    Page(items) => array_get(items, id)
+    Branch(_, stride, pages) =>
+      read_page(array_get(pages, id / stride), id % stride)
+
+-- Insertion is always at the dense frontier. A new child may start
+-- small and grow to its parent's stride before its next sibling starts.
+fn write_page(tree : PagedArray(a), id : Int, value : a) : PagedArray(a) =
+  let limit = capacity(tree)
+  if id == limit then
+    Branch(limit + 1, limit, array_of_list([tree, Page(array_new(1, value))]))
+  else
+    match tree of
+      Page(items) =>
+        if id == array_len(items) then
+          Page(array_push(items, value))
+        else
+          Page(array_set(items, id, value))
+      Branch(n, stride, pages) =>
+        let size =
+          if id == n then
+            n + 1
+          else
+            n
+        let i = id / stride
+        if i == array_len(pages) then
+          Branch(size, stride, array_push(pages, Page(array_new(1, value))))
+        else
+          let child = write_page(array_get(pages, i), id % stride, value)
+          Branch(size, stride, array_set(pages, i, child))
+
+-- | Create an empty vector.
+pub fn paged_empty() : PagedArray(a) = Page(array_empty())
+
+-- | Number of elements in constant time.
+pub fn paged_length(borrow xs : PagedArray(a)) : Int =
+  match xs of
+    Page(items) => array_len(items)
+    Branch(n, _, _) => n
+
+-- | Look up an index in logarithmic time. Missing indices return None.
+--
+-- ```prism
+-- paged_get(paged_push(paged_empty(), 7), 0)
+-- ```
+-- ```output
+-- Some(7)
+-- ```
+pub fn paged_get(borrow xs : PagedArray(a), i : Int) : Option(a) =
+  if i < 0 || i >= paged_length(xs) then
+    None
+  else
+    Some(read_page(xs, i))
+
+-- | Append one element in logarithmic time.
+pub fn paged_push(xs : PagedArray(a), value : a) : PagedArray(a) =
+  write_page(xs, paged_length(xs), value)
+
+-- | Replace one element in logarithmic time. Out-of-range writes do nothing.
+pub fn paged_set(xs : PagedArray(a), i : Int, value : a) : PagedArray(a) =
+  if i < 0 || i >= paged_length(xs) then
+    xs
+  else
+    write_page(xs, i, value)

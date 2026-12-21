@@ -14,14 +14,15 @@
 // silent skip: these ratchets are worthless if they pass without ever building
 // natively.
 
-use prism::DumpPhase;
+use prism::{BackendOpt, DumpPhase, OptLevel};
 use std::fmt::Write as _;
 use std::path::Path;
 use std::process::Command;
 use std::{env, fs};
 
 use crate::support::{
-    require_cc, stat_build_counters, ALLOCATED_BYTES_SUFFIX, ALLOCATED_SUFFIX, ALLOC_STATS,
+    counter_report, leak_free, require_cc, stat_build_counters, TempDir, ALLOCATED_BYTES_SUFFIX,
+    ALLOCATED_SUFFIX, ALLOC_STATS, CHECK_LEAKS,
 };
 
 const PERF_REIFIED_PREFIX: &str = include_str!("../cases/perf/pure_reified_prefix.pr");
@@ -470,6 +471,50 @@ const PERF_ARENA_PROMOTE_LINEAR: &str = include_str!("../cases/perf/arena_promot
 const PERF_ARENA_PROMOTE_SHARED: &str = include_str!("../cases/perf/arena_promote_shared.pr");
 const PERF_ARENA_PROMOTE_ORDINARY: &str = include_str!("../cases/perf/arena_promote_ordinary.pr");
 
+#[test]
+fn arena_shared_builder_only_allocates_for_the_ordinary_call() {
+    require_cc();
+    let src = prism::with_prelude(include_str!("../cases/perf/arena_shared_builder.pr"));
+    let count = stat_src_o2(&src, "arena_shared_builder", ALLOC_STATS, ALLOCATED_SUFFIX).unwrap();
+    // Ten ordinary cons cells plus a small constant for the activation.
+    assert!((10..=20).contains(&count), "{count} heap cells");
+}
+
+#[test]
+fn arena_scratch_and_abandonment_balance_regions() {
+    require_cc();
+    for (tag, program, expected) in [
+        (
+            "stencil",
+            include_str!("../cases/perf/arena_stencil.pr"),
+            [8, 8, 8],
+        ),
+        (
+            "throw",
+            include_str!("../fixtures/tier_cross/arena_throw.pr"),
+            [2, 2, 1],
+        ),
+        (
+            "resume",
+            include_str!("../fixtures/tier_cross/arena_resume.pr"),
+            [0, 0, 0],
+        ),
+    ] {
+        let stats = stat_build_many(
+            &prism::with_prelude(program),
+            tag,
+            PROMOTE_STATS,
+            &["regions entered", "regions exited", "scratch buffers"],
+            |src, bin| {
+                let cfg = crate::configured(prism::OptLevel::O2, true);
+                prism::build_on(src, &prism::default_roots(Path::new(".")), bin, &cfg)
+            },
+        )
+        .unwrap();
+        assert_eq!(stats, expected, "{tag}");
+    }
+}
+
 // Growing the list built under one `with_arena` activation must not grow the
 // runtime allocation count at all. Every `Cons` comes from the region; only the
 // scalar sum escapes.
@@ -559,9 +604,11 @@ fn arena_region_loop_allocates_only_activation_constants() {
 // has been shown to fail without the behavior it asserts.
 
 const PROMOTE_STATS: &str = "PRISM_PROMOTE_STATS";
+const WALKS_SKIPPED: &str = "promotion walks skipped";
 
-// The four counters from one promotion-instrumented run.
+// Counters from one promotion-instrumented run.
 struct PromoteStats {
+    skipped: i64,
     copied: i64,
     shared: i64,
     nodes: i64,
@@ -571,11 +618,12 @@ struct PromoteStats {
 impl PromoteStats {
     // Ordered as the fields above; the runtime prints one `prism: <n> <suffix>`
     // line per counter.
-    const SUFFIXES: [&'static str; 4] = [
+    const SUFFIXES: [&'static str; 5] = [
         "cells promoted",
         "promotion copies shared",
         "promotion nodes visited",
         "promotion edges visited",
+        WALKS_SKIPPED,
     ];
 
     fn measure(template: &str, tag: &str, n: i64) -> Self {
@@ -596,6 +644,7 @@ impl PromoteStats {
             shared: v[1],
             nodes: v[2],
             edges: v[3],
+            skipped: v[4],
         }
     }
 }
@@ -608,6 +657,7 @@ fn arena_promotion_does_nothing_when_nothing_escapes() {
     require_cc();
     let n = 500;
     let s = PromoteStats::measure(PERF_ARENA_PROMOTE_NONE, "arena_promote_none", n);
+    assert_eq!(s.skipped, 1);
     assert_eq!(
         (s.copied, s.shared, s.nodes, s.edges),
         (0, 0, 0, 0),
@@ -621,6 +671,19 @@ fn arena_promotion_does_nothing_when_nothing_escapes() {
     );
 }
 
+// A scoped callback may consume an arena cell. The summary must still
+// prove that its returned value is independent of the region.
+#[test]
+fn arena_noescape_callback_returns_a_clean_scalar() {
+    require_cc();
+    let src = prism::with_prelude(include_str!("../cases/perf/arena_noescape.pr"));
+    let facts = prism::dump(DumpPhase::OptimizerFacts, &src).unwrap();
+    let report: serde_json::Value = serde_json::from_str(&facts).unwrap();
+    assert_eq!(report["arena"]["walks_elided"], 1);
+    let skipped = stat_src_o2(&src, "arena_callback", PROMOTE_STATS, WALKS_SKIPPED).unwrap();
+    assert_eq!(skipped, 1);
+}
+
 // An unshared spine: every cell is reached by exactly one path, so each of the
 // three walk measures is one per element and no edge ever finds an existing copy
 // to reuse. This is what promotion costs with no sharing to preserve, and it is
@@ -630,6 +693,7 @@ fn arena_promotion_of_an_unshared_list_is_one_copy_per_cell() {
     let (small, big) = (500_i64, 5_000_i64);
     require_cc();
     let lo = PromoteStats::measure(PERF_ARENA_PROMOTE_LINEAR, "arena_promote_linear_lo", small);
+    assert_eq!(lo.skipped, 0);
     let hi = PromoteStats::measure(PERF_ARENA_PROMOTE_LINEAR, "arena_promote_linear_hi", big);
     let span = big - small;
     let (copied, nodes, edges) = (
@@ -1018,8 +1082,24 @@ const BORROWED_WALK_CELL_SLACK: i64 = 8;
 // explicitly, so the assertion is independent of the configured default.
 #[test]
 fn borrowed_walk_threads_no_rc_pairs() {
+    compare_walk(PERF_BORROWED_WALK, "walk", BORROWED_WALK_CELL_SLACK);
+}
+
+#[test]
+fn borrowed_search_only_pays_for_terminal_results() {
+    // A boxed result per lookup may add a retain and release. The cost
+    // must stay independent of the number of rejected elements.
+    const SEARCHES: i64 = 20;
+    compare_walk(
+        include_str!("../cases/perf/borrowed_search.pr"),
+        "search",
+        BORROWED_WALK_CELL_SLACK + SEARCHES,
+    );
+}
+
+fn compare_walk(src: &str, name: &str, ceiling: i64) {
     require_cc();
-    let full = prism::with_prelude(PERF_BORROWED_WALK);
+    let full = prism::with_prelude(src);
     let suffixes = &["rc increments on cells", "rc decrements on cells"];
     let build = |infer: bool| {
         move |src: &str, bin: &Path| {
@@ -1030,7 +1110,7 @@ fn borrowed_walk_threads_no_rc_pairs() {
     };
     let on = stat_build_many(
         &full,
-        "borrowed_walk_on",
+        &format!("borrowed_{name}_on"),
         "PRISM_RC_STATS",
         suffixes,
         build(true),
@@ -1038,7 +1118,7 @@ fn borrowed_walk_threads_no_rc_pairs() {
     .unwrap_or_else(|e| panic!("{e}"));
     let off = stat_build_many(
         &full,
-        "borrowed_walk_off",
+        &format!("borrowed_{name}_off"),
         "PRISM_RC_STATS",
         suffixes,
         build(false),
@@ -1050,8 +1130,8 @@ fn borrowed_walk_threads_no_rc_pairs() {
         off[0]
     );
     assert!(
-        on[0] <= BORROWED_WALK_CELL_SLACK && on[1] <= BORROWED_WALK_CELL_SLACK,
-        "a borrowed read-only walk still threads cell RC traffic ({} retains, {} releases, bound {BORROWED_WALK_CELL_SLACK}); borrowing is relocating pairs instead of removing them",
+        on[0] <= ceiling && on[1] <= ceiling,
+        "a borrowed read-only walk still threads cell RC traffic ({} retains, {} releases, bound {ceiling}); borrowing is relocating pairs instead of removing them",
         on[0],
         on[1]
     );
@@ -1122,8 +1202,7 @@ fn float_updates_allocate_only_setup_and_result_cells() {
 }
 
 // A sweep reads one buffer and writes the other in place. Reference-count
-// traffic must not depend on the grid, and cells may grow only with the
-// boundary fill, which is linear in the side.
+// traffic and allocations must be independent of both the grid and the fill.
 #[test]
 fn stencil_sweep_costs_no_cells_or_rc_traffic_per_point() {
     require_cc();
@@ -1144,12 +1223,75 @@ fn stencil_sweep_costs_no_cells_or_rc_traffic_per_point() {
         counters(small, "stencil-small"),
         counters(large, "stencil-large"),
     );
-    let buffers = 2;
-    assert!(
-        many[0] - few[0] <= buffers * (large - small),
-        "{few:?} {many:?}"
+    assert_eq!(few, many);
+    let ir = prism::dump(DumpPhase::Llvm, &perf_src_n(template, large)).unwrap();
+    let workers: Vec<_> = ir
+        .split("define i64 @prismunique_")
+        .skip(1)
+        .map(|f| f.split('}').next().unwrap())
+        .collect();
+    // Both the boundary fill and the inner sweep must have a worker.
+    assert_eq!(workers.len(), 2);
+    for worker in workers {
+        assert!(worker.contains("store i64"));
+        assert!(!worker.contains("@prism_tbuf_set"));
+        assert!(!worker.contains("@prism_box"));
+    }
+    let alias = prism::with_prelude(include_str!("../fixtures/tier_equiv/buffer_alias.pr"));
+    let guarded = prism::dump(DumpPhase::Llvm, &alias).unwrap();
+    assert!(guarded.contains("@prism_tbuf_set"));
+    // The first store detaches the alias. Subsequent iterations can
+    // borrow element zero even when writing another index.
+    assert!(guarded.contains("@prismunique_"));
+}
+
+// The output has one entry per row, independent of the column count.
+// At 8192 columns this pair of reductions took 1.06x the instructions
+// of benches/tensor_chain.c on Apple silicon (-O2 -ffp-contract=off).
+#[test]
+fn tensor_chain_only_grows_the_three_inputs() {
+    require_cc();
+    let template = include_str!("../cases/perf/tensor_chain.pr");
+    let bytes = |cols, tag| {
+        stat_src_o2(
+            &perf_src_n(template, cols),
+            tag,
+            ALLOC_STATS,
+            ALLOCATED_BYTES_SUFFIX,
+        )
+        .unwrap()
+    };
+    let (rows, inputs) = (256, 3);
+    let (small, large) = (8, 8192);
+    let growth = bytes(large, "tensor-wide") - bytes(small, "tensor-narrow");
+    assert_eq!(
+        growth,
+        inputs * rows * (large - small) * i64::try_from(size_of::<f64>()).unwrap()
     );
-    assert_eq!(few[1], many[1]);
+}
+
+// At 512 columns the product retired 1.14x the instructions of
+// benches/tensor_matmul.c on Apple silicon (-O2 -ffp-contract=off).
+#[test]
+fn tensor_matmul_only_grows_the_right_operand_and_output() {
+    require_cc();
+    let template = include_str!("../cases/perf/tensor_matmul.pr");
+    let bytes = |cols, tag| {
+        stat_src_o2(
+            &perf_src_n(template, cols),
+            tag,
+            ALLOC_STATS,
+            ALLOCATED_BYTES_SUFFIX,
+        )
+        .unwrap()
+    };
+    let (rows, buffers) = (512, 2);
+    let (small, large) = (8, 512);
+    let growth = bytes(large, "matmul-wide") - bytes(small, "matmul-narrow");
+    assert_eq!(
+        growth,
+        buffers * rows * (large - small) * i64::try_from(size_of::<f64>()).unwrap()
+    );
 }
 
 #[test]
@@ -1430,4 +1572,85 @@ fn guarded_match_fallthrough_is_shared_not_duplicated() {
         s16 < 3 * s8,
         r"guarded-match Core size is super-linear: {s8} bytes at 8 arms, {s16} at 16 (a 2x arm count must stay well under the 3x bound); the fallthrough is being duplicated"
     );
+}
+
+// The fixed plate reaches tolerance after 243 sweeps. Allow two cells per
+// sweep (the residual and its closure), plus bounded startup and printing.
+#[test]
+fn grid_heat_keeps_both_buffers_and_promotes_nothing() {
+    const SWEEPS: i64 = 243;
+    const SETUP_CELLS: i64 = 32;
+    require_cc();
+    // Keep corpus discovery cheap for the interpreter. Scale the same solver
+    // to the full plate for the native instruction and allocation budgets.
+    let plate = include_str!("../../examples/heat.pr")
+        .replace("13", "256")
+        .replace("12", "255");
+    let src = prism::with_prelude(&plate);
+    let scratch = TempDir::new("heat", "grid");
+    let bin = scratch.join("heat");
+    let mut cfg = crate::configured(OptLevel::O2, true);
+    cfg.update_flags(|f| f.backend_opt = BackendOpt::O2);
+    prism::build_on(&src, &prism::default_roots(Path::new(".")), &bin, &cfg).unwrap();
+    let out = Command::new(&bin)
+        .env(ALLOC_STATS, "1")
+        .env(CHECK_LEAKS, "1")
+        .env(PROMOTE_STATS, "1")
+        .output()
+        .unwrap();
+    let stats = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success() && leak_free(&stats), "{stats}");
+    assert_eq!(out.stdout, b"2297.385767745648\n");
+    assert_eq!(counter_report(&stats, "regions exited"), Some(SWEEPS));
+    assert_eq!(counter_report(&stats, "cells promoted"), Some(0));
+    assert!(
+        counter_report(&stats, ALLOCATED_SUFFIX).unwrap() <= SETUP_CELLS + 2 * SWEEPS,
+        "{stats}"
+    );
+
+    // The instruction counter is available on Apple silicon. Other hosts
+    // use the allocation and vectorization gates without requiring Fortran.
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    {
+        const FORTRAN_INSTRUCTIONS: u64 = 276_487_669;
+        let timed = Command::new("/usr/bin/time")
+            .arg("-l")
+            .arg(&bin)
+            .output()
+            .unwrap();
+        assert!(timed.status.success());
+        let report = String::from_utf8_lossy(&timed.stderr);
+        let count = report
+            .lines()
+            .find_map(|l| l.trim().strip_suffix("instructions retired"))
+            .expect("missing instruction count")
+            .trim()
+            .parse::<u64>()
+            .unwrap();
+        assert!(
+            count > 0 && 5 * count <= 6 * FORTRAN_INSTRUCTIONS,
+            "{report}"
+        );
+    }
+}
+
+#[test]
+fn grid_inner_updates_branch_only_on_the_loop_condition() {
+    let cfg = crate::configured(OptLevel::O2, true);
+    let roots = prism::default_roots(Path::new("."));
+    for src in [
+        include_str!("../../examples/heat.pr"),
+        include_str!("../cases/perf/flat_lu.pr"),
+    ] {
+        let ir = prism::dump_on(DumpPhase::Llvm, &prism::with_prelude(src), &roots, &cfg).unwrap();
+        let worker = ir
+            .split("define i64 @prismunique_")
+            .skip(1)
+            .filter_map(|f| f.split_once('}'))
+            .map(|(body, _)| body)
+            .find(|body| body.contains("fmul double"))
+            .expect("missing numeric update worker");
+        assert_eq!(worker.matches("br i1 ").count(), 1, "{worker}");
+        assert!(!worker.contains("@prism_tbuf_"), "{worker}");
+    }
 }

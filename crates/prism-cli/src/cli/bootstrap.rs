@@ -1,8 +1,8 @@
 //! Rust-authoritative bootstrap shadow checking.
 
+use crate::build_on;
 use crate::core::ElaboratedCore;
 use crate::pkg::trust::private_temp_dir;
-use crate::{build_on, DumpPhase};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 
 use super::type_query::module_path;
 use super::{file_name, resolve_input, tool_package_source, CmdError, CmdResult};
-use crate::driver::{builtin_sigs, check_on_in, module_inputs, node_evidence, PRELUDE};
+use crate::driver::{builtin_sigs, node_evidence, worker_inputs, worker_surface, PRELUDE};
 use crate::error::{Error, SourceMap};
 use crate::lex::{lex_raw, Token};
 use crate::names::{bare_name, module_of, parse_scoped_escape, ScopedEscape, POW_METHOD};
@@ -24,7 +24,7 @@ use crate::scheme_canon::{decode_scheme, display_scheme, schemes_agree, SCHEME_C
 use crate::syntax::ast::{Decl, ImportDecl, Ty};
 use crate::syntax::desugar::entry_handler;
 use crate::types::ty::{Type, EQ_CLASS, ORD_CLASS};
-use crate::{dump_on, with_prelude, Config, OptLevel, Root};
+use crate::{with_prelude, Config, OptLevel, Root};
 
 const NATIVE_CHECKER: &str = "prism-bootstrap";
 const ARTIFACT_FILES: &str = "--artifact-files";
@@ -44,7 +44,8 @@ impl NativeChecker {
         Ok(checker)
     }
 
-    fn run(&self, artifacts: &[String]) -> Result<Vec<u8>, String> {
+    fn run(&self, artifacts: &[String], cfg: &Config, source: &str) -> Result<Vec<u8>, String> {
+        let write = Instant::now();
         let mut command = Command::new(self.0.join(NATIVE_CHECKER));
         command.arg(ARTIFACT_FILES);
         for (index, text) in artifacts.iter().enumerate() {
@@ -52,6 +53,8 @@ impl NativeChecker {
             fs::write(&path, text).map_err(|e| format!("writing checker input: {e}"))?;
             command.arg(path);
         }
+        bootstrap_timing(cfg, "packet_write", source, write.elapsed());
+        let started = Instant::now();
         let output = command
             .output()
             .map_err(|e| format!("starting native checker: {e}"))?;
@@ -61,6 +64,16 @@ impl NativeChecker {
                 output.status,
                 String::from_utf8_lossy(&output.stderr)
             ));
+        }
+        bootstrap_timing(cfg, "worker_process", source, started.elapsed());
+        if cfg.timing().is_some() {
+            // Only the benchmark package emits these rows. Keep worker diagnostics
+            // separate from the versioned comparison protocol on stdout.
+            for line in String::from_utf8_lossy(&output.stderr).lines() {
+                if line.starts_with("bootstrap-mark\t") {
+                    eprintln!("{line}");
+                }
+            }
         }
         Ok(output.stdout)
     }
@@ -72,9 +85,9 @@ enum Checker {
 }
 
 impl Checker {
-    fn run(&self, args: Vec<String>) -> Result<Vec<u8>, String> {
+    fn run(&self, args: Vec<String>, cfg: &Config, source: &str) -> Result<Vec<u8>, String> {
         match self {
-            Self::Native(checker) => checker.run(&args),
+            Self::Native(checker) => checker.run(&args, cfg, source),
             Self::Interpreted(core) => {
                 let mut output = Vec::new();
                 crate::eval::run_io_with_args(core, &mut output, &mut &b""[..], args, None)
@@ -386,6 +399,9 @@ pub fn check_cmd(
     let started = Instant::now();
     let full = with_prelude(&checker_src);
     let checker = if native {
+        // This private executable is reused whole across target edits. Avoid
+        // compiling thousands of separate objects on its first build.
+        shadow_cfg.update_flags(|flags| flags.scc_backend = false);
         NativeChecker::build(&full, &checker_roots, &shadow_cfg).map(Checker::Native)
     } else {
         crate::driver::prepared_oracle_core(
@@ -418,6 +434,7 @@ pub fn check_cmd(
         reports.push(run_target(&checker, target, cfg)?);
     }
 
+    let render = Instant::now();
     if json {
         let rendered = if reports.len() == 1 {
             serde_json::to_string_pretty(&reports[0])
@@ -441,6 +458,14 @@ pub fn check_cmd(
                 println!("{}:", report.source);
             }
             render_text(report);
+        }
+    }
+    bootstrap_timing(cfg, "render", BUNDLE_LABEL, render.elapsed());
+    if let Some(timer) = cfg.timing() {
+        // The normal timing sink prints only the first invocation of each
+        // phase. Report the complete batch, including repeated frontend work.
+        for (phase, tally) in timer.tallies() {
+            bootstrap_timing(cfg, phase, BUNDLE_LABEL, tally.wall);
         }
     }
     if let Some(report) = reports.iter().find(|r| r.first_divergence.is_some()) {
@@ -767,8 +792,9 @@ fn support_declarations(
     let builtins: BTreeMap<_, _> = builtin_sigs()
         .filter(|(name, _)| referenced.contains(*name))
         .collect();
+    let encoding = Instant::now();
     let mut args = vec![
-        dump_on(DumpPhase::SurfaceSyntax, &declarations, &[], cfg)?,
+        worker_surface(&declarations)?,
         if module.is_empty() {
             serde_json::to_string(&(builtins, cells, handler))
         } else {
@@ -778,8 +804,9 @@ fn support_declarations(
     ];
     for (path, text) in modules {
         args.push(path);
-        args.push(dump_on(DumpPhase::SurfaceSyntax, &text, &[], cfg)?);
+        args.push(worker_surface(&text)?);
     }
+    bootstrap_timing(cfg, "support_encode", module, encoding.elapsed());
     Ok(args)
 }
 
@@ -788,6 +815,7 @@ fn target_evidence(
     library_root: Option<&Path>,
     cfg: &Config,
 ) -> Result<TargetEvidence, CmdError> {
+    let load = Instant::now();
     let (src, mut roots, name, _out) = resolve_input(file, cfg)?;
     let user = SourceMap::new(&src).user();
     let module = match library_root {
@@ -823,22 +851,16 @@ fn target_evidence(
     } else {
         with_prelude(&format!("import {module}\n"))
     };
-    // Both modes require ordinary Rust acceptance before comparison.
-    let checked =
-        check_on_in(&client, &roots, cfg).map_err(|error| (error, client.clone(), name.clone()))?;
-    let (tc_input, resolved) = if module.is_empty() {
-        let dump = |phase| {
-            dump_on(phase, &src, &roots, cfg).map_err(|error| (error, src.clone(), name.clone()))
-        };
-        (dump(DumpPhase::TcInput)?, dump(DumpPhase::ResolvedSyntax)?)
-    } else {
-        let inputs = module_inputs(&client, &roots, cfg, &module, user)
-            .map_err(|error| (error, client.clone(), name.clone()))?;
-        (inputs.declarations, inputs.resolved)
-    };
-    let surface = dump_on(DumpPhase::SurfaceSyntax, &src, &roots, cfg)
-        .map_err(|error| (error, src.clone(), name.clone()))?;
+    bootstrap_timing(cfg, "source_load", &name, load.elapsed());
+    let library = library_root.map(|_| (module.as_str(), user));
+    let (checked, inputs) = worker_inputs(&client, &roots, cfg, library)
+        .map_err(|error| (error, client.clone(), name.clone()))?;
+    let surface_started = Instant::now();
+    let (tc_input, resolved) = (inputs.declarations, inputs.resolved);
+    let surface = worker_surface(&src).map_err(|error| (error, src.clone(), name.clone()))?;
 
+    bootstrap_timing(cfg, "surface_packet", &name, surface_started.elapsed());
+    let evidence = Instant::now();
     let mut rust_facts = RustFacts {
         types: checked
             .defs
@@ -861,10 +883,17 @@ fn target_evidence(
             .values()
             .map(|op| op.effect_name.as_str()),
     );
+    bootstrap_timing(cfg, "reference_evidence", &name, evidence.elapsed());
+    let dependencies = Instant::now();
     let support = support_declarations(&src, &roots, cfg, &cells, rust_facts.handler, &module)
         .map_err(|error| (error, src.clone(), name.clone()))?;
+    bootstrap_timing(cfg, "support_packets", &name, dependencies.elapsed());
     let mut args = vec![tc_input, resolved, surface];
     args.extend(support);
+    if cfg.timing().is_some() {
+        let bytes: usize = args.iter().map(String::len).sum();
+        eprintln!("bootstrap-bytes\t{bytes}\tsource={name}");
+    }
     Ok(TargetEvidence {
         src,
         name,
@@ -888,13 +917,14 @@ fn run_target(
     } = target;
     let started = Instant::now();
     let output = checker
-        .run(args)
+        .run(args, cfg, &report_source)
         .map_err(|message| command_error(message, &src, &name))?;
     let phase = match checker {
         Checker::Native(_) => "shadow_native",
         Checker::Interpreted(_) => "shadow_eval",
     };
     bootstrap_timing(cfg, phase, &report_source, started.elapsed());
+    let comparison = Instant::now();
     let protocol_text = String::from_utf8(output).map_err(|error| {
         command_error(
             format!("Prism T1 shadow emitted non-UTF-8 output: {error}"),
@@ -904,7 +934,9 @@ fn run_target(
     })?;
     let protocol =
         parse_protocol(&protocol_text).map_err(|message| command_error(message, &src, &name))?;
-    Ok(report_for(report_source, &rust_facts, protocol))
+    let report = report_for(report_source, &rust_facts, protocol);
+    bootstrap_timing(cfg, "comparison", &report.source, comparison.elapsed());
+    Ok(report)
 }
 
 fn checker_input(cfg: &Config) -> Result<(String, Vec<Root>), Error> {
@@ -1022,7 +1054,7 @@ fn report_for(
 fn bootstrap_timing(cfg: &Config, phase: &str, source: &str, elapsed: Duration) {
     if cfg.timing().is_some() {
         eprintln!(
-            "bootstrap-time\t{phase}\t{:.1}ms\tsource={source}",
+            "bootstrap-time\t{phase}\t{:.4}ms\tsource={source}",
             elapsed.as_secs_f64() * 1_000.0
         );
     }

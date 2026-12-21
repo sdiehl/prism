@@ -195,7 +195,7 @@ impl TypecheckSeed {
                 inst_keys: self.inst_keys,
                 canonical: self.canonical,
                 methods: self.methods,
-                method_effects: BTreeMap::new(),
+                lowered_methods: BTreeMap::new(),
                 constrained: self.constrained,
             },
             reports: Reports {
@@ -674,7 +674,8 @@ where
 }
 
 fn same_data_info(left: &DataInfo, right: &DataInfo) -> bool {
-    left.evidence == right.evidence
+    left.wired == right.wired
+        && left.evidence == right.evidence
         && left.params == right.params
         && left.ctors == right.ctors
         && left.repr == right.repr
@@ -780,6 +781,7 @@ mod seed_tests {
             .insert_data(
                 "Container".to_string(),
                 DataInfo {
+                    wired: None,
                     evidence: Evidence::conservative(0),
                     params: Vec::new(),
                     ctors: Vec::new(),
@@ -826,6 +828,7 @@ mod seed_tests {
             .insert_data(
                 "_DShow".to_string(),
                 DataInfo {
+                    wired: None,
                     evidence: Evidence::conservative(0),
                     params: Vec::new(),
                     ctors: vec!["_DShow".to_string()],
@@ -906,6 +909,7 @@ mod seed_tests {
             .insert_data(
                 "Container".to_string(),
                 DataInfo {
+                    wired: None,
                     evidence: Evidence::conservative(0),
                     params: Vec::new(),
                     ctors: vec!["shared".to_string()],

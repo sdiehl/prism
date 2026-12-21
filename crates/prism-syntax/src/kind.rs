@@ -19,11 +19,17 @@ pub enum Kind {
     #[default]
     Type,
     Row,
+    Shape,
     Nat,
     Fun(Box<Self>, Box<Self>),
 }
 
 impl Kind {
+    #[must_use]
+    pub const fn is_row(&self) -> bool {
+        matches!(self, Self::Row | Self::Shape)
+    }
+
     // The arrow kind of a constructor whose parameters have kinds `params` and
     // whose result is `Type`: `[Type, Nat]` becomes `Type -> Nat -> Type`. This
     // is the sole constructor of `Kind::Fun`; the kind checker builds a
@@ -45,6 +51,7 @@ impl Kind {
         while let Some(kind) = pending.pop() {
             let leaf = match kind {
                 Self::Type => "Type",
+                Self::Shape => "Shape",
                 Self::Row => "Row",
                 Self::Nat => "Nat",
                 Self::Fun(a, b) => {
@@ -65,6 +72,7 @@ impl Kind {
     fn shell(&self) -> Self {
         match self {
             Self::Type => Self::Type,
+            Self::Shape => Self::Shape,
             Self::Row => Self::Row,
             Self::Nat => Self::Nat,
             Self::Fun(..) => Self::Fun(Box::default(), Box::default()),

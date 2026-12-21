@@ -1,6 +1,7 @@
 //! Compare native traces and leaks across distinct lowered programs.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::env;
 use std::fs;
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
@@ -74,6 +75,7 @@ const CONVENTION_CONTROL_CASES: &[&str] = &[
 
 const MIN_DISTINCT_TIER_PLANS: usize = 2;
 const MIN_MOVED_CORPUS_CASES: usize = 60;
+const TIER_REPORT_ENV: &str = "PRISM_TIER_REPORT";
 
 fn grid() -> Vec<(String, Config)> {
     let mut grid = crate::LEVELS
@@ -317,6 +319,17 @@ fn tiers_match_each_other_on_the_corpus() {
         fails.join("\n")
     );
     let moved = exercised.load(Ordering::Relaxed);
+    // Each case already matched a golden digest. CI can check global
+    // coverage by counting distinct labels and summing the moved counts.
+    if let Some(path) = env::var_os(TIER_REPORT_ENV) {
+        let report = serde_json::json!({
+            "cases": cases.iter().map(|case| label_of(case)).collect::<Vec<_>>(),
+            "expected": golden.len(),
+            "moved": moved,
+            "floor": MIN_MOVED_CORPUS_CASES,
+        });
+        fs::write(path, report.to_string()).unwrap();
+    }
     assert!(
         corpus_is_sharded() || moved >= MIN_MOVED_CORPUS_CASES,
         "forcing moved only {moved} corpus programs off their natural lowering (floor {MIN_MOVED_CORPUS_CASES}); the forcing knob or the effect planner likely broke"
@@ -470,8 +483,16 @@ fn handler_exit_and_shared_state_order() {
 
 #[test]
 fn derived_traversal_preserves_visitor_order_across_tiers() {
+    assert_all_tiers(Path::new("tests/fixtures/tier_cross/derive_traverse.pr"));
+}
+
+#[test]
+fn tensor_matmul_preserves_order_across_tiers() {
+    assert_all_tiers(Path::new("tests/fixtures/tier_cross/tensor_matmul.pr"));
+}
+
+fn assert_all_tiers(case: &Path) {
     require_cc();
-    let case = Path::new("tests/fixtures/tier_cross/derive_traverse.pr");
     let full = source(case);
     let roots = default_roots(Path::new("."));
     let expected = reference(&full).unwrap();
@@ -479,6 +500,50 @@ fn derived_traversal_preserves_visitor_order_across_tiers() {
         let run = tier_run(case, &full, &roots, &label, &config).unwrap();
         assert!(run.leak_clean, "{label}: {}", run.leak_report);
         assert_eq!(run.trace, expected, "{label}");
+    }
+}
+
+#[test]
+fn tensor_chain_matches_eager_arithmetic_on_all_tiers() {
+    require_cc();
+    let case = Path::new("tests/fixtures/tier_cross/tensor_chain.pr");
+    let full = source(case);
+    let roots = default_roots(Path::new("."));
+    let eager = full.replace("= fused(", "= eager(");
+    assert_ne!(full, eager);
+    let expected = reference(&eager).unwrap();
+    assert_eq!(reference(&full).unwrap(), expected);
+    for (label, config) in grid() {
+        let run = tier_run(case, &full, &roots, &label, &config).unwrap();
+        assert!(run.leak_clean, "{label}: {}", run.leak_report);
+        assert_eq!(run.trace, expected, "{label}");
+    }
+}
+
+#[test]
+fn arena_lifetimes_match_on_all_tiers() {
+    require_cc();
+    let roots = default_roots(Path::new("."));
+    for path in [
+        "tests/fixtures/tier_cross/arena_throw.pr",
+        "tests/fixtures/tier_cross/arena_resume.pr",
+        "tests/fixtures/tier_cross/arena_scratch.pr",
+        "tests/cases/perf/arena_shared_builder.pr",
+        "tests/cases/perf/arena_stencil.pr",
+    ] {
+        let case = Path::new(path);
+        let full = source(case);
+        let expected = reference(&full).unwrap();
+        let mut disabled = crate::configured(OptLevel::O2, true);
+        disabled
+            .update_flags(|f| f.test_proposal = Some((CheckedPass::ArenaExit, Proposal::Disable)));
+        let mut configs = grid();
+        configs.push(("ordinary".into(), disabled));
+        for (label, cfg) in configs {
+            let run = tier_run(case, &full, &roots, &label, &cfg).unwrap();
+            assert!(run.leak_clean, "{path} {label}: {}", run.leak_report);
+            assert_eq!(run.trace, expected, "{path} {label}");
+        }
     }
 }
 
@@ -494,9 +559,15 @@ fn refused_proposals_match_disabled_passes() {
         (CheckedPass::Ownership, "ownership"),
         (CheckedPass::Reuse, "reuse"),
         (CheckedPass::RefUpdate, "ref_update"),
+        (CheckedPass::Ranges, "ranges"),
+        (CheckedPass::ArenaExit, "arena_exit"),
     ] {
         let case = if pass == CheckedPass::Fusion {
             Path::new("tests/cases/fuse/map_filter_sum.pr")
+        } else if pass == CheckedPass::ArenaExit {
+            Path::new("examples/arena.pr")
+        } else if pass == CheckedPass::Ranges {
+            Path::new("tests/cases/perf/range_loop.pr")
         } else if pass == CheckedPass::RefUpdate {
             Path::new("tests/fixtures/tier_equiv/buffer_cell.pr")
         } else {
@@ -513,7 +584,15 @@ fn refused_proposals_match_disabled_passes() {
             let facts = dump_on(DumpPhase::OptimizerFacts, &full, &roots, &cfg).unwrap();
             let facts: serde_json::Value = serde_json::from_str(&facts).unwrap();
             let counts = facts["refusals"].as_object().unwrap();
-            for name in ["fusion", "state", "ownership", "reuse", "ref_update"] {
+            for name in [
+                "fusion",
+                "state",
+                "ownership",
+                "reuse",
+                "ref_update",
+                "ranges",
+                "arena_exit",
+            ] {
                 assert_eq!(
                     counts[name],
                     usize::from(name == key && mode == Proposal::Refuse),
@@ -573,5 +652,78 @@ fn string_offsets_and_partial_map_applications() {
         let run = tier_run(case, &full, &roots, &label, &config).unwrap();
         assert!(run.leak_clean, "{label}: {}", run.leak_report);
         assert_eq!(run.trace, expected, "{label}");
+    }
+}
+
+#[test]
+fn grid_coordinates_are_checked_independently_across_tiers() {
+    assert_all_tiers(Path::new("tests/fixtures/tier_cross/grid.pr"));
+}
+
+// Keep these outside the input-sharded corpus. Each execution is compared
+// with pinned bytes, including the unoptimized and forced-cell routes.
+#[test]
+fn erasure_preserves_hidden_resumptions_and_cleanup_order() {
+    require_cc();
+    let roots = default_roots(Path::new("."));
+    let mut configs = Vec::new();
+    for (label, opt) in crate::LEVELS {
+        for route in [
+            EffectRoute::Auto,
+            EffectRoute::Selective,
+            EffectRoute::Cells,
+        ] {
+            for erase in [true, false] {
+                let mut cfg = crate::configured(opt, erase);
+                cfg.update_flags(|flags| {
+                    flags.effect_route = route;
+                    flags.thread_nontail = route != EffectRoute::Cells;
+                });
+                configs.push((format!("{label}-{route:?}-erasures-{erase}"), cfg));
+            }
+        }
+    }
+    for (file, output) in [
+        ("opaque_choice", "[2, 1]\n"),
+        ("tuple_choice", "[12, 11]\n"),
+        ("cleanup_cell", "0\n"),
+        ("cleanup_callback", "0\n1\n"),
+    ] {
+        let case = PathBuf::from(format!("tests/fixtures/tier_cross/{file}.pr"));
+        let full = source(&case);
+        let expected = ObservationTrace::from_process(output.as_bytes(), &[], 0);
+        assert_eq!(reference(&full).unwrap(), expected, "{file}");
+        for (label, cfg) in &configs {
+            let run = tier_run(&case, &full, &roots, label, cfg).unwrap();
+            assert_eq!(run.trace, expected, "{file} {label}");
+            assert!(run.leak_clean, "{file} {label}: {}", run.leak_report);
+        }
+    }
+}
+
+#[test]
+fn scalar_and_assignment_boundaries_match_native() {
+    require_cc();
+    let roots = default_roots(Path::new("."));
+    for (file, output) in [
+        ("compound_key", "next called\n110\n"),
+        ("entropy_range", "0\n"),
+        ("nested_key", "first\nsecond\n13\n"),
+        ("field_key", "next\n13\n"),
+        ("instance_scope", "42\n"),
+        (
+            "scalar_edges",
+            "true\n0\nfalse\ntrue\nfalse\nfalse\n-9223372036854775808\n",
+        ),
+    ] {
+        let case = PathBuf::from(format!("tests/fixtures/tier_cross/{file}.pr"));
+        let full = source(&case);
+        let expected = ObservationTrace::from_process(output.as_bytes(), &[], 0);
+        assert_eq!(reference(&full).unwrap(), expected, "{file}");
+        for (label, cfg) in grid() {
+            let run = tier_run(&case, &full, &roots, &label, &cfg).unwrap();
+            assert_eq!(run.trace, expected, "{file} {label}");
+            assert!(run.leak_clean, "{file} {label}: {}", run.leak_report);
+        }
     }
 }

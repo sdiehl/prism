@@ -59,11 +59,11 @@ impl CtorInfo {
         };
         self.args[field].replace_free(
             &|name| match lookup(name)? {
-                (Kind::Row, Type::Row(_)) => None,
+                (Kind::Shape | Kind::Row, Type::Row(_)) => None,
                 (_, ty) => Some(ty),
             },
             &|name| match lookup(name)? {
-                (Kind::Row, Type::Row(row)) => Some(row),
+                (Kind::Shape | Kind::Row, Type::Row(row)) => Some(row),
                 _ => None,
             },
         )

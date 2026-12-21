@@ -1,0 +1,48 @@
+-- | Dense matrices indexed by named dimensions. Make the operands from
+-- rectangular vector literals. The shared axis `k` must have the same
+-- extent on both sides, even when the dimensions are still polymorphic.
+
+import Data.Tensor
+import Data.Vec (Vec, vhead, vto_list)
+import Data.List (concat_map)
+import Data.Foldable (length)
+
+-- | The shape is a row of axis names and natural dimensions. Row order
+-- does not affect equality. The constructors fix the storage order.
+opaque type Tensor(a, s : Shape) = Matrix(Data.Tensor.Tensor)
+
+fn dense(rows : Vec(Vec(Float, n), m)) : Data.Tensor.Tensor ! {Fail} =
+  let values = vto_list(rows)
+  let width = length(vto_list(vhead(rows)))
+  Data.Tensor.from_list([length(values), width], concat_map(vto_list, values))
+
+-- | Build a left operand with axes i and k. An empty outer vector
+-- raises Fail because it carries no column extent at runtime.
+pub fn left(rows : Vec(Vec(Float, n), m)) : Tensor(Float, {i: m, k: n}) ! {Fail} =
+  Matrix(dense(rows))
+
+-- | Build a right operand with axes k and j. Requires at least one row.
+pub fn right(rows : Vec(Vec(Float, p), n)) : Tensor(Float, {k: n, j: p}) ! {Fail} =
+  Matrix(dense(rows))
+
+-- | Forget the static axes and share storage with a dynamic tensor.
+pub fn dynamic(t : Tensor(Float, s)) : Data.Tensor.Tensor =
+  match t of
+    Matrix(x) => x
+
+-- | Contract k in ascending order, producing a row-major i by j matrix.
+pub fn matmul(
+  a : Tensor(Float, {i: m, k: n}),
+  b : Tensor(Float, {k: n, j: p})
+) : Tensor(Float, {i: m, j: p}) ! {Fail} =
+  Matrix(Data.Tensor.matmul(dynamic(a), dynamic(b)))
+
+fn at_static(t : Tensor(Float, s), coords : List(Int)) : Float ! {Fail} =
+  Data.Tensor.at_tensor(dynamic(t), coords)
+
+fn static_set(
+  t : Tensor(Float, s),
+  coords : List(Int),
+  value : Float
+) : Tensor(Float, s) =
+  Matrix(Data.Tensor.tensor_set(dynamic(t), coords, value))

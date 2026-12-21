@@ -1,0 +1,6 @@
+import Data.Tensor (..)
+
+fn main() =
+  let a = new([512, 512], 1.5)
+  let b = new([512, __N__], 3.0)
+  println(sum_all(matmul(a, b)))

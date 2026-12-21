@@ -6,7 +6,7 @@
 // agreement rather than a comment claiming it: both solve the same relation and
 // their answers are compared byte for byte, once on a fixture graph with a
 // self-loop, a mutual-recursion cycle, and a chain, and once on the call graph
-// of a real `prism-resolved-syntax-v1` document that each side extracts for
+// of a real `prism-resolved-syntax-v2` document that each side extracts for
 // itself. The tests also require the semilattice laws on every instance,
 // independence from relation construction order, and bounded failure for a
 // transfer function that ascends forever.

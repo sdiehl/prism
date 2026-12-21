@@ -5,6 +5,8 @@ use crate::support::{
 };
 #[cfg(feature = "mlir")]
 use prism::build_mlir_on;
+#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+use prism::codegen::rt::cc;
 use prism::error::Error;
 use prism::{build_on, default_roots, dump_on, BackendOpt, Config, DumpPhase, OptLevel, Root};
 use std::path::Path;
@@ -71,6 +73,7 @@ fn main() =
   println(buf_load_u32_le(buf_new(4, 0), 0))
   println(buf_get(b, 0))
 "#;
+const RANGE_LOOP: &str = include_str!("../cases/perf/range_loop.pr");
 const SAMPLES: &str = include_str!("../../docs/examples/packed.pr");
 
 type Build = fn(&str, &[Root], &Path, &Config) -> Result<(), Error>;
@@ -92,6 +95,54 @@ fn check(phase: DumpPhase, build: Build) {
         let stderr = String::from_utf8_lossy(&out.stderr);
         assert!(stderr.contains(OOB), "{phase:?}: {stderr}");
     }
+    let reduction = include_str!("../cases/perf/tensor_bounds.pr");
+    let product = include_str!("../cases/perf/matmul_bounds.pr");
+    for (program, geometry) in [
+        "0, 0, 1",
+        "-1, 1, 2",
+        "0, 2, 3",
+        "0, 18446744073709551616, 1",
+        "0, 4611686018427387903, 4",
+    ]
+    .map(|geometry| (reduction, geometry))
+    .into_iter()
+    .chain([
+        (product, "2, 2, 3"),
+        (product, "3, 2, 2"),
+        (product, "-2, 2, 2"),
+        (product, "2, 18446744073709551616, 2"),
+        (product, "4611686018427387903, 4, 1"),
+    ]) {
+        let full = prism::with_prelude(&program.replace("__GEOMETRY__", geometry));
+        assert!(prism::interpret(&full)
+            .unwrap_err()
+            .to_string()
+            .contains(OOB));
+        build(&full, &roots, &bin, &crate::configured(OptLevel::O2, true)).unwrap();
+        let out = Command::new(&bin).output().unwrap();
+        assert!(!out.status.success());
+        assert!(String::from_utf8_lossy(&out.stderr).contains(OOB));
+    }
+    for index in [-1, 4] {
+        let full = prism::with_prelude(&format!(
+            r"fn main() =
+  let b = tbuf_new(4, 1.0)
+  println(42)
+  println(tbuf_get(b, {index}) + 1.0)
+"
+        ));
+        assert!(prism::interpret(&full)
+            .unwrap_err()
+            .to_string()
+            .contains(OOB));
+        for opt in [OptLevel::O0, OptLevel::O2] {
+            build(&full, &roots, &bin, &crate::configured(opt, true)).unwrap();
+            let out = Command::new(&bin).output().unwrap();
+            assert!(!out.status.success());
+            assert_eq!(out.stdout, b"42\n");
+            assert!(String::from_utf8_lossy(&out.stderr).contains(OOB));
+        }
+    }
     for (opt, backend) in [
         (OptLevel::O0, BackendOpt::O0),
         (OptLevel::O2, BackendOpt::O2),
@@ -99,6 +150,7 @@ fn check(phase: DumpPhase, build: Build) {
         let mut cfg = crate::configured(opt, true);
         cfg.update_flags(|f| f.backend_opt = backend);
         for (src, expected) in [
+            (RANGE_LOOP, "19.5\n0\n"),
             (PACKED_BYTES, "1145258561\n4294967295\n0\n120\n"),
             (SAMPLES, "3.5\n0\n7\n"),
             (
@@ -116,6 +168,13 @@ fn check(phase: DumpPhase, build: Build) {
                 "{phase:?} {opt:?}: {stderr}"
             );
             assert_eq!(out.stdout, expected.as_bytes());
+        }
+        let ir = dump_on(phase, &prism::with_prelude(RANGE_LOOP), &roots, &cfg).unwrap();
+        for slow in ["prism_rt_int_add", "prism_tbuf_get"] {
+            let has_call = ir
+                .lines()
+                .any(|line| line.contains("call ") && line.contains(slow));
+            assert_eq!(has_call, opt == OptLevel::O0, "{phase:?} {opt:?}: {slow}");
         }
         for (src, targets, cells) in [
             (PACKED, &[][..], 7),
@@ -174,4 +233,107 @@ fn llvm_direct_aggregates() {
 #[test]
 fn mlir_direct_aggregates() {
     check(DumpPhase::Mlir, build_mlir_on);
+}
+
+// Inspect the actual input to the native optimizer. Both renderers should
+// expose a scalar loop that the ordinary LLVM pipeline can widen at O2.
+#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+fn vectorized_updates(extension: &str, build: Build) {
+    require_cc();
+    let scratch = TempDir::new("vectorize", extension);
+    let roots = default_roots(Path::new("."));
+    let mut cfg = crate::configured(OptLevel::O2, true);
+    cfg.update_flags(|flags| {
+        flags.backend_opt = BackendOpt::O2;
+        flags.scc_backend = false;
+    });
+    let (jacobi, _) = include_str!("../../examples/stencil.pr")
+        .split_once("fn main()")
+        .unwrap();
+    let (solver, _) = include_str!("../../examples/heat.pr")
+        .split_once("fn main()")
+        .unwrap();
+    for (name, src, arithmetic) in [
+        (
+            "grid",
+            format!("{solver}{}", include_str!("../cases/perf/grid_heat.pr")),
+            "fadd",
+        ),
+        (
+            "heat",
+            format!("{jacobi}{}", include_str!("../cases/perf/heat.pr")),
+            "fadd",
+        ),
+        (
+            "stencil",
+            include_str!("../cases/perf/stencil.pr").replace("__N__", "67"),
+            "fadd",
+        ),
+        (
+            "lu",
+            include_str!("../cases/perf/flat_lu.pr").replace("100", "33"),
+            "fsub",
+        ),
+    ] {
+        let bin = scratch.join(name);
+        let full = prism::with_prelude(&src);
+        build(&full, &roots, &bin, &cfg).unwrap();
+        let out = Command::new(&bin).env(CHECK_LEAKS, "1").output().unwrap();
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            out.status.success() && leak_free(&stderr),
+            "{name}: {stderr}"
+        );
+        assert_eq!(out.stdout, interpreted(&full).as_bytes(), "{name}");
+        if name == "grid" {
+            let invalid = full.replace("solve(1.0, 0.01)", "solve(1.0 / 0.0, 0.01)");
+            let error_bin = scratch.join("invalid-boundary");
+            build(&invalid, &roots, &error_bin, &cfg).unwrap();
+            let failed = Command::new(&error_bin)
+                .env(CHECK_LEAKS, "1")
+                .output()
+                .unwrap();
+            assert!(failed.status.success() && leak_free(&String::from_utf8_lossy(&failed.stderr)));
+            assert_eq!(failed.stdout, b"Boundary must be finite\n");
+            assert_eq!(failed.stdout, interpreted(&invalid).as_bytes());
+        }
+        if name == "heat" {
+            assert_eq!(
+                out.stdout,
+                include_bytes!("../cases/perf/heat.stdout").as_slice()
+            );
+        }
+        let optimized = Command::new(cc())
+            .args(["-O2", "-ffp-contract=off", "-S", "-emit-llvm", "-o", "-"])
+            .arg(bin.with_extension(extension))
+            .output()
+            .unwrap();
+        assert!(
+            optimized.status.success(),
+            "{}",
+            String::from_utf8_lossy(&optimized.stderr)
+        );
+        let ir = String::from_utf8(optimized.stdout).unwrap();
+        for op in ["fmul", arithmetic, "store"] {
+            let needle = format!("{op} <");
+            assert!(
+                ir.lines()
+                    .any(|line| line.contains(&needle) && line.contains(" x double>")),
+                "{name}: no vector {op}"
+            );
+        }
+        assert!(!ir.contains("llvm.fma.") && !ir.contains("llvm.fmuladd."));
+    }
+}
+
+#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+#[test]
+fn llvm_vectorizes_updates() {
+    vectorized_updates("bc", build_on);
+}
+
+#[cfg(all(feature = "mlir", any(target_arch = "aarch64", target_arch = "x86_64")))]
+#[test]
+fn mlir_vectorizes_updates() {
+    vectorized_updates("ll", build_mlir_on);
 }

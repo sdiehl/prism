@@ -127,6 +127,11 @@ smoke: build
 bootstrap-perf *ARGS:
     python3 scripts/bootstrap_perf.py {{ ARGS }}
 
+# Compare full source-to-report timings on isolated cold and warm stores.
+[group('benchmarks')]
+bootstrap-e2e *ARGS: build-release
+    python3 scripts/bootstrap_e2e.py {{ ARGS }}
+
 # Recompile sentinel sources with distinct preceding requests.
 [group('gates')]
 bootstrap-history:

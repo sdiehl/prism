@@ -31,12 +31,12 @@ use crate::core::{
 #[cfg(feature = "native")]
 use crate::driver::ArtifactBackend;
 use crate::error::Error;
-use crate::names::instance_method_prefix;
 use crate::parse::parse;
 use crate::resolve::Root;
 #[cfg(feature = "native")]
 use crate::resolve::SourceBundleKind;
 use crate::stdlib::STDLIB;
+use crate::store::coherence::method_hashes;
 use crate::store::disk::Written;
 use crate::sym::Sym;
 use crate::syntax::ast::{Core as CorePhase, Fip, Program};
@@ -421,17 +421,9 @@ pub(crate) fn instance_digests(
     program: &Program<CorePhase>,
     defs: &Hashes,
 ) -> BTreeMap<String, Digest> {
-    let defs_str: BTreeMap<String, Digest> = defs
-        .iter()
-        .map(|(k, v)| (k.as_str().to_string(), v.clone()))
-        .collect();
     let mut instances: BTreeMap<String, Digest> = BTreeMap::new();
     for inst in &program.instances {
-        let prefix = instance_method_prefix(&inst.name);
-        let methods: BTreeMap<String, Digest> = defs_str
-            .iter()
-            .filter_map(|(k, v)| k.strip_prefix(&prefix).map(|m| (m.to_string(), v.clone())))
-            .collect();
+        let methods = method_hashes(inst, defs);
         instances.insert(
             inst.name.clone(),
             instance_digest(&inst.class, &inst.head, &methods),

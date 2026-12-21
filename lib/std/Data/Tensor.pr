@@ -1,10 +1,10 @@
 -- | Dense multi-dimensional tensors over a flat `FloatBuf`.
 --
--- A `Tensor` is a flat buffer of `f64` words plus three lists, one entry per
+-- A `Tensor` holds flat buffers of `f64` words and three lists, one entry per
 -- axis: the axis `shape` (its extent), its `strides` (the flat-offset step for a
 -- unit step along that axis), and its `axes` (a name). Reading `t[i, j]` is a
--- strided lookup: `offset = sum_k idx[k] * strides[k]`, then a single
--- `tbuf_get`. Because the layout lives entirely in the stride list, transposing
+-- strided lookup: `offset = sum_k idx[k] * strides[k]`, then one read
+-- per buffer. Because the layout lives in the stride list, transposing
 -- by name is a permutation of the three lists with no data movement, and the
 -- underlying buffer is shared until a write forces a copy (the buffer's own
 -- rc==1 in-place / shared-copy discipline).
@@ -23,18 +23,47 @@ import Data.List (..)
 import Data.Maybe (..)
 import Data.Foldable (..)
 
+-- Only pure arithmetic can be deferred. Leaves are always buffers, so
+-- retaining a result never retains an unbounded tree of earlier operations.
+type Storage
+  = Dense(FloatBuf)
+  | Product(FloatBuf, FloatBuf)
+  | MulAdd(FloatBuf, FloatBuf, FloatBuf)
+
+fn storage_len(borrow data : Storage) : Int =
+  match data of
+    Dense(b) => tbuf_len(b)
+    Product(a, _) => tbuf_len(a)
+    MulAdd(a, _, _) => tbuf_len(a)
+
+fn element(borrow data : Storage, p : Int) : Float =
+  match data of
+    Dense(b) => tbuf_get(b, p)
+    Product(a, b) => tbuf_get(a, p) * tbuf_get(b, p)
+    MulAdd(a, b, c) => tbuf_get(a, p) * tbuf_get(b, p) + tbuf_get(c, p)
+
 -- | A dense tensor: flat storage plus per-axis shape, strides, and names. The
 -- representation is opaque so shape/stride/axis lengths cannot be put out of
 -- sync by constructing a value outside this module.
 opaque type Tensor = MkTensor {
-  data: FloatBuf,
+  data: Storage,
   dims: List(Int),
   steps: List(Int),
   labels: List(String)
 }
 
--- | The flat backing buffer.
-pub fn buf(borrow t : Tensor) : FloatBuf = t.data
+-- | The flat backing buffer. Materialises a pending product or multiply-add.
+pub fn buf(borrow t : Tensor) : FloatBuf =
+  match t.data of
+    Dense(b) => b
+    _ =>
+      let n = size(t)
+      var out := tbuf_new(n, 0.0)
+      var i := 0
+      while i < n do
+        out := tbuf_set(out, i, element(t.data, i))
+        i += 1
+      out
 
 -- | The extent of each axis, outermost first.
 --
@@ -103,16 +132,6 @@ fn rm_strides(shape : List(Int)) : List(Int) = snd(rm_strides_go(shape))
 -- Default axis names "0", "1", ... for a rank.
 fn default_axes(n : Int) : List(String) = map(\(i) -> show_int(i), range(0, n))
 
--- The flat offset of a multi-index under a stride list: the dot product of the
--- index and the strides.
-fn offset(idx : List(Int), st : List(Int)) : Int =
-  match idx of
-    [] => 0
-    i :: ir =>
-      match st of
-        [] => 0
-        s :: sr => i * s + offset(ir, sr)
-
 -- Validate a public multi-index while computing its offset. Rank must match
 -- exactly and every coordinate must lie within its own axis; checking only the
 -- final flat offset would incorrectly accept values such as `[0, 3]` for a
@@ -154,7 +173,7 @@ fn valid_shape(shape : List(Int)) : Bool =
 pub fn new(shape : List(Int), fill : Float) : Tensor =
   if valid_shape(shape) then
     MkTensor {
-      data = tbuf_new(prod(shape), fill),
+      data = Dense(tbuf_new(prod(shape), fill)),
       dims = shape,
       steps = rm_strides(shape),
       labels = default_axes(length(shape))
@@ -181,7 +200,7 @@ fn fill_from(b : FloatBuf, i : Int, xs : List(Float)) : FloatBuf =
 pub fn from_list(shape : List(Int), xs : List(Float)) : Tensor =
   if valid_shape(shape) then
     MkTensor {
-      data = fill_from(tbuf_new(prod(shape), 0.0), 0, xs),
+      data = Dense(fill_from(tbuf_new(prod(shape), 0.0), 0, xs)),
       dims = shape,
       steps = rm_strides(shape),
       labels = default_axes(length(shape))
@@ -210,8 +229,8 @@ pub fn from_list(shape : List(Int), xs : List(Float)) : Tensor =
 pub fn at_tensor(t : Tensor, idx : List(Int)) : Float =
   match checked_offset(idx, t.dims, t.steps, 0) of
     Some(off) =>
-      if off < tbuf_len(t.data) then
-        tbuf_get(t.data, off)
+      if off < storage_len(t.data) then
+        element(t.data, off)
       else
         fail()
     None => fail()
@@ -229,8 +248,8 @@ pub fn at_tensor(t : Tensor, idx : List(Int)) : Float =
 pub fn tensor_set(t : Tensor, idx : List(Int), v : Float) : Tensor =
   match checked_offset(idx, t.dims, t.steps, 0) of
     Some(off) =>
-      if off < tbuf_len(t.data) then
-        MkTensor { ..t, data = tbuf_set(t.data, off, v) }
+      if off < storage_len(t.data) then
+        MkTensor { ..t, data = Dense(tbuf_set(buf(t), off, v)) }
       else
         fail()
     None => fail()
@@ -310,8 +329,11 @@ fn is_contig(borrow t : Tensor) : Bool = t.steps == rm_strides(t.dims)
 
 -- Wrap a freshly filled row-major buffer as a contiguous tensor of `sh`.
 fn contig_tensor(sh : List(Int), b : FloatBuf) : Tensor =
+  contiguous(sh, Dense(b))
+
+fn contiguous(sh : List(Int), data : Storage) : Tensor =
   MkTensor {
-    data = b,
+    data = data,
     dims = sh,
     steps = rm_strides(sh),
     labels = default_axes(length(sh))
@@ -366,6 +388,9 @@ fn zip_fill(
         n,
       )
 
+fn compatible(borrow a : Tensor, borrow b : Tensor) : Bool =
+  shape(a) == shape(b) && is_contig(a) && is_contig(b)
+
 -- | Combine two identically-shaped contiguous tensors elementwise with `f`, or
 -- `fail()` if the shapes differ or either is not contiguous. No broadcasting.
 --
@@ -377,7 +402,7 @@ fn zip_fill(
 -- ```
 pub fn zip_with_tensor(f, a : Tensor, b : Tensor) : Tensor ! {Fail | _} =
   let sh = shape(a)
-  if sh == shape(b) && is_contig(a) && is_contig(b) then
+  if compatible(a, b) then
     contig_tensor(
         sh,
         zip_fill(f, buf(a), buf(b), tbuf_new(prod(sh), 0.0), 0, prod(sh)),
@@ -394,7 +419,13 @@ pub fn zip_with_tensor(f, a : Tensor, b : Tensor) : Tensor ! {Fail | _} =
 -- 10
 -- ```
 pub fn add(a : Tensor, b : Tensor) : Tensor ! {Fail} =
-  zip_with_tensor(\(x, y) -> x + y, a, b)
+  match a.data of
+    Product(x, y) =>
+      if compatible(a, b) then
+        contiguous(shape(a), MulAdd(x, y, buf(b)))
+      else
+        fail()
+    _ => zip_with_tensor(\(x, y) -> x + y, a, b)
 
 -- | Elementwise difference.
 pub fn sub(a : Tensor, b : Tensor) : Tensor ! {Fail} =
@@ -409,7 +440,10 @@ pub fn sub(a : Tensor, b : Tensor) : Tensor ! {Fail} =
 -- 23
 -- ```
 pub fn mul(a : Tensor, b : Tensor) : Tensor ! {Fail} =
-  zip_with_tensor(\(x, y) -> x * y, a, b)
+  if compatible(a, b) then
+    contiguous(shape(a), Product(buf(a), buf(b)))
+  else
+    fail()
 
 -- | Elementwise quotient.
 pub fn div(a : Tensor, b : Tensor) : Tensor ! {Fail} =
@@ -444,7 +478,25 @@ fn reduce_fill(op, b : FloatBuf, acc : Float, p : Int, n : Int) : Float =
 -- ```
 pub fn sum_all(t : Tensor) : Float ! {Fail} =
   if is_contig(t) then
-    reduce_fill(\(a, x) -> a + x, buf(t), 0.0, 0, size(t))
+    match t.data of
+      Dense(b) => tbuf_sum(b)
+      _ => contract_sum(t.data, 0, 1, size(t))
+  else
+    fail()
+
+-- | Inclusive prefix sums in row-major order, starting at zero. The
+-- result has the same shape. Each addition rounds before the next.
+--
+-- ```prism
+-- let p = prefix_sum(from_list([2, 2], [1.0, 2.0, 3.0, 4.0]))
+-- (p[1, 0], p[1, 1])
+-- ```
+-- ```output
+-- (6, 10)
+-- ```
+pub fn prefix_sum(t : Tensor) : Tensor ! {Fail} =
+  if is_contig(t) then
+    contig_tensor(shape(t), tbuf_prefix_sum(buf(t)))
   else
     fail()
 
@@ -482,59 +534,39 @@ fn at_or_fail(i : Int, xs : List(Int)) : Int =
 fn drop_at(i : Int, xs : List(a)) : List(a) =
   append(take(i, xs), drop(i + 1, xs))
 
--- Sum `extent` elements of `b` starting at flat `base`, stepping by `sa` (the
--- stride of the contracted axis), in index order `0..extent`. The fixed order is
--- what makes the axis reduction bit-identical across backends.
--- The fixed order is the contract, so the loop threads the stride, the extent,
--- the cursor, and the running sum as scalars rather than as a bundle.
--- lint: allow(L0103)
+-- A flat sum is the same ordered fold as one fibre with unit stride.
 fn contract_sum(
-  b : FloatBuf,
+  borrow data : Storage,
   base : Int,
-  sa : Int,
-  e : Int,
-  extent : Int,
-  acc : Float
+  step : Int,
+  extent : Int
 ) : Float =
-  if e >= extent then
-    acc
-  else
-    contract_sum(b, base, sa, e + 1, extent, acc + tbuf_get(b, base + e * sa))
+  match data of
+    MulAdd(a, b, c) => tbuf_sum_mul_add(a, b, c, base, step, extent)
+    _ =>
+      var acc := 0.0
+      var i := 0
+      while i < extent do
+        acc := acc + element(data, base + i * step)
+        i += 1
+      acc
 
--- Fill output flat position `q` with the sum over the contracted axis of the
--- input elements sharing `q`'s index on every remaining axis, over `[q, total)`.
--- `out_idx` unravels `q` against the output shape; its dot with the kept input
--- strides `ks` is the flat base of the contracted fibre.
--- Carries the output geometry (strides, shape, kept strides) alongside the
--- contracted axis and the cursor; every one of them is read on each element.
--- lint: allow(L0103)
+-- The trailing axes occupy 'step' contiguous elements. Insert the
+-- contracted axis between the outer block number and its inner offset.
+-- A zero stride implies an empty output, so no division runs in that case.
 fn sum_axis_fill(
-  b : FloatBuf,
-  out : FloatBuf,
-  ostrides : List(Int),
-  osh : List(Int),
-  ks : List(Int),
-  sa : Int,
+  borrow data : Storage,
+  step : Int,
   extent : Int,
-  q : Int,
   total : Int
 ) : FloatBuf =
-  if q >= total then
-    out
-  else
-    let out_idx = zip_with(\(s, n) -> q / s % n, ostrides, osh)
-    let base = offset(out_idx, ks)
-    sum_axis_fill(
-        b,
-        tbuf_set(out, q, contract_sum(b, base, sa, 0, extent, 0.0)),
-        ostrides,
-        osh,
-        ks,
-        sa,
-        extent,
-        q + 1,
-        total,
-      )
+  var out := tbuf_new(total, 0.0)
+  var q := 0
+  while q < total do
+    let base = q / step * extent * step + q % step
+    out := tbuf_set(out, q, contract_sum(data, base, step, extent))
+    q += 1
+  out
 
 -- | Reduce over one named axis by summing, removing that axis (rank `r` becomes
 -- `r - 1`); the remaining axes keep their names. The contracted axis is summed in
@@ -558,21 +590,10 @@ pub fn sum_axis(t : Tensor, axis_name : String) : Tensor ! {Fail} =
     let sa = at_or_fail(a, st)
     let osh = drop_at(a, sh)
     let oax = drop_at(a, ax)
-    let ks = drop_at(a, st)
     let ostrides = rm_strides(osh)
     let total = prod(osh)
     MkTensor {
-      data = sum_axis_fill(
-          buf(t),
-          tbuf_new(total, 0.0),
-          ostrides,
-          osh,
-          ks,
-          sa,
-          extent,
-          0,
-          total,
-        ),
+      data = Dense(sum_axis_fill(t.data, sa, extent, total)),
       dims = osh,
       steps = ostrides,
       labels = oax
@@ -595,63 +616,6 @@ pub fn mean_axis(t : Tensor, axis_name : String) : Tensor ! {Fail} =
   let extent = at_or_fail(index_of(axis_name, axes(t)), shape(t))
   scale(1.0 / to_float(extent), sum_axis(t, axis_name))
 
--- The dot product of row `i` of `a` (flat base `i * k`) and column `j` of `b`
--- (flat stride `n`), contracted over `0..k` in order. The fixed summation order
--- makes `matmul` deterministic across backends and optimization levels.
--- The inner product loop threads both operands, the row and column being
--- contracted, the two extents, the cursor, and the running sum as scalars.
--- lint: allow(L0103)
-fn mm_dot(
-  ba : FloatBuf,
-  bb : FloatBuf,
-  i : Int,
-  j : Int,
-  k : Int,
-  n : Int,
-  p : Int,
-  acc : Float
-) : Float =
-  if p >= k then
-    acc
-  else
-    mm_dot(
-        ba,
-        bb,
-        i,
-        j,
-        k,
-        n,
-        p + 1,
-        acc + tbuf_get(ba, i * k + p) * tbuf_get(bb, p * n + j),
-      )
-
--- Fill output flat position `q` (row `q / n`, column `q % n`) with its dot
--- product, over `[q, total)`.
--- The output loop threads both operands, the destination, both extents, and the
--- cursor pair, matching `mm_dot`'s scalar-threading shape.
--- lint: allow(L0103)
-fn mm_fill(
-  ba : FloatBuf,
-  bb : FloatBuf,
-  out : FloatBuf,
-  k : Int,
-  n : Int,
-  q : Int,
-  total : Int
-) : FloatBuf =
-  if q >= total then
-    out
-  else
-    mm_fill(
-        ba,
-        bb,
-        tbuf_set(out, q, mm_dot(ba, bb, q / n, q % n, k, n, 0, 0.0)),
-        k,
-        n,
-        q + 1,
-        total,
-      )
-
 -- | Matrix product of a rank-2 `[m, k]` tensor with a rank-2 `[k, n]` tensor,
 -- giving `[m, n]`. The contraction sums in source loop order, so the result is
 -- bit-identical across backends. `fail()` unless both operands are contiguous,
@@ -672,7 +636,7 @@ pub fn matmul(a : Tensor, b : Tensor) : Tensor ! {Fail} =
           if k == k2 && is_contig(a) && is_contig(b) then
             contig_tensor(
                 Cons(m, Cons(n, Nil)),
-                mm_fill(buf(a), buf(b), tbuf_new(m * n, 0.0), k, n, 0, m * n),
+                tbuf_matmul(buf(a), buf(b), m, k, n),
               )
           else
             fail()

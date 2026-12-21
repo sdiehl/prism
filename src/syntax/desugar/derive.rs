@@ -397,7 +397,9 @@ fn ty_var_names(t: &Ty, out: &mut BTreeSet<String>) {
             Ty::Var(n) | Ty::App(n, _) => {
                 out.insert(n.clone());
             }
-            Ty::Fun(_, Row::Cons(_, Some(tail)), _) | Ty::RowLit(Row::Cons(_, Some(tail))) => {
+            Ty::Fun(_, Row::Cons(_, Some(tail)), _)
+            | Ty::Shape(Row::Cons(_, Some(tail)))
+            | Ty::RowLit(Row::Cons(_, Some(tail))) => {
                 out.insert(tail.clone());
             }
             _ => {}
@@ -1201,7 +1203,7 @@ fn is_stable(mut t: &Ty, set: &BTreeSet<String>) -> bool {
             // one is never frozen-serializable. Unboxed products have no derived
             // instances, so they are not frozen-serializable either.
             Ty::Con(..) | Ty::App(..) | Ty::Fun(..) | Ty::Forall(..) | Ty::State(_)
-            | Ty::RowLit(_) | Ty::Coeffect(..) | Ty::UnboxedTuple(_)
+            | Ty::Shape(_) | Ty::RowLit(_) | Ty::Coeffect(..) | Ty::UnboxedTuple(_)
             | Ty::UnboxedRecord(_) => return false,
         }
         let Some(next) = pending.pop() else {

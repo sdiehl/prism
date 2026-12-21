@@ -113,6 +113,19 @@ fn surface_members(item: &mut Value) -> Option<&mut Vec<Value>> {
     item.get_mut(key)?.as_array_mut()
 }
 
+const RESOLVED_V1: &str = "prism-resolved-syntax-v1";
+const RESOLVED_V2: &str = "prism-resolved-syntax-v2";
+
+fn resolved_v1_up(doc: &mut Value) {
+    doc["schema"] = RESOLVED_V2.into();
+    doc["bindings"] = serde_json::json!([]);
+}
+
+fn resolved_v1_down(doc: &mut Value) {
+    doc["schema"] = RESOLVED_V1.into();
+    doc.as_object_mut().unwrap().remove("bindings");
+}
+
 fn surface_v1_up(doc: &mut Value) {
     doc["schema"] = "prism-surface-syntax-v2".into();
     for item in doc["items"].as_array_mut().into_iter().flatten() {
@@ -146,6 +159,21 @@ struct SurfaceEnvelope {
 fn rewrite(doc: &str, f: fn(&mut Value)) -> String {
     let mut value: Value = serde_json::from_str(doc).expect("retained JSON");
     f(&mut value);
+    if value.get("functions").is_some() {
+        // Keep the original field order inside the recursive function trees.
+        let before = tag_of(doc);
+        let after = value["schema"].as_str().unwrap();
+        let body = doc.replacen(&before, after, 1);
+        let body = body.trim_end().strip_suffix("\n}").unwrap();
+        return if after == RESOLVED_V2 {
+            format!("{body},\n  \"bindings\": []\n}}\n")
+        } else {
+            format!(
+                "{}\n}}\n",
+                body.rsplit_once(",\n  \"bindings\":").unwrap().0
+            )
+        };
+    }
     let mut take = |key: &str| {
         value
             .as_object_mut()
@@ -226,12 +254,16 @@ static MATRIX: [SchemaRow; 4] = [
     },
     SchemaRow {
         phase: DumpPhase::ResolvedSyntax,
-        tag: "prism-resolved-syntax-v1",
+        tag: RESOLVED_V2,
         mode: "resolved",
         stems: RESOLVED_STEMS,
         since: "0.15.0",
         export: Export::Shape,
-        upgrade: None,
+        upgrade: Some(Upgrade {
+            from: RESOLVED_V1,
+            up: resolved_v1_up,
+            down: resolved_v1_down,
+        }),
     },
 ];
 
@@ -440,7 +472,11 @@ fn other_schema_versions_are_refused() {
             fs::write(&tmp, released.replace(&tag, row.tag)).expect("write relabelled artifact");
             let out = roundtrip(&tmp, row.mode);
             assert!(
-                out.starts_with("decode error: $.items"),
+                out.starts_with(if row.tag == RESOLVED_V2 {
+                    "decode error: $: missing field `bindings`"
+                } else {
+                    "decode error: $.items"
+                }),
                 "{}: an old document under the current tag was read, got: {out}",
                 row.phase
             );

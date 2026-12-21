@@ -739,18 +739,21 @@ pub fn seq_stmt(e: S<Expr>, rest: S<Expr>, l: usize, r: usize) -> S<Expr> {
 }
 
 #[must_use]
-pub fn let_stmt(x: String, v: S<Expr>, rest: S<Expr>, l: usize, r: usize) -> S<Expr> {
+pub fn let_stmt(
+    x: String,
+    name_span: Span,
+    v: S<Expr>,
+    rest: S<Expr>,
+    l: usize,
+    r: usize,
+) -> S<Expr> {
     match unwrap_try(v) {
         Ok(scrut) => {
-            // Preserve the historical identifier-binder span: statement `?`
-            // has always attached it to the scrutinee, and the handwritten
-            // parser mirrors this construction.
-            let s = scrut.span;
             let binder = Spanned {
                 id: NodeId::DUMMY,
                 synth: false,
                 node: Pattern::Var(x),
-                span: s,
+                span: name_span,
             };
             try_stmt(Some(binder), scrut, rest, l)
         }

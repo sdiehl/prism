@@ -4,7 +4,7 @@
 
 Dense multi-dimensional tensors over a flat `FloatBuf`.
 
-A `Tensor` is a flat buffer of `f64` words plus three lists, one entry per axis: the axis `shape` (its extent), its `strides` (the flat-offset step for a unit step along that axis), and its `axes` (a name). Reading `t[i, j]` is a strided lookup: `offset = sum_k idx[k] * strides[k]`, then a single `tbuf_get`. Because the layout lives entirely in the stride list, transposing by name is a permutation of the three lists with no data movement, and the underlying buffer is shared until a write forces a copy (the buffer's own rc==1 in-place / shared-copy discipline).
+A `Tensor` holds flat buffers of `f64` words and three lists, one entry per axis: the axis `shape` (its extent), its `strides` (the flat-offset step for a unit step along that axis), and its `axes` (a name). Reading `t[i, j]` is a strided lookup: `offset = sum_k idx[k] * strides[k]`, then one read per buffer. Because the layout lives in the stride list, transposing by name is a permutation of the three lists with no data movement, and the underlying buffer is shared until a write forces a copy (the buffer's own rc==1 in-place / shared-copy discipline).
 
 The surface covers construction, indexing, transpose-by-name, a contiguity-checked reshape, elementwise math (`map_tensor`, `zip_with_tensor`, `add`/`sub`/`mul`/`div`, `scale`), full reductions (`sum_all`, `prod_all`, `mean`), and `matmul`. Every reduction and contraction sums in row-major source-loop order, so results are bit-identical across backends. Broadcasting is deliberately absent, and the math functions require contiguous operands (a transposed view must be materialised first).
 
@@ -14,9 +14,9 @@ The surface covers construction, indexing, transpose-by-name, a contiguity-check
 
 ### `Tensor`
 
-```prism,def,h-c8037a7d23e8d11f7d42a251ee4a722c515562c565adf82920686fceed205c2d
+```prism,def,h-5ac49f9d2eb908da11a3051260ae731db0ff4c23721e136f1accb02a2e80df9f
 type Tensor = MkTensor {
-  data: FloatBuf,
+  data: Storage,
   dims: List(Int),
   steps: List(Int),
   labels: List(String)
@@ -29,11 +29,11 @@ A dense tensor: flat storage plus per-axis shape, strides, and names. The repres
 
 ### `buf`
 
-```prism,sig,h-c64f88dffbf838582fba7fce1d1635c48229494803b87a610ec4a4f28da6f8cc
+```prism,sig,h-bc938b5c690e7bad9ceb23acf664e89ebe9e2b16324b24356d100372976a44be
 buf : (Data.Tensor.Tensor) -> FloatBuf
 ```
 
-The flat backing buffer.
+The flat backing buffer. Materialises a pending product or multiply-add.
 
 ### `shape`
 
@@ -117,7 +117,7 @@ size(new([2, 3], 0.0))
 
 ### `new`
 
-```prism,sig,h-c7f78dfca0bdfa762707a5484882442553c567fae394d6b8a88454dd29a1d4cc
+```prism,sig,h-b8a046df3fe777cd0e3907f30aa069f0dc988947c340f9bb75c4adc37c6c5d91
 new : (List(Int), Float) -> Data.Tensor.Tensor ! {Fail}
 ```
 
@@ -134,7 +134,7 @@ t[1, 1]
 
 ### `from_list`
 
-```prism,sig,h-3b8ab3537451f2c1619f24e416f77f3d806408588675b20f4e75cf702bc1340f
+```prism,sig,h-39d084e443b55b56551578a7ca647a2d64f6887a62e50b0e27b6af6ad665bd31
 from_list : (List(Int), List(Float)) -> Data.Tensor.Tensor ! {Fail}
 ```
 
@@ -151,7 +151,7 @@ t[1, 0]
 
 ### `at_tensor`
 
-```prism,sig,h-80be4613e1c91375ba5b569d32e980f5fad212faa133a0f9ab7042f10333b908
+```prism,sig,h-9d2c11887685037e60de1ad0a1321562123f555e892ed2a573478349e445a95b
 at_tensor : (Data.Tensor.Tensor, List(Int)) -> Float ! {Fail}
 ```
 
@@ -177,7 +177,7 @@ default(\() -> at_tensor(new([2, 2], 0.0), [0, 3]), -1.0)
 
 ### `tensor_set`
 
-```prism,sig,h-0d82dbeb628212d4313c7e42b27589421f2d46921398cbcec0de581f49cfc391
+```prism,sig,h-5d72051f8823c326c0de1733e47104aea43cb905697182906198a99ff09f3587
 tensor_set : (Data.Tensor.Tensor, List(Int), Float) -> Data.Tensor.Tensor ! {Fail}
 ```
 
@@ -227,7 +227,7 @@ shape(reshape(from_list([2, 2], [1.0, 2.0, 3.0, 4.0]), [4]))
 
 ### `map_tensor`
 
-```prism,sig,h-d87560b57c0353421eef58756cc0a99cdefd8fe98432a9d65f6a8ea9453c40c7
+```prism,sig,h-bbf7fbe3d592bdc20d4b172a7ce18a1a7553afeb35f216b1263f4c9231b8ac88
 map_tensor : forall e0. ((Float) -> Float ! {Fail, e0}, Data.Tensor.Tensor) -> Data.Tensor.Tensor ! {Fail, e0}
 ```
 
@@ -243,7 +243,7 @@ sum_all(map_tensor(\(x) -> x + 1.0, from_list([2], [10.0, 20.0])))
 
 ### `zip_with_tensor`
 
-```prism,sig,h-c98d827d06cfc475a314659764ba8bf12770a56930371232353d6d82ec89481b
+```prism,sig,h-83c37da48c6b54c329bfafe06688bb094ff462f2a07f871fc0802e3e587e899f
 zip_with_tensor : forall e0. ((Float, Float) -> Float ! {Fail, e0}, Data.Tensor.Tensor, Data.Tensor.Tensor) -> Data.Tensor.Tensor ! {Fail, e0}
 ```
 
@@ -259,7 +259,7 @@ sum_all(zip_with_tensor(\(x, y) -> x + y, from_list([2], [1.0, 2.0]), from_list(
 
 ### `add`
 
-```prism,sig,h-8fa1c8109c576ef67f4a9bd75697aa4b624640d37c1cb429b5dba4519f9ca601
+```prism,sig,h-72c6132a259eb1b517f1bf494049245745c43719e99feb573f6454cc0774757d
 add : (Data.Tensor.Tensor, Data.Tensor.Tensor) -> Data.Tensor.Tensor ! {Fail}
 ```
 
@@ -275,7 +275,7 @@ sum_all(add(from_list([2], [1.0, 2.0]), from_list([2], [3.0, 4.0])))
 
 ### `sub`
 
-```prism,sig,h-e08539f0f0c473116731978fe15955b6555d0cf3fe21f5f82a44d108994eda94
+```prism,sig,h-af644a12227a3e537de5dc0142cb9b2e5ee238b56032c3f590f011f08a2a5edb
 sub : (Data.Tensor.Tensor, Data.Tensor.Tensor) -> Data.Tensor.Tensor ! {Fail}
 ```
 
@@ -283,7 +283,7 @@ Elementwise difference.
 
 ### `mul`
 
-```prism,sig,h-0dd4b86ac7612940e5e1af8a1dade702547944e5a10fe555d6ef4a6cdad57f03
+```prism,sig,h-aac86f726021b282f09d1cec5f08c236d32e1e345fdb09f4cf76b87944f0fde9
 mul : (Data.Tensor.Tensor, Data.Tensor.Tensor) -> Data.Tensor.Tensor ! {Fail}
 ```
 
@@ -299,7 +299,7 @@ sum_all(mul(from_list([2], [2.0, 3.0]), from_list([2], [4.0, 5.0])))
 
 ### `div`
 
-```prism,sig,h-9d8c076e260ff8813f3282bd44d3ab0acde34d7911d2b67c2ed6cdef2999d0b8
+```prism,sig,h-4f70d7cb275910da4c54697b38fad5ed6bc86d3fbc9f3244998df525e15833b2
 div : (Data.Tensor.Tensor, Data.Tensor.Tensor) -> Data.Tensor.Tensor ! {Fail}
 ```
 
@@ -307,7 +307,7 @@ Elementwise quotient.
 
 ### `scale`
 
-```prism,sig,h-8247a13b33eb4592383ee38550fcf2acba5618463634a922e129cb1962a71952
+```prism,sig,h-2c1cf11cdef067e3d2ea6454d038a64cd9d7cbda49e0a1762aefe0f29183de3a
 scale : (Float, Data.Tensor.Tensor) -> Data.Tensor.Tensor ! {Fail}
 ```
 
@@ -323,7 +323,7 @@ sum_all(scale(2.0, from_list([2], [1.0, 2.0])))
 
 ### `sum_all`
 
-```prism,sig,h-e2f9f10fa126a9ab067774f449991c994221c3e3effe2f03b4f8fe8e98b5eb99
+```prism,sig,h-90f3f8a0ad4ddd54261bf2b0ecbeb27e2507e91dc65ce2a0f174694c3766baca
 sum_all : (Data.Tensor.Tensor) -> Float ! {Fail}
 ```
 
@@ -337,9 +337,26 @@ sum_all(from_list([2, 2], [1.0, 2.0, 3.0, 4.0]))
 10
 ```
 
+### `prefix_sum`
+
+```prism,sig,h-2791d508b1fedfced3c1fae068a2f1279391a7f6e66a4d3d6aa668fa64dbdf44
+prefix_sum : (Data.Tensor.Tensor) -> Data.Tensor.Tensor ! {Fail}
+```
+
+Inclusive prefix sums in row-major order, starting at zero. The result has the same shape. Each addition rounds before the next.
+
+```prism,mod=Data.Tensor
+let p = prefix_sum(from_list([2, 2], [1.0, 2.0, 3.0, 4.0]))
+(p[1, 0], p[1, 1])
+```
+
+```output
+(6, 10)
+```
+
 ### `prod_all`
 
-```prism,sig,h-fdb85cc09cb068ffe3c1af024d235ecbe0bb4d06b1729e6035ba1ec99f9caee6
+```prism,sig,h-dd229cd1deacf9cf0a1529b0adcab9a0f8b2f48cd53dc3e0112b78eabf586c86
 prod_all : (Data.Tensor.Tensor) -> Float ! {Fail}
 ```
 
@@ -355,7 +372,7 @@ prod_all(from_list([2], [3.0, 4.0]))
 
 ### `mean`
 
-```prism,sig,h-c707c278401462fb1acfb1a179f1bc5e0d132b4b696154e5b8b993c65895d107
+```prism,sig,h-190374d0c8e43613e7deb442f702db0b2191f37ca972deeeefd65e651be6840c
 mean : (Data.Tensor.Tensor) -> Float ! {Fail}
 ```
 
@@ -371,7 +388,7 @@ mean(from_list([2, 2], [1.0, 2.0, 3.0, 4.0]))
 
 ### `sum_axis`
 
-```prism,sig,h-acd5f3467ecf9be48482a09bd18031b4bddc7a53f241e4863d7b3f98b689cf6f
+```prism,sig,h-7b2a6332aeb9d7b21fffdc3e0dbca63df9b09a4626bde4c48fb92f88cdf29ff9
 sum_axis : (Data.Tensor.Tensor, String) -> Data.Tensor.Tensor ! {Fail}
 ```
 
@@ -388,7 +405,7 @@ let s = sum_axis(from_list([2, 2], [1.0, 2.0, 3.0, 4.0]), "0")
 
 ### `mean_axis`
 
-```prism,sig,h-0360881d1ed09e1036268be94c3b2c3fb861b906b9c9f0e39850db96a22bf975
+```prism,sig,h-02dee6bb70c3b7976e642a4f133290e592b79f9ec4ad6fa2eceb84670dc7822a
 mean_axis : (Data.Tensor.Tensor, String) -> Data.Tensor.Tensor ! {Fail}
 ```
 
@@ -405,7 +422,7 @@ let m = mean_axis(from_list([2, 2], [1.0, 2.0, 3.0, 4.0]), "1")
 
 ### `matmul`
 
-```prism,sig,h-8bbe76b19c3159b45917ce1f488db6aaa4ae4c9182fe39968212ffffcf437d62
+```prism,sig,h-b019bfb58d58b6db6c21ea7f641abf770095c4599b73ac62d251eceb66db43ed
 matmul : (Data.Tensor.Tensor, Data.Tensor.Tensor) -> Data.Tensor.Tensor ! {Fail}
 ```
 

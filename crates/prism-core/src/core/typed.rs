@@ -26,6 +26,7 @@ mod inline;
 pub mod interchange;
 mod newtypes;
 mod ownership;
+mod range_guards;
 mod rc;
 mod reuse;
 mod simplify;
@@ -47,6 +48,7 @@ pub use exact_size::{exact_size, ExactSizeStats};
 pub use fuse::fuse;
 pub use inline::inline;
 pub use newtypes::erase_newtypes;
+pub use range_guards::select_guards;
 pub use simplify::simplify;
 // Exposed for typed-lowering compatibility tests. The production route accepts
 // only strategies whose erased result is exact at the compatibility boundary.

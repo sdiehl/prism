@@ -22,6 +22,7 @@
 /// | codegen lambdas | `prismlam_` | `l` |
 /// | codegen apply dispatchers | `prismap_` | `a` |
 /// | codegen TRMC helpers ([`trmc_symbol`]) | `prismtrmc_` | `t` |
+/// | unique buffer loops | `prismunique_` | `u` |
 /// | aggregate workers | `prismwide_` | `w` |
 /// | C runtime (`runtime/*.c`) | `prism_` | `_` |
 ///
@@ -41,6 +42,7 @@ pub(crate) const SYM_NAMESPACE: &str = "prism";
 pub(crate) const SYM_FN: &str = "prismfn_";
 pub(crate) const SYM_LAM: &str = "prismlam_";
 pub(crate) const SYM_APPLY: &str = "prismap_";
+const SYM_UNIQUE: &str = "prismunique_";
 const SYM_WIDE: &str = "prismwide_";
 pub(crate) const SYM_TRMC: &str = "prismtrmc_";
 pub(crate) const SYM_RUNTIME: &str = "prism_";
@@ -85,6 +87,8 @@ const _: () = {
         discriminant(SYM_RUNTIME),
     );
     let w = discriminant(SYM_WIDE);
+    let u = discriminant(SYM_UNIQUE);
+    assert!(u != f && u != l && u != a && u != t && u != r && u != w);
     assert!(w != f && w != l && w != a && w != t && w != r);
     assert!(
         f != l
@@ -230,6 +234,10 @@ pub fn lam_symbol(tag: usize) -> String {
 #[must_use]
 pub fn apply_symbol(n: usize) -> String {
     format!("{SYM_APPLY}{n}")
+}
+
+pub(super) fn unique_loop(name: &str) -> String {
+    format!("{SYM_UNIQUE}{}", encode_core_name(name))
 }
 
 /// Native symbol for the codegen-generated TRMC helper of the Core function

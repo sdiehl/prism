@@ -1,0 +1,3 @@
+fn main() =
+  let b = tbuf_new(4, 1.0)
+  println(tbuf_len(tbuf_matmul(b, b, __GEOMETRY__)))

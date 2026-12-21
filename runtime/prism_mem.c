@@ -4,20 +4,6 @@
 #include "prism_mem.h"
 #include "prism_arena.h"
 
-#if defined(__has_feature)
-#if __has_feature(address_sanitizer)
-#define PRISM_CELL_ASAN
-#endif
-#endif
-#if defined(PRISM_CELL_ASAN) || defined(__SANITIZE_ADDRESS__)
-#include <sanitizer/asan_interface.h>
-#define PRISM_POISON(p, size) ASAN_POISON_MEMORY_REGION(p, size)
-#define PRISM_UNPOISON(p, size) ASAN_UNPOISON_MEMORY_REGION(p, size)
-#else
-#define PRISM_POISON(p, size) ((void)0)
-#define PRISM_UNPOISON(p, size) ((void)0)
-#endif
-
 /* Live-cell balance, the box-1 acceptance oracle: every prism_alloc bumps it,
  * every freed cell drops it. With PRISM_CHECK_LEAKS set, a destructor prints the
  * final balance to stderr at exit; a clean run reports zero. stderr keeps stdout
@@ -152,9 +138,8 @@ long prism_ctor(long tag, long n, const long *fields) {
  * emits `prism_arena_enter` before the handler and `prism_arena_exit` around
  * its result; the handler's `alloc` clause discharges into `prism_bump`, which
  * carves cells from the innermost open region. Activations bracket strictly
- * (the body of `with_arena` has the closed row `{Alloc}`, so no foreign effect
- * can unwind past the return clause, and `alloc` is graded `once`), so a plain
- * stack of regions is sound; the depth token makes any compiler bug that
+ * because aborting handlers release through finally and resumable foreign
+ * operations use ordinary storage. The depth token makes any compiler bug that
  * unbalances the bracket a trap instead of a corruption.
  *
  * Arena cells carry PRISM_ARENA_OWNED in their rc word: dup/drop and the
@@ -174,6 +159,9 @@ typedef struct PrismRegion {
 } PrismRegion;
 
 static PrismRegion *prism_region_top = NULL;
+static long prism_regions_entered = 0;
+static long prism_regions_exited = 0;
+static long prism_scratch_cells = 0;
 
 /* Arena bump. The arena-lowering pass rewrites a constructor built under a
  * `with_arena` scope into `alloc(n)` + `init_at`, and the handler discharges
@@ -199,6 +187,18 @@ long prism_bump(long n_words) {
     return (long)p;
 }
 
+long *prism_scratch_words(long n_words) {
+    if (!prism_region_top) return NULL;
+    prism_scratch_cells++;
+    size_t bytes = prism_ckd_words_bytes(prism_ckd_ladd(PRISM_HDR_WORDS, n_words));
+    long *p = prism_arena_alloc(prism_region_top->arena, bytes);
+    if (!p) abort();
+    p[PRISM_RC_W] = 1;
+    p[PRISM_TAG_W] = PRISM_SCRATCH_TBUF_TAG;
+    p[PRISM_ARITY_W] = n_words;
+    return p;
+}
+
 long prism_arena_enter(void) {
     PrismRegion *r = malloc(sizeof *r);
     if (!r) abort();
@@ -208,6 +208,7 @@ long prism_arena_enter(void) {
     r->next = prism_region_top;
     r->depth = prism_region_top ? prism_region_top->depth + 1 : 1;
     prism_region_top = r;
+    prism_regions_entered++;
     return r->depth;
 }
 
@@ -230,6 +231,7 @@ static int prism_cell_has_children(const long *p) {
  * size, which is what goes exponential when sharing is not preserved. stderr
  * keeps stdout (the parity-checked channel) untouched, so counted runs stay
  * byte-identical. */
+static long prism_walks_skipped = 0;
 static long prism_promote_copied = 0;
 static long prism_promote_shared = 0;
 static long prism_promote_nodes = 0;
@@ -237,6 +239,10 @@ static long prism_promote_edges = 0;
 
 __attribute__((destructor)) static void prism_promote_report(void) {
     if (getenv("PRISM_PROMOTE_STATS")) {
+        fprintf(stderr, "prism: %ld regions entered\n", prism_regions_entered);
+        fprintf(stderr, "prism: %ld regions exited\n", prism_regions_exited);
+        fprintf(stderr, "prism: %ld scratch buffers\n", prism_scratch_cells);
+        fprintf(stderr, "prism: %ld promotion walks skipped\n", prism_walks_skipped);
         fprintf(stderr, "prism: %ld cells promoted\n", prism_promote_copied);
         fprintf(stderr, "prism: %ld promotion copies shared\n", prism_promote_shared);
         fprintf(stderr, "prism: %ld promotion nodes visited\n", prism_promote_nodes);
@@ -391,14 +397,15 @@ static long prism_promote(long v) {
     return out;
 }
 
-long prism_arena_exit(long token, long v) {
+static long arena_finish(long token, long v, int clean) {
     PrismRegion *r = prism_region_top;
     if (!r || r->depth != token) {
         fprintf(stderr, "fatal: unbalanced arena exit (token %ld, depth %ld)\n", token,
                 r ? r->depth : 0);
         abort();
     }
-    long out = prism_promote(v);
+    long out = clean ? v : prism_promote(v);
+    if (clean) prism_walks_skipped++;
     /* Release the refcounted children the region's cells own. Arena-owned
      * children die with the region itself; the promotion above already took
      * fresh references for everything the escaping value keeps. */
@@ -416,11 +423,20 @@ long prism_arena_exit(long token, long v) {
      * the borrowed-argument convention, mirrored in codegen): when `v` is an
      * arena cell, even the no-op release reads its header for the arena bit, so
      * it must happen here, before the region backing that header is freed. */
-    prism_rc_dec(v);
+    if (!clean) prism_rc_dec(v);
     prism_region_top = r->next;
+    prism_regions_exited++;
     prism_arena_destroy(r->arena);
     free(r);
     return out;
+}
+
+long prism_arena_exit(long token, long v) {
+    return arena_finish(token, v, 0);
+}
+
+long prism_arena_exit_clean(long token, long v) {
+    return arena_finish(token, v, 1);
 }
 
 /* A box is an arity-0 cell whose single payload word holds one opaque i64: the
@@ -541,6 +557,10 @@ void prism_rc_inc(long v) {
 static __attribute__((noinline)) void prism_release_cells(long *p) {
     while (p) {
         long *next = (long *)p[PRISM_RC_W];
+        if (p[PRISM_TAG_W] == PRISM_SCRATCH_TBUF_TAG) {
+            p = next;
+            continue;
+        }
         if (prism_cell_has_children(p)) {
             long n = p[PRISM_ARITY_W];
             for (long i = 0; i < n; i++) {

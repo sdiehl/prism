@@ -1,0 +1,12 @@
+fn first() : Int ! {IO} =
+  println("first")
+  0
+
+fn second() : Int ! {IO} =
+  println("second")
+  0
+
+fn main() : Unit ! {Fail, IO} =
+  var a := array_of_list([array_of_list([10, 20])])
+  a[first()][second()] += 3
+  println(show(a[0][0] ?? 0))

@@ -33,11 +33,11 @@ The allocation effect. `alloc(n)` requests a raw `n`-word cell; a handler decide
 
 ### `with_arena`
 
-```prism,sig,h-29bee24e550af0db2a2b60e2897eaf734194cb32783b46ff1cf4561405fe6ec4
-with_arena : forall a. (() -> a ! {Arena.Alloc}) -> a
+```prism,sig,h-11f13abec071ff46dff0f982f8461d6e93b60e7efc8564c3f56a6a4dde732244
+with_arena : forall e0 a. (() -> a ! {Arena.Alloc, e0}) -> a ! {e0}
 ```
 
-Run `body`, servicing each eligible allocation out of this activation's region and reclaiming the whole region when the handler returns. Anything the result keeps is promoted to ordinary reference-counted cells at the boundary. A `body` that allocates nothing runs unchanged, and code that never calls `with_arena` allocates exactly as before.
+Run `body`, servicing each eligible allocation out of this activation's region and reclaiming the whole region when the handler returns. Anything the result keeps is promoted to ordinary reference-counted cells at the boundary. A `body` that allocates nothing runs unchanged, and code that never calls `with_arena` allocates exactly as before. Other effects pass through. A thrown error releases scratch storage through `finally`. Scopes that can suspend use ordinary storage so a continuation can safely outlive the call.
 
 ```prism,mod=Arena
 with_arena(\() -> [1, 2, 3])

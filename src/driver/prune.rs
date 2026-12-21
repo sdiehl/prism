@@ -135,7 +135,7 @@ impl<'a> Liveness<'a> {
         self.checked
             .facts
             .node_type(recv.id)
-            .and_then(Indexable::classify)
+            .and_then(|ty| Indexable::classify(ty, &self.checked.defs.data))
     }
 
     fn reach_dict(&mut self, dict: &Dict) {

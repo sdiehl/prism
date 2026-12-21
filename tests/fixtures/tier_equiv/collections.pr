@@ -1,0 +1,98 @@
+import Data.BitSet (..)
+import Data.Deque (..)
+import Data.PagedArray (..)
+import Data.PriorityQueue (..)
+import Data.SmallMap (..)
+import Test (expect_equal)
+
+effect Choose
+  choose() : Int
+
+fn build(n, xs) =
+  if n == 1060 then
+    xs
+  else
+    build(n + 1, paged_push(xs, n))
+
+fn drain(q : Deque(Int), front : Bool) : List(Int) =
+  let step =
+    if front then
+      deque_pop_front(q)
+    else
+      deque_pop_back(q)
+  match step of
+    None => []
+    Some((x, rest)) => x :: drain(rest, front)
+
+fn sorted_keys(q : PriorityQueue(Int, String)) : List(Int) =
+  match pq_pop(q) of
+    None => []
+    Some((k, _, rest)) => k :: sorted_keys(rest)
+
+fn branch(xs, bits, q, m, heap) =
+  let i = choose()
+  let changed = paged_set(xs, 32, i)
+  let updated = small_insert("x", i, m)
+  let pushed = deque_push_front(q, i)
+  let Some((priority, _)) = pq_peek(pq_push(heap, i, "branch")) else fail()
+  let Some(value) = paged_get(changed, 32) else fail()
+  let Some(entry) = small_lookup("x", updated) else fail()
+  let Some((first, _)) = deque_pop_front(pushed) else fail()
+  append(
+      [value, entry, first, priority],
+      bitset_to_list(bitset_insert(i, bits)),
+    )
+
+fn main() =
+  let xs = build(0, paged_empty())
+  expect_equal(1060, paged_length(xs))
+  expect_equal(None, paged_get(xs, -1))
+  expect_equal(None, paged_get(paged_set(xs, 1060, 9), 1060))
+  let indices = [0, 31, 32, 1023, 1024, 1059]
+  expect_equal(
+      map(\(i) -> Some(i), indices),
+      map(\(i) -> paged_get(xs, i), indices),
+    )
+  let next = paged_push(paged_set(xs, 1024, 7), 9)
+  expect_equal(Some(7), paged_get(next, 1024))
+  expect_equal(Some(9), paged_get(next, 1060))
+  expect_equal(Some(1024), paged_get(xs, 1024))
+  let bits = bitset_insert(64, bitset_insert(63, bitset_empty(65)))
+  let more = bitset_insert(127, bitset_insert(64, bitset_empty(128)))
+  expect_equal([63, 64, 127], bitset_to_list(bitset_union(bits, more)))
+  expect_equal([63, 64, 127], bitset_to_list(bitset_union(more, bits)))
+  expect_equal([64], bitset_to_list(bitset_intersection(bits, more)))
+  expect_equal([64], bitset_to_list(bitset_intersection(more, bits)))
+  expect_equal([63], bitset_to_list(bitset_delete(64, bitset_insert(65, bits))))
+  expect_equal(false, bitset_member(-1, bits))
+  expect_equal([], bitset_to_list(bitset_empty(0)))
+  let ids = range(0, 75)
+  let q = foldl(deque_push_back, deque_empty(), ids)
+  expect_equal(75, deque_length(q))
+  expect_equal(ids, drain(q, true))
+  expect_equal(ids, drain(foldl(deque_push_front, deque_empty(), ids), false))
+  let both = foldl(deque_push_front, q, ids)
+  expect_equal(append(reverse(ids), ids), drain(both, false))
+  let m = small_insert("x", 7, small_insert("y", 8, small_empty()))
+  expect_equal([("y", 8)], small_to_list(small_delete("x", m)))
+  expect_equal([("y", 9), ("x", 7)], small_to_list(small_insert("y", 9, m)))
+  expect_equal(None, small_lookup("absent", m))
+  expect_equal(small_to_list(m), small_to_list(small_delete("absent", m)))
+  let shuffled = map(\(i) -> i * 17 % 75, ids)
+  let priorities =
+    foldl(\(h, i) -> pq_push(h, i, "payload"), pq_empty(), shuffled)
+  expect_equal(ids, sorted_keys(priorities))
+  let heap = pq_push(pq_empty(), 12, "first")
+  let other = pq_push(pq_push(pq_empty(), 12, "second"), 1, "low")
+  expect_equal([1, 12, 12], sorted_keys(pq_merge(heap, other)))
+  let branches =
+    handle branch(xs, bits, q, m, heap) with
+      choose() resume k => append(k(1), k(2))
+      return result => [result]
+  expect_equal([[1, 1, 1, 1, 1, 63, 64], [2, 2, 2, 2, 2, 63, 64]], branches)
+  expect_equal(Some(32), paged_get(xs, 32))
+  expect_equal([63, 64], bitset_to_list(bits))
+  expect_equal(ids, deque_to_list(q))
+  expect_equal(Some(7), small_lookup("x", m))
+  expect_equal(Some((12, "first")), pq_peek(heap))
+  print("ok")

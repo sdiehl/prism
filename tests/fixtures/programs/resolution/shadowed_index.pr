@@ -1,0 +1,3 @@
+type HashMap(a) = Box(a)
+
+fn wrong(xs : HashMap(Int)) = xs["key"]

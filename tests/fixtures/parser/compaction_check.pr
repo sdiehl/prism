@@ -42,6 +42,54 @@ fn lex_diagnostic(e : LexError) : Diagnostic =
     related = []
   }
 
+-- The frozen corpus uses v1. decode_surface upgrades to v2, which adds
+-- member spans to constructors, operations and class signatures. Instance
+-- methods are full declarations and already had spans in v1.
+fn keep_member_field(field : (String, Json)) =
+  let (key, _) = field
+  not(key == "span")
+
+fn v1_member(member : Json) : Json =
+  match member of
+    JObj(fields) => JObj(filter(keep_member_field, fields))
+    _ => member
+
+fn v1_field(is_class, field : (String, Json)) =
+  let (key, value) = field
+  match value of
+    JArr(xs) =>
+      if (key == "ctors" || key == "ops" || is_class && key == "methods") then
+        (key, JArr(map(v1_member, xs)))
+      else
+        field
+    _ => field
+
+fn class_tag(field : (String, Json)) =
+  match field of
+    (k, JStr(tag)) => k == "kind" && tag == "class"
+    _ => false
+
+fn v1_item(item : Json) : Json =
+  match item of
+    JObj(fields) =>
+      let is_class = length(filter(class_tag, fields)) > 0
+      JObj(map(\(field) -> v1_field(is_class, field), fields))
+    _ => item
+
+fn v1_envelope(field : (String, Json)) =
+  match field of
+    (k, JArr(items)) =>
+      if k == "items" then
+        (k, JArr(map(v1_item, items)))
+      else
+        field
+    _ => field
+
+fn encode_frozen(doc : SurfaceDoc) =
+  match decode(encode_surface(doc)) of
+    Ok(JObj(fields)) => canonical_json(JObj(map(v1_envelope, fields)))
+    _ => "HARNESS_ERROR invalid encoded surface"
+
 fn replay_surface(text : String) =
   match decode_surface(text) of
     Err(e) => println("HARNESS_ERROR decode surface: {codec_error_message(e)}")
@@ -53,9 +101,9 @@ fn replay_surface(text : String) =
           println("HARNESS_ERROR handwritten parse refusal: {d.code}")
         Ok(items) =>
           println(
-              encode_surface(
+              encode_frozen(
                   SurfaceDoc {
-                    schema = doc.schema,
+                    schema = surface_schema_v1(),
                     compiler = doc.compiler,
                     source = doc.source,
                     items = items
@@ -158,6 +206,7 @@ fn entry_ty(ty : Ty) : Json =
           ("kind", JStr("unboxed-record")),
           ("fields", JArr(map(entry_cfield, fields))),
         ])
+    TyShape(row) => JObj([("kind", JStr("shape")), ("row", entry_row(row))])
     TyRowLit(row) => JObj([("kind", JStr("row")), ("row", entry_row(row))])
     TyNat(value) => JObj([("kind", JStr("nat")), ("value", JInt(value))])
     TyUsage(body, facts) =>

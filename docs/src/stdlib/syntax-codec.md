@@ -120,7 +120,7 @@ The schema tag before constructors, effect operations, and class methods carried
 
 ### `encode_surface`
 
-```prism,sig,h-b29be35a14c799731affed7b161b5b64fe22a2bff9be42a78e83621b2c1e0f80
+```prism,sig,h-952481eac66bf2a531f5d154a6458af49480528e090a48ead4489cbcd53ea9be
 encode_surface : (Syntax.Codec.SurfaceDoc) -> String
 ```
 
@@ -128,7 +128,7 @@ Encode a surface document back to the exact artifact bytes the compiler emits: `
 
 ### `decode_surface`
 
-```prism,sig,h-369057476f6f403d03549255505e66a5c8e27b9b9c33d490749c4c64d5a8690e
+```prism,sig,h-ee446d20b5166ed9981311307abc7abbf8a2d561913284b0582fe6b2fdb33907
 decode_surface : (String) -> Result(Syntax.Codec.SurfaceDoc, Syntax.Codec.CodecError)
 ```
 
@@ -160,15 +160,15 @@ Run a decoding computation, turning a `fail_decode` into `Err` and a completed d
 
 ### `decode_resolved`
 
-```prism,sig,h-0f72bb6f3c2ed63e2b2cc118420ca830338ba7c9faf769b7f86918c2f40e0a9d
+```prism,sig,h-c31f3adc4c17d0e3f6ebe6dfd2f0881dd5b37d905065a982a3603994cba3f708
 decode_resolved : (String) -> Result(Syntax.Resolved.ResolvedDoc, Syntax.Codec.CodecError)
 ```
 
-Decode a `prism-resolved-syntax-v1` document. Total: every malformed input lands on a `CodecError` naming the JSON path that refused. The node tree decodes recursively; a child list is bounded by the input's own nesting.
+Decode resolved syntax. Upgrade v1 with an empty binding table. Total: every malformed input lands on a `CodecError` naming the JSON path that refused. The node tree decodes recursively; a child list is bounded by the input's own nesting.
 
 ### `encode_resolved`
 
-```prism,sig,h-337d47414e7e0534c0a874c6dcf45111d562c1a7fdc18299e94e8222031e606c
+```prism,sig,h-1b49104e9be23ffb742a05bdecb9b87d67106344d73fe3148dd05a8d9b21dba8
 encode_resolved : (Syntax.Resolved.ResolvedDoc) -> String
 ```
 

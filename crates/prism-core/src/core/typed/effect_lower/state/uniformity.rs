@@ -7,6 +7,7 @@ use prism_syntax::names::{is_var_op, ENTRY_POINT};
 
 use crate::core::effect_shape::preserving_read;
 
+use super::super::plan::Behaviors;
 use super::super::walk::each_subcomp;
 use super::super::{latent, peel, walk};
 use super::judgment::{judge_arms, judge_handle, ClauseClass, HandleClass};
@@ -220,7 +221,7 @@ fn promoted_handles(
     fns: &[TypedCoreFn],
     producers: &[BTreeSet<Sym>],
     handles: &[&TypedComp],
-    owners: &[&TypedCoreFn],
+    required: &BTreeSet<Sym>,
     arms: &[Vec<(Sym, ClauseClass)>],
     ops: &BTreeSet<Sym>,
     analysis: &StateAnalysis<'_>,
@@ -228,6 +229,7 @@ fn promoted_handles(
     let StateAnalysis {
         latent, flow, env, ..
     } = analysis;
+    let owners = &handle_owners(fns);
     let stateful: BTreeSet<Sym> = arms
         .iter()
         .flatten()
@@ -335,22 +337,7 @@ fn promoted_handles(
                 reified.extend(reached.intersection(ops).copied());
             }
         }
-        // An effectful catcher must run before any cleanup owed by its
-        // discarded continuation. Only cells can carry that debt to the catcher.
-        if fns.iter().any(|f| walk::contains_cleanup(f.body())) {
-            for (h, classes) in handles.iter().zip(arms) {
-                let TypedCompKind::Handle { ops, .. } = h.kind() else {
-                    continue;
-                };
-                for (arm, (_, class)) in ops.arms().iter().zip(classes) {
-                    if *class == ClauseClass::Abort
-                        && !matches!(arm.body().sig().effects(), EffRow::Empty)
-                    {
-                        reified.insert(arm.name());
-                    }
-                }
-            }
-        }
+        reified.extend(required);
         reified.extend(crowded_aborts(owners, arms, &reach, &stateful, latent));
         reified.extend(pinned_consumers(arms, &stateful, env));
         reified.extend(arrow_payloads(ops, env));
@@ -931,11 +918,20 @@ pub(super) fn producer_ops(name: Sym, ops: &BTreeSet<Sym>, latent: &Latent) -> B
 /// Choose which operations share a fold and which use continuation cells.
 /// A cells-only attempt uses the same handler analysis and operation IDs.
 #[must_use]
-#[allow(clippy::too_many_lines)] // One arm per clause class; the exhaustive match is the point.
 pub fn fold_uniform(
     fns: &[TypedCoreFn],
     analysis: &StateAnalysis<'_>,
     cells_only: bool,
+) -> Option<FoldPlan> {
+    fold_with_behavior(fns, analysis, cells_only, &Behaviors::default().after(fns))
+}
+
+#[allow(clippy::too_many_lines)]
+pub(in crate::core::typed::effect_lower) fn fold_with_behavior(
+    fns: &[TypedCoreFn],
+    analysis: &StateAnalysis<'_>,
+    cells_only: bool,
+    behavior: &Behaviors,
 ) -> Option<FoldPlan> {
     let StateAnalysis {
         ids,
@@ -977,6 +973,21 @@ pub fn fold_uniform(
             Ok(arms) => arms,
             Err(why) => return analysis.decline(why),
         };
+    // A discarded continuation owes its cleanup until the catching
+    // clause finishes. Only a reified operation can carry that obligation.
+    let mut required = BTreeSet::new();
+    if behavior.has_cleanup() {
+        for (h, classes) in handles.iter().zip(&arms) {
+            let TypedCompKind::Handle { ops, .. } = h.kind() else {
+                continue;
+            };
+            for (arm, (_, class)) in ops.arms().iter().zip(classes) {
+                if *class == ClauseClass::Abort && behavior.observes_cleanup(arm.body()) {
+                    required.insert(arm.name());
+                }
+            }
+        }
+    }
     // The operations some handler reifies, and the handles promoted into the
     // reified rewrite because they run under one.
     let producers: Vec<_> = fns
@@ -991,15 +1002,7 @@ pub fn fold_uniform(
         consumed.extend(&ops);
         (vec![true; handles.len()], ops.clone())
     } else {
-        promoted_handles(
-            fns,
-            &producers,
-            &handles,
-            &handle_owners(fns),
-            &arms,
-            &ops,
-            analysis,
-        )
+        promoted_handles(fns, &producers, &handles, &required, &arms, &ops, analysis)
     };
     for ((h, arms), promoted) in handles.iter().zip(&arms).zip(&promoted) {
         if *promoted {
@@ -1137,20 +1140,8 @@ pub fn fold_uniform(
         .filter(|(_, class)| **class == ClauseClass::Abort)
         .map(|(op, _)| *op)
         .collect();
-    // An abandoned cleanup runs as the abort's step propagates outward, which
-    // is before the catching clause body runs where the spec orders it after.
-    // The two orders agree only when no catching clause does anything.
-    if fns.iter().any(|f| walk::contains_cleanup(f.body()))
-        && handles.iter().any(|h| {
-            let TypedCompKind::Handle { ops: arms, .. } = h.kind() else {
-                return false;
-            };
-            arms.arms().iter().any(|arm| {
-                aborts.contains(&arm.name()) && !matches!(arm.body().sig().effects(), EffRow::Empty)
-            })
-        })
-    {
-        return analysis.decline("a cleanup beside an abort clause that performs effects");
+    if !required.is_subset(&reified) || !required.is_disjoint(&aborts) {
+        return analysis.decline("an observable abort must run before pending cleanup");
     }
     // An operation whose clause leaves through a further-out abort aborts
     // wherever it is performed, because the handler answers it by not

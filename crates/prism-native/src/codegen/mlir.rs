@@ -185,6 +185,12 @@ impl Isa for MlirText {
         ));
     }
 
+    fn gep_word(&self, b: &mut Buf, dst: &str, p: &str, index: &str) {
+        b.line(&format!(
+            "{dst} = llvm.getelementptr inbounds {p}[{index}] : (!llvm.ptr, i64) -> !llvm.ptr, i64"
+        ));
+    }
+
     fn load(&self, b: &mut Buf, dst: &str, p: &str) {
         b.line(&format!("{dst} = llvm.load {p} : !llvm.ptr -> i64"));
     }

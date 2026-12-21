@@ -26,15 +26,16 @@ An integer literal's optional width suffix: `i64`, `u64`, or none.
 
 ### `Kind`
 
-```prism,def,h-624e4244d81900ca6196dc2da027bd133e8a2286ab3031e2174c40157a15fed5
+```prism,def,h-aa3588b592bfb90179e0c333ccb41fd25300e87569dacc59a4969b733414b70f
 type Kind
   = KType
+  | KShape
   | KRow
   | KNat
   | KFun(Kind, Kind)
 ```
 
-A kind: the classifier of a type parameter. Ground kinds classify types, rows, and type-level naturals; `KFun` is the kind of a type constructor.
+A kind: the classifier of a type parameter. Ground kinds classify types, effect rows, shapes and type-level naturals; `KFun` is the kind of a type constructor.
 
 ### `EffLabel`
 
@@ -54,7 +55,7 @@ An effect row: the labels present plus an optional row-variable tail. The empty 
 
 ### `Ty`
 
-```prism,def,h-1a41a9c75ef6c411cde58fae9db0cae1aac6653767899ce6e707bd29997335a0
+```prism,def,h-907c240555f6b1d30e24900856a86b2473b7df02de91d45fbef406fc80fbcfec
 type Ty
   = TyInt
   | TyI64
@@ -73,6 +74,7 @@ type Ty
   | TyTuple(List(Ty))
   | TyUnboxedTuple(List(Ty))
   | TyUnboxedRecord(List(CField))
+  | TyShape(Row)
   | TyRowLit(Row)
   | TyNat(Int)
   | TyUsage(Ty, List(String))

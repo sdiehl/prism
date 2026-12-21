@@ -43,7 +43,7 @@ use crate::syntax::ast::{
     Span, StableDecl, Suffix, Sugar, SugarArm, Surface, SynonymDecl, Total, Ty, S,
 };
 
-use super::dump::COMPILER_VERSION;
+use super::dump::{JsonLayout, COMPILER_VERSION};
 
 // The versioned schema tags heading the two syntax seams. Self-describing and
 // versioned like the front-end seams; bump on any incompatible shape change.
@@ -77,13 +77,12 @@ struct SurfaceSyntax {
 const ITEM_DEPTH: usize = 2;
 const INDENT: &str = "  ";
 
-// Pretty JSON text for one subtree of an envelope, laid out the way the
-// envelope's own serializer lays out everything around it: one member per
-// line, two-space indent, an empty container closed in place. Writing it by
-// hand keeps the nesting of the subtree off the native stack.
-pub(super) struct Layout {
+// Raw subtrees bypass the envelope serializer. Match its whitespace policy
+// while keeping tree traversal off the native stack.
+pub(super) struct SubtreeWriter {
     text: String,
     depth: usize,
+    layout: JsonLayout,
 }
 
 enum Members<'a> {
@@ -91,12 +90,13 @@ enum Members<'a> {
     Object(map::Iter<'a>),
 }
 
-impl Layout {
+impl SubtreeWriter {
     // `depth` is the nesting of the position the text is spliced into.
-    pub(super) const fn at(depth: usize) -> Self {
+    pub(super) const fn at(depth: usize, layout: JsonLayout) -> Self {
         Self {
             text: String::new(),
             depth,
+            layout,
         }
     }
 
@@ -122,7 +122,10 @@ impl Layout {
     pub(super) fn key(&mut self, first: bool, key: &str) {
         self.member(first);
         self.scalar(key);
-        self.text.push_str(": ");
+        self.text.push_str(match self.layout {
+            JsonLayout::Pretty => ": ",
+            JsonLayout::Compact => ":",
+        });
     }
 
     // A value with no nesting of its own: a scalar or an empty container.
@@ -132,6 +135,9 @@ impl Layout {
     }
 
     fn line(&mut self) {
+        if matches!(self.layout, JsonLayout::Compact) {
+            return;
+        }
         self.text.push('\n');
         for _ in 0..self.depth {
             self.text.push_str(INDENT);
@@ -188,8 +194,8 @@ impl Layout {
 
 // Render one item at its place in the envelope, then take the tree apart
 // without recursing through its nesting.
-fn item_text(item: Value) -> Box<RawValue> {
-    let mut text = Layout::at(ITEM_DEPTH);
+fn item_text(item: Value, layout: JsonLayout) -> Box<RawValue> {
+    let mut text = SubtreeWriter::at(ITEM_DEPTH, layout);
     text.value(&item);
     let mut pending = vec![item];
     while let Some(value) = pending.pop() {
@@ -254,7 +260,7 @@ pub(super) fn syntax_tokens(src: &str) -> Result<String, Error> {
 /// # Errors
 /// Fails on lex or parse errors: a malformed input refuses the whole export
 /// rather than yielding a partial artifact.
-pub(super) fn surface_syntax(src: &str) -> Result<String, Error> {
+pub(super) fn surface_syntax(src: &str, layout: JsonLayout) -> Result<String, Error> {
     let base = SourceMap::new(src).prelude_len();
     let src = &src[base..];
     let program = parse(src).map_err(|e| rebase_parse(e, base))?.program;
@@ -262,9 +268,12 @@ pub(super) fn surface_syntax(src: &str) -> Result<String, Error> {
         schema: SURFACE_SYNTAX_SCHEMA,
         compiler: COMPILER_VERSION,
         source: source_info(src),
-        items: items(&program).into_iter().map(item_text).collect(),
+        items: items(&program)
+            .into_iter()
+            .map(|item| item_text(item, layout))
+            .collect(),
     };
-    Ok(serde_json::to_string_pretty(&doc).unwrap_or_default())
+    layout.encode(&doc)
 }
 
 // The seams lex/parse the user slice, so their error spans are user-relative;
@@ -833,6 +842,7 @@ fn kind_value(k: &Kind) -> Value {
 async fn kind_in(stk: &mut Stk, k: &Kind) -> Value {
     match k {
         Kind::Type => json!("type"),
+        Kind::Shape => json!("shape"),
         Kind::Row => json!("row"),
         Kind::Nat => json!("nat"),
         Kind::Fun(a, b) => record!(
@@ -930,6 +940,7 @@ async fn ty_node(stk: &mut Stk, t: &Ty) -> Value {
                 "ty": ty_in(stk, ty).await,
             ))),
         ),
+        Ty::Shape(row) => record!("kind": json!("shape"), "row": row_value(stk, row).await),
         Ty::RowLit(row) => record!("kind": json!("row"), "row": row_value(stk, row).await),
         Ty::Nat(n) => json!({"kind": "nat", "value": n}),
         Ty::Coeffect(body, row) => record!(

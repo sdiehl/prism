@@ -1,0 +1,110 @@
+-- | Packed sets of dense IDs in a fixed range. Each word stores 64 IDs.
+-- Membership takes constant time. Updates copy the backing array when
+-- shared. Use IntSet for sparse or negative keys.
+
+-- | A set with an exclusive upper bound.
+opaque type BitSet = Bits(Int, Array(U64))
+
+let width = 64
+
+-- | Empty set for IDs from zero up to but excluding limit.
+-- A negative limit creates a zero-capacity set.
+pub fn bitset_empty(limit : Int) : BitSet =
+  let n = max(0, limit)
+  Bits(n, array_new((n + width - 1) / width, 0u64))
+
+-- | Exclusive upper bound.
+pub fn bitset_limit(borrow bits : BitSet) : Int =
+  match bits of
+    Bits(n, _) => n
+
+fn bit_mask(i : Int) : U64 = u64_shl(1u64, to_u64(i % width))
+
+-- | Out-of-range IDs are absent.
+--
+-- ```prism
+-- bitset_member(64, bitset_insert(64, bitset_empty(65)))
+-- ```
+-- ```output
+-- true
+-- ```
+pub fn bitset_member(i : Int, borrow bits : BitSet) : Bool =
+  match bits of
+    Bits(n, words) =>
+      i >= 0
+        && i < n
+        && not(u64_and(array_get(words, i / width), bit_mask(i)) == 0u64)
+
+fn change(i : Int, bits : BitSet, add : Bool) : BitSet =
+  match bits of
+    Bits(n, words) =>
+      if i < 0 || i >= n then
+        bits
+      else
+        let index = i / width
+        let old = array_get(words, index)
+        let bit = bit_mask(i)
+        let next =
+          if add then
+            u64_or(old, bit)
+          else
+            u64_xor(old, u64_and(old, bit))
+        if old == next then
+          bits
+        else
+          Bits(n, array_set(words, index, next))
+
+-- | Add an ID. Out-of-range IDs leave the set unchanged.
+pub fn bitset_insert(i : Int, bits : BitSet) : BitSet = change(i, bits, true)
+
+-- | Remove an ID if present.
+pub fn bitset_delete(i : Int, bits : BitSet) : BitSet = change(i, bits, false)
+
+-- Only the overlapping words need work. The first operand supplies
+-- the output bound and can be reused when uniquely owned.
+fn combine(a : BitSet, b : BitSet, op : (U64, U64) -> U64) : BitSet =
+  match (a, b) of
+    (Bits(n, xs), Bits(_, ys)) =>
+      let limit = min(array_len(xs), array_len(ys))
+      var out := xs
+      var i := 0
+      while i < limit do
+        let word = op(array_get(out, i), array_get(ys, i))
+        out := array_set(out, i, word)
+        i := i + 1
+      Bits(n, out)
+
+-- | Union uses the larger bound.
+pub fn bitset_union(a : BitSet, b : BitSet) : BitSet =
+  if bitset_limit(a) >= bitset_limit(b) then
+    combine(a, b, u64_or)
+  else
+    combine(b, a, u64_or)
+
+-- | Intersection uses the smaller bound.
+pub fn bitset_intersection(a : BitSet, b : BitSet) : BitSet =
+  if bitset_limit(a) <= bitset_limit(b) then
+    combine(a, b, u64_and)
+  else
+    combine(b, a, u64_and)
+
+-- | Enumerate members in ascending order, skipping empty words.
+pub fn bitset_to_list(bits : BitSet) : List(Int) =
+  match bits of
+    Bits(_, words) =>
+      var i := array_len(words)
+      var ids := []
+      while i > 0 do
+        i := i - 1
+        let word = array_get(words, i)
+        if word == 0u64 then
+          ()
+        else
+          var offset := width
+          while offset > 0 do
+            offset := offset - 1
+            if u64_and(word, bit_mask(offset)) == 0u64 then
+              ()
+            else
+              ids := i * width + offset :: ids
+      ids

@@ -2668,16 +2668,18 @@ The policy is one deprecation window wide: a deprecated name keeps working with 
 A `logic fn` declares a proof-level function, and `requires`/`ensures` clauses attach a precondition and postcondition to an ordinary `fn`. These are logical propositions over `Bool` and `Int`, not runtime code: they are validated during compilation, erased before executable Core, and insert no runtime check.
 
 ```prism
-logic fn between(x : Int, lo : Int, hi : Int) : Bool =
+logic fn within_bounds(x : Int, lo : Int, hi : Int) : Bool =
   lo <= x && x <= hi
 
 fn clamp(x : Int, lo : Int, hi : Int) : Int
   requires lo <= hi
-  ensures |r| between(r, lo, hi)
+  ensures |r| within_bounds(r, lo, hi)
   = if x < lo then lo else if x > hi then hi else x
 ```
 
 A `requires` clause is a `Bool` expression over the parameters; each `ensures` clause binds a result name in `|r|` and is a `Bool` expression over the parameters and that result. A `logic fn` is a total first-order abbreviation, usable only in these logical positions, that elaborates into the same logical form the clauses do; it cannot perform an effect, allocate, or call a runtime function. `logic`, `requires`, and `ensures` are reserved words; the final `decreases` clause of a totality claim is contextual and stays an ordinary identifier elsewhere.
+
+A logical declaration cannot share a name with a runtime function. `prism verify` checks each direct call against the callee’s `requires` clauses under the caller’s assumptions and branch conditions. Unsupported uses, including passing a constrained function as a value, remain pending. A failed or pending call check blocks certificate issuance for the program.
 
 Ordinary `check`, `build`, and `run` validate every contract (resolution, sorts, arities, the `Bool` requirement) and reject a malformed one as a source error, but never invoke a solver. `prism verify FILE` discharges the postconditions: it emits one canonical SMT-LIB obligation per `ensures` clause and runs them through an external solver (`prism verify FILE --solver z3`), reporting each function as verified, refuted by a counterexample, or pending when its body leaves the supported fragment. An `unsat` verdict is an honest solver-oracle receipt naming the trusted solver, not an independently checked proof, and `prism dump smt FILE` prints the obligations without running a solver. Because a contract is erased before Core, editing only a clause leaves every runtime artifact byte-identical; the machinery is described under [function contracts](./compiler.md#function-contracts).
 

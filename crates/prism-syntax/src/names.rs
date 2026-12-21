@@ -936,38 +936,6 @@ pub fn instance_method(inst: &str, method: &str) -> String {
     format!("{INSTANCE_METHOD_PREFIX}{inst}@{method}")
 }
 
-// The shared prefix of every top-level function lowered from instance `inst`'s
-// methods (`i@<inst>@`). Both the stdlib fingerprint and the store's coherence
-// binding recover an instance's method hashes by stripping this from the lowered
-// names, so the sigil has one home rather than a re-typed `i@{}@` at each site.
-#[must_use]
-pub fn instance_method_prefix(inst: &str) -> String {
-    format!("{INSTANCE_METHOD_PREFIX}{inst}@")
-}
-
-// Whether a lowered top-level name is an instance method (minted by
-// `instance_method`). Its effect discipline is enforced against the class
-// signature at `check_instance`, so passes keyed on top-level `fn` rows treat it
-// separately.
-#[must_use]
-pub fn is_instance_method(name: &str) -> bool {
-    name.starts_with(INSTANCE_METHOD_PREFIX)
-}
-
-// "i@inst@method" -> (inst, method); the tested inverse of `instance_method`.
-// A derived instance is named from its canonical type and can therefore contain
-// the private-module separator (`serializeIncr@Snap`). The method is always a
-// source identifier, so splitting at the final separator preserves that complete
-// instance identity. A consumer that renders the dependency graph uses this to
-// send a call to the declaration that owns the method's source.
-#[must_use]
-pub fn parse_instance_method(name: &str) -> Option<(&str, &str)> {
-    let (inst, method) = name
-        .strip_prefix(INSTANCE_METHOD_PREFIX)?
-        .rsplit_once('@')?;
-    (!inst.is_empty() && !method.is_empty()).then_some((inst, method))
-}
-
 // FBIP reuse token bound to the scrutinee variable it recycles.
 #[must_use]
 pub fn reuse_token(s: &str) -> String {
@@ -1090,6 +1058,23 @@ pub fn parse_lowered(name: &str) -> Option<(u32, &str)> {
 // keeps two passes that freshen the same function from minting the same name, so
 // binders stay globally unique across the pipeline.
 pub const FRESH_INLINE: &str = "%i";
+
+/// A method quantifier distinct from a like-named instance variable.
+/// Apostrophes are outside the source identifier alphabet.
+#[must_use]
+pub fn method_quantifier(var: Sym) -> Sym {
+    Sym::from(format!("{var}'"))
+}
+
+/// First available counter after a binder minted by an earlier inline pass.
+#[must_use]
+pub fn after_inline_binder(name: Sym) -> Option<u32> {
+    name.as_str()
+        .strip_prefix(FRESH_INLINE)?
+        .parse::<u32>()
+        .ok()?
+        .checked_add(1)
+}
 pub const FRESH_SPECIALIZE: &str = "%sp";
 /// Fresh binders minted when higher-order specialization beta-reduces a forced
 /// constant callable at its application site.
@@ -1377,24 +1362,24 @@ pub fn local_shadow(n: u32) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        bare_name, exported, is_instance_method, is_synthesized, is_var_get, is_var_op,
-        is_var_runner, is_var_set, lens_getter, lens_setter, lens_value, lowered, module_of,
-        named_effect, named_op, parse_lowered, parse_named_op, parse_scoped_escape, parse_var_get,
-        parse_var_runner, parse_var_set, plate_helper, plate_rebuilder, private, sort_prim_kind,
-        split_family_member, stable_family_member, stable_route_downgrade, stable_route_upgrade,
-        stable_rung, throw_op, var_effect, var_get, var_runner, var_set, ScopedEscape,
-        ALLOC_EFFECT, ALLOC_OP, ARBITRARY_METHOD, ARENA_MODULE, CAP_WRAPPERS, CHILDREN_METHOD,
-        CONCAT_MAP_FN, DECODE_METHOD, DIV_MOD_METHOD, DIV_QUOT_METHOD, EMIT_OP, ENCODE_METHOD,
-        ENTROPY_EFFECT, EQ_METHOD, FMAP_METHOD, FORCE_FN, FOREVER, FROM_JSON_METHOD, GUARD_FN,
-        HASH_METHOD, INCR_REPLAY_DRIVERS, INPUT_CAPABILITY_EFFECTS, INT_CMP, JSON_FIELD_FN,
-        JSON_OBJ, JSON_STR, LENS_FN, NUM_ADD_METHOD, NUM_FROMINT_METHOD, NUM_MUL_METHOD,
-        NUM_NEG_METHOD, NUM_SUB_METHOD, OPTIC_MK_LENS, ORD_METHOD, PATH_APPEND_METHOD, POW_METHOD,
-        QC_ARB_GEN, QC_GEN_BIND, QC_GEN_CHOOSE, QC_GEN_CONST, QC_GEN_RESIZE, QC_GEN_RUN,
-        REBUILD_METHOD, REPEAT_WHILE, REPLAY_DRIVERS, RUN_IO, SCOLLECT_FN, SHAPE_DIGEST_METHOD,
-        SHOW_METHOD, SMAP_FN, SORT_BY_ORD_FN, SORT_FN, SORT_PRIM_INSTANCES, STR_ESCAPE_FN,
-        SUCCEEDS_FN, TO_JSON_METHOD, TRAVERSE_CHILDREN_METHOD, WIRE_CAT,
-        WIRE_DECODE_VALUE_WITH_DIGEST, WIRE_EMPTY, WIRE_ENCODE_VALUE_WITH_DIGEST, WIRE_GET_TAG,
-        WIRE_IS_EMPTY, WIRE_OPEN_VALUE_ANY, WIRE_TAG,
+        bare_name, exported, is_synthesized, is_var_get, is_var_op, is_var_runner, is_var_set,
+        lens_getter, lens_setter, lens_value, lowered, module_of, named_effect, named_op,
+        parse_lowered, parse_named_op, parse_scoped_escape, parse_var_get, parse_var_runner,
+        parse_var_set, plate_helper, plate_rebuilder, private, sort_prim_kind, split_family_member,
+        stable_family_member, stable_route_downgrade, stable_route_upgrade, stable_rung, throw_op,
+        var_effect, var_get, var_runner, var_set, ScopedEscape, ALLOC_EFFECT, ALLOC_OP,
+        ARBITRARY_METHOD, ARENA_MODULE, CAP_WRAPPERS, CHILDREN_METHOD, CONCAT_MAP_FN,
+        DECODE_METHOD, DIV_MOD_METHOD, DIV_QUOT_METHOD, EMIT_OP, ENCODE_METHOD, ENTROPY_EFFECT,
+        EQ_METHOD, FMAP_METHOD, FORCE_FN, FOREVER, FROM_JSON_METHOD, GUARD_FN, HASH_METHOD,
+        INCR_REPLAY_DRIVERS, INPUT_CAPABILITY_EFFECTS, INT_CMP, JSON_FIELD_FN, JSON_OBJ, JSON_STR,
+        LENS_FN, NUM_ADD_METHOD, NUM_FROMINT_METHOD, NUM_MUL_METHOD, NUM_NEG_METHOD,
+        NUM_SUB_METHOD, OPTIC_MK_LENS, ORD_METHOD, PATH_APPEND_METHOD, POW_METHOD, QC_ARB_GEN,
+        QC_GEN_BIND, QC_GEN_CHOOSE, QC_GEN_CONST, QC_GEN_RESIZE, QC_GEN_RUN, REBUILD_METHOD,
+        REPEAT_WHILE, REPLAY_DRIVERS, RUN_IO, SCOLLECT_FN, SHAPE_DIGEST_METHOD, SHOW_METHOD,
+        SMAP_FN, SORT_BY_ORD_FN, SORT_FN, SORT_PRIM_INSTANCES, STR_ESCAPE_FN, SUCCEEDS_FN,
+        TO_JSON_METHOD, TRAVERSE_CHILDREN_METHOD, WIRE_CAT, WIRE_DECODE_VALUE_WITH_DIGEST,
+        WIRE_EMPTY, WIRE_ENCODE_VALUE_WITH_DIGEST, WIRE_GET_TAG, WIRE_IS_EMPTY,
+        WIRE_OPEN_VALUE_ANY, WIRE_TAG,
     };
 
     #[test]
@@ -1802,35 +1787,6 @@ mod tests {
         assert_eq!(parse_scoped_escape("Ask"), None);
         assert_eq!(parse_scoped_escape(&throw_op("NotFound")), None);
         assert_eq!(parse_scoped_escape("Eff@f@x"), None);
-    }
-
-    // `parse_instance_method` is the inverse of `instance_method`: a lowered
-    // method name must recover the instance and method it was minted from, so a
-    // consumer can route a call to a lowered method back to its instance
-    // declaration. Round-trip both directions and pin the near misses: a plain
-    // function, a `named_op` (the other three-part `@` scheme), and a prefixed
-    // name missing the method tail.
-    #[test]
-    fn instance_method_names_round_trip() {
-        for (inst, method) in [("showInt", "show"), ("serializeList", "encode")] {
-            let name = super::instance_method(inst, method);
-            assert!(is_instance_method(&name));
-            assert_eq!(super::parse_instance_method(&name), Some((inst, method)));
-            assert!(name.starts_with(&super::instance_method_prefix(inst)));
-        }
-        let private = "serializeIncr@Snap";
-        let name = super::instance_method(private, "decode");
-        assert_eq!(
-            super::parse_instance_method(&name),
-            Some((private, "decode"))
-        );
-        assert_eq!(super::parse_instance_method("show"), None);
-        assert_eq!(super::parse_instance_method("i@showInt"), None);
-        assert_eq!(super::parse_instance_method("i@@show"), None);
-        assert_eq!(
-            super::parse_instance_method(&named_op("get", "cell", 0)),
-            None
-        );
     }
 
     // `parse_named_op` recovers a named handler instance's private op so a

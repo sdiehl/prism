@@ -9,13 +9,24 @@
 
 use crate::sym::Sym;
 use crate::syntax::ast::{Core, Expr, S};
-use crate::types::ty::{ARRAY, FLOAT_BUF, INT_BUF, LIST};
+use crate::types::ty::LIST;
+use crate::types::DataInfo;
 use crate::types::Type;
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 
 // Use the full resolved constructor names. Prelude and primitive names
 // are unqualified, while stdlib modules own their qualified constructors.
 const TY_HASHMAP: &str = "HashMap";
 const TY_MATRIX: &str = "Data.Matrix.Matrix";
+const TY_GRID: &str = "Data.Grid.Tensor";
+const TY_DIM: &str = "Data.Grid.Dim";
+const TY_STATIC_TENSOR: &str = "Data.StaticTensor.Tensor";
+// A square of the largest admissible extent must fit a signed byte
+// offset, including the buffer header, for an eight-byte element.
+const AXIS_BITS: u32 = (i64::BITS - 1 - size_of::<f64>().ilog2()) / 2;
+pub(crate) const MAX_GRID_AXIS: u64 = (1 << AXIS_BITS) - 1;
+const GRID_AXES: [&str; 2] = ["y", "x"];
 const TY_TENSOR: &str = "Data.Tensor.Tensor";
 
 /// The standard library's fixed-length vector, `Data.Vec.Vec`.
@@ -25,12 +36,37 @@ const TY_TENSOR: &str = "Data.Tensor.Tensor";
 /// into, with `Vec` as its first instance.
 pub(crate) const TY_VEC: &str = "Data.Vec.Vec";
 
+/// A role assigned when the declaration enters the type environment.
+/// Primitives are assigned directly at their registration sites.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) enum WiredType {
+    Indexed(Indexable),
+    Vector,
+    Dimension,
+}
+
+impl WiredType {
+    pub(crate) fn standard(name: &str) -> Option<Self> {
+        match name {
+            LIST => Some(Self::Indexed(Indexable::List)),
+            TY_HASHMAP => Some(Self::Indexed(Indexable::HashMap)),
+            TY_MATRIX => Some(Self::Indexed(Indexable::Matrix)),
+            TY_TENSOR => Some(Self::Indexed(Indexable::Tensor)),
+            TY_GRID => Some(Self::Indexed(Indexable::Grid)),
+            TY_DIM => Some(Self::Dimension),
+            TY_STATIC_TENSOR => Some(Self::Indexed(Indexable::StaticTensor)),
+            TY_VEC => Some(Self::Vector),
+            _ => None,
+        }
+    }
+}
+
 /// A container the `e[k]` / `e[k] := v` index sugar supports.
 ///
 /// Classifying a receiver type once, here, is what lets the typing rule
 /// ([`Self::signature`]) and the two elaboration hooks ([`Self::getter`],
 /// [`Self::setter`]) share one source of truth instead of re-matching type names.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) enum Indexable {
     Array,
     HashMap,
@@ -40,28 +76,47 @@ pub(crate) enum Indexable {
     Matrix,
     FloatBuf,
     IntBuf,
+    Grid,
+    StaticTensor,
 }
 
 impl Indexable {
-    /// Classify an index-sugar receiver type, or `None` if it is not indexable.
-    /// The single home for the container type names.
-    #[must_use]
-    pub(crate) fn classify(ty: &Type) -> Option<Self> {
-        match ty {
-            Type::Con(n, args) if n.as_str() == ARRAY && args.len() == 1 => Some(Self::Array),
-            Type::Con(n, args) if n.as_str() == TY_HASHMAP && args.len() == 1 => {
-                Some(Self::HashMap)
-            }
-            Type::Con(n, args) if n.as_str() == LIST && args.len() == 1 => Some(Self::List),
-            Type::Con(n, args) if args.is_empty() && n.as_str() == FLOAT_BUF => {
-                Some(Self::FloatBuf)
-            }
-            Type::Con(n, args) if args.is_empty() && n.as_str() == INT_BUF => Some(Self::IntBuf),
-            Type::Con(n, args) if args.is_empty() && n.as_str() == TY_MATRIX => Some(Self::Matrix),
-            Type::Str => Some(Self::Str),
-            Type::Con(n, args) if n.as_str() == TY_TENSOR && args.is_empty() => Some(Self::Tensor),
-            _ => None,
+    /// Read the resolved declaration role. An ordinary type has none.
+    pub(crate) fn classify(ty: &Type, data: &BTreeMap<String, DataInfo>) -> Option<Self> {
+        if ty == &Type::Str {
+            return Some(Self::Str);
         }
+        let Type::Con(name, args) = ty else {
+            return None;
+        };
+        let info = data.get(name.as_str())?;
+        let WiredType::Indexed(kind) = info.wired? else {
+            return None;
+        };
+        if kind == Self::Grid && Self::grid_extents(ty).is_none() {
+            return None;
+        }
+        (args.len() == info.params.len()).then_some(kind)
+    }
+
+    /// Storage order is independent of the canonical order of row labels.
+    pub(crate) fn grid_extents(ty: &Type) -> Option<[i64; 2]> {
+        let Type::Con(_, args) = ty else { return None };
+        let [Type::Float, Type::Row(row)] = args.as_slice() else {
+            return None;
+        };
+        let labels = row.labels();
+        let extent = |axis| {
+            let label = labels.iter().find(|l| l.name.as_str() == axis)?;
+            let [Type::Nat(n)] = label.args.as_slice() else {
+                return None;
+            };
+            (*n <= MAX_GRID_AXIS)
+                .then(|| i64::try_from(*n).ok())
+                .flatten()
+        };
+        let [height, width] = GRID_AXES.map(extent);
+        Some([height?, width?])
     }
 
     /// The key type, element type, and writability the typechecker gives `e[k]`.
@@ -81,7 +136,7 @@ impl Indexable {
             Self::FloatBuf => (Type::Int, Type::Float, true),
             Self::IntBuf => (Type::Int, Type::I64, true),
             // Both accept a list of coordinates, including a literal index pair.
-            Self::Matrix | Self::Tensor => (
+            Self::Grid | Self::StaticTensor | Self::Matrix | Self::Tensor => (
                 Type::Con(Sym::from(LIST), vec![Type::Int]),
                 Type::Float,
                 true,
@@ -97,9 +152,15 @@ impl Indexable {
         key: &S<Expr<Core>>,
         write: bool,
     ) -> Option<(&'static str, &[S<Expr<Core>>])> {
-        if let (Self::Matrix, Expr::List(coords)) = (self, &key.node) {
+        if let (Self::Matrix | Self::Grid, Expr::List(coords)) = (self, &key.node) {
             if let [_, _] = coords.as_slice() {
-                let name = if write {
+                let name = if self == Self::Grid {
+                    if write {
+                        "Data.Grid@put_entry"
+                    } else {
+                        "Data.Grid@entry"
+                    }
+                } else if write {
                     "Data.Matrix.put_entry"
                 } else {
                     "Data.Matrix.entry"
@@ -124,6 +185,8 @@ impl Indexable {
             Self::FloatBuf => "at_float_buf",
             Self::IntBuf => "at_int_buf",
             Self::Matrix => "Data.Matrix.at_matrix",
+            Self::Grid => "Data.Grid@at_grid",
+            Self::StaticTensor => "Data.StaticTensor@at_static",
             Self::Tensor => "Data.Tensor.at_tensor",
         }
     }
@@ -139,6 +202,8 @@ impl Indexable {
             Self::FloatBuf => Some("put_float_buf"),
             Self::IntBuf => Some("put_int_buf"),
             Self::Matrix => Some("Data.Matrix.matrix_set"),
+            Self::Grid => Some("Data.Grid@grid_set"),
+            Self::StaticTensor => Some("Data.StaticTensor@static_set"),
             Self::Tensor => Some("Data.Tensor.tensor_set"),
         }
     }
@@ -151,11 +216,13 @@ mod tests {
     #[test]
     fn unrelated_modules_cannot_supply_wired_constructors() {
         for name in ["Mine.List", "Mine.Array", "Mine.HashMap"] {
-            let ty = Type::Con(Sym::new(name), vec![Type::Int]);
-            assert_eq!(Indexable::classify(&ty), None);
+            assert_eq!(WiredType::standard(name), None);
         }
-        let tensor = |name| Indexable::classify(&Type::Con(Sym::new(name), vec![]));
-        assert_eq!(tensor("Mine.Tensor"), None);
-        assert_eq!(tensor(TY_TENSOR), Some(Indexable::Tensor));
+        let unbound = Type::Con(Sym::new(TY_TENSOR), vec![]);
+        assert_eq!(Indexable::classify(&unbound, &BTreeMap::new()), None);
+        assert_eq!(
+            WiredType::standard(TY_TENSOR),
+            Some(WiredType::Indexed(Indexable::Tensor))
+        );
     }
 }

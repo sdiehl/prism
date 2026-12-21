@@ -48,9 +48,7 @@ pub enum NodeRes {
     /// A record update path `e { p.q = v }`: one rebuild chain per path, one
     /// [`FieldRef`] step per path segment.
     Paths(Vec<Vec<FieldRef>>),
-    /// A list literal checked against a shape-indexed expected type: the constructor
-    /// to wrap the literal's element chain in, so `[1, 2, 3]` in a `Vec(Int, 3)`
-    /// position elaborates to that type's own constructor applied to the list.
+    /// Constructor selected by a vector or dimension literal’s expected type.
     ShapeIndexed(Sym),
 }
 

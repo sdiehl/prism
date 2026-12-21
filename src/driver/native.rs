@@ -29,6 +29,9 @@ const NO_FP_CONTRACT_FLAG: &str = "-ffp-contract=off";
 const NO_OVERRIDE_MODULE_WARNING_FLAG: &str = "-Wno-override-module";
 const COMPILE_ONLY_FLAG: &str = "-c";
 const OUTPUT_FLAG: &str = "-o";
+// Apple ld derives the ad-hoc signing identifier from the output basename.
+// Concurrent links of the same semantic key must produce identical bytes.
+const MACOS_FINAL_OUTPUT: &str = "-Wl,-final_output,prism";
 const LLD_FLAG: &str = "-fuse-ld=lld";
 const VERSION_FLAG: &str = "--version";
 /// Asks the driver where it would find a program, without building any job.
@@ -366,6 +369,9 @@ impl Toolchain {
     /// The compile flags plus whatever selects the linker.
     fn link_args(&self, args: &[String]) -> Vec<String> {
         let mut link = args.to_vec();
+        if cfg!(target_os = "macos") {
+            link.push(MACOS_FINAL_OUTPUT.to_owned());
+        }
         link.extend(self.linker_flag.map(ToString::to_string));
         link
     }

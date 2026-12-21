@@ -109,7 +109,8 @@ fundecl   ->  [ "logic" ] [ "test" ] [ [ "assume" ] "total" ] [ "replayable" ] [
                 -- "test" and "total"/"assume" are contextual
                 -- declaration modifiers, not reserved words, so all three stay
                 -- usable as ordinary identifiers everywhere else
-param     ->  [ "borrow" ] pattern [ ":" type ] [ ":=" expr ]
+param     ->  lambdaparam [ ":=" expr ]
+lambdaparam -> [ "borrow" ] pattern [ ":" type ]
                 -- a bare varid (or "_") is the ordinary named parameter and binds
                 -- without testing; any other pattern is matched around the body and
                 -- must be irrefutable, so it has no name to pass by keyword
@@ -217,7 +218,7 @@ stmts   ->  expr
 expr    ->  "if" expr "then" body { [ vsep ] "elif" expr "then" body }
                 [ vsep ] "else" body
          |  "let" ( varid | letpat ) "=" expr "in" expr
-         |  "\\" "(" [ param , ... ] ")" "->" expr  -- lambda
+         |  "\\" "(" [ lambdaparam , ... ] ")" "->" expr  -- lambda
          |  "match" expr "of" matcharms
          |  "handle" expr "with" [ "partial" ] handler
          |  "throw" conid [ "(" expr , ... ")" ]
@@ -257,7 +258,7 @@ appexpr ->  appexpr "(" [ arg , ... ] [ "using" iname , ... ] ")"
          |  atom
 arg     ->  [ varid ":=" ] expr                      -- an argument may be passed by name
 iname   ->  varid                                     -- an instance name
-trailerparams -> [ "(" param { "," param } ")" ]
+trailerparams -> [ "(" lambdaparam { "," lambdaparam } ")" ]
 atom    ->  integer | float | char | string | "true" | "false" | "(" ")"
          |  "break" | "continue"                      -- loop control
          |  "?" varid                                  -- named typed hole

@@ -1,33 +1,6 @@
--- | Rename as a join against the resolver, not as a tree walk.
---
--- The resolver has already decided what every name in a program means. A rename
--- tool that walks the syntax and works scoping out again is a second, weaker
--- answer to a question already answered, and the two disagree at exactly the
--- cases that matter. So nothing here computes scope: it queries the
--- `prism-resolved-syntax-v1` document, which carries a node id, a form kind, and
--- an exact byte span for every node, and emits span-addressed edits for
--- `Syntax.Edit` to apply.
---
--- What that seam supports, and what it does not, decides this module's shape.
--- Every variable *reference* is a `var` node whose span covers exactly its
--- identifier, so references are addressable and countable. No *binding*
--- occurrence is: a `let` node's span starts at the `let` keyword, a parameter is
--- a bare name with no span at all, and there is no edge from a reference to the
--- binder it resolved to. A use-only rewrite of a name whose binder lives in the
--- same file therefore produces a file where the uses no longer name their
--- binder, which is a corrupt program dressed up as a refactor.
---
--- Rather than guess, `rn_plan` refuses whenever the seam cannot prove the
--- rewrite is complete. The proof it demands is cheap and exact: lex the source,
--- take every identifier token spelling the old name, and require that each one
--- is a `var` occurrence the resolver recorded. If some mention is not (a binder,
--- a declaration head, a parameter list, an import), the plan is refused. What
--- survives is the case the seam really does cover: renaming every reference to a
--- name bound outside this document.
---
--- The refusals are the useful part of the result, and they are the gap to
--- report: when the seam grows a binder-identity fact, this module tightens
--- without an interface change.
+-- | Plan edits against resolved syntax. `rn_plan_binding` follows one local
+-- declaration and its uses. `rn_plan` retains the conservative spelling-based
+-- check for externally bound names and legacy documents.
 
 import Data.Foldable (length)
 import Data.List (concat_map, filter, map)
@@ -134,6 +107,40 @@ fn rn_names(t : Token, name : String) : Bool =
   match t.value of
     Some(v) => t.kind == TIdent && v == name
     None => false
+
+-- | Rename one lexical binding. A fresh destination avoids capture even
+-- inside a nested scope. IDs belong to this document alone.
+pub fn rn_plan_binding(
+  doc : ResolvedDoc,
+  id : Int,
+  to : String
+) : Result(List(Edit), RenameRefusal) =
+  if not(rn_is_ident(to)) then
+    Err(RnNotAnIdent(to))
+  else
+    match rn_mentions(doc.source.text, to) of
+      Err(e) => Err(RnSourceUnreadable(e))
+      Ok(_ :: _) => Err(RnTaken(to))
+      Ok([]) =>
+        match filter(\(b) -> b.id == id, doc.bindings) of
+          [b] => rn_binding_edits(doc.source.text, b.name, b.span :: b.uses, to)
+          _ => Err(RnUnknown(show(id)))
+
+fn rn_binding_edits(
+  text : String,
+  name : String,
+  spans : List(Span),
+  to : String
+) : Result(List(Edit), RenameRefusal) =
+  match spans of
+    [] => Ok([])
+    s :: rest =>
+      if ed_span_text(text, s) == Some(name) then
+        match rn_binding_edits(text, name, rest, to) of
+          Ok(edits) => Ok(ed_replace(s, to) :: edits)
+          Err(e) => Err(e)
+      else
+        Err(RnUnaddressed(s))
 
 -- | The edit set that renames every reference to `from` into `to`, or the
 -- reason the seam cannot prove that rewrite is complete.

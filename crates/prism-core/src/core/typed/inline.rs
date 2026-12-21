@@ -1,13 +1,9 @@
 //! Bounded inliner for typed Core (late pass).
 //!
-//! Two admission rules share one splicing mechanism. A top-level function
-//! called exactly once (a single `Call` head, and never referenced
-//! first-class) is inlined so its body moves rather than duplicates. A
-//! multi-site function is inlined at every site only when its interprocedural
-//! summary proves substitution exposes a cheaper result and duplication is
-//! free: the result is a constant or a forwarded parameter, the body
-//! allocates nothing, invokes no callbacks, builds no closures, performs no
-//! effects, and stays under a small node budget. Either way the parameters
+//! A function called once can move into its caller. At multiple sites,
+//! admit small allocation-free constant or parameter results, and small
+//! conditional buffer accesses whose checks can use caller bounds.
+//! Recursive and first-class functions stay out of line. Parameters
 //! are let-bound to the evaluated arguments and every binder alpha-renamed to
 //! a fresh `%i{n}` name from a per-compilation counter. Typed Core adds
 //! scheme instantiation: a typed `Call` carries the callee's explicit
@@ -20,6 +16,7 @@
 use prism_common::worklist::{self, Stk};
 use std::collections::{BTreeMap, BTreeSet};
 
+use crate::core::builtins::Builtin;
 use crate::types::ty::EffRow;
 use prism_common::scc::tarjan_scc;
 use prism_common::sym::Sym;
@@ -40,6 +37,7 @@ use super::{
 // the body once per call site, so only a body whose whole tree is smaller than
 // the call machinery it replaces may be pasted everywhere; anything larger
 // keeps the single-call-site rule as its only way in.
+const INLINE_ACCESS_MAX: usize = 24;
 const INLINE_CHEAP_BODY_MAX: usize = 16;
 
 /// Rewrite counts for typed inlining.
@@ -59,6 +57,19 @@ impl InlineStats {
 #[must_use]
 pub fn inline<P>(core: TypedCore<P>) -> (UncheckedTypedCore<P>, InlineStats) {
     inline_functions(core)
+}
+
+// A second round can splice a body that already contains fresh binders.
+// Keep its namespace disjoint even when simplification left gaps.
+#[derive(Default)]
+struct InlineSupply(u32);
+
+impl Visit for InlineSupply {
+    fn binder(&mut self, binder: &TypedBinder) {
+        if let Some(next) = names::after_inline_binder(binder.name) {
+            self.0 = self.0.max(next);
+        }
+    }
 }
 
 fn inline_functions<P>(core: TypedCore<P>) -> (UncheckedTypedCore<P>, InlineStats) {
@@ -100,7 +111,9 @@ fn inline_functions<P>(core: TypedCore<P>) -> (UncheckedTypedCore<P>, InlineStat
         }
         if call_count.get(&function.name).copied() == Some(1) {
             inlinable.insert(function.name);
-        } else if cheap_at_every_site(function, &summaries) {
+        } else if body_stats(&function.body).bounded_access()
+            || cheap_at_every_site(function, &summaries)
+        {
             inlinable.insert(function.name);
             multi_site.insert(function.name);
         }
@@ -110,6 +123,10 @@ fn inline_functions<P>(core: TypedCore<P>) -> (UncheckedTypedCore<P>, InlineStat
     }
 
     let mut fns = core.into_unchecked().into_functions();
+    let mut supply = InlineSupply::default();
+    for function in &fns {
+        supply.walk_function(function);
+    }
     let mut inliner = Inliner {
         fns: fns
             .iter()
@@ -118,7 +135,7 @@ fn inline_functions<P>(core: TypedCore<P>) -> (UncheckedTypedCore<P>, InlineStat
             .collect(),
         multi_site,
         ticks: 0,
-        counter: 0,
+        counter: supply.0,
     };
     // Every splice must see the original callee, even when that definition
     // itself contains an inline site. Install replacements after the sweep.
@@ -156,30 +173,52 @@ fn cheap_at_every_site(function: &TypedCoreFn, summaries: &BTreeMap<Sym, Functio
         && summary.callbacks.is_empty()
         && summary.capture == CaptureState::NoClosures
         && summary.effects == EffRow::Empty
-        && body_size(&function.body) <= INLINE_CHEAP_BODY_MAX
+        && body_stats(&function.body).nodes <= INLINE_CHEAP_BODY_MAX
 }
 
-// Total computation-node count of a body, the budget `cheap_at_every_site`
-// charges against. Thunked computations do not need visiting: the closure
-// gate already rejects any body that builds one.
-fn body_size(comp: &TypedComp) -> usize {
-    #[derive(Default)]
-    struct CompCounter(usize);
+// Count executable computations, excluding latent thunk bodies.
+#[derive(Default)]
+pub(super) struct BodyStats {
+    nodes: usize,
+    accesses: usize,
+    conditional: bool,
+}
 
-    impl Visit for CompCounter {
-        fn comp(&mut self, _comp: &TypedComp) -> bool {
-            self.0 += 1;
-            true
-        }
-
-        fn value(&mut self, _value: &TypedValue) -> bool {
-            false
-        }
+impl BodyStats {
+    pub(super) const fn checked_access(&self) -> bool {
+        self.conditional && self.accesses > 0
     }
 
-    let mut counter = CompCounter::default();
-    counter.walk_comp(comp);
-    counter.0
+    // Expose a checked scalar access to the caller's induction facts even
+    // when the out-of-bounds arm raises Fail. Splice each call in place.
+    const fn bounded_access(&self) -> bool {
+        self.checked_access() && self.accesses == 1 && self.nodes <= INLINE_ACCESS_MAX
+    }
+}
+
+impl Visit for BodyStats {
+    fn comp(&mut self, c: &TypedComp) -> bool {
+        self.nodes += 1;
+        match c.kind {
+            TypedCompKind::If(..) => self.conditional = true,
+            TypedCompKind::StrBuiltin {
+                op: Builtin::TbufGet | Builtin::TbufSet,
+                ..
+            } => self.accesses += 1,
+            _ => {}
+        }
+        true
+    }
+
+    fn value(&mut self, _: &TypedValue) -> bool {
+        false
+    }
+}
+
+pub(super) fn body_stats(comp: &TypedComp) -> BodyStats {
+    let mut stats = BodyStats::default();
+    stats.walk_comp(comp);
+    stats
 }
 
 // The functions that (transitively) call themselves. Never inlined: it would
@@ -239,12 +278,9 @@ impl Visit for CallCollector {
 
 struct Inliner<'a> {
     fns: BTreeMap<Sym, &'a TypedCoreFn>,
-    // Summary-admitted names with more than one call site. Their splice must
-    // be row-neutral: the callee's row is empty, so it only replaces a call
-    // node stamped with that same empty row. A site the lowering stamped
-    // with a wider row keeps the call, because splicing a narrower tree
-    // there would shift the computed rows out from under every enclosing
-    // stored sig the verifier already checked.
+    // A splice must preserve the row stamped at that site. A narrower
+    // row would invalidate enclosing case witnesses. Compare only after
+    // substituting the callee's explicit type and row arguments.
     multi_site: BTreeSet<Sym>,
     ticks: u64,
     // Per-compilation freshening counter, threaded across every inlined site so
@@ -263,16 +299,19 @@ impl Rewrite for Inliner<'_> {
         } = &comp.kind
         {
             if let Some(&function) = self.fns.get(callee) {
-                let row_neutral =
-                    !self.multi_site.contains(callee) || comp.sig.effects() == &EffRow::Empty;
                 if function.params.len() == args.len() {
                     let args: Vec<TypedValue> = worklist::map(args.iter(), async |arg| {
                         self.value_child(stk, arg, cx).await
                     })
                     .await;
-                    if row_neutral && arguments_admissible(function, instantiation, &args) {
+                    if arguments_admissible(function, instantiation, &args) {
                         if let Some(spliced) =
-                            inline_call(function, instantiation, &args, &mut self.counter)
+                            inline_call(function, instantiation, &args, &mut self.counter).filter(
+                                |body| {
+                                    !self.multi_site.contains(callee)
+                                        || body.sig.effects() == comp.sig.effects()
+                                },
+                            )
                         {
                             self.ticks += 1;
                             // Recurse into the spliced body: a single-call-site
@@ -453,7 +492,7 @@ mod tests {
             let sig = body.sig().clone();
             body = TypedComp::new(sig, TypedCompKind::Mask(Vec::new(), Box::new(body)));
         }
-        assert_eq!(body_size(&body), DEEP_INLINE_QUERY_NODE_COUNT + 1);
+        assert_eq!(body_stats(&body).nodes, DEEP_INLINE_QUERY_NODE_COUNT + 1);
         assert!(casts_verify(&body));
     }
 
@@ -616,15 +655,17 @@ mod tests {
     #[test]
     fn single_call_site_wrapper_is_inlined() {
         let env = VerifyEnv::new();
+        // Simulate a caller that retained the first binder of an earlier round.
+        let prior = names::fresh_binder(names::FRESH_INLINE, 0);
         let main = TypedCoreFn::new(
             sym("main"),
-            vec![TypedBinder::new(sym("x"), source(Type::Int))],
+            vec![TypedBinder::new(sym(&prior), source(Type::Int))],
             TypedComp::new(
                 pure(source(Type::Int)),
                 TypedCompKind::Call {
                     callee: sym("wrap"),
                     instantiation: Vec::new(),
-                    args: vec![var("x", source(Type::Int))],
+                    args: vec![var(&prior, source(Type::Int))],
                 },
             ),
             CoreFnSig::new(Vec::new(), vec![source(Type::Int)], pure(source(Type::Int))),
@@ -656,13 +697,14 @@ mod tests {
             .find(|function| function.name() == sym("main"))
             .unwrap();
         match main.body().kind() {
-            TypedCompKind::Bind(rhs, _, body) => {
+            TypedCompKind::Bind(rhs, binder, body) => {
+                assert_ne!(binder.name, sym(&prior));
                 assert!(matches!(
                     &rhs.kind,
                     TypedCompKind::Return(TypedValue {
                         kind: TypedValueKind::Var { name, .. },
                         ..
-                    }) if *name == sym("x")
+                    }) if *name == sym(&prior)
                 ));
                 assert!(matches!(&body.kind, TypedCompKind::Bind(..)));
             }

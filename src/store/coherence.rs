@@ -21,8 +21,9 @@ use std::collections::BTreeMap;
 use std::io;
 
 use crate::core::{instance_digest, Digest, Hashes};
-use crate::names::instance_method_prefix;
+use crate::names::instance_method;
 use crate::store::disk::{CanonicalKey, Store};
+use crate::sym::Sym;
 use crate::syntax::ast::{CanonicalDecl, InstanceDecl, Phase, Span, Ty};
 
 // The classes whose instance choice affects a container's runtime representation
@@ -150,7 +151,7 @@ fn canonical_bindings<P: Phase>(
                 None => continue,
             }
         };
-        let methods = method_hashes(&chosen.name, hashes);
+        let methods = method_hashes(chosen, hashes);
         out.push(Binding {
             key: CanonicalKey {
                 class: key.0.clone(),
@@ -165,17 +166,19 @@ fn canonical_bindings<P: Phase>(
     out
 }
 
-// An instance's method behavior hashes, keyed by method name, recovered from the
-// lowered `i@<inst>@<method>` CoreFns. Mirrors the stdlib fingerprint so an
-// instance's store identity equals the one the fingerprint anchors.
-fn method_hashes(inst: &str, hashes: &Hashes) -> BTreeMap<String, Digest> {
-    let prefix = instance_method_prefix(inst);
-    hashes
+/// Use the declaration's actual members for both coherence and the namespace.
+/// A longer private instance name can share the same generated prefix.
+pub(crate) fn method_hashes<P: Phase>(
+    inst: &InstanceDecl<P>,
+    hashes: &Hashes,
+) -> BTreeMap<String, Digest> {
+    inst.methods
         .iter()
-        .filter_map(|(k, v)| {
-            k.as_str()
-                .strip_prefix(&prefix)
-                .map(|m| (m.to_string(), v.clone()))
+        .filter_map(|m| {
+            let symbol = Sym::from(instance_method(&inst.name, &m.name));
+            hashes
+                .get(&symbol)
+                .map(|digest| (m.name.clone(), digest.clone()))
         })
         .collect()
 }

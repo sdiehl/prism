@@ -112,8 +112,28 @@ impl<T: fmt::Debug> fmt::Debug for Spanned<T> {
     }
 }
 
+/// Lexical tokens and binding productions of a single surface module.
+/// Discarded after resolution. These coordinates never enter Core identity.
+#[derive(Clone, Debug, Default)]
+pub struct NameSites {
+    pub tokens: BTreeMap<usize, String>,
+    pub locals: BTreeSet<usize>,
+}
+
+/// One source binding and its uses, indexed by lexical identity within a module.
+#[derive(Clone, Debug)]
+pub struct Binding {
+    pub name: String,
+    pub span: Span,
+    pub uses: Vec<Span>,
+}
+
 #[derive(Clone)]
 pub struct Program<P: Phase = Surface> {
+    pub sites: NameSites,
+    /// Canonical type declarations owned by the standard library.
+    pub standard_types: BTreeSet<String>,
+    pub bindings: BTreeMap<String, Vec<Binding>>,
     pub types: Vec<DataDecl>,
     pub effects: Vec<EffectDecl>,
     pub errors: Vec<ErrorDecl>,
@@ -1013,6 +1033,7 @@ pub enum Ty {
     // argument for a `Row`-kinded parameter (`Cmd(Int, {IO})`). Only valid at a
     // `Row`-kinded position; the kind check rejects it anywhere a type is wanted.
     RowLit(Row),
+    Shape(Row),
     // A type-level natural literal in a dimension position (`Vec(Int, 3)`), the
     // argument for a `Nat`-kinded parameter. Only valid at a `Nat`-kinded
     // position; the kind check rejects it anywhere a type is wanted.
@@ -1055,7 +1076,7 @@ macro_rules! ty_children {
                 }
                 $f(ret);
             }
-            Self::RowLit(row) => {
+            Self::RowLit(row) | Self::Shape(row) => {
                 for a in $rows(row) {
                     $f(a);
                 }

@@ -3,7 +3,9 @@ use std::fmt::Write as _;
 use std::fs;
 use std::path::Path;
 
-use prism::driver::prepared_oracle_core;
+use prism::driver::{
+    bootstrap_inputs, module_inputs, prepared_oracle_core, worker_inputs, worker_surface,
+};
 use prism::eval::run_io_with_args;
 use prism::{default_roots, with_prelude, Config, DumpPhase, OptLevel};
 use serde_json::Value;
@@ -104,6 +106,55 @@ fn signature_rejections() {
             expected,
             "{file}"
         );
+    }
+}
+
+fn assert_compact_packet(pretty: &str, compact: &str) {
+    assert!(compact.len() < pretty.len());
+    assert!(!compact.contains('\n'));
+    assert_eq!(
+        serde_json::from_str::<Value>(pretty).unwrap(),
+        serde_json::from_str::<Value>(compact).unwrap()
+    );
+}
+
+#[test]
+fn bootstrap_packets_match_independent_dumps() {
+    let cfg = Config::default();
+    let roots = default_roots(Path::new("."));
+    for path in [
+        PURE_FIXTURE,
+        ROW_FIXTURE,
+        HANDLER_FIXTURE,
+        "lib/std/Data/List.pr",
+    ] {
+        let src = with_prelude(&fs::read_to_string(path).unwrap());
+        let (_, packet) = bootstrap_inputs(&src, &roots, &cfg, None).unwrap();
+        let (_, worker) = worker_inputs(&src, &roots, &cfg, None).unwrap();
+        let surface = prism::dump_on(DumpPhase::SurfaceSyntax, &src, &roots, &cfg).unwrap();
+        assert_compact_packet(&surface, &worker_surface(&src).unwrap());
+        for (phase, actual, compact) in [
+            (DumpPhase::TcInput, packet.declarations, worker.declarations),
+            (DumpPhase::ResolvedSyntax, packet.resolved, worker.resolved),
+        ] {
+            assert_compact_packet(&actual, &compact);
+            assert_eq!(
+                actual,
+                prism::dump_on(phase, &src, &roots, &cfg).unwrap(),
+                "{path}"
+            );
+        }
+    }
+    for owner in ["Arena", "Json"] {
+        let src = fs::read_to_string(format!("lib/std/{owner}.pr")).unwrap();
+        let client = with_prelude(&format!("import {owner}\n"));
+        let (_, packet) = bootstrap_inputs(&client, &roots, &cfg, Some((owner, &src))).unwrap();
+        let expected = module_inputs(&client, &roots, &cfg, owner, &src).unwrap();
+        assert_eq!(packet.declarations, expected.declarations);
+        assert_eq!(packet.resolved, expected.resolved);
+        let (_, worker) = worker_inputs(&client, &roots, &cfg, Some((owner, &src))).unwrap();
+        assert_compact_packet(&expected.declarations, &worker.declarations);
+        assert_compact_packet(&expected.resolved, &worker.resolved);
     }
 }
 

@@ -11,8 +11,9 @@
 //! position, or reaches an effect or post-RC node disqualifies it. So does a
 //! match that could recycle the parameter's cell: a loan frees nothing, so
 //! when an arm destructs the value and allocates a cell the freed one could
-//! service, the reuse is worth more than the saved retain and release pair
-//! and the parameter stays owned.
+//! service, reuse normally wins. A tail search can instead borrow its spine
+//! when only terminal arms construct a result. Otherwise the parameter
+//! stays owned.
 //!
 //! Elaboration rebinds every use through a value-headed let (`return r to t;
 //! case t of ...`), so occurrences are tracked through aliases: a bind whose
@@ -628,6 +629,12 @@ impl Walk<'_> {
                     };
                     let scrutinee_unowned =
                         matches!(scrutinee, Value::Var(x) if unowned.contains(x));
+                    // A search pays for projecting every link but can recycle at
+                    // most the final link. Keep the ordinary escape and tail
+                    // argument checks, including the veto for owned callers.
+                    let search = tail
+                        && loaned_root.is_some()
+                        && self.frame.is_some_and(|f| tail_search(f, arms));
                     let mut arm_frames = Vec::with_capacity(arms.len());
                     for (pattern, body) in arms {
                         // A loan starves reuse: a borrowed scrutinee frees no cell
@@ -637,7 +644,7 @@ impl Walk<'_> {
                         // saved retain and release pair, so the parameter stays
                         // owned.
                         if let (Some(root), Some(cap)) = (loaned_root, reuse_seed_arity(pattern)) {
-                            if fitting_alloc(body, cap) {
+                            if !search && fitting_alloc(body, cap) {
                                 self.poisoned.insert(root);
                             }
                         }
@@ -689,6 +696,65 @@ impl Walk<'_> {
             }
         }
     }
+}
+
+// Only follow tail control flow. A non-tail recursive call (including
+// constructor recursion), or an allocation feeding a backedge, keeps the
+// normal preference for cell reuse.
+fn tail_search(owner: Sym, arms: &[(CorePat, Comp)]) -> bool {
+    let mut found = false;
+    for (pattern, body) in arms {
+        let mut fields = Set::new();
+        pat_vars(pattern, &mut fields);
+        let mut pending = vec![(body, fields)];
+        while let Some((c, mut fields)) = pending.pop() {
+            match c {
+                Comp::Call(f, args) if *f == owner => {
+                    if !args
+                        .iter()
+                        .any(|v| matches!(v, Value::Var(x) if fields.contains(x)))
+                        || args
+                            .iter()
+                            .any(|v| matches!(v, Value::Ctor(..) | Value::Tuple(..)))
+                    {
+                        return false;
+                    }
+                    found = true;
+                }
+                Comp::Bind(head, binder, rest) => {
+                    if matches!(&**head, Comp::Call(f, _) if *f == owner)
+                        || matches!(
+                            &**head,
+                            Comp::Case(..)
+                                | Comp::If(..)
+                                | Comp::Bind(..)
+                                | Comp::Return(Value::Ctor(..) | Value::Tuple(..))
+                        )
+                    {
+                        return false;
+                    }
+                    // Elaboration aliases each argument before a call.
+                    let projected =
+                        matches!(&**head, Comp::Return(Value::Var(x)) if fields.contains(x));
+                    fields.remove(binder);
+                    if projected {
+                        fields.insert(*binder);
+                    }
+                    pending.push((rest, fields));
+                }
+                Comp::If(_, yes, no) => pending.extend([(&**yes, fields.clone()), (&**no, fields)]),
+                Comp::Case(_, branches) => {
+                    for (pat, arm) in branches {
+                        let mut bound = Set::new();
+                        pat_vars(pat, &mut bound);
+                        pending.push((arm, fields.difference(&bound).copied().collect()));
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    found
 }
 
 // The patterns whose match frees a reusable cell, mirroring `reuse_arm`: a

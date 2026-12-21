@@ -4,6 +4,7 @@ use crate::types::properties::{
 pub(super) use crate::types::sig::{convert_data, convert_data_rp, parse_sig, wrap_forall};
 use crate::types::variance::{occurrences, Variance, Variances};
 pub(super) use crate::types::{collect_row_vars, for_each_row_tail};
+use crate::wired::{Indexable, WiredType};
 use prism_common::fixpoint::stabilize;
 use prism_common::worklist::{self, Descend, Stack, Stk};
 use std::collections::{BTreeMap, BTreeSet};
@@ -412,6 +413,9 @@ impl Tc<'_> {
                         .at(span))
                     };
                     match &**dom {
+                        Kind::Shape if !matches!(arg, ast::Ty::Shape(_) | ast::Ty::Var(_)) => {
+                            return mis(&syntactic_kind(arg).unwrap_or_default().show());
+                        }
                         Kind::Row if !matches!(arg, ast::Ty::RowLit(_) | ast::Ty::Var(_)) => {
                             return mis(&syntactic_kind(arg)
                                 .map_or_else(|| Kind::Type.show(), |k| k.show()));
@@ -456,6 +460,7 @@ impl Tc<'_> {
             | ast::Ty::Var(_)
             | ast::Ty::State(_)
             | ast::Ty::Nat(_)
+            | ast::Ty::Shape(_)
             | ast::Ty::RowLit(ast::Row::Empty) => {}
         }
         Ok(())
@@ -551,6 +556,7 @@ impl Tc<'_> {
             | ast::Ty::Tuple(_)
             | ast::Ty::UnboxedTuple(_)
             | ast::Ty::UnboxedRecord(_)
+            | ast::Ty::Shape(_)
             | ast::Ty::RowLit(_) => return None,
         })
     }
@@ -641,7 +647,7 @@ impl Tc<'_> {
                     let is_row = kinds
                         .as_ref()
                         .and_then(|ks| ks.get(i))
-                        .is_some_and(|k| *k == Kind::Row);
+                        .is_some_and(Kind::is_row);
                     conv.push(if is_row {
                         Type::Row(self.row_annot_arg(stk, x, a).await)
                     } else {
@@ -657,7 +663,9 @@ impl Tc<'_> {
                     if !conv.is_empty() && conv.len() < ks.len() {
                         for k in &ks[conv.len()..] {
                             conv.push(match k {
-                                Kind::Row => Type::Row(EffRow::Exist(self.push_ex_row())),
+                                Kind::Row | Kind::Shape => {
+                                    Type::Row(EffRow::Exist(self.push_ex_row()))
+                                }
                                 _ => Type::Exist(self.push_ex()),
                             });
                         }
@@ -679,7 +687,9 @@ impl Tc<'_> {
                 }
                 Type::UnboxedRecord(fields)
             }
-            ast::Ty::RowLit(row) => Type::Row(self.annot_row(stk, row, a).await),
+            ast::Ty::Shape(row) | ast::Ty::RowLit(row) => {
+                Type::Row(self.annot_row(stk, row, a).await)
+            }
             // Leaves are answered by `annot_leaf` before a frame is scheduled.
             leaf => self.annot_leaf(leaf, a).unwrap_or(Type::Unit),
         }
@@ -692,7 +702,7 @@ impl Tc<'_> {
     #[allow(clippy::future_not_send)] // borrows the current worker\'s heap stack
     async fn row_annot_arg(&mut self, stk: &mut Stk, x: &ast::Ty, a: &mut Annot<'_>) -> EffRow {
         match x {
-            ast::Ty::RowLit(row) => self.annot_row(stk, row, a).await,
+            ast::Ty::Shape(row) | ast::Ty::RowLit(row) => self.annot_row(stk, row, a).await,
             ast::Ty::Var(m) => self.annot_row_var(m, a),
             _ => EffRow::Empty,
         }
@@ -803,6 +813,7 @@ fn or_null_element_desc(t: &ast::Ty) -> String {
 // inference and accepts it at any domain).
 const fn syntactic_kind(t: &ast::Ty) -> Option<Kind> {
     match t {
+        ast::Ty::Shape(_) => Some(Kind::Shape),
         ast::Ty::RowLit(_) => Some(Kind::Row),
         ast::Ty::Nat(_) => Some(Kind::Nat),
         ast::Ty::Var(_) | ast::Ty::App(..) | ast::Ty::State(_) => None,
@@ -817,6 +828,7 @@ fn ty_row_vars(t: &ast::Ty, out: &mut BTreeSet<String>) {
     // every nested type (App args and label-argument types the old match skipped).
     for t in t.walk() {
         if let ast::Ty::Fun(_, ast::Row::Cons(_, Some(v)), _)
+        | ast::Ty::Shape(ast::Row::Cons(_, Some(v)))
         | ast::Ty::RowLit(ast::Row::Cons(_, Some(v))) = t
         {
             out.insert(v.clone());
@@ -928,7 +940,7 @@ fn saturate_cons(
         &|kind, occurrence, slot| {
             let var = Sym::from(names::implicit_parameter(owner, occurrence, slot));
             match kind {
-                Kind::Row => Type::Row(EffRow::Var(var)),
+                Kind::Row | Kind::Shape => Type::Row(EffRow::Var(var)),
                 _ => Type::Var(var),
             }
         },
@@ -947,7 +959,7 @@ fn saturate_field(t: Type, data: &BTreeMap<String, super::DataInfo>) -> Type {
         t,
         data,
         &|kind, _, _| match kind {
-            Kind::Row => Type::Row(EffRow::Var(Sym::fresh())),
+            Kind::Row | Kind::Shape => Type::Row(EffRow::Var(Sym::fresh())),
             _ => Type::Con(Sym::from(CANONICAL), vec![]),
         },
         &mut SaturateMemo::new(),
@@ -972,7 +984,7 @@ fn wrap_scheme(params: &[String], kinds: &[Kind], body: Type) -> Type {
     for (p, k) in params.iter().zip(kinds).rev() {
         let s = Sym::from(p);
         out = match k {
-            Kind::Row => Type::RowForall(s, Box::new(out)),
+            Kind::Row | Kind::Shape => Type::RowForall(s, Box::new(out)),
             _ => Type::Forall(s, Box::new(out)),
         };
     }
@@ -1066,6 +1078,7 @@ pub(super) fn demand_var_kinds(
                     let kinds = data.get(n).map_or_default(DataInfo::param_kinds);
                     for (i, arg) in args.iter().enumerate().rev() {
                         work.push(match (kinds.get(i), arg) {
+                            (Some(Kind::Shape), ast::Ty::Var(v)) => Demand::Var(v, Kind::Shape),
                             (Some(Kind::Row), ast::Ty::Var(v)) => Demand::Var(v, Kind::Row),
                             (Some(Kind::Nat), ast::Ty::Var(v)) => Demand::Var(v, Kind::Nat),
                             (Some(Kind::Row), ast::Ty::RowLit(r)) => Demand::Row(r),
@@ -1094,6 +1107,14 @@ pub(super) fn demand_var_kinds(
                     work.extend(fs.iter().rev().map(|(_, x)| Demand::Ty(x)));
                 }
                 ast::Ty::Coeffect(b, _) => work.push(Demand::Ty(b)),
+                ast::Ty::Shape(ast::Row::Cons(axes, tail)) => {
+                    work.extend(tail.iter().map(|v| Demand::Var(v, Kind::Shape)));
+                    for axis in axes {
+                        if let [ast::Ty::Var(v)] = axis.args.as_slice() {
+                            work.push(Demand::Var(v, Kind::Nat));
+                        }
+                    }
+                }
                 ast::Ty::RowLit(r) => work.push(Demand::Row(r)),
                 _ => {}
             },
@@ -1138,7 +1159,10 @@ fn ann_row_var_names(
             ast::Ty::Con(n, args) => {
                 if let Some(info) = data.get(n) {
                     for (i, arg) in args.iter().enumerate() {
-                        if matches!(info.params.get(i).map(|p| &p.kind), Some(Kind::Row)) {
+                        if matches!(
+                            info.params.get(i).map(|p| &p.kind),
+                            Some(Kind::Row | Kind::Shape)
+                        ) {
                             if let ast::Ty::Var(m) = arg {
                                 out.insert(Sym::from(m));
                             }
@@ -1147,6 +1171,7 @@ fn ann_row_var_names(
                 }
             }
             ast::Ty::Fun(_, ast::Row::Cons(_, Some(v)), _)
+            | ast::Ty::Shape(ast::Row::Cons(_, Some(v)))
             | ast::Ty::RowLit(ast::Row::Cons(_, Some(v))) => {
                 out.insert(Sym::from(v));
             }
@@ -1389,6 +1414,7 @@ pub(super) fn build_data(
     data.insert(
         ARRAY.to_string(),
         DataInfo {
+            wired: Some(WiredType::Indexed(Indexable::Array)),
             evidence: Evidence::conservative(1),
             params: vec![TypeParameter {
                 name: "a".to_string(),
@@ -1405,6 +1431,7 @@ pub(super) fn build_data(
     data.insert(
         BUF.to_string(),
         DataInfo {
+            wired: None,
             evidence: Evidence::conservative(0),
             params: vec![],
             ctors: vec![],
@@ -1418,6 +1445,7 @@ pub(super) fn build_data(
     data.insert(
         FLOAT_BUF.to_string(),
         DataInfo {
+            wired: Some(WiredType::Indexed(Indexable::FloatBuf)),
             evidence: Evidence::conservative(0),
             params: vec![],
             ctors: vec![],
@@ -1429,6 +1457,7 @@ pub(super) fn build_data(
     data.insert(
         INT_BUF.to_string(),
         DataInfo {
+            wired: Some(WiredType::Indexed(Indexable::IntBuf)),
             evidence: Evidence::conservative(0),
             params: vec![],
             ctors: vec![],
@@ -1447,6 +1476,7 @@ pub(super) fn build_data(
         data.insert(
             name.to_string(),
             DataInfo {
+                wired: None,
                 evidence: Evidence::conservative(0),
                 params: vec![],
                 ctors: vec![],
@@ -1469,6 +1499,11 @@ pub(super) fn build_data(
         data.insert(
             dd.name.clone(),
             DataInfo {
+                wired: prog
+                    .standard_types
+                    .contains(&dd.name)
+                    .then(|| WiredType::standard(&dd.name))
+                    .flatten(),
                 evidence: Evidence::conservative(dd.params.len()),
                 params: dd
                     .params
@@ -1495,7 +1530,7 @@ pub(super) fn build_data(
             .params
             .iter()
             .zip(&kinds)
-            .filter(|(_, k)| **k == Kind::Row)
+            .filter(|(_, k)| k.is_row())
             .map(|(p, _)| Sym::from(p))
             .collect();
         // The applied head `Cmd(a, e)`: a `Row`-kinded parameter rides in the
@@ -1505,7 +1540,7 @@ pub(super) fn build_data(
             .iter()
             .zip(&kinds)
             .map(|(p, k)| match k {
-                Kind::Row => Type::Row(EffRow::Var(Sym::from(p))),
+                Kind::Row | Kind::Shape => Type::Row(EffRow::Var(Sym::from(p))),
                 _ => Type::Var(Sym::from(p)),
             })
             .collect();

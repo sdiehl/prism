@@ -15,6 +15,7 @@ use std::ops::{Deref, Range};
 use marginalia::Span;
 
 use super::context::Renames;
+use super::product::LoweredMethod;
 use super::{
     Canon, ClassInfo, ConstrainedSchemes, CtorInfo, DataInfo, Dict, EffOpInfo, Env, FieldRef,
     InstInfo, InstKeys, PathRes,
@@ -301,14 +302,13 @@ pub(super) struct Session<'a> {
 pub(super) struct ModuleFacts {
     pub(super) field_res: BTreeMap<NodeId, FieldRef>,
     pub(super) unboxed_field: BTreeMap<NodeId, (usize, usize)>,
-    /// A list literal checked against a shape-indexed expected type, keyed by the
-    /// literal's node id: the constructor elaboration wraps its element chain in.
+    /// Constructor selected by a vector or dimension literal’s expected type.
     pub(super) shape_indexed: BTreeMap<NodeId, Sym>,
     pub(super) path_res: PathRes,
     pub(super) fixed: BTreeMap<NodeId, Type>,
     pub(super) span_types: BTreeMap<NodeId, Type>,
     pub(super) tooltip_rows: BTreeMap<NodeId, String>,
-    pub(super) method_effects: BTreeMap<Sym, Effects>,
+    pub(super) lowered_methods: BTreeMap<Sym, LoweredMethod>,
     // Per-declaration principal-body-effect witnesses ([`BodyWitness`]),
     // recorded by `infer_body` and consumed by `finalize_fn`'s borrow rule.
     pub(super) body_witness: BTreeMap<String, BodyWitness>,

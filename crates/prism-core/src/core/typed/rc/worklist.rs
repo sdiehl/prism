@@ -389,7 +389,7 @@ impl<'a> Inserter<'a> {
             return;
         };
         state.live.remove_head(step.first_refs.keys());
-        let first_owned: Set = state
+        let mut first_owned: Set = state
             .owned
             .iter()
             .filter(|name| step.first_refs.contains_key(*name))
@@ -401,6 +401,22 @@ impl<'a> Inserter<'a> {
             .filter(|name| state.live.contains(name))
             .copied()
             .collect();
+        // A direct loan can use the token retained for the continuation.
+        // Mixed owned positions still get their own dup via the leaf census.
+        let mut first_borrowed: Set = state
+            .borrowed
+            .iter()
+            .filter(|name| step.first_refs.contains_key(*name))
+            .copied()
+            .collect();
+        if self.borrow_aliases {
+            let head = step.first.as_ref().expect("spine first is present");
+            for x in borrowed_call_vars(head, self.sigs) {
+                if rest_owned.contains(&x) && first_owned.remove(&x) {
+                    first_borrowed.insert(x);
+                }
+            }
+        }
         let shared = by_name(
             first_owned
                 .iter()
@@ -414,12 +430,6 @@ impl<'a> Inserter<'a> {
                 .filter(|name| !step.first_refs.contains_key(*name) && !state.live.contains(name))
                 .copied(),
         );
-        let first_borrowed = state
-            .borrowed
-            .iter()
-            .filter(|name| step.first_refs.contains_key(*name))
-            .copied()
-            .collect();
         let rest_borrowed: Set = state
             .borrowed
             .iter()

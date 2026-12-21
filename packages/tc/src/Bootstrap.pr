@@ -7,6 +7,8 @@
 import Control.Fresh (Fresh, gensym, run_fresh)
 import Control.Writer (Writer, run_writer, tell, tells)
 import Control.Solve (Solve)
+import Data.Map (map_from_list, map_lookup)
+import Data.Set (set_from_list, set_member)
 import Data.Graph (graph_scc, graph_from_edges)
 import Syntax.Walk (expr_children)
 import Data.Char (is_upper)
@@ -161,9 +163,12 @@ type EnvEntry
   = BValue(String, Scheme, Origin, List(Goal))
   | BScope(List(Item))
   | BCells(List((String, Json)))
-  | BPending(List((Decl, Bool)))
+  | BPending(Map(String, Unit))
   | BGiven(List(Goal))
+  -- The tail contains only closed declarations. Lexical cells, solver
+  -- metavariables and handler frames live strictly above this boundary.
   | BClosed
+  | BGlobals(Map(String, EnvEntry))
   | BTypes(List((String, VTy)))
   | BOperation(String, String, Scheme)
   | BInstance(String, InstanceInfo)
@@ -193,6 +198,11 @@ fn env_get(name : String, env : List(EnvEntry)) : Option(Scheme) =
             env_get(name, rest)
         BClosed | BScope(_) | BGiven(_) | BTypes(_) | BCells(_) | BPending(_) =>
           env_get(name, rest)
+        BGlobals(index) =>
+          match map_lookup(name, index) of
+            Some(BValue(_, scheme, _, _)) | Some(BOperation(_, _, scheme)) =>
+              Some(scheme)
+            _ => None
         BHandlerFrame(_frame) => env_get(name, rest)
 
 fn instance_get(name : String, env : List(EnvEntry)) : Option(InstanceInfo) =
@@ -213,7 +223,7 @@ fn instance_get(name : String, env : List(EnvEntry)) : Option(InstanceInfo) =
             instance_get(name, rest)
         BClosed | BScope(_) | BGiven(_) | BTypes(_) | BCells(_) | BPending(_) =>
           instance_get(name, rest)
-        BHandlerFrame(_frame) => instance_get(name, rest)
+        BGlobals(_) | BHandlerFrame(_) => instance_get(name, rest)
 
 fn env_put(
   name : String,
@@ -329,6 +339,7 @@ fn lower_helpers(d : Decl) : Decl =
 -- collecting signature binders so it can never become a value variable.
 fn kinded_arg(t : Ty, kind : Kind) : Ty =
   match (t, kind) of
+    (TyVar(n), KShape) => TyShape(Ast.Row([], Some(n)))
     (TyVar(n), KRow) => TyRowLit(Ast.Row([], Some(n)))
     _ => t
 
@@ -432,6 +443,10 @@ fn kinded_type(t : Ty, data : AnnotationScope) : Ty =
               { data | substitutions = filter(\(pair) -> not(string_member(fst(pair), vs)), data.substitutions) },
             ),
         )
+    TyShape(r) =>
+      TyShape(
+          { r | labels = map(\(axis) -> { axis | args = map(visit, axis.args) }, r.labels) },
+        )
     TyRowLit(r) => TyRowLit(kinded_row(r, data))
     _ => t
 
@@ -514,6 +529,7 @@ fn row_kind_data_names(items : List(Item)) : List(String) =
 fn has_row_kind(kinds : List(Kind)) : Bool =
   match kinds of
     [] => false
+    KShape :: _rest => true
     KRow :: _rest => true
     _kind :: rest => has_row_kind(rest)
 
@@ -578,6 +594,7 @@ fn ty_of(ty : Ty, names : List((String, VTy))) : VTy ! {Fresh} =
     TyUsage(body, facts) => VUsage(ty_of(body, names), facts)
     TyState(n) => VCon("State", [VCon("{n}", [])])
     TyNat(n) => VNat(n)
+    TyShape(row) => VRow(row_of(row, names))
     TyRowLit(row) => VRow(row_of(row, names))
     TyUnboxedTuple(items) => VCon("#Tuple", map(\(t) -> ty_of(t, names), items))
     TyUnboxedRecord(fields) =>
@@ -644,6 +661,7 @@ fn annot_ty_of(
     TyUsage(body, facts) => VUsage(annot_ty_of(body, names, rows), facts)
     TyState(n) => VCon("State", [VCon("{n}", [])])
     TyNat(n) => VNat(n)
+    TyShape(row) => VRow(annot_row_of(row, names, rows))
     TyRowLit(row) => VRow(annot_row_of(row, names, rows))
     TyUnboxedTuple(items) =>
       VCon("#Tuple", map(\(t) -> annot_ty_of(t, names, rows), items))
@@ -802,6 +820,7 @@ fn ctors_of_item(
 
 fn is_row_kind(k : Kind) : Bool =
   match k of
+    KShape => true
     KRow => true
     _ => false
 
@@ -1300,6 +1319,7 @@ fn ty_refusal(ty : Ty, row_data : List(String)) : Option((String, String)) =
     -- change an unboxed product's canonical shape and field identity.
     TyState(_) =>
       Some(("internal-state-type", "internal state types are not T1"))
+    TyShape(_row) => None
     TyRowLit(row) => row_refusal(row, row_data)
     TyUnboxedTuple(_) | TyUnboxedRecord(_) =>
       Some(("unboxed-type", "unboxed types are not T1"))
@@ -1353,6 +1373,7 @@ fn decl_ty_refusal(
     TyForall(_, body) => decl_ty_refusal(body, row_data)
     TyState(_) =>
       Some(("internal-state-type", "internal state types are not T1"))
+    TyShape(_row) => None
     TyRowLit(row) => decl_row_refusal(row, row_data)
     TyUnboxedTuple(_) | TyUnboxedRecord(_) =>
       Some(("unboxed-type", "unboxed types are not T1"))
@@ -2015,7 +2036,7 @@ fn cell_label(name : String, env : List(EnvEntry)) : String ! {Fresh, TcFail} =
 
 fn cell_ops(name : String, env : List(EnvEntry)) : Option((String, String)) =
   match env of
-    [] => None
+    [] | BClosed :: _ => None
     BValue(key, _, origin, _) :: rest =>
       if key == name then
         match origin of
@@ -2624,7 +2645,7 @@ fn link_call_labels(
 
 fn frame_args(effect_name : String, env : List(EnvEntry)) : Option(List(VTy)) =
   match env of
-    [] => None
+    [] | BClosed :: _ => None
     entry :: rest =>
       match entry of
         BHandlerFrame(frame) =>
@@ -3840,21 +3861,22 @@ fn tyvars_free(ty : Ty, bound : List(String)) : List(String) =
     TyCon(_, args) | TyTuple(args) | TyUnboxedTuple(args) =>
       concat_map(\(t) -> tyvars_free(t, bound), args)
     TyForall(vars, body) => tyvars_free(body, append(vars, bound))
+    TyShape(row) | TyRowLit(row) => label_tyvars(row, bound)
     TyFun(params, row, ret) =>
       append(
           concat_map(\(t) -> tyvars_free(t, bound), params),
-          append(
-              concat_map(
-                  \(l) -> concat_map(\(t) -> tyvars_free(t, bound), l.args),
-                  row.labels,
-                ),
-              tyvars_free(ret, bound),
-            ),
+          append(label_tyvars(row, bound), tyvars_free(ret, bound)),
         )
     TyUsage(body, _) => tyvars_free(body, bound)
     TyUnboxedRecord(fields) =>
       concat_map(\(field) -> tyvars_free(field.ty, bound), fields)
     _ => []
+
+fn label_tyvars(row : Syntax.Ast.Row, bound : List(String)) : List(String) =
+  concat_map(
+      \(l) -> concat_map(\(t) -> tyvars_free(t, bound), l.args),
+      row.labels,
+    )
 
 fn rowvars_free(ty : Ty, bound : List(String)) : List(String) =
   match ty of
@@ -3869,6 +3891,7 @@ fn rowvars_free(ty : Ty, bound : List(String)) : List(String) =
     TyUsage(body, _) => rowvars_free(body, bound)
     TyUnboxedRecord(fields) =>
       concat_map(\(field) -> rowvars_free(field.ty, bound), fields)
+    TyShape(row) => rowvars_free_row(row, bound)
     TyRowLit(row) => rowvars_free_row(row, bound)
     _ => []
 
@@ -4042,12 +4065,6 @@ fn publish(
 ) : List(EnvEntry) =
   Cons(BValue(name, info.scheme, Global(name), info.predicates), env)
 
--- Later local definitions take precedence over imports from the outset.
-fn pending_decl(name : String, decls : List((Decl, Bool))) : Bool =
-  match decls of
-    [] => false
-    (d, _) :: rest => d.name == name || pending_decl(name, rest)
-
 fn open_use(
   name : String,
   at : Int,
@@ -4091,8 +4108,12 @@ fn open_use(
         tc_fail(Mismatch(want_t1_binding, name))
       else
         open_use(name, at, rest)
-    BPending(decls) :: rest =>
-      if pending_decl(name, decls) then
+    BGlobals(index) :: _ =>
+      match map_lookup(name, index) of
+        Some(entry) => open_use(name, at, [entry])
+        None => tc_fail(Mismatch(want_t1_binding, name))
+    BPending(pending) :: rest =>
+      if set_member(name, pending) then
         tc_fail(Mismatch(want_t1_binding, name))
       else
         open_use(name, at, rest)
@@ -4647,6 +4668,18 @@ fn can_check(p : (Decl, Bool), rows : List(String)) : Bool =
     None => true
     Some(_) => false
 
+-- Build one immutable index for the closed tail. Insert oldest first so
+-- the nearest binding wins, including an instance hiding an ordinary value.
+-- Operation-only lookup and ordered evidence still use the original list.
+fn global_pair(entry : EnvEntry) : List((String, EnvEntry)) =
+  match entry of
+    BValue(key, _, _, _) | BOperation(key, _, _) | BInstance(key, _) =>
+      [(key, entry)]
+    _ => []
+
+fn indexed_globals(env : List(EnvEntry)) : List(EnvEntry) =
+  Cons(BGlobals(map_from_list(reverse(concat_map(global_pair, env)))), env)
+
 fn check_components(
   groups : List(List((Decl, Bool))),
   env : List(EnvEntry),
@@ -5130,27 +5163,28 @@ fn module_names(
   m : ModuleSource,
   dependencies : List(ModuleSource)
 ) : List((String, VTy)) =
-  let own = map(\(n) -> (n, VCon("{m.path}.{n}", [])), nominal_names(m.items))
-  append(own, imported_names(m.items, dependencies))
+  append(local_nominals(m), imported_names(m.items, dependencies))
 
--- Instance declarations travel with their defining module. Resolve the
--- head there even when the caller never opens the type's short spelling.
+-- Types and their instance heads share the resolver's visibility boundary.
+fn local_nominals(m : ModuleSource) : List((String, VTy)) =
+  let exposed = concat_map(public_nominal, m.items)
+  map(
+      \(n) -> (n, VCon(if string_member(n, exposed) then "{m.path}.{n}" else "{m.path}@{n}", [])),
+      nominal_names(m.items),
+    )
+
 fn module_instances(m : ModuleSource) : List(Item) =
-  let local = nominal_names(m.items)
-  concat_map(\(item) -> imported_instance(m.path, local, item), m.items)
+  let local = local_nominals(m)
+  concat_map(\(item) -> imported_instance(local, item), m.items)
 
-fn imported_instance(
-  path : String,
-  local : List(String),
-  item : Item
-) : List(Item) =
+fn imported_instance(local : List((String, VTy)), item : Item) : List(Item) =
   match item of
-    IInstance { head = TyCon(n, _), .. } if string_member(n, local) =>
-      instance_items(path, item)
+    IInstance { head = TyCon(n, _), .. } if not(nominal_name(n, local) == n) =>
+      instance_items(local, item)
     IInstance { .. } => [item]
-    _ => instance_items(path, item)
+    _ => instance_items(local, item)
 
-fn instance_items(path : String, item : Item) : List(Item) =
+fn instance_items(local : List((String, VTy)), item : Item) : List(Item) =
   match item of
     IInstance {
       name = name,
@@ -5164,18 +5198,14 @@ fn instance_items(path : String, item : Item) : List(Item) =
           IInstance {
             name = name,
             cls = cls,
-            head = TyCon("{path}.{head}", args),
+            head = TyCon(nominal_name(head, local), args),
             context = ctx,
             decls = [],
             span = span
           },
         ]
     IData { name = name, params = params, ctors = ctors, derivs = derivs, .. } =>
-      let head =
-        if path == "" then
-          name
-        else
-          "{path}.{name}"
+      let head = nominal_name(name, local)
       let used = concat_map(tyvars_of, concat_map(ctor_types, ctors))
       let required = filter(\(param) -> string_member(param, used), params)
       concat_map(\(d) -> derived_instance(head, params, required, d), derivs)
@@ -5398,7 +5428,8 @@ fn support_env(
   ctors : List(CtorInfo),
   base : List(EnvEntry)
 ) : List(EnvEntry) ! {Fresh} =
-  let solutions = check_components(components(decls), base, ctors, [])
+  let solutions =
+    check_components(components(decls), indexed_globals(base), ctors, [])
   foldl(publish_solution, base, solutions)
 
 fn publish_solution(
@@ -5503,7 +5534,7 @@ fn build_workbench(
   let evidence = append(
       instances,
       append(
-          concat_map(\(item) -> instance_items("", item), item_data(prelude)),
+          concat_map(\(item) -> instance_items([], item), item_data(prelude)),
           prelude,
         ),
     )
@@ -5538,7 +5569,7 @@ fn build_workbench(
   let (values, opened) = imported_scope(items, exports)
   let outer = append(declared, append(values, append(implicit, base)))
   let derived =
-    concat_map(\(item) -> instance_items("", item), item_data(items))
+    concat_map(\(item) -> instance_items([], item), item_data(items))
   let ctors = append(local, append(opened, wired))
   let env = op_env(
       items,
@@ -5553,9 +5584,12 @@ fn build_workbench(
     )
   let decls =
     map(\(pair) -> wrap_entry(pair, interfaces.world), item_decls(items))
+  -- Later declarations shadow imports even before inference publishes
+  -- their schemes. The set is shared across components, never enumerated.
+  let pending = set_from_list(map(\(p) -> fst(p).name, decls))
   let solutions = check_components(
       components(decls),
-      Cons(BPending(decls), env),
+      Cons(BPending(pending), indexed_globals(env)),
       ctors,
       row_data,
     )
@@ -5716,3 +5750,23 @@ fn check_target(modules : List(ModuleSource), primitives : Interfaces) =
       print_unsupported(report.unsupported)
       print_facts(report.facts)
       println("END")
+
+test fn closed_scope_stops_lexical_lookup() =
+  let local = BValue("x", mono(VUnit), Mutable("read", "write"), [])
+  let frame = BHandlerFrame([("E", [VUnit])])
+  let outer = [BClosed, local, frame]
+  let inner = Cons(local, Cons(frame, outer))
+  expect_equal(None, cell_ops("x", outer))
+  expect_equal(None, frame_args("E", outer))
+  expect_equal(Some(("read", "write")), cell_ops("x", inner))
+  expect_equal(Some([VUnit]), frame_args("E", inner))
+
+test fn globals_keep_precedence_across_local_extensions() =
+  let older = env_put("name", mono(VTuple([])), [])
+  let base = indexed_globals(env_put("name", mono(VUnit), older))
+  let branch = env_put("name", mono(VTuple([])), base)
+  let Some(current) = env_get("name", base) else fail()
+  let Some(changed) = env_get("name", branch) else fail()
+  expect_equal(VUnit, current.body)
+  expect_equal(VTuple([]), changed.body)
+  expect_equal(None, env_get("missing", base))

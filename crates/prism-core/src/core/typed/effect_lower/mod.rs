@@ -32,6 +32,7 @@ use crate::core::effect_abi::{
     add_synthetic_ctor, EBOUNCE, EOP, EPURE, ERESUME, PEND, SDONE, SMORE, TQCONS, TQNIL,
 };
 use crate::core::fbip::ref_updates;
+use crate::core::{arena_escape, ranges};
 use crate::core::{EffectStrategy, LoweredCore, NativeSignature, OpGrades};
 use crate::flags::{CheckedPass, DynFlags, EffectLowerOptions, EffectRoute, PassFuel, Proposal};
 use crate::types::ty::{EffRow, Label};
@@ -51,6 +52,7 @@ use super::{
     TypedCoreFn, TypedCorePhase, TypedPattern, TypedValue, TypedValueKind, UncheckedTypedCore,
 };
 use diagnostics::DriftLog;
+use plan::Behaviors;
 pub use plan::{raw_effects, EffectPlan};
 
 /// A verified lowering.
@@ -98,6 +100,23 @@ pub struct FinishedLowering {
 }
 
 impl FinishedLowering {
+    /// Check exit results against the exact final ownership program.
+    ///
+    /// # Errors
+    /// Strict mode rejects an exit certificate with incomplete site coverage.
+    pub fn certify_arena_exits(&mut self, mode: Proposal) -> Result<usize, Sym> {
+        let (facts, refused) = arena_escape::certify(&self.core, mode)?;
+        self.core.4 = facts;
+        Ok(refused)
+    }
+    /// Compute optional entry bounds on the final verified program.
+    pub fn certify_ranges(&mut self, mode: Proposal) -> bool {
+        let result = ranges::certify(&self.core, mode);
+        let rejected = result.is_err();
+        self.core.3 = result.unwrap_or_default();
+        rejected
+    }
+
     /// Attach optional ownership evidence after the driver checks RC balance.
     ///
     /// # Errors
@@ -439,6 +458,7 @@ pub fn lower_effects_with_options(
 ///
 #[derive(Debug)]
 pub struct Prepared {
+    behavior: Behaviors,
     options: EffectLowerOptions,
     fns: Vec<TypedCoreFn>,
     env: VerifyEnv,
@@ -474,7 +494,7 @@ impl Prepared {
         render: impl FnOnce(&[TypedCoreFn], &TypedLowering) -> T,
     ) -> Result<(TypedLowering, T, PassFuel), TypedCoreEffectLoweringFailure> {
         let mut fuel = self.options.fuel;
-        if self.fns.iter().any(|f| raw_effects(f.body())) {
+        if self.behavior.residual {
             let result = lower_effectful(&self, &mut fuel)?;
             let report = render(&self.fns, &result);
             Ok((result, report, fuel))
@@ -586,18 +606,20 @@ fn prepare_inner(
     arena::insert_builtin_sigs(&mut env);
     // Arena and convention conversion are required to produce valid Core.
     options.fuel.spend("arena");
-    let arena = arena::prepare(fns, &env)?;
+    let arena = arena::prepare_graded(fns, &env, grades, options.arena != Proposal::Disable)?;
     options.fuel.spend("convention");
     let fns = convention::split(resolve_methods(arena, &env)?, &env)?
         .into_unchecked()
         .into_functions();
 
     // Escape-checked local state becomes mutable cells before loop erasure.
+    let mut behavior = Behaviors::default().after(&fns);
     let (fns, used_step) = if options.erasures() && options.fuel.spend("erase-var") {
         let vars_gone = erase_var::erase_local_vars(
             &fns,
             grades,
             &EffectPlan::analyze(&fns),
+            &behavior,
             &env,
             &DriftLog::new(options.quiet()),
         );
@@ -605,7 +627,8 @@ fn prepare_inner(
         // about one tree, so this one is recomputed: on the vars-gone tree an
         // erased `var` no longer reads as a latent effect that would make an
         // otherwise pure loop body look foreign.
-        if options.fuel.spend("erase-control") {
+        behavior = behavior.after(&vars_gone);
+        if behavior.can_compose() && options.fuel.spend("erase-control") {
             let erased =
                 erase_control::erase_control(&vars_gone, &EffectPlan::analyze(&vars_gone), grades);
             (erased.fns, erased.used_step)
@@ -640,6 +663,7 @@ fn prepare_inner(
         ctors.clone()
     };
     Ok(Prepared {
+        behavior: behavior.after(&fns),
         options,
         fns,
         env,
@@ -683,7 +707,7 @@ pub fn threaded_state_typed(
     let prepared = prepare_with_options(core, env, ctors, &options, grades)?;
     let ops = operation_ids(&prepared.fns)?;
     // Apply the same off-tail threading used by production lowering.
-    let fns = if options.thread_nontail() {
+    let fns = if prepared.behavior.can_compose() && options.thread_nontail() {
         erase_nontail::erase_nontail_resumes(&prepared.fns)
     } else {
         prepared.fns
@@ -698,7 +722,9 @@ pub fn threaded_state_typed(
     // constructor universe is installed, because a pure state output emits none.
     erase_control::insert_step_constructors(&mut env);
     let analysis = state::StateAnalysis::new(&ops, &latent, &thunk_flow, &env, BTreeSet::new());
-    let Some(plan) = state::fold_uniform(&fns, &analysis, false) else {
+    let Some(plan) =
+        state::fold_with_behavior(&fns, &analysis, false, &prepared.behavior.after(&fns))
+    else {
         return Ok(None);
     };
     let mut fresh = prism_common::fresh::Fresh::new();
@@ -734,8 +760,10 @@ fn lower_effectful(
     // The work a clause does after resuming is a function of the handler's one
     // answer type, so it composes into an accumulator and the clause folds like
     // any other.
-    let nontail = (options.thread_nontail() && fuel.spend("erase-nontail"))
-        .then(|| erase_nontail::erase_nontail_resumes(fns));
+    let nontail = (prepared.behavior.can_compose()
+        && options.thread_nontail()
+        && fuel.spend("erase-nontail"))
+    .then(|| erase_nontail::erase_nontail_resumes(fns));
     let source = nontail.as_ref().map_or(fns, Vec::as_slice);
     let instantiated = fuel
         .spend("instantiate-carriers")
@@ -759,6 +787,7 @@ fn lower_effectful(
     // Keep the same typed builder and operation identities when an evidence
     // parameter cannot cross a value boundary. Retry from the untouched
     // inputs and fresh names, never from a rejected candidate.
+    let behavior = prepared.behavior.after(state_fns);
     let mut refusal = None;
     for cells_only in [false, true] {
         // Cells are the mandatory fallback when no optional rung remains.
@@ -776,7 +805,9 @@ fn lower_effectful(
             continue;
         }
         let reason = cells_only.then(|| state_analysis.take_decline());
-        let Some(plan) = state::fold_uniform(state_fns, &state_analysis, cells_only) else {
+        let Some(plan) =
+            state::fold_with_behavior(state_fns, &state_analysis, cells_only, &behavior)
+        else {
             continue;
         };
         let mut fresh = prism_common::fresh::Fresh::new();

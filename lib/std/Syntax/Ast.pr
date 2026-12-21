@@ -19,10 +19,11 @@ pub type Sp(a) = Sp { node: a, span: Span, synth: Bool }
 pub type Suffix = SufNone | SufI64 | SufU64
 
 -- | A kind: the classifier of a type parameter. Ground kinds classify types,
--- rows, and type-level naturals; `KFun` is the kind of a type constructor.
+-- effect rows, shapes and type-level naturals; `KFun` is the kind of a type constructor.
 -- lint: allow(L0203)
 pub type Kind
   = KType
+  | KShape
   | KRow
   | KNat
   | KFun(Kind, Kind)
@@ -59,6 +60,7 @@ pub type Ty
   | TyTuple(List(Ty))
   | TyUnboxedTuple(List(Ty))
   | TyUnboxedRecord(List(CField))
+  | TyShape(Row)
   | TyRowLit(Row)
   | TyNat(Int)
   | TyUsage(Ty, List(String))

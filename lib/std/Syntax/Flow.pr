@@ -6,7 +6,7 @@
 -- ones recurse) are one program with three settings of the same three knobs:
 -- a per-node contribution, a join, and a dependency relation. `Data.Fixpoint`
 -- solves that program; this module supplies the three knobs from the
--- `prism-resolved-syntax-v1` document, so the analysis runs over a real resolved
+-- `prism-resolved-syntax-v2` document, so the analysis runs over a real resolved
 -- tree rather than a hand-built graph. Transitive reach propagates along the
 -- calls relation; liveness is the identical solve with the relation reversed and
 -- a Boolean carrier.

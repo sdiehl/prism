@@ -38,6 +38,7 @@
 import Control.Solve (Solve, eval_solve, sv_assign, sv_equiv, sv_find, sv_fresh, sv_root, sv_union)
 import Control.Fresh (Fresh)
 import Data.String (str_join)
+import Data.Char (is_lower)
 import Data.Name (Name, Binder, fresh_binder, bound_name, name_id)
 import Data.List (map, reverse, foldl, append, filter)
 import Data.Map (map_empty, map_delete, map_lookup, map_insert, map_to_list)
@@ -1043,6 +1044,8 @@ fn join_labels(ls : List(Label)) : String =
 fn show_label(l : Label) : String =
   match l.args of
     [] => l.name
+    [dim] if is_lower(char_at(l.name, 0)) || char_at(l.name, 0) == char_at("_", 0) =>
+      "{l.name}: {show_vty(dim)}"
     args => "{l.name}({join_tys(args)})"
 
 -- | Render a scheme, quantifiers first.

@@ -12,6 +12,7 @@ use std::fmt::{self, Write as _};
 use std::path::Path;
 use std::str::FromStr;
 
+use crate::core::arena_escape::ArenaFacts;
 use crate::core::cbpv::calls_in;
 use crate::core::fbip::borrow_sigs;
 use crate::core::fv::comp as fv_comp;
@@ -51,7 +52,7 @@ use prism_native::{emit_llvm_with_native_kont_table, native_kont_state_map};
 use super::build::compiled;
 #[cfg(feature = "native")]
 use super::cache::SummaryCache;
-use super::dump_syntax::Layout;
+use super::dump_syntax::SubtreeWriter;
 use super::front::{run_front, FrontRequest};
 use super::identity::{module_interface, namespace_root_of};
 #[cfg(feature = "native")]
@@ -60,6 +61,7 @@ use super::module_graph::module_graph;
 use super::prepared::encode_prepared;
 use super::refusals::Refusals;
 use super::report::types_section;
+use super::timing::{self, Phase, RowExtras};
 use super::{
     check_on, elaborated, fbip_core, finish_counted, front_verdict_on, frontend, hash_meta,
     lower_opt, lowered_core, prelude_fn_names, rc_borrow_sigs, stdlib_hash, strip_prelude,
@@ -263,7 +265,23 @@ impl FromStr for DumpPhase {
 // as a dump error. These envelopes are versioned artifacts consumers parse; an
 // empty string on failure would read as a valid (empty) dump.
 fn pretty_json<T: Serialize>(doc: &T) -> Result<String, Error> {
-    serde_json::to_string_pretty(doc).map_err(|e| Error::CodegenDump(e.to_string()))
+    JsonLayout::Pretty.encode(doc)
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum JsonLayout {
+    Pretty,
+    Compact,
+}
+
+impl JsonLayout {
+    pub(super) fn encode(self, doc: &impl Serialize) -> Result<String, Error> {
+        match self {
+            Self::Pretty => serde_json::to_string_pretty(doc),
+            Self::Compact => serde_json::to_string(doc),
+        }
+        .map_err(|e| Error::CodegenDump(e.to_string()))
+    }
 }
 
 /// # Errors
@@ -272,10 +290,12 @@ pub fn dump(phase: DumpPhase, src: &str) -> Result<String, Error> {
     dump_at(phase, src, Path::new("."))
 }
 
+// Inline both hops on wasm so fixed browser requests discard unused dump phases.
 /// Like [`dump`], resolving any module imports relative to `base`.
 ///
 /// # Errors
 /// Fails on front-end errors or an unknown phase name.
+#[cfg_attr(target_arch = "wasm32", inline(always), allow(clippy::inline_always))]
 pub fn dump_at(phase: DumpPhase, src: &str, base: &Path) -> Result<String, Error> {
     dump_on(phase, src, &default_roots(base), &Config::from_env())
 }
@@ -284,9 +304,8 @@ pub fn dump_at(phase: DumpPhase, src: &str, base: &Path) -> Result<String, Error
 ///
 /// # Errors
 /// Fails on front-end errors or an unknown phase name.
-// One coherent dispatch match over every dump phase; splitting it into
-// single-use helpers would only scatter the phase table.
 #[allow(clippy::too_many_lines)]
+#[cfg_attr(target_arch = "wasm32", inline(always), allow(clippy::inline_always))]
 pub fn dump_on(phase: DumpPhase, src: &str, roots: &[Root], cfg: &Config) -> Result<String, Error> {
     match phase {
         DumpPhase::Tokens => {
@@ -302,7 +321,7 @@ pub fn dump_on(phase: DumpPhase, src: &str, roots: &[Root], cfg: &Config) -> Res
         // ordered semantic surface-AST export a Prism-written parser is diffed
         // against. Deterministic, self-contained JSON, refusing malformed input.
         DumpPhase::SyntaxTokens => super::dump_syntax::syntax_tokens(src),
-        DumpPhase::SurfaceSyntax => super::dump_syntax::surface_syntax(src),
+        DumpPhase::SurfaceSyntax => super::dump_syntax::surface_syntax(src, JsonLayout::Pretty),
         // The syntax-boundary diagnostics export: every lex/parse refusal (or
         // the empty list on acceptance) as a versioned artifact a Prism-written
         // front end is diffed against. Never fails: refusal IS the payload.
@@ -354,12 +373,7 @@ pub fn dump_on(phase: DumpPhase, src: &str, roots: &[Root], cfg: &Config) -> Res
         // Companion to `tc-facts`; together they form `elab-input`.
         DumpPhase::TcInput => {
             let (program, checked) = tooltip_checked_on(src, roots, cfg)?;
-            let doc = TcInput {
-                schema: TC_INPUT_SCHEMA,
-                compiler: COMPILER_VERSION,
-                body: tc_input_body(&program, &checked, src, None),
-            };
-            pretty_json(&doc)
+            declarations_document(&program, &checked, src, None, JsonLayout::Pretty)
         }
         // The traversable-body seam a Prism-written checker walks: each user
         // function's resolved Core-phase body as a node-id-carrying tree. Every
@@ -370,7 +384,13 @@ pub fn dump_on(phase: DumpPhase, src: &str, roots: &[Root], cfg: &Config) -> Res
         DumpPhase::ResolvedSyntax => {
             let (program, _checked) = tooltip_checked_on(src, roots, cfg)?;
             let user = SourceMap::new(src).user();
-            resolved_document(&program, user, "", SourceMap::new(src).prelude_len())
+            resolved_document(
+                &program,
+                user,
+                "",
+                SourceMap::new(src).prelude_len(),
+                JsonLayout::Pretty,
+            )
         }
         // The checker's verdict as an artifact, for the program it refused as
         // much as for the one it accepted. Every other front-end seam requires
@@ -752,10 +772,10 @@ pub fn dump_on(phase: DumpPhase, src: &str, roots: &[Root], cfg: &Config) -> Res
             }
             let sigs = rc_borrow_sigs(&program, &checked, &core, cfg)?;
             let lowered = lower_opt(typed, &env, &checked.defs.ctors, &checked.op_grades(), cfg)?;
-            let (_, mut refusals) = finish_counted(lowered, &sigs, cfg)?;
+            let (finished, mut refusals) = finish_counted(lowered, &sigs, cfg)?;
             refusals.fusion = fusion;
             let core = strip_prelude(core.into_core(), &prelude_fn_names()?);
-            optimizer_facts(&core, &summaries, refusals)
+            optimizer_facts(&core, &summaries, refusals, finished.core().arena_facts())
         }
         // One row per top-level definition of the usage facts the compiler already
         // holds: the allocation certificate, the fip/fbip discipline, the
@@ -1026,7 +1046,9 @@ const OPTIMIZER_FACTS_SCHEMA: FormatTag = FormatTag::new("prism-optimizer-facts-
 // The optimizer fact-sheet envelope behind `dump optimizer-facts`: one row per
 // own (non-prelude, non-synthesized) definition, name-sorted.
 #[derive(Serialize)]
-struct OptimizerFactsDoc {
+struct OptimizerFactsDoc<'a> {
+    #[serde(skip_serializing_if = "ArenaFacts::is_empty")]
+    arena: &'a ArenaFacts,
     refusals: Refusals,
     schema: FormatTag,
     compiler: &'static str,
@@ -1167,6 +1189,7 @@ fn optimizer_facts(
     core: &Core,
     summaries: &BTreeMap<Sym, FunctionSummary>,
     refusals: Refusals,
+    arena: &ArenaFacts,
 ) -> Result<String, Error> {
     let mut functions: Vec<OptimizerFnFacts> = core
         .fns
@@ -1194,6 +1217,7 @@ fn optimizer_facts(
         .collect::<Result<_, Error>>()?;
     functions.sort_by(|a, b| a.name.cmp(&b.name));
     pretty_json(&OptimizerFactsDoc {
+        arena,
         refusals,
         schema: OPTIMIZER_FACTS_SCHEMA,
         compiler: COMPILER_VERSION,
@@ -1894,7 +1918,7 @@ fn tc_input_body(
     }
 }
 
-const RESOLVED_SYNTAX_SCHEMA: FormatTag = FormatTag::new("prism-resolved-syntax-v1");
+const RESOLVED_SYNTAX_SCHEMA: FormatTag = FormatTag::new("prism-resolved-syntax-v2");
 
 // The embedded source identity every node span indexes into: the exact
 // user-relative text and its digest. Provenance, not required external state:
@@ -1916,6 +1940,15 @@ struct ResolvedSyntax {
     compiler: &'static str,
     source: ResolvedSource,
     functions: Vec<ResolvedFunction>,
+    bindings: Vec<ResolvedBinding>,
+}
+
+#[derive(Serialize)]
+struct ResolvedBinding {
+    id: usize,
+    name: String,
+    span: [usize; 2],
+    uses: Vec<[usize; 2]>,
 }
 
 #[derive(Serialize)]
@@ -2042,8 +2075,8 @@ enum Emit<'a> {
 // surface sugar forms have already been desugared out of. Children come from
 // the AST's own child enumeration, so a new expression form is reached
 // automatically without a second traversal to maintain.
-fn resolved_node(e: &S<Expr<CorePhase>>, user_start: usize) -> Box<RawValue> {
-    let mut text = Layout::at(RESOLVED_BODY_DEPTH);
+fn resolved_node(e: &S<Expr<CorePhase>>, user_start: usize, layout: JsonLayout) -> Box<RawValue> {
+    let mut text = SubtreeWriter::at(RESOLVED_BODY_DEPTH, layout);
     let mut pending = vec![Emit::Root(e)];
     while let Some(emit) = pending.pop() {
         let e = match emit {
@@ -2085,7 +2118,21 @@ fn resolved_node(e: &S<Expr<CorePhase>>, user_start: usize) -> Box<RawValue> {
     text.finish()
 }
 
-/// Source-relative checker artifacts for a module loaded by a library client.
+fn declarations_document(
+    program: &Program<CorePhase>,
+    checked: &Checked,
+    src: &str,
+    owner: Option<&str>,
+    layout: JsonLayout,
+) -> Result<String, Error> {
+    layout.encode(&TcInput {
+        schema: TC_INPUT_SCHEMA,
+        compiler: COMPILER_VERSION,
+        body: tc_input_body(program, checked, src, owner),
+    })
+}
+
+/// Source-relative checker artifacts from a single checked tree.
 #[derive(Debug)]
 pub struct ModuleInputs {
     pub declarations: String,
@@ -2093,6 +2140,7 @@ pub struct ModuleInputs {
 }
 
 /// Select the module by resolved owner, retaining its own byte coordinates.
+///
 /// Only declaration keys become local. Types and effect labels stay qualified.
 ///
 /// # Errors
@@ -2105,13 +2153,82 @@ pub fn module_inputs(
     source: &str,
 ) -> Result<ModuleInputs, Error> {
     let (program, checked) = tooltip_checked_on(client, roots, cfg)?;
-    let body = tc_input_body(&program, &checked, source, Some(module));
-    let declarations = pretty_json(&TcInput {
-        schema: TC_INPUT_SCHEMA,
-        compiler: COMPILER_VERSION,
-        body,
-    })?;
-    let resolved = resolved_document(&program, source, module, 0)?;
+    module_documents(&program, &checked, source, Some(module), JsonLayout::Pretty)
+}
+
+/// Export a bootstrap packet and the independent Rust verdict from one check.
+///
+/// The declaration index uses constructor, operation and class tables, never
+/// tooltips or the inferred answers the worker is being asked to reproduce.
+/// A library target supplies its resolved owner and original source together.
+///
+/// # Errors
+/// Propagates ordinary Rust rejection and packet encoding failures.
+pub fn bootstrap_inputs(
+    client: &str,
+    roots: &[Root],
+    cfg: &Config,
+    library: Option<(&str, &str)>,
+) -> Result<(Checked, ModuleInputs), Error> {
+    checked_inputs(client, roots, cfg, library, JsonLayout::Pretty)
+}
+
+/// Encode the same documents as [`bootstrap_inputs`] without indentation for
+/// the checker, whose JSON reader would otherwise scan each padding byte.
+///
+/// # Errors
+/// Propagates frontend and packet encoding failures.
+pub fn worker_inputs(
+    client: &str,
+    roots: &[Root],
+    cfg: &Config,
+    library: Option<(&str, &str)>,
+) -> Result<(Checked, ModuleInputs), Error> {
+    checked_inputs(client, roots, cfg, library, JsonLayout::Compact)
+}
+
+/// Compact surface syntax for both the target and its dependencies.
+///
+/// # Errors
+/// Propagates parse and packet encoding failures.
+pub fn worker_surface(src: &str) -> Result<String, Error> {
+    super::dump_syntax::surface_syntax(src, JsonLayout::Compact)
+}
+
+fn checked_inputs(
+    client: &str,
+    roots: &[Root],
+    cfg: &Config,
+    library: Option<(&str, &str)>,
+    layout: JsonLayout,
+) -> Result<(Checked, ModuleInputs), Error> {
+    let (program, checked) =
+        run_front(client, roots, cfg, FrontRequest::Check)?.into_program_checked();
+    let (module, source) = library.map_or((None, client), |(owner, text)| (Some(owner), text));
+    let inputs = timing::timed_res(
+        cfg.timing(),
+        Phase::BootstrapEncode,
+        client,
+        || module_documents(&program, &checked, source, module, layout),
+        |_| RowExtras::default(),
+    )?;
+    Ok((checked, inputs))
+}
+
+fn module_documents(
+    program: &Program<CorePhase>,
+    checked: &Checked,
+    source: &str,
+    owner: Option<&str>,
+    layout: JsonLayout,
+) -> Result<ModuleInputs, Error> {
+    let declarations = declarations_document(program, checked, source, owner, layout)?;
+    let resolved = if let Some(module) = owner {
+        resolved_document(program, source, module, 0, layout)?
+    } else {
+        let map = SourceMap::new(source);
+        resolved_document(program, map.user(), "", map.prelude_len(), layout)?
+    };
     Ok(ModuleInputs {
         declarations,
         resolved,
@@ -2123,27 +2240,63 @@ fn resolved_document(
     user: &str,
     module: &str,
     base: usize,
+    layout: JsonLayout,
 ) -> Result<String, Error> {
+    // Project only the selected source region. Numbering is local to this
+    // document and does not change when the prepended prelude grows.
+    let relative = |s: Span| [s.start - base, s.end - base];
+    let bindings = program
+        .bindings
+        .get(module)
+        .into_iter()
+        .flatten()
+        .filter(|b| b.span.start >= base)
+        .enumerate()
+        .map(|(id, b)| {
+            let mut references: Vec<_> = b
+                .uses
+                .iter()
+                .copied()
+                .filter(|s| s.start >= base)
+                .map(relative)
+                .collect();
+            references.sort_unstable();
+            references.dedup();
+            ResolvedBinding {
+                id,
+                name: b.name.clone(),
+                span: relative(b.span),
+                uses: references,
+            }
+        })
+        .collect();
     let doc = ResolvedSyntax {
+        bindings,
         schema: RESOLVED_SYNTAX_SCHEMA,
         compiler: COMPILER_VERSION,
         source: ResolvedSource {
             digest: hash_hex(user).to_string(),
             text: user.to_string(),
         },
-        functions: resolved_functions(program, module, base),
+        functions: resolved_functions(program, module, base, layout),
     };
-    pretty_json(&doc)
+    layout.encode(&doc)
 }
 
 fn resolved_syntax_body(program: &Program<CorePhase>, src: &str) -> Vec<ResolvedFunction> {
-    resolved_functions(program, "", SourceMap::new(src).prelude_len())
+    resolved_functions(
+        program,
+        "",
+        SourceMap::new(src).prelude_len(),
+        JsonLayout::Pretty,
+    )
 }
 
 fn resolved_functions(
     program: &Program<CorePhase>,
     module: &str,
     user_start: usize,
+    layout: JsonLayout,
 ) -> Vec<ResolvedFunction> {
     program
         .fns
@@ -2162,7 +2315,7 @@ fn resolved_functions(
                         borrow: p.borrow,
                     })
                     .collect(),
-                body: resolved_node(&decl.body, user_start),
+                body: resolved_node(&decl.body, user_start, layout),
             })
         })
         .collect()

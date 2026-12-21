@@ -31,15 +31,24 @@ long prism_array_empty(void) {
     return (long)p;
 }
 
-long prism_array_new(long n, long init) {
+static long array_fill(long n, long init, int scratch) {
     if (n < 0) prism_array_oob();
-    long *p = prism_alloc(prism_ckd_ladd(n, 1)); /* cap = len = n */
+    long words = prism_ckd_ladd(n, 1);
+    long *p = scratch ? (long *)prism_bump(words) : prism_alloc(words);
     arr_setlen(p, n);
     for (long i = 0; i < n; i++) {
         prism_rc_inc(init);
         p[PRISM_ARR_ELEM0 + i] = init;
     }
     return (long)p;
+}
+
+long prism_array_new(long n, long init) {
+    return array_fill(n, init, 0);
+}
+
+long prism_array_scratch(long n, long init) {
+    return array_fill(n, init, 1);
 }
 
 long prism_array_len(long a) {

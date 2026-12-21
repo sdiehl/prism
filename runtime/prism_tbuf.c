@@ -35,10 +35,21 @@ static long *tbuf_alloc(long n) {
     return p;
 }
 
-long prism_tbuf_new(long n, long init) {
-    long *p = tbuf_alloc(n);
+static long tbuf_fill(long *p, long n, long init) {
     for (long i = 0; i < n; i++) tbuf_data(p)[i] = init;
     return (long)p;
+}
+
+long prism_tbuf_new(long n, long init) {
+    return tbuf_fill(tbuf_alloc(n), n, init);
+}
+
+long prism_tbuf_scratch(long n, long init) {
+    if (n < 0) prism_tbuf_oob();
+    long *p = prism_scratch_words(prism_ckd_ladd(n, 1));
+    if (!p) return prism_tbuf_new(n, init);
+    tbuf_setlen(p, n);
+    return tbuf_fill(p, n, init);
 }
 
 long prism_tbuf_len(long b) {
@@ -51,6 +62,79 @@ long prism_tbuf_get(long b, long i) {
     /* The raw word is boxed into an ordinary Int/Float cell; the borrowed buffer
        is dropped by the caller, so the returned element carries its own ref. */
     return prism_box(tbuf_data(p)[i]);
+}
+
+static double tbuf_float(long *data, long i) {
+    double x;
+    memcpy(&x, data + i, sizeof x);
+    return x;
+}
+
+static long tbuf_bits(double x) {
+    long bits;
+    memcpy(&bits, &x, sizeof bits);
+    return bits;
+}
+
+/* Both scans start at positive zero and round every addition in order. */
+static double tbuf_scan(long b, long *prefix) {
+    long *src = tbuf_data((long *)b);
+    double sum = 0.0;
+    for (long i = 0; i < prism_tbuf_len(b); ++i) {
+        sum += tbuf_float(src, i);
+        if (prefix) prefix[i] = tbuf_bits(sum);
+    }
+    return sum;
+}
+
+/* Positive IEEE doubles sort as unsigned integers. A NaN difference
+   signals non-convergence just like infinity. Empty buffers give zero. */
+long prism_tbuf_max_abs_diff(long a, long b) {
+    long n = prism_tbuf_len(a);
+    if (n != prism_tbuf_len(b)) prism_tbuf_oob();
+    long *x = tbuf_data((long *)a), *y = tbuf_data((long *)b);
+    unsigned long peak = 0;
+    for (long i = 0; i < n; ++i) {
+        unsigned long bits = (unsigned long)tbuf_bits(__builtin_fabs(tbuf_float(x, i) - tbuf_float(y, i)));
+        if (bits > peak) peak = bits;
+    }
+    const unsigned long inf = (unsigned long)tbuf_bits(__builtin_inf());
+    return prism_box((long)(peak > inf ? inf : peak));
+}
+
+long prism_tbuf_sum(long b) {
+    return prism_box(tbuf_bits(tbuf_scan(b, NULL)));
+}
+
+long prism_tbuf_prefix_sum(long b) {
+    long *out = tbuf_alloc(prism_tbuf_len(b));
+    tbuf_scan(b, tbuf_data(out));
+    return (long)out;
+}
+
+/* Check the last offset once, before any reads. The runtime is built with
+   contraction disabled. Preserve both intermediate roundings and sum order. */
+long prism_tbuf_sum_mul_add(long a, long b, long c, long base, long step, long n) {
+    /* Keep the Int tags until here. A heap integer is outside the index
+       domain and its address must never be interpreted as a stride. */
+    if (!(base & step & n & 1L)) prism_tbuf_oob();
+    base >>= 1;
+    step >>= 1;
+    n >>= 1;
+    long last;
+    if (base < 0 || step <= 0 || n < 0) prism_tbuf_oob();
+    if (n && (__builtin_mul_overflow(n - 1, step, &last) ||
+              __builtin_add_overflow(last, base, &last) ||
+              last >= prism_tbuf_len(a) || last >= prism_tbuf_len(b) ||
+              last >= prism_tbuf_len(c))) prism_tbuf_oob();
+
+    long *x = tbuf_data((long *)a), *y = tbuf_data((long *)b), *z = tbuf_data((long *)c);
+    double sum = 0.0;
+    for (long i = 0; i < n; i++) {
+        long p = base + i * step;
+        sum += tbuf_float(x, p) * tbuf_float(y, p) + tbuf_float(z, p);
+    }
+    return prism_box(tbuf_bits(sum));
 }
 
 /* Check the complete range before borrowing, copying or writing. */
@@ -107,4 +191,34 @@ long prism_tbuf_blit(long dst, long dstart, long src, long sstart, long n) {
     long *s = (long *)src;
     tbuf_range(s, sstart, n);
     return tbuf_write(dst, dstart, tbuf_data(s) + sstart, n);
+}
+
+/* Walk adjacent columns together. Each lane sums increasing p with
+   contraction disabled, including the initial addition to positive zero. */
+long prism_tbuf_matmul(long a, long b, long m, long k, long n) {
+    if (!(m & k & n & 1L)) prism_tbuf_oob();
+    m >>= 1;
+    k >>= 1;
+    n >>= 1;
+    long mk, kn, mn;
+    if (m < 0 || k < 0 || n < 0 ||
+        __builtin_mul_overflow(m, k, &mk) || mk != prism_tbuf_len(a) ||
+        __builtin_mul_overflow(k, n, &kn) || kn != prism_tbuf_len(b) ||
+        __builtin_mul_overflow(m, n, &mn) ||
+        (size_t)mn > PTRDIFF_MAX / sizeof(long) - PRISM_TBUF_ELEM0)
+        prism_tbuf_oob();
+    long result = prism_tbuf_new(mn, 0);
+    if (!mn || !k) return result;
+    long *x = tbuf_data((long *)a), *y = tbuf_data((long *)b);
+    long *restrict out = tbuf_data((long *)result);
+    for (long i = 0; i < m; ++i) {
+        for (long p = 0; p < k; ++p) {
+            double factor = tbuf_float(x, i * k + p);
+            for (long j = 0; j < n; ++j) {
+                double next = tbuf_float(out, i * n + j) + factor * tbuf_float(y, p * n + j);
+                out[i * n + j] = tbuf_bits(next);
+            }
+        }
+    }
+    return result;
 }

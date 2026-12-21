@@ -1,0 +1,13 @@
+effect Stop
+  stop() : Int
+
+fn main() =
+  var seen := 0
+  let answer =
+    handle (handle stop() with {
+        return x => x,
+        finally => seen := 1
+      }) with
+      stop() resume k => seen
+      return x => x
+  println(answer)
