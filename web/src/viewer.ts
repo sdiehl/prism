@@ -1159,7 +1159,7 @@ class Viewer {
       for (const m of marks) {
         const bare = short(text.slice(m.start, m.end));
         const seen = distinct.get(bare);
-        distinct.set(bare, seen && seen !== m.target ? "" : m.target);
+        distinct.set(bare, seen !== undefined && seen !== m.target ? "" : m.target);
       }
     }
     // Two interval sets over one text: highlight spans, which nearly partition it,

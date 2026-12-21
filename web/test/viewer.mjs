@@ -443,14 +443,15 @@ check(
   "and the effect row is linked as well",
   between(sig, "card-eff").includes('data-goto="Concurrent.Async"'),
 );
-// A signature drops the module from a name it links, so what a card shows is the
-// compiler's rendering with the qualifiers taken off. Compute it here from the refs,
-// independently of the renderer under test.
-const unqualify = (text, refs) => {
+// Drop a qualifier only when every reference with that short name points
+// to the same definition. Check each reference against its peers independently.
+const unqualify = (text, refs = []) => {
+  const bare = (r) => text.slice(r.start, r.end).split(".").at(-1);
   let out = "";
   let at = 0;
-  for (const r of refs ?? []) {
-    out += text.slice(at, r.start) + (text.slice(r.start, r.end).split(".").at(-1) ?? "");
+  for (const r of refs) {
+    const ambiguous = refs.some((other) => other.target !== r.target && bare(other) === bare(r));
+    out += text.slice(at, r.start) + (ambiguous ? text.slice(r.start, r.end) : bare(r));
     at = r.end;
   }
   return out + text.slice(at);
@@ -477,15 +478,19 @@ check(
 );
 // Shortening is off when it would make two different types look alike, which is
 // the ambiguity the qualification exists to resolve.
-const twin = { ...index.byId.get("Data.Vec.vempty"), ty: "(Data.Vec.Vec) -> Other.Vec" };
+const twin = {
+  ...index.byId.get("Data.Vec.vempty"),
+  ty: "(Data.Vec.Vec, Other.Vec) -> Data.Vec.Vec",
+};
 check(
-  "two names that would collide stay qualified",
+  "colliding names stay qualified even when one recurs",
   plain(
     viewer.painted(
       twin.ty,
       [
         { start: 1, end: 13, target: "Data.Vec.Vec" },
-        { start: 18, end: 27, target: "Other.Vec" },
+        { start: 15, end: 24, target: "Other.Vec" },
+        { start: 29, end: 41, target: "Data.Vec.Vec" },
       ],
       "",
       twin,
