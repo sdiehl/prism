@@ -2668,12 +2668,12 @@ The policy is one deprecation window wide: a deprecated name keeps working with 
 A `logic fn` declares a proof-level function, and `requires`/`ensures` clauses attach a precondition and postcondition to an ordinary `fn`. These are logical propositions over `Bool` and `Int`, not runtime code: they are validated during compilation, erased before executable Core, and insert no runtime check.
 
 ```prism
-logic fn between(x : Int, lo : Int, hi : Int) : Bool =
+logic fn within_bounds(x : Int, lo : Int, hi : Int) : Bool =
   lo <= x && x <= hi
 
 fn clamp(x : Int, lo : Int, hi : Int) : Int
   requires lo <= hi
-  ensures |r| between(r, lo, hi)
+  ensures |r| within_bounds(r, lo, hi)
   = if x < lo then lo else if x > hi then hi else x
 ```
 

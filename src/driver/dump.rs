@@ -290,10 +290,12 @@ pub fn dump(phase: DumpPhase, src: &str) -> Result<String, Error> {
     dump_at(phase, src, Path::new("."))
 }
 
+// Inline both hops on wasm so fixed browser requests discard unused dump phases.
 /// Like [`dump`], resolving any module imports relative to `base`.
 ///
 /// # Errors
 /// Fails on front-end errors or an unknown phase name.
+#[cfg_attr(target_arch = "wasm32", inline(always), allow(clippy::inline_always))]
 pub fn dump_at(phase: DumpPhase, src: &str, base: &Path) -> Result<String, Error> {
     dump_on(phase, src, &default_roots(base), &Config::from_env())
 }
@@ -302,9 +304,8 @@ pub fn dump_at(phase: DumpPhase, src: &str, base: &Path) -> Result<String, Error
 ///
 /// # Errors
 /// Fails on front-end errors or an unknown phase name.
-// One coherent dispatch match over every dump phase; splitting it into
-// single-use helpers would only scatter the phase table.
 #[allow(clippy::too_many_lines)]
+#[cfg_attr(target_arch = "wasm32", inline(always), allow(clippy::inline_always))]
 pub fn dump_on(phase: DumpPhase, src: &str, roots: &[Root], cfg: &Config) -> Result<String, Error> {
     match phase {
         DumpPhase::Tokens => {
