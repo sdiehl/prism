@@ -229,3 +229,66 @@ fn use() : Int = takes([true, false, true])
         "a field listing another type should not make a type shape-indexed, got: {msg}"
     );
 }
+
+#[test]
+fn named_matmul_checks_the_shared_extent_and_preserves_output_axes() {
+    assert_eq!(
+        output(include_str!("../fixtures/tier_cross/tensor_matmul.pr")),
+        "58\n64\n139\n154\n0\n0\n0\n0\n0\n3\n3\n0\n"
+    );
+    let mismatch = rejection(include_str!("../cases/shape/extent.pr"));
+    assert!(
+        mismatch.contains("{j: 2, k: 2}") && mismatch.contains("{j: 2, k: 3}"),
+        "{mismatch}"
+    );
+    let swapped = rejection(include_str!("../cases/shape/axes.pr"));
+    assert!(
+        swapped.contains("{j: 2, k: 2}") && swapped.contains("{i:"),
+        "{swapped}"
+    );
+}
+
+#[test]
+fn shape_axes_are_unique_naturals_and_distinct_from_effects() {
+    for (src, reason) in [
+        (
+            include_str!("../cases/shape/repeated.pr"),
+            "duplicate shape axis",
+        ),
+        (include_str!("../cases/shape/effect.pr"), "kind mismatch"),
+        (include_str!("../cases/shape/kind.pr"), "kind mismatch"),
+        (include_str!("../cases/shape/shared.pr"), "kind conflict"),
+        (include_str!("../cases/shape/ragged.pr"), "length mismatch"),
+    ] {
+        let error = rejection(src);
+        assert!(error.contains(reason), "{error}");
+    }
+}
+
+#[test]
+fn shape_parameters_and_open_rows_round_trip() {
+    for src in [
+        include_str!("../../lib/std/Data/Grid.pr"),
+        include_str!("../../lib/std/Data/StaticTensor.pr"),
+        include_str!("../fixtures/tier_cross/tensor_matmul.pr"),
+    ] {
+        crate::assert_format(src, src);
+    }
+}
+
+#[test]
+fn grid_dimensions_require_matching_natural_literals() {
+    for src in [
+        include_str!("../cases/shape/dim_large.pr"),
+        include_str!("../cases/shape/dim_negative.pr"),
+        include_str!("../cases/shape/dim_variable.pr"),
+    ] {
+        let err = rejection(src);
+        assert!(err.contains("Dim("), "{err}");
+    }
+    assert!(rejection(include_str!("../cases/shape/dim_wrong.pr")).contains("length mismatch"));
+    assert_eq!(
+        output(include_str!("../fixtures/tier_cross/grid.pr")),
+        "7\n-1\n-1\n0\n-1\n-1\n-1\n7\n7\n0\n"
+    );
+}

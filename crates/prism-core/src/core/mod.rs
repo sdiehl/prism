@@ -1,4 +1,5 @@
 mod allocation;
+pub mod arena_escape;
 pub mod builtins;
 pub mod cbpv;
 pub mod effect_abi;
@@ -14,6 +15,7 @@ pub mod identity_json;
 pub mod json;
 pub mod opt;
 pub mod pretty;
+pub mod ranges;
 pub mod shape;
 pub mod simd;
 pub mod tailrec;

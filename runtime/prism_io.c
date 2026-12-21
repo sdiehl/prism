@@ -186,7 +186,7 @@ long prism_prim_entropy(void) {
         fputs("fatal: entropy source unavailable\n", stderr);
         exit(EXIT_FAILURE);
     }
-    return (long)(v >> 1);
+    return prism_int_of_long((long)(v >> 1));
 }
 
 /* Wall-clock and monotonic reads, in nanoseconds, backing the `Clock` capability

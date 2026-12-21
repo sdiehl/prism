@@ -1,0 +1,60 @@
+-- | Dense row-major grids. The shape fixes the two dimensions at compile
+-- time. A grid stores only the cells, with no shape or stride lists.
+
+-- | A natural dimension witnessed by a non-negative integer literal
+-- smaller than 2^30, so byte offsets fit even in a square grid.
+opaque newtype Dim(n : Nat) = Extent(Int)
+
+-- | A flat grid. The y coordinate comes first and x varies fastest.
+opaque newtype Tensor(a, s : Shape) = Grid(FloatBuf)
+
+-- | Fill a rectangular grid. For example, `grid(2, 3, 0.0)` has shape
+-- `{y: 2, x: 3}`. The dimensions need no runtime storage after allocation.
+-- Use `t[i, j]` on concrete shapes. A bad read raises Fail. A bad write
+-- leaves the grid unchanged. Each coordinate is checked independently.
+pub fn grid(h : Dim(n), w : Dim(m), fill : Float) : Tensor(Float, {y: n, x: m}) =
+  let Extent(rows) = h
+  let Extent(cols) = w
+  Grid(tbuf_new(rows * cols, fill))
+
+-- | Share the flat buffer in row-major order.
+pub fn cells(t : Tensor(Float, s)) : FloatBuf =
+  match t of
+    Grid(b) => b
+
+fn entry(t : Tensor(Float, s), i : Int, j : Int, h : Int, w : Int) : Float =
+  if i >= 0 && i < h && j >= 0 && j < w then
+    tbuf_get(cells(t), i * w + j)
+  else
+    fail()
+
+-- The compiler passes both coordinates and both extents as scalars.
+-- lint: allow(L0103)
+fn put_entry(
+  t : Tensor(Float, s),
+  i : Int,
+  j : Int,
+  v : Float,
+  h : Int,
+  w : Int
+) : Tensor(Float, s) =
+  if i >= 0 && i < h && j >= 0 && j < w then
+    Grid(tbuf_set(cells(t), i * w + j, v))
+  else
+    t
+
+fn at_grid(t : Tensor(Float, s), key : List(Int), h : Int, w : Int) : Float =
+  match key of
+    [i, j] => entry(t, i, j, h, w)
+    _ => fail()
+
+fn grid_set(
+  t : Tensor(Float, s),
+  key : List(Int),
+  v : Float,
+  h : Int,
+  w : Int
+) : Tensor(Float, s) =
+  match key of
+    [i, j] => put_entry(t, i, j, v, h, w)
+    _ => t

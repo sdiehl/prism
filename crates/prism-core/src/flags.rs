@@ -88,6 +88,8 @@ pub enum CheckedPass {
     Ownership,
     Reuse,
     RefUpdate,
+    ArenaExit,
+    Ranges,
 }
 
 /// Shipping builds keep verifier failures fatal. Tests can also compare
@@ -121,6 +123,7 @@ pub struct EffectLowerOptions {
     pub(crate) fuel: PassFuel,
     pub(crate) effect_route: EffectRoute,
     pub(crate) state: Proposal,
+    pub(crate) arena: Proposal,
     quiet: bool,
     erasures: bool,
     thread_nontail: bool,
@@ -132,6 +135,7 @@ impl Default for EffectLowerOptions {
             fuel: PassFuel::default(),
             effect_route: EffectRoute::Auto,
             state: Proposal::default(),
+            arena: Proposal::default(),
             quiet: false,
             erasures: true,
             thread_nontail: true,
@@ -172,6 +176,7 @@ impl From<&DynFlags> for EffectLowerOptions {
             fuel: flags.pass_fuel,
             effect_route: flags.effect_route,
             state: flags.proposal(CheckedPass::State),
+            arena: flags.proposal(CheckedPass::ArenaExit),
             quiet: flags.quiet,
             erasures: flags.erasures,
             thread_nontail: flags.thread_nontail,

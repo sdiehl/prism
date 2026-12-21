@@ -1,0 +1,10 @@
+type Boxed = Boxed { values: Array(Int) }
+
+fn next() : Int ! {IO} =
+  println("next")
+  0
+
+fn main() : Unit ! {Fail, IO} =
+  var a : Boxed := Boxed { values = array_of_list([10, 20]) }
+  (a.values)[next()] += 3
+  println(show((a.values)[0] ?? 0))

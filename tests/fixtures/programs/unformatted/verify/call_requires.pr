@@ -1,0 +1,11 @@
+fn positive(x: Int): Int
+  requires x > 0
+  ensures |r| r > 0
+  = x
+
+fn good(x: Int): Int = if x > 0 then positive(x) else 0
+fn bad(): Int = positive(0)
+fn escape() = positive
+fn shadow(x: Int): Int =
+  let x = 0
+  positive(x)

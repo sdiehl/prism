@@ -80,6 +80,7 @@ static PrismBlock *prism_block_new(size_t cap) {
     PrismBlock *b = malloc(total);
     if (!b) { return NULL; }
     b->next = NULL;
+    PRISM_POISON(b->data, cap);
     b->cap = cap;
     b->off = 0;
     return b;
@@ -105,19 +106,21 @@ PrismArena *prism_arena_create(size_t block_size) {
  * only on allocation failure or a size/alignment overflow; a size of 0 yields a
  * valid aligned pointer that owns no bytes. */
 void *prism_arena_alloc_aligned(PrismArena *a, size_t size, size_t align) {
-    if (align < PRISM_ARENA_ALIGN) { align = PRISM_ARENA_ALIGN; }
     /* prism_align_up masks with align-1, which only rounds correctly for a power
      * of two; a stray non-power-of-two would silently mis-align every object.
      * Alignment is a compile-time-shaped input, so a violation is a codegen bug:
      * trap always rather than hand back a mis-aligned pointer. */
-    if ((align & (align - 1)) != 0) { abort(); }
+    if (!align || (align & (align - 1)) != 0) { abort(); }
+    if (align < PRISM_ARENA_ALIGN) { align = PRISM_ARENA_ALIGN; }
     for (;;) {
         PrismBlock *b = a->cur;
         size_t start;
         if (prism_block_fits(b, size, align, &start)) {
             b->off = start + size;
             a->used += size;
-            return (unsigned char *)b->data + start;
+            unsigned char *out = (unsigned char *)b->data + start;
+            PRISM_UNPOISON(out, size);
+            return out;
         }
         /* Does not fit the current block. Reuse the next block in the chain if
          * one survives from before a reset and is big enough; else grow. */
@@ -147,7 +150,10 @@ void *prism_arena_alloc(PrismArena *a, size_t size) {
 /* Reclaim every object in one step by rewinding all blocks, keeping the memory
  * for reuse. O(blocks), which is tiny; no per-object free. */
 void prism_arena_reset(PrismArena *a) {
-    for (PrismBlock *b = a->head; b; b = b->next) { b->off = 0; }
+    for (PrismBlock *b = a->head; b; b = b->next) {
+        PRISM_POISON(b->data, b->cap);
+        b->off = 0;
+    }
     a->cur = a->head;
     a->used = 0;
 }
@@ -158,6 +164,7 @@ void prism_arena_destroy(PrismArena *a) {
     PrismBlock *b = a->head;
     while (b) {
         PrismBlock *next = b->next;
+        PRISM_UNPOISON(b->data, b->cap);
         free(b);
         b = next;
     }

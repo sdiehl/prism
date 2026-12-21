@@ -303,6 +303,7 @@ impl Enc {
         while let Some(k) = pending.pop() {
             match k {
                 Kind::Type => self.out.push_str("kt"),
+                Kind::Shape => self.out.push_str("ks"),
                 Kind::Row => self.out.push_str("kr"),
                 Kind::Nat => self.out.push_str("kn"),
                 Kind::Fun(a, b) => {
@@ -389,6 +390,10 @@ impl Enc {
                 pending.push(Piece::Unbind(self.params.len()));
                 self.params.extend(vars.iter().cloned());
                 pending.push(Piece::Ty(body));
+            }
+            Ty::Shape(row) => {
+                self.out.push_str("<A>");
+                pending.push(Piece::Row(row));
             }
             Ty::RowLit(row) => {
                 self.out.push_str("<R>");

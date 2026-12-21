@@ -78,7 +78,9 @@ impl Tc<'_> {
         // (and value, for a write), and solve the read's result existential.
         for op in std::mem::take(&mut self.decl.index_ops) {
             let recv = self.apply(&op.recv);
-            let Some((kty, elem, writable)) = super::infer::index_container(&recv) else {
+            let Some((kty, elem, writable)) =
+                super::infer::index_container(&recv, self.session.data)
+            else {
                 return Err(ErrKind::NotIndexable { ty: recv.show() }.at(op.recv_span));
             };
             let elem = self.apply(&elem);
@@ -597,6 +599,7 @@ pub(super) fn build_classes(
         data.insert(
             dname.clone(),
             DataInfo {
+                wired: None,
                 evidence: Evidence::conservative(1),
                 params: vec![TypeParameter {
                     name: c.param.clone(),

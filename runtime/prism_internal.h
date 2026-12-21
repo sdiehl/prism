@@ -12,6 +12,20 @@
 #ifndef PRISM_INTERNAL_H
 #define PRISM_INTERNAL_H
 
+#if defined(__has_feature)
+#if __has_feature(address_sanitizer)
+#define PRISM_CELL_ASAN
+#endif
+#endif
+#if defined(PRISM_CELL_ASAN) || defined(__SANITIZE_ADDRESS__)
+#include <sanitizer/asan_interface.h>
+#define PRISM_POISON(p, size) ASAN_POISON_MEMORY_REGION(p, size)
+#define PRISM_UNPOISON(p, size) ASAN_UNPOISON_MEMORY_REGION(p, size)
+#else
+#define PRISM_POISON(p, size) ((void)0)
+#define PRISM_UNPOISON(p, size) ((void)0)
+#endif
+
 /* Portability: requires GCC >= 5 or Clang >= 3.8.
  * Uses __attribute__((destructor)) for the leak/reuse/effop report hooks and
  * __builtin_add_overflow/sub/mul for checked arithmetic. */
@@ -184,6 +198,9 @@ extern void *mi_calloc(size_t, size_t);
  * reference counting, the leak balance, and the rc==1 in-place / shared-copy
  * discipline apply to it unchanged. */
 #define PRISM_TBUF_TAG 0x54425546L
+/* Scratch words retain a real count for copy-on-write, but their storage
+ * belongs to the region and is never sent to the cell cache or free(). */
+#define PRISM_SCRATCH_TBUF_TAG 0x53544246L
 
 /* The one membership test over the inline-payload tag family above. A cell with
  * one of these tags stores bytes, limbs, or raw words behind its arity slot, so
@@ -194,7 +211,7 @@ extern void *mi_calloc(size_t, size_t);
  * admitting a new payload tag is one line, not four sites to keep in step. */
 static inline int prism_tag_has_payload(long tag) {
     return tag == PRISM_STR_TAG || tag == PRISM_BIG_TAG || tag == PRISM_BUF_TAG ||
-           tag == PRISM_TBUF_TAG;
+           tag == PRISM_TBUF_TAG || tag == PRISM_SCRATCH_TBUF_TAG;
 }
 
 /* The one membership test over the two spellings of a String value: bytes held

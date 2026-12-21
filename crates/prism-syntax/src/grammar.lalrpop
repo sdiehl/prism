@@ -6,7 +6,11 @@ use crate::kind::Kind;
 use crate::names;
 use crate::kw::{self, DEPRECATED, VIEW, MAKE, DECREASES, FROZEN, DROP_LOSS, PARTIAL};
 
-grammar;
+grammar(sites: &mut Vec<Span>);
+
+LocalName: String = {
+    <l:@L> <name:"ident"> <r:@R> => { sites.push(Span::new(l, r)); name },
+};
 
 extern {
     type Location = usize;
@@ -235,7 +239,7 @@ ImportName: String = {
 };
 
 PatternD: PatternDecl = {
-    <l:@L> "pattern" <name:"uid"> "(" <params:Comma<"ident">> ")" "for" <ty:"uid"> "=" <cs:PatClauses> <r:@R> =>?
+    <l:@L> "pattern" <name:"uid"> "(" <params:Comma<LocalName>> ")" "for" <ty:"uid"> "=" <cs:PatClauses> <r:@R> =>?
         pattern_decl(name, params, ty, cs, Span::new(l, r))
             .map_err(|error| lalrpop_util::ParseError::User { error }),
 };
@@ -374,7 +378,7 @@ ConvBody: (S<Expr>, Vec<(String, S<Expr>)>) = {
 };
 
 ConvField: (String, S<Expr>) = {
-    <name:"ident"> "=" <e:Expr> => (name, e),
+    <name:LocalName> "=" <e:Expr> => (name, e),
 };
 
 DropLoss: Vec<String> = {
@@ -457,13 +461,15 @@ Data: DataDecl = {
 // `DataDecl` makes it nominally distinct and matchable with zero typechecker or
 // core change. (Boxed rather than zero-cost; the representation is one field.)
 Newtype: DataDecl = {
-    <l:@L> "newtype" <name:"uid"> <params:TyParams?> "=" <c:Ctor> <d:Derives?> <r:@R> =>? {
+    <l:@L> "newtype" <name:"uid"> <params:KindedTyParams?> "=" <c:Ctor> <d:Derives?> <r:@R> =>? {
         if c.args.len() != 1 {
             return Err(lalrpop_util::ParseError::User {
                 error: (Span::new(l, r), format!("newtype `{name}` must have exactly one field")),
             });
         }
-        Ok(DataDecl { name, params: params.unwrap_or_default(), param_kinds: Vec::new(), ctors: vec![c], deriving: d.unwrap_or_default(), newtype: true, span: Span::new(l, r) })
+        let (params, mut param_kinds) = params.unwrap_or_default();
+        if param_kinds.iter().all(|k| *k == Kind::Type) { param_kinds.clear(); }
+        Ok(DataDecl { name, params, param_kinds, ctors: vec![c], deriving: d.unwrap_or_default(), newtype: true, span: Span::new(l, r) })
     },
 };
 
@@ -501,12 +507,13 @@ KindedTyParam: (String, Kind) = {
     <l:@L> <s:"ident"> ":" <k:"uid"> <r:@R> =>? {
         let kind = match k.as_str() {
             kw::KIND_ROW => Kind::Row,
+            kw::KIND_SHAPE => Kind::Shape,
             kw::KIND_TYPE => Kind::Type,
             kw::KIND_NAT => Kind::Nat,
             other => return Err(lalrpop_util::ParseError::User {
                 error: (Span::new(l, r), format!(
-                    "unknown kind `{other}` (expected `{}`, `{}`, or `{}`)",
-                    kw::KIND_TYPE, kw::KIND_ROW, kw::KIND_NAT,
+                    "unknown kind `{other}` (expected `{}`, `{}`, `{}`, or `{}`)",
+                    kw::KIND_TYPE, kw::KIND_ROW, kw::KIND_SHAPE, kw::KIND_NAT,
                 )),
             }),
         };
@@ -535,6 +542,30 @@ CtorArgs: Vec<Ty> = { "(" <ts:Comma<TypeArg>> ")" => ts };
 TypeArg: Ty = {
     Type,
     "{" <ls:Comma<EffLabel>> <tl:RowTail?> "}" => Ty::RowLit(Row::Cons(ls, tl)),
+    "{" <ls:CommaPlus<Axis>> <tl:RowTail?> "}" =>? {
+        let mut names = std::collections::BTreeSet::new();
+        for axis in &ls {
+            if !names.insert(&axis.name) {
+                return Err(lalrpop_util::ParseError::User {
+                    error: (axis.span, format!("duplicate shape axis `{}`", axis.name)),
+                });
+            }
+        }
+        Ok(Ty::Shape(Row::Cons(ls, tl)))
+    },
+    DimensionLiteral,
+};
+
+Axis: EffLabel = {
+    <l:@L> <s:"ident"> <r:@R> ":" <dim:AxisDimension> => EffLabel::at(s, vec![dim], Span::new(l, r)),
+};
+
+AxisDimension: Ty = {
+    <s:"ident"> => Ty::Var(s),
+    DimensionLiteral,
+};
+
+DimensionLiteral: Ty = {
     // A type-level natural literal in a dimension position (`Vec(Int, 3)`). A
     // suffixed literal (`3i64`) is a value-level width and has no meaning as a
     // dimension, so it is rejected here; the value must fit `u64`.
@@ -729,8 +760,8 @@ WhereBlock: Vec<(String, S<Expr>)> = {
 };
 
 WhereBind: (String, S<Expr>) = {
-    <name:"ident"> "=" <e:Expr> => (name, e),
-    <name:"ident"> "=" <e:BlockExpr> => (name, e),
+    <name:LocalName> "=" <e:Expr> => (name, e),
+    <name:LocalName> "=" <e:BlockExpr> => (name, e),
 };
 
 ExprOrBlock: S<Expr> = { Expr, BlockExpr };
@@ -747,10 +778,10 @@ Stmts: S<Expr> = {
     <l:@L> <e:Expr> "v;" <rest:Stmts> <r:@R> => seq_stmt(e, rest, l, r),
     <l:@L> "if" <c:Expr> "then" <t:ExprOrBlock> <tail:OpenIfTail> <r:@R> =>
         open_if(c, t, tail, l, r),
-    <l:@L> "let" <x:"ident"> "=" <v:Expr> ("in")? "v;" <rest:Stmts> <r:@R> =>
-        let_stmt(x, v, rest, l, r),
-    <l:@L> "let" <x:"ident"> "=" <v:BlockExpr> "v;" <rest:Stmts> <r:@R> =>
-        let_stmt(x, v, rest, l, r),
+    <l:@L> "let" <xl:@L> <x:LocalName> <xr:@R> "=" <v:Expr> ("in")? "v;" <rest:Stmts> <r:@R> =>
+        let_stmt(x, Span::new(xl, xr), v, rest, l, r),
+    <l:@L> "let" <xl:@L> <x:LocalName> <xr:@R> "=" <v:BlockExpr> "v;" <rest:Stmts> <r:@R> =>
+        let_stmt(x, Span::new(xl, xr), v, rest, l, r),
     // The pattern binding and its early-return form. The `in` and the layout
     // `v;` are spelled out rather than folded into optionals so that the token
     // after the value decides the form with one token of lookahead: an `else`
@@ -768,13 +799,13 @@ Stmts: S<Expr> = {
         let_else(p, v, fb, rest, l),
     <l:@L> "let" <p:LetPat> "=" <v:BlockExpr> "v;" "else" <fb:ExprOrBlock> "v;" <rest:Stmts> =>
         let_else(p, v, fb, rest, l),
-    <l:@L> "var" <x:"ident"> <ty:(":" <Type>)?> ":=" <v:Expr> "v;" <rest:Stmts> <r:@R> =>
+    <l:@L> "var" <x:LocalName> <ty:(":" <Type>)?> ":=" <v:Expr> "v;" <rest:Stmts> <r:@R> =>
         var_decl(x, ty, v, rest, l, r),
     // The `with` family. Each form takes an optional `; <Stmts>` continuation:
     // present, it is the block the `with` wraps; absent (a trailing `with` with
     // nothing after it), `with_rest` substitutes the rejection sentinel so a
     // single desugar pass reports the one "nothing to wrap" diagnostic.
-    <l:@L> "with" <x:"ident"> "<-" "handler" <arms:HandleArms> <rest:("v;" <Stmts>)?> <r:@R> =>
+    <l:@L> "with" <x:LocalName> "<-" "handler" <arms:HandleArms> <rest:("v;" <Stmts>)?> <r:@R> =>
         Spanned::new(Expr::Sugar(Sugar::NamedHandle(x, Box::new(with_rest(rest, l, r)), arms)), Span::new(l, r)),
     // The usage-row position on a handler instance (`with h <- handler @ {local}`)
     // is reserved but deliberately has no production: the layout lexer opens the
@@ -782,7 +813,7 @@ Stmts: S<Expr> = {
     // and no program can give it a meaning. When the handler fact is
     // implemented, the layout opener learns about `@` and the form gains its
     // real grammar; until then old attempts fail as a plain parse error.
-    <l:@L> "with" <x:"ident"> "<-" <c:Call> <rest:("v;" <Stmts>)?> <r:@R> =>
+    <l:@L> "with" <x:LocalName> "<-" <c:Call> <rest:("v;" <Stmts>)?> <r:@R> =>
         with_stmt(Some(x), c, with_rest(rest, l, r), l, r),
     <l:@L> "with" <c:Call> <rest:("v;" <Stmts>)?> <r:@R> =>
         with_stmt(None, c, with_rest(rest, l, r), l, r),
@@ -964,12 +995,12 @@ AType: Ty = {
 pub Expr: S<Expr> = {
     <l:@L> "if" <c:Expr> "then" <t:ExprOrBlock> <e:IfElse> <r:@R> =>
         Spanned::new(Expr::If(Box::new(c), Box::new(t), Box::new(e)), Span::new(l, r)),
-    <l:@L> "let" <x:"ident"> "=" <v:Expr> "in" <b:Expr> <r:@R> =>
+    <l:@L> "let" <x:LocalName> "=" <v:Expr> "in" <b:Expr> <r:@R> =>
         Spanned::new(Expr::Let(x, Box::new(v), Box::new(b)), Span::new(l, r)),
     <l:@L> "let" <p:LetPat> "=" <v:Expr> "in" <b:Expr> =>
         let_pat(p, v, b, l),
-    <l:@L> "\\" "(" <ps:Params> ")" "->" <b:Expr> <r:@R> =>
-        Spanned::new(Expr::Lam(ps, Box::new(b)), Span::new(l, r)),
+    <l:@L> "\\" "(" <ps:Comma<LambdaParam>> ")" "->" <b:Expr> <r:@R> =>
+        Spanned::new(Expr::Lam(params(ps), Box::new(b)), Span::new(l, r)),
     <l:@L> "match" <s:Pipe> "of" <arms:MatchArms> <r:@R> =>
         Spanned::new(Expr::Match(Box::new(s), arms), Span::new(l, r)),
     <l:@L> "handle" <body:Expr> "with" <marker:"ident"> <arms:HandleArms> <r:@R> =>?
@@ -998,7 +1029,7 @@ pub Expr: S<Expr> = {
     <l:@L> <kw:"ident"> "type" <name:ReflectTarget> <r:@R> =>?
         reflect_expr(&kw, ReflectKind::Type, name, Span::new(l, r))
             .map_err(|error| lalrpop_util::ParseError::User { error }),
-    <l:@L> "for" <x:"ident"> "in" <s:Pipe> <qs:("," <Qual>)*> "do" <body:ExprOrBlock> <r:@R> =>
+    <l:@L> "for" <x:LocalName> "in" <s:Pipe> <qs:("," <Qual>)*> "do" <body:ExprOrBlock> <r:@R> =>
         Spanned::new(Expr::Sugar(Sugar::For(x, Box::new(s), qs, Box::new(body))), Span::new(l, r)),
     <l:@L> "while" <c:Expr> "do" <body:ExprOrBlock> <r:@R> =>
         Spanned::new(Expr::Sugar(Sugar::While(Some(Box::new(c)), Box::new(body))), Span::new(l, r)),
@@ -1034,7 +1065,7 @@ Default: S<Expr> = {
 };
 
 Qual: Qualifier = {
-    "let" <x:"ident"> "=" <e:Pipe> => Qualifier::Bind(x, e),
+    "let" <x:LocalName> "=" <e:Pipe> => Qualifier::Bind(x, e),
     "if" <g:Pipe> => Qualifier::Guard(g),
 };
 
@@ -1085,7 +1116,7 @@ CArms: Vec<CatchArm> = {
 };
 
 CatchArm: CatchArm = {
-    <l:@L> <n:"uid"> <bs:("(" <Comma<"ident">> ")")?> "=>" <body:ExprOrBlock> <r:@R> =>
+    <l:@L> <n:"uid"> <bs:("(" <Comma<LocalName>> ")")?> "=>" <body:ExprOrBlock> <r:@R> =>
         CatchArm { name: n, binders: bs.unwrap_or_default(), body, span: Span::new(l, r) },
 };
 
@@ -1098,13 +1129,13 @@ HArms: Vec<HandlerArm> = {
 // word is a contextual identifier validated in the action; `many` is rejected
 // here because the multishot clause takes no keyword.
 HandlerArm: HandlerArm = {
-    "return" <x:"ident"> "=>" <body:ExprOrBlock> => HandlerArm::Return(x, body),
+    "return" <x:LocalName> "=>" <body:ExprOrBlock> => HandlerArm::Return(x, body),
     // Multishot clause. The canonical form names the continuation after `resume`
     // (`op(params) resume k => ...`), giving it a visibly special position rather
     // than a final parameter. The retired trailing-continuation form (`op(params,
     // k) => ...`) is still accepted during migration: an empty `ResumeTail` takes
     // the last parenthesized binder as the continuation.
-    <l:@L> <name:"ident"> "(" <all:Comma<"ident">> ")" <tail:ResumeTail> "=>" <body:ExprOrBlock> <r:@R> =>?
+    <l:@L> <name:"ident"> "(" <all:Comma<LocalName>> ")" <tail:ResumeTail> "=>" <body:ExprOrBlock> <r:@R> =>?
         match tail {
             Some(k) => Ok(HandlerArm::Op(name, all, k, body)),
             // The retired trailing-continuation form parses structurally so the
@@ -1113,14 +1144,14 @@ HandlerArm: HandlerArm = {
                 error: (Span::new(l, r), MIGRATE_RESUME.to_string()),
             }),
         },
-    <l:@L> <g:"ident"> <r:@R> <name:"ident"> "(" <params:Comma<"ident">> ")" "=>" <body:ExprOrBlock> =>?
+    <l:@L> <g:"ident"> <r:@R> <name:"ident"> "(" <params:Comma<LocalName>> ")" "=>" <body:ExprOrBlock> =>?
         match Grade::parse(&g) {
             Some(Grade::Once) => Ok(HandlerArm::Sugar(SugarArm::Once(name, params, body))),
             Some(Grade::Never) => Ok(HandlerArm::Sugar(SugarArm::Never(name, params, body))),
             Some(Grade::Many) => Err(lalrpop_util::ParseError::User { error: (Span::new(l, r), GRADE_MANY_CLAUSE.to_string()) }),
             None => Err(lalrpop_util::ParseError::User { error: (Span::new(l, r), grade_word_msg(&g)) }),
         },
-    "val" <name:"ident"> "=" <body:ExprOrBlock> => HandlerArm::Sugar(SugarArm::Val(name, body)),
+    "val" <name:LocalName> "=" <body:ExprOrBlock> => HandlerArm::Sugar(SugarArm::Val(name, body)),
     // The cleanup clause `finally => body`. The word is contextual, validated
     // in the action like `resume`, so it stays an ordinary identifier elsewhere;
     // any other bare word before `=>` is the pointed clause-shape error.
@@ -1141,7 +1172,7 @@ HandlerArm: HandlerArm = {
 // error rather than a bare parse failure.
 ResumeTail: Option<String> = {
     () => None,
-    <l:@L> <rw:"ident"> <k:"ident"> <r:@R> =>? {
+    <l:@L> <rw:"ident"> <k:LocalName> <r:@R> =>? {
         if rw == kw::RESUME {
             Ok(Some(k))
         } else {
@@ -1215,11 +1246,11 @@ RecordPatFields: (Vec<(String, S<Pattern>)>, bool) = {
 
 RecordPatField: (String, S<Pattern>) = {
     <n:"ident"> "=" <p:Pattern> => (n, p),
-    <l:@L> <n:"ident"> <r:@R> => (n.clone(), Spanned::new(Pattern::Var(n), Span::new(l, r))),
+    <l:@L> <n:LocalName> <r:@R> => (n.clone(), Spanned::new(Pattern::Var(n), Span::new(l, r))),
 };
 
 PatAtom: S<Pattern> = {
-    <l:@L> <v:"ident"> <r:@R> =>
+    <l:@L> <v:LocalName> <r:@R> =>
         Spanned::new(if v == names::WILD { Pattern::Wild } else { Pattern::Var(v) }, Span::new(l, r)),
     <l:@L> <n:"int"> <r:@R> =>
         Spanned::new(Pattern::Int(n), Span::new(l, r)),
@@ -1457,9 +1488,14 @@ CallTight: S<Expr> = {
     Atom,
 };
 
+// Only named functions can supply missing arguments at call sites.
+LambdaParam: Param = {
+    <b:"borrow"?> <p:Pattern> <ty:Ann?> => param(b.is_some(), p, ty, None),
+};
+
 TrailerParams: Vec<Param> = {
     () => vec![],
-    "(" <first:Param> <rest:("," <Param>)*> ")" => {
+    "(" <first:LambdaParam> <rest:("," <LambdaParam>)*> ")" => {
         let mut v = vec![first]; v.extend(rest); params(v)
     },
 };
@@ -1521,7 +1557,7 @@ Atom: S<Expr> = {
     // prefix) steps by b-a.
     <l:@L> "[" <pre:CommaPlus<Expr>> ".." <hi:Expr> "]" <r:@R> =>
         Spanned::new(Expr::Sugar(Sugar::Range(pre, Box::new(hi))), Span::new(l, r)),
-    <l:@L> "[" <head:Pipe> "for" <x:"ident"> "in" <s:Pipe> <qs:("," <Qual>)*> "]" <r:@R> =>
+    <l:@L> "[" <head:Pipe> "for" <x:LocalName> "in" <s:Pipe> <qs:("," <Qual>)*> "]" <r:@R> =>
         Spanned::new(Expr::Sugar(Sugar::Comp(Box::new(head), x, Box::new(s), qs)), Span::new(l, r)),
     <l:@L> <n:"uid"> "{" <fields:Comma<RecordExprField>> "}" <r:@R> =>
         Spanned::new(Expr::RecordCreate(n, fields), Span::new(l, r)),

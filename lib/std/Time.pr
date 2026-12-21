@@ -548,6 +548,7 @@ pub fn parse_rfc3339(s : String) : Option(Wall) =
       (Some(y), Some(mo), Some(d), Some(hh), Some(mm), Some(ss)) =>
         if (in_range(mo, 1, 12)
             && in_range(d, 1, 31)
+            && civil_from_days(days_from_civil(y, mo, d)) == (y, mo, d)
             && in_range(hh, 0, 23)
             && in_range(mm, 0, 59)
             && in_range(ss, 0, 60)) then

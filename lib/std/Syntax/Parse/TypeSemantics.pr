@@ -45,7 +45,7 @@ fn validate_usage_facts(
     fact :: rest =>
       if not(known_usage_fact(fact)) then
         Err("unknown usage fact `{fact}`")
-      elif has_usage_fact(fact, accepted) then
+      elif has_name(fact, accepted) then
         Err("duplicate usage fact `{fact}`")
       else
         match conflicting_usage_fact(fact, accepted) of
@@ -96,14 +96,14 @@ fn conflicting_usage_fact(
       else
         conflicting_usage_fact(fact, rest)
 
-fn has_usage_fact(fact : String, facts : List(String)) : Bool =
+fn has_name(fact : String, facts : List(String)) : Bool =
   match facts of
     [] => false
     x :: rest =>
       if x == fact then
         true
       else
-        has_usage_fact(fact, rest)
+        has_name(fact, rest)
 
 fn insert_usage_fact(fact : String, facts : List(String)) : List(String) =
   match facts of
@@ -113,3 +113,21 @@ fn insert_usage_fact(fact : String, facts : List(String)) : List(String) =
         Cons(fact, facts)
       else
         Cons(x, insert_usage_fact(fact, rest))
+
+-- | Shape labels are unique, independently of their dimensions.
+pub fn validate_shape(start : Cursor, row : Row, end_pos : Cursor) : Parsed(Ty) =
+  match duplicate_axis(row.labels, []) of
+    None => PTook(TyShape(row), end_pos)
+    Some(name) =>
+      PFault(
+          refuse(cursor_since(start, end_pos), "duplicate shape axis `{name}`"),
+        )
+
+fn duplicate_axis(axes : List(EffLabel), seen : List(String)) : Option(String) =
+  match axes of
+    [] => None
+    axis :: rest =>
+      if has_name(axis.name, seen) then
+        Some(axis.name)
+      else
+        duplicate_axis(rest, Cons(axis.name, seen))

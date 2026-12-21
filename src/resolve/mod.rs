@@ -21,11 +21,12 @@ use std::path::{Path, PathBuf};
 
 use marginalia::Span;
 
-use crate::error::{suggest, Error, TypeError};
+use crate::error::{suggest, ErrKind, Error, TypeError};
 use crate::stdlib::STDLIB;
 use crate::syntax::ast::{
-    Constraint, Decl, EffLabel, Expr, HandlerArm, ImportDecl, MigrationDir, MigrationRoute, Param,
-    Pattern, PreludeCapture, Program, Qualifier, Row, Sugar, SugarArm, Surface, Ty, S,
+    Binding, Constraint, Decl, EffLabel, Expr, HandlerArm, ImportDecl, MigrationDir,
+    MigrationRoute, NameSites, Param, Pattern, PreludeCapture, Program, Qualifier, Row, Sugar,
+    SugarArm, Surface, Ty, S,
 };
 use crate::syntax::desugar::routes_to_current;
 use crate::{kw, names};
@@ -156,6 +157,22 @@ struct ScopeSet<'a> {
 /// For an own definition that is `Module.name`; for a `pub import` re-export it
 /// is the original definition's canonical symbol.
 type Exports = BTreeMap<String, CanonicalName>;
+
+/// A resolved name denotes one definition. Prelude shadowing has already
+/// qualified the displaced definition, so it never counts as a duplicate.
+pub(crate) fn runtime_names(prog: &Program) -> Result<BTreeSet<String>, TypeError> {
+    let mut seen = BTreeSet::new();
+    for d in &prog.fns {
+        if !seen.insert(d.name.clone()) {
+            return Err(ErrKind::DuplicateDecl {
+                kind: "function".into(),
+                name: d.name.clone(),
+            }
+            .at(d.span));
+        }
+    }
+    Ok(seen)
+}
 
 /// Visit every top-level binder with the span of the declaration that introduces
 /// it. A constructor takes its data declaration's span, since it is introduced by
@@ -292,7 +309,7 @@ struct ModInfo {
 
 /// Resolve a program that may import other modules, loading them under `base`.
 ///
-/// Import-free programs take the single-module [`resolve`] fast path unchanged.
+/// Import-free programs also record local binding identities.
 ///
 /// # Errors
 /// Fails on a missing or unparseable module, a cross-module name clash, an
@@ -311,9 +328,6 @@ pub fn resolve_modules(root: Program, base: &Path) -> Result<Program, Error> {
 /// Fails on a missing or unparseable module, a cross-module name clash, an
 /// undefined export, or an unresolved/ambiguous qualified reference.
 pub fn resolve_modules_in(root: Program, roots: &[Root]) -> Result<Program, Error> {
-    if is_single_region(&root) {
-        return Ok(resolve(root)?);
-    }
     let modules = load(&root, roots)?;
     resolve_loaded_modules(root, modules)
 }
@@ -348,15 +362,14 @@ pub(crate) fn resolve_loaded_module_units(
     root: Program,
     modules: Vec<Module>,
 ) -> Result<(Program, Vec<Module>), Error> {
-    let (root, modules, _) = resolve_loaded_module_units_seeing(root, modules, None)?;
+    let (root, modules, _) = resolve_loaded_module_units_seeing(root, modules, false)?;
     Ok((root, modules))
 }
 
 /// [`resolve_loaded_module_units`], additionally returning every reference the
 /// renamer resolved.
 ///
-/// With the root's source text at hand, local bindings and their uses are
-/// recorded as well (each module's own text is loaded with it).
+/// Tooling requests the local occurrence rows in addition to the binding table.
 ///
 /// # Errors
 /// Fails on a cross-module name clash, undefined export, or an unresolved or
@@ -364,11 +377,13 @@ pub(crate) fn resolve_loaded_module_units(
 pub(crate) fn resolve_loaded_module_units_seeing(
     root: Program,
     mut modules: Vec<Module>,
-    root_src: Option<&str>,
+    collect_local_refs: bool,
 ) -> Result<(Program, Vec<Module>, Seen), Error> {
-    if is_single_region(&root) {
-        return Ok((resolve(root)?, modules, Seen::default()));
-    }
+    let root = if is_single_region(&root) {
+        resolve(root)?
+    } else {
+        root
+    };
     let (mods, by_path) = module_infos(&modules)?;
 
     // The root is the empty-path module: its own names stay bare, so `main` and
@@ -395,7 +410,7 @@ pub(crate) fn resolve_loaded_module_units_seeing(
     let mut root = root;
     root.prelude_captures = prelude_captures(&root, &root_prelude_scope);
     let mut rw = Rw::new("", &root_scopes, &mods);
-    rw.src = root_src;
+    rw.collect_local_refs = collect_local_refs;
     let mut seen = rw.program(&mut root)?;
 
     // An imported module carries no prelude of its own, so its prelude halves
@@ -414,7 +429,7 @@ pub(crate) fn resolve_loaded_module_units_seeing(
             moved_prelude: &moved_prelude,
         };
         let mut rw = Rw::new(&path, &scopes, &mods);
-        rw.src = root_src.map(|_| m.source.as_str());
+        rw.collect_local_refs = collect_local_refs;
         let more = rw.program(&mut m.prog)?;
         seen.refs.extend(more.refs);
         seen.defs.extend(more.defs);
@@ -434,14 +449,11 @@ pub(crate) fn resolve_loaded_module_units_seeing(
 /// undefined export, or an unresolved/ambiguous qualified reference.
 pub fn resolve_modules_seeing(
     root: Program,
-    src: &str,
+    _src: &str,
     roots: &[Root],
 ) -> Result<(Program, Seen), Error> {
-    if root.imports.is_empty() {
-        return Ok((resolve(root)?, Seen::default()));
-    }
     let modules = load(&root, roots)?;
-    let (root, modules, seen) = resolve_loaded_module_units_seeing(root, modules, Some(src))?;
+    let (root, modules, seen) = resolve_loaded_module_units_seeing(root, modules, true)?;
     Ok((merge(root, modules), seen))
 }
 
@@ -789,6 +801,8 @@ fn add_reexports(
 fn merge(mut root: Program, modules: Vec<Module>) -> Program {
     for m in modules {
         let p = m.prog;
+        root.bindings.extend(p.bindings);
+        root.standard_types.extend(p.standard_types);
         root.types.extend(p.types);
         root.effects.extend(p.effects);
         root.errors.extend(p.errors);
@@ -871,11 +885,13 @@ pub struct Seen {
     pub defs: Vec<Definition>,
 }
 
-/// A name in local scope, and where its binder was written when the source text
-/// is at hand to find it.
+/// An index in the current module's binding table, never a source offset.
+#[derive(Clone, Copy)]
+struct BindingId(usize);
+
 struct Local {
     name: String,
-    at: Option<usize>,
+    id: Option<BindingId>,
 }
 
 /// A scope-aware rewriter for one module. References to the module's own
@@ -894,13 +910,12 @@ struct Rw<'a> {
     // user's. Always false for a module with no prelude prefix.
     in_prelude: bool,
     locals: Vec<Local>,
-    /// The module's own source text, present only when the caller wants local
-    /// occurrences. Most binders carry no span of their own, so a binder's offset
-    /// is found by searching the text its construct spans.
-    src: Option<&'a str>,
+    sites: NameSites,
+    bindings: Vec<Binding>,
+    collect_local_refs: bool,
     /// Every reference resolved so far, in walk order. See [`Occurrence`].
     occurrences: Vec<Occurrence>,
-    /// Every definition walked so far, recorded only when `src` is present.
+    /// Every definition walked so far.
     defs: Vec<Definition>,
     /// The declaration being rewritten (canonical name and span), recorded as the
     /// owner of each reference found inside it. Every site that walks an
@@ -923,7 +938,12 @@ impl<'a> Rw<'a> {
             mods,
             in_prelude: false,
             locals: Vec::new(),
-            src: None,
+            sites: NameSites {
+                tokens: BTreeMap::new(),
+                locals: BTreeSet::new(),
+            },
+            bindings: Vec::new(),
+            collect_local_refs: false,
             occurrences: Vec::new(),
             defs: Vec::new(),
             owner: (String::new(), Span::empty(0)),
@@ -939,6 +959,7 @@ impl<'a> Rw<'a> {
 
     // Rewrite `p` in place, returning every reference resolved along the way.
     fn program(mut self, p: &mut Program) -> Result<Seen, Error> {
+        self.sites = mem::take(&mut p.sites);
         // Record the promised family routes before rewriting any reference, so a
         // `T.Vk.upgrade` use resolves against the declared migration table.
         self.family_routes = p
@@ -952,6 +973,7 @@ impl<'a> Rw<'a> {
         // nothing about the `Net.Stream` that program declares: every later
         // question about opacity would then answer "transparent" for every
         // imported opaque type.
+        let standard = mem::take(&mut p.standard_types);
         let mut opaques = BTreeSet::new();
         for d in &mut p.types {
             self.at(d.span);
@@ -960,6 +982,9 @@ impl<'a> Rw<'a> {
             let written = mem::take(&mut d.name);
             d.name = self.canon(&written);
             self.define(&written, &d.name, &mut at);
+            if self.in_prelude || standard.contains(&written) {
+                p.standard_types.insert(d.name.clone());
+            }
             if opaque {
                 opaques.insert(d.name.clone());
             }
@@ -1071,8 +1096,9 @@ impl<'a> Rw<'a> {
             self.owner = (pat.name.clone(), pat.span);
             pat.for_ty = self.value(&pat.for_ty, pat.span);
             let base = self.locals.len();
+            let mut at = pat.span.start..pat.span.end;
             for x in &pat.params {
-                self.bind(x, None);
+                self.bind_in(x, &mut at);
             }
             self.expr(&mut pat.view);
             if let Some(make) = &mut pat.make {
@@ -1125,6 +1151,7 @@ impl<'a> Rw<'a> {
                 }
             }
         }
+        p.bindings.insert(self.module.to_owned(), self.bindings);
         match self.err.take() {
             Some(e) => Err(Error::Type(e.in_module(self.module))),
             None => Ok(Seen {
@@ -1138,7 +1165,7 @@ impl<'a> Rw<'a> {
     // is spelled in `at`, and move `at` past it so a member written after the
     // definition's own name is found after it.
     fn define(&mut self, written: &str, canonical: &str, at: &mut Range<usize>) {
-        if let Some(start) = self.find(written, at) {
+        if let Some(start) = self.site(written, at, false) {
             self.defs.push(Definition {
                 module: self.module.to_string(),
                 name: canonical.to_string(),
@@ -1185,7 +1212,7 @@ impl<'a> Rw<'a> {
                 self.expr(def);
             }
         }
-        let mut at = self.params_window(d.span.start, d.body.span.start);
+        let mut at = d.span.start..d.body.span.start;
         self.params(&d.params, &mut at);
         if let Some(t) = &mut d.ret {
             self.ty(t);
@@ -1302,6 +1329,7 @@ impl<'a> Rw<'a> {
                 for arm in arms {
                     let base = self.locals.len();
                     stk.descend(|stk| self.pat_step(stk, &mut arm.pat)).await;
+                    self.pat_binders(&arm.pat);
                     if let Some(g) = &mut arm.guard {
                         stk.descend(|stk| self.expr_step(stk, g)).await;
                     }
@@ -1457,7 +1485,6 @@ impl<'a> Rw<'a> {
                     let mut at = arm.span.start..arm.body.span.start;
                     // The exception's own name comes first; a binder spelled
                     // like it must not be found there.
-                    self.find(arm.name.rsplit('.').next().unwrap_or(&arm.name), &mut at);
                     for x in &arm.binders {
                         self.bind_in(x, &mut at);
                     }
@@ -1548,7 +1575,6 @@ impl<'a> Rw<'a> {
             }
             HandlerArm::Op(name, params, k, body) => {
                 let mut here = at.start..body.span.start;
-                self.find(name.rsplit('.').next().unwrap_or(name), &mut here);
                 *name = self.handler_op(name, span);
                 for x in params.iter() {
                     self.bind_in(x, &mut here);
@@ -1561,7 +1587,6 @@ impl<'a> Rw<'a> {
                 SugarArm::Once(name, params, body) | SugarArm::Never(name, params, body),
             ) => {
                 let mut here = at.start..body.span.start;
-                self.find(name.rsplit('.').next().unwrap_or(name), &mut here);
                 *name = self.handler_op(name, span);
                 for x in params.iter() {
                     self.bind_in(x, &mut here);
@@ -1591,92 +1616,75 @@ impl<'a> Rw<'a> {
                 }
                 None => self.bind_in(&p.name, at),
             }
-        }
-    }
-
-    fn pat_binders(&mut self, p: &S<Pattern>) {
-        for p in Pattern::walk(p) {
-            if let Pattern::Var(n) = &p.node {
-                let at = self.pat_binder(n, p.span);
-                self.bind(n, at);
+            if let Some(default) = &p.default {
+                at.start = at.start.max(default.span.end);
             }
         }
     }
 
-    // A declaration's parameters are written after its name, inside the first
-    // parenthesis, so the search starts there and the name cannot be mistaken for
-    // a parameter spelled like it.
-    fn params_window(&self, start: usize, end: usize) -> Range<usize> {
-        let open = self
-            .src
-            .and_then(|src| src.get(start..end))
-            .and_then(|text| text.find('('))
-            .map_or(end, |i| start + i + 1);
-        open..end
+    fn pat_binders(&mut self, p: &S<Pattern>) {
+        let base = self.locals.len();
+        for p in Pattern::walk(p) {
+            if let Pattern::Var(n) = &p.node {
+                let at = self.pat_binder(n, p.span);
+                // Each alternative of an or-pattern writes the same binder.
+                if let Some(id) = self.locals[base..]
+                    .iter()
+                    .find(|l| l.name == *n)
+                    .and_then(|l| l.id)
+                {
+                    if let Some(start) = at {
+                        self.record_use(id, n, Span::new(start, start + n.len()));
+                    }
+                } else {
+                    self.bind(n, at);
+                }
+            }
+        }
     }
 
-    // Bring `name` into scope, bound at `at` when its binder was found.
     fn bind(&mut self, name: &str, at: Option<usize>) {
-        if let Some(b) = at {
-            self.see_local(Span::new(b, b + name.len()), name, b);
-        }
+        let id = at.map(|start| {
+            let span = Span::new(start, start + name.len());
+            let id = BindingId(self.bindings.len());
+            self.bindings.push(Binding {
+                name: name.into(),
+                span,
+                uses: Vec::new(),
+            });
+            self.see_local(span, name, start);
+            id
+        });
         self.locals.push(Local {
             name: name.to_string(),
-            at,
+            id,
         });
     }
 
-    // Bring `name` into scope, its binder searched for in `at`.
+    // Restrict the cursor to actual binding productions. A preceding use in
+    // a parameter default cannot stand in for the following parameter.
     fn bind_in(&mut self, name: &str, at: &mut Range<usize>) {
-        let b = self.find(name, at);
-        self.bind(name, b);
+        let pos = self.site(name, at, true);
+        self.bind(name, pos);
     }
 
-    // The offset of the first whole-word `name` in `at`, and move `at` past it so
-    // the next binder of the same construct is searched for after this one.
-    fn find(&self, name: &str, at: &mut Range<usize>) -> Option<usize> {
-        let src = self.src?;
-        if name.is_empty() || name == "_" {
+    fn site(&self, name: &str, at: &mut Range<usize>, local: bool) -> Option<usize> {
+        if name.is_empty() || name == "_" || at.start >= at.end {
             return None;
         }
-        let text = src.get(at.clone())?;
-        let word = |c: char| c.is_ascii_alphanumeric() || c == '_';
-        let found = text.match_indices(name).find_map(|(i, _)| {
-            let before = text[..i].chars().next_back();
-            let after = text[i + name.len()..].chars().next();
-            (!before.is_some_and(word) && !after.is_some_and(word)).then_some(at.start + i)
+        let (&start, _) = self.sites.tokens.range(at.clone()).find(|(start, token)| {
+            token.as_str() == name && (!local || self.sites.locals.contains(start))
         })?;
-        at.start = found + name.len();
-        Some(found)
+        at.start = start + name.len();
+        Some(start)
     }
 
-    // Where a pattern variable was written. Its span is usually the name, but the
-    // binder of a statement `let x = e?` carries the scrutinee's span, so the
-    // name is then the last one written before it on the same line.
     fn pat_binder(&self, name: &str, span: Span) -> Option<usize> {
-        if let Some(s) = self.at_name(name, span) {
-            return Some(s.start);
-        }
-        let src = self.src?;
-        let line = src.get(..span.start)?.rfind('\n').map_or(0, |i| i + 1);
-        let mut at = line..span.start;
-        let mut last = None;
-        while let Some(b) = self.find(name, &mut at) {
-            last = Some(b);
-        }
-        last
+        self.site(name, &mut (span.start..span.end), true)
     }
 
-    // The name at the head of `span`, when the text there spells it. A use
-    // usually spans exactly its name; one a desugaring synthesized carries the
-    // span of the statement it came from (`total += i` reads `total` over the
-    // whole statement), whose head is still the name. A synthetic name no
-    // source spells is found nowhere.
     fn at_name(&self, name: &str, span: Span) -> Option<Span> {
-        let text = self.src?.get(span.start..span.end)?;
-        let rest = text.strip_prefix(name)?;
-        let word = |c: char| c.is_ascii_alphanumeric() || c == '_';
-        (!name.is_empty() && !rest.starts_with(word))
+        (self.sites.tokens.get(&span.start)? == name)
             .then(|| Span::new(span.start, span.start + name.len()))
     }
 
@@ -1687,10 +1695,6 @@ impl<'a> Rw<'a> {
 
     async fn pat_step(&mut self, stk: &mut Stk, p: &mut S<Pattern>) {
         match &mut p.node {
-            Pattern::Var(n) => {
-                let at = self.pat_binder(n, p.span);
-                self.bind(n, at);
-            }
             Pattern::Ctor(name, args) => {
                 *name = self.value(name, p.span);
                 for a in args {
@@ -1708,15 +1712,14 @@ impl<'a> Rw<'a> {
                     stk.descend(|stk| self.pat_step(stk, it)).await;
                 }
             }
-            // Constructor names inside every alternative need qualifying. The
-            // alternatives bind the same names, so the repeated `locals` pushes
-            // are duplicates of one set, which the scope walk tolerates.
+            // Qualify every alternative before binding their common variables.
             Pattern::Or(alts) => {
                 for alt in alts {
                     stk.descend(|stk| self.pat_step(stk, alt)).await;
                 }
             }
-            Pattern::Wild
+            Pattern::Var(_)
+            | Pattern::Wild
             | Pattern::Int(_)
             | Pattern::Float(_)
             | Pattern::Char(_)
@@ -1902,8 +1905,8 @@ impl<'a> Rw<'a> {
     /// the argument list after it.
     fn value_ref(&mut self, name: &str, span: Span) -> String {
         if let Some(l) = self.local(name) {
-            if let (Some(b), Some(at)) = (l.at, self.at_name(name, span)) {
-                self.see_local(at, name, b);
+            if let (Some(id), Some(at)) = (l.id, self.at_name(name, span)) {
+                self.record_use(id, name, at);
             }
             return name.to_string();
         }
@@ -1952,9 +1955,16 @@ impl<'a> Rw<'a> {
         });
     }
 
-    // Record a binder, or a use of one, bound at `binder`.
+    fn record_use(&mut self, id: BindingId, name: &str, span: Span) {
+        let binding = &mut self.bindings[id.0];
+        binding.uses.push(span);
+        let start = binding.span.start;
+        self.see_local(span, name, start);
+    }
+
+    // Project lexical identity to the existing offset-based editor protocol.
     fn see_local(&mut self, span: Span, name: &str, binder: usize) {
-        if span.is_empty() || self.src.is_none() {
+        if span.is_empty() || !self.collect_local_refs {
             return;
         }
         let (owner, owner_span) = &self.owner;

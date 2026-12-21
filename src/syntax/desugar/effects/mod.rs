@@ -159,37 +159,61 @@ fn expand(e: &S<Expr>, env: &Vars, cx: &Cx) -> Result<S<Expr<Core>>, TypeError> 
 // Each surface-only form rebuilds a sugar-free surface tree (a handler, a
 // stream, a field access) and re-runs `rw` on it, except `var`/named-handler
 // which have their own driver; nothing here returns sugar.
-// `recv[key] := value` rebinds the root variable as `root := index_set(..)`,
-// nesting one `IndexSet` per level for `grid[i][j] := v`. The base must be a
-// variable; returns the equivalent `Sugar::Assign` surface expr to rewrite.
-fn index_to_var_set<'a>(
-    mut recv: &'a S<Expr>,
-    mut key: &'a S<Expr>,
+// Evaluate each receiver and key in source order, then rebuild inside out.
+// The formatter still sees the surface read-back until this point.
+fn index_to_var_set(
+    mut recv: &S<Expr>,
+    key: &S<Expr>,
     mut value: S<Expr>,
     span: Span,
+    cx: &mut Cx,
 ) -> Result<S<Expr>, TypeError> {
-    loop {
-        let set = sp(
-            Expr::IndexSet(
-                Box::new(recv.clone()),
-                Box::new(key.clone()),
-                Box::new(value),
-            ),
+    let mut keys = vec![key];
+    while let Expr::Index(inner, key) = &recv.node {
+        keys.push(key);
+        recv = inner;
+    }
+    let Expr::Var(name) = &recv.node else {
+        return Err(ErrKind::IndexAssignBaseNotVar.at(recv.span));
+    };
+    let compound = value.synth
+        && matches!(&value.node, Expr::Bin(_, lhs, _) if lhs.synth && matches!(lhs.node, Expr::Index(..)));
+    let mut bindings = Vec::new();
+    let mut updates = Vec::new();
+    let mut base = recv.clone();
+    while let Some(key) = keys.pop() {
+        let mut index = key.clone();
+        if !keys.is_empty() || compound {
+            base = paths::bind_once(base, &mut bindings, cx);
+            index = paths::bind_once(index, &mut bindings, cx);
+        }
+        let read = || {
+            sp(
+                Expr::Index(Box::new(base.clone()), Box::new(index.clone())),
+                span,
+            )
+        };
+        if keys.is_empty() && compound {
+            if let Expr::Bin(_, lhs, _) = &mut value.node {
+                **lhs = read();
+            }
+        }
+        let next = (!keys.is_empty()).then(read);
+        updates.push((base, index));
+        let Some(child) = next else { break };
+        base = child;
+    }
+    for (base, key) in updates.into_iter().rev() {
+        value = sp(
+            Expr::IndexSet(Box::new(base), Box::new(key), Box::new(value)),
             span,
         );
-        match &recv.node {
-            Expr::Var(name) => {
-                return Ok(sp(
-                    Expr::Sugar(Sugar::Assign(name.clone(), Box::new(set))),
-                    span,
-                ));
-            }
-            Expr::Index(inner_recv, inner_key) => {
-                (recv, key, value) = (inner_recv, inner_key, set);
-            }
-            _ => return Err(ErrKind::IndexAssignBaseNotVar.at(recv.span)),
-        }
     }
+    let value = paths::with_bindings(bindings, value, span);
+    Ok(sp(
+        Expr::Sugar(Sugar::Assign(name.clone(), Box::new(value))),
+        span,
+    ))
 }
 
 fn rw_sugar(s: &Sugar<Surface>, span: Span, env: &Vars, cx: &mut Cx) -> Result<S<Expr>, TypeError> {
@@ -202,8 +226,7 @@ fn rw_sugar(s: &Sugar<Surface>, span: Span, env: &Vars, cx: &mut Cx) -> Result<S
         // `root := index_set(..)` surface form and rewrite that, so var-read
         // rewriting and the `put` emission go through the `Assign` path above.
         Sugar::IndexAssign(recv, key, value) => {
-            let assign = index_to_var_set(recv, key, (**value).clone(), span)?;
-            Ok(assign)
+            index_to_var_set(recv, key, (**value).clone(), span, cx)
         }
         // One nested handle per catch arm, first arm innermost. Each level is
         // a `never` clause for that error's throw op plus an identity

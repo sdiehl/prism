@@ -33,10 +33,12 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::{iter, ptr};
 
 use crate::core::builtins::Builtin;
+use crate::core::OpGrades;
 use crate::types::ty::{EffRow, Label};
 use crate::types::Type;
 use prism_common::fresh::Fresh;
 use prism_common::sym::Sym;
+use prism_syntax::ast::Grade;
 use prism_syntax::error::TypedCoreEffectLoweringFailure;
 use prism_syntax::names::{self, ALLOC_OP, ENTRY_POINT};
 
@@ -44,11 +46,11 @@ use super::super::specialize_support::Rewrite;
 use super::super::verify::VerifyEnv;
 use super::super::{
     verify, ArenaPrepared, CompSig, CoreFnSig, CoreInstantiation, CoreQuantifier, CoreType,
-    TypedBinder, TypedComp, TypedCompKind, TypedCore, TypedCoreFn, TypedValue, TypedValueKind,
-    UncheckedTypedCore,
+    TypedBinder, TypedComp, TypedCompKind, TypedCore, TypedCoreFn, TypedHandler, TypedValue,
+    TypedValueKind, UncheckedTypedCore,
 };
 use super::peel;
-use super::walk::{any_subcomp, each_subcomp, each_value};
+use super::walk::{any_subcomp, each_subcomp, each_value, subcomps};
 
 /// The binder hint for a cell an allocator handed out.
 const ARENA_CELL: &str = "arena_cell";
@@ -105,6 +107,74 @@ pub fn prepare(
     fns: Vec<TypedCoreFn>,
     env: &VerifyEnv,
 ) -> Result<TypedCore<ArenaPrepared>, TypedCoreEffectLoweringFailure> {
+    prepare_graded(fns, env, &OpGrades::new(), true)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Lifetime {
+    Closed,
+    Aborting,
+    Suspending,
+}
+
+// An installer can be shared by several instantiations. Use its least
+// restrictive caller. Only a never-resumed operation can unwind a live
+// stack region. Resumable calls and open rows require ordinary storage.
+fn lifetime(
+    fns: &[TypedCoreFn],
+    installers: &BTreeSet<Sym>,
+    env: &VerifyEnv,
+    grades: &OpGrades,
+) -> Lifetime {
+    let arities: BTreeMap<_, _> = fns
+        .iter()
+        .filter(|f| installers.contains(&f.name()))
+        .map(|f| (f.name(), f.params().len()))
+        .collect();
+    let mut mode = Lifetime::Closed;
+    for f in fns {
+        walk_arena(
+            f.body(),
+            |_| true,
+            |c| {
+                let TypedCompKind::Call { callee, args, .. } = c.kind() else {
+                    return;
+                };
+                if !installers.contains(callee) || mode == Lifetime::Suspending {
+                    return;
+                }
+                let row = c.sig().effects();
+                if arities.get(callee) != Some(&args.len()) || !matches!(row.tail(), EffRow::Empty)
+                {
+                    mode = Lifetime::Suspending;
+                    return;
+                }
+                for label in row.labels() {
+                    let mut ops = env
+                        .operations()
+                        .iter()
+                        .filter(|(_, sig)| sig.effect().name == label.name)
+                        .peekable();
+                    if ops.peek().is_none()
+                        || !ops.all(|(op, _)| grades.get(op) == Some(&Grade::Never))
+                    {
+                        mode = Lifetime::Suspending;
+                        return;
+                    }
+                    mode = Lifetime::Aborting;
+                }
+            },
+        );
+    }
+    mode
+}
+
+pub(super) fn prepare_graded(
+    mut fns: Vec<TypedCoreFn>,
+    env: &VerifyEnv,
+    grades: &OpGrades,
+    specialize: bool,
+) -> Result<TypedCore<ArenaPrepared>, TypedCoreEffectLoweringFailure> {
     let installers = installers(&fns);
     if installers.is_empty() {
         return finish(fns, env);
@@ -121,7 +191,8 @@ pub fn prepare(
         label: alloc.effect().clone(),
     };
     let roots = arena_roots(&fns, &installers);
-    if roots.is_empty() {
+    let lifetime = lifetime(&fns, &installers, env, grades);
+    if lifetime == Lifetime::Suspending {
         return finish(fns, env);
     }
     let graph = direct_graph(&fns);
@@ -130,13 +201,23 @@ pub fn prepare(
         &iter::once(Sym::new(ENTRY_POINT)).collect(),
         &otherwise_graph(&fns, &installers),
     );
-    let arena_only: BTreeSet<Sym> = arena_reachable.difference(&otherwise).copied().collect();
-    if arena_only.is_empty() {
-        return finish(fns, env);
-    }
+    // An error payload can outlive the activation without passing through
+    // its return clause. Keep constructors on the heap in this case. Scratch
+    // storage still requires a proof that it dies before any transfer.
+    let mut arena_only: BTreeSet<Sym> = if lifetime == Lifetime::Closed {
+        arena_reachable.difference(&otherwise).copied().collect()
+    } else {
+        BTreeSet::new()
+    };
 
+    let graph = if specialize && specialize_builder(&mut fns, &mut arena_only, &otherwise) {
+        direct_graph(&fns)
+    } else {
+        graph
+    };
     let gains = gains(&fns, &arena_only, &graph);
     let mut widen = Widen {
+        lifetime,
         alloc: &alloc,
         gains: &gains,
         fresh: Fresh::new(),
@@ -155,6 +236,98 @@ pub fn prepare(
         })
         .collect();
     finish(fns, env)
+}
+
+// One small recursive builder per program. Recursion justifies the code
+// budget: the additional body can remove a heap allocation on every step.
+const BUILDER_LIMIT: usize = 64;
+const BUILDER_NAME: &str = "arena_helper";
+
+struct Redirect {
+    arity: usize,
+    from: Sym,
+    to: Sym,
+}
+
+impl Rewrite for Redirect {
+    type Ctx = ();
+
+    fn after_comp(&mut self, _: &TypedComp, mut c: TypedComp, (): &()) -> TypedComp {
+        if let TypedCompKind::Call { callee, args, .. } = &mut c.kind {
+            if *callee == self.from && args.len() == self.arity {
+                *callee = self.to;
+            }
+        }
+        c
+    }
+}
+
+// A call under a closure may run after the region has closed. Exclude
+// such owners entirely rather than widening the closure's convention.
+fn direct_body(f: &TypedCoreFn) -> bool {
+    let mut direct = true;
+    walk_arena(
+        f.body(),
+        |_| {
+            direct = false;
+            false
+        },
+        |_| {},
+    );
+    direct && !installs_handler(f.body())
+}
+
+fn specialize_builder(
+    fns: &mut Vec<TypedCoreFn>,
+    arena_only: &mut BTreeSet<Sym>,
+    ordinary: &BTreeSet<Sym>,
+) -> bool {
+    // A caller returning a graph might promote the entire clone's output,
+    // paying for every cell twice. Only divert direct scalar consumers.
+    let consumes = |f: &TypedCoreFn| {
+        arena_only.contains(&f.name())
+            && matches!(
+                f.sig().body().result(),
+                CoreType::Source(Type::Int | Type::Float | Type::Bool | Type::Unit)
+            )
+            && direct_body(f)
+    };
+    let mut targets = BTreeSet::new();
+    for f in fns.iter().filter(|f| consumes(f)) {
+        all_calls(f.body(), &mut targets);
+    }
+    let Some(builder) = fns.iter().find(|f| {
+        targets.contains(&f.name())
+            && ordinary.contains(&f.name())
+            && f.sig().quantifiers().is_empty()
+            && f.sig().body().effects() == &EffRow::Empty
+            && subcomps(f.body()).take(BUILDER_LIMIT + 1).count() <= BUILDER_LIMIT
+            && direct_body(f)
+            && rewrites(f.body())
+            && subcomps(f.body()).any(|c| {
+                matches!(c.kind(),
+                TypedCompKind::Call { callee, .. } if *callee == f.name())
+            })
+    }) else {
+        return false;
+    };
+    let to = Sym::from(names::lowered(BUILDER_NAME, 0));
+    if fns.iter().any(|f| f.name() == to) {
+        return false;
+    }
+    let mut redirect = Redirect {
+        arity: builder.params().len(),
+        from: builder.name(),
+        to,
+    };
+    let mut version = redirect.rewrite_function_from_hooks(builder, &());
+    version.name = to;
+    for f in fns.iter_mut().filter(|f| consumes(f)) {
+        f.body = redirect.rewrite_comp_from_hooks(f.body(), &());
+    }
+    arena_only.insert(to);
+    fns.push(version);
+    true
 }
 
 /// The checked declaration of the operation this pass performs.
@@ -217,7 +390,7 @@ pub(crate) fn installs_handler(c: &TypedComp) -> bool {
 // entry may be excluded without excluding other uses of the same name.
 fn walk_arena<'a>(
     root: &'a TypedComp,
-    include: impl Fn(&TypedComp) -> bool,
+    mut include: impl FnMut(&TypedComp) -> bool,
     mut visit: impl FnMut(&'a TypedComp),
 ) {
     enum Node<'a> {
@@ -640,6 +813,7 @@ struct Cx {
 }
 
 struct Widen<'a> {
+    lifetime: Lifetime,
     alloc: &'a Alloc,
     gains: &'a BTreeSet<Sym>,
     fresh: Fresh,
@@ -753,10 +927,7 @@ impl Widen<'_> {
             Sym::from(names::lowered(ARENA_TOK, self.fresh.bump())),
             int.clone(),
         );
-        let out = TypedBinder::new(
-            Sym::from(names::lowered(ARENA_OUT, self.fresh.bump())),
-            result.clone(),
-        );
+
         let enter = TypedComp::new(
             CompSig::new(int.clone(), EffRow::Empty),
             TypedCompKind::StrBuiltin {
@@ -764,6 +935,41 @@ impl Widen<'_> {
                 instantiation: Vec::new(),
                 args: Vec::new(),
             },
+        );
+        if self.lifetime == Lifetime::Aborting {
+            // No constructor is region-owned here. Release on both normal
+            // completion and abandonment, leaving the actual result untouched.
+            let unit = CoreType::Source(Type::Unit);
+            let cleanup = TypedComp::new(
+                CompSig::new(unit.clone(), EffRow::Empty),
+                TypedCompKind::StrBuiltin {
+                    op: Builtin::ArenaExit,
+                    instantiation: vec![CoreInstantiation::Type(Type::Unit)],
+                    args: vec![
+                        super::abi::var(tok.name().as_str(), int),
+                        TypedValue::new(unit, TypedValueKind::Unit),
+                    ],
+                },
+            );
+            // Keep the allocation driver separate from the cleanup bracket.
+            let guarded = TypedComp::new(
+                handle.sig().clone(),
+                TypedCompKind::Handle {
+                    body: Box::new(handle),
+                    return_binder: None,
+                    return_body: None,
+                    finally_body: Some(Box::new(cleanup)),
+                    ops: TypedHandler::new(Vec::new()).expect("empty handler"),
+                },
+            );
+            return TypedComp::new(
+                CompSig::new(result, effects),
+                TypedCompKind::Bind(Box::new(enter), tok, Box::new(guarded)),
+            );
+        }
+        let out = TypedBinder::new(
+            Sym::from(names::lowered(ARENA_OUT, self.fresh.bump())),
+            result.clone(),
         );
         let exit = TypedComp::new(
             CompSig::new(result.clone(), EffRow::Empty),

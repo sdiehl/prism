@@ -1,5 +1,25 @@
 # Changelog
 
+## 0.33.0 - Cranberry
+
+- Verification checks call preconditions and rejects logic and runtime name clashes.
+- Compound index assignments evaluate each key once, including nested updates.
+- Duplicate functions, lambda defaults and out-of-range signed literals are rejected.
+- Instance methods and repeated inlining keep distinct binders separate.
+- Native entropy preserves all 63 bits as a nonnegative integer.
+- Fixed character literals in interpolation, negative list counts and invalid calendar dates.
+- Shape rows check named axes and dimensions in `Data.StaticTensor.matmul`.
+- `Data.Grid.grid(2, 3, 0.0)` infers both axes.
+- Native builds vectorize bounded FloatBuf updates, stencils and dense matrix products.
+- Tensor sums fuse multiply and add without rounding changes or temporary buffers.
+- Proven integer ranges let native loops skip overflow fallbacks and redundant bounds checks.
+- Local buffers and arrays can use arena storage. `with_arena` releases it when an error escapes.
+- Added persistent paged arrays, bit sets, deques, small maps and min-priority queues.
+- Go to definition and rename follow shadowed locals through resolved syntax v2 binding IDs.
+- Compact JSON cuts bootstrap packet size by 71% and decoding time by 21%.
+- Fixed native local state for resumed thunks stored in data and for aborts with pending cleanup.
+- macOS builds now produce identical binaries across output filenames.
+
 ## 0.32.0 - Wintergreen
 
 - The Prism checker matches Rust inference across all 95 standard library modules.

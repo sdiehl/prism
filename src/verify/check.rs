@@ -23,6 +23,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use crate::error::{ErrKind, TypeError};
 use crate::fmt::decl::fmt_ty;
+use crate::resolve::runtime_names;
 use crate::syntax::ast::{BinOp, Decl, Expr, Program, Span, Suffix, Ty, S};
 use crate::verify::logic::{Contract, LogicExpr, LogicSort, VarId};
 use crate::verify::{interface::VerificationInterface, normalize, wf};
@@ -107,14 +108,14 @@ impl Checker {
     }
 
     fn build_with(prog: &Program, record: bool) -> Result<Self, TypeError> {
-        let runtime_fns = prog.fns.iter().map(|d| d.name.clone()).collect();
+        let runtime_fns = runtime_names(prog)?;
         let mut checker = Self {
             logic: BTreeMap::new(),
             runtime_fns,
             record: record.then(|| RefCell::new(Vec::new())),
         };
         for d in &prog.logic_fns {
-            if checker.logic.contains_key(&d.name) {
+            if checker.logic.contains_key(&d.name) || checker.runtime_fns.contains(&d.name) {
                 return Err(ErrKind::LogicDuplicate {
                     name: d.name.clone(),
                 }

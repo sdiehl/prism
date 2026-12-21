@@ -12,6 +12,7 @@ use crate::types::{
     Checked, CtorInfo, DataInfo, EffOpInfo, InstInfo, NominalRepr, Type, TypeParameter,
     TypecheckSeed,
 };
+use crate::wired::WiredType;
 
 use super::identity::{interface_entry, ModuleInterface, ModuleInterfaceEntry};
 
@@ -45,6 +46,7 @@ enum KindWire {
     Row,
     Nat,
     Fun(Vec<KindTag>),
+    Shape,
 }
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize)]
@@ -53,6 +55,7 @@ enum KindTag {
     Row,
     Nat,
     Fun,
+    Shape,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -63,6 +66,8 @@ struct ValuePayload {
 
 #[derive(Serialize, Deserialize)]
 struct DataPayload {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    wired: Option<WiredType>,
     evidence: Evidence,
     params: Vec<String>,
     param_kinds: Vec<KindWire>,
@@ -228,6 +233,7 @@ pub(super) fn metadata_entries(
                 DATA_METADATA_KIND,
                 name,
                 &DataPayload {
+                    wired: info.wired,
                     evidence: info.evidence.clone(),
                     params: info.param_names(),
                     param_kinds: info.param_kinds().iter().map(kind_to_wire).collect(),
@@ -380,6 +386,7 @@ pub(super) fn rehydrate(
                     .insert_data(
                         entry.name.clone(),
                         DataInfo {
+                            wired: payload.wired,
                             evidence: payload.evidence,
                             params: payload
                                 .params
@@ -542,6 +549,7 @@ fn kind_to_wire(kind: &Kind) -> KindWire {
     match kind {
         Kind::Type => KindWire::Type,
         Kind::Row => KindWire::Row,
+        Kind::Shape => KindWire::Shape,
         Kind::Nat => KindWire::Nat,
         Kind::Fun(..) => {
             let mut tags = Vec::new();
@@ -550,6 +558,7 @@ fn kind_to_wire(kind: &Kind) -> KindWire {
                 tags.push(match kind {
                     Kind::Type => KindTag::Type,
                     Kind::Row => KindTag::Row,
+                    Kind::Shape => KindTag::Shape,
                     Kind::Nat => KindTag::Nat,
                     Kind::Fun(param, result) => {
                         pending.push(result);
@@ -569,6 +578,7 @@ fn kind_from_wire(kind: KindWire) -> Kind {
     match kind {
         KindWire::Type => Kind::Type,
         KindWire::Row => Kind::Row,
+        KindWire::Shape => Kind::Shape,
         KindWire::Nat => Kind::Nat,
         KindWire::Fun(tags) => {
             let mut built = Vec::new();
@@ -576,6 +586,7 @@ fn kind_from_wire(kind: KindWire) -> Kind {
                 let kind = match tag {
                     KindTag::Type => Kind::Type,
                     KindTag::Row => Kind::Row,
+                    KindTag::Shape => Kind::Shape,
                     KindTag::Nat => Kind::Nat,
                     KindTag::Fun => {
                         let param = built.pop().unwrap_or_default();

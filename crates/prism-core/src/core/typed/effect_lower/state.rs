@@ -2158,6 +2158,7 @@ pub use program::{thread_program, Threaded};
 use strip::strip_state;
 #[cfg(test)]
 use thread::{a_kind, Threader};
+pub(super) use uniformity::fold_with_behavior;
 #[cfg(test)]
 use uniformity::lexical_types;
 pub use uniformity::{fold_uniform, produces, tail_kind};

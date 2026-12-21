@@ -154,6 +154,9 @@ jobs:
           ${PRISM_CC:-clang} -std=c11 -O2 -DPRISM_ARENA_TEST -Iruntime \
             runtime/prism_arena.c -o /tmp/prism_arena_test
           /tmp/prism_arena_test
+          clang -std=c11 -O1 -fsanitize=address,undefined -fno-sanitize-recover=all \
+            -DPRISM_ARENA_REPLAY -Iruntime tests/fixtures/fuzz_arena.c -o /tmp/fuzz_arena
+          /tmp/fuzz_arena
 
   # Compile-only feature matrix. The heavier behavior checks stay in their
   # dedicated jobs below (web bundle, MLIR parity, mimalloc parity smoke); this
@@ -589,7 +592,11 @@ jobs:
 
       - name: Effect-tier relations (shard ${{ matrix.shard }} of 8)
         if: ${{ matrix.oracle == 'tier' }}
-        run: cargo nextest run --profile ci --test native -E 'test(/tier_parity::(disabled_erasures)/) | test(tier_cross::tiers_match_each_other_on_the_corpus)'
+        env:
+          PRISM_TIER_REPORT: ${{ github.workspace }}/target/tier-report.json
+        run: |
+          cargo nextest run --profile ci --test native -E 'test(/tier_parity::(disabled_erasures)/) | test(tier_cross::tiers_match_each_other_on_the_corpus)'
+          test -s "$PRISM_TIER_REPORT"
 
       - name: Optimizer relation (shard ${{ matrix.shard }} of 4)
         if: ${{ matrix.oracle == 'optimizer' }}
@@ -608,7 +615,9 @@ jobs:
         uses: actions/upload-artifact@v7
         with:
           name: case-timings-${{ matrix.oracle }}-${{ matrix.shard }}
-          path: target/case-timings.tsv
+          path: |
+            target/case-timings.tsv
+            target/tier-report.json
           if-no-files-found: ignore
 
   # Branch-protection anchor: one "Test" check that is green only when Checks and
@@ -617,6 +626,8 @@ jobs:
   test-complete:
     name: Test
     needs: [checks, compiler-checks, test, corpus-oracles]
+    permissions:
+      actions: read
     if: always()
     runs-on: ubuntu-latest
     steps:
@@ -626,6 +637,31 @@ jobs:
             echo "checks, a test shard, or a corpus-oracle shard failed"
             exit 1
           fi
+
+      - name: Check whole-corpus tier coverage
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh run download "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY" --pattern 'case-timings-tier-[0-9]*'
+          python3 - <<'PY'
+          import json
+          from pathlib import Path
+
+          reports = []
+          for shard in range(8):
+              path = Path(f"case-timings-tier-{shard}/tier-report.json")
+              reports.append(json.loads(path.read_text()))
+          expected, floor = reports[0]["expected"], reports[0]["floor"]
+          if any((r["expected"], r["floor"]) != (expected, floor) for r in reports):
+              raise SystemExit("Tier shards disagree on golden count or engagement floor")
+          labels = [name for r in reports for name in r["cases"]]
+          moved = sum(r["moved"] for r in reports)
+          if len(set(labels)) != len(labels) or len(labels) != expected:
+              raise SystemExit(f"Missing or duplicate tier cases, or stale traces ({len(set(labels))}/{expected})")
+          if moved < floor:
+              raise SystemExit(f"Only {moved} programs changed lowering (floor {floor})")
+          print(f"{moved}/{expected} programs changed lowering")
+          PY
 
   web:
     name: Web playground

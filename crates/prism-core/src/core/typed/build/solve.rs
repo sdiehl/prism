@@ -941,29 +941,47 @@ impl Solver {
                 }
                 let left_labels = left.labels();
                 let right_labels = right.labels();
-                if left_labels.len() != right_labels.len() {
-                    return Err(SolveError::Row {
-                        relation: SolveRelation::Unify,
-                        left: left.clone(),
-                        right: right.clone(),
-                    });
-                }
-                for (a, b) in left_labels.iter().zip(right_labels) {
-                    if a.name != b.name || a.args.len() != b.args.len() {
-                        return Err(SolveError::Row {
-                            relation: SolveRelation::Unify,
-                            left: left.clone(),
-                            right: right.clone(),
-                        });
+                // Row arguments can quantify over the remaining axes. Match
+                // each named occurrence once, then equate the shorter row's
+                // flexible tail with the exact remainder (including its tail).
+                let (prefix, full, labels, longer) = if left_labels.len() <= right_labels.len() {
+                    (&left, &right, left_labels, right_labels)
+                } else {
+                    (&right, &left, right_labels, left_labels)
+                };
+                let mismatch = || SolveError::Row {
+                    relation: SolveRelation::Unify,
+                    left: left.clone(),
+                    right: right.clone(),
+                };
+                let mut remaining = Vec::new();
+                let mut longer = longer.into_iter();
+                for a in labels {
+                    let b = longer
+                        .find(|b| {
+                            if a.name == b.name {
+                                return true;
+                            }
+                            remaining.push(*b);
+                            false
+                        })
+                        .ok_or_else(mismatch)?;
+                    if a.args.len() != b.args.len() {
+                        return Err(mismatch());
                     }
                     for (a, b) in a.args.iter().zip(&b.args) {
                         self.unify_type_step(depth, a, b).await?;
                     }
                 }
+                remaining.extend(longer);
+                if !remaining.is_empty()
+                    && (!matches!(prefix.tail(), EffRow::Exist(_)) || prefix.tail() == full.tail())
+                {
+                    return Err(mismatch());
+                }
+                let rest = EffRow::canonical(remaining.into_iter().cloned(), full.tail().clone());
                 depth
-                    .descend(async |depth| {
-                        self.unify_row_step(depth, left.tail(), right.tail()).await
-                    })
+                    .descend(async |depth| self.unify_row_step(depth, prefix.tail(), &rest).await)
                     .await
             }
         }

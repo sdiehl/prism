@@ -4,7 +4,7 @@
 
 Call-graph flow over a resolved document: occurrence analysis and liveness as one fixpoint.
 
-The questions a compiler asks about a call graph (what does this function transitively reach, which functions are reachable from the entry points, which ones recurse) are one program with three settings of the same three knobs: a per-node contribution, a join, and a dependency relation. `Data.Fixpoint` solves that program; this module supplies the three knobs from the `prism-resolved-syntax-v1` document, so the analysis runs over a real resolved tree rather than a hand-built graph. Transitive reach propagates along the calls relation; liveness is the identical solve with the relation reversed and a Boolean carrier.
+The questions a compiler asks about a call graph (what does this function transitively reach, which functions are reachable from the entry points, which ones recurse) are one program with three settings of the same three knobs: a per-node contribution, a join, and a dependency relation. `Data.Fixpoint` solves that program; this module supplies the three knobs from the `prism-resolved-syntax-v2` document, so the analysis runs over a real resolved tree rather than a hand-built graph. Transitive reach propagates along the calls relation; liveness is the identical solve with the relation reversed and a Boolean carrier.
 
 The edges come from the same seam `Syntax.Rename` queries, with the same limit. A `var` node's span covers exactly its identifier, so every reference is readable, but no reference carries the identity of the binder it resolved to. A local binder spelled like a top-level function is therefore read as a call to that function, which adds edges that are not there. Every answer here is that over-approximation: `fl_dead` names only functions that really are unreachable, and `fl_transitive` may list a callee a run never makes. When the seam grows a binder-identity fact the approximation tightens without an interface change. Opt-in: not in Base.
 
@@ -12,7 +12,7 @@ The edges come from the same seam `Syntax.Rename` queries, with the same limit. 
 
 ### `fl_defined`
 
-```prism,sig,h-9ee839293cbf293e03f63c3af3bcf81e08b102720e9ef2a1f1806cc04be9945e
+```prism,sig,h-be9485b007af07cde7bab20965296658515af67cd1e1afe71a00eb11d3003811
 fl_defined : forall a. (Syntax.Resolved.ResolvedDoc) -> Map(String, Unit, a)
 ```
 
@@ -28,7 +28,7 @@ Every identifier one function's body references, in source order, sliced from th
 
 ### `fl_calls`
 
-```prism,sig,h-9048dc1ecba89951b05c3385eb366eb61f9c6ca34bfe9117171ea931fca633ec
+```prism,sig,h-1c62022d15ada6a12ef7e019be2fd7bee99622c63802346642ea753d2b466a1a
 fl_calls : forall a. (Syntax.Resolved.ResolvedDoc) -> Map(String, List(String), a)
 ```
 
@@ -53,7 +53,7 @@ map(\(p) -> (fst(p), set_to_list(snd(p))), map_to_list(fl_direct(graph_from_edge
 
 ### `fl_transitive`
 
-```prism,sig,h-ff28fae09d14e6201511c41a873a92f2d8f91515ecb59ed04329761fc44e1325
+```prism,sig,h-1ee6fdb05d5cfb53b07ee3b42e3d7f2e8911cc17518c1211b9adac236fa65ba4
 fl_transitive : forall a b. (Syntax.Resolved.ResolvedDoc) -> Map(String, Map(String, Unit, a), b) ! {Fail}
 ```
 
@@ -61,7 +61,7 @@ Every function each function transitively calls: the least assignment with `x[f]
 
 ### `fl_live`
 
-```prism,sig,h-6727cd8e52853d9fafc7b76f857ce7e199f426481739ef635da3dba003992733
+```prism,sig,h-53ca3258aefc58c335f9b48afd07bfed867de521851cc1d3c4f2914812a8c7ca
 fl_live : forall a. (Syntax.Resolved.ResolvedDoc, List(String)) -> Map(String, Unit, a) ! {Fail}
 ```
 
@@ -69,7 +69,7 @@ The functions reachable from `roots`: the same solve with the calls relation rev
 
 ### `fl_dead`
 
-```prism,sig,h-becd5a1500f966dfcbd3f9c8088a07ca6761f881fc55cd47104e2d12d7a17a9b
+```prism,sig,h-347ae5df99ff07f26edd5f40fa29bea657137b63c81b7eadbac543edb39dee23
 fl_dead : (Syntax.Resolved.ResolvedDoc, List(String)) -> List(String) ! {Fail}
 ```
 
@@ -77,7 +77,7 @@ The functions no root reaches, ascending: what a dead-code report is, once the d
 
 ### `fl_recursive`
 
-```prism,sig,h-d6237a34ad880108b0cbd10c023ec4c56d2e11449851414317c426ea7090bab6
+```prism,sig,h-9201aa5013d57ccfeeb1e3e910931283b62d99c48268af35a77780d98472c91d
 fl_recursive : (Syntax.Resolved.ResolvedDoc) -> List(String) ! {Fail}
 ```
 

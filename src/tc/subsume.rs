@@ -16,7 +16,7 @@ use crate::error::TypeError;
 use crate::names::{self, ScopedEscape};
 use crate::sym::Sym;
 use crate::types::coeffect::{CoeffectFact, CoeffectRow};
-use crate::types::ty::{EffRow, Label, Type};
+use crate::types::ty::{EffRow, Kind, Label, Type};
 use crate::types::variance::Variance;
 
 // Multiplicity as a level: `@ once` is 1 (restrictive), the default `@ many` is
@@ -225,6 +225,19 @@ impl Tc<'_> {
                         _ => self.invariant_compat(go, &x, &y).await,
                     };
                     result.map_err(|e| match e {
+                        _ if self
+                            .session
+                            .data
+                            .get(n.as_str())
+                            .and_then(|info| info.params.get(i))
+                            .is_some_and(|p| p.kind == Kind::Shape) =>
+                        {
+                            TcErr::Keep(format!(
+                                "shape mismatch: got `{}`, expected `{}`",
+                                x.show(),
+                                y.show()
+                            ))
+                        }
                         TcErr::Keep(reason)
                             if matches!(
                                 (&x, &y),

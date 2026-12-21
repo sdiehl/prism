@@ -1,0 +1,5 @@
+import Data.StaticTensor (..)
+
+fn main() =
+  let a = left([[1.0], [3.0, 4.0]])
+  println(dynamic(a))

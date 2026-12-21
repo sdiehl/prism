@@ -103,13 +103,18 @@ fn core_names<'a>(def: &'a Def, lowered: &'a Lowered) -> Vec<&'a str> {
 }
 
 // Every lowered instance method in Core, grouped by the instance it belongs to.
-// Read off the Core function names rather than the AST, which is the same source
-// `resolve_target` reverses when an edge *points at* one of these.
 fn lowered_methods(sources: &Sources<'_>) -> Lowered {
     let mut out: Lowered = BTreeMap::new();
     for f in &sources.production.core.fns {
         let name = f.name.as_str();
-        if let Some((instance, _)) = crate::names::parse_instance_method(name) {
+        if let Some(method) = sources
+            .production
+            .checked
+            .dispatch
+            .lowered_methods
+            .get(&f.name)
+        {
+            let instance = method.owner.as_str();
             if sources.indexed.contains(instance) {
                 out.entry(instance.to_string())
                     .or_default()
@@ -139,7 +144,14 @@ fn resolve_target(
     if let Some(owner) = synthetic.get(target) {
         return owner.clone();
     }
-    if let Some((instance, _)) = crate::names::parse_instance_method(target) {
+    if let Some(method) = sources
+        .production
+        .checked
+        .dispatch
+        .lowered_methods
+        .get(&Sym::new(target))
+    {
+        let instance = method.owner.as_str();
         if sources.indexed.contains(instance) {
             return instance.to_string();
         }
@@ -237,9 +249,9 @@ fn types_and_effects(sources: &Sources<'_>, lowered: &Lowered, out: &mut BTreeSe
                 .production
                 .checked
                 .dispatch
-                .method_effects
+                .lowered_methods
                 .iter()
-                .map(|(name, effects)| (name.as_str(), effects)),
+                .map(|(name, method)| (name.as_str(), &method.effects)),
         )
         .collect();
     let checked: BTreeMap<&str, &Type> = sources

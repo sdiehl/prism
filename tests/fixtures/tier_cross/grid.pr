@@ -1,0 +1,22 @@
+import Data.Grid (..)
+
+fn read(t : Tensor(Float, {x: 3, y: 2}), i : Int, j : Int) =
+  default(\() -> t[i, j], -1.0)
+
+fn main() =
+  var a := grid(2, 3, 0.0)
+  let original = a
+  a[1, 0] := 7.0
+  a[0, 3] := 9.0
+  a[1, -1] := 8.0
+  println(read(a, 1, 0))
+  println(read(a, 0, 3))
+  println(read(a, 1, -1))
+  println(read(a, 0, 2))
+  println(read(a, 2, 0))
+  println(read(a, -1, 2))
+  println(read(a, 0, 99999999999999999999999))
+  let key = [1, 0]
+  println(a[key])
+  println(tbuf_max_abs_diff(cells(a), cells(original)))
+  println(tbuf_max_abs_diff(cells(grid(0, 3, 1.0)), cells(grid(0, 3, 2.0))))

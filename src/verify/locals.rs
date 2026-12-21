@@ -24,11 +24,23 @@ impl ProofProgram {
 }
 
 pub(super) fn resolve(program: &Program) -> ProofProgram {
+    resolve_decls(program, false)
+}
+
+pub(super) fn contract_callers(program: &Program) -> ProofProgram {
+    resolve_decls(program, true)
+}
+
+fn resolve_decls(program: &Program, all: bool) -> ProofProgram {
     let globals: BTreeSet<_> = program.fns.iter().map(|d| d.name.as_str()).collect();
     let mut resolved = program.clone();
     let mut local_calls = BTreeMap::new();
-    for (index, d) in resolved.fns.iter_mut().enumerate() {
-        if d.total == Total::No {
+    let methods = resolved
+        .instances
+        .iter_mut()
+        .flat_map(|inst| &mut inst.methods);
+    for (index, d) in resolved.fns.iter_mut().chain(methods).enumerate() {
+        if !all && d.total == Total::No {
             continue;
         }
         let mut locals = Locals {

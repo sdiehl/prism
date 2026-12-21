@@ -20,6 +20,17 @@ pub const STDLIB: &[(&str, &str)] = &[
     ("Data.Set", include_str!("../lib/std/Data/Set.pr")),
     ("Data.IntMap", include_str!("../lib/std/Data/IntMap.pr")),
     ("Data.IntSet", include_str!("../lib/std/Data/IntSet.pr")),
+    ("Data.BitSet", include_str!("../lib/std/Data/BitSet.pr")),
+    ("Data.Deque", include_str!("../lib/std/Data/Deque.pr")),
+    (
+        "Data.PagedArray",
+        include_str!("../lib/std/Data/PagedArray.pr"),
+    ),
+    (
+        "Data.PriorityQueue",
+        include_str!("../lib/std/Data/PriorityQueue.pr"),
+    ),
+    ("Data.SmallMap", include_str!("../lib/std/Data/SmallMap.pr")),
     ("Data.Ordered", include_str!("../lib/std/Data/Ordered.pr")),
     ("Data.Char", include_str!("../lib/std/Data/Char.pr")),
     ("Data.String", include_str!("../lib/std/Data/String.pr")),
@@ -36,9 +47,14 @@ pub const STDLIB: &[(&str, &str)] = &[
         include_str!("../lib/std/Data/Bifunctor.pr"),
     ),
     ("Data.Checked", include_str!("../lib/std/Data/Checked.pr")),
+    ("Data.Grid", include_str!("../lib/std/Data/Grid.pr")),
     ("Data.Vec", include_str!("../lib/std/Data/Vec.pr")),
     ("Data.Matrix", include_str!("../lib/std/Data/Matrix.pr")),
     ("Data.Tensor", include_str!("../lib/std/Data/Tensor.pr")),
+    (
+        "Data.StaticTensor",
+        include_str!("../lib/std/Data/StaticTensor.pr"),
+    ),
     (
         "Data.FlatArray",
         include_str!("../lib/std/Data/FlatArray.pr"),

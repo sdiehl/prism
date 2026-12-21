@@ -15,7 +15,7 @@ impl Tc<'_> {
             Type::I64 => ast::BigInt::from(i64::MAX),
             _ => ast::BigInt::from(u64::MAX),
         };
-        if lit.value > max {
+        if lit.value > max || (ty == &Type::I64 && lit.value < ast::BigInt::from(i64::MIN)) {
             return Err(ErrKind::IntLiteralOutOfRange { ty: ty.show() }.at(span));
         }
         Ok(())

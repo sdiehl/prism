@@ -76,6 +76,7 @@ fn data_leaf(t: &ast::Ty, rp: &BTreeSet<Sym>) -> Option<Type> {
         | ast::Ty::Tuple(_)
         | ast::Ty::UnboxedTuple(_)
         | ast::Ty::UnboxedRecord(_)
+        | ast::Ty::Shape(_)
         | ast::Ty::RowLit(_) => return None,
     })
 }
@@ -128,7 +129,7 @@ async fn data_node(stk: &mut Stk, t: &ast::Ty, rp: &BTreeSet<Sym>) -> Type {
             }
             Type::UnboxedRecord(fields)
         }
-        ast::Ty::RowLit(row) => Type::Row(data_row(stk, row, rp).await),
+        ast::Ty::Shape(row) | ast::Ty::RowLit(row) => Type::Row(data_row(stk, row, rp).await),
         // Leaves are answered by `data_leaf` before a frame is scheduled.
         leaf => data_leaf(leaf, rp).unwrap_or(Type::Unit),
     }

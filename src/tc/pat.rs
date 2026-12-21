@@ -11,7 +11,7 @@ use std::collections::BTreeSet;
 
 use crate::sym::Sym;
 use crate::syntax::ast::{self, Pattern, S};
-use crate::types::ty::{EffRow, Kind, Type};
+use crate::types::ty::{EffRow, Type};
 
 // A constructor opened at a use site: its applied head `Con(T, ..)`, the
 // type-variable substitutions, and the row-variable substitutions to apply to
@@ -27,7 +27,7 @@ impl Tc<'_> {
         let mut tsubs = Vec::new();
         let mut rsubs = Vec::new();
         for (pn, k) in info.params.iter().zip(&info.param_kinds) {
-            if *k == Kind::Row {
+            if k.is_row() {
                 let r = EffRow::Exist(self.push_ex_row());
                 head.push(Type::Row(r.clone()));
                 rsubs.push((*pn, r));

@@ -14,6 +14,7 @@ use inkwell::passes::PassBuilderOptions;
 use inkwell::targets::{
     CodeModel, FileType, InitializationConfig, RelocMode, Target, TargetMachine,
 };
+use inkwell::types::IntType;
 use inkwell::types::{BasicMetadataTypeEnum, FunctionType};
 use inkwell::values::{
     AnyValue, BasicMetadataValueEnum, BasicValueEnum, CallSiteValue, FloatValue, FunctionValue,
@@ -229,7 +230,22 @@ impl<'ctx> Inkwell<'ctx> {
         })
     }
 
-    fn i64t(&self) -> inkwell::types::IntType<'ctx> {
+    // Inkwell cannot validate indexed GEPs. Keep the bounds argument shared
+    // between constant cell fields and dynamically indexed buffer words.
+    #[allow(unsafe_code)]
+    fn index_cell(&self, dst: &str, p: &str, element: IntType<'ctx>, offset: IntValue<'ctx>) {
+        // SAFETY: p is live. Byte offsets select header fields or a payload
+        // start within the allocation. Word offsets from a buffer payload
+        // are either range-proven or checked before reaching this block.
+        let r = unsafe {
+            self.builder
+                .build_in_bounds_gep(element, self.pv(p), &[offset], nm(dst))
+        }
+        .unwrap_or_else(|e| self.pptr("gep", &e));
+        self.set(dst, r.into());
+    }
+
+    fn i64t(&self) -> IntType<'ctx> {
         self.ctx.i64_type()
     }
 
@@ -790,6 +806,7 @@ impl Isa for Inkwell<'_> {
         let (x, y) = (self.int(x), self.int(y));
         let bld = &self.builder;
         let r = match op {
+            IntOp::Mul => bld.build_int_mul(x, y, nm(dst)),
             IntOp::Add => bld.build_int_add(x, y, nm(dst)),
             IntOp::Sub => bld.build_int_sub(x, y, nm(dst)),
             IntOp::And => bld.build_and(x, y, nm(dst)),
@@ -949,30 +966,13 @@ impl Isa for Inkwell<'_> {
         self.set(dst, r.into());
     }
 
-    // A real `getelementptr inbounds i8, ptr p, i64 off`, indexing an `i8` element
-    // type so the byte offset is literal. This preserves pointer provenance and the
-    // `inbounds` guarantee, which the prior `ptrtoint`/`add`/`inttoptr` form
-    // discarded (leaving alias analysis to a `-O2` instcombine fold-back).
-    //
-    // This is one of the crate's audited `unsafe` sites (see `[lints.rust]` in
-    // Cargo.toml). inkwell marks every indexed-gep builder `unsafe` because it
-    // cannot check the indices stay in bounds of the pointee, and there is no safe
-    // equivalent for a dynamic byte offset (`build_struct_gep` needs a static field
-    // index, which the variable-arity cell fields and string payload do not have).
-    #[allow(unsafe_code)]
     fn gep(&self, _b: &mut Buf, dst: &str, p: &str, off: i64) {
-        let o = self.i64t().const_int(off.cast_unsigned(), false);
-        // SAFETY: `off` is always a header/field/payload byte offset produced by
-        // the emitter for a cell it just allocated with enough words (TAG_OFF, or
-        // HDR_BYTES + field*WORD_BYTES, all within the cell's `prism_alloc` size),
-        // so the resulting pointer is in bounds. `i8` element type makes `off` a
-        // literal byte count; `p` is a live cell pointer.
-        let r = unsafe {
-            self.builder
-                .build_in_bounds_gep(self.ctx.i8_type(), self.pv(p), &[o], nm(dst))
-        }
-        .unwrap_or_else(|e| self.pptr("gep", &e));
-        self.set(dst, r.into());
+        let bytes = self.i64t().const_int(off.cast_unsigned(), false);
+        self.index_cell(dst, p, self.ctx.i8_type(), bytes);
+    }
+
+    fn gep_word(&self, _b: &mut Buf, dst: &str, p: &str, index: &str) {
+        self.index_cell(dst, p, self.i64t(), self.int(index));
     }
 
     fn load(&self, _b: &mut Buf, dst: &str, p: &str) {

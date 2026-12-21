@@ -1,0 +1,14 @@
+fn main() =
+  try
+    let result =
+      handle solve(1.0, 0.01) with
+        once progress(step, change) =>
+          println(step)
+          println(change)
+        return r => r
+    var i := 0
+    while i < tbuf_len(cells(result)) do
+      println(tbuf_get(cells(result), i))
+      i += 1
+  catch
+    NonFinite(_) => println("Boundary must be finite")

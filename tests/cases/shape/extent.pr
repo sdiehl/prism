@@ -1,0 +1,10 @@
+import Data.StaticTensor (..)
+import Data.Tensor
+
+fn result(t : Tensor(Float, {j: 2, i: 2})) =
+  Data.Tensor.at_tensor(dynamic(t), [1, 1])
+
+fn main() =
+  let a = left([[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]])
+  let b = right([[7.0, 8.0], [9.0, 10.0]])
+  println(result(matmul(a, b)))

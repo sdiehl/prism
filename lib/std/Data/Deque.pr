@@ -1,0 +1,85 @@
+-- | A persistent double-ended queue. Each end is a list with its nearest
+-- item first. Rebalance when one end has more than twice the other plus
+-- one. Push and pop are amortized constant time along a single history.
+
+import Data.List (reverse, foldl)
+
+-- | A queue with cached lengths at both ends.
+opaque type Deque(a) = DQ(Int, List(a), Int, List(a))
+
+-- | An empty queue.
+pub fn deque_empty() : Deque(a) = DQ(0, [], 0, [])
+
+-- | Number of elements in constant time.
+pub fn deque_length(borrow q : Deque(a)) : Int =
+  match q of
+    DQ(n, _, m, _) => n + m
+
+fn onto(xs, ys) = foldl(\(acc, x) -> x :: acc, ys, reverse(xs))
+
+-- Stop at the split point without walking the remaining list. The
+-- accumulator keeps the traversal tail recursive for long queues.
+-- lint: allow(L0105)
+fn divide(
+  n : Int,
+  xs : List(a),
+  acc : List(a),
+  other : List(a)
+) : (List(a), List(a)) =
+  if n == 0 then
+    (reverse(acc), onto(other, reverse(xs)))
+  else
+    match xs of
+      [] => (reverse(acc), other)
+      x :: rest => divide(n - 1, rest, x :: acc, other)
+
+let balance_ratio : Int = 2
+
+let ends : Int = 2
+
+fn balanced(n : Int, front : List(a), m : Int, back : List(a)) : Deque(a) =
+  let half = (n + m) / ends
+  if n > balance_ratio * m + 1 then
+    let (left, right) = divide(half, front, [], back)
+    DQ(half, left, n + m - half, right)
+  elif m > balance_ratio * n + 1 then
+    let (right, left) = divide(half, back, [], front)
+    DQ(n + m - half, left, half, right)
+  else
+    DQ(n, front, m, back)
+
+-- | Add an element at the front.
+pub fn deque_push_front(q : Deque(a), x : a) : Deque(a) =
+  match q of
+    DQ(n, front, m, back) => balanced(n + 1, x :: front, m, back)
+
+-- | Add an element at the back.
+pub fn deque_push_back(q : Deque(a), x : a) : Deque(a) =
+  match q of
+    DQ(n, front, m, back) => balanced(n, front, m + 1, x :: back)
+
+-- | Remove the first element, returning None for an empty queue.
+pub fn deque_pop_front(q : Deque(a)) : Option((a, Deque(a))) =
+  match q of
+    DQ(n, x :: rest, m, back) => Some((x, balanced(n - 1, rest, m, back)))
+    DQ(_, [], _, x :: _) => Some((x, deque_empty()))
+    _ => None
+
+-- | Remove the last element, returning None for an empty queue.
+pub fn deque_pop_back(q : Deque(a)) : Option((a, Deque(a))) =
+  match q of
+    DQ(n, front, m, x :: rest) => Some((x, balanced(n, front, m - 1, rest)))
+    DQ(_, x :: _, _, []) => Some((x, deque_empty()))
+    _ => None
+
+-- | Elements in front-to-back order.
+--
+-- ```prism
+-- deque_to_list(deque_push_front(deque_push_back(deque_empty(), 2), 1))
+-- ```
+-- ```output
+-- [1, 2]
+-- ```
+pub fn deque_to_list(q : Deque(a)) : List(a) =
+  match q of
+    DQ(_, front, _, back) => onto(front, reverse(back))

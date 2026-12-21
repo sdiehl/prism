@@ -114,6 +114,7 @@ fn settled(t: &Ty, is_synonym: impl Fn(&str) -> bool) -> bool {
         | Ty::Tuple(_)
         | Ty::UnboxedTuple(_)
         | Ty::UnboxedRecord(_)
+        | Ty::Shape(_)
         | Ty::RowLit(_)
         | Ty::Coeffect(..) => false,
         Ty::Int

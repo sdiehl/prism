@@ -29,7 +29,7 @@ source_identity(SourceFile { digest = "9f86d0", text = "fn main() = ()" })
 
 ### `surface_identity`
 
-```prism,sig,h-1209b4460e6ec457dc30ca3bf4fe8009a88ef3680da68f4a879afece271a9cf8
+```prism,sig,h-ed83dc68cd1f6bb380d3bb57ca6d2afad5782ec994e32cabdc35dbbed1248575
 surface_identity : (Syntax.Codec.SurfaceDoc) -> Result(String, Json.JsonError)
 ```
 

@@ -450,7 +450,7 @@ fn parse_data(
                   nt = is_newtype,
                   name = name,
                   params = params,
-                  param_kinds = if is_newtype then Nil else kinds,
+                  param_kinds = if is_newtype && plain_params(kinds) then Nil else kinds,
                   ctors = ctors,
                   derivs = derivs,
                   span = cursor_since(saved, c7),
@@ -459,6 +459,12 @@ fn parse_data(
                 },
                 c7,
               )
+
+fn plain_params(kinds : List(Kind)) : Bool =
+  match kinds of
+    [] => true
+    KType :: rest => plain_params(rest)
+    _ => false
 
 fn newtype_shape(ctors : List(Ctor)) : Bool =
   match ctors of
@@ -510,6 +516,8 @@ fn parse_kind_ann(c : Cursor) : Parsed(Kind) =
     let PTook(k, c1) = p1 else parsed_refused(p1)
     if k == "Type" then
       PTook(KType, c1)
+    elif k == "Shape" then
+      PTook(KShape, c1)
     elif k == "Row" then
       PTook(KRow, c1)
     elif k == "Nat" then

@@ -15,7 +15,7 @@ use crate::types::CtorInfo;
 use prism_common::format::FormatTag;
 use prism_native::{
     emit_llvm_closure_plan_shard_bc, emit_llvm_native_kont_plan_bc, emit_llvm_scc_bc,
-    llvm_scc_closure_summary, native_kont_state_map, plan_llvm_closures_from_summaries,
+    llvm_scc_closure_summary, native_kont_state_map, plan_llvm_closures_from_summaries, rt,
     ClosurePlanShard, ClosureSummary, SccBitcodeError,
 };
 
@@ -339,6 +339,25 @@ fn scc_key(
         direct.extend(dependencies.direct_deps(*member));
     }
     for name in members.iter().chain(&direct) {
+        if let Some(entries) = core.entry_ranges() {
+            let bounds = entries.get(name);
+            field(&mut hasher, name.as_str().as_bytes());
+            field(
+                &mut hasher,
+                &serde_json::to_vec(&bounds)
+                    .map_err(|e| Error::InternalInvariant(e.to_string()))?,
+            );
+        }
+        if !core.arena_facts().is_empty() {
+            field(&mut hasher, rt::TBUF_SCRATCH.as_bytes());
+            if core.arena_facts().scratch_consumer(*name) {
+                field(&mut hasher, name.as_str().as_bytes());
+            }
+        }
+        if core.arena_facts().skips_walk(*name) {
+            field(&mut hasher, name.as_str().as_bytes());
+            field(&mut hasher, rt::ARENA_EXIT_CLEAN.as_bytes());
+        }
         if let Some(updates) = core.ref_updates().get(name) {
             field(&mut hasher, name.as_str().as_bytes());
             field(

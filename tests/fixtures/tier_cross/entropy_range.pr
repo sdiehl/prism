@@ -1,0 +1,7 @@
+fn count_negative(i, neg) =
+  if i == 0 then
+    neg
+  else
+    count_negative(i - 1, if entropy() < 0 then neg + 1 else neg)
+
+fn main() = println(show(count_negative(1000, 0)))

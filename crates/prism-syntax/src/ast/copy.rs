@@ -330,6 +330,7 @@ impl Ty {
                     .map(|(n, _)| (n.clone(), children.next().unwrap()))
                     .collect(),
             ),
+            Self::Shape(r) => Self::Shape(row(r, children)),
             Self::RowLit(r) => Self::RowLit(row(r, children)),
             Self::Forall(vs, _) => Self::Forall(vs.clone(), Box::new(children.next().unwrap())),
             Self::Coeffect(_, c) => Self::Coeffect(Box::new(children.next().unwrap()), c.clone()),
@@ -367,7 +368,7 @@ impl PartialEq for Ty {
                 (Self::State(x), Self::State(y)) => x == y,
                 (Self::Coeffect(_, x), Self::Coeffect(_, y)) => x == y,
                 (Self::Forall(x, _), Self::Forall(y, _)) => x == y,
-                (Self::RowLit(x), Self::RowLit(y)) => row(x, y),
+                (Self::Shape(x), Self::Shape(y)) | (Self::RowLit(x), Self::RowLit(y)) => row(x, y),
                 (Self::Fun(ps, x, _), Self::Fun(qs, y, _)) => ps.len() == qs.len() && row(x, y),
                 (Self::Tuple(ps), Self::Tuple(qs))
                 | (Self::UnboxedTuple(ps), Self::UnboxedTuple(qs)) => ps.len() == qs.len(),

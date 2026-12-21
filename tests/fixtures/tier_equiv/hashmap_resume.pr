@@ -1,0 +1,23 @@
+effect Pick
+  pick() : Int
+
+fn put(table : HashMap(Int), value : Int) : HashMap(Int) =
+  hm_insert(table, "k", value)
+
+fn fork(table : HashMap(Int), ordered : Map(String, Int)) =
+  let snapshot = \() -> (hm_get_or(0, table, "k"), map_lookup("k", ordered))
+  let value = pick()
+  let updated = put(table, value)
+  let changed = map_insert("k", value, ordered)
+  (snapshot(), hm_get_or(0, updated, "k"), map_lookup("k", changed))
+
+fn main() =
+  let base = put(hm_new(), 7)
+  let ordered = map_insert("k", 7, map_empty)
+  let branches =
+    handle fork(base, ordered) with
+      pick() resume k => append(k(11), k(13))
+      return pair => [pair]
+  println(branches)
+  println(hm_lookup(base, "k"))
+  println(map_lookup("k", ordered))

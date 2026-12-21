@@ -1,0 +1,6 @@
+import Data.StaticTensor (..)
+
+fn main() =
+  let a = left([[1.0, 2.0], [3.0, 4.0]])
+  let b = right([[5.0, 6.0], [7.0, 8.0]])
+  println(dynamic(matmul(b, a)))

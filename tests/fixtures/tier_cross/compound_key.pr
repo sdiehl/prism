@@ -1,0 +1,8 @@
+fn next() : Int ! {IO} =
+  println("next called")
+  0
+
+fn main() : Unit ! {Fail, IO} =
+  var a := array_of_list([10, 20, 30])
+  a[next()] += 100
+  println(show(a[0] ?? 0))

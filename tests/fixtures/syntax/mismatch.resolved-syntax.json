@@ -1,5 +1,5 @@
 {
-  "schema": "prism-resolved-syntax-v2",
+  "schema": "prism-resolved-syntax-v3",
   "compiler": "0.14.0",
   "source": {
     "digest": "f8ee1e543384e46f4ba1a050c3697b7a7280750acc419a266d278f32eac64a20",

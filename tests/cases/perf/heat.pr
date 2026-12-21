@@ -1,0 +1,13 @@
+-- Exercise the Jacobi solver from examples/stencil.pr. Eleven interior
+-- columns cover a vectorized body and an odd tail, including both edges.
+fn main() =
+  let n = 13
+  let plate = jacobi(n, 33)
+  var i := 0
+  while i < n * n do
+    print(tbuf_get(plate, i))
+    if (i + 1) % n == 0 then
+      println("")
+    else
+      print(" ")
+    i += 1

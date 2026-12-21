@@ -4,7 +4,7 @@
 
 Typed vocabulary for the `prism-tc-input-v1` checker-input artifact.
 
-The document is the declaration interface consumed by the Rust checker. Its function bodies are NodeIds into `prism-resolved-syntax-v1`; no inferred Rust facts appear here.
+The document is the declaration interface consumed by the Rust checker. Its function bodies are NodeIds into `prism-resolved-syntax-v2`; no inferred Rust facts appear here.
 
 ## Types
 

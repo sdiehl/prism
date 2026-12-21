@@ -322,6 +322,12 @@ title = "Hash maps"
 category = "Collections"
 
 [[example]]
+path = "heat.pr"
+title = "Heat diffusion on a statically sized grid"
+category = "Numerics"
+platforms = ["native"]
+
+[[example]]
 path = "hkt.pr"
 title = "Higher-kinded types"
 category = "Types"

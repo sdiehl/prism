@@ -1400,6 +1400,12 @@ impl Reifier<'_> {
                 })
                 .await?,
             },
+            // The allocation request can suspend. Once it answers, the
+            // initialization itself consumes only the cell and its payload.
+            TypedCompKind::InitAt(cell, payload) => TypedCompKind::InitAt(
+                stk.descend(|stk| self.value_step(stk, cell)).await?,
+                stk.descend(|stk| self.value_step(stk, payload)).await?,
+            ),
             // A lowered `var` cell is read and written through values alone.
             TypedCompKind::RefNew(value) => {
                 TypedCompKind::RefNew(stk.descend(|stk| self.value_step(stk, value)).await?)

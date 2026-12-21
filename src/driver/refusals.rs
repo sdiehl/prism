@@ -6,17 +6,17 @@ use serde::Serialize;
 
 use crate::core::fbip::Sigs;
 use crate::core::typed::{
-    insert_rc_except, reuse_except, CoreViolation, TypedCoreFn, UncheckedTypedCore,
+    insert_rc_except, reuse_except, select_guards, CoreViolation, TypedCoreFn, UncheckedTypedCore,
 };
 use crate::core::{
-    balanced, typed_verification_error, verify_typed_core, TypedCore, TypedCorePhase,
-    TypedEffectLowered, TypedReuseLowered, VerifyEnv,
+    balanced, reachable_from, typed_verification_error, verify_typed_core, TypedCore,
+    TypedCorePhase, TypedEffectLowered, TypedReuseLowered, VerifyEnv,
 };
 use crate::error::Error;
 use crate::flags::{CheckedPass, Proposal};
 use crate::sym::Sym;
 
-use super::{finish_lowered_typed, Config};
+use super::{finish_lowered_typed, Config, OptLevel};
 
 #[derive(Default, Debug, Serialize)]
 pub(super) struct Refusals {
@@ -25,6 +25,8 @@ pub(super) struct Refusals {
     pub ownership: usize,
     pub reuse: usize,
     pub ref_update: usize,
+    pub ranges: usize,
+    pub arena_exit: usize,
 }
 
 impl Refusals {
@@ -34,6 +36,8 @@ impl Refusals {
             || self.ownership != 0
             || self.reuse != 0
             || self.ref_update != 0
+            || self.ranges != 0
+            || self.arena_exit != 0
     }
 
     pub(super) fn finish(
@@ -43,6 +47,24 @@ impl Refusals {
         sigs: &Sigs,
         cfg: &Config,
     ) -> Result<TypedCore<TypedReuseLowered>, Error> {
+        let core = if cfg.opt() == OptLevel::O2 {
+            if let Some(candidate) = select_guards(&core, cfg.flags().proposal(CheckedPass::Ranges))
+            {
+                let verified =
+                    verify_typed_core(candidate, env).map_err(typed_verification_error)?;
+                let entry = cfg.execution_entry();
+                if verified.functions().iter().any(|f| f.name() == entry) {
+                    let keep = reachable_from(&verified.clone().erase(), entry);
+                    verified.retain_reachable(&keep)
+                } else {
+                    verified
+                }
+            } else {
+                core
+            }
+        } else {
+            core
+        };
         let ownership = cfg.flags().proposal(CheckedPass::Ownership);
         let reuse = cfg.flags().proposal(CheckedPass::Reuse);
         if ownership == Proposal::Strict && reuse == Proposal::Strict {

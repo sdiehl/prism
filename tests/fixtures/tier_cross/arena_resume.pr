@@ -1,0 +1,16 @@
+import Arena (..)
+
+effect Choose
+  choose() : Int
+
+fn branch() =
+  let xs = [10, 20]
+  let i = choose()
+  length(xs) + i
+
+fn main() =
+  let both =
+    handle with_arena(branch) with
+      choose() resume k => k(1) + k(2)
+      return x => x
+  println(both)

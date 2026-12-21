@@ -340,11 +340,21 @@ fn fetch_module(path: &[String], roots: &[Root]) -> Result<(String, Program), Er
     let mut self_collision = false;
     for r in roots {
         let Some(src) = r.fetch(path)? else { continue };
-        let program = parse_unit(&src)
+        let mut program = parse_unit(&src)
             .map_err(|e| Error::ResolveModule(format!("in module `{dotted}`: {e}")))?;
         if program.imports.iter().any(|imp| imp.path == path) {
             self_collision = true;
             continue;
+        }
+        // The module path alone is insufficient. A project root can supply
+        // its own Data.Matrix ahead of the embedded standard library.
+        if matches!(r, Root::Embedded(table) if *table == super::STDLIB)
+            || r.source_bundle_identity()
+                .is_some_and(|id| id.kind == SourceBundleKind::Std)
+        {
+            program
+                .standard_types
+                .extend(program.types.iter().map(|d| d.name.clone()));
         }
         return Ok((src, program));
     }

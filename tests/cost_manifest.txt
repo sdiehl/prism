@@ -59,6 +59,7 @@ examples/guards.pr	2857	43
 examples/handlers_funval.pr	144	4
 examples/hangman.pr	8557	2
 examples/hashmap.pr	4832	245
+examples/heat.pr	7929992	46747
 examples/hkt.pr	2068	58
 examples/imperative.pr	8083	38
 examples/indexing.pr	5200	297

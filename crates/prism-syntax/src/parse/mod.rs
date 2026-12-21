@@ -6,10 +6,12 @@ use lalrpop_util::ParseError::{
 };
 use marginalia::{Span, TriviaTable};
 
+use crate::ast::NameSites;
 use crate::ast::{Expr, Item, Program, Vis, S};
 use crate::error::{LexError, ParseError, SourceMap};
+use crate::grammar::ProgramParser;
 use crate::lex::{lex, lex_raw, LexSpanned, Token};
-use crate::{ExprParser, ProgramParser};
+use crate::ExprParser;
 
 #[derive(Debug)]
 pub struct ParseResult {
@@ -113,8 +115,16 @@ fn parse_tokens(
     trivia: TriviaTable,
 ) -> Result<ParseResult, ParseError> {
     check_nesting(&tokens)?;
+    let names = tokens
+        .iter()
+        .filter_map(|(start, tok, _)| match tok {
+            Token::Ident(name) | Token::UIdent(name) => Some((*start, name.clone())),
+            _ => None,
+        })
+        .collect();
+    let mut locals = Vec::new();
     let items = ProgramParser::new()
-        .parse(tokens)
+        .parse(&mut locals, tokens)
         .map_err(|e| from_lalrpop(src, &e))?;
     let mut types = Vec::new();
     let mut effects = Vec::new();
@@ -201,6 +211,12 @@ fn parse_tokens(
     }
     Ok(ParseResult {
         program: Program {
+            sites: NameSites {
+                tokens: names,
+                locals: locals.into_iter().map(|s| s.start).collect(),
+            },
+            bindings: BTreeMap::new(),
+            standard_types: BTreeSet::new(),
             types,
             effects,
             errors,

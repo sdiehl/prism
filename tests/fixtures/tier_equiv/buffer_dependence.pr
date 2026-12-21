@@ -1,0 +1,16 @@
+-- The next update reads the previous result. The first write must also
+-- preserve a caller's snapshot, even when LLVM versions the loop.
+fn accumulate(src : FloatBuf, n : Int) =
+  var dst := src
+  var k := 1
+  while k < n do
+    dst := tbuf_set(dst, k, tbuf_get(dst, k) + tbuf_get(dst, k - 1))
+    k += 1
+  dst
+
+fn main() =
+  let src = tbuf_new(67, 1.0)
+  let out = accumulate(src, 67)
+  println(tbuf_get(out, 66))
+  println(tbuf_get(src, 66))
+  println(tbuf_get(accumulate(src, 0), 0))

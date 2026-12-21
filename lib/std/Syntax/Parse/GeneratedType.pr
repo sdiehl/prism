@@ -356,8 +356,18 @@ fn generated_parse_type_arg_body(
   parse_row_body : (Cursor, Int) -> Parsed(Row)
 ) : Parsed(GeneratedChild(Ty)) =
   if at_fixed(c, "\{") then
-    generated_bind(parse_row_body(cursor_advance(c), depth)) fn(row, c1)
-      PTook(TypeDone(TyRowLit(row), TRRow), c1)
+    let start = cursor_advance(c)
+    if (at_kind(start, TIdent) && at_fixed(cursor_advance(start), ":")) then
+      generated_bind(generated_parse_delimited(start, depth, parse_axis)) fn(items, c1)
+        let row =
+          match items of
+            GDClosed(axes) => Row(axes, None)
+            GDOpen(axes, tail) => Row(axes, Some(tail))
+        generated_bind(validate_shape(start, row, c1)) fn(t, c2)
+          PTook(TypeDone(t, TRRow), c2)
+    else
+      generated_bind(parse_row_body(start, depth)) fn(row, c1)
+        PTook(TypeDone(TyRowLit(row), TRRow), c1)
   elif at_kind(c, TInt) || at_kind(c, TIdent) then
     match generated_parse_dim_term(c) of
       PTook(_term, c1) =>
@@ -371,6 +381,27 @@ fn generated_parse_type_arg_body(
       PFault(d) => PFault(d)
   else
     generated_type_arg_fallback(c, depth, parse_type_body)
+
+fn parse_axis(c : Cursor, _depth : Int) : Parsed(GeneratedRowItem(EffLabel)) =
+  generated_bind(take_word(c, TIdent)) fn(name, c1)
+    generated_bind(take_fixed(c1, ":")) fn(_colon, c2)
+      if at_kind(c2, TIdent) then
+        generated_bind(take_word(c2, TIdent)) fn(dim, c3)
+          PTook(
+              GeneratedRowItem(EffLabel(name, [TyVar(dim)]), GRClosedItem),
+              c3,
+            )
+      elif at_kind(c2, TInt) then
+        generated_bind(generated_parse_natural(c2)) fn(done, c3)
+          PTook(
+              GeneratedRowItem(
+                  EffLabel(name, [generated_child_value(done)]),
+                  GRClosedItem,
+                ),
+              c3,
+            )
+      else
+        PStuck(cursor_note(cursor_note(c2, TIdent), TInt))
 
 fn generated_type_arg_fallback(
   c : Cursor,

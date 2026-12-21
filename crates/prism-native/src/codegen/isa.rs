@@ -5,6 +5,7 @@
 //! target implements. The backend-neutral lowering walker writes into a `Buf`
 //! through an `Isa` and never names a concrete target instruction.
 
+use super::abi::WORD_BYTES;
 use prism_core::core::simd::Lane as Elements;
 use std::collections::BTreeSet;
 use std::fmt::Write;
@@ -58,6 +59,7 @@ impl Buf {
 // codegen panic.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum IntOp {
+    Mul,
     Add,
     Sub,
     And,
@@ -73,6 +75,7 @@ impl IntOp {
     #[must_use]
     pub const fn mnemonic(self) -> &'static str {
         match self {
+            Self::Mul => "mul",
             Self::Add => "add",
             Self::Sub => "sub",
             Self::And => "and",
@@ -226,6 +229,18 @@ pub trait Isa {
     fn ptrtoint(&self, b: &mut Buf, dst: &str, p: &str);
     fn alloca_word(&self, b: &mut Buf, dst: &str);
     fn gep(&self, b: &mut Buf, dst: &str, p: &str, off: i64);
+    /// Index a live word payload after checking the bounds. Renderers with
+    /// indexed addressing can preserve the allocation's pointer provenance.
+    fn gep_word(&self, b: &mut Buf, dst: &str, p: &str, index: &str) {
+        let base = b.tmp();
+        self.ptrtoint(b, &base, p);
+        let width = self.const_int(b, WORD_BYTES);
+        let offset = b.tmp();
+        self.bin(b, &offset, IntOp::Mul, index, &width);
+        let address = b.tmp();
+        self.bin(b, &address, IntOp::Add, &base, &offset);
+        self.inttoptr(b, dst, &address);
+    }
     fn load(&self, b: &mut Buf, dst: &str, p: &str);
     fn store(&self, b: &mut Buf, v: &str, p: &str);
     fn call(&self, b: &mut Buf, dst: &str, f: &str, args: &[String]);

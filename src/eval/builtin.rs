@@ -15,6 +15,7 @@ use num_bigint::{BigInt, Sign};
 
 use crate::core::builtins::{Builtin, FloatOp};
 use crate::core::effect_abi::{TQCONS, TQNIL};
+use crate::core::ranges::TAGGED_INT_VALUE_BITS;
 use crate::core::{CoreOp, NegLane};
 use crate::store::bridge;
 use crate::types::{CONS, NIL};
@@ -220,6 +221,29 @@ fn tbuf_builtin(b: Builtin, vals: &[Rv]) -> Result<Rv, String> {
     match (b, vals) {
         (B::TbufNew, [Rv::Int(n), Rv::Float(init)]) => tbuf_make(*n, init.to_bits()),
         (B::IbufNew, [Rv::Int(n), Rv::I64(init)]) => tbuf_make(*n, init.cast_unsigned()),
+        (B::TbufMaxAbsDiff, [Rv::TBuf(a), Rv::TBuf(b)]) => {
+            if a.len() != b.len() {
+                return Err(BUFFER_INDEX_ERROR.into());
+            }
+            let peak = a
+                .iter()
+                .zip(b.iter())
+                .map(|(&x, &y)| (f64::from_bits(x) - f64::from_bits(y)).abs().to_bits())
+                .max()
+                .unwrap_or_default();
+            Ok(Rv::Float(f64::from_bits(peak.min(f64::INFINITY.to_bits()))))
+        }
+        (B::TbufSum | B::TbufPrefixSum, [Rv::TBuf(v)]) => {
+            let mut sum = 0.0;
+            let mut prefix = (b == B::TbufPrefixSum).then(|| Vec::with_capacity(v.len()));
+            for bits in v.iter() {
+                sum += f64::from_bits(*bits);
+                if let Some(out) = &mut prefix {
+                    out.push(sum.to_bits());
+                }
+            }
+            Ok(prefix.map_or(Rv::Float(sum), |out| Rv::TBuf(Rc::new(out))))
+        }
         (B::TbufLen | B::IbufLen, [Rv::TBuf(v)]) => {
             Ok(Rv::Int(i64::try_from(v.len()).unwrap_or(0)))
         }
@@ -238,6 +262,54 @@ fn tbuf_builtin(b: Builtin, vals: &[Rv]) -> Result<Rv, String> {
             0,
             i64::try_from(pair.len()).expect("vector width fits i64"),
         ),
+        (
+            B::TbufSumMulAdd,
+            [Rv::TBuf(a), Rv::TBuf(b), Rv::TBuf(c), Rv::Int(base), Rv::Int(step), Rv::Int(n)],
+        ) => {
+            let valid = |x: &i64| (0..1_i64 << TAGGED_INT_VALUE_BITS).contains(x);
+            if !valid(base) || !valid(step) || *step == 0 || !valid(n) {
+                return Err(BUFFER_INDEX_ERROR.into());
+            }
+            let mut sum = 0.0;
+            for i in 0..*n {
+                let p = i
+                    .checked_mul(*step)
+                    .and_then(|d| base.checked_add(d))
+                    .ok_or(BUFFER_INDEX_ERROR)?;
+                let read = |v: &[u64]| tbuf_word(v, p).map(f64::from_bits);
+                // Match the two separately rounded elementwise operations.
+                let product = read(a)? * read(b)?;
+                sum += product + read(c)?;
+            }
+            Ok(Rv::Float(sum))
+        }
+        (B::TbufMatmul, [Rv::TBuf(a), Rv::TBuf(b), Rv::Int(m), Rv::Int(k), Rv::Int(n)]) => {
+            let extent = |x: i64| {
+                usize::try_from(x)
+                    .ok()
+                    .filter(|_| x < 1_i64 << TAGGED_INT_VALUE_BITS)
+                    .ok_or(BUFFER_INDEX_ERROR)
+            };
+            let (m, k, n) = (extent(*m)?, extent(*k)?, extent(*n)?);
+            if m.checked_mul(k) != Some(a.len()) || k.checked_mul(n) != Some(b.len()) {
+                return Err(BUFFER_INDEX_ERROR.into());
+            }
+            let len = m.checked_mul(n).ok_or(BUFFER_INDEX_ERROR)?;
+            let mut out = Vec::new();
+            out.try_reserve_exact(len).map_err(|_| BUFFER_INDEX_ERROR)?;
+            for q in 0..len {
+                let mut sum = 0.0;
+                for p in 0..k {
+                    // Each product rounds before addition, even on targets with FMA.
+                    let product =
+                        f64::from_bits(a[q / n * k + p]) * f64::from_bits(b[p * n + q % n]);
+                    sum += product;
+                }
+                out.push(sum.to_bits());
+            }
+            Ok(Rv::TBuf(Rc::new(out)))
+        }
+        (B::TbufMatmul | B::TbufSumMulAdd, _) => Err(BUFFER_INDEX_ERROR.into()),
         (B::TbufGet, [Rv::TBuf(v), Rv::Int(i)]) => {
             tbuf_word(v, *i).map(|bits| Rv::Float(f64::from_bits(bits)))
         }
@@ -740,6 +812,11 @@ pub(super) fn str_builtin(b: Builtin, vals: &[Rv], args: &[String]) -> Result<Rv
             | B::TbufStore2
             | B::IbufLoad2
             | B::IbufStore2
+            | B::TbufMaxAbsDiff
+            | B::TbufSum
+            | B::TbufPrefixSum
+            | B::TbufMatmul
+            | B::TbufSumMulAdd
             | B::TbufGet
             | B::TbufSet
             | B::TbufBlit

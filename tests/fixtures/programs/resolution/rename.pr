@@ -1,0 +1,9 @@
+import Syntax.Codec (decode_resolved)
+import Syntax.Edit (ed_apply)
+import Syntax.Rename (rn_plan_binding)
+
+fn main() =
+  let Ok(doc) = decode_resolved(arg(0)) else fail()
+  let Ok(edits) = rn_plan_binding(doc, 2, "saved") else fail()
+  let Ok(edited) = ed_apply(doc.source.text, edits) else fail()
+  print(edited)

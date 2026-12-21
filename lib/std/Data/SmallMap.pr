@@ -1,0 +1,62 @@
+-- | A persistent association list for short environments. Keys need only
+-- equality. Lookup and updates take linear time and share untouched tails.
+
+-- | Distinct keys in most-recently-inserted order.
+opaque newtype SmallMap(k, v) = Small(List((k, v)))
+
+-- | An empty map.
+pub fn small_empty() : SmallMap(k, v) = Small([])
+
+-- | Look up the value associated with a key.
+--
+-- ```prism
+-- small_lookup("x", small_insert("x", 7, small_empty()))
+-- ```
+-- ```output
+-- Some(7)
+-- ```
+pub fn small_lookup(key : k, borrow m : SmallMap(k, v)) : Option(v) given Eq(k) =
+  match m of
+    Small([]) => None
+    Small((k1, value) :: rest) =>
+      if key == k1 then
+        Some(value)
+      else
+        small_lookup(key, Small(rest))
+
+-- An absent key shares the entire input, including on insertion.
+fn remove_entry(
+  key : k,
+  entries : List((k, v))
+) : Option(List((k, v))) given Eq(k) =
+  match entries of
+    [] => None
+    (k1, value) :: rest =>
+      if key == k1 then
+        Some(rest)
+      else
+        match remove_entry(key, rest) of
+          None => None
+          Some(tail) => Some((k1, value) :: tail)
+
+-- | Remove a key while preserving the order of the other entries.
+pub fn small_delete(key : k, m : SmallMap(k, v)) : SmallMap(k, v) given Eq(k) =
+  match m of
+    Small(entries) =>
+      match remove_entry(key, entries) of
+        None => m
+        Some(rest) => Small(rest)
+
+-- | Insert or replace a key and move it to the front.
+pub fn small_insert(
+  key : k,
+  value : v,
+  m : SmallMap(k, v)
+) : SmallMap(k, v) given Eq(k) =
+  match small_delete(key, m) of
+    Small(entries) => Small((key, value) :: entries)
+
+-- | List entries in most-recently-inserted order.
+pub fn small_to_list(m : SmallMap(k, v)) : List((k, v)) =
+  match m of
+    Small(entries) => entries

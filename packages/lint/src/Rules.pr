@@ -734,6 +734,8 @@ fn rl_ty_names(t : Ty) : List(String) =
         ])
     TyTuple(args) | TyUnboxedTuple(args) => concat_map(rl_ty_names, args)
     TyUnboxedRecord(fields) => concat_map(\(f) -> rl_ty_names(f.ty), fields)
+    TyShape(row) =>
+      concat_map(\(axis) -> concat_map(rl_ty_names, axis.args), row.labels)
     TyRowLit(row) => rl_row_names(row)
     TyUsage(inner, _) => rl_ty_names(inner)
     _ => []

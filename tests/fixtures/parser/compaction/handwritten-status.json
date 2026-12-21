@@ -4,79 +4,71 @@
   "corpus_version": 2,
   "subject": "recorded handwritten Prism parser executable",
   "subject_provenance": {
-    "compiler_path": "/Users/sdiehl/Git/prism/target/debug/prism",
-    "compiler_blake3": "ce31cf2c8c0e22954b6a33f1c471e4f60026c80d0adcda1821d125df1b8153c9",
+    "compiler_path": "/Users/sdiehl/Git/prism/target/release/prism",
+    "compiler_blake3": "3821e08ab5780ea669f0c8a3fff073d15b163a7129874ce1ce775f01d0b06cce",
     "harness_executable_path": "/Users/sdiehl/Git/prism/target/parser-compaction-check",
-    "harness_executable_blake3": "cd5d32bac4393e502f3d203c51a252856b3b1f14d494e27c8c302eec8d7724bb",
+    "harness_executable_blake3": "32cc4f3e2b3e2123a83851189518204c133555b0f05ab9af87c4ca4080712ec9",
     "harness_source_path": "tests/fixtures/parser/compaction_check.pr",
-    "harness_source_blake3": "5011fafe2da58c198d45b5168be436f88a7a8d831f5cf75830044890fc64ed51",
-    "git_head": "dac485f417ac93539addf76502d43af0bfdbd014",
-    "git_head_tree": "70644a538606f49a3ae6c1f62aedf41bf6a3bac8",
+    "harness_source_blake3": "c9850205fc4486b9021eb5185596a3f93da0c97e497a30d282f0aa4d33776d0d",
+    "git_head": "eb4f7b449edc9f52c090fda9bb6be2857e0d2ec2",
+    "git_head_tree": "e19fd9e36f4fbdabb15c1bf4e75c01ed670feb0f",
     "tracked_worktree_status": [
       " M CHANGELOG.md",
-      " M bin/prism.rs",
-      " M docs/src/packages/spectra/docs.plineage",
-      " M docs/src/packages/tc/docs.plineage",
-      " M docs/src/packages/typst/docs.plineage",
-      " M docs/src/packages/tzdb/docs.plineage",
+      " M crates/prism-core/src/core/builtins.rs",
+      " M crates/prism-core/src/core/typed/inline.rs",
+      " M crates/prism-syntax/src/fmt/inline.rs",
+      " M crates/prism-syntax/src/grammar.lalrpop",
+      " M crates/prism-syntax/src/lex/token.rs",
+      " M crates/prism-syntax/src/names.rs",
+      " M docs/internal/SCOREBOARD.md",
       " M docs/src/spec.md",
+      " M docs/src/stdlib/data-list.md",
       " M docs/src/stdlib/index.md",
-      " M docs/src/stdlib/syntax-ast.md",
-      " M docs/src/stdlib/syntax-codec.md",
-      " M docs/src/stdlib/syntax-identity.md",
-      " M docs/src/stdlib/syntax-parse-decl.md",
-      " M docs/src/stdlib/syntax-parse-declclass.md",
-      " M docs/src/stdlib/syntax-parse-declstable.md",
-      " M docs/src/stdlib/syntax-parse-expr.md",
-      " M docs/src/stdlib/syntax-parse.md",
-      " M docs/src/stdlib/teleport.md",
-      " M docs/src/stdlib/test.md",
-      " M lib/std/Syntax/Parse/Decl.pr",
-      " M lib/std/Syntax/Parse/DeclClass.pr",
-      " M lib/std/Teleport.pr",
-      " M lib/std/Test.pr",
-      " M packages/lint/src/RulesTests.pr",
-      " M packages/spectra/docs/docs.plineage",
-      " M packages/spectra/src/SpectraBuild.pr",
-      " M packages/spectra/src/SpectraCli.pr",
-      " M packages/tc/docs/docs.plineage",
-      " M packages/tc/src/Bootstrap.pr",
-      " M packages/tc/src/TcLaws.pr",
-      " M packages/typst/docs/docs.plineage",
-      " M packages/typst/src/Typst.pr",
-      " M packages/typst/src/Typst/Markup.pr",
-      " M packages/tzdb/docs/docs.plineage",
-      " M src/cli/test.rs",
-      " M src/testing/check.rs",
-      " M src/testing/discovery.rs",
-      " M src/testing/events.rs",
-      " M src/testing/manifest.rs",
-      " M src/testing/mod.rs",
-      " M src/testing/report.rs",
-      " M src/testing/runner.rs",
+      " M docs/src/stdlib/time.md",
+      " M lib/std/Data/List.pr",
+      " M lib/std/Time.pr",
+      " M models/grammar.ebnf",
+      " M runtime/prism_io.c",
+      " M scripts/rust_lines.tsv",
+      " M src/core/elaborate/mod.rs",
+      " M src/driver/prepared_prelude.tsv",
+      " M src/resolve/mod.rs",
+      " M src/syntax/desugar/effects/mod.rs",
+      " M src/syntax/desugar/effects/paths.rs",
+      " M src/syntax/desugar/mod.rs",
+      " M src/tc/infer/decl.rs",
+      " M src/tc/infer/numeric.rs",
+      " M src/tc/product.rs",
+      " M src/verify/check.rs",
+      " M src/verify/locals.rs",
+      " M src/verify/ranking.rs",
+      " M src/verify/run.rs",
+      " M src/verify/tests.rs",
+      " M src/verify/vc.rs",
+      " M tests/compiler.rs",
       " M tests/fixtures/parser/compaction/entries/prism-let-pattern.receipt.json",
       " M tests/fixtures/parser/compaction/entries/prism-type.receipt.json",
-      " M tests/fixtures/parser/compaction/entries/rust-typesig.receipt.json",
-      " M tests/fixtures/parser/compaction/manifest.json",
-      " M tests/fixtures/prism_test/basic.manifest.bin",
-      " M tests/snapshots/snapshots__stdlib_shape_digests.snap",
-      " M tests/tooling/prism_test.rs"
+      " M tests/fixtures/parser/compaction/handwritten-status.json",
+      " M tests/fixtures/parser/compaction_check.pr",
+      " M tests/formatter/fmt_path_stmt.rs",
+      " M tests/language/typed_holes.rs",
+      " M tests/native/tier_cross.rs"
     ],
-    "worktree_diff_blake3": "9b0e866e1699e1adc3464a59ce17af942cb877fda30b89437752443cd486f14c",
+    "worktree_diff_blake3": "9c2d0370319ed927964e9227041bfadc47bf35599d6465d552750d83eec7bcc5",
     "index_diff_blake3": "af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262",
-    "parser_source_snapshot_blake3": "89e3a8a8b7cc7bcd3a81f18a73fded0f60f62cf030e01072a037c36d17274820",
+    "parser_source_snapshot_blake3": "27f1e12e5a4899e99ba187d4e426fa673593134c8789c234a1168bd9e3762af4",
     "parser_sources": [
       {
         "path": "lib/std/Syntax/Cursor.pr",
-        "blake3": "c85afa866cdcf906dd3211d43edf81ba33bebabd4c789ca2d0a79825cfb227a7"
+        "blake3": "444179bbaac6b853f5b971191e7f474e859d7686b1ffd838b87f581474273e89"
       },
       {
         "path": "lib/std/Syntax/Layout.pr",
-        "blake3": "76cda4f996e2f6cde26470aebaae348ee46a7d6276b949041e15c67616eba663"
+        "blake3": "808fb963dbd32e74a06ec2411340413115ea7853ae336cacfb957d6b67a2fae2"
       },
       {
         "path": "lib/std/Syntax/Lex.pr",
-        "blake3": "1c9fc9e1688b471f97fb0075c1342ccbc29e768d32d527beae0e1fec0153a4e7"
+        "blake3": "2f2bea91123a98d8e5c6623cc183c71637fd280fa772ad09b0f58adedda6e1b9"
       },
       {
         "path": "lib/std/Syntax/Parse/Build.pr",
@@ -84,19 +76,19 @@
       },
       {
         "path": "lib/std/Syntax/Parse/Decl.pr",
-        "blake3": "c9bff94a099f94598b41ac4dcf5e26c82d920d575e51017deff444cac276a2b1"
+        "blake3": "442a5a07636fcdcbef0f9a5495e1b6bf73aa6db194001a56c7702b9fa2edaf4a"
       },
       {
         "path": "lib/std/Syntax/Parse/DeclClass.pr",
-        "blake3": "7a1698dea0ed91ca2bd46331c5ca72253837c3029fcfbac2d1b30428fafd7bb8"
+        "blake3": "7889b65e0d1477d5b4bc1198a34b8389b63d38a4aaceb5ac78d3fcd896e0c832"
       },
       {
         "path": "lib/std/Syntax/Parse/DeclStable.pr",
-        "blake3": "b05202496af86fec067c00dc5a8dc89e9b7b1ad2795c6cc4fde85dd8b6b0c9c6"
+        "blake3": "e7388fd443f6e123ac3bf4e55043c2079b2f02880ec91f6da7ae42f6dc43b932"
       },
       {
         "path": "lib/std/Syntax/Parse/Expr.pr",
-        "blake3": "c863bf9c5c604fb2adcd3d1850d87b2dbd07ffb8b0e40bf6874c67613b023cae"
+        "blake3": "50768e4e931ce3079f60a98657ad6c2cc1ed90012727cc71c785ce1d77f40f6b"
       },
       {
         "path": "lib/std/Syntax/Parse/GeneratedControl.pr",
@@ -104,11 +96,11 @@
       },
       {
         "path": "lib/std/Syntax/Parse/GeneratedPattern.pr",
-        "blake3": "a9f5d24f8c555a7a07c8c28909ee723977230e04d3aa122dd60214683f088c25"
+        "blake3": "a68493fef050908067d42cede23075f7d79a997e1d492e870e42a96569cfb9b6"
       },
       {
         "path": "lib/std/Syntax/Parse/GeneratedType.pr",
-        "blake3": "a2fc410fe93723ffe2982ffdeaece11208aa09df9eb1105a824718c8749ef053"
+        "blake3": "b9d7de8cb4e2c6edfd9792c83c9948da83342faf9b66cc42ff33e44584c3ada4"
       },
       {
         "path": "lib/std/Syntax/Parse/Pattern.pr",
@@ -116,7 +108,7 @@
       },
       {
         "path": "lib/std/Syntax/Parse/PatternSemantics.pr",
-        "blake3": "44752236cb6945300e0f6fd2ea83b1e7372dd707260deb8874bdf62f59bfb43f"
+        "blake3": "11ddea52c956b217861eae617ff25b64282523be31651d0c710559ec9fd2d6cd"
       },
       {
         "path": "lib/std/Syntax/Parse/Support.pr",
@@ -128,7 +120,7 @@
       },
       {
         "path": "lib/std/Syntax/Parse/TypeSemantics.pr",
-        "blake3": "a8adf1d081d2764206448c87099c777099c8ebab262d562eaa85a746df17d803"
+        "blake3": "ee208975fd53ec0adf7dd47d6031f9a9d4492be1baa03a74ef1cb73d0b31bf37"
       },
       {
         "path": "lib/std/Syntax/Parse.pr",
@@ -233,10 +225,10 @@
       "case_id": "pattern-missing-a-separator",
       "oracle_full_blake3": "e88c5068e9f3ff8b038854399c8cf8b8f430ff9880cf252628dc320e1deb6200",
       "oracle_projection_blake3": "94c5863bc26c5cd380a2eefa187002166c2e535c2383c19e200b477439e94791",
-      "handwritten_full_blake3": "9a5c9e2f15cc8cef80bee8d7fa42c7065ef995d48c244fe430ca9399b81a0ca8",
+      "handwritten_full_blake3": "d383586a6f8df54ff4080fb40f49dc14d13ccdf4bf1edf3fa1d38dfc2e53e85a",
       "exception_key": null,
-      "status": "exact",
-      "handwritten_projection_blake3": "94c5863bc26c5cd380a2eefa187002166c2e535c2383c19e200b477439e94791"
+      "status": "mismatch",
+      "handwritten_projection_blake3": "ba620f71adc13cb731335a72cc983a87459e5a3f8d66fe3d6cf5f5f8b4aee5f7"
     },
     {
       "case_id": "pattern-missing-close",
@@ -503,10 +495,10 @@
       "case_id": "vert-try-bound",
       "oracle_full_blake3": "1ea970a0e043a03688e9bafc0ae07e68b84e55d8ee9a9e713ad41ba9f51bffd6",
       "oracle_projection_blake3": "1ea970a0e043a03688e9bafc0ae07e68b84e55d8ee9a9e713ad41ba9f51bffd6",
-      "handwritten_full_blake3": "1ea970a0e043a03688e9bafc0ae07e68b84e55d8ee9a9e713ad41ba9f51bffd6",
+      "handwritten_full_blake3": "7c1576cfa396fe10a89785acdf6dc36f1e93a3b71792e15264fe6d20bf06c61b",
       "exception_key": null,
-      "status": "exact",
-      "handwritten_projection_blake3": "1ea970a0e043a03688e9bafc0ae07e68b84e55d8ee9a9e713ad41ba9f51bffd6"
+      "status": "mismatch",
+      "handwritten_projection_blake3": "7c1576cfa396fe10a89785acdf6dc36f1e93a3b71792e15264fe6d20bf06c61b"
     },
     {
       "case_id": "vertical-closed-if",
@@ -546,10 +538,12 @@
     }
   ],
   "summary": {
-    "exact": 44,
-    "mismatch_or_failure": 1,
+    "exact": 42,
+    "mismatch_or_failure": 3,
     "mismatches": [
-      "carrier-pattern-try"
+      "carrier-pattern-try",
+      "pattern-missing-a-separator",
+      "vert-try-bound"
     ]
   },
   "pending_reason": "A mismatch is evidence, not an exception. Curated tranche 2 has no reviewed exception ledger and is not a parity gate."

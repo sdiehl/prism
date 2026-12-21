@@ -103,3 +103,9 @@ fn a_hand_written_put_get_keeps_its_call() {
     let src = "fn f() : Unit ! {State(S)} = put({ get() | hp = 1 })\n";
     assert_format(src, src);
 }
+
+#[test]
+fn field_before_index_preserves_grouping() {
+    let src = include_str!("../fixtures/tier_cross/field_key.pr");
+    assert_format(src, src);
+}

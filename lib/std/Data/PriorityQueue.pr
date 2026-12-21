@@ -1,0 +1,64 @@
+-- | A persistent min-priority queue. A leftist heap keeps the shorter
+-- path on the right, so merging visits logarithmically many nodes.
+-- Equal priorities have deterministic but unspecified order. Include
+-- a sequence number in the priority when insertion order matters.
+
+-- | A heap ordered by priority. Payloads need no comparison.
+opaque type PriorityQueue(k, v)
+  = Vacant
+  | Heap(Int, k, v, PriorityQueue(k, v), PriorityQueue(k, v))
+
+-- | An empty queue.
+pub fn pq_empty() : PriorityQueue(k, v) = Vacant
+
+fn rank(borrow q : PriorityQueue(k, v)) : Int =
+  match q of
+    Vacant => 0
+    Heap(r, _, _, _, _) => r
+
+fn node(key, value, a, b) =
+  if rank(a) >= rank(b) then
+    Heap(rank(b) + 1, key, value, a, b)
+  else
+    Heap(rank(a) + 1, key, value, b, a)
+
+-- | Combine two queues, preserving duplicate priorities.
+pub fn pq_merge(
+  a : PriorityQueue(k, v),
+  b : PriorityQueue(k, v)
+) : PriorityQueue(k, v) given Ord(k) =
+  match (a, b) of
+    (Vacant, _) => b
+    (_, Vacant) => a
+    (Heap(_, x, v1, l1, r1), Heap(_, y, v2, l2, r2)) =>
+      if cmp(x, y) <= 0 then
+        node(x, v1, l1, pq_merge(r1, b))
+      else
+        node(y, v2, l2, pq_merge(a, r2))
+
+-- | Insert a payload with the given priority in logarithmic time.
+pub fn pq_push(
+  q : PriorityQueue(k, v),
+  key : k,
+  value : v
+) : PriorityQueue(k, v) given Ord(k) =
+  pq_merge(q, Heap(1, key, value, Vacant, Vacant))
+
+-- | Inspect the minimum in constant time.
+--
+-- ```prism
+-- pq_peek(pq_push(pq_push(pq_empty(), 5, "b"), 1, "a"))
+-- ```
+-- ```output
+-- Some((1, a))
+-- ```
+pub fn pq_peek(borrow q : PriorityQueue(k, v)) : Option((k, v)) =
+  match q of
+    Vacant => None
+    Heap(_, key, value, _, _) => Some((key, value))
+
+-- | Remove the minimum in logarithmic time.
+pub fn pq_pop(q : PriorityQueue(k, v)) : Option((k, v, PriorityQueue(k, v))) given Ord(k) =
+  match q of
+    Vacant => None
+    Heap(_, key, value, a, b) => Some((key, value, pq_merge(a, b)))

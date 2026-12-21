@@ -34,6 +34,28 @@ use prism_common::worklist::{Descend, Stack, Stk};
 
 type Path = (Vec<PathStep>, PathOp);
 
+pub(super) fn bind_once(
+    value: S<Expr>,
+    bindings: &mut Vec<(String, S<Expr>)>,
+    cx: &mut Cx,
+) -> S<Expr> {
+    let name = names::path_base(cx.next.bump());
+    let var = evar(&name, value.span);
+    bindings.push((name, value));
+    var
+}
+
+pub(super) fn with_bindings(
+    bindings: Vec<(String, S<Expr>)>,
+    mut body: S<Expr>,
+    span: Span,
+) -> S<Expr> {
+    for (name, value) in bindings.into_iter().rev() {
+        body = sp(Expr::Let(name, Box::new(value), Box::new(body)), span);
+    }
+    body
+}
+
 const fn is_field(s: &PathStep) -> bool {
     matches!(s, PathStep::Field(_))
 }
@@ -58,9 +80,34 @@ pub(super) fn lower_optics(
     conflict_check(ups, span)?;
     let bname = names::path_base(cx.next.bump());
     let root = evar(&bname, synth_span(cx));
+    let mut updates = ups.to_vec();
+    let mut bindings = Vec::new();
+    if let [(steps, PathOp::Set(value))] = updates.as_mut_slice() {
+        if let Expr::Bin(_, read, _) = &mut value.node {
+            if value.synth && read.synth {
+                // Reconstruct the compound read from the same root and keys
+                // as the update, including ambient get() and mixed field paths.
+                let mut focus = root.clone();
+                for step in steps {
+                    focus = match step {
+                        PathStep::Field(field) => {
+                            sp(Expr::FieldAccess(Box::new(focus), field.clone()), span)
+                        }
+                        PathStep::Index(index) => {
+                            *index = bind_once(index.clone(), &mut bindings, cx);
+                            sp(Expr::Index(Box::new(focus), Box::new(index.clone())), span)
+                        }
+                        _ => return Err(ErrKind::IndexAssignBaseNotVar.at(span)),
+                    };
+                }
+                **read = focus;
+            }
+        }
+    }
     let body = Stack::new()
-        .enter(|stk| build_update(stk, &root, ups.to_vec(), cx, span))
+        .enter(|stk| build_update(stk, &root, updates, cx, span))
         .finish()?;
+    let body = with_bindings(bindings, body, span);
     let letted = sp(
         Expr::Let(bname, Box::new(base.clone()), Box::new(body)),
         synth_span(cx),

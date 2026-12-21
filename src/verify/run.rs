@@ -151,13 +151,23 @@ pub fn run_with(
 ) -> Result<VerifyReport, TypeError> {
     let pinned = pin_solvers(opts);
     let mut functions = Vec::new();
-    for f in vc::generate(prog)? {
+    let mut calls_clear = true;
+    let mut conditions = vc::generate(prog)?;
+    // Complete the call-site checks before issuing any contract certificates.
+    conditions.sort_by_key(|f| f.subject.is_some());
+    for f in conditions {
         let (verdict, certificate) = match f.status {
             VcStatus::Pending(reason) => (Verdict::Pending(reason), None),
-            VcStatus::Obligations(obs) => {
-                discharge_function(pinned.as_deref(), store, &f.subject, &obs)
-            }
+            VcStatus::Obligations(obs) => discharge_function(
+                pinned.as_deref(),
+                store,
+                f.subject.as_deref().filter(|_| calls_clear),
+                &obs,
+            ),
         };
+        if f.subject.is_none() {
+            calls_clear &= verdict.is_clear();
+        }
         functions.push(FunctionReport {
             name: f.name,
             verdict,
@@ -228,7 +238,7 @@ struct ObResult {
 fn discharge_function(
     solvers: Option<&[PinnedSolver]>,
     store: Option<&Store>,
-    subject: &str,
+    subject: Option<&str>,
     obligations: &[Obligation],
 ) -> (Verdict, Option<String>) {
     if obligations.is_empty() {
@@ -256,7 +266,8 @@ fn discharge_function(
         }
     }
     let certificate = match store
-        .map(|s| mint_certificate(s, subject, &results))
+        .zip(subject)
+        .map(|(s, subject)| mint_certificate(s, subject, &results))
         .transpose()
     {
         Ok(digest) => digest,

@@ -18,6 +18,7 @@ use crate::core::builtins::OUTPUT_BUILTINS;
 use crate::error::{ErrKind, TypeError};
 use crate::kw;
 use crate::names;
+use crate::resolve::runtime_names;
 use crate::types::coeffect::CoeffectFact;
 use crate::types::properties::{declaration_params, Properties, FUNCTION_ENV};
 use crate::types::{Checked, Type, TypecheckSeed};
@@ -356,21 +357,6 @@ fn lift_lam(
         linear: false,
         span,
     })
-}
-
-// A later definition replaces an earlier one of the same name, so user
-// functions shadow the prelude. Matches the interpreter's env semantics and
-// keeps codegen from emitting the dead earlier copy.
-fn shadow_fns(prog: &mut Program) {
-    let mut seen = BTreeSet::new();
-    let mut kept: Vec<Decl> = prog
-        .fns
-        .drain(..)
-        .rev()
-        .filter(|d| seen.insert(d.name.clone()))
-        .collect();
-    kept.reverse();
-    prog.fns = kept;
 }
 
 // How a diagnostic names the effect that owns an operation: the effect itself,
@@ -1039,7 +1025,6 @@ type Injection = fn(&mut Program);
 // The injections, in the order they run, before any surface pass reads the
 // program. `desugar_pass_order` pins the sequence.
 const INJECTIONS: &[(&str, Injection)] = &[
-    ("shadow_fns", shadow_fns),
     ("inject_fail", inject_fail),
     ("inject_loop_effects", inject_loop_effects),
     ("inject_return_effect", inject_return_effect),
@@ -1152,6 +1137,7 @@ fn lower_program(
     external_values: &BTreeMap<String, String>,
     seed: &TypecheckSeed,
 ) -> Result<(Program<Core>, Option<&'static str>), TypeError> {
+    runtime_names(&prog)?;
     for (_, inject) in INJECTIONS {
         inject(&mut prog);
     }
@@ -1257,6 +1243,9 @@ fn lower_program(
     }
     prog.effects.append(&mut cx.effects);
     let mut out = Program {
+        sites: prog.sites,
+        standard_types: prog.standard_types,
+        bindings: prog.bindings,
         types: prog.types,
         effects: prog.effects,
         errors: prog.errors,
@@ -1541,12 +1530,7 @@ mod tests {
         let injections: Vec<&str> = INJECTIONS.iter().map(|(n, _)| *n).collect();
         assert_eq!(
             injections,
-            [
-                "shadow_fns",
-                "inject_fail",
-                "inject_loop_effects",
-                "inject_return_effect",
-            ]
+            ["inject_fail", "inject_loop_effects", "inject_return_effect",]
         );
         let passes: Vec<&str> = SURFACE_PASSES.iter().map(|(n, _)| *n).collect();
         assert_eq!(

@@ -1,0 +1,15 @@
+type Res(e, t) = Bad(e) | Fine(t)
+
+instance functorRes : Functor(Res(a))
+  fn fmap(g, r) =
+    match r of
+      Bad(e) => Fine(g(e))
+      Fine(t) => Fine(g(t))
+
+fn bad(): Res(String, Int) = Bad("oops")
+
+fn main() =
+  let q = fmap(\(x) -> x + 1, bad())
+  match q of
+    Bad(e) => println(e)
+    Fine(n) => println(show(n))

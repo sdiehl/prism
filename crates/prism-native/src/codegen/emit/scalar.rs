@@ -1,10 +1,15 @@
 //! Register-only Float temporaries. Ownership has already made sharing
 //! explicit. Stop at a dup, closure, branch or other ordinary word use.
-use super::{
-    fv, rt, AbiArg, Builtin, Cg, Cmp, Comp, CoreOp, FloatBinOp, IntOp, Isa, Regs, Sym, Value,
-};
+use super::{fv, rt, AbiArg, Builtin, Cg, Cmp, Comp, CoreOp, FloatBinOp, Isa, Regs, Sym, Value};
 use crate::codegen::abi::{HDR_BYTES, WORD_BYTES};
 use prism_core::types::{Repr, Type};
+
+#[derive(Clone, Copy)]
+pub(super) enum Store {
+    Borrowed,
+    Owned,
+    Unique,
+}
 
 pub(super) const fn arithmetic(op: CoreOp) -> Option<FloatBinOp> {
     Some(match op {
@@ -60,7 +65,16 @@ impl<I: Isa> Cg<'_, I> {
             return Ok(self.isa.const_float(&mut self.b, *f));
         }
         let word = self.value(regs, v)?;
-        let raw = self.f_in(&word);
+        // A borrowed scalar is live throughout this load. Exposing its
+        // immutable payload lets LLVM hoist a loop-invariant factor.
+        let raw = if regs.loaned(v) && regs.buffer_loop.is_some() {
+            let ptr = self.dst(|i, b, d| i.inttoptr(b, d, &word));
+            let payload = self.dst(|i, b, d| i.gep(b, d, &ptr, HDR_BYTES));
+            let bits = self.dst(|i, b, d| i.load(b, d, &payload));
+            self.dst(|i, b, d| i.cast_i2f(b, d, &bits))
+        } else {
+            self.f_in(&word)
+        };
         if !regs.loaned(v) {
             self.rc_dec(&word);
         }
@@ -105,8 +119,8 @@ impl<I: Isa> Cg<'_, I> {
                 };
                 let buffer = self.value(regs, buf)?;
                 let word = self.value(regs, idx)?;
-                let index = self.untag(&word);
-                let ptr = self.buffer_element(&buffer, &index);
+                let index = self.raw_integer(regs, idx, &word);
+                let ptr = self.buffer_element(&buffer, &index, regs.ranges.in_bounds(buf, idx));
                 let bits = self.dst(|i, b, d| i.load(b, d, &ptr));
                 if !regs.loaned(buf) {
                     self.rc_dec(&buffer);
@@ -125,31 +139,29 @@ impl<I: Isa> Cg<'_, I> {
     // The runtime stores a length followed by word-aligned elements.
     // Only compute an address in the validated, in-bounds block. Reuse
     // the runtime diagnostic for both negative and too-large indices.
-    fn buffer_element(&mut self, buffer: &str, index: &str) -> String {
-        let ptr = self.dst(|i, b, d| i.inttoptr(b, d, buffer));
-        let lp = self.dst(|i, b, d| i.gep(b, d, &ptr, HDR_BYTES));
-        let len = self.dst(|i, b, d| i.load(b, d, &lp));
-        let zero = self.isa.const_int(&mut self.b, 0);
-        let negative = self.dst(|i, b, d| i.icmp(b, d, Cmp::Lt, index, &zero));
-        let bad = self.b.label();
-        let upper = self.b.label();
-        let good = self.b.label();
-        self.isa.cond_br(&mut self.b, &negative, &bad, &upper);
-        self.isa.open_block(&mut self.b, &upper);
-        let inside = self.dst(|i, b, d| i.icmp(b, d, Cmp::Lt, index, &len));
-        self.isa.cond_br(&mut self.b, &inside, &good, &bad);
-        self.isa.open_block(&mut self.b, &bad);
-        let get = Builtin::TbufGet.sym();
-        self.dst(|i, b, d| i.call(b, d, &get, &[buffer.into(), index.into()]));
-        self.isa.unreachable(&mut self.b);
-        self.isa.open_block(&mut self.b, &good);
-        let shift = self
-            .isa
-            .const_int(&mut self.b, i64::from(WORD_BYTES.trailing_zeros()));
-        let offset = self.dst(|i, b, d| i.bin(b, d, IntOp::Shl, index, &shift));
-        let base = self.dst(|i, b, d| i.bin(b, d, IntOp::Add, buffer, &offset));
-        let addr = self.dst(|i, b, d| i.inttoptr(b, d, &base));
-        self.dst(|i, b, d| i.gep(b, d, &addr, HDR_BYTES + WORD_BYTES))
+    fn buffer_element(&mut self, buffer: &str, index: &str, proven: bool) -> String {
+        if !proven {
+            let ptr = self.dst(|i, b, d| i.inttoptr(b, d, buffer));
+            let lp = self.dst(|i, b, d| i.gep(b, d, &ptr, HDR_BYTES));
+            let len = self.dst(|i, b, d| i.load(b, d, &lp));
+            let zero = self.isa.const_int(&mut self.b, 0);
+            let negative = self.dst(|i, b, d| i.icmp(b, d, Cmp::Lt, index, &zero));
+            let bad = self.b.label();
+            let upper = self.b.label();
+            let good = self.b.label();
+            self.isa.cond_br(&mut self.b, &negative, &bad, &upper);
+            self.isa.open_block(&mut self.b, &upper);
+            let inside = self.dst(|i, b, d| i.icmp(b, d, Cmp::Lt, index, &len));
+            self.isa.cond_br(&mut self.b, &inside, &good, &bad);
+            self.isa.open_block(&mut self.b, &bad);
+            let get = Builtin::TbufGet.sym();
+            self.dst(|i, b, d| i.call(b, d, &get, &[buffer.into(), index.into()]));
+            self.isa.unreachable(&mut self.b);
+            self.isa.open_block(&mut self.b, &good);
+        }
+        let addr = self.dst(|i, b, d| i.inttoptr(b, d, buffer));
+        let data = self.dst(|i, b, d| i.gep(b, d, &addr, HDR_BYTES + WORD_BYTES));
+        self.dst(|i, b, d| i.gep_word(b, d, &data, index))
     }
 
     pub(super) fn buffer_store(
@@ -158,9 +170,14 @@ impl<I: Isa> Cg<'_, I> {
         index: &str,
         bits: &str,
         sym: &str,
-        moved: bool,
+        mode: Store,
+        proven: bool,
     ) -> String {
-        let element = self.buffer_element(buffer, index);
+        let element = self.buffer_element(buffer, index, proven);
+        if matches!(mode, Store::Unique) {
+            self.isa.store(&mut self.b, bits, &element);
+            return buffer.into();
+        }
         let header = self.dst(|i, b, d| i.inttoptr(b, d, buffer));
         let count = self.dst(|i, b, d| i.load(b, d, &header));
         let one = self.isa.const_int(&mut self.b, 1);
@@ -172,7 +189,7 @@ impl<I: Isa> Cg<'_, I> {
         self.isa.open_block(&mut self.b, &fast);
         // A lent input stays with its owner, so the result takes a
         // token of its own, just like the runtime's unique path.
-        if !moved {
+        if matches!(mode, Store::Borrowed) {
             self.isa
                 .call_void(&mut self.b, rt::RC_INC, &[buffer.into()]);
         }
@@ -181,7 +198,7 @@ impl<I: Isa> Cg<'_, I> {
         self.isa.open_block(&mut self.b, &copy);
         let fresh =
             self.dst(|i, b, d| i.call(b, d, sym, &[buffer.into(), index.into(), bits.into()]));
-        if moved {
+        if matches!(mode, Store::Owned) {
             self.rc_dec(buffer);
         }
         self.isa.jump_merge(&mut self.b, &done, &fresh);

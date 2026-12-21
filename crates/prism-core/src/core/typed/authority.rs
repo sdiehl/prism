@@ -57,7 +57,7 @@ impl<P> UncheckedTypedCore<P> {
                         first.dict_arity = first.params.len() + 1;
                     }
                 }
-                CheckedPass::RefUpdate => {} // Checked on the erased ownership evidence.
+                CheckedPass::RefUpdate | CheckedPass::ArenaExit | CheckedPass::Ranges => {} // Checked after erasure.
                 CheckedPass::Ownership | CheckedPass::Reuse => {
                     super::rc::inject_surplus_token(&mut functions);
                 }

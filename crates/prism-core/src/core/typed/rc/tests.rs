@@ -779,3 +779,42 @@ fn deep_mixed_terms_fit_on_an_ordinary_stack() {
     let owned = insert_rc(input, &Sigs::new());
     verify(owned, &VerifyEnv::new()).expect("deep RC output must verify");
 }
+
+#[test]
+fn shared_loan_uses_the_continuations_live_token() {
+    let int = source(Type::Int);
+    let reader = function(
+        "reader",
+        vec![TypedBinder::new(sym("x"), int.clone())],
+        ret(var("x", int.clone())),
+    );
+    let call = TypedComp::new(
+        pure(int.clone()),
+        TypedCompKind::Call {
+            callee: sym("reader"),
+            instantiation: Vec::new(),
+            args: vec![var("live", int.clone())],
+        },
+    );
+    let body = TypedComp::new(
+        pure(int.clone()),
+        TypedCompKind::Bind(
+            Box::new(call),
+            TypedBinder::new(sym("result"), int.clone()),
+            Box::new(ret(var("live", int.clone()))),
+        ),
+    );
+    let caller = function("caller", vec![TypedBinder::new(sym("live"), int)], body);
+    let sigs = std::iter::once((sym("reader"), vec![true])).collect();
+    let actual = run_and_verify(
+        UncheckedTypedCore::new(vec![reader, caller]),
+        &sigs,
+        &VerifyEnv::new(),
+    )
+    .erase();
+    let Comp::Bind(first, _, rest) = &actual.fns[1].body else {
+        panic!("missing call")
+    };
+    assert!(matches!(&**first, Comp::Call(..)), "{first:?}");
+    assert!(matches!(head_drop(rest,"result"),Comp::Return(Value::Var(x)) if *x==sym("live")));
+}

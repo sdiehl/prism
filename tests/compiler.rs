@@ -108,3 +108,22 @@ mod tc_input_codec;
 mod tc_rejection;
 #[path = "compiler/typespans.rs"]
 mod typespans;
+
+#[test]
+fn malformed_declarations_and_literals_are_source_errors() {
+    for (name, code) in [
+        ("default_lambda", "E7100"),
+        ("duplicate", "E6000"),
+        ("i64_lower", "E1005"),
+        ("instance_capture", "E1022"),
+    ] {
+        let src = fs::read_to_string(format!(
+            "tests/fixtures/programs/unformatted/regressions/{name}.pr"
+        ))
+        .unwrap();
+        let Err(err) = prism::check(&prism::with_prelude(&src)) else {
+            panic!("accepted {name}")
+        };
+        assert_eq!(err.code().to_string(), code, "{name}: {err}");
+    }
+}

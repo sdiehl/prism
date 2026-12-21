@@ -40,4 +40,31 @@ lalrpop_mod!(
     grammar
 );
 
-pub use grammar::{ExprParser, ProgramParser, TypeSigParser};
+// Keep direct parser entries independent of the optional tooling output.
+macro_rules! parser_entry {
+    ($entry:ident, $result:ty) => {
+        #[derive(Debug, Default)]
+        pub struct $entry;
+        impl $entry {
+            #[must_use]
+            pub const fn new() -> Self {
+                Self
+            }
+
+            /// Parse a complete token stream.
+            ///
+            /// # Errors
+            /// Returns the grammar diagnostic at the first rejected token.
+            pub fn parse(
+                &self,
+                tokens: impl IntoIterator<Item = lex::LexSpanned>,
+            ) -> Result<$result, GrammarError> {
+                grammar::$entry::new().parse(&mut Vec::new(), tokens)
+            }
+        }
+    };
+}
+type GrammarError = lalrpop_util::ParseError<usize, lex::Token, (ast::Span, String)>;
+parser_entry!(ExprParser, ast::S<ast::Expr>);
+parser_entry!(ProgramParser, Vec<(ast::Vis, ast::Item)>);
+parser_entry!(TypeSigParser, ast::Ty);

@@ -93,8 +93,37 @@ impl Elab<'_> {
             .cloned()
     }
 
-    // Canonical form: an Int literal is an immediate when it fits the 63-bit
-    // payload, otherwise it is built at runtime through big_lit (a big cell).
+    // The expected type chose the constructor for a dimension or vector literal.
+    fn wrap_indexed(&mut self, id: NodeId, acc: Comp) -> Result<Comp, Error> {
+        Ok(match self.hir.res(id) {
+            Some(NodeRes::ShapeIndexed(ctor)) => {
+                let ctor = *ctor;
+                let value = self.fresh();
+                let tag = self
+                    .ctors
+                    .get(ctor.as_str())
+                    .ok_or_else(|| {
+                        Error::InternalInvariant(format!(
+                            "no tag for constructor `{}`",
+                            ctor.as_str()
+                        ))
+                    })?
+                    .tag;
+                Comp::Bind(
+                    Box::new(acc),
+                    value.clone().into(),
+                    Box::new(Comp::Return(Value::Ctor(
+                        ctor,
+                        tag,
+                        vec![Value::Var(value.into())],
+                    ))),
+                )
+            }
+            _ => acc,
+        })
+    }
+
+    // Large integers are built at runtime through big_lit.
     pub(super) fn int_value(&self, lit: &IntLit, id: NodeId) -> Comp {
         let fixed = match lit.suffix {
             Suffix::I64 => Some(Type::I64),
@@ -638,7 +667,7 @@ impl Elab<'_> {
             Expr::Int(lit) if self.hir.evidence(e.id).is_some() => {
                 self.elab_from_int_lit(lit, e.id)?
             }
-            Expr::Int(lit) => self.int_value(lit, e.id),
+            Expr::Int(lit) => self.wrap_indexed(e.id, self.int_value(lit, e.id))?,
             Expr::Float(f) => Comp::Return(Value::Float(*f)),
             Expr::Char(c) => Comp::Return(Value::Int(i64::from(u32::from(*c)))),
             Expr::Bool(b) => Comp::Return(Value::Bool(*b)),
@@ -798,35 +827,7 @@ impl Elab<'_> {
                         Box::new(Comp::Bind(Box::new(acc), vrest.into(), Box::new(cons))),
                     );
                 }
-                // A literal checked against a shape-indexed type is that type's own
-                // constructor applied to the element chain above. Checking recorded
-                // which one, since the expected type is not visible here.
-                match self.hir.res(e.id) {
-                    Some(NodeRes::ShapeIndexed(ctor)) => {
-                        let ctor = *ctor;
-                        let vlist = self.fresh();
-                        let tag = self
-                            .ctors
-                            .get(ctor.as_str())
-                            .ok_or_else(|| {
-                                Error::InternalInvariant(format!(
-                                    "no tag for constructor `{}`",
-                                    ctor.as_str()
-                                ))
-                            })?
-                            .tag;
-                        Comp::Bind(
-                            Box::new(acc),
-                            vlist.clone().into(),
-                            Box::new(Comp::Return(Value::Ctor(
-                                ctor,
-                                tag,
-                                vec![Value::Var(vlist.into())],
-                            ))),
-                        )
-                    }
-                    _ => acc,
-                }
+                self.wrap_indexed(e.id, acc)?
             }
             Expr::FieldAccess(recv, field) => {
                 self.field_access(stk, e.id, recv, field, locals).await?
@@ -1041,14 +1042,14 @@ impl Elab<'_> {
         val: Option<&S<Expr<CorePhase>>>,
         locals: &Locals,
     ) -> Result<Comp, Error> {
-        let (accessor, keys) = self
-            .hir
-            .node_type(recv.id)
-            .and_then(Indexable::classify)
-            .and_then(|kind| kind.access(key, val.is_some()))
-            .ok_or_else(|| {
-                Error::InternalInvariant(format!("invalid indexed access at {:?}", recv.span))
-            })?;
+        let receiver = self.hir.node_type(recv.id);
+        let kind = receiver.and_then(|ty| Indexable::classify(ty, &self.checked.defs.data));
+        let extents = receiver.and_then(Indexable::grid_extents);
+        let (accessor, keys) =
+            kind.and_then(|k| k.access(key, val.is_some()))
+                .ok_or_else(|| {
+                    Error::InternalInvariant(format!("invalid indexed access at {:?}", recv.span))
+                })?;
         let mut binds = Vec::new();
         let mut args = Vec::new();
         for expr in std::iter::once(recv).chain(keys).chain(val) {
@@ -1056,6 +1057,11 @@ impl Elab<'_> {
             let name = self.fresh();
             args.push(Value::Var(name.clone().into()));
             binds.push((c, name));
+        }
+        if kind == Some(Indexable::Grid) {
+            let dims =
+                extents.ok_or_else(|| Error::InternalInvariant("missing grid extents".into()))?;
+            args.extend(dims.map(Value::Int));
         }
         Ok(wrap_binds(binds, Self::head_call(accessor, args)?))
     }

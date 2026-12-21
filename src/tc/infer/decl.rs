@@ -2,6 +2,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::mem;
 
 use super::super::context::collect_row_names;
+use super::super::product::LoweredMethod;
 use super::super::subsume::without_labels_once;
 use super::defaulting::{default_except, default_open_rows};
 use super::diagnostics::{forall_ty_binders, poly_recursion_hint};
@@ -847,7 +848,7 @@ impl Tc<'_> {
             // obligates parametricity; it is not permission to choose a new
             // concrete effect (the `leak` hole). A pure method (`rank : (a) ->
             // Int`) likewise has an empty declared row and must be pure.
-            let expected = sig.subst_var(class.param, &info.head);
+            let expected = info.method_type(class, sig);
             let Type::Fun(doms, exp_row, ret) = &expected else {
                 return Err(TypeError::InternalInvariant {
                     msg: format!("class method `{}` signature is not a function type", m.name),
@@ -883,9 +884,12 @@ impl Tc<'_> {
             // Recorded before the check below consumes it: this row is the only
             // account of what an instance method performs, since a method is
             // checked from inside its instance and never becomes a `DeclInfo`.
-            self.module.method_effects.insert(
-                Sym::from(crate::names::instance_method(&inst.name, &m.name)),
-                effs.clone(),
+            self.module.lowered_methods.insert(
+                Sym::from(names::instance_method(&inst.name, &m.name)),
+                LoweredMethod {
+                    owner: Sym::from(&inst.name),
+                    effects: effs.clone(),
+                },
             );
             let undeclared: Vec<String> = effs
                 .iter()

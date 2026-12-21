@@ -5,7 +5,7 @@ use std::path::Path;
 use std::sync::OnceLock;
 
 use crate::core::fbip::{borrow_sigs, check_borrow_sigs, infer_borrow_sigs, Fips, Sigs};
-use crate::core::opt::PassStage;
+use crate::core::opt::{OptLevel, PassStage};
 use crate::core::traverse::Visit;
 use crate::core::typed::effect_lower::{
     operation_ids, FinishedLowering, TypedLoweringTransitionError,
@@ -94,7 +94,8 @@ pub use diff::{
 };
 pub use diff::{diff_on_roots, render_source_diff, source_diff_on_roots};
 pub use dump::{
-    dump, dump_at, dump_on, module_inputs, node_evidence, DumpPhase, ModuleInputs, UnknownPhase,
+    bootstrap_inputs, dump, dump_at, dump_on, module_inputs, node_evidence, worker_inputs,
+    worker_surface, DumpPhase, ModuleInputs, UnknownPhase,
 };
 pub use execution::{
     debug_on, durable_run_on, interpret, interpret_at, interpret_deferred_holes, interpret_io_at,
@@ -756,6 +757,15 @@ fn finish_counted(
                     .map_err(|name| {
                         Error::InternalInvariant(format!("invalid reference update in {name}"))
                     })?;
+            }
+            if cfg.opt() != OptLevel::O0 {
+                refusals.arena_exit = finished
+                    .certify_arena_exits(cfg.flags().proposal(CheckedPass::ArenaExit))
+                    .map_err(|name| {
+                        Error::InternalInvariant(format!("invalid arena exit in {name}"))
+                    })?;
+                refusals.ranges =
+                    usize::from(finished.certify_ranges(cfg.flags().proposal(CheckedPass::Ranges)));
             }
             Ok((finished, refusals))
         },

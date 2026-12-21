@@ -486,7 +486,7 @@ format_rfc3339(wall_of_nanos(0))
 
 ### `parse_rfc3339`
 
-```prism,sig,h-7d3f9f1854075ea5199f0509b09d4c1bb8c96633a7b3d36becb639513cf76e1c
+```prism,sig,h-ae4d0256064cabf3dcd5d098abd882e1be08b62f05ed983b282e98576d0f8d81
 parse_rfc3339 : (String) -> Option(Time.Wall)
 ```
 

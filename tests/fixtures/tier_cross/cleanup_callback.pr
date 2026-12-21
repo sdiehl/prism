@@ -1,0 +1,16 @@
+effect Abort
+  never abort() : Int
+
+fn inspect(read) = read()
+
+fn main() =
+  var x := 0
+  let result =
+    handle (handle abort() with {
+        return r => r,
+        finally => x := 1
+      }) with
+      never abort() => inspect(\() -> x)
+      return r => r
+  println(result)
+  println(x)

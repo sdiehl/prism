@@ -7,9 +7,11 @@ use std::ops::Deref;
 use serde::de::Error as _;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
+use super::arena_escape::ArenaFacts;
 use super::builtins::{Builtin, FloatOp};
 use super::effect_shape::{classify_resume, ResumeUse};
 use super::native_shape::NativeSignature;
+use super::ranges::Fact;
 use super::traverse::Visit;
 use crate::types::Type;
 use prism_common::sym::Sym;
@@ -593,9 +595,22 @@ pub struct LoweredCore(
     Core,
     pub(super) BTreeMap<Sym, NativeSignature>,
     pub(super) BTreeMap<Sym, BTreeMap<Sym, Sym>>,
+    pub(super) Option<BTreeMap<Sym, Vec<Fact>>>,
+    pub(super) ArenaFacts,
 );
 
 impl LoweredCore {
+    #[must_use]
+    pub const fn arena_facts(&self) -> &ArenaFacts {
+        &self.4
+    }
+
+    /// Inductive bounds checked against direct calls at verified erasure.
+    #[must_use]
+    pub const fn entry_ranges(&self) -> Option<&BTreeMap<Sym, Vec<Fact>>> {
+        self.3.as_ref()
+    }
+
     /// Verified early releases, keyed by owning function and unique result binder.
     #[must_use]
     pub const fn ref_updates(&self) -> &BTreeMap<Sym, BTreeMap<Sym, Sym>> {
@@ -612,7 +627,13 @@ impl LoweredCore {
     /// Wrap output that the checked public transition already validated.
     #[must_use]
     pub(super) const fn new(core: Core) -> Self {
-        Self(core, BTreeMap::new(), BTreeMap::new())
+        Self(
+            core,
+            BTreeMap::new(),
+            BTreeMap::new(),
+            None,
+            ArenaFacts::empty(),
+        )
     }
 }
 

@@ -1261,3 +1261,41 @@ fn deep_terms_walk_on_the_heap() {
         assert!(text.matches("(not ").count() >= stack_gate::DEPTH);
     });
 }
+
+#[test]
+fn runtime_name_cannot_be_a_logic_abbreviation() {
+    let prog = parse_prog(include_str!(
+        "../../tests/fixtures/programs/unformatted/verify/runtime_clash.pr"
+    ));
+    assert!(check::check_program(&prog).is_err());
+    assert!(vc::generate(&prog).is_err());
+}
+
+#[test]
+fn preconditions_are_checked_even_for_uncontracted_callers() {
+    let prog = parse_prog(include_str!(
+        "../../tests/fixtures/programs/unformatted/verify/call_requires.pr"
+    ));
+    let Some(exe) = z3_exe() else { return };
+    let store = temp_store("requires");
+    let report = run::run_with(&prog, &VerifyOptions::single(&exe), Some(&store.store)).unwrap();
+    let text = report.render();
+    assert!(
+        text.contains("good (call preconditions): verified"),
+        "{text}"
+    );
+    assert!(
+        text.contains("bad (call preconditions): counterexample"),
+        "{text}"
+    );
+    assert!(
+        text.contains("escape (call preconditions): pending"),
+        "{text}"
+    );
+    assert!(
+        text.contains("shadow (call preconditions): pending"),
+        "{text}"
+    );
+    assert!(!report.all_clear());
+    assert!(report.certificate_digests().is_empty());
+}

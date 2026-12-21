@@ -28,19 +28,156 @@ use std::fmt::Write;
 
 use prism_common::fixpoint::least_fixpoint;
 use prism_common::sym::Sym;
+use prism_syntax::names::is_var_op;
 
 use crate::core::EffectStrategy;
+use crate::types::ty::EffRow;
 
 use super::super::inline::calls_in;
 use super::super::traverse::Visit;
+use super::super::verify::VerifyEnv;
 use super::super::{TypedComp, TypedCompKind, TypedCoreFn, TypedValue};
 use super::flow::{self, ThunkFlow};
 use super::latent::{self, Latent};
 use super::walk::{
-    any_subcomp, collect_ops, each_subterm, each_value, is_thunk, thunks_in_comp,
+    any_subcomp, collect_ops, each_subterm, each_value, is_thunk, subterms, thunks_in_comp,
     top_thunks_in_value,
 };
 use super::TypedLowering;
+
+/// Close local facts over the named call graph. An external call contributes
+/// no known operation name, but leaves its control behavior unknown.
+fn propagate<T: Ord + Copy>(
+    functions: &[TypedCoreFn],
+    seed: BTreeMap<Sym, BTreeSet<T>>,
+    external: Option<T>,
+) -> BTreeMap<Sym, BTreeSet<T>> {
+    let calls: BTreeMap<Sym, BTreeSet<Sym>> = functions
+        .iter()
+        .map(|f| (f.name(), calls_in(f.body()).into_iter().collect()))
+        .collect();
+    least_fixpoint(seed, |name, current| {
+        let mut out = BTreeSet::new();
+        for callee in &calls[name] {
+            if let Some(facts) = current.get(callee) {
+                out.extend(facts.iter().copied());
+            } else {
+                out.extend(external);
+            }
+        }
+        out
+    })
+}
+
+/// Operational facts that a source effect row alone cannot express. Summarize
+/// the current tree at each erasure boundary: a discharged state operation
+/// survives as a reference access, even inside a seemingly pure callback.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum Behavior {
+    LocalState,
+    ReadCell,
+    WriteCell,
+    Cleanup,
+    Indirect,
+    OpenControl,
+    Invokes(Sym),
+}
+
+#[derive(Debug, Default)]
+pub(super) struct Behaviors {
+    facts: BTreeMap<Sym, BTreeSet<Behavior>>,
+    // Residual syntax is a property of the current tree only. Operational
+    // obligations, in contrast, accumulate across representation changes.
+    pub(super) residual: bool,
+}
+
+impl Behaviors {
+    fn local(c: &TypedComp) -> BTreeSet<Behavior> {
+        let mut facts = BTreeSet::new();
+        for node in subterms(c) {
+            match node.kind() {
+                TypedCompKind::Do { operation, .. } if is_var_op(operation.as_str()) => {
+                    facts.insert(Behavior::LocalState);
+                }
+                TypedCompKind::RefGet(_) => {
+                    facts.insert(Behavior::ReadCell);
+                }
+                TypedCompKind::RefSet(..) => {
+                    facts.insert(Behavior::WriteCell);
+                }
+                TypedCompKind::Handle {
+                    finally_body: Some(_),
+                    ..
+                } => {
+                    facts.insert(Behavior::Cleanup);
+                }
+                TypedCompKind::Force(_) | TypedCompKind::App { .. } => {
+                    // A pattern-bound function can have no named origin in
+                    // ThunkFlow. Its checked invocation still bounds the ops.
+                    facts.insert(Behavior::Indirect);
+                    let row = node.sig().effects();
+                    if !matches!(row.tail(), EffRow::Empty) {
+                        facts.insert(Behavior::OpenControl);
+                    }
+                    facts.extend(row.labels().into_iter().map(|l| Behavior::Invokes(l.name)));
+                }
+                _ => {}
+            }
+        }
+        facts
+    }
+
+    /// Retain the obligations of rewritten functions and close them over
+    /// the new call graph, including any generated helpers.
+    pub(super) fn after(&self, fns: &[TypedCoreFn]) -> Self {
+        let seed = fns
+            .iter()
+            .map(|f| {
+                let mut facts = Self::local(f.body());
+                if let Some(prior) = self.facts.get(&f.name()) {
+                    facts.extend(prior);
+                }
+                (f.name(), facts)
+            })
+            .collect();
+        Self {
+            facts: propagate(fns, seed, Some(Behavior::OpenControl)),
+            residual: fns.iter().any(|f| raw_effects(f.body())),
+        }
+    }
+
+    pub(super) fn has_cleanup(&self) -> bool {
+        self.facts
+            .values()
+            .any(|set| set.contains(&Behavior::Cleanup))
+    }
+
+    /// Control erasure and off-tail composition have no protocol for
+    /// delaying cleanup past an observation of private state.
+    pub(super) fn can_compose(&self) -> bool {
+        !self.has_cleanup()
+            || !self.facts.values().flatten().any(|b| {
+                matches!(
+                    b,
+                    Behavior::LocalState
+                        | Behavior::ReadCell
+                        | Behavior::WriteCell
+                        | Behavior::Indirect
+                        | Behavior::OpenControl
+                )
+            })
+    }
+
+    /// A dynamic call may observe a captured cell even with a closed,
+    /// empty effect row. Do not move cleanup across that uncertainty.
+    pub(super) fn observes_cleanup(&self, c: &TypedComp) -> bool {
+        !matches!(c.sig().effects(), EffRow::Empty)
+            || !Self::local(c).is_empty()
+            || calls_in(c)
+                .iter()
+                .any(|name| self.facts.get(name).is_none_or(|facts| !facts.is_empty()))
+    }
+}
 
 /// The reachable-operation set of a function that is not in the plan (a driver
 /// generated after the plan was computed, or a callee outside the program).
@@ -94,6 +231,38 @@ pub struct EffectPlan {
 }
 
 impl EffectPlan {
+    /// A private variable must keep snapshot semantics when resumption
+    /// may duplicate its continuation. Named reach and forced-value rows
+    /// are complementary: neither alone covers all calls through data.
+    pub(super) fn multishot_reach(
+        &self,
+        behavior: &Behaviors,
+        ops: &BTreeSet<Sym>,
+        env: &VerifyEnv,
+    ) -> BTreeSet<Sym> {
+        if ops.is_empty() {
+            return BTreeSet::new();
+        }
+        let unknown = ops.iter().any(|op| !env.operations().contains_key(op));
+        let labels: BTreeSet<_> = env
+            .operations()
+            .iter()
+            .filter(|(name, _)| ops.contains(*name))
+            .map(|(_, sig)| Behavior::Invokes(sig.effect().name))
+            .collect();
+        behavior
+            .facts
+            .iter()
+            .filter_map(|(&name, facts)| {
+                (!self.ops(name).is_disjoint(ops)
+                    || (unknown && facts.contains(&Behavior::Indirect))
+                    || facts.contains(&Behavior::OpenControl)
+                    || !facts.is_disjoint(&labels))
+                .then_some(name)
+            })
+            .collect()
+    }
+
     /// Compute the plan for one program tree.
     #[must_use]
     pub fn analyze(functions: &[TypedCoreFn]) -> Self {
@@ -132,28 +301,7 @@ impl EffectPlan {
                 (function.name(), operations)
             })
             .collect();
-        let calls: BTreeMap<Sym, BTreeSet<Sym>> = functions
-            .iter()
-            .map(|function| {
-                (
-                    function.name(),
-                    calls_in(function.body()).into_iter().collect(),
-                )
-            })
-            .collect();
-        let seed: BTreeMap<Sym, BTreeSet<Sym>> = functions
-            .iter()
-            .map(|function| (function.name(), BTreeSet::new()))
-            .collect();
-        let reach = least_fixpoint(seed, |name, current| {
-            let mut reachable = own[name].clone();
-            for callee in &calls[name] {
-                if let Some(callee_reach) = current.get(callee) {
-                    reachable.extend(callee_reach.iter().copied());
-                }
-            }
-            reachable
-        });
+        let reach = propagate(functions, own, None);
 
         let genuine = genuine_effects(&latent);
         let mut escaping = flow::escaping_fns(functions, &latent, &flow);
@@ -248,8 +396,8 @@ impl EffectPlan {
 
     /// Whether some effectful thunk in this program is untrackable: buried in a
     /// constructor or tuple, or handed to a dynamic callee, so no reachable set
-    /// covers what forcing it will run. A guard whose wrong answer is unsound
-    /// (rather than merely slow) declines outright when this holds.
+    /// covers what forcing it will run. A soundness guard must also consult the
+    /// checked invocation rows or decline when the origin is unknown.
     #[must_use]
     pub fn opaque_thunks(&self) -> bool {
         !self.escaping.is_empty()
@@ -554,7 +702,7 @@ fn any_comp(comp: &TypedComp, predicate: impl FnMut(&TypedComp) -> bool) -> bool
 #[cfg(test)]
 mod tests {
 
-    use prism_syntax::names::ENTRY_POINT;
+    use prism_syntax::names::{var_effect, var_get, ENTRY_POINT};
 
     use crate::core::typed::{
         CompSig, CoreFnSig, CoreType, TypedBinder, TypedComp, TypedCompKind, TypedCoreFn,
@@ -576,6 +724,36 @@ mod tests {
     fn function(body: &TypedComp) -> TypedCoreFn {
         let signature = CoreFnSig::new(Vec::new(), Vec::new(), body.sig().clone());
         TypedCoreFn::new(main_name(), Vec::new(), body.clone(), signature, 0)
+    }
+
+    #[test]
+    fn discharging_an_operation_preserves_its_observation_obligation() {
+        let int = CoreType::Source(Type::Int);
+        let read = TypedComp::new(
+            CompSig::new(int.clone(), EffRow::singleton(var_effect("x", 0))),
+            TypedCompKind::Do {
+                operation: Sym::from(var_get("x", 0)),
+                instantiation: Vec::new(),
+                args: Vec::new(),
+            },
+        );
+        let before = Behaviors::default().after(&[function(&read)]);
+        let plain = returning(TypedValue::new(int, TypedValueKind::Int(0)));
+        let call = TypedComp::new(
+            plain.sig().clone(),
+            TypedCompKind::Call {
+                callee: main_name(),
+                instantiation: Vec::new(),
+                args: Vec::new(),
+            },
+        );
+        let rewritten = [function(&plain)];
+        let after = before.after(&rewritten);
+        assert!(before.residual && !after.residual);
+        assert!(after.observes_cleanup(&call));
+        assert!(!Behaviors::default()
+            .after(&rewritten)
+            .observes_cleanup(&call));
     }
 
     #[test]

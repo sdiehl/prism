@@ -14,20 +14,22 @@
 //! effect-lowering tier. Generation does not consult a solver; discharge is a
 //! separate operation.
 
+use std::collections::BTreeMap;
+
 use crate::error::TypeError;
 use crate::syntax::ast::Program;
 use crate::verify::check::{subst_var, Checker};
 use crate::verify::logic::{Obligation, VarId};
 use crate::verify::normalize::contract_digest;
 use crate::verify::query::SmtQuery;
-use crate::verify::wf;
+use crate::verify::{locals, ranking, wf};
 
 /// The verification conditions of one contracted function.
 pub(crate) struct FunctionVCs {
     pub(crate) name: String,
     /// The contract digest: the verification identity a certificate is subject to,
     /// and what moves (invalidating the dependency cone) when the contract changes.
-    pub(crate) subject: String,
+    pub(crate) subject: Option<String>,
     pub(crate) status: VcStatus,
 }
 
@@ -49,12 +51,37 @@ pub(crate) enum VcStatus {
 pub(crate) fn generate(prog: &Program) -> Result<Vec<FunctionVCs>, TypeError> {
     let checker = Checker::build(prog)?;
     let mut out = Vec::new();
+    // Check calls first, including those in functions without contracts.
+    // A call-site proof isn't a certificate for the callee's implementation.
+    if prog.fns.iter().any(|d| !d.requires.is_empty()) {
+        let proof = locals::contract_callers(prog);
+        let program = &proof.program;
+        let callees: BTreeMap<_, _> = program
+            .fns
+            .iter()
+            .filter(|d| !d.requires.is_empty())
+            .map(|d| (d.name.as_str(), d))
+            .collect();
+        let methods = program.instances.iter().flat_map(|inst| &inst.methods);
+        for d in program.fns.iter().chain(methods) {
+            let status = match ranking::call_preconditions(&checker, d, &callees) {
+                Ok(obs) if obs.is_empty() => continue,
+                Ok(obs) => VcStatus::Obligations(obs),
+                Err(reason) => VcStatus::Pending(reason),
+            };
+            out.push(FunctionVCs {
+                name: format!("{} (call preconditions)", d.name),
+                subject: None,
+                status,
+            });
+        }
+    }
     for d in &prog.fns {
         if d.requires.is_empty() && d.ensures.is_empty() {
             continue;
         }
         let contract = checker.checked_contract(d)?;
-        let subject = contract_digest(&contract);
+        let subject = Some(contract_digest(&contract));
         if contract.ensures.is_empty() {
             // A requires-only contract has no standalone goal. Its precondition
             // constrains callers rather than the function body.

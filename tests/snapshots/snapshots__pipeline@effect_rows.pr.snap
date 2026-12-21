@@ -359,7 +359,6 @@ entry:
   br i1 %t13, label %b0, label %b1
 
 b0:                                               ; preds = %entry
-  call void @prism_rc_dec.word(i64 %a0)
   %t17 = call i64 @prismap_1(i64 %t4, i64 199)
   call void @prism_rc_dec.word(i64 %t4)
   br label %b2
@@ -431,6 +430,29 @@ b9:                                               ; preds = %b8, %b10
 declare ptr @prism_alloc_closure(i64) #0
 
 ; Function Attrs: nounwind
+define i64 @prismap_1(i64 %_clos, i64 %_a0) #0 {
+entry:
+  %_cp = inttoptr i64 %_clos to ptr
+  %_tp = getelementptr inbounds i8, ptr %_cp, i64 8
+  %_tag = load i64, ptr %_tp, align 8
+  switch i64 %_tag, label %_dead [
+    i64 7240313380093206839, label %_lam7240313380093206839
+  ]
+
+_lam7240313380093206839:                          ; preds = %entry
+  %_r7240313380093206839 = call i64 @prismlam_7240313380093206839(i64 %_a0)
+  br label %_merge
+
+_dead:                                            ; preds = %entry
+  call void @prism_apply_error()
+  unreachable
+
+_merge:                                           ; preds = %_lam7240313380093206839
+  %_result = phi i64 [ %_r7240313380093206839, %_lam7240313380093206839 ]
+  ret i64 %_result
+}
+
+; Function Attrs: nounwind
 declare void @prism_rc_dec(i64) #0
 
 ; Function Attrs: alwaysinline nounwind
@@ -465,29 +487,6 @@ runtime:                                          ; preds = %plain, %cell
 
 done:                                             ; preds = %runtime, %bump, %entry
   ret void
-}
-
-; Function Attrs: nounwind
-define i64 @prismap_1(i64 %_clos, i64 %_a0) #0 {
-entry:
-  %_cp = inttoptr i64 %_clos to ptr
-  %_tp = getelementptr inbounds i8, ptr %_cp, i64 8
-  %_tag = load i64, ptr %_tp, align 8
-  switch i64 %_tag, label %_dead [
-    i64 7240313380093206839, label %_lam7240313380093206839
-  ]
-
-_lam7240313380093206839:                          ; preds = %entry
-  %_r7240313380093206839 = call i64 @prismlam_7240313380093206839(i64 %_a0)
-  br label %_merge
-
-_dead:                                            ; preds = %entry
-  call void @prism_apply_error()
-  unreachable
-
-_merge:                                           ; preds = %_lam7240313380093206839
-  %_result = phi i64 [ %_r7240313380093206839, %_lam7240313380093206839 ]
-  ret i64 %_result
 }
 
 ; Function Attrs: nounwind

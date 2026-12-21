@@ -152,6 +152,7 @@ fn fmt_ty_params(names: &[String], kinds: &[Kind]) -> String {
         .iter()
         .enumerate()
         .map(|(i, n)| match kinds.get(i) {
+            Some(Kind::Shape) => format!("{n} : {}", kw::KIND_SHAPE),
             Some(Kind::Row) => format!("{n} : {}", kw::KIND_ROW),
             Some(Kind::Nat) => format!("{n} : {}", kw::KIND_NAT),
             // A higher-kinded parameter's arrow kind is inferred, never written.
@@ -329,7 +330,18 @@ async fn fmt_ty_step(stk: &mut Stk, t: &Ty) -> String {
             };
             format!("{{{body}}}")
         }
-        Ty::RowLit(Row::Empty) => "{}".into(),
+        Ty::Shape(Row::Cons(axes, tail)) => {
+            let mut body = worklist::map(axes, async |axis| {
+                format!("{}: {}", axis.name, type_child(stk, &axis.args[0]).await)
+            })
+            .await
+            .join(", ");
+            if let Some(t) = tail {
+                let _ = write!(body, " | {t}");
+            }
+            format!("{{{body}}}")
+        }
+        Ty::Shape(Row::Empty) | Ty::RowLit(Row::Empty) => "{}".into(),
         // Synthesized only by desugar and carries no span; the formatter only
         // ever sees source types, so this marker cannot reach the surface printer.
         Ty::State(_) => unreachable!("Ty::State is desugar-only and never reaches the formatter"),

@@ -36,7 +36,11 @@ long prism_bump(long n_words);
  * region no longer backs, so the release happens inside, and codegen emits no
  * post-call dec for it. */
 long prism_arena_enter(void);
+/* Raw payload, no child registry. NULL outside a region. */
+long *prism_scratch_words(long n_words);
 long prism_arena_exit(long token, long v);
+/* Proven region-free result. Transfer the owned value unchanged. */
+long prism_arena_exit_clean(long token, long v);
 /* Build a constructor cell { rc, tag, arity, fields... }; shared with the effect,
  * integer, and IO modules that assemble tagged cells (queues, boxed ints, Result
  * values). */

@@ -116,7 +116,7 @@ generated_parse_dim_term : (Syntax.Cursor.Cursor) -> Syntax.Parse.Support.Parsed
 
 ### `generated_parse_type_arg_with`
 
-```prism,sig,h-595c348e47545508c1276e451faaa299c8c34ed6bc0be4feedf93e7545cc66e2
+```prism,sig,h-779a1e8e7ef4db66b1116204df0718d4efbf794014bfa04cf8ff124c07ed3045
 generated_parse_type_arg_with : (Syntax.Cursor.Cursor, Int, (Syntax.Cursor.Cursor, Int) -> Syntax.Parse.Support.Parsed(Syntax.Parse.GeneratedType.GeneratedChild(Syntax.Ast.Ty)), (Syntax.Cursor.Cursor, Int) -> Syntax.Parse.Support.Parsed(Syntax.Ast.Row)) -> Syntax.Parse.Support.Parsed(Syntax.Parse.GeneratedType.GeneratedChild(Syntax.Ast.Ty))
 ```
 
@@ -124,30 +124,30 @@ Injectable TypeArg entry used by the isolated behavior fixture. Like every publi
 
 ### `generated_parse_type`
 
-```prism,sig,h-9087bfad8c2548a7ba6ad867c8c21753fc683e9a781b46c0e1e03d315f10169b
+```prism,sig,h-cfa884d27b9db9793156903aa1730ffdd45c16593bf65f8066e8d793b44d663d
 generated_parse_type : (Syntax.Cursor.Cursor, Int) -> Syntax.Parse.Support.Parsed(Syntax.Parse.GeneratedType.GeneratedChild(Syntax.Ast.Ty))
 ```
 
 ### `generated_parse_type_head`
 
-```prism,sig,h-ea4e4a30d5e61e06f7965022d2ed78473b080848469170216b57281b184f3576
+```prism,sig,h-636e1d858c12ebb0a85584fefa5fc07e414501505a3b3251d7282555d047327a
 generated_parse_type_head : (Syntax.Cursor.Cursor, Int) -> Syntax.Parse.Support.Parsed(Syntax.Parse.GeneratedType.GeneratedChild(Syntax.Ast.Ty))
 ```
 
 ### `generated_parse_type_arg`
 
-```prism,sig,h-8a1cb9e9838f911372f8a577d688e2eb378ec16eec54a8883992301f7a1e73af
+```prism,sig,h-aafc13033e946cc679a8b11ff14a7a7da7c0f7e9867cef1096de0498159ae100
 generated_parse_type_arg : (Syntax.Cursor.Cursor, Int) -> Syntax.Parse.Support.Parsed(Syntax.Parse.GeneratedType.GeneratedChild(Syntax.Ast.Ty))
 ```
 
 ### `generated_parse_effect_row`
 
-```prism,sig,h-a9cd63e9002a30659d672584270e09d1c7a76e55fa3e705d7f72630cca6e8d61
+```prism,sig,h-b1d41a58c6b6c3bc23b592feb11e39043a4803b58eacd7d44796277be501e487
 generated_parse_effect_row : (Syntax.Cursor.Cursor, Int) -> Syntax.Parse.Support.Parsed(Syntax.Ast.Row)
 ```
 
 ### `generated_parse_eff_label`
 
-```prism,sig,h-76224be48d4fa9de1a1de4f99071b860f4a687e4344321c8e12cc12e9e8b0811
+```prism,sig,h-c7fbed186430375a81157b04b5830884d6ff9d4407037d6f2f2584ebdf943d2a
 generated_parse_eff_label : (Syntax.Cursor.Cursor, Int) -> Syntax.Parse.Support.Parsed(Syntax.Ast.EffLabel)
 ```

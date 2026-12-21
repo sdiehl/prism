@@ -38,6 +38,7 @@ pub const AUTO: &str = "auto";
 // annotation. `Type` is the default and so is never printed by the formatter,
 // but the parser still accepts it, so all three live together here.
 pub const KIND_TYPE: &str = "Type";
+pub const KIND_SHAPE: &str = "Shape";
 pub const KIND_ROW: &str = "Row";
 pub const KIND_NAT: &str = "Nat";
 pub const OPAQUE: &str = "opaque";

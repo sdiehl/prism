@@ -345,6 +345,9 @@ pub const RC_STATS: &str = "prism_rc_stats";
 // mention is the global's address. The C runtime keeps its own prism_str_lit
 // for the strings it builds internally.
 pub const BOX: &str = "prism_box";
+pub const ARRAY_SCRATCH: &str = "prism_array_scratch";
+pub const TBUF_SCRATCH: &str = "prism_tbuf_scratch";
+pub const ARENA_EXIT_CLEAN: &str = "prism_arena_exit_clean";
 pub const TBUF_READ_PAIR: &str = "prism_tbuf_read_pair";
 pub const TBUF_WRITE_PAIR: &str = "prism_tbuf_write_pair";
 pub const UNBOX: &str = "prism_unbox";
@@ -454,6 +457,9 @@ const INTRINSICS: &[(&str, &[AbiType], AbiType)] = &[
     (RC_DEC, &[Word], Void),
     (BOX, &[Word], Word),
     (UNBOX, &[Word], Word),
+    (ARRAY_SCRATCH, &[Word, Word], Word),
+    (TBUF_SCRATCH, &[Word, Word], Word),
+    (ARENA_EXIT_CLEAN, &[Word, Word], Word),
     (TBUF_READ_PAIR, &[Word, Word], Word),
     (TBUF_WRITE_PAIR, &[Word, Word, Word, Word], Word),
     (PRINT_INT, &[Word], Void),

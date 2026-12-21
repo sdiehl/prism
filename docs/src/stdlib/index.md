@@ -5,8 +5,8 @@ Prism's standard library is ordinary Prism source, not compiler built-ins. A sma
 ## Merkle root
 
 - **Scheme**: `prism-core-hash-v2`
-- **Hash**: `47222f1cb13086d9982a6edbe4af6f379bc9ffd415f477679537942b87a91806`
-- **Compiler version**: Prism v0.32.0
+- **Hash**: `ec4dd5214226978ac1656a94e9e8809a066640ba441d79919fcba782796b5075`
+- **Compiler version**: Prism v0.33.0
 
 ## Modules
 
@@ -22,16 +22,19 @@ Prism's standard library is ordinary Prism source, not compiler built-ins. A sma
 - [Control.Writer](./control-writer.md) - The canonical `Writer(w)` effect: accumulate output on the side.
 - [Data.Bifunctor](./data-bifunctor.md) - Functors of two arguments: map both payloads of a two-parameter type at once.
 - [Data.Bind](./data-bind.md) - Binders, the two nameless coordinate systems, and the canonical rendering that makes alpha-equivalent terms identical.
+- [Data.BitSet](./data-bitset.md) - Packed sets of dense IDs in a fixed range. Each word stores 64 IDs. Membership takes constant time. Updates copy the backing array when shared. Use IntSet for sparse or negative keys.
 - [Data.Bytes](./data-bytes.md) - Byte strings: the `String`/`Bytes` boundary, and the hex and base64 codecs.
 - [Data.Char](./data-char.md) - ASCII character classification.
 - [Data.Checked](./data-checked.md) - Safe arithmetic families over the machine-integer lanes.
 - [Data.Contravariant](./data-contravariant.md) - Consumers of values: functors that map over their input, not their output.
+- [Data.Deque](./data-deque.md) - A persistent double-ended queue. Each end is a list with its nearest item first. Rebalance when one end has more than twice the other plus one. Push and pop are amortized constant time along a single history.
 - [Data.Diff](./data-diff.md) - First-divergence reporting for two lists.
 - [Data.Fixpoint](./data-fixpoint.md) - Least fixed points over a join-semilattice, solved by worklist.
 - [Data.FlatArray](./data-flatarray.md) - Flat, unboxed-element arrays: one typed surface over the raw-word buffers.
 - [Data.Foldable](./data-foldable.md) - Generic operations over any `Foldable` container.
 - [Data.Frozen](./data-frozen.md) - Frozen arrays: the immutable array representation.
 - [Data.Graph](./data-graph.md) - Directed graphs over an ordered node type, with the deterministic algorithms the compiler relies on internally, mirrored into Prism.
+- [Data.Grid](./data-grid.md) - Dense row-major grids. The shape fixes the two dimensions at compile time. A grid stores only the cells, with no shape or stride lists.
 - [Data.IntMap](./data-intmap.md) - Persistent integer-keyed map: a big-endian patricia trie over 64-bit keys.
 - [Data.IntSet](./data-intset.md) - Sets of 64-bit integers, reusing the patricia trie.
 - [Data.Intern](./data-intern.md) - A deterministic first-seen interner: names to dense integer ids.
@@ -45,10 +48,14 @@ Prism's standard library is ordinary Prism source, not compiler built-ins. A sma
 - [Data.Name](./data-name.md) - Deterministic nominal identities with phantom namespace brands.
 - [Data.Optic](./data-optic.md) - Lenses: a getter and a setter carried together as one first-class value.
 - [Data.Ordered](./data-ordered.md) - Explicit ordering witnesses: the branded, statically coherent path to ordered maps.
+- [Data.PagedArray](./data-pagedarray.md) - A persistent vector for dense, consecutive IDs. Each write copies at most one 32-entry page per level. Retained versions share the other pages. Prefer Array for a single owner and IntMap for sparse keys.
 - [Data.Pretty](./data-pretty.md) - A Leijen-style pretty printer.
+- [Data.PriorityQueue](./data-priorityqueue.md) - A persistent min-priority queue. A leftist heap keeps the shorter path on the right, so merging visits logarithmically many nodes. Equal priorities have deterministic but unspecified order. Include a sequence number in the priority when insertion order matters.
 - [Data.Result](./data-result.md) - Operations over `Result`.
 - [Data.Scope](./data-scope.md) - Lexical scope resolution over branded names: a spelling-to-binder stack.
 - [Data.Set](./data-set.md) - Ordered sets, reusing the balanced-tree map.
+- [Data.SmallMap](./data-smallmap.md) - A persistent association list for short environments. Keys need only equality. Lookup and updates take linear time and share untouched tails.
+- [Data.StaticTensor](./data-statictensor.md) - Dense matrices indexed by named dimensions. Make the operands from rectangular vector literals. The shared axis `k` must have the same extent on both sides, even when the dimensions are still polymorphic.
 - [Data.String](./data-string.md) - String operations, byte-oriented and ASCII-accurate.
 - [Data.Tensor](./data-tensor.md) - Dense multi-dimensional tensors over a flat `FloatBuf`.
 - [Data.UnionFind](./data-unionfind.md) - A persistent union-find (disjoint-set) over an ordered key type.
@@ -80,9 +87,9 @@ Prism's standard library is ordinary Prism source, not compiler built-ins. A sma
 - [Syntax.Parse.Type](./syntax-parse-type.md) - Stable public facade for the generated surface-type parser.
 - [Syntax.Parse.TypeSemantics](./syntax-parse-typesemantics.md) - Semantic checks behind the generated structural type parser.
 - [Syntax.Query](./syntax-query.md) - A source query over a decoded `prism-syntax-tokens-v1` artifact.
-- [Syntax.Rename](./syntax-rename.md) - Rename as a join against the resolver, not as a tree walk.
+- [Syntax.Rename](./syntax-rename.md) - Plan edits against resolved syntax. `rn_plan_binding` follows one local declaration and its uses. `rn_plan` retains the conservative spelling-based check for externally bound names and legacy documents.
 - [Syntax.Report](./syntax-report.md) - Caret rendering for `Syntax.Diagnostic`: the plain-text report the compiler prints for a refused source.
-- [Syntax.Resolved](./syntax-resolved.md) - The typed vocabulary of the `prism-resolved-syntax-v1` artifact.
+- [Syntax.Resolved](./syntax-resolved.md) - The typed vocabulary of the `prism-resolved-syntax-v2` artifact.
 - [Syntax.Source](./syntax-source.md) - Source identity for the versioned syntax artifacts: source files and half-open byte spans.
 - [Syntax.TcInput](./syntax-tcinput.md) - Typed vocabulary for the `prism-tc-input-v1` checker-input artifact.
 - [Syntax.Token](./syntax-token.md) - The token vocabulary of the `prism-syntax-tokens-v1` artifact.

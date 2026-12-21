@@ -1,0 +1,8 @@
+type HashMap(a) = Box(a)
+
+fn value(x : HashMap(Int)) =
+  let note = "x"
+  -- x
+  let x = x
+  match x of
+    Box(x) => x

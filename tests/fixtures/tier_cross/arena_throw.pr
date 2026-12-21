@@ -1,0 +1,25 @@
+import Arena (..)
+
+error Stopped(List(Float))
+
+fn sample(n : Int) : Float =
+  if n == 0 then
+    tbuf_get(tbuf_new(32, 7.0), 1)
+  else
+    sample(n - 1)
+
+fn abandon() : Float ! {Stopped} =
+  let xs = [sample(2)]
+  throw Stopped(xs)
+
+fn main() =
+  let answer =
+    try
+      with_arena(abandon)
+    catch
+      Stopped(xs) =>
+        match xs of
+          [] => 0.0
+          x :: _ => x
+  println(answer)
+  println(with_arena(\() -> 9))

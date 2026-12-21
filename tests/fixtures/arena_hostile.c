@@ -24,6 +24,8 @@
 #include "prism_internal.h"
 #include "prism_mem.h"
 #include "prism_string.h"
+#include "prism_array.h"
+#include "prism_tbuf.h"
 
 #define IMM(n) ((((long)(n)) << 1) | 1)
 
@@ -239,6 +241,21 @@ static void children_released_at_destroy(void) {
     assert(prism_live_cells == base);
 }
 
+/* The region owns one edge to an independent, ordinary result. Skipping
+ * promotion transfers the other reference and releases exactly that edge. */
+static void clean_exit_transfers_result(void) {
+    long base = prism_live_cells;
+    long tok = prism_arena_enter();
+    long fields[1] = {IMM(42)};
+    long result = prism_ctor(1, 1, fields);
+    prism_rc_inc(result);
+    (void)arena_ctor(2, 1, &result);
+    long out = prism_arena_exit_clean(tok, result);
+    assert(out == result && prism_live_cells == base + 1);
+    prism_rc_dec(out);
+    assert(prism_live_cells == base);
+}
+
 /* G. A mismatched bracket traps. The child closes stderr so the diagnostic
  * stays out of the harness output. */
 static void unbalanced_exit_traps(void) {
@@ -255,6 +272,32 @@ static void unbalanced_exit_traps(void) {
     assert(WIFSIGNALED(status) && WTERMSIG(status) == SIGABRT);
 }
 
+/* Scratch storage keeps array elements alive and honors buffer snapshots. */
+static void scratch_storage(void) {
+    long base = prism_live_cells;
+    long token = prism_arena_enter();
+    long elem = prism_box(17);
+    long arr = prism_array_scratch(3, elem);
+    assert(is_arena(arr));
+    prism_rc_dec(elem);
+    assert(prism_live_cells == base + 1);
+    long buf = prism_tbuf_scratch(2, 7);
+    assert(prism_live_cells == base + 1);
+    long same = prism_tbuf_set(buf, 0, 8);
+    assert(same == buf);
+    long copy = prism_tbuf_set(buf, 0, 9);
+    assert(copy != buf);
+    long old = prism_tbuf_get(buf, 0);
+    assert(prism_unbox(old) == 8);
+    prism_rc_dec(old);
+    prism_rc_dec(copy);
+    prism_rc_dec(same);
+    prism_rc_dec(buf);
+    prism_rc_dec(arr);
+    prism_arena_exit_clean(token, IMM(0));
+    assert(prism_live_cells == base);
+}
+
 /* The runtime's own `main` shim (prism_io.c) drives the generated entry
  * symbol; the harness stands in for a generated program by defining it. The
  * tagged-immediate return is the process exit code. */
@@ -266,6 +309,8 @@ long prismfn_main(void) {
     promotion_deep_chain();
     nested_regions();
     children_released_at_destroy();
+    clean_exit_transfers_result();
+    scratch_storage();
     unbalanced_exit_traps();
     printf("arena_hostile: OK\n");
     return IMM(0);

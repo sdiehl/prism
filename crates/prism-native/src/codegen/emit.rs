@@ -14,7 +14,10 @@ use std::fmt::Write;
 use std::mem::size_of;
 use std::slice;
 
+mod buffer_loop;
 mod pipeline;
+use super::mangle::unique_loop;
+use buffer_loop::Phase;
 mod scalar;
 mod wide;
 pub(crate) use pipeline::{
@@ -28,13 +31,6 @@ pub use pipeline::{emit_with_isa, ClosureSummary};
 const CLOSURE_TAG_SCHEME: &[u8] = b"prism-closure-tag-v1";
 const CLOSURE_TAG_MASK: u64 = i64::MAX.cast_unsigned();
 
-// Value bits a tagged-immediate int may occupy. A small int `n` is stored as
-// `(n << 1) | 1` (the low bit is the immediate tag), leaving a sign bit plus this
-// many value bits, so `n` must lie in `[-(1 << N), (1 << N) - 1]`. Outside that,
-// the `<< 1` drops bit 62 while the interpreter's full-width `Rv::Int` keeps it,
-// forking the two tiers; such a literal must reach codegen boxed as I64/bignum.
-const TAGGED_INT_VALUE_BITS: u32 = i64::BITS - 2;
-
 use super::abi::{
     ctor_tag, field_slot_off, idx64, require_scalar_plan, scalar_plan, ScalarPlan, ARITY_OFF,
     NULL_WORD, RESERVED_HEAP_TAGS, TAG_OFF,
@@ -46,6 +42,8 @@ use prism_common::sym::Sym;
 use prism_common::worklist::{Descend, Stack, Stk};
 #[cfg(feature = "mlir")]
 use prism_common::{ASCII_PRINTABLE_HI, ASCII_PRINTABLE_LO};
+use prism_core::core::arena_escape::ArenaFacts;
+use prism_core::core::ranges::{Fact, Scope, TAGGED_INT_VALUE_BITS};
 
 use prism_core::core::builtins::{builtin, AbiArg, AbiResult, Builtin, BuiltinKind, FloatOp};
 use prism_core::core::effect_abi::{is_free_monad_driver, EOP};
@@ -64,6 +62,11 @@ use prism_syntax::names::generated_param;
 // only suppress machine operations after the ownership check has run.
 #[derive(Clone, Default)]
 struct Regs {
+    buffer_loop: Option<Phase>,
+    // Untagged alternatives for the private worker's bounded integers.
+    // Ordinary calls, exits and ownership operations keep the word ABI.
+    raw_ints: BTreeMap<Sym, String>,
+    ranges: Scope,
     floats: BTreeSet<Sym>,
     bindings: BTreeMap<Sym, (String, bool)>,
     // Verified dups spent by the read-only instruction being lowered.
@@ -156,13 +159,22 @@ fn loan_distance(x: Sym, rest: &Comp) -> Option<usize> {
     None
 }
 
+fn binding_result(mut rhs: &Comp) -> &Comp {
+    while let Comp::Bind(_, _, tail) = rhs {
+        rhs = tail;
+    }
+    rhs
+}
+
 impl Regs {
     fn get(&self, name: &Sym) -> Option<&String> {
         self.bindings.get(name).map(|(reg, _)| reg)
     }
 
     fn insert(&mut self, name: Sym, reg: String) {
+        self.raw_ints.remove(&name);
         self.floats.remove(&name);
+        self.ranges.insert(name, Fact::Unknown);
         self.bindings.insert(name, (reg, false));
     }
 
@@ -207,11 +219,7 @@ impl Regs {
     fn bind(&self, name: Sym, reg: String, rhs: &Comp) -> Self {
         // An inlined expression can end in a comparison after local binds.
         // Only look up aliases in the scope that actually introduced them.
-        let mut result = rhs;
-        while let Comp::Bind(_, _, tail) = result {
-            result = tail;
-        }
-        let immediate = match result {
+        let immediate = match binding_result(rhs) {
             Comp::Return(v) if !matches!(rhs, Comp::Bind(..)) => self.immediate(v),
             Comp::Io(
                 IoOp::Print
@@ -245,8 +253,10 @@ impl Regs {
         };
         let mut next = self.clone();
         next.loan.clear();
+        next.raw_ints.remove(&name);
         next.floats.remove(&name);
-        next.bindings.insert(name, (reg, immediate));
+        let small = next.ranges.bind(name, rhs).immediate();
+        next.bindings.insert(name, (reg, immediate || small));
         next
     }
 }
@@ -339,6 +349,8 @@ pub(crate) struct Cg<'a, I> {
     // an undefined symbol at link time.
     pub used_apply: BTreeSet<usize>,
     current_owner: Option<Sym>,
+    arena: &'a ArenaFacts,
+    entry_ranges: Option<&'a BTreeMap<Sym, Vec<Fact>>>,
     ref_updates: &'a BTreeMap<Sym, BTreeMap<Sym, Sym>>,
     owner_ordinals: BTreeMap<Sym, usize>,
     used_closure_tags: BTreeSet<usize>,
@@ -371,6 +383,8 @@ impl<'a, I: Isa> Cg<'a, I> {
             used_fcall: BTreeSet::new(),
             used_apply: BTreeSet::new(),
             current_owner: None,
+            arena: core.arena_facts(),
+            entry_ranges: core.entry_ranges(),
             ref_updates: core.ref_updates(),
             owner_ordinals: BTreeMap::new(),
             used_closure_tags: BTreeSet::new(),
@@ -800,6 +814,43 @@ impl<'a, I: Isa> Cg<'a, I> {
             }
             &lent
         };
+        if !self.arena.is_empty() {
+            if let Comp::StrBuiltin(op @ (Builtin::TbufNew | Builtin::ArrayNew), args) =
+                binding_result(head)
+            {
+                if self.arena.scratch_local(rest) {
+                    // Inlining can leave size computations inside the RHS. Bind
+                    // them in a private environment, just as ordinary lowering does.
+                    let mut inner = None;
+                    let mut rhs = head;
+                    while let Comp::Bind(first, binder, tail) = rhs {
+                        let local = inner.as_ref().unwrap_or(regs);
+                        let next = stk
+                            .descend(|s| self.lower_binding(s, local, first, *binder, tail))
+                            .await?;
+                        inner = Some(next);
+                        rhs = tail;
+                    }
+                    let sym = if *op == Builtin::TbufNew {
+                        rt::TBUF_SCRATCH
+                    } else {
+                        rt::ARRAY_SCRATCH
+                    };
+                    let local = inner.as_ref().unwrap_or(regs);
+                    let reg = self.emit_builtin(local, *op, args, None, sym)?;
+                    return Ok(regs.bind(name, reg, head));
+                }
+            }
+        }
+        if matches!(regs.buffer_loop, Some(Phase::Unique(_))) {
+            if let Comp::Prim(op, a, b) = head {
+                if let Some(raw) = self.bounded_math(regs, *op, a, b)? {
+                    let mut next = regs.bind(name, self.retag(&raw), head);
+                    next.raw_ints.insert(name, raw);
+                    return Ok(next);
+                }
+            }
+        }
         if let Some(raw) = self.float_binding(regs, head, name, rest)? {
             let mut next = regs.bind(name, raw, head);
             next.floats.insert(name);
@@ -843,6 +894,38 @@ impl<'a, I: Isa> Cg<'a, I> {
         }
     }
 
+    fn raw_integer(&mut self, regs: &Regs, v: &Value, word: &str) -> String {
+        if let Value::Var(x) = v {
+            if let Some(raw) = regs.raw_ints.get(x) {
+                return raw.clone();
+            }
+        }
+        self.untag(word)
+    }
+
+    fn bounded_math(
+        &mut self,
+        regs: &Regs,
+        op: CoreOp,
+        a: &Value,
+        b: &Value,
+    ) -> Result<Option<String>, String> {
+        if !regs.ranges.primitive(op, a, b).immediate() {
+            return Ok(None);
+        }
+        let instr = match op {
+            CoreOp::Add => IntOp::Add,
+            CoreOp::Sub => IntOp::Sub,
+            CoreOp::Mul => IntOp::Mul,
+            _ => return Err("invalid bounded primitive".into()),
+        };
+        let x = self.value(regs, a)?;
+        let y = self.value(regs, b)?;
+        let lhs = self.raw_integer(regs, a, &x);
+        let rhs = self.raw_integer(regs, b, &y);
+        Ok(Some(self.dst(|i, buf, d| i.bin(buf, d, instr, &lhs, &rhs))))
+    }
+
     fn lower_prim(
         &mut self,
         regs: &Regs,
@@ -854,6 +937,9 @@ impl<'a, I: Isa> Cg<'a, I> {
             let raw = self.float_math(regs, instr, a, b)?;
             return Ok(self.f_out(&raw));
         }
+        if let Some(raw) = self.bounded_math(regs, op, a, b)? {
+            return Ok(self.retag(&raw));
+        }
         let x = self.value(regs, a)?;
         let y = self.value(regs, b)?;
         let left = regs.immediate(a);
@@ -861,9 +947,15 @@ impl<'a, I: Isa> Cg<'a, I> {
         // Int producers normalize every in-range result (prism_int.c).
         // A heap integer therefore cannot equal a tagged integer.
         let r = match (op, a, b) {
-            (CoreOp::Eq | CoreOp::Ne, _, _) if left || right => self.tagged_cmp(op, &x, &y),
+            (CoreOp::Eq | CoreOp::Ne, _, _) if left || right => self.integer_cmp(op, &x, &y),
             (CoreOp::Lt | CoreOp::Le | CoreOp::Gt | CoreOp::Ge, _, _) if left && right => {
-                self.tagged_cmp(op, &x, &y)
+                if matches!(regs.buffer_loop, Some(Phase::Unique(_))) {
+                    let lhs = self.raw_integer(regs, a, &x);
+                    let rhs = self.raw_integer(regs, b, &y);
+                    self.integer_cmp(op, &lhs, &rhs)
+                } else {
+                    self.integer_cmp(op, &x, &y)
+                }
             }
             (CoreOp::Add | CoreOp::Sub, _, Value::Int(n)) => self.prim_addsub(op, &x, &y, Some(*n)),
             (CoreOp::Add, Value::Int(n), _) => self.prim_addsub(op, &y, &x, Some(*n)),
@@ -1165,7 +1257,24 @@ impl<'a, I: Isa> Cg<'a, I> {
                 b.name()
             ));
         }
-        let sym = b.sym();
+        let sym = if b == Builtin::ArenaExit
+            && self.current_owner.is_some_and(|f| self.arena.skips_walk(f))
+        {
+            rt::ARENA_EXIT_CLEAN.to_owned()
+        } else {
+            b.sym()
+        };
+        self.emit_builtin(regs, b, args, dst, &sym)
+    }
+
+    fn emit_builtin(
+        &mut self,
+        regs: &Regs,
+        b: Builtin,
+        args: &[Value],
+        dst: Option<&str>,
+        sym: &str,
+    ) -> Result<String, String> {
         if args.len() != b.runtime_arity() {
             return Err(format!(
                 "invalid runtime call to {sym}: expected {} arguments, got {}",
@@ -1174,13 +1283,20 @@ impl<'a, I: Isa> Cg<'a, I> {
             ));
         }
         if !matches!(builtin(b.name()), Some((_, BuiltinKind::Str))) {
-            self.used_rt.insert(sym.clone());
+            self.used_rt.insert(sym.to_owned());
         }
         let abi = b.abi();
         let mut avs = Vec::new();
         let mut owned = Vec::new();
         for (i, a) in args.iter().enumerate() {
             if abi.arg(i) == AbiArg::BoxedFloat {
+                if let Value::Float(literal) = a {
+                    avs.push(
+                        self.isa
+                            .const_int(&mut self.b, literal.to_bits().cast_signed()),
+                    );
+                    continue;
+                }
                 if let Some(raw) = regs.float(a) {
                     avs.push(self.dst(|isa, b, d| isa.cast_f2i(b, d, raw)));
                     continue;
@@ -1188,7 +1304,7 @@ impl<'a, I: Isa> Cg<'a, I> {
             }
             let v = self.value(regs, a)?;
             avs.push(match abi.arg(i) {
-                AbiArg::Immediate => self.untag(&v),
+                AbiArg::Immediate => self.raw_integer(regs, a, &v),
                 AbiArg::BoxedFloat => self.unbox(&v),
                 AbiArg::Raw => v.clone(),
             });
@@ -1211,10 +1327,21 @@ impl<'a, I: Isa> Cg<'a, I> {
                 .call_void(&mut self.b, rt::REF_SET, &[cell.to_owned(), empty]);
         }
         let t = match (b, avs.as_slice()) {
-            (Builtin::TbufSet, [buffer, index, bits]) => {
-                self.buffer_store(buffer, index, bits, &sym, moved)
-            }
-            _ => self.dst(|i, b, d| i.call(b, d, &sym, &avs)),
+            (Builtin::TbufSet, [buffer, index, bits]) => self.buffer_store(
+                buffer,
+                index,
+                bits,
+                sym,
+                if !moved {
+                    scalar::Store::Borrowed
+                } else if matches!(regs.buffer_loop, Some(Phase::Unique(_))) {
+                    scalar::Store::Unique
+                } else {
+                    scalar::Store::Owned
+                },
+                regs.ranges.in_bounds(&args[0], &args[1]),
+            ),
+            _ => self.dst(|i, b, d| i.call(b, d, sym, &avs)),
         };
         let out = match abi.result() {
             AbiResult::Raw => t,
@@ -1294,11 +1421,22 @@ impl<'a, I: Isa> Cg<'a, I> {
                     }
                     let arity = self.fn_arity(name.as_str())?;
                     if loops_as_tail_call(args.len(), arity, self.cur_arity) {
-                        let avs: Vec<String> = args
+                        let mut avs: Vec<String> = args
                             .iter()
                             .map(|a| self.value(regs, a))
                             .collect::<Result<_, _>>()?;
-                        let f = Self::sym(name.as_str());
+                        let f = if regs.buffer_loop.is_some_and(|phase| phase.owner() == *name) {
+                            if let Some(bounds) = self.entry_ranges.and_then(|e| e.get(name)) {
+                                for ((word, arg), bound) in avs.iter_mut().zip(args).zip(bounds) {
+                                    if bound.immediate() {
+                                        *word = self.raw_integer(regs, arg, word);
+                                    }
+                                }
+                            }
+                            unique_loop(name.as_str())
+                        } else {
+                            Self::sym(name.as_str())
+                        };
                         let t = self.dst(|i, b, d| i.musttail_call(b, d, &f, &avs));
                         self.isa.ret(&mut self.b, &t);
                     } else {
@@ -1397,6 +1535,11 @@ impl<'a, I: Isa> Cg<'a, I> {
         e: &Comp,
         tail: bool,
     ) -> Result<String, String> {
+        let refined = regs.ranges.then_scope(v).map(|ranges| Regs {
+            ranges,
+            ..regs.clone()
+        });
+        let yes = refined.as_ref().unwrap_or(regs);
         let vc = self.value(regs, v)?;
         let one = self.isa.const_int(&mut self.b, 1);
         let c = self.dst(|i, b, d| i.icmp(b, d, Cmp::Ne, &vc, &one));
@@ -1405,7 +1548,7 @@ impl<'a, I: Isa> Cg<'a, I> {
         if tail {
             self.isa.cond_br(&mut self.b, &c, &lt, &le);
             self.isa.open_block(&mut self.b, &lt);
-            stk.descend(|stk| self.lower_tail_on(stk, regs, t)).await?;
+            stk.descend(|stk| self.lower_tail_on(stk, yes, t)).await?;
             self.isa.open_block(&mut self.b, &le);
             stk.descend(|stk| self.lower_tail_on(stk, regs, e)).await?;
             return Ok(String::new());
@@ -1413,7 +1556,7 @@ impl<'a, I: Isa> Cg<'a, I> {
         let lm = self.b.label();
         self.isa.cond_br(&mut self.b, &c, &lt, &le);
         self.isa.open_block(&mut self.b, &lt);
-        let rt = self.lower_child(stk, regs, t, None).await?;
+        let rt = self.lower_child(stk, yes, t, None).await?;
         let pt = self.b.cur.clone();
         self.isa.jump_merge(&mut self.b, &lm, &rt);
         self.isa.open_block(&mut self.b, &le);
@@ -1630,7 +1773,7 @@ impl<'a, I: Isa> Cg<'a, I> {
         out
     }
 
-    fn tagged_cmp(&mut self, op: CoreOp, a: &str, b: &str) -> String {
+    fn integer_cmp(&mut self, op: CoreOp, a: &str, b: &str) -> String {
         let pred = match op {
             CoreOp::Eq => Cmp::Eq,
             CoreOp::Ne => Cmp::Ne,
@@ -1653,14 +1796,14 @@ impl<'a, I: Isa> Cg<'a, I> {
         self.used_rt.insert(rt::INT_CMP.into());
         self.isa.cond_br(&mut self.b, &cond, &fast, &slow);
         self.isa.open_block(&mut self.b, &fast);
-        let rf = self.tagged_cmp(op, a, b);
+        let rf = self.integer_cmp(op, a, b);
         let pf = self.b.cur.clone();
         self.isa.jump_merge(&mut self.b, &merge, &rf);
         self.isa.open_block(&mut self.b, &slow);
         let args = [a.to_string(), b.to_string()];
         let c = self.dst(|i, bf, d| i.call(bf, d, rt::INT_CMP, &args));
         let zero = self.isa.const_int(&mut self.b, 0);
-        let rs = self.tagged_cmp(op, &c, &zero);
+        let rs = self.integer_cmp(op, &c, &zero);
         let ps = self.b.cur.clone();
         self.isa.jump_merge(&mut self.b, &merge, &rs);
         let out = self.b.tmp();
@@ -1714,6 +1857,17 @@ impl<'a, I: Isa> Cg<'a, I> {
         self.b.reset();
         let mut regs = Regs::default();
         let params = Self::bind_a_params(&mut regs, &f.params);
+        if self.entry_ranges.is_some() {
+            regs.ranges = Scope::enabled();
+        }
+        if let Some(bounds) = self.entry_ranges.and_then(|e| e.get(&f.name)) {
+            for (&x, &bound) in f.params.iter().zip(bounds) {
+                regs.ranges.insert(x, bound);
+                if let Some((_, flag)) = regs.bindings.get_mut(&x) {
+                    *flag = bound.immediate();
+                }
+            }
+        }
         self.cur_arity = f.params.len();
         let header = self.isa.fn_define(&Self::sym(f.name.as_str()), &params);
         self.isa.open_entry(&mut self.b);
@@ -1723,8 +1877,31 @@ impl<'a, I: Isa> Cg<'a, I> {
         if is_free_monad_driver(f.name.as_str()) {
             self.isa.call_void(&mut self.b, rt::DRIVE_STEP, &[]);
         }
+        if buffer_loop::eligible(f, body) {
+            regs.buffer_loop = Some(Phase::First(f.name));
+        }
         self.lower_tail(&regs, body)?;
-        Ok(format!("{header}{}{}", self.b.body, self.isa.fn_close()))
+        let mut out = format!("{header}{}{}", self.b.body, self.isa.fn_close());
+        if regs.buffer_loop.is_some() {
+            self.b.reset();
+            out.push_str(&self.isa.fn_define(&unique_loop(f.name.as_str()), &params));
+            self.isa.open_entry(&mut self.b);
+            regs.buffer_loop = Some(Phase::Unique(f.name));
+            // Entry facts cover both the peeled iteration and every backedge.
+            // Preserve a plain induction variable through tail recursion.
+            if let Some(bounds) = self.entry_ranges.and_then(|e| e.get(&f.name)) {
+                for ((&x, param), bound) in f.params.iter().zip(&params).zip(bounds) {
+                    if bound.immediate() {
+                        regs.raw_ints.insert(x, param.clone());
+                        regs.bindings.insert(x, (self.retag(param), true));
+                    }
+                }
+            }
+            self.lower_tail(&regs, body)?;
+            out.push_str(&self.b.body);
+            out.push_str(&self.isa.fn_close());
+        }
+        Ok(out)
     }
 
     // The helper family has a disjoint native prefix, and its Core-name suffix

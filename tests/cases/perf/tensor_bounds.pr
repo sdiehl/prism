@@ -1,0 +1,4 @@
+fn main() =
+  let b = tbuf_new(5, 1.0)
+  let c = tbuf_new(4, 0.0)
+  println(tbuf_sum_mul_add(b, b, c, __GEOMETRY__))

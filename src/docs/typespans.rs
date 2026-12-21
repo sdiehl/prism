@@ -1720,7 +1720,7 @@ fn instantiated_ctor_args(info: &CtorInfo, expected: Option<&Type>) -> Vec<Type>
     for arg in &mut args {
         for ((param, kind), actual) in info.params.iter().zip(&info.param_kinds).zip(actuals) {
             match (kind, actual) {
-                (Kind::Row, Type::Row(row)) => *arg = arg.subst_row_var(*param, row),
+                (Kind::Shape | Kind::Row, Type::Row(row)) => *arg = arg.subst_row_var(*param, row),
                 _ => *arg = arg.subst_var(*param, actual),
             }
         }

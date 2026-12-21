@@ -309,6 +309,8 @@ pub type SurfaceDoc = SurfaceDoc {
 
 fn tag_kind_type() : String = "type"
 
+fn tag_shape() : String = "shape"
+
 fn tag_kind_row() : String = "row"
 
 fn tag_kind_nat() : String = "nat"
@@ -646,6 +648,7 @@ fn sp_obj(fs : List((String, Json)), s : Span, synth : Bool) : Json =
 fn enc_kind(k : Kind) : Json =
   match k of
     KType => JStr(tag_kind_type())
+    KShape => JStr(tag_shape())
     KRow => JStr(tag_kind_row())
     KNat => JStr(tag_kind_nat())
     KFun(a, b) => node_obj([("from", enc_kind(a)), ("to", enc_kind(b))])
@@ -708,6 +711,7 @@ fn enc_ty(t : Ty) : Json =
           kf(tag_ty_unboxed_record()),
           arrf("fields", map(enc_cfield, fs)),
         ])
+    TyShape(row) => node_obj([kf(tag_shape()), ("row", enc_row(row))])
     TyRowLit(row) => node_obj([kf(tag_ty_row()), ("row", enc_row(row))])
     TyNat(n) => node_obj([kf(tag_ty_nat()), ("value", JInt(n))])
     TyUsage(b, facts) =>
@@ -1397,6 +1401,8 @@ fn dec_kind(j : Json, path : String) : Kind ! {Decode} =
     JStr(s) =>
       if s == tag_kind_type() then
         KType
+      elif s == tag_shape() then
+        KShape
       elif s == tag_kind_row() then
         KRow
       elif s == tag_kind_nat() then
@@ -1487,6 +1493,8 @@ fn dec_ty_kind2(
     TyUnboxedTuple(list_at(fields, "items", path, dec_ty))
   elif kind == tag_ty_unboxed_record() then
     TyUnboxedRecord(list_at(fields, "fields", path, dec_cfield))
+  elif kind == tag_shape() then
+    TyShape(req_at(fields, "row", path, dec_row))
   elif kind == tag_ty_row() then
     TyRowLit(req_at(fields, "row", path, dec_row))
   elif kind == tag_ty_nat() then
@@ -2711,7 +2719,7 @@ fn strs_at(
     None => []
     Some(v) => strs_of(v, "{path}.{key}")
 
--- | Decode a `prism-resolved-syntax-v1` document. Total: every malformed input
+-- | Decode resolved syntax. Upgrade v1 with an empty binding table. Total: every malformed input
 -- lands on a `CodecError` naming the JSON path that refused. The node tree
 -- decodes recursively; a child list is bounded by the input's own nesting.
 pub fn decode_resolved(text : String) : Result(ResolvedDoc, CodecError) =
@@ -2720,17 +2728,63 @@ pub fn decode_resolved(text : String) : Result(ResolvedDoc, CodecError) =
 fn decode_resolved_doc(text : String) : ResolvedDoc ! {Decode} =
   let j = ok_or_bail(decode_or_codec_error(text))
   let fields = obj_at(j, "$")
-  let doc = ResolvedDoc {
-    schema = schema_at(fields, resolved_schema()),
-    compiler = str_at(fields, "compiler", "$"),
-    source = source_at(fields),
-    functions = each_at(
-        arr_at(need_at(fields, "functions", "$"), "$.functions"),
-        "$.functions",
-        rfunction_of,
+  let legacy = str_at(fields, "schema", "$") == resolved_schema_v1()
+  let doc =
+    ResolvedDoc {
+      schema = if legacy then resolved_schema() else schema_at(fields, resolved_schema()),
+      compiler = str_at(fields, "compiler", "$"),
+      source = source_at(fields),
+      functions = each_at(
+          arr_at(need_at(fields, "functions", "$"), "$.functions"),
+          "$.functions",
+          rfunction_of,
+        ),
+      bindings = if legacy
+        then []
+        else each_at(
+            arr_at(need_at(fields, "bindings", "$"), "$.bindings"),
+            "$.bindings",
+            rbinding_of,
+          )
+    }
+  validate_resolved(doc)
+
+fn rbinding_of(j : Json, path : String) : RBinding ! {Decode} =
+  let fields = obj_at(j, path)
+  RBinding {
+    id = int_at(fields, "id", path),
+    name = str_at(fields, "name", path),
+    span = span_at(fields, path),
+    uses = each_at(
+        arr_at(need_at(fields, "uses", path), "{path}.uses"),
+        "{path}.uses",
+        span_of,
       )
   }
-  validate_resolved(doc)
+
+fn rbinding_json(b : RBinding) : Json =
+  JObj([
+      ("id", JInt(b.id)),
+      ("name", JStr(b.name)),
+      ("span", span_json(b.span)),
+      ("uses", JArr(map(span_json, b.uses))),
+    ])
+
+fn validate_bindings(
+  bs : List(RBinding),
+  next : Int,
+  size : Int
+) : Unit ! {Decode} =
+  match bs of
+    [] => ()
+    b :: rest =>
+      if b.id /= next then
+        fail_decode(
+            CodecError { path = "$.bindings", reason = "invalid binding id" },
+          )
+      else
+        check_span_ends(b.span :: b.uses, size, "$.bindings")
+        validate_bindings(rest, next + 1, size)
 
 -- Reject a resolved document whose node identities or spans are unusable: a
 -- node id repeated anywhere in the document (the id is the `tc-facts` join key,
@@ -2740,6 +2794,7 @@ fn decode_resolved_doc(text : String) : ResolvedDoc ! {Decode} =
 -- consumer relies on, so a hostile artifact fails closed instead of decoding
 -- into an ambiguous tree.
 fn validate_resolved(d : ResolvedDoc) : ResolvedDoc ! {Decode} =
+  validate_bindings(d.bindings, 0, byte_len(d.source.text))
   let nodes = concat_map(\(f) -> rnode_universe(f.body), d.functions)
   check_unique_ids(sort(map(\(n) -> n.id, nodes)))
   check_span_ends(
@@ -2866,6 +2921,7 @@ pub fn encode_resolved(d : ResolvedDoc) : String =
                 ]),
             ),
           ("functions", JArr(map(rfunction_json, d.functions))),
+          ("bindings", JArr(map(rbinding_json, d.bindings))),
         ]),
       0,
     )

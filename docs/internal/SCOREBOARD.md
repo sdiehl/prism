@@ -24,12 +24,12 @@ compaction, above it is not.
 
 | component        | Rust raw | Rust code | Prism raw | Prism code | ratio |
 | ---------------- | -------: | --------: | --------: | ---------: | ----: |
-| lexer and layout |    1,790 |     1,434 |     1,653 |      1,215 |  0.85 |
-| parser           |    2,685 |     2,010 |     7,777 |      6,687 |  3.33 |
-| surface AST      |    2,130 |     1,477 |       364 |        206 |  0.14 |
-| syntax codecs    |     none |      none |     2,996 |      2,456 |   n/a |
-| lint             |     none |      none |     1,190 |        866 |   n/a |
-| checker          |   13,967 |    11,102 |     6,787 |      5,699 |  0.51 |
+| lexer and layout |    1,795 |     1,439 |     1,653 |      1,215 |  0.84 |
+| parser           |    2,724 |     2,046 |     7,835 |      6,740 |  3.29 |
+| surface AST      |    2,151 |     1,492 |       366 |        208 |  0.14 |
+| syntax codecs    |     none |      none |     3,052 |      2,508 |   n/a |
+| lint             |     none |      none |     1,192 |        868 |   n/a |
+| checker          |   14,081 |    11,212 |     6,844 |      5,746 |  0.51 |
 
 What each row counts:
 
@@ -64,10 +64,10 @@ What each row counts:
 ## Verdicts
 
 - **lexer and layout**, threshold control, recorded rather than judged: recorded
-  at 0.85. The Prism side was deliberately written to track the Rust side token
+  at 0.84. The Prism side was deliberately written to track the Rust side token
   for token so the two can be diffed, so what this row measures is that decision
   and not the language.
-- **parser**, threshold ratio 0.50 or lower: FAILED at 3.33. The pre-registered
+- **parser**, threshold ratio 0.50 or lower: FAILED at 3.29. The pre-registered
   bet was that the library floor had absorbed the plumbing. The first judgment
   decomposed the gap into three named causes, and the two that were compiler
   work have landed: the sequencing rewrite and the `let ... else` early-return

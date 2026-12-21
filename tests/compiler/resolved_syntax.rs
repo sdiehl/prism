@@ -1,5 +1,5 @@
 // The resolved-syntax round trip, traversal, and checker-join gate: every
-// committed `prism-resolved-syntax-v1` golden decodes into the typed
+// committed `prism-resolved-syntax-v2` golden decodes into the typed
 // `Syntax.Resolved` vocabulary, re-encodes byte-identically, and its function
 // bodies are walked by the Prism-side uniplate `rnode_universe` to exactly the
 // node set an independent JSON walk reaches. This is the "Prism reads Prism"
@@ -47,8 +47,9 @@ use std::fmt::Write as _;
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use prism::index::occurrences;
 use prism::{default_roots, dump_at, interpret_io_on_with_args, with_prelude, Config};
-use serde_json::Value;
+use serde_json::{json, Value};
 
 use super::fixture_stems;
 
@@ -343,4 +344,71 @@ fn resolved_fails_closed_on_inconsistent_document() {
             "{fixture}: expected the structured `{needle}` refusal, got: {out}"
         );
     }
+}
+
+#[test]
+fn lexical_identity_survives_shadowing_and_trivia() {
+    // Put the comment between the keyword and binder, where a text search
+    // would select it. The formatter moves this comment above the statement.
+    let source = include_str!("../fixtures/programs/resolution/shadowed.pr")
+        .replace("-- x\n  let x", "let -- x\n    x");
+    let occurrences = occurrences::extract(&source, &[]).unwrap();
+    let full = with_prelude(&source);
+    let doc: Value =
+        serde_json::from_str(&dump_at(ARTIFACT, &full, Path::new(".")).unwrap()).unwrap();
+    let rows = doc["bindings"].as_array().unwrap();
+    let xs: Vec<_> = rows.iter().filter(|b| b["name"] == "x").collect();
+    let tokens: Vec<_> = source
+        .match_indices('x')
+        .filter(|(i, _)| !source[..*i].ends_with("Bo"))
+        .map(|(i, _)| i)
+        .collect();
+    let [param, _, _, local, rhs, scrutinee, field, body] = tokens[..] else {
+        panic!("{tokens:?}")
+    };
+    assert_eq!(xs.len(), 3);
+    for (row, (declaration, usage)) in
+        xs.into_iter()
+            .zip([(param, rhs), (local, scrutinee), (field, body)])
+    {
+        assert_eq!(row["span"], json!([declaration, declaration + 1]));
+        assert_eq!(row["uses"], json!([[usage, usage + 1]]));
+        let sites: Vec<_> = occurrences
+            .refs
+            .iter()
+            .filter(|r| r.local == Some(declaration))
+            .map(|r| r.start)
+            .collect();
+        assert_eq!(sites, [declaration, usage]);
+    }
+    let invalid = with_prelude(include_str!(
+        "../fixtures/programs/resolution/shadowed_index.pr"
+    ));
+    let err = dump_at(ARTIFACT, &invalid, Path::new("."))
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("not indexable"), "{err}");
+}
+
+#[test]
+fn rename_edits_only_the_selected_binding() {
+    let source = include_str!("../fixtures/programs/resolution/shadowed.pr");
+    let doc = dump_at(ARTIFACT, &with_prelude(source), Path::new(".")).unwrap();
+    let harness = include_str!("../fixtures/programs/resolution/rename.pr");
+    let mut output = Vec::new();
+    interpret_io_on_with_args(
+        &with_prelude(harness),
+        &default_roots(Path::new(".")),
+        &mut output,
+        &mut &b""[..],
+        &Config::default(),
+        vec![doc],
+    )
+    .unwrap();
+    assert_eq!(
+        String::from_utf8(output).unwrap(),
+        source
+            .replace("let x =", "let saved =")
+            .replace("match x of", "match saved of")
+    );
 }
