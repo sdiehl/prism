@@ -31,7 +31,7 @@ use prism_native::rt::{runtime_profile_digest, RuntimeProfile};
 #[cfg(feature = "native")]
 use super::identity::compiler_binary_fingerprint;
 #[cfg(feature = "native")]
-use super::input::{field, source_inputs_digest};
+use super::input::{field, semantic_inputs_digest, source_inputs_digest};
 #[cfg(feature = "native")]
 use super::session::QueryDecision;
 #[cfg(feature = "native")]
@@ -51,6 +51,8 @@ const RUNTIME_OBJECT_QUERY: &str = "runtime-object";
 // hashed into its query key so a format change misses stale entries. No old
 // version is ever read back, so a bumped counter (e.g. native-object at v2) has no
 // backward-compatible read path is required.
+#[cfg(feature = "native")]
+const LINKED_NATIVE_TOKEN_SCHEMA: &str = "prism-linked-native-token-query-v1";
 #[cfg(feature = "native")]
 const LINKED_NATIVE_RAW_SCHEMA: &str = "prism-linked-native-raw-query-v2";
 #[cfg(feature = "native")]
@@ -132,7 +134,8 @@ impl NativeArtifactCache {
             return Ok(None);
         }
         let store = cfg.open_store()?;
-        let key = linked_native_raw_key(src, roots, cfg)?;
+        let input = source_inputs_digest(src, roots, cfg.flags().query_threads)?;
+        let key = linked_source_key(LINKED_NATIVE_RAW_SCHEMA, &input, cfg)?;
         Ok(Some(Self {
             store,
             kind: LINKED_NATIVE_RAW_QUERY,
@@ -140,6 +143,28 @@ impl NativeArtifactCache {
             key,
             record_decisions: true,
         }))
+    }
+
+    // Reuse the front end's trivia policy, including byte identity for
+    // source quotation. Require the checked definition table as well so
+    // the alias cannot hide a change to a generated definition.
+    pub(super) fn for_checked_inputs(
+        src: &str,
+        roots: &[Root],
+        table: &str,
+        cfg: &Config,
+    ) -> Result<Self, Error> {
+        let digest = semantic_inputs_digest(src, roots, cfg.flags().query_threads)?;
+        let mut input = blake3::Hasher::new();
+        field(&mut input, digest.as_bytes());
+        field(&mut input, table.as_bytes());
+        Ok(Self {
+            store: cfg.open_store()?,
+            kind: LINKED_NATIVE_SEMANTIC_QUERY,
+            identity: IDENTITY_LINKED_SEMANTIC.to_string(),
+            key: linked_source_key(LINKED_NATIVE_TOKEN_SCHEMA, &input.finalize().to_hex(), cfg)?,
+            record_decisions: true,
+        })
     }
 
     /// The keyed term is the effect-lowered Core BEFORE reference-count
@@ -548,9 +573,9 @@ impl CheckVerdictCache {
 }
 
 #[cfg(feature = "native")]
-fn linked_native_raw_key(src: &str, roots: &[Root], cfg: &Config) -> Result<String, Error> {
+fn linked_source_key(schema: &str, input: &str, cfg: &Config) -> Result<String, Error> {
     let mut h = blake3::Hasher::new();
-    field(&mut h, LINKED_NATIVE_RAW_SCHEMA.as_bytes());
+    field(&mut h, schema.as_bytes());
     field(&mut h, compiler_binary_fingerprint()?.as_bytes());
     field(
         &mut h,
@@ -562,10 +587,7 @@ fn linked_native_raw_key(src: &str, roots: &[Root], cfg: &Config) -> Result<Stri
         &mut h,
         runtime_profile_digest(RuntimeProfile::NativeBackend).as_bytes(),
     );
-    field(
-        &mut h,
-        source_inputs_digest(src, roots, cfg.flags().query_threads)?.as_bytes(),
-    );
+    field(&mut h, input.as_bytes());
     // The build mode changes which declarations survive into the binary
     // (production strips `test fn`; test retains them) without entering the LLVM
     // artifact identity, so it must split this raw-source key: a test-mode build

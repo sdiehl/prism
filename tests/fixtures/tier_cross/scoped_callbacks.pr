@@ -1,0 +1,17 @@
+import Control.Fresh (..)
+import Data.Optic (..)
+
+type Point = Point { x: Int, y: Int } deriving (Lens)
+
+fn shadow(_r : Point, _v : Int) : Result(Int, Int) =
+  let before = \() -> view(point_x, _r) + _v
+  let _v = Ok(before())?
+  let _r = lens_set(point_x, _r, _v)
+  Ok(before() + view(point_x, _r))
+
+fn main() =
+  var n := 10
+  let tick = \() -> n + fresh()
+  let result = run_fresh_from(2, \() -> tick() + tick())
+  n := n + 2
+  println(show((result, n, shadow(Point(1, 2), 3))))

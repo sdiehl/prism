@@ -1,6 +1,6 @@
 [package]
 name = "prism"
-version = "0.33.0"
+version = "0.34.0"
 authors = ["Stephen Diehl <stephen.m.diehl@gmail.com>"]
 categories = ["compilers"]
 default-run = "prism"
@@ -78,6 +78,11 @@ crate-type = ["rlib"]
 [[bin]]
 name = "prism"
 path = "bin/prism.rs"
+required-features = ["native"]
+
+[[example]]
+name = "core-native"
+path = "examples/core-native.rs"
 required-features = ["native"]
 
 [[example]]
@@ -174,7 +179,7 @@ exclude = ["tools/prismup"]
 resolver = "2"
 
 [workspace.package]
-version = "0.33.0"
+version = "0.34.0"
 authors = ["Stephen Diehl <stephen.m.diehl@gmail.com>"]
 edition = "2021"
 license = "MIT"

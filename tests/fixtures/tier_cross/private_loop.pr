@@ -1,0 +1,9 @@
+import Control.Fresh (..)
+
+fn count(pred) : Int =
+  var i := 0
+  while pred() && i < 10 do
+    i += 1
+  i
+
+fn main() = println(run_fresh(\() -> count(\() -> fresh() < 3)))

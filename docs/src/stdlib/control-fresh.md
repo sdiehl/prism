@@ -21,8 +21,8 @@ Draw the next integer from the monotonic counter.
 
 ### `run_fresh`
 
-```prism,sig,h-abd30871b84cd5ab0d54b596f483b490f9e3dcb85d6d1e43e812b5cd3cb48823
-run_fresh : forall e0 a. (() -> a ! {Control.Fresh.Fresh, Var@n@35, e0}) -> a ! {e0}
+```prism,sig,h-3efbd9fecf8f4626dbd99289be5e7371c3a960d2358f51bd19b8ffe178f67ac4
+run_fresh : forall e0 a. (() -> a ! {Control.Fresh.Fresh, e0}) -> a ! {e0}
 ```
 
 Run `action` with a fresh-name counter starting at `0`, discharging `Fresh`.
@@ -37,8 +37,8 @@ run_fresh(\() -> [gensym("tmp"), gensym("tmp")])
 
 ### `run_fresh_from`
 
-```prism,sig,h-20b07459aed1e13c1aa7b632768f9d6c8a34b4642f19ca4108a7accca95169cd
-run_fresh_from : forall e0 a. (Int, () -> a ! {Control.Fresh.Fresh, Var@n@35, e0}) -> a ! {e0}
+```prism,sig,h-690f96ad8e304965bd67be1e04462e1937f1d4aa328d12fff25dbf7372ec453b
+run_fresh_from : forall e0 a. (Int, () -> a ! {Control.Fresh.Fresh, e0}) -> a ! {e0}
 ```
 
 Run `action` with the counter starting at `start`.

@@ -43,7 +43,7 @@ use super::{
     BTreeMap, BTreeSet, CompSig, CoreFnSig, CoreQuantifier, CoreType, EffRow, Type, TypedBinder,
     TypedComp, TypedCompKind, TypedCoreFn, TypedPattern, TypedValue, TypedValueKind, VerifyEnv,
 };
-use crate::core::typed::TypedHandleOp;
+use crate::core::typed::{TypedHandleOp, TypedHandler};
 
 /// The rewrite from a producer's body to the cells that stand for it.
 pub(super) struct Reifier<'a> {
@@ -2817,6 +2817,22 @@ impl Rewrite for Sites<'_, '_> {
             .any(|arm| self.reifier.reified.contains(&arm.name()))
         {
             return self.descend_comp_step(stk, comp, cx).await;
+        }
+        // Drive only the operation clauses. Keep the exit bracket around
+        // the whole driver, so cleanup runs after the answer and is still
+        // pending if an enclosing handler abandons the continuation.
+        if let Some((inner, cleanup)) = cleanup::split_bracket(comp) {
+            let bracket = TypedComp::new(
+                comp.sig().clone(),
+                TypedCompKind::Handle {
+                    body: Box::new(inner),
+                    return_binder: None,
+                    return_body: None,
+                    finally_body: Some(Box::new(cleanup.clone())),
+                    ops: TypedHandler::new(Vec::new()).expect("empty handler"),
+                },
+            );
+            return self.descend_comp_step(stk, &bracket, cx).await;
         }
         let island = self.reifier.island.clone();
         let ambient = self.reifier.ambient.clone();

@@ -5,7 +5,8 @@ use std::path::{Path, PathBuf};
 
 use crate::core::traverse::Visit;
 use crate::core::{
-    reachable_fns, shallow_hashes, Comp, Core, CorePat, DepGraph, LoweredCore, Value,
+    reachable_fns, scc_groups, shallow_hashes, Comp, Core, CoreFn, CorePat, DepGraph, Hashes,
+    LoweredCore, Value,
 };
 use crate::error::Error;
 use crate::lineage::{FactOutcome, QueryKind};
@@ -26,9 +27,9 @@ use super::session::QueryDecision;
 use super::Config;
 
 const LLVM_SCC_QUERY: &str = "llvm-scc-bitcode";
-// The `-v2` is a cache-bust counter, not a compat version: hashed into the query
+// The `-v3` is a cache-bust counter, not a compat version: hashed into the query
 // key so a format change misses stale entries. No old version is read back.
-const LLVM_SCC_QUERY_SCHEMA: &[u8] = b"prism-llvm-scc-bitcode-query-v2";
+const LLVM_SCC_QUERY_SCHEMA: &[u8] = b"prism-llvm-scc-bitcode-query-v3";
 const LLVM_SCC_OBJECT_FORMAT: FormatTag = FormatTag::new("prism-llvm-scc-bitcode-v1");
 const CLOSURE_SUMMARY_QUERY: &str = "llvm-scc-closure-summary";
 const CLOSURE_SUMMARY_FORMAT: FormatTag = FormatTag::new("prism-llvm-scc-closure-summary-v1");
@@ -61,6 +62,45 @@ pub(super) const fn scc_backend_enabled(cfg: &Config) -> bool {
     cfg.flags().scc_backend && !cfg.flags().native_kont_frames
 }
 
+// A separate LLVM module and compiler invocation per tiny SCC dominates
+// large builds. Keep precise invalidation for small graphs, then bound the
+// fanout independently of machine parallelism. Never split recursive groups.
+const INDIVIDUAL_SCC_LIMIT: usize = 64;
+const BACKEND_BUCKETS: usize = 16;
+
+fn backend_groups(groups: Vec<Vec<Sym>>, order: impl Iterator<Item = Sym>) -> Vec<Vec<Sym>> {
+    if groups.len() <= INDIVIDUAL_SCC_LIMIT {
+        return groups;
+    }
+    let mut buckets = vec![Vec::new(); BACKEND_BUCKETS];
+    let mut assignment = BTreeMap::new();
+    for members in groups {
+        // Key by a stable representative, not the traversal ordinal: inserting
+        // a caller must not repartition unrelated functions.
+        let Some(first) = members.iter().map(|s| s.as_str()).min() else {
+            continue;
+        };
+        let digest = blake3::hash(first.as_bytes());
+        let bucket = usize::from(digest.as_bytes()[0]) % BACKEND_BUCKETS;
+        assignment.extend(members.into_iter().map(|name| (name, bucket)));
+    }
+    // Key each module in the same order the emitter sees its definitions.
+    for name in order {
+        buckets[assignment[&name]].push(name);
+    }
+    buckets
+        .into_iter()
+        .filter(|group| !group.is_empty())
+        .collect()
+}
+
+struct ShardInputs<'a> {
+    shallow: Hashes,
+    dependencies: DepGraph,
+    reachable: BTreeSet<Sym>,
+    functions: BTreeMap<Sym, &'a CoreFn>,
+}
+
 pub(super) fn materialize_scc_bitcode(
     core: &LoweredCore,
     ctors: &BTreeMap<String, CtorInfo>,
@@ -77,16 +117,20 @@ pub(super) fn materialize_scc_bitcode(
     } else {
         None
     };
-    let shallow = shallow_hashes(core, &BTreeMap::new());
-    let groups = crate::core::scc_groups(core);
-    let dependencies = DepGraph::of(core);
+    let groups = backend_groups(scc_groups(core), core.fns.iter().map(|f| f.name));
+    let inputs = ShardInputs {
+        shallow: shallow_hashes(core, &BTreeMap::new()),
+        dependencies: DepGraph::of(core),
+        reachable: reachable_fns(core),
+        functions: core.fns.iter().map(|f| (f.name, f)).collect(),
+    };
     let jobs = groups
         .iter()
         .enumerate()
         .map(|(index, members)| {
             Ok(SccJob {
                 members: members.clone(),
-                key: scc_key(core, ctors, members, &shallow, &dependencies, cfg)?,
+                key: scc_key(core, ctors, members, &inputs, cfg)?,
                 path: directory.join(format!("scc-{index}.bc")),
             })
         })
@@ -301,8 +345,7 @@ fn scc_key(
     core: &LoweredCore,
     ctors: &BTreeMap<String, CtorInfo>,
     members: &[Sym],
-    shallow: &crate::core::Hashes,
-    dependencies: &DepGraph,
+    inputs: &ShardInputs<'_>,
     cfg: &Config,
 ) -> Result<String, Error> {
     let mut hasher = blake3::Hasher::new();
@@ -314,7 +357,13 @@ fn scc_key(
             .fingerprint()
             .as_bytes(),
     );
-    let reachable = reachable_fns(core);
+    let ShardInputs {
+        shallow,
+        dependencies,
+        reachable,
+        functions,
+    } = inputs;
+    field(&mut hasher, &members.len().to_le_bytes());
     for member in members {
         field(&mut hasher, member.as_str().as_bytes());
         field(&mut hasher, shallow[member].as_bytes());
@@ -329,11 +378,6 @@ fn scc_key(
     // Only a concrete aggregate signature may admit a specialized leaf.
     // Include its body because eligibility depends on supported uses.
     // Ordinary calls still depend only on symbol and arity.
-    let arities = core
-        .fns
-        .iter()
-        .map(|function| (function.name, function.params.len()))
-        .collect::<BTreeMap<_, _>>();
     let mut direct = BTreeSet::new();
     for member in members {
         direct.extend(dependencies.direct_deps(*member));
@@ -377,16 +421,14 @@ fn scc_key(
     }
     for dependency in direct {
         field(&mut hasher, dependency.as_str().as_bytes());
-        field(&mut hasher, &arities[&dependency].to_le_bytes());
+        field(
+            &mut hasher,
+            &functions[&dependency].params.len().to_le_bytes(),
+        );
     }
-    let by_name = core
-        .fns
-        .iter()
-        .map(|function| (function.name, function))
-        .collect::<BTreeMap<_, _>>();
     let mut used_ctors = UsedConstructors::default();
     for member in members {
-        used_ctors.walk_comp(&by_name[member].body);
+        used_ctors.walk_comp(&functions[member].body);
     }
     for ctor in used_ctors.names {
         field(&mut hasher, ctor.as_str().as_bytes());

@@ -225,6 +225,14 @@ fn locally_closed(value: &S<Expr<Core>>, env: &Env) -> bool {
     free.iter().all(|name| !env.binds_locally(&Sym::from(name)))
 }
 
+fn handler_label(name: Sym, scope: &[(Sym, Vec<Type>)]) -> Label {
+    let args = scope
+        .iter()
+        .find(|(n, _)| *n == name)
+        .map_or_else(Vec::new, |(_, args)| args.clone());
+    Label { name, args }
+}
+
 impl Tc<'_> {
     // Generalize a local `let`'s bound type, and record whether elaboration must
     // expand the binding at each use rather than bind it once.
@@ -571,9 +579,20 @@ impl Tc<'_> {
             .cur_row
             .as_ref()
             .map_or(EffRow::Empty, |scope| scope.expected.clone());
+        // A tooltip gathers public effects independently, but shares the
+        // lexical handler scope. Dropping that scope would make collecting
+        // diagnostics change the inferred rows of incoming callbacks.
+        let prefix = self
+            .expr
+            .cur_row
+            .iter()
+            .flat_map(|s| &s.prefix)
+            .filter(|label| names::parse_scoped_escape(label.name.as_str()).is_some())
+            .cloned()
+            .collect();
         let saved = self.expr.cur_row.replace(RowScope {
             tail: row,
-            prefix: Vec::new(),
+            prefix,
             expected,
             outer: self.enclosing_tails(),
         });
@@ -1305,8 +1324,7 @@ impl Tc<'_> {
                 } else {
                     self.note_opaque_row(&EffRow::Exist(row));
                 }
-                self.absorb_row(&EffRow::Exist(row))
-                    .map_err(|e| e.at(span))?;
+                self.absorb_call(&EffRow::Exist(row), span)?;
                 Ok(self.apply(&Type::Exist(ret)))
             }
             Type::Fun(doms, eff, r) => {
@@ -1360,7 +1378,7 @@ impl Tc<'_> {
                     } else {
                         self.note_opaque_row(eff);
                     }
-                    self.absorb_row(eff).map_err(|e| e.at(span))?;
+                    self.absorb_call(eff, span)?;
                     Ok(self.apply(r))
                 } else {
                     let remaining: Vec<Type> =
@@ -1681,6 +1699,11 @@ impl Tc<'_> {
     ) -> Result<bool, crate::tc::TcErr> {
         let mut opened = false;
         for &name in handled {
+            // An incoming action cannot name a cell or handler instance
+            // allocated inside this function. The fixed prefix covers local uses.
+            if names::parse_scoped_escape(name.as_str()).is_some() {
+                continue;
+            }
             let row = self.apply_row(&EffRow::Exist(body_row));
             let &EffRow::Exist(tail) = row.tail() else {
                 return Ok(opened);
@@ -1688,11 +1711,7 @@ impl Tc<'_> {
             if row.label_names().contains(&name) || !self.only_an_input(tail) {
                 continue;
             }
-            let args = scope
-                .iter()
-                .find(|(n, _)| *n == name)
-                .map_or_else(Vec::new, |(_, args)| args.clone());
-            self.rewrite_row(&row, &Label { name, args })?;
+            self.rewrite_row(&row, &handler_label(name, scope))?;
             opened = true;
         }
         Ok(opened)
@@ -1730,6 +1749,30 @@ impl Tc<'_> {
                         |effect| handled.contains(&effect),
                     )
             })
+    }
+
+    // A nested lambda must retain the private effects it captures. An
+    // incoming callback invoked by that lambda can share its residual
+    // tail, but cannot perform the lambda's own reads or writes. Wait for
+    // the complete body before joining, including for generated loop thunks.
+    fn absorb_call(&mut self, eff: &EffRow, span: Span) -> Result<(), TypeError> {
+        let captures = self.expr.cur_row.as_ref().is_some_and(|scope| {
+            self.expr.handler_stack.iter().any(|frame| {
+                frame.handled.iter().any(|name| {
+                    names::parse_scoped_escape(name.as_str()).is_some()
+                        && !scope.prefix.iter().any(|l| l.name == *name)
+                })
+            })
+        });
+        if captures {
+            if let EffRow::Exist(row) = self.apply_row(eff) {
+                if self.input_action(row) && self.only_an_input(row) {
+                    self.discharge_row_deferred(row, &BTreeSet::new(), span);
+                    return Ok(());
+                }
+            }
+        }
+        self.absorb_row(eff).map_err(|e| e.at(span))
     }
 
     // A forwarding clause can expose an extra handler to an input action.
@@ -1793,19 +1836,6 @@ impl Tc<'_> {
     ) -> Result<(Type, OperationUses, u32, Option<EffRow>), TypeError> {
         let handler_uses = mem::take(&mut self.expr.operation_uses);
         let body_row = self.push_ex_row();
-        // A handler scopes a fresh ambient tail for its body but keeps the
-        // enclosing fixed prefix.
-        let prefix = self
-            .expr
-            .cur_row
-            .as_ref()
-            .map_or_else(Vec::new, |s| s.prefix.clone());
-        let saved_row = self.expr.cur_row.replace(RowScope {
-            tail: body_row,
-            prefix,
-            expected: EffRow::Exist(body_row),
-            outer: self.enclosing_tails(),
-        });
         // This handler joins the active stack while its body is checked, so a
         // `mask` inside the body can find it and tunnel an effect past it.
         let handled: BTreeSet<Sym> = arms
@@ -1815,6 +1845,26 @@ impl Tc<'_> {
                 _ => None,
             })
             .collect();
+        let mut prefix = self
+            .expr
+            .cur_row
+            .as_ref()
+            .map_or_else(Vec::new, |s| s.prefix.clone());
+        // A local cell is available to the body, never to an incoming
+        // callback. Keep its label out of their shared inference tail.
+        if mode == HandlerMode::Exhaustive {
+            for &name in &handled {
+                if names::parse_scoped_escape(name.as_str()).is_some() {
+                    prefix.push(handler_label(name, scope));
+                }
+            }
+        }
+        let saved_row = self.expr.cur_row.replace(RowScope {
+            tail: body_row,
+            prefix,
+            expected: EffRow::Exist(body_row),
+            outer: self.enclosing_tails(),
+        });
         self.expr.handler_stack.push(HandlerFrame {
             handled,
             exhaustive: mode == HandlerMode::Exhaustive,

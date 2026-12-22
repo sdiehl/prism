@@ -21,6 +21,7 @@ use prism_common::record::RecordError;
 use prism_native::{native_kont_table, NativeKontIdentityRow};
 use serde::{Deserialize, Serialize};
 
+use crate::core::builtins::OUTPUT_BUILTINS;
 use crate::core::fbip::borrow_sigs;
 #[cfg(feature = "native")]
 use crate::core::hash_root;
@@ -1075,8 +1076,13 @@ pub(crate) fn stdlib_typecheck_seed() -> Result<TypecheckSeed, Error> {
     }
     let src = stdlib_driver_src();
     let (_, checked, _) = elaborated(&src, &[Root::Embedded(STDLIB)])?;
-    let seed = TypecheckSeed::try_from_checked(&checked)
+    let mut seed = TypecheckSeed::try_from_checked(&checked)
         .map_err(|error| Error::ResolveModule(error.to_string()))?;
+    // The aggregate imports Replay. Its output routing is local to that
+    // program, so let each importing program select its own print builtins.
+    for &name in OUTPUT_BUILTINS {
+        seed.remove_value(Sym::from(name));
+    }
     let _ = CACHE.set(seed.clone());
     Ok(CACHE.get().cloned().unwrap_or(seed))
 }

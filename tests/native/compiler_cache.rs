@@ -1,4 +1,5 @@
 use std::collections::BTreeMap;
+use std::fmt::Write;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -12,7 +13,7 @@ use prism::stdlib::STDLIB;
 use prism::store::disk::Store;
 use prism::{
     build_on_report, check_modules_on, with_prelude, CompilerSession, Config, EffectStrategy,
-    NativeCacheStatus, OptLevel, Root, SessionStats,
+    NativeCacheStatus, OptLevel, Root, SessionStats, TimingSink,
 };
 
 use crate::support::{assert_same_binary, assert_success, prism, require_cc, TempDir};
@@ -21,6 +22,7 @@ use crate::support::{assert_same_binary, assert_success, prism, require_cc, Temp
 // arm of each byte-diff oracle must pin one worker explicitly.
 const SEQUENTIAL_QUERY_THREADS: usize = 1;
 const PARALLEL_QUERY_THREADS: usize = 4;
+const LARGE_CHAIN_LENGTH: usize = 96;
 const FINAL_EDIT_INDEX: usize = 4;
 const STDLIB_QUERIES: &str = "queries/stdlib-layers";
 const NATIVE_OBJECT_QUERIES: &str = "queries/native-object";
@@ -320,7 +322,12 @@ fn warm_native_build_materializes_byte_identical_binary() {
 -- query identity ignores trivia
 "
     );
-    let semantic = build_on_report(&formatted_only, &roots, &bin, &cfg).unwrap();
+    let timing = TimingSink::new();
+    let timed = cfg.clone().with_timing(timing.clone());
+    let semantic = build_on_report(&formatted_only, &roots, &bin, &timed).unwrap();
+    let phases = timing.tallies();
+    assert!(phases.contains_key("opt.pre"));
+    assert!(!phases.contains_key("lower.effects"));
     assert_eq!(semantic.cache, NativeCacheStatus::Hit);
     assert!(semantic.definition_hashes.is_some());
     assert_same_binary(
@@ -476,6 +483,59 @@ fn typed_route_second_build_preserves_warm_cache_artifacts() {
         "warm rebuild vs observed build",
         &observed_bytes,
         &fs::read(observed_bin).unwrap(),
+    );
+}
+
+#[test]
+fn imported_body_edit_reuses_units_and_matches_a_clean_link() {
+    require_cc();
+    let work = TempDir::new("compiler-cache", "import-edit");
+    let clean = TempDir::new("compiler-cache", "fresh-import");
+    let module = work.join("Chain.pr");
+    let roots = [Root::Dir(work.join(".")), Root::Embedded(STDLIB)];
+    let mut chain = String::from("fn step0(x : Int) = x + 1\n");
+    for index in 1..LARGE_CHAIN_LENGTH {
+        writeln!(chain, "fn step{index}(x : Int) = step{}(x) + 1", index - 1).unwrap();
+    }
+    writeln!(
+        chain,
+        "pub fn apply_chain(x : Int) = step{}(x)",
+        LARGE_CHAIN_LENGTH - 1
+    )
+    .unwrap();
+    let src = with_prelude("import Chain (apply_chain)\nfn main() = println(apply_chain(0))");
+    let mut cfg = Config::default().use_level(OptLevel::O0);
+    cfg.update_flags(|flags| {
+        flags.compiler_cache = true;
+        flags.scc_backend = true;
+        flags.store_path = Some(work.store_root());
+    });
+    let bin = work.join("program");
+    fs::write(&module, &chain).unwrap();
+    build_on_report(&src, &roots, &bin, &cfg).unwrap();
+    let before = query_count(&work.store_root(), LLVM_SCC_QUERIES);
+    assert_eq!(
+        Command::new(&bin).output().unwrap().stdout,
+        format!("{LARGE_CHAIN_LENGTH}\n").as_bytes()
+    );
+    fs::write(&module, chain.replacen("x + 1", "x + 2", 1)).unwrap();
+    build_on_report(&src, &roots, &bin, &cfg).unwrap();
+    let added = query_count(&work.store_root(), LLVM_SCC_QUERIES) - before;
+    assert!(
+        added > 0 && added < before,
+        "rebuilt {added} units of {before}"
+    );
+    assert_eq!(
+        Command::new(&bin).output().unwrap().stdout,
+        format!("{}\n", LARGE_CHAIN_LENGTH + 1).as_bytes()
+    );
+    cfg.update_flags(|flags| flags.store_path = Some(clean.store_root()));
+    let fresh = clean.join("program");
+    build_on_report(&src, &roots, &fresh, &cfg).unwrap();
+    assert_same_binary(
+        "imported body edit",
+        &fs::read(bin).unwrap(),
+        &fs::read(fresh).unwrap(),
     );
 }
 

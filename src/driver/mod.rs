@@ -44,6 +44,8 @@ mod cache;
 mod config;
 #[cfg(feature = "native")]
 pub mod configuration;
+#[cfg(feature = "native")]
+mod core_input;
 mod decision;
 mod diff;
 mod downstream;
@@ -88,6 +90,8 @@ pub use cache::CheckVerdictCache;
 #[cfg(feature = "native")]
 pub use cache::NativeCacheStatus;
 pub use config::{BackendOpt, BuildMode, Config, Scheduler};
+#[cfg(feature = "native")]
+pub use core_input::build_typed_core;
 pub use decision::ModuleQueryDecision;
 pub use diff::{
     diff_on, source_diff_on, DiffChangedDef, DiffNamedDef, SourceDiff, SOURCE_DIFF_FORMAT,
@@ -837,23 +841,51 @@ fn lowered_core_with_identity(
     roots: &[Root],
     cfg: &Config,
 ) -> Result<(Checked, LoweredCore, BTreeMap<String, CtorInfo>, Hashes), Error> {
-    let (checked, lowered, sigs, hashes) = lowered_spine_with_identity(src, roots, cfg)?;
+    let (checked, lowered, sigs, hashes) =
+        native_front_with_identity(src, roots, cfg)?.lower(cfg)?;
     let finished = finish_lowered(lowered, &sigs, cfg)?;
     let (core, ctors) = finished.into_core_and_constructors();
     Ok((checked, core, ctors, hashes))
 }
 
-// The front end, optimization, and effect lowering, stopping BEFORE
-// reference-count insertion. The returned spine still carries its typed
-// tree; `finish_lowered` completes it. The native build path uses the split
-// to consult the semantic artifact cache against the pre-insertion term, so
-// a hit never pays for the ownership passes it is about to discard.
+// Keep the verified front end and definition identity together until
+// the linked cache has decided whether effect lowering is necessary.
 #[cfg(feature = "native")]
-fn lowered_spine_with_identity(
+struct NativeFront {
+    checked: Checked,
+    typed: TypedCore<TypedElaborated>,
+    verify_env: VerifyEnv,
+    sigs: Sigs,
+    hashes: Hashes,
+}
+
+#[cfg(feature = "native")]
+impl NativeFront {
+    fn lower(self, cfg: &Config) -> Result<(Checked, TypedLowering, Sigs, Hashes), Error> {
+        let Self {
+            checked,
+            typed,
+            verify_env,
+            sigs,
+            hashes,
+        } = self;
+        let lowered = lower_opt(
+            typed,
+            &verify_env,
+            &checked.defs.ctors,
+            &checked.op_grades(),
+            cfg,
+        )?;
+        Ok((checked, lowered, sigs, hashes))
+    }
+}
+
+#[cfg(feature = "native")]
+fn native_front_with_identity(
     src: &str,
     roots: &[Root],
     cfg: &Config,
-) -> Result<(Checked, TypedLowering, Sigs, Hashes), Error> {
+) -> Result<NativeFront, Error> {
     let (program, checked, identity_core, core, typed, verify_env) =
         run_front(src, roots, cfg, FrontRequest::Full)?.into_compilation();
     let declared = borrow_sigs(&program);
@@ -875,14 +907,13 @@ fn lowered_spine_with_identity(
         let metas = hash_meta(&checked, &declared, &fip_annots(&program));
         hash_program(&identity_core, &metas)
     };
-    let lowered = lower_opt(
+    Ok(NativeFront {
+        checked,
         typed,
-        &verify_env,
-        &checked.defs.ctors,
-        &checked.op_grades(),
-        cfg,
-    )?;
-    Ok((checked, lowered, sigs, hashes))
+        verify_env,
+        sigs,
+        hashes,
+    })
 }
 
 /// The effect-lowering strategy this snippet's program takes.

@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.34.0 - Frost
+
+- The Prism frontend now compiles its own sources to Typed Core.
+- With the Rust backend, stages 2 and 3 produce byte-identical executables on macOS arm64.
+- The Rust backend verifies Typed Core from external frontends before native compilation.
+- Typed Core now carries constructor layouts, effect declarations and callback rows.
+- Callback types no longer expose private cells or effects handled by the caller.
+- Effect row aliases can refer to imported effects.
+- Nested handlers preserve cleanup order when an outer handler aborts.
+- Native builds reuse unchanged LLVM units after edits to large programs.
+- Comment-only edits can reuse the executable without repeating optimization and linking.
+
 ## 0.33.0 - Cranberry
 
 - Verification checks call preconditions and rejects logic and runtime name clashes.
