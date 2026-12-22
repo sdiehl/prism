@@ -10,6 +10,7 @@ use marginalia::Span;
 use crate::error::{suggest, ErrKind, TypeError};
 use crate::names;
 use crate::syntax::ast::{Decl, EffLabel, Program, Row, Ty};
+use crate::types::TypecheckSeed;
 use prism_common::worklist::{Descend, Stack, Stk};
 
 type AliasMap = BTreeMap<String, Vec<EffLabel>>;
@@ -17,11 +18,16 @@ type AliasMap = BTreeMap<String, Vec<EffLabel>>;
 // Row aliases are purely syntactic: each alias names a label set and expands
 // transitively here, before checking, so the row machinery only sees real
 // labels. The source (and the formatter) keep the alias name.
-pub(super) fn expand_aliases(prog: &mut Program) -> Result<(), TypeError> {
+pub(super) fn expand_aliases(prog: &mut Program, seed: &TypecheckSeed) -> Result<(), TypeError> {
     if prog.aliases.is_empty() {
         return Ok(());
     }
     let mut known: BTreeSet<String> = prog.effects.iter().map(|e| e.name.clone()).collect();
+    known.extend(
+        seed.effect_operations()
+            .values()
+            .map(|op| op.effect_name.to_string()),
+    );
     known.extend([names::IO_EFFECT.into(), names::EXN_EFFECT.into()]);
     let mut map = AliasMap::new();
     for a in &prog.aliases {

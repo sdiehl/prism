@@ -369,3 +369,16 @@ fn opaque_variance_survives_rehydration() {
     check_with_seed(client, &positive.rehydrate().unwrap().typecheck_seed()).unwrap();
     assert!(check_with_seed(client, &negative.rehydrate().unwrap().typecheck_seed()).is_err());
 }
+
+#[test]
+fn private_cells_stay_out_of_imported_callbacks() {
+    let public = interface(include_str!("../../lib/std/Control/Fresh.pr"));
+    let json = public.to_json().unwrap();
+    let decoded = ModuleInterface::from_json(&json).unwrap();
+    let seed = decoded.rehydrate().unwrap().typecheck_seed();
+    check_with_seed(
+        include_str!("../fixtures/programs/shared/fresh_client.pr"),
+        &seed,
+    )
+    .unwrap();
+}

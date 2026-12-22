@@ -18,7 +18,7 @@ use crate::resolve::default_roots;
 use super::{finish_counted, lower_prepared_front, run_front, Config, FrontRequest};
 #[cfg(feature = "native")]
 use super::{
-    finish_lowered, lowered_core_with_identity, lowered_spine_with_identity, stage_validation_error,
+    finish_lowered, lowered_core_with_identity, native_front_with_identity, stage_validation_error,
 };
 
 #[cfg(feature = "native")]
@@ -207,69 +207,23 @@ fn build_on_report_transactional(
     out: &Path,
     cfg: &Config,
 ) -> Result<NativeBuildReport, Error> {
-    // An explicit verification request must reach the optimizer even when
-    // the linker can reuse a complete artifact. Reuse the spine on a miss.
-    let verified = cfg
-        .optimizer_diagnostics()
-        .verify_opt
-        .then(|| lowered_spine_with_identity(src, roots, cfg))
-        .transpose()?;
     let artifact_cache = NativeArtifactCache::for_build(src, roots, cfg)?;
-    if let Some(cache) = &artifact_cache {
+    let raw = artifact_cache.as_ref();
+    let reuse = |cache: Option<&NativeArtifactCache>,
+                 raw: Option<&NativeArtifactCache>,
+                 alias: Option<&NativeArtifactCache>|
+     -> Result<bool, Error> {
+        let Some(cache) = cache else { return Ok(false) };
         if let Some(output_hash) = cache.materialize(out)? {
+            if let Some(alias) = alias {
+                alias.bind_output(&output_hash)?;
+            }
             remove_stale_bitcode(out)?;
             if let Some(session) = cfg.session() {
                 session.record_hit();
             }
             cache.record_decision(cfg, FactOutcome::Hit, Some(output_hash.clone()), "");
-            timing::cache_hit(
-                cfg.timing(),
-                timing::Phase::CcLink,
-                src,
-                timing::ArtifactKind::Native,
-                output_hash,
-            );
-            commit_session_decisions(roots, cfg)?;
-            return Ok(NativeBuildReport {
-                store: None,
-                cache: NativeCacheStatus::Hit,
-                bitcode_cache: NativeCacheStatus::Disabled,
-                definition_hashes: None,
-            });
-        }
-        if let Some(session) = cfg.session() {
-            session.record_miss();
-        }
-    }
-    let (checked, spine, sigs, hashes) = match verified {
-        Some(spine) => spine,
-        None => lowered_spine_with_identity(src, roots, cfg)?,
-    };
-    require_main(&checked)?;
-    let native_kont_table =
-        native_kont_table_of(&hashes, roots, cfg, NativeKontIdentityRows::Full)?;
-    // The semantic key is taken before reference-count insertion, so a hit
-    // returns below without ever running the ownership passes; the erased
-    // clone exists only to give the key a stable content encoding.
-    let semantic_cache = NativeArtifactCache::for_semantic_build(
-        || {
-            spine
-                .native_snapshot()
-                .map_err(|violations| stage_validation_error("lowered", &violations))
-        },
-        &sigs,
-        spine.constructors(),
-        &native_kont_table,
-        cfg,
-    )?;
-    if let Some(cache) = &semantic_cache {
-        if let Some(output_hash) = cache.materialize(out)? {
-            remove_stale_bitcode(out)?;
-            if let Some(session) = cfg.session() {
-                session.record_hit();
-            }
-            cache.record_decision(cfg, FactOutcome::Hit, Some(output_hash.clone()), "");
-            if let Some(raw) = &artifact_cache {
+            if let Some(raw) = raw {
                 raw.bind_output(&output_hash)?;
                 raw.record_decision(
                     cfg,
@@ -289,16 +243,59 @@ fn build_on_report_transactional(
                 output_hash,
             );
             commit_session_decisions(roots, cfg)?;
-            return Ok(NativeBuildReport {
-                store: None,
-                cache: NativeCacheStatus::Hit,
-                bitcode_cache: NativeCacheStatus::Disabled,
-                definition_hashes: Some(hashes),
-            });
+            return Ok(true);
         }
         if let Some(session) = cfg.session() {
             session.record_miss();
         }
+        Ok(false)
+    };
+    let hit = |definition_hashes| NativeBuildReport {
+        store: None,
+        cache: NativeCacheStatus::Hit,
+        bitcode_cache: NativeCacheStatus::Disabled,
+        definition_hashes,
+    };
+    // Diagnostic builds must reach the requested optimizer passes even
+    // when the executable itself is already cached.
+    let diagnostics = cfg.optimizer_diagnostics();
+    let run_passes = diagnostics.verify_opt
+        || diagnostics.core_lint
+        || diagnostics.opt_stats
+        || diagnostics.dump_core.is_some();
+    if !run_passes && reuse(raw, None, None)? {
+        return Ok(hit(None));
+    }
+    let front = native_front_with_identity(src, roots, cfg)?;
+    require_main(&front.checked)?;
+    let native_kont_table =
+        native_kont_table_of(&front.hashes, roots, cfg, NativeKontIdentityRows::Full)?;
+    let checked_cache = (raw.is_some() && !run_passes)
+        .then(|| NativeArtifactCache::for_checked_inputs(src, roots, &native_kont_table, cfg))
+        .transpose()?;
+    if reuse(checked_cache.as_ref(), raw, None)? {
+        return Ok(hit(Some(front.hashes)));
+    }
+    let (_, spine, sigs, hashes) = front.lower(cfg)?;
+    if run_passes && reuse(raw, None, None)? {
+        return Ok(hit(None));
+    }
+    // The semantic key is taken before reference-count insertion, so a hit
+    // returns below without ever running the ownership passes; the erased
+    // clone exists only to give the key a stable content encoding.
+    let semantic_cache = NativeArtifactCache::for_semantic_build(
+        || {
+            spine
+                .native_snapshot()
+                .map_err(|violations| stage_validation_error("lowered", &violations))
+        },
+        &sigs,
+        spine.constructors(),
+        &native_kont_table,
+        cfg,
+    )?;
+    if reuse(semantic_cache.as_ref(), raw, checked_cache.as_ref())? {
+        return Ok(hit(Some(hashes)));
     }
     let finished = finish_lowered(spine, &sigs, cfg)?;
     let (core, ctors) = finished.into_core_and_constructors();
@@ -433,6 +430,9 @@ fn build_on_report_transactional(
         );
         if let Some(session) = cfg.session() {
             session.record_write();
+        }
+        if let Some(alias) = checked_cache {
+            alias.bind_output(&output_hash)?;
         }
         if let Some(semantic) = semantic_cache {
             semantic.bind_output(&output_hash)?;

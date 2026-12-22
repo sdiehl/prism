@@ -1,0 +1,13 @@
+import Test (..)
+
+fn two_types() =
+  let pair = Some(3)
+  match pair of
+    Some(n) =>
+      expect_equal(3, n)
+      expect_equal(pair, pair)
+    _ => fail()
+
+fn main() =
+  two_types()
+  println("ok")

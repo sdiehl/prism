@@ -105,3 +105,77 @@ fn typed_interchange_rejects_bad_documents() {
         "typed Core verification failed"
     );
 }
+
+fn with_declarations(tokens: &str) -> String {
+    UNIT.replace("/1", "/2").replace(
+        "\"functions\"",
+        &format!("\"declarations\":{tokens},\"functions\""),
+    )
+}
+
+#[test]
+fn typed_interchange_module_checks_recursive_layouts() {
+    let tokens = r#"[1,"Chain",1,"a",2,"End",0,"Link",2,"Var","a","Con","Chain",1,"Var","a"]"#;
+    let module = with_declarations(tokens);
+    let verified = interchange::decode_module(module.as_bytes()).unwrap();
+    assert_eq!(verified.constructors["End"].tag, 0);
+    assert_eq!(verified.constructors["Link"].tag, 1);
+    assert_eq!(verified.constructors["Link"].args.len(), 2);
+    assert!(interchange::decode(module.as_bytes(), &VerifyEnv::new()).is_err());
+    let product = with_declarations(r#"[1,"Row",0,1,"Row",1,"Tuple",3,"Str","Bool","Float"]"#);
+    assert!(interchange::decode_module(product.as_bytes()).is_ok());
+    for invalid in [
+        product.replace("\"Str\"", "\"Var\",\"free\""),
+        module.replace("/2", "/1"),
+        module.replace("Link", "End"),
+        module.replace("Link", "Null"),
+        module.replace("\"Var\",\"a\"", "\"Var\",\"b\""),
+        module.replace("\"Con\",\"Chain\"", "\"Con\",\"Absent\""),
+        with_declarations(r#"[1,"Bad",0,1,"Make",1,"Con","Bad",1,"Int"]"#),
+        with_declarations(r#"[1,"Dup",2,"a","a",1,"Make",0]"#),
+        with_declarations(r#"[1,"Box",0,1,"Box",1,"Fun",1,"Int","Empty","Var","a"]"#),
+        with_declarations("[0,0]"),
+        with_declarations("[[]]"),
+    ] {
+        assert!(
+            interchange::decode_module(invalid.as_bytes()).is_err(),
+            "{invalid}"
+        );
+    }
+}
+
+#[test]
+fn typed_interchange_checks_callback_fields_and_primitive_containers() {
+    let tokens = r#"[1,"Plan",0,1,"Make",2,"Con","Array",1,"Con","Buf",0,"Fun",0,"Extend","Read",1,"Int","Empty","Unit",1,"read","Read",1,"a",0,0,"Var","a"]"#;
+    let module = with_declarations(tokens).replace("/2", "/3");
+    assert!(interchange::decode_module(module.as_bytes()).is_ok());
+    for bad in [
+        module.replace(r#""Array",1,"Con","Buf",0"#, r#""Array",0"#),
+        module.replace(r#""Buf",0"#, r#""Buf",1,"Int""#),
+        module.replace(r#""Extend","Read""#, r#""Extend","Missing""#),
+        module.replace(r#""Read",1,"Int""#, r#""Read",0"#),
+        module.replace(r#""Int","Empty""#, r#""Var","free","Empty""#),
+        module.replace(r#""Empty""#, r#""Var","open""#),
+    ] {
+        assert!(interchange::decode_module(bad.as_bytes()).is_err(), "{bad}");
+    }
+}
+
+#[test]
+fn typed_interchange_checks_operation_schemes() {
+    let tokens =
+        r#"[0,2,"get","Cell",1,"s",0,0,"Var","s","put","Cell",1,"s",0,1,"Var","s","Unit"]"#;
+    let module = with_declarations(tokens).replace("/2", "/3");
+    let checked = interchange::decode_module(module.as_bytes()).unwrap();
+    assert_eq!(checked.env.operations().len(), 2);
+    for bad in [
+        module.replace("/3", "/2"),
+        module.replace("get", "put"),
+        module.replace("Cell", "IO"),
+        module.replace(r#""Var","s""#, r#""Var","t""#),
+        module.replace(r#""put","Cell",1,"s",0"#, r#""put","Cell",0,1,"s""#),
+        module.replace(r#""get","Cell",1,"s",0"#, r#""get","Cell",1,"s",1,"s""#),
+    ] {
+        assert!(interchange::decode_module(bad.as_bytes()).is_err(), "{bad}");
+    }
+}

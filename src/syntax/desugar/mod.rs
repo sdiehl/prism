@@ -1037,6 +1037,7 @@ const INJECTIONS: &[(&str, Injection)] = &[
 // silently.
 enum Pass {
     PortableCaptures,
+    ExpandAliases,
     Check(fn(&Program) -> Result<(), TypeError>),
     Rewrite(fn(&mut Program) -> Result<(), TypeError>),
 }
@@ -1046,6 +1047,7 @@ impl Pass {
         match *self {
             Self::Check(f) => f(prog),
             Self::PortableCaptures => check_portable_captures(prog, seed),
+            Self::ExpandAliases => expand_aliases(prog, seed),
             Self::Rewrite(f) => f(prog),
         }
     }
@@ -1077,7 +1079,7 @@ const SURFACE_PASSES: &[(&str, Pass)] = &[
     ("check_once_linearity", Pass::Check(check_once_linearity)),
     ("check_portable_captures", Pass::PortableCaptures),
     ("expand_synonyms", Pass::Rewrite(expand_synonyms)),
-    ("expand_aliases", Pass::Rewrite(expand_aliases)),
+    ("expand_aliases", Pass::ExpandAliases),
 ];
 
 /// # Errors

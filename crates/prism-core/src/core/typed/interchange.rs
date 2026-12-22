@@ -1,12 +1,14 @@
 //! Versioned elaborator boundary. The flat prefix grammar keeps JSON depth
 //! independent of term depth. Only the independent verifier mints the result.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
+use super::build::lower_value_type;
 use prism_common::sym::Sym;
 use prism_common::worklist::{Descend, Stack, Stk};
 use prism_syntax::ast::{Core, Program, Span};
+use prism_syntax::{kw, names};
 use serde::de::{Error as _, SeqAccess, Visitor};
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::value::RawValue;
@@ -14,9 +16,9 @@ use serde_json::Value;
 
 use super::{
     verify, BinderErasure, CompSig, CoreFnSig, CoreInstantiation, CoreQuantifier, CoreType,
-    Elaborated, TypedBinder, TypedComp, TypedCompKind, TypedCore, TypedCoreFn, TypedForward,
-    TypedHandleOp, TypedHandler, TypedPattern, TypedValue, TypedValueKind, UncheckedTypedCore,
-    VerifyEnv,
+    Elaborated, OperationSig, TypedBinder, TypedComp, TypedCompKind, TypedCore, TypedCoreFn,
+    TypedForward, TypedHandleOp, TypedHandler, TypedPattern, TypedValue, TypedValueKind,
+    UncheckedTypedCore, VerifyEnv,
 };
 use crate::core::{
     builtins::{Builtin, FloatOp},
@@ -24,13 +26,22 @@ use crate::core::{
 };
 use crate::types::{
     coeffect::CoeffectRow,
-    ty::{EffRow, Label},
-    Type,
+    ty::{EffRow, Kind, Label, ARRAY, BUF},
+    CtorInfo, Type,
 };
 
+const EFFECT_SCHEMA: &str = "prism.typed-core/3";
+const INVALID_OP: &str = "invalid typed Core operation";
+const MODULE_SCHEMA: &str = "prism.typed-core/2";
+const INVALID_DATA: &str = "invalid typed Core data declaration";
 const SCHEMA: &str = "prism.typed-core/1";
-const MAX_BYTES: usize = 64 * 1024 * 1024;
+/// Largest encoded document accepted by the interchange decoder.
+pub const MAX_BYTES: usize = 64 * 1024 * 1024;
+// Keep per-stream and constructor expansion limits independent of the
+// aggregate budget. A full frontend module needs about 3.5M flat tokens.
 const MAX_TOKENS: usize = 2_000_000;
+const MODULE_TOKENS: usize = 2 * MAX_TOKENS;
+const ARRAY_ARITY: usize = 1;
 const INVALID: &str = "invalid typed Core token";
 const LIMIT: &str = "typed Core document exceeds size limit";
 const PHASE: &str = "lowered node in elaborated Core";
@@ -41,6 +52,12 @@ type Result<T> = std::result::Result<T, &'static str>;
 #[serde(deny_unknown_fields)]
 struct Document {
     schema: String,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "read_declarations"
+    )]
+    declarations: Option<Vec<Value>>,
     functions: Vec<Function>,
 }
 
@@ -51,6 +68,12 @@ struct Function {
     span: Option<(usize, usize)>,
     #[serde(deserialize_with = "read_tokens")]
     tokens: Vec<Value>,
+}
+
+fn read_declarations<'de, D: Deserializer<'de>>(
+    de: D,
+) -> std::result::Result<Option<Vec<Value>>, D::Error> {
+    read_tokens(de).map(Some)
 }
 
 // Reject nested JSON before materializing it. Counts in the prefix stream
@@ -111,6 +134,7 @@ pub fn encode(core: &TypedCore<Elaborated>, program: &Program<Core>) -> Result<V
     }
     let bytes = serde_json::to_vec(&Document {
         schema: SCHEMA.into(),
+        declarations: None,
         functions,
     })
     .map_err(|_| INVALID)?;
@@ -126,18 +150,211 @@ pub fn encode(core: &TypedCore<Elaborated>, program: &Program<Core>) -> Result<V
 /// Returns a fixed diagnostic for malformed input or failed verification.
 /// No candidate-provided text is interpolated into diagnostics.
 pub fn decode(bytes: &[u8], env: &VerifyEnv) -> Result<Decoded> {
+    let doc = read_document(bytes)?;
+    if doc.schema != SCHEMA || doc.declarations.is_some() {
+        return Err("unsupported typed Core schema");
+    }
+    verify_functions(doc.functions, env, MAX_TOKENS)
+}
+
+fn read_document(bytes: &[u8]) -> Result<Document> {
     if bytes.len() > MAX_BYTES {
         return Err(LIMIT);
     }
-    let doc: Document = serde_json::from_slice(bytes).map_err(|_| "invalid typed Core document")?;
-    if doc.schema != SCHEMA {
-        return Err("unsupported typed Core schema");
+    serde_json::from_slice(bytes).map_err(|_| "invalid typed Core document")
+}
+
+/// A closed module verified against its own positional data declarations.
+#[derive(Debug)]
+pub struct VerifiedModule {
+    pub program: Decoded,
+    pub constructors: BTreeMap<String, CtorInfo>,
+    pub env: VerifyEnv,
+}
+
+struct Operation {
+    name: Sym,
+    effect: Sym,
+    params: Vec<Sym>,
+    locals: Vec<Sym>,
+    inputs: Vec<Type>,
+    result: Type,
+}
+
+struct Data {
+    name: Sym,
+    params: Vec<Sym>,
+    variants: Vec<(Sym, Vec<Type>)>,
+}
+
+/// Decode a self-contained module. Constructor tags are declaration ordinals,
+/// never supplied by the constructor occurrence being verified.
+///
+/// # Errors
+/// Rejects malformed declarations, open field types and invalid programs.
+pub fn decode_module(bytes: &[u8]) -> Result<VerifiedModule> {
+    let doc = read_document(bytes)?;
+    let mut remaining = MODULE_TOKENS;
+    let (constructors, env) = match (doc.schema.as_str(), doc.declarations) {
+        (SCHEMA, None) => (BTreeMap::new(), VerifyEnv::new()),
+        (schema @ (MODULE_SCHEMA | EFFECT_SCHEMA), Some(tokens)) => {
+            remaining = remaining.checked_sub(tokens.len()).ok_or(LIMIT)?;
+            read_environment(tokens.into_iter(), schema == EFFECT_SCHEMA)?
+        }
+        _ => return Err("unsupported typed Core schema"),
+    };
+    let program = verify_functions(doc.functions, &env, remaining)?;
+    Ok(VerifiedModule {
+        program,
+        constructors,
+        env,
+    })
+}
+
+fn read_environment(
+    mut input: Input,
+    effects: bool,
+) -> Result<(BTreeMap<String, CtorInfo>, VerifyEnv)> {
+    let data = Stack::new()
+        .enter(|stk| Vec::<Data>::read(stk, &mut input))
+        .finish()?;
+    let arities: BTreeMap<_, _> = data.iter().map(|d| (d.name, d.params.len())).collect();
+    if arities.len() != data.len() {
+        return Err(INVALID_DATA);
     }
+    let operations = if effects {
+        Stack::new()
+            .enter(|stk| Vec::<Operation>::read(stk, &mut input))
+            .finish()?
+    } else {
+        Vec::new()
+    };
+    let mut labels = BTreeMap::new();
+    for op in &operations {
+        let arity = op.params.len();
+        if op.effect.as_str() == names::IO_EFFECT
+            || labels
+                .insert(op.effect, arity)
+                .is_some_and(|old| old != arity)
+        {
+            return Err(INVALID_OP);
+        }
+    }
+    let mut constructors = BTreeMap::new();
+    // A parameter list occurs once on the wire but once per variant in
+    // the verification environment. Bound that expansion independently.
+    let mut slots = MAX_TOKENS;
+    for d in data {
+        let params: BTreeSet<_> = d.params.iter().copied().collect();
+        if params.len() != d.params.len() || d.variants.is_empty() {
+            return Err(INVALID_DATA);
+        }
+        for (tag, (name, args)) in d.variants.into_iter().enumerate() {
+            if kw::is_or_null_ctor(name.as_str()) {
+                return Err(INVALID_DATA);
+            }
+            slots = slots.checked_sub(d.params.len()).ok_or(LIMIT)?;
+            check_types(args.iter().collect(), &params, &arities, &labels)?;
+            let info = CtorInfo {
+                type_name: d.name,
+                params: d.params.clone(),
+                param_kinds: vec![Kind::Type; d.params.len()],
+                args,
+                tag,
+                fields: Vec::new(),
+            };
+            if constructors.insert(name.to_string(), info).is_some() {
+                return Err(INVALID_DATA);
+            }
+        }
+    }
+    let mut env =
+        super::build_verify_env(&constructors, &BTreeMap::new()).map_err(|_| INVALID_DATA)?;
+    for op in operations {
+        if env.operation(op.name).is_some() {
+            return Err(INVALID_OP);
+        }
+        let args = op.params.iter().copied().map(Type::Var).collect();
+        let vars: Vec<_> = op.params.into_iter().chain(op.locals).collect();
+        let bound: BTreeSet<_> = vars.iter().copied().collect();
+        if bound.len() != vars.len() {
+            return Err(INVALID_OP);
+        }
+        check_types(
+            op.inputs.iter().chain([&op.result]).collect(),
+            &bound,
+            &arities,
+            &labels,
+        )?;
+        // The producer cannot authorize once-only optimizations. The
+        // native driver uses the conservative default grade for all ops.
+        env.insert_operation(
+            op.name,
+            OperationSig::new(
+                vars.into_iter().map(CoreQuantifier::Type).collect(),
+                op.inputs.iter().map(lower_value_type).collect(),
+                lower_value_type(&op.result),
+                Label {
+                    name: op.effect,
+                    args,
+                },
+            ),
+        );
+    }
+    if input.len() != 0 {
+        return Err(INVALID_DATA);
+    }
+    Ok((constructors, env))
+}
+
+fn check_types(
+    mut pending: Vec<&Type>,
+    params: &BTreeSet<Sym>,
+    arities: &BTreeMap<Sym, usize>,
+    labels: &BTreeMap<Sym, usize>,
+) -> Result<()> {
+    while let Some(ty) = pending.pop() {
+        match ty {
+            Type::Int | Type::Float | Type::Bool | Type::Unit | Type::Str => (),
+            Type::Tuple(fields) => pending.extend(fields),
+            Type::Var(v) if params.contains(v) => (),
+            Type::Con(key, fields) if key.as_str() == BUF && fields.is_empty() => (),
+            Type::Con(key, fields) if key.as_str() == ARRAY && fields.len() == ARRAY_ARITY => {
+                pending.extend(fields);
+            }
+            Type::Fun(inputs, row, result) => {
+                let mut tail = row;
+                while let EffRow::Extend(label, rest) = tail {
+                    if labels.get(&label.name) != Some(&label.args.len()) {
+                        return Err(INVALID_DATA);
+                    }
+                    pending.extend(&label.args);
+                    tail = rest;
+                }
+                if !matches!(tail, EffRow::Empty) {
+                    return Err(INVALID_DATA);
+                }
+                pending.extend(inputs);
+                pending.push(result);
+            }
+            Type::Con(key, fields) if arities.get(key) == Some(&fields.len()) => {
+                pending.extend(fields);
+            }
+            _ => return Err(INVALID_DATA),
+        }
+    }
+    Ok(())
+}
+
+fn verify_functions(
+    records: Vec<Function>,
+    env: &VerifyEnv,
+    mut remaining: usize,
+) -> Result<Decoded> {
     let mut functions = Vec::new();
     let mut spans = Vec::new();
-    let mut remaining = MAX_TOKENS;
     let mut stack = Stack::new();
-    for function in doc.functions {
+    for function in records {
         remaining = remaining.checked_sub(function.tokens.len()).ok_or(LIMIT)?;
         if function.span.is_some_and(|(start, end)| start > end) {
             return Err("invalid typed Core source range");
@@ -323,6 +540,19 @@ record!(TypedCoreFn {
 });
 record!(TypedBinder { name, ty, erasure });
 variants!(BinderErasure {Identity} Self::RcSequence);
+record!(Operation {
+    name,
+    effect,
+    params,
+    locals,
+    inputs,
+    result
+});
+record!(Data {
+    name,
+    params,
+    variants
+});
 record!(CoreFnSig {
     quantifiers,
     params,

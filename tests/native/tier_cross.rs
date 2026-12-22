@@ -687,6 +687,7 @@ fn erasure_preserves_hidden_resumptions_and_cleanup_order() {
         ("opaque_choice", "[2, 1]\n"),
         ("tuple_choice", "[12, 11]\n"),
         ("cleanup_cell", "0\n"),
+        ("cleanup_driver", "0\n"),
         ("cleanup_callback", "0\n1\n"),
     ] {
         let case = PathBuf::from(format!("tests/fixtures/tier_cross/{file}.pr"));
@@ -724,6 +725,27 @@ fn scalar_and_assignment_boundaries_match_native() {
             let run = tier_run(&case, &full, &roots, &label, &cfg).unwrap();
             assert_eq!(run.trace, expected, "{file} {label}");
             assert!(run.leak_clean, "{file} {label}: {}", run.leak_report);
+        }
+    }
+}
+
+#[test]
+fn callback_scopes_and_match_instantiations_agree_across_tiers() {
+    require_cc();
+    let roots = default_roots(Path::new("."));
+    for (fixture, output) in [
+        ("generic_match.pr", "ok\n"),
+        ("private_loop.pr", "3\n"),
+        ("scoped_callbacks.pr", "(25, 12, Ok(8))\n"),
+    ] {
+        let case = Path::new("tests/fixtures/tier_cross").join(fixture);
+        let full = source(&case);
+        let expected = ObservationTrace::from_process(output.as_bytes(), b"", 0);
+        assert_eq!(reference(&full).unwrap(), expected, "{fixture}");
+        for (label, config) in grid() {
+            let run = tier_run(&case, &full, &roots, &label, &config).unwrap();
+            assert!(run.leak_clean, "{fixture} {label}: {}", run.leak_report);
+            assert_eq!(run.trace, expected, "{fixture} {label}");
         }
     }
 }

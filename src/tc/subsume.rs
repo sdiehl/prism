@@ -878,7 +878,7 @@ impl Tc<'_> {
     // `var` cell), name the escape route rather than the mangled label; the
     // unhandled-effect wall is exactly where such an escape is caught (see the
     // named-handler op-payload and `var`-through-call escape cases).
-    fn missing_effect(&self, label: &Label) -> String {
+    pub(super) fn missing_effect(&self, label: &Label) -> String {
         match names::parse_scoped_escape(label.name.as_str()) {
             Some(ScopedEscape::NamedInstance { effect, instance }) => format!(
                 "handler instance `{instance}` escapes its scope: a value here still performs \

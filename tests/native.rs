@@ -47,6 +47,8 @@ mod aggregate_abi;
 
 #[path = "native/compiler_cache.rs"]
 mod compiler_cache;
+#[path = "native/core_input.rs"]
+mod core_input;
 #[path = "native/effect_convention.rs"]
 mod effect_convention;
 #[path = "native/finally_parity.rs"]

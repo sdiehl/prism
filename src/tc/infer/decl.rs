@@ -20,7 +20,7 @@ use super::super::env::{
 use super::super::{
     require_pure_konst, BodyWitness, ClassConstraint, ClassInfo, ConstrainedScheme, Env,
     HoleBinding, HoleCandidate, HoleReport, InstInfo, Label, OperationUses, Renames, RowScope,
-    SelfRef, Tc,
+    SelfRef, Tc, TcErr,
 };
 
 // The existentials and scaffolding a declaration's body is inferred against: its
@@ -687,6 +687,7 @@ impl Tc<'_> {
         }
         let self_ty = default_except(&self.apply(&seed.self_ty), keep);
         let (g, renames) = self.generalize_decl_map(env, &self_ty);
+        self.check_scoped_effects(&g).map_err(|e| e.at(d.span))?;
         self.decl.visible_rows = Some(visible_rows(&g));
         self.flush_deferred(&renames);
         self.decl.visible_rows = None;
@@ -782,6 +783,27 @@ impl Tc<'_> {
         Ok((r?, effs))
     }
 
+    fn check_scoped_effects(&self, scheme: &Type) -> Result<(), TcErr> {
+        // Check the whole scheme, including callback domains and nested
+        // results, before it can enter a module interface.
+        let mut escape = None;
+        scheme.visit_structure(
+            |_| {},
+            |row| {
+                if let EffRow::Extend(label, _) = row {
+                    if escape.is_none() && names::parse_scoped_escape(label.name.as_str()).is_some()
+                    {
+                        escape = Some(self.missing_effect(label));
+                    }
+                }
+            },
+        );
+        if let Some(message) = escape {
+            return Err(TcErr::Fail(message));
+        }
+        Ok(())
+    }
+
     // A top-level constant: its type is the body's value type (no arrow). With
     // an annotation the body is checked against it, else it is synthesized. The
     // result is generalized so polymorphic constants (`map_empty = Tip`)
@@ -812,6 +834,8 @@ impl Tc<'_> {
         // scheme it returns exactly the one this returned when it ran last.
         let t = default_open_rows(&self.apply(&ty));
         let (scheme, renames) = self.generalize_decl_map(env, &t);
+        self.check_scoped_effects(&scheme)
+            .map_err(|e| e.at(d.span))?;
         self.decl.renames = Some(renames);
         self.decl.visible_rows = Some(visible_rows(&scheme));
         self.flush_spans();

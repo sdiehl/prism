@@ -1,0 +1,10 @@
+alias Supply = {Fresh}
+
+fn take() : Int ! {Supply} = fresh()
+
+fn answer() : Int = run_fresh_from(41, \() -> take() + 1)
+
+effect Notify
+  notify(Int) : Unit
+
+fn report() : Unit ! {Notify} = run_fresh(\() -> notify(take()))

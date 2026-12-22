@@ -179,7 +179,10 @@ fn compile_object(
             return Ok(ObjectCompileStats::Hit);
         }
     }
-    let source_dir = source.parent().unwrap_or_else(|| Path::new("."));
+    let source_dir = source
+        .parent()
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
     let source_name = source.file_name().unwrap_or(source.as_os_str());
     let object_path = if object.is_absolute() {
         object.to_path_buf()

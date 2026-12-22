@@ -2094,8 +2094,11 @@ fn infer_cell(
       HReturn(value, state_lambda(state, v)),
     ]
   tell(Applied("Let"))
+  -- A private cell is a fixed capability, outside the residual tail
+  -- shared with caller-supplied actions.
+  let inside = row_open(append(cell_row.labels, ambient.labels), ambient.tail)
   let handled =
-    infer_handle(body, arms, false, ambient, with_bindings(scope, local))
+    infer_handle(body, arms, false, inside, with_bindings(scope, local))
   tell(Applied("Call"))
   tell(Applied("Var"))
   tells(initial)
@@ -3237,7 +3240,7 @@ fn infer_handle(
 ) : VTy ! {Infer} =
   let frame = handler_frame(arms, scope.env)
   infer_install(arms, frame, ambient, scope)
-  let inner = row_open([], fresh_row_meta())
+  let inner = row_open(ambient.labels, fresh_row_meta())
   let body_ty = synth_expr(
       body,
       inner,
@@ -3277,7 +3280,8 @@ fn infer_named_handle(
   let info = named_instance_info(arms, scope.env)
   let frame = [(info.source_effect, info.args)]
   infer_install(arms, frame, ambient, scope)
-  let inner = row_open([], fresh_row_meta())
+  let private_label = Label { name = info.private_effect, args = info.args }
+  let inner = row_open(Cons(private_label, ambient.labels), fresh_row_meta())
   let body_ty = synth_expr(
       body,
       inner,

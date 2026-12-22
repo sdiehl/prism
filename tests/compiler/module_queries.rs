@@ -137,7 +137,7 @@ pub fn value () : Int = 41
 #[test]
 fn prelude_backed_project_modules_use_the_cached_standard_foundation() {
     let source = prism::with_prelude(ROOT);
-    let mut module_roots = roots(BEFORE_VALUE);
+    let mut module_roots = roots_with_b(include_str!("../fixtures/programs/shared/print_value.pr"));
     module_roots.push(Root::Embedded(prism::stdlib::STDLIB));
     let report = check_modules_on(&source, &module_roots, &config(PARALLEL_THREADS)).unwrap();
     assert!(report.modules.iter().any(|module| module.name == "A"));

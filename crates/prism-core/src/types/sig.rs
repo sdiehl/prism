@@ -96,6 +96,28 @@ async fn data_all(stk: &mut Stk, ts: &[ast::Ty], rp: &BTreeSet<Sym>) -> Vec<Type
     out
 }
 
+// A nested quantifier with the same spelling starts a new scope.
+fn is_row_binder(body: &ast::Ty, name: &str) -> bool {
+    let mut pending = vec![body];
+    while let Some(ty) = pending.pop() {
+        match ty {
+            ast::Ty::Forall(names, _) if names.iter().any(|n| n == name) => continue,
+            ast::Ty::Fun(_, row, _) | ast::Ty::RowLit(row) | ast::Ty::Shape(row) => {
+                if let ast::Row::Cons(labels, tail) = row {
+                    if tail.as_deref() == Some(name)
+                        || labels.iter().any(|l| l.name == name && l.args.is_empty())
+                    {
+                        return true;
+                    }
+                }
+            }
+            _ => {}
+        }
+        ty.each_child(&mut |child| pending.push(child));
+    }
+    false
+}
+
 // One nested written type per heap frame.
 async fn data_node(stk: &mut Stk, t: &ast::Ty, rp: &BTreeSet<Sym>) -> Type {
     match t {
@@ -106,10 +128,29 @@ async fn data_node(stk: &mut Stk, t: &ast::Ty, rp: &BTreeSet<Sym>) -> Type {
         ast::Ty::Coeffect(inner, row) => {
             Type::Coeffect(Box::new(data_ty(stk, inner, rp).await), row.clone())
         }
-        ast::Ty::Forall(names, body) => wrap_forall(
-            &names.iter().map(Sym::from).collect::<Vec<_>>(),
-            data_ty(stk, body, rp).await,
-        ),
+        ast::Ty::Forall(names, body) => {
+            // Scheme display groups type and row binders together and
+            // prints a tail alongside the labels. Recover its kind from
+            // row positions before converting the quantified body.
+            let mut rows = rp.clone();
+            for name in names {
+                let var = Sym::from(name);
+                if is_row_binder(body, name) {
+                    rows.insert(var);
+                } else {
+                    rows.remove(&var);
+                }
+            }
+            let mut ty = data_ty(stk, body, &rows).await;
+            for name in names.iter().rev().map(Sym::from) {
+                ty = if rows.contains(&name) {
+                    Type::RowForall(name, Box::new(ty))
+                } else {
+                    Type::Forall(name, Box::new(ty))
+                };
+            }
+            ty
+        }
         ast::Ty::Fun(ps, row, r) => {
             let params = data_all(stk, ps, rp).await;
             let row = data_row(stk, row, rp).await;
