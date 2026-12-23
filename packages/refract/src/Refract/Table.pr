@@ -1,0 +1,691 @@
+-- | LR(1) tables. States whose lookaheads cannot introduce a new conflict are
+-- merged as they are found, so a grammar keeps full LR(1) power at close to
+-- LALR size.
+
+-- lint: allow-file(L0106, L0108)
+import Data.Foldable (all, is_empty, length)
+import Data.List (append, concat_map, filter, foldl, map, range, reverse)
+import Data.Map (..)
+import Data.Maybe (..)
+import Data.String (str_join)
+import Refract.Expand (..)
+import Refract.Runtime (Tables)
+import Refract.Syntax (Fault)
+
+-- Terminal sets ---------------------------------------------------------------
+
+type Set = Set(Array(U64))
+
+fn none(size : Int) : Set = Set(array_new(size / 64 + 1, 0u64))
+
+fn bit(i : Int) : U64 = u64_shl(1u64, to_u64(i % 64))
+
+fn has(i : Int, borrow s : Set) : Bool =
+  let Set(a) = s
+  not(u64_and(array_get(a, i / 64), bit(i)) == 0u64)
+
+fn put(i : Int, s : Set) : Set =
+  let Set(a) = s
+  let w = array_get(a, i / 64)
+  Set(array_set(a, i / 64, u64_or(w, bit(i))))
+
+-- Whether `f` holds for every pair of words.
+fn words(
+  f : (U64, U64) -> Bool,
+  borrow a : Set,
+  borrow b : Set,
+  i : Int
+) : Bool =
+  let Set(x) = a
+  let Set(y) = b
+  i == array_len(x)
+    || f(array_get(x, i), array_get(y, i)) && words(f, a, b, i + 1)
+
+fn within(borrow a : Set, borrow b : Set) : Bool =
+  words(\(x, y) -> u64_or(x, y) == y, a, b, 0)
+
+fn apart(borrow a : Set, borrow b : Set) : Bool =
+  words(\(x, y) -> u64_and(x, y) == 0u64, a, b, 0)
+
+fn union_go(borrow a : Array(U64), b : Array(U64), i : Int) : Array(U64) =
+  if i == array_len(b) then
+    b
+  else
+    let w = u64_or(array_get(a, i), array_get(b, i))
+    union_go(a, array_set(b, i, w), i + 1)
+
+fn union(borrow a : Set, b : Set) : Set =
+  let Set(x) = a
+  let Set(y) = b
+  Set(union_go(x, y, 0))
+
+fn members(s : Set, i : Int, end : Int) : List(Int) =
+  if i == end then
+    []
+  elif has(i, s) then
+    i :: members(s, i + 1, end)
+  else
+    members(s, i + 1, end)
+
+-- The grammar as arrays -------------------------------------------------------
+
+-- An item is an offset into `syms`, where each production is followed by -1.
+type Lr = Lr {
+  plain: Plain,
+  prods: Array(Production),
+  terms: Int,
+  starts: Int,
+  syms: Array(Int),
+  owner: Array(Int),
+  offset: Array(Int),
+  by_lhs: Array(List(Int)),
+  nullable: Array(Bool),
+  first: Array(Set),
+  corners: Array(List((Int, Set, Bool)))
+}
+
+-- Grow a per-symbol property over the productions until nothing changes.
+fn fixpoint(
+  ps : List(Production),
+  a : Array(b),
+  f : (Production, Array(b)) -> Option(b)
+) : Array(b) =
+  let (next, changed) =
+    fold_do((a, false), ps) fn(acc, p)
+      let (now, seen) = acc
+      match f(p, now) of
+        Some(x) => (array_set(now, p.lhs, x), true)
+        None => (now, seen)
+  if changed then
+    fixpoint(ps, next, f)
+  else
+    next
+
+fn all_true(p : Production, a : Array(Bool)) : Option(Bool) =
+  if (not(array_get(a, p.lhs)) && all(\(s) -> array_get(a, s), p.rhs)) then
+    Some(true)
+  else
+    None
+
+fn first_of(
+  nullable : Array(Bool),
+  first : Array(Set),
+  rhs : List(Int),
+  acc : Set
+) : Set =
+  match rhs of
+    [] => acc
+    s :: rest =>
+      let next = union(array_get(first, s), acc)
+      if array_get(nullable, s) then
+        first_of(nullable, first, rest, next)
+      else
+        next
+
+fn first_sets(
+  ps : List(Production),
+  nullable : Array(Bool),
+  terms : Int,
+  count : Int
+) : Array(Set) =
+  let empty = none(terms)
+  let init = array_of_list(
+      map(\(s) -> if s < terms then put(s, empty) else empty, range(0, count)),
+    )
+  fixpoint(ps, init) fn(p : Production, a)
+    grown(
+        array_get(a, p.lhs),
+        first_of(nullable, a, p.rhs, array_get(a, p.lhs)),
+      )
+
+fn grown(old : Set, new : Set) : Option(Set) =
+  if within(new, old) then
+    None
+  else
+    Some(new)
+
+-- Nonterminals each one starts with, and what can follow them there.
+fn corners_of(
+  nullable : Array(Bool),
+  first : Array(Set),
+  terms : Int,
+  prods : Array(Production),
+  mine : List(Int)
+) : List((Int, Set, Bool)) =
+  let merged = fold_do(
+      Tip,
+      mine,
+      \(m, i) -> let p = array_get(prods, i) in match p.rhs of { s :: rest if s >= terms => let set = first_of(nullable, first, rest, none(terms)) in let through = all(\(x) -> array_get(nullable, x), rest) in match map_lookup(s, m) of { None => map_insert(s, (set, through), m), Some((old, was)) => map_insert(s, (union(set, old), through || was), m) }, _ => m },
+    )
+  map(\(e) -> flat(e), map_to_list(merged))
+
+fn flat(e : (Int, (Set, Bool))) : (Int, Set, Bool) =
+  let (s, (set, through)) = e
+  (s, set, through)
+
+fn arrays(g : Plain) : Lr =
+  let terms = length(g.terms) + 1
+  let count = array_len(g.names)
+  let nullable = fixpoint(g.productions, array_new(count, false), all_true)
+  let first = first_sets(g.productions, nullable, terms, count)
+  let prods = array_of_list(g.productions)
+  let start =
+    (0, array_new(count, []), array_empty(), array_empty(), array_empty())
+  let (_, by, syms, owner, offset) =
+    fold_do(start, g.productions) fn(acc, p)
+      let (i, lhs, ss, os, offs) = acc
+      let run = append(p.rhs, [-1])
+      (
+          i + 1,
+          array_set(lhs, p.lhs, i :: array_get(lhs, p.lhs)),
+          foldl(array_push, ss, run),
+          foldl(\(a, _) -> array_push(a, i), os, run),
+          array_push(offs, array_len(ss)),
+        )
+  let corners = map(
+      \(ps) -> corners_of(nullable, first, terms, prods, ps),
+      array_to_list(by),
+    )
+  Lr {
+    plain = g,
+    prods = prods,
+    terms = terms,
+    starts = length(g.starts),
+    syms = syms,
+    owner = owner,
+    offset = offset,
+    by_lhs = by,
+    nullable = nullable,
+    first = first,
+    corners = array_of_list(corners)
+  }
+
+-- States ----------------------------------------------------------------------
+
+-- The lookaheads of every nonterminal a state expects.
+fn closure(g : Lr, kernel : List((Int, Set))) : Array(Set) =
+  let start = (array_new(array_len(g.first), none(g.terms)), [])
+  let (sets, work) =
+    fold_do(start, kernel) fn(acc, item)
+      let (i, la) = item
+      let s = array_get(g.syms, i)
+      if s < g.terms then
+        acc
+      else
+        let (follow, through) = after(g, i + 1, none(g.terms))
+        let set =
+          if through then
+            union(la, follow)
+          else
+            follow
+        raise(acc, s, set)
+  spread(g, sets, work)
+
+fn after(g : Lr, i : Int, acc : Set) : (Set, Bool) =
+  let s = array_get(g.syms, i)
+  if s < 0 then
+    (acc, true)
+  else
+    let next = union(array_get(g.first, s), acc)
+    if array_get(g.nullable, s) then
+      after(g, i + 1, next)
+    else
+      (next, false)
+
+fn raise(
+  acc : (Array(Set), List(Int)),
+  s : Int,
+  set : Set
+) : (Array(Set), List(Int)) =
+  let (sets, work) = acc
+  let old = array_get(sets, s)
+  if within(set, old) then
+    (sets, work)
+  else
+    (array_set(sets, s, union(set, old)), s :: work)
+
+fn spread(g : Lr, sets : Array(Set), work : List(Int)) : Array(Set) =
+  match work of
+    [] => sets
+    s :: rest =>
+      let mine = array_get(sets, s)
+      let (next, more) =
+        fold_do((sets, rest), array_get(g.corners, s)) fn(acc, corner)
+          let (c, follow, through) = corner
+          let set =
+            if through then
+              union(mine, follow)
+            else
+              follow
+          raise(acc, c, set)
+      spread(g, next, more)
+
+fn wanted(g : Lr, sets : Array(Set)) : List((Int, Set)) =
+  let blank = none(g.terms)
+  let found =
+    map(\(s) -> (s, array_get(sets, s)), range(g.terms, array_len(sets)))
+  filter(\(e) -> not(within(snd(e), blank)), found)
+
+fn insert_item(e : (Int, Set), xs : List((Int, Set))) : List((Int, Set)) =
+  match xs of
+    x :: rest if fst(x) < fst(e) => x :: insert_item(e, rest)
+    _ => e :: xs
+
+fn advance(
+  g : Lr,
+  m : Map(Int, List((Int, Set))),
+  e : (Int, Set)
+) : Map(Int, List((Int, Set))) =
+  let (i, la) = e
+  let s = array_get(g.syms, i)
+  if s < 0 then
+    m
+  else
+    map_insert(s, insert_item((i + 1, la), unwrap_or([], map_lookup(s, m))), m)
+
+-- The kernels reached from a state by each symbol.
+fn successors(
+  g : Lr,
+  kernel : List((Int, Set))
+) : List((Int, List((Int, Set)))) =
+  let fresh = \(e) -> map(\(p) -> (array_get(g.offset, p), snd(e)), array_get(g.by_lhs, fst(e)))
+  let items = concat_map(fresh, wanted(g, closure(g, kernel)))
+  let m = foldl(
+      \(m, e) -> advance(g, m, e),
+      foldl(\(m, e) -> advance(g, m, e), Tip, kernel),
+      items,
+    )
+  map_to_list(m)
+
+type Auto = Auto {
+  kernels: Array(List((Int, Set))),
+  edges: Array(List((Int, Int))),
+  index: Map(String, List(Int)),
+  waiting: Array(Bool),
+  queue: List(Int)
+}
+
+fn core(k : List((Int, Set))) : String =
+  str_join(" ", map(\(e) -> show(fst(e)), k))
+
+-- Merging two states with one core is safe when no pair of items newly shares
+-- a lookahead, or when that pair already did in one of the two.
+fn mergeable(a : List((Int, Set)), b : List((Int, Set))) : Bool =
+  match (a, b) of
+    ((_, x) :: xs, (_, y) :: ys) => pairs(x, y, xs, ys) && mergeable(xs, ys)
+    _ => true
+
+fn pairs(
+  x : Set,
+  y : Set,
+  xs : List((Int, Set)),
+  ys : List((Int, Set))
+) : Bool =
+  match (xs, ys) of
+    ((_, u) :: us, (_, v) :: vs) =>
+      let safe =
+        apart(x, v) && apart(u, y) || not(apart(x, u)) || not(apart(y, v))
+      safe && pairs(x, y, us, vs)
+    _ => true
+
+fn covered(a : List((Int, Set)), b : List((Int, Set))) : Bool =
+  match (a, b) of
+    ((_, x) :: xs, (_, y) :: ys) => within(x, y) && covered(xs, ys)
+    _ => true
+
+fn merge(a : List((Int, Set)), b : List((Int, Set))) : List((Int, Set)) =
+  match (a, b) of
+    ((i, x) :: xs, (_, y) :: ys) => (i, union(x, y)) :: merge(xs, ys)
+    _ => []
+
+fn place(k : List((Int, Set)), auto : Auto) : (Int, Auto) =
+  let key = core(k)
+  let peers = unwrap_or([], map_lookup(key, auto.index))
+  match (filter(\(t) -> mergeable(k, array_get(auto.kernels, t)), peers)) of
+    [] =>
+      let t = array_len(auto.kernels)
+      (
+          t,
+          Auto {
+            kernels = array_push(auto.kernels, k),
+            edges = array_push(auto.edges, []),
+            index = map_insert(key, append(peers, [t]), auto.index),
+            waiting = array_push(auto.waiting, true),
+            queue = t :: auto.queue
+          },
+        )
+    t :: _ =>
+      let old = array_get(auto.kernels, t)
+      if covered(k, old) then
+        (t, auto)
+      else
+        let grown =
+          { auto | kernels = array_set(auto.kernels, t, merge(k, old)) }
+        (t, enqueue(t, grown))
+
+fn enqueue(t : Int, auto : Auto) : Auto =
+  if array_get(auto.waiting, t) then
+    auto
+  else
+    { auto
+    | waiting = array_set(auto.waiting, t, true)
+    , queue = t :: auto.queue
+    }
+
+-- lint: allow(L0105)
+fn explore(g : Lr, auto : Auto) : Auto =
+  match auto.queue of
+    [] => auto
+    s :: rest =>
+      let ready =
+        { auto | queue = rest, waiting = array_set(auto.waiting, s, false) }
+      let next = successors(g, array_get(ready.kernels, s))
+      let (edges, grown) =
+        fold_do(([], ready), next) fn(acc, step)
+          let (out, a) = acc
+          let (t, b) = place(snd(step), a)
+          ((fst(step), t) :: out, b)
+      explore(g, { grown | edges = array_set(grown.edges, s, reverse(edges)) })
+
+fn automaton(g : Lr) : Auto =
+  let eof = put(g.terms - 1, none(g.terms))
+  let empty =
+    Auto {
+      kernels = array_empty(),
+      edges = array_empty(),
+      index = Tip,
+      waiting = array_empty(),
+      queue = []
+    }
+  let begun = fold_do(
+      empty,
+      range(0, g.starts),
+      \(a, i) -> snd(place([(array_get(g.offset, i), eof)], a)),
+    )
+  explore(g, begun)
+
+-- A finished state: its kernel, its edges by symbol, and the symbols on a
+-- shortest path to it, last first.
+type State = State {
+  kernel: List((Int, Set)),
+  edges: List((Int, Int)),
+  path: List(Int)
+}
+
+-- Number the reachable states breadth first. Merging can strand a state that
+-- was superseded, and those drop out here.
+fn number(auto : Auto, starts : Int) : List(State) =
+  let init = map(\(i) -> (i, []), range(0, starts))
+  let names = map_from_list(map(\(i) -> (i, i), range(0, starts)))
+  number_go(auto, init, names, starts, [])
+
+-- lint: allow(L0105)
+fn number_go(
+  auto : Auto,
+  batch : List((Int, List(Int))),
+  names : Map(Int, Int),
+  count : Int,
+  done : List((List(Int), Int))
+) : List(State) =
+  match batch of
+    [] => map(\(d) -> finish(auto, names, d), reverse(done))
+    _ =>
+      let start = ([], names, count, done)
+      let (next, all, n, out) =
+        fold_do(start, batch) fn(acc, item)
+          let (ns, m, c, ds) = acc
+          let (s, path) = item
+          let (ns1, m1, c1) = fold_do(
+              (ns, m, c),
+              array_get(auto.edges, s),
+              \(inner, edge) -> discover(inner, path, edge),
+            )
+          (ns1, m1, c1, (path, s) :: ds)
+      number_go(auto, reverse(next), all, n, out)
+
+fn discover(
+  acc : (List((Int, List(Int))), Map(Int, Int), Int),
+  path : List(Int),
+  edge : (Int, Int)
+) : (List((Int, List(Int))), Map(Int, Int), Int) =
+  let (ns, m, c) = acc
+  let (sym, t) = edge
+  if map_member(t, m) then
+    acc
+  else
+    ((t, sym :: path) :: ns, map_insert(t, c, m), c + 1)
+
+fn finish(auto : Auto, names : Map(Int, Int), d : (List(Int), Int)) : State =
+  let (path, s) = d
+  let rename = \(e) -> (fst(e), unwrap_or(0, map_lookup(snd(e), names)))
+  State {
+    kernel = array_get(auto.kernels, s),
+    edges = map(rename, array_get(auto.edges, s)),
+    path = path
+  }
+
+-- Rows ------------------------------------------------------------------------
+
+fn reductions(g : Lr, s : State) : List((Int, Set)) =
+  let ended = filter(\(e) -> array_get(g.syms, fst(e)) < 0, s.kernel)
+  let done = map(\(e) -> (array_get(g.owner, fst(e)), snd(e)), ended)
+  let blank = \(p) -> array_get(g.syms, array_get(g.offset, p)) < 0
+  let empties =
+    \(e) -> map(\(p) -> (p, snd(e)), filter(blank, array_get(g.by_lhs, fst(e))))
+  append(done, concat_map(empties, wanted(g, closure(g, s.kernel))))
+
+fn spelled(g : Lr, ss : List(Int)) : String =
+  if is_empty(ss) then
+    "nothing"
+  else
+    str_join(" ", map(\(s) -> array_get(g.plain.names, s), ss))
+
+fn show_production(g : Lr, p : Int) : String =
+  let q = array_get(g.prods, p)
+  "{array_get(g.plain.names, q.lhs)} = {spelled(g, q.rhs)}"
+
+fn clash(g : Lr, s : State, old : Int, p : Int, on : List(Int)) : Fault =
+  let choice =
+    if old % 2 == 1 then
+      "read on"
+    else
+      "finish `{show_production(g, old / 2 - 1)}`"
+  let place =
+    if is_empty(s.path) then
+      "at the start"
+    else
+      "after `{spelled(g, reverse(s.path))}`"
+  let next = str_join(", ", map(\(t) -> array_get(g.plain.names, t), on))
+  Fault {
+    at = array_get(g.prods, p).at,
+    message = "ambiguous {place} when {next} comes next: either {choice} or finish `{show_production(g, p)}`"
+  }
+
+fn action_row(g : Lr, s : State) : (List((Int, Int)), List(Fault)) =
+  let shifts = filter(\(e) -> fst(e) < g.terms, s.edges)
+  let row = map_from_list(map(\(e) -> (fst(e), snd(e) * 2 + 1), shifts))
+  let (full, faults) =
+    fold_do((row, []), reductions(g, s)) fn(acc, r)
+      let (m, fs) = acc
+      let (p, la) = r
+      let on = members(la, 0, g.terms)
+      let taken = filter(\(t) -> map_member(t, m), on)
+      let filled = foldl(
+          \(n, t) -> map_insert(t, unwrap_or((p + 1) * 2, map_lookup(t, n)), n),
+          m,
+          on,
+        )
+      match taken of
+        [] => (filled, fs)
+        t :: _ =>
+          (filled, clash(g, s, unwrap_or(0, map_lookup(t, m)), p, taken) :: fs)
+  (map_to_list(full), reverse(faults))
+
+fn goto_row(g : Lr, s : State) : List((Int, Int)) =
+  map(
+      \(e) -> (fst(e) - g.terms, snd(e)),
+      filter(\(e) -> fst(e) >= g.terms, s.edges),
+    )
+
+-- Packing ---------------------------------------------------------------------
+
+-- `low` is below every free slot, and `high` is the end of the last row.
+type Comb = Comb {
+  check: Array(Int),
+  next: Array(Int),
+  taken: Map(Int, Unit),
+  known: Map(String, Int),
+  low: Int,
+  high: Int
+}
+
+fn free(check : Array(Int), base : Int, row : List((Int, Int))) : Bool =
+  match row of
+    [] => true
+    (c, _) :: rest => array_get(check, base + c) == 0 && free(check, base, rest)
+
+fn seat(comb : Comb, base : Int, row : List((Int, Int))) : Int =
+  if (not(map_member(base, comb.taken)) && free(comb.check, base, row)) then
+    base
+  else
+    seat(comb, base + 1, row)
+
+fn filled_to(check : Array(Int), i : Int) : Int =
+  if array_get(check, i) > 0 then
+    filled_to(check, i + 1)
+  else
+    i
+
+fn pad_to(n : Int, a : Array(Int)) : Array(Int) =
+  if array_len(a) < n then
+    pad_to(n, array_push(a, 0))
+  else
+    a
+
+-- Rows overlap wherever their gaps allow. Each distinct row gets a distinct
+-- displacement, so a column check alone proves which row owns a slot.
+fn add_row(old : Comb, columns : Int, row : List((Int, Int))) : (Int, Comb) =
+  let key = show(row)
+  match map_lookup(key, old.known) of
+    Some(base) => (base, old)
+    None =>
+      let room = old.high + columns + 1
+      let comb =
+        { old | check = pad_to(room, old.check), next = pad_to(room, old.next) }
+      let from =
+        match row of
+          (c, _) :: _ => max(0, comb.low - c)
+          [] => 0
+      let base = seat(comb, from, row)
+      let check = foldl(
+          \(a, e) -> array_set(a, base + fst(e), fst(e) + 1),
+          comb.check,
+          row,
+        )
+      let next =
+        foldl(\(a, e) -> array_set(a, base + fst(e), snd(e)), comb.next, row)
+      let packed =
+        Comb {
+          low = filled_to(check, comb.low),
+          high = max(comb.high, base + columns),
+          check = check,
+          next = next,
+          taken = map_insert(base, (), comb.taken),
+          known = map_insert(key, base, comb.known)
+        }
+      (base, packed)
+
+-- Pack rows widest first, returning displacements, checks and values.
+fn pack(
+  rows : List(List((Int, Int))),
+  columns : Int
+) : (String, String, String) =
+  let table = array_of_list(rows)
+  let order = sort(map(\(r) -> (0 - length(snd(r)), fst(r)), numbered(rows)))
+  let empty =
+    Comb {
+      check = array_empty(),
+      next = array_empty(),
+      taken = Tip,
+      known = Tip,
+      low = 0,
+      high = 0
+    }
+  let begin = (array_new(array_len(table), 0), empty)
+  let (bases, comb) =
+    fold_do(begin, order) fn(acc, o)
+      let (bs, c) = acc
+      let (base, d) = add_row(c, columns, array_get(table, snd(o)))
+      (array_set(bs, snd(o), base), d)
+  let cut = \(a) -> encode(map(\(i) -> array_get(a, i), range(0, comb.high)))
+  (encode(array_to_list(bases)), cut(comb.check), cut(comb.next))
+
+let digit_limit : Int = 262144
+
+fn encode(xs : List(Int)) : String =
+  string_of_buf(foldl(push_number, buf_empty(), xs))
+
+fn push_number(b : Buf, n : Int) : Buf =
+  let one = \(d) -> 48 + d % 64
+  buf_push(buf_push(buf_push(b, one(n / 4096)), one(n / 64)), one(n))
+
+-- Construction ----------------------------------------------------------------
+
+-- | Tables and their number of states.
+pub type Built = Built { tables: Tables, states: Int }
+
+fn unproductive(g : Lr) : List(Fault) =
+  let count = array_len(g.by_lhs)
+  let init = array_of_list(map(\(s) -> s < g.terms, range(0, count)))
+  let ends = fixpoint(g.plain.productions, init, all_true)
+  let stuck = filter(
+      \(p : Production) -> not(array_get(ends, p.lhs)),
+      g.plain.productions,
+    )
+  match stuck of
+    [] => []
+    p :: _ =>
+      let message =
+        "{array_get(g.plain.names, p.lhs)} never matches a finite input"
+      [Fault { at = p.at, message = message }]
+
+-- | Build the tables, or report every conflict with a shortest example.
+pub fn build(plain : Plain) : Result(Built, List(Fault)) =
+  let g = arrays(plain)
+  match unproductive(g) of
+    [] => assemble(g, number(automaton(g), g.starts))
+    faults => Err(faults)
+
+fn assemble(g : Lr, states : List(State)) : Result(Built, List(Fault)) =
+  let actions = map(\(s) -> action_row(g, s), states)
+  match concat_map(snd, actions) of
+    [] =>
+      let nonterminals = array_len(g.by_lhs) - g.terms
+      let (arow, acheck, anext) = pack(map(fst, actions), g.terms)
+      let (grow, gcheck, gnext) =
+        pack(map(\(s) -> goto_row(g, s), states), nonterminals)
+      let names = map(\(i) -> array_get(g.plain.names, i), range(0, g.terms))
+      let ps = g.plain.productions
+      if byte_len(anext) / 3 + byte_len(gnext) / 3 >= digit_limit then
+        Err([
+            Fault {
+              at = 0,
+              message = "the grammar is too large for its table format"
+            },
+          ])
+      else
+        let tables =
+          Tables {
+            terminals = array_of_list(names),
+            starts = g.starts,
+            arity = encode(map(\(p : Production) -> length(p.rhs), ps)),
+            target = encode(map(\(p : Production) -> p.lhs - g.terms, ps)),
+            action_row = arow,
+            action_check = acheck,
+            action_next = anext,
+            goto_row = grow,
+            goto_check = gcheck,
+            goto_next = gnext
+          }
+        Ok(Built { tables = tables, states = length(states) })
+    faults => Err(faults)

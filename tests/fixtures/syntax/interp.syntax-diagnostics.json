@@ -2,8 +2,8 @@
   "schema": "prism-syntax-diagnostics-v1",
   "compiler": "<version>",
   "source": {
-    "digest": "985da653818178a2b85a9be956094a5acc7ae10b7cc450d6abf24e4d8cdc08ff",
-    "text": "-- Interpolation and layout edges: nested holes, bare-indent bodies, blanks.\neffect Env\n  read(String) : String\n\nclass Render(a)\n  render : (a) -> String\n\ninstance renderInt : Render(Int)\n  fn render(v) = \"v={v}\"\n\nfn nested(name : String) : String =\n  \"outer {concat(\"inner {name} deep\", read(\"home\"))} tail\"\n\nfn multiline() : Int =\n  let a = let b = 1 in let c = 2 in b + c\n  a\n\n-- The raw form is the same token and the same kind of value; only its spelling\n-- differs. Its body has no holes and no escapes, so a brace is a brace and a\n-- backslash is a backslash, and the indentation every line shares belongs to\n-- this file rather than to the string.\nfn raw() : String = r\"\"\"\n  {not_a_hole} and \\n\n    one step further in\n  \"\"\"\n"
+    "digest": "8237d4fd82975cf418e82ac19df91fc3f968899d815d8e3f15839207c7f804ce",
+    "text": "-- Interpolation and layout edges: nested holes, bare-indent bodies, blanks.\neffect Env\n  read(String) : String\n\nclass Render(a)\n  render : (a) -> String\n\ninstance renderInt : Render(Int)\n  fn render(v) = \"v={v}\"\n\nfn nested(name : String) : String =\n  \"outer {concat(\"inner {name} deep\", read(\"home\"))} tail\"\n\nfn multiline() : Int =\n  let a = let b = 1 in let c = 2 in b + c\n  a\n\n-- A char literal in a hole is text to the scan that finds where the hole ends.\nfn quoted(c : Char) : String =\n  \"brace {c == '}'} {c == '{'} quote {c == '\"'} {c == '\\''} end\"\n\n-- The raw form is the same token and the same kind of value; only its spelling\n-- differs. Its body has no holes and no escapes, so a brace is a brace and a\n-- backslash is a backslash, and the indentation every line shares belongs to\n-- this file rather than to the string.\nfn raw() : String = r\"\"\"\n  {not_a_hole} and \\n\n    one step further in\n  \"\"\"\n"
   },
   "diagnostics": []
 }

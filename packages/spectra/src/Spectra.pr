@@ -35,7 +35,10 @@ import Example as Examples
 import Example (Example, Doc)
 import Backend as TypstBackend
 import Backend (TypstDocument)
-import Layout (Left, Center, Inline, Plain, Emphasis, Strong, Link, Colored, TextStyle, Pict, Text, Column, Fragment)
+import Layout (
+  Left, Center, Inline, Plain, Emphasis, Strong, Link, Colored, TextStyle, Pict,
+  Text, Column, Fragment
+)
 import Theme (Theme)
 import Data.List (map, reverse, foldl, append)
 import Data.Foldable (length)

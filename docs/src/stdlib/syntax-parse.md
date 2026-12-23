@@ -31,7 +31,7 @@ Parse an already-laid-out whole-program token stream.
 
 ### `parse_source`
 
-```prism,sig,h-f598decd93c33cf004dc4d7b082ebf7c4688510f9b79aeb0a8524bc3826770f3
+```prism,sig,h-db1e619fefb1d2c09116ea5ec838052d2d9f2fa0ab45c9e32d0bd4e12cff3585
 parse_source : (String) -> Result(List(Syntax.Ast.Item), Syntax.Parse.ParseFailure)
 ```
 
@@ -39,7 +39,7 @@ Lex, lay out, and parse one complete Prism source file.
 
 ### `parse_source_budgeted`
 
-```prism,sig,h-99073652e8e1c282d5254c48c9c47b4288370fa1b18d8c70c4d62e8308663614
+```prism,sig,h-c8676727322777e3c6eeaab31bc6cfc5aac3e90db17d299a2a5290d5edc334d6
 parse_source_budgeted : (Int, String) -> Result(List(Syntax.Ast.Item), Syntax.Parse.ParseFailure)
 ```
 
@@ -55,7 +55,7 @@ Parse one expression from a token cursor and require complete consumption.
 
 ### `parse_expr_source`
 
-```prism,sig,h-a9f63b0558c74998f85646f825621681972d820419049ee4d9ddda802568ca8d
+```prism,sig,h-5f5414ad9e028f4fa574ab7e5fefdd349c455975d5d4feb300ac3600140b1eba
 parse_expr_source : (String) -> Result(Syntax.Ast.Sp(Syntax.Ast.Expr), Syntax.Parse.ParseFailure)
 ```
 

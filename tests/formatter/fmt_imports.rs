@@ -53,3 +53,25 @@ fn g() = reverse([1])
 ";
     assert_eq!(fmt(src), want);
 }
+
+#[test]
+fn long_named_reexports_pack_names_and_preserve_aliases() {
+    let src = "pub import Elaborate.Derive as D (Spec, Derived, methods_of, visitors_of, imported_specs, derive_specs, derive_body)\n";
+    let want = "pub import Elaborate.Derive as D (
+  Spec, Derived, methods_of, visitors_of, imported_specs, derive_specs,
+  derive_body
+)
+";
+    assert_eq!(fmt(src), want);
+    assert_eq!(fmt("import Foo (bar, baz)\n"), "import Foo (bar, baz)\n");
+}
+
+#[test]
+fn reexports_keep_interior_comments_and_visibility() {
+    let src = "pub import Foo (
+  abc, -- keep this
+  def
+)
+";
+    assert_eq!(fmt(src), src);
+}

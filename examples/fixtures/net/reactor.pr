@@ -1,5 +1,12 @@
-import Net (accept_at, Listen, Sources, source_address, with_sources, Net, net_accept, net_close, net_connect, net_listen, net_local_addr, net_peer_addr, net_poll, net_recv, net_send, run_net, run_reactor, with_tcp_connection)
-import Concurrent (Async, await, await_ready, cancel, fork, on_cancel, try_await, yield, Was_Cancelled, Completed)
+import Net (
+  accept_at, Listen, Sources, source_address, with_sources, Net, net_accept,
+  net_close, net_connect, net_listen, net_local_addr, net_peer_addr, net_poll,
+  net_recv, net_send, run_net, run_reactor, with_tcp_connection
+)
+import Concurrent (
+  Async, await, await_ready, cancel, fork, on_cancel, try_await, yield,
+  Was_Cancelled, Completed
+)
 
 effect Slow
   release_slow() : Unit

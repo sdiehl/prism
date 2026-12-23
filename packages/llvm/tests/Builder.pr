@@ -1,0 +1,121 @@
+-- lint: allow(L0106)
+import LLVM (..)
+import Test (expect_text, expect)
+import Data.Result (is_err)
+
+fn example_abs() =
+  let x = param(0)
+  let zero = Integer(i32, 0)
+  let negative = icmp(ISlt, x, zero)
+  ret(if_value(negative, \() -> sub(zero, x), \() -> x))
+
+test fn fresh_names_and_phi_edges() =
+  match define("abs", i32, [i32], example_abs) of
+    Err(msg) => expect(false, msg)
+    Ok(f) =>
+      let expected = concat_all([
+          "define i32 @abs(i32 %arg0) \{\nentry:\n",
+          "  %v0 = icmp slt i32 %arg0, 0\n",
+          "  br i1 %v0, label %bb1.then, label %bb2.else\n",
+          "bb1.then:\n  %v4 = sub i32 0, %arg0\n  br label %bb3.join\n",
+          "bb2.else:\n  br label %bb3.join\n",
+          "bb3.join:\n  %v5 = phi i32 [ %v4, %bb1.then ], [ %arg0, %bb2.else ]\n",
+          "  ret i32 %v5\n\}\n",
+        ])
+      expect_text(expected, render_item(f))
+
+test fn escape_bytes_and_numeric_names() =
+  expect_text("ptr @\"42\"", render_value(Global("42")))
+  expect_text(
+      "[5 x i8] c\"\\22\\5C\\0A\\CE\\BB\"",
+      render_value(Bytes("\"\\\nλ")),
+    )
+  expect_text(
+      "double 0x8000000000000000",
+      render_value(RealBits(F64, 9223372036854775808u64)),
+    )
+
+fn extra_return() =
+  ret(Zero(i32))
+  ret(Zero(i32))
+
+fn late_instruction() =
+  ret(Zero(i32))
+  store(Zero(i32), NullPtr)
+
+fn late_phi() =
+  let x = add(Zero(i32), Zero(i32))
+  ret(build(Phi(i32, [(x, "entry")])))
+
+test fn invalid_blocks_are_rejected() =
+  expect(is_err(define("f", i32, [], \() -> ())), "missing return")
+  expect(is_err(define("f", i32, [], extra_return)), "double return")
+  expect(is_err(define("f", i32, [], late_instruction)), "late instruction")
+  expect(is_err(define("f", i32, [], late_phi)), "late phi")
+  expect(is_err(define("f", i32, [], \() -> jump("gone"))), "unknown label")
+
+test fn operand_mistakes_are_rejected() =
+  expect(is_err(define("f", i32, [], \() -> ret(param(0)))), "bad index")
+  expect(is_err(define("f", i32, [], \() -> ret(Zero(i64)))), "bad return")
+  expect(
+      is_err(define("f", i32, [], \() -> ret(add(Zero(i32), Zero(i64))))),
+      "width",
+    )
+  expect(
+      is_err(define("f", F64, [], \() -> ret(add(Zero(F64), Zero(F64))))),
+      "opcode",
+    )
+
+fn duplicate() =
+  let s = signature(i32, [])
+  declare("f", s, [])
+  declare("f", signature(i64, []), [])
+  ()
+
+fn bad_call() = ret(call(signature(i32, [i64]), Global("g"), [Zero(i32)]))
+
+test fn duplicate_symbols_and_bad_calls() =
+  expect(is_err(assemble("test", duplicate)), "duplicate symbol")
+  expect(is_err(define("f", i32, [], bad_call)), "bad call")
+
+let pair_lanes = 2
+
+let quad_lanes = 4
+
+fn mismatched_select() =
+  let flags = splat(pair_lanes, Zero(i1))
+  let values = splat(quad_lanes, Zero(i32))
+  ret(select(flags, values, values))
+
+fn mixed_vector() = ret(pack_vector([Zero(i32), Zero(F32)]))
+
+fn wrong_width() = ret(bitcast(Zero(i64), Vector(quad_lanes, F32)))
+
+fn bad_lane() = ret(lane(splat(pair_lanes, Zero(i32)), pair_lanes))
+
+test fn vector_mistakes_are_rejected() =
+  let v = Vector(quad_lanes, i32)
+  expect(is_err(define("f", v, [], mismatched_select)), "select mask length")
+  expect(
+      is_err(define("f", Vector(pair_lanes, i32), [], mixed_vector)),
+      "mixed vector",
+    )
+  expect(
+      is_err(define("f", Vector(quad_lanes, F32), [], wrong_width)),
+      "bitcast width",
+    )
+  expect(is_err(define("f", i32, [], bad_lane)), "bad lane")
+
+fn repeated() =
+  intrinsic(SaturateI64)
+  intrinsic(SaturateI64)
+  ()
+
+test fn intrinsic_declarations_are_shared() =
+  match assemble("intrinsics", repeated) of
+    Err(msg) => expect(false, msg)
+    Ok(m) =>
+      expect_text(
+          "source_filename = \"intrinsics\"\ndeclare i64 @llvm.fptosi.sat.i64.f64(double) nounwind\n",
+          render(m),
+        )

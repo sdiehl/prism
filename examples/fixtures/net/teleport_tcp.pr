@@ -32,7 +32,11 @@
 -- fast enough to never fragment on its own.
 
 import Data.Bytes (string_to_bytes)
-import Net (Bytes, Chunk, Closed, End, Invalid, Limit, Listener, Net, NetError, Stream, listener_address, receive, run_net, send_some, with_tcp_accept, with_tcp_connection, with_tcp_listener)
+import Net (
+  Bytes, Chunk, Closed, End, Invalid, Limit, Listener, Net, NetError, Stream,
+  listener_address, receive, run_net, send_some, with_tcp_accept,
+  with_tcp_connection, with_tcp_listener
+)
 import Teleport (MoveError, Placement, Undelivered, land, place, teleport)
 import Wire (bytes_at, bytes_of_list, bytes_window, wire_cat, wire_len)
 

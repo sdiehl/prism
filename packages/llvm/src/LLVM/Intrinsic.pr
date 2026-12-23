@@ -1,0 +1,56 @@
+-- | Intrinsic declarations and linker retention supported by LLVM 22.
+import LLVM.IR (
+  F64, i64, Ptr, ArrayTy, Aggregate, Global, Appending, PlacedData, Mutable,
+  Placement, signature, NoUnwind
+)
+import LLVM.Module (Assemble, Function, declare, add_item)
+import Data.Foldable (length)
+import Data.List (map)
+
+-- | Unary operations on IEEE doubles. RoundAway breaks ties away from zero.
+pub type UnaryFloat
+  = FloorF
+  | CeilF
+  | RoundAway
+  | TruncF
+  | SqrtF
+  | AbsF
+  | SaturateI64
+  deriving (Eq, Show)
+
+-- | LLVM symbol for a unary floating-point operation.
+pub fn intrinsic_name(op : UnaryFloat) : String =
+  match op of
+    FloorF => "llvm.floor.f64"
+    CeilF => "llvm.ceil.f64"
+    RoundAway => "llvm.round.f64"
+    TruncF => "llvm.trunc.f64"
+    SqrtF => "llvm.sqrt.f64"
+    AbsF => "llvm.fabs.f64"
+    SaturateI64 => "llvm.fptosi.sat.i64.f64"
+
+-- | Physical signature for direct module construction.
+pub fn intrinsic_signature(op : UnaryFloat) =
+  let result =
+    if op == SaturateI64 then
+      i64
+    else
+      F64
+  signature(result, [F64])
+
+-- | Obtain a callable unary intrinsic. Saturating conversion clamps overflow
+-- and maps NaN to zero. Plain FPToSI has different out-of-range semantics.
+pub fn intrinsic(op : UnaryFloat) : Function ! {Assemble} =
+  declare(intrinsic_name(op), intrinsic_signature(op), [NoUnwind])
+
+-- | Retain the named globals and functions through optimization and linking.
+-- Supply all names for a module together.
+pub fn retain_globals(names : List(String)) : Unit ! {Assemble} =
+  match names of
+    [] => ()
+    _ =>
+      let ptrs =
+        Aggregate(ArrayTy(length(names), Ptr), map(\(s) -> Global(s), names))
+      let place =
+        Placement { section = Some("llvm.metadata"), alignment = None }
+      add_item(PlacedData("llvm.used", Appending, Mutable, ptrs, place))

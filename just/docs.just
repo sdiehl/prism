@@ -82,6 +82,9 @@ docs-packages:
     ./target/release/prism docs packages/tc --out docs/src/packages/tc
     ./target/release/prism docs packages/tc --out packages/tc/docs
     ./target/release/prism docs packages/tc --test
+    ./target/release/prism docs packages/refract --out docs/src/packages/refract
+    ./target/release/prism docs packages/refract --out packages/refract/docs
+    ./target/release/prism docs packages/refract --test
 
 # Regenerate the compaction scoreboard; pass `--check` to verify it.
 [group('generated artifacts')]

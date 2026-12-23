@@ -1,0 +1,119 @@
+-- | The driver every generated lexer runs on: longest match over a packed
+-- automaton, with a stack of modes.
+
+-- lint: allow-file(L0103, L0105, L0108)
+import Data.List (reverse)
+import Data.String (str_slice)
+import Refract.Runtime (ParseError, Rejected, Unexpected)
+
+-- | A packed automaton. Each string is a sequence of two-digit base-64
+-- numbers. `classes` maps a byte to its column, `next` holds `width` columns
+-- per state, and `accept` names the rule a state completes. Zero is no state
+-- and no rule.
+pub type Automaton = Automaton {
+  width: Int,
+  classes: String,
+  next: String,
+  accept: String
+} deriving (Eq, Show)
+
+-- | What a rule makes of the text it matched.
+pub type Lexed(t, e) = Skipped | Produced(t) | Refused(e) deriving (Eq, Show)
+
+-- | A generated lexer. `moves` holds one number per rule: zero stays in the
+-- current mode, one returns to the mode before it, and `n + 2` enters the mode
+-- that starts in state `n`.
+pub type Lexer(t, e) = Lexer {
+  automaton: Automaton,
+  moves: String,
+  act: (Int, String, Int, Int) -> Lexed(t, e)
+}
+
+type Match = Match(Int, Int)
+
+fn pair(s : String, i : Int) : Int =
+  let at = i + i
+  let high = byte_at(s, at)
+  if high == 48 then
+    byte_at(s, at + 1) - 48
+  else
+    (high - 48) * 64 + byte_at(s, at + 1) - 48
+
+-- The last accepting state passed on the way decides the match.
+fn munch(
+  a : Automaton,
+  text : String,
+  i : Int,
+  state : Int,
+  rule : Int,
+  end : Int
+) : Match =
+  if i >= byte_len(text) then
+    Match(rule, end)
+  else
+    let column = pair(a.classes, byte_at(text, i))
+    let next = pair(a.next, state * a.width + column)
+    if next == 0 then
+      Match(rule, end)
+    else
+      let done = pair(a.accept, next)
+      if done == 0 then
+        munch(a, text, i + 1, next, rule, end)
+      else
+        munch(a, text, i + 1, next, done, i + 1)
+
+fn moved(move : Int, mode : Int, below : List(Int)) : (Int, List(Int)) =
+  if move == 0 then
+    (mode, below)
+  elif move > 1 then
+    (move - 2, mode :: below)
+  else
+    match below of
+      [] => (mode, [])
+      m :: rest => (m, rest)
+
+fn char_end(text : String, i : Int) : Int =
+  if i < byte_len(text) && byte_at(text, i) / 64 == 2 then
+    char_end(text, i + 1)
+  else
+    i
+
+fn go(
+  m : Lexer(t, e),
+  text : String,
+  i : Int,
+  mode : Int,
+  below : List(Int),
+  out : List((Int, t, Int))
+) : Result(List((Int, t, Int)), ParseError(e)) =
+  if i >= byte_len(text) then
+    Ok(reverse(out))
+  else
+    let Match(rule, end) = munch(m.automaton, text, i, mode, 0, i)
+    if rule == 0 then
+      let stop = char_end(text, i + 1)
+      Err(Unexpected(i, stop, show(str_slice(text, i, stop)), []))
+    else
+      let (next, under) = moved(pair(m.moves, rule), mode, below)
+      match (m.act)(rule, text, i, end) of
+        Skipped => go(m, text, end, next, under, out)
+        Produced(t) => go(m, text, end, next, under, (i, t, end) :: out)
+        Refused(e) => Err(Rejected(i, end, e))
+
+-- | Split text into tokens with their source ranges, from the mode that starts
+-- in state `mode`.
+pub fn run_lexer(
+  m : Lexer(t, e),
+  mode : Int,
+  text : String
+) : Result(List((Int, t, Int)), ParseError(e)) =
+  go(m, text, 0, mode, [], [])
+
+-- | The text a rule matched.
+pub fn lexeme(text : String, lo : Int, hi : Int) : String = str_slice(text, lo, hi)
+
+-- | The outcome of an action that can refuse.
+pub fn tried(r : Result(t, e)) : Lexed(t, e) =
+  match r of
+    Ok(t) => Produced(t)
+    Err(e) => Refused(e)

@@ -19,7 +19,9 @@
 -- In the complexity bounds below, `n` is the number of elements in a set. A
 -- bound stated in comparisons excludes the cost of the `Ord` comparison itself.
 
-import Data.Map (map_empty, map_insert, map_member, map_delete, map_size, map_keys)
+import Data.Map (
+  map_empty, map_insert, map_member, map_delete, map_size, map_keys
+)
 import Data.List (foldl, filter)
 
 -- | The empty set. Time complexity: O(1).

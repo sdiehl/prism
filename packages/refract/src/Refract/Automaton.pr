@@ -1,0 +1,426 @@
+-- | From lexer rules to one minimal automaton. Every mode is a start state of
+-- it. The construction goes straight from positions in the patterns to a
+-- deterministic automaton, so there are no empty transitions to follow.
+
+-- lint: allow-file(L0106, L0108)
+import Data.Foldable (elem, find, length)
+import Data.List (
+  append, concat_map, filter, foldl, map, partition, range, reverse
+)
+import Data.Map (..)
+import Data.Maybe (..)
+import Refract.Expand (Term, fold_do, is_hole, numbered)
+import Refract.Lex (unquoted)
+import Refract.Regex (..)
+import Refract.Scanner (Automaton)
+import Refract.Syntax (..)
+
+-- | What a rule produces. `Made` is an expression for the token, and the
+-- actions take the matched text if they use it.
+pub type Product
+  = Nothing
+  | Made(String)
+  | Computed(Code, Bool)
+  | Checked(Code, Bool)
+  deriving (Eq, Show)
+
+-- | A lexer ready to print. Rules count from one, best first. `modes` are the
+-- names and start states in source order.
+pub type Lexical = Lexical {
+  automaton: Automaton,
+  modes: List((String, Int)),
+  moves: String,
+  rules: List((String, Product))
+} deriving (Eq, Show)
+
+error Halt(Fault)
+
+fn halt(at : Int, message : String) : a ! {Halt} =
+  throw Halt(Fault { at = at, message = message })
+
+-- Positions -------------------------------------------------------------------
+
+-- A position is one `Bytes` of one shape, or the end of a rule.
+type Places = Places {
+  count: Int,
+  leaves: List(List((Int, Int))),
+  follow: Map(Int, List(Int)),
+  ends: Map(Int, Int)
+}
+
+type Part = Part { empty: Bool, first: List(Int), last: List(Int) }
+
+fn union(xs : List(Int), ys : List(Int)) : List(Int) =
+  match (xs, ys) of
+    ([], _) => ys
+    (_, []) => xs
+    (x :: xt, y :: yt) =>
+      if x < y then
+        x :: union(xt, ys)
+      elif y < x then
+        y :: union(xs, yt)
+      else
+        x :: union(xt, yt)
+
+fn link(from : List(Int), to : List(Int), p : Places) : Places =
+  let add =
+    \(m, i) -> map_insert(i, union(to, unwrap_or([], map_lookup(i, m))), m)
+  { p | follow = foldl(add, p.follow, from) }
+
+fn leaf(ranges : List((Int, Int)), p : Places) : (Part, Places) =
+  let i = p.count
+  (
+      Part { empty = false, first = [i], last = [i] },
+      { p | count = i + 1, leaves = ranges :: p.leaves },
+    )
+
+fn place(r : Regex, p : Places) : (Part, Places) =
+  match r of
+    Empty => (Part { empty = true, first = [], last = [] }, p)
+    Bytes(ranges) => leaf(ranges, p)
+    Repeat(x) =>
+      let (a, q) = place(x, p)
+      (a, link(a.last, a.first, q))
+    Either(x, y) =>
+      let (a, q) = place(x, p)
+      let (b, s) = place(y, q)
+      (
+          Part {
+            empty = a.empty || b.empty,
+            first = union(a.first, b.first),
+            last = union(a.last, b.last)
+          },
+          s,
+        )
+    Seq(x, y) =>
+      let (a, q) = place(x, p)
+      let (b, s) = place(y, q)
+      let first =
+        if a.empty then
+          union(a.first, b.first)
+        else
+          a.first
+      let last =
+        if b.empty then
+          union(a.last, b.last)
+        else
+          b.last
+      (
+          Part { empty = a.empty && b.empty, first = first, last = last },
+          link(a.last, b.first, s),
+        )
+
+fn regex_of(s : Scan) : Regex ! {Halt} =
+  match s.shape of
+    Exactly(text) => exactly(unquoted(text))
+    Matching(text) =>
+      match regex(text) of
+        Ok(r) => r
+        Err(m) => halt(s.at, m)
+
+-- Place a rule and return the positions it starts at.
+fn place_rule(i : Int, s : Scan, p : Places) : (List(Int), Places) ! {Halt} =
+  let (a, q) = place(regex_of(s), p)
+  if a.empty then
+    halt(s.at, "this pattern matches the empty string")
+  else
+    let (end, r) = leaf([], q)
+    let done = link(a.last, end.first, r)
+    (a.first, { done | ends = map_insert(q.count, i, done.ends) })
+
+-- Subset construction ---------------------------------------------------------
+
+alias Row = List((Int, Int))
+
+type Machine = Machine {
+  -- The columns each position reads, and what comes after it.
+  columns: Array(List(Int)),
+  follow: Array(List(Int)),
+  ends: Map(Int, Int)
+}
+
+type Search = Search {
+  known: Map(String, Int),
+  queue: List(List(Int)),
+  -- Accepted rule and transitions of each finished state, newest first.
+  done: List((Int, Row))
+}
+
+-- The bytes where some range begins or has just ended.
+fn cuts(leaves : List(List((Int, Int)))) : List(Int) =
+  let ends = \(m, r) -> map_insert(fst(r), (), map_insert(snd(r) + 1, (), m))
+  let all =
+    foldl(\(m, rs) -> foldl(ends, m, rs), map_insert(0, (), Tip), leaves)
+  filter(\(b) -> b < 256, map_keys(all))
+
+fn columns_of(marks : List((Int, Int)), ranges : List((Int, Int))) : List(Int) =
+  concat_map(
+      \((c, b)) -> if is_some(find(\((lo, hi)) -> lo <= b && b <= hi, ranges)) then [c] else [],
+      marks,
+    )
+
+fn state_of(places : List(Int), s : Search) : (Int, Search) =
+  let key = show(places)
+  match map_lookup(key, s.known) of
+    Some(i) => (i, s)
+    None =>
+      let i = map_size(s.known) + 1
+      (
+          i,
+          { s | known = map_insert(key, i, s.known), queue = places :: s.queue },
+        )
+
+fn accepted(m : Machine, places : List(Int)) : Int =
+  let rules =
+    concat_map(\(p) -> map_or([], \(r) -> [r], map_lookup(p, m.ends)), places)
+  match sort(rules) of
+    [] => 0
+    r :: _ => r
+
+fn visit(m : Machine, places : List(Int), s : Search) : Search =
+  let reach = \(acc, p) -> foldl(\(t, c) -> map_insert(c, union(array_get(m.follow, p), unwrap_or([], map_lookup(c, t))), t), acc, array_get(m.columns, p))
+  let targets = map_to_list(foldl(reach, Tip, places))
+  let step =
+    \((row, t), (c, next)) -> let (i, u) = state_of(next, t) in ((c, i) :: row, u)
+  let (row, found) = foldl(step, ([], s), targets)
+  { found | done = (accepted(m, places), reverse(row)) :: found.done }
+
+-- States are visited in the order they are numbered.
+-- lint: allow(L0105)
+fn explore(m : Machine, s : Search) : Search =
+  match reverse(s.queue) of
+    [] => s
+    batch =>
+      explore(m, foldl(\(t, ps) -> visit(m, ps, t), { s | queue = [] }, batch))
+
+-- Minimisation ----------------------------------------------------------------
+
+-- Number the keys by first appearance, from one.
+fn grouped(keys : List(String)) : (List(Int), Int) =
+  let step = \((ids, seen), k) -> match map_lookup(k, seen) of { Some(i) => (i :: ids, seen), None => (map_size(seen) + 1 :: ids, map_insert(k, map_size(seen) + 1, seen)) }
+  let (ids, seen) = foldl(step, ([], Tip), keys)
+  (reverse(ids), map_size(seen))
+
+fn renamed(names : Array(Int), row : Row) : Row =
+  map(\((c, t)) -> (c, array_get(names, t)), row)
+
+-- Split groups until the states in each one agree on where every byte leads.
+fn refine(states : List((Int, Row)), ids : List(Int), count : Int) : List(Int) =
+  let names = array_of_list(0 :: ids)
+  let key = \((i, s)) -> show((i, renamed(names, snd(s))))
+  let (next, more) = grouped(map(key, zip_ids(ids, states)))
+  if more == count then
+    ids
+  else
+    refine(states, next, more)
+
+fn zip_ids(ids : List(Int), xs : List(a)) : List((Int, a)) =
+  match (ids, xs) of
+    (i :: it, x :: xt) => (i, x) :: zip_ids(it, xt)
+    _ => []
+
+-- One state for each group, in group order.
+fn minimal(states : List((Int, Row))) : (Array(Int), List((Int, Row))) =
+  let (ids, count) = grouped(map(\(s) -> show(fst(s)), states))
+  let final = refine(states, ids, count)
+  let names = array_of_list(0 :: final)
+  let kept =
+    foldl(\(m, (i, s)) -> map_insert(i, s, m), Tip, zip_ids(final, states))
+  (names, map(\((r, row)) -> (r, renamed(names, row)), map_values(kept)))
+
+-- Packing ---------------------------------------------------------------------
+
+let digit_limit : Int = 4096
+
+fn encode(xs : List(Int)) : String =
+  let push = \(b, n) -> buf_push(buf_push(b, 48 + n / 64), 48 + n % 64)
+  string_of_buf(foldl(push, buf_empty(), xs))
+
+-- Columns that agree in every state become one.
+fn pack(marks : List(Int), states : List((Int, Row))) : Automaton =
+  let count = length(marks)
+  let add = \(i, m, (c, t)) -> map_insert(c, (i, t) :: unwrap_or([], map_lookup(c, m)), m)
+  let down = foldl(
+      \(m, (i, s)) -> foldl(\(n, e) -> add(i, n, e), m, snd(s)),
+      Tip,
+      numbered(states),
+    )
+  let (ids, width) = grouped(
+      map(\(c) -> show(unwrap_or([], map_lookup(c, down))), range(0, count)),
+    )
+  let class_of = array_of_list(map(\(i) -> i - 1, ids))
+  let line = \((_, row)) -> array_to_list(foldl(\(a, (c, t)) -> array_set(a, array_get(class_of, c), t), array_new(width, 0), row))
+  let spread =
+    \(b) -> array_get(class_of, length(filter(\(m) -> m <= b, marks)) - 1)
+  Automaton {
+    width = width,
+    classes = encode(map(spread, range(0, 256))),
+    next = encode(append(map(\(_) -> 0, range(0, width)), concat_map(line, states))),
+    accept = encode(0 :: map(fst, states))
+  }
+
+-- Rules -----------------------------------------------------------------------
+
+fn modes_of(items : List(Item)) : List(Mode) =
+  concat_map(\(i) -> match i of { Lexer(m) => [m], _ => [] }, items)
+
+fn mode_named(ms : List(Mode), at : Int, name : String) : Mode ! {Halt} =
+  match find(\(m : Mode) -> m.name == name, ms) of
+    Some(m) => m
+    None => halt(at, "no lexer is named {name}")
+
+-- A mode's name and those it extends, nearest first.
+fn lineage(
+  ms : List(Mode),
+  m : Mode,
+  seen : List(String)
+) : List(String) ! {Halt} =
+  if elem(m.name, seen) then
+    halt(m.at, "this lexer extends itself")
+  else
+    let more =
+      match m.parent of
+        None => []
+        Some(p) => lineage(ms, mode_named(ms, m.at, p), m.name :: seen)
+    m.name :: more
+
+fn unique_names(ms : List(Mode), seen : List(String)) : Unit ! {Halt} =
+  match ms of
+    [] => ()
+    m :: rest =>
+      if elem(m.name, seen) then
+        halt(m.at, "two lexers have the same name")
+      else
+        unique_names(rest, m.name :: seen)
+
+fn is_exact(s : Scan) : Bool =
+  match s.shape of
+    Exactly(_) => true
+    Matching(_) => false
+
+fn in_rank(m : Mode) : List((String, Scan)) =
+  let (literal, other) = partition(is_exact, m.scans)
+  map(\(s) -> (m.name, s), append(literal, other))
+
+-- Rules of a deeper mode come first, then literals, then the order written.
+fn ranked(ms : List(Mode)) : List((String, Scan)) ! {Halt} =
+  let depth = \(m : Mode) -> 0 - length(lineage(ms, m, []))
+  let order = sort(map(\((i, m)) -> (depth(m), i), numbered(ms)))
+  let table = array_of_list(ms)
+  concat_map(\((_, i)) -> in_rank(array_get(table, i)), order)
+
+fn text_of(s : Scan) : String =
+  match s.shape of
+    Exactly(t) => t
+    Matching(t) => "r\"{t}\""
+
+fn product(terms : List(Term), s : Scan) : Product ! {Halt} =
+  match s.action of
+    Do(code) => Computed(code, is_hole(code))
+    Try(code) => Checked(code, is_hole(code))
+    Default if s.skipped => Nothing
+    Default =>
+      let name = text_of(s)
+      match find(\(t : Term) -> t.name == name, terms) of
+        Some(t) if t.holes == 0 && not(t.accepts == "_") => Made(t.accepts)
+        Some(_) =>
+          halt(
+              s.at,
+              "the token of {name} carries values, so it needs an action",
+            )
+        None =>
+          halt(s.at, "{name} is not a terminal, so it needs an action or skip")
+
+fn shadowed(
+  rules : List((String, Scan)),
+  states : List((Int, Row))
+) : List(Fault) =
+  let live = map_from_list(map(\(s) -> (fst(s), ()), states))
+  concat_map(
+      \((i, (_, s))) -> if map_member(i + 1, live) then [] else [Fault { at = s.at, message = "{text_of(s)} never matches, because rules before it match the same text" }],
+      numbered(rules),
+    )
+
+fn move_of(
+  ms : List(Mode),
+  modes : List((String, Int)),
+  s : Scan
+) : Int ! {Halt} =
+  match s.move of
+    Stay => 0
+    Leave => 1
+    Enter(name) => 2 + start_of(modes, mode_named(ms, s.at, name).name)
+
+fn assemble(
+  ms : List(Mode),
+  terms : List(Term)
+) : Result(Lexical, List(Fault)) ! {Halt} =
+  unique_names(ms, [])
+  let rules = ranked(ms)
+  let products = map(\((_, s)) -> (text_of(s), product(terms, s)), rules)
+  let none = Places { count = 0, leaves = [], follow = Tip, ends = Tip }
+  let (firsts, places) =
+    fold_do((Tip, none), numbered(rules)) fn(acc, e)
+      let (m, p) = acc
+      let (i, (name, s)) = e
+      let (first, q) = place_rule(i + 1, s, p)
+      (map_insert(name, union(unwrap_or([], map_lookup(name, m)), first), m), q)
+  let marks = cuts(places.leaves)
+  let machine = Machine {
+    columns = array_of_list(
+        map(\(l) -> columns_of(numbered(marks), l), reverse(places.leaves)),
+      ),
+    follow = array_of_list(
+        map(
+            \(i) -> unwrap_or([], map_lookup(i, places.follow)),
+            range(0, places.count),
+          ),
+      ),
+    ends = places.ends
+  }
+  let begin = \(m : Mode) -> foldl(\(acc, n) -> union(acc, unwrap_or([], map_lookup(n, firsts))), [], lineage(ms, m, []))
+  let empty = Search { known = Tip, queue = [], done = [] }
+  let (starts, search) =
+    fold_do(([], empty), ms) fn(acc, m)
+      let (i, s) = state_of(begin(m), snd(acc))
+      (i :: fst(acc), s)
+  let states = reverse(explore(machine, search).done)
+  let (names, small) = minimal(states)
+  let modes = zip_names(ms, map(\(i) -> array_get(names, i), reverse(starts)))
+  let moves = map(\(r) -> move_of(ms, modes, snd(r)), rules)
+  if (length(small) + 2 >= digit_limit || length(rules) >= digit_limit) then
+    halt(0, "the lexer is too large for its table format")
+  else
+    match shadowed(rules, states) of
+      [] =>
+        Ok(
+            Lexical {
+              automaton = pack(marks, small),
+              modes = modes,
+              moves = encode(0 :: moves),
+              rules = products
+            },
+          )
+      faults => Err(faults)
+
+fn zip_names(ms : List(Mode), is : List(Int)) : List((String, Int)) =
+  map(\((i, n)) -> (n, i), zip_ids(is, map(\(m : Mode) -> m.name, ms)))
+
+fn start_of(modes : List((String, Int)), name : String) : Int =
+  map_or(0, snd, find(\(m) -> fst(m) == name, modes))
+
+-- | Build the lexer of a grammar, if it has one. The first mode is the one a
+-- text starts in.
+pub fn lexical(
+  items : List(Item),
+  terms : List(Term)
+) : Result(Option(Lexical), List(Fault)) =
+  match modes_of(items) of
+    [] => Ok(None)
+    ms =>
+      try
+        match assemble(ms, terms) of
+          Ok(l) => Ok(Some(l))
+          Err(fs) => Err(fs)
+      catch
+        Halt(f) => Err([f])

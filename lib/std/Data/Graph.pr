@@ -10,8 +10,13 @@
 -- with each component's members in ascending order, matching the compiler's own
 -- SCC. Opt-in: not in Base.
 
-import Data.Map (map_empty, map_lookup, map_insert, map_keys, map_member)
-import Data.Set (set_empty, set_insert, set_member, set_delete, set_to_list, set_union, set_from_list)
+import Data.Map (
+  map_empty, map_lookup, map_insert, map_keys, map_member, map_map_values
+)
+import Data.Set (
+  set_empty, set_insert, set_member, set_delete, set_to_list, set_union,
+  set_from_list
+)
 import Data.List (append, reverse, foldl)
 
 -- | The empty graph.
@@ -59,13 +64,23 @@ fn insert_sorted_uniq(x : k, xs : List(k)) : List(k) given Ord(k) =
       else
         Cons(y, insert_sorted_uniq(x, rest))
 
--- | Build a graph from a list of directed `(from, to)` edges.
+-- Accumulate each adjacency list as an ordered set. Repeated sorted
+-- insertion into a list copies the prefix for every edge of a large fanout.
+fn collect_edge(
+  acc : Map(k, Map(k, Unit)),
+  edge : (k, k)
+) : Map(k, Map(k, Unit)) given Ord(k) =
+  let (u, v) = edge
+  let neighbors =
+    match map_lookup(u, acc) of
+      None => set_empty
+      Some(xs) => xs
+  map_insert(u, set_insert(v, neighbors), acc)
+
+-- | Build a graph from directed edges in O(E log(E + 1)) time.
+-- Successors are sorted and duplicate edges appear once.
 pub fn graph_from_edges(es : List((k, k))) : Map(k, List(k)) given Ord(k) =
-  foldl(
-      \(acc, e) -> match e of { (u, v) => graph_add_edge(acc, u, v) },
-      graph_empty,
-      es,
-    )
+  map_map_values(set_to_list, foldl(collect_edge, map_empty, es))
 
 -- | Every node, in ascending order: the sources plus everything pointed at, so a
 -- sink that only ever appears as a successor still shows up.

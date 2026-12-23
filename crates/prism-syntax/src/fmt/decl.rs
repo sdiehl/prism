@@ -24,19 +24,45 @@ use crate::names;
 use crate::ast::SHOW_EMPTY_EFFECT_ROW;
 
 pub(super) fn fmt_import(i: &ImportDecl) -> String {
-    let key = if i.reexport {
-        format!("{} {}", kw::PUB, kw::IMPORT)
-    } else {
-        kw::IMPORT.to_string()
-    };
-    let mut s = format!("{key} {}", i.path.join("."));
+    // The item printer restores visibility even for comment-preserving imports.
+    let prefix = if i.reexport { kw::PUB.len() + 1 } else { 0 };
+    let mut s = format!("{} {}", kw::IMPORT, i.path.join("."));
     if let Some(a) = &i.alias {
         write!(s, " {} {a}", kw::AS).unwrap();
     }
     if i.glob {
         s.push_str(" (..)");
     } else if let Some(names) = &i.names {
-        write!(s, " ({})", names.join(", ")).unwrap();
+        s.push_str(" (");
+        let flat = names.join(", ");
+        if prefix + text_width(&s) + text_width(&flat) < LINE_WIDTH {
+            s.push_str(&flat);
+        } else {
+            s.push('\n');
+            let mut col = 0;
+            for (idx, name) in names.iter().enumerate() {
+                let comma = idx + 1 < names.len();
+                let width = text_width(name) + usize::from(comma);
+                if col > 0 && col + 1 + width > LINE_WIDTH {
+                    s.push('\n');
+                    col = 0;
+                }
+                if col == 0 {
+                    s.push_str(INDENT);
+                    col = INDENT.len();
+                } else {
+                    s.push(' ');
+                    col += 1;
+                }
+                s.push_str(name);
+                if comma {
+                    s.push(',');
+                }
+                col += width;
+            }
+            s.push('\n');
+        }
+        s.push(')');
     }
     s
 }

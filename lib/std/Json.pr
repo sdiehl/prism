@@ -48,7 +48,10 @@ import Data.Maybe (..)
 import Data.Result (..)
 import Data.String (..)
 import Data.Char (is_digit)
-import Data.Bytes (Bytes, bytes_concat, bytes_index, bytes_length, bytes_slice, bytes_to_string, string_to_bytes)
+import Data.Bytes (
+  Bytes, bytes_concat, bytes_index, bytes_length, bytes_slice, bytes_to_string,
+  string_to_bytes
+)
 
 -- | A dynamic JSON value. Numbers split into `JInt` and `JFloat` so the
 -- exact-or-error decode is a structural distinction rather than a hidden flag: an

@@ -1,0 +1,57 @@
+-- Run the generated calculator parser.
+import Refract.Example.Calc (parse_expr, parse_exprs, tokenize)
+import Refract.Runtime (Rejected, Unexpected, show_parse_error)
+import Test (expect_equal, expect_text)
+import Refract.Example.Token (Token)
+
+fn scan(s : String) : List((Int, Token, Int)) =
+  match tokenize(s) of
+    Ok(tokens) => tokens
+    Err(_) => []
+
+fn calc(s : String) : String =
+  match parse_expr(scan(s)) of
+    Ok(n) => show(n)
+    Err(e) => show_parse_error(\(m : String) -> m, e)
+
+test fn precedence_and_associativity() =
+  expect_text("7", calc("1 + 2 * 3"))
+  expect_text("9", calc("(1 + 2) * 3"))
+  expect_text("-4", calc("1 - 2 - 3"))
+  expect_text("512", calc("2 ^ 3 ^ 2"))
+  expect_text("-4", calc("-2 ^ 2"))
+  expect_text("6", calc("-2 * -3"))
+
+test fn every_public_rule_is_an_entry_point() =
+  expect_equal(Ok([1, 5, 9]), parse_exprs(scan("1, 2 + 3, 9,")))
+
+test fn errors_name_what_could_follow() =
+  expect_text(
+      "unexpected \"*\", expected one of \"num\", \"-\", \"(\"",
+      calc("1 + * 2"),
+    )
+  expect_equal(
+      Err(Unexpected(5, 5, "end of input", [
+          "\"+\"",
+          "\"-\"",
+          "\"*\"",
+          "\"/\"",
+          "\"^\"",
+          "\")\"",
+        ])),
+      parse_expr(scan("(1+ 2")),
+    )
+
+test fn an_action_can_refuse() =
+  expect_equal(
+      Err(Rejected(4, 9, "division by zero")),
+      parse_expr(scan("1 + 6 / 0")),
+    )
+
+fn nested(n : Int, s : String) : String =
+  if n == 0 then
+    s
+  else
+    nested(n - 1, "({s})")
+
+test fn nesting() = expect_text("1", calc(nested(300, "1")))

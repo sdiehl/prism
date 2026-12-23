@@ -12,7 +12,12 @@
 -- trie depth, at most 64 for `I64`. Thus O(W) operations are O(1) with respect
 -- to the collection size.
 
-import Data.IntMap (IntMap, intmap_empty, intmap_singleton, intmap_insert, intmap_member, intmap_delete, intmap_size, intmap_is_empty, intmap_union, intmap_intersection, intmap_difference, intmap_filter, intmap_fold, intmap_keys)
+import Data.IntMap (
+  IntMap, intmap_empty, intmap_singleton, intmap_insert, intmap_member,
+  intmap_delete, intmap_size, intmap_is_empty, intmap_union,
+  intmap_intersection, intmap_difference, intmap_filter, intmap_fold,
+  intmap_keys
+)
 import Data.List (foldl, map)
 
 -- | A set of fixed-width integers. Its trie and unit payload are private.

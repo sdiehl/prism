@@ -122,3 +122,58 @@ fn lint_findings_are_fmt_invariant() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn only_recommend_derivations_that_check() {
+    let report = lint_json(Path::new("tests/fixtures/lint/derive.pr"));
+    let findings = projected_findings(&report);
+    assert_eq!(findings.len(), 2, "{report}");
+    assert!(findings
+        .iter()
+        .any(|(_, msg)| msg.contains("Simple` does not derive Eq, Show")));
+    assert!(findings
+        .iter()
+        .any(|(_, msg)| msg.contains("Partial` does not derive Show")));
+}
+
+#[test]
+fn package_lint_levels_follow_each_file_and_respect_local_allows() {
+    let dir = temp_dir("levels");
+    let nested = dir.join("nested");
+    let src = nested.join("src");
+    fs::create_dir_all(&src).unwrap();
+    fs::copy(FIXTURE, dir.join("scan.pr")).unwrap();
+    fs::copy(FIXTURE, src.join("scan.pr")).unwrap();
+    fs::copy("tests/fixtures/lint/allowed.pr", src.join("allowed.pr")).unwrap();
+    fs::write(dir.join("prism.toml"), "[lints.prism]\nL0109 = 'allow'\n").unwrap();
+    let manifest = nested.join("prism.toml");
+    fs::write(
+        &manifest,
+        "[lints.prism]\nL0109 = 'warn'\nL0202 = 'allow'\nL0203 = 'deny'\n",
+    )
+    .unwrap();
+    let run = || prism().args(["lint", "--json"]).arg(&dir).output().unwrap();
+    let out = run();
+    assert!(out.status.success(), "{out:?}");
+    let report: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(report["suppressed"], 3);
+    assert_eq!(report["findings"].as_array().unwrap().len(), 1);
+    assert_eq!(report["findings"][0]["level"], "warn");
+    assert_eq!(report["findings"][0]["code"], "L0109");
+    fs::write(
+        &manifest,
+        "[lints.prism]\nL0109 = 'deny'\nL0202 = 'allow'\n",
+    )
+    .unwrap();
+    assert!(!run().status.success());
+    for (setting, bad) in [("L9999 = 'allow'", "L9999"), ("L0109 = 'quiet'", "quiet")] {
+        fs::write(&manifest, format!("[lints.prism]\n{setting}\n")).unwrap();
+        let out = run();
+        assert!(!out.status.success());
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains(bad),
+            "{out:?}"
+        );
+    }
+    fs::remove_dir_all(dir).unwrap();
+}

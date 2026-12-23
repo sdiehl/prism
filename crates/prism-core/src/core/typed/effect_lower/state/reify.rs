@@ -2625,6 +2625,9 @@ pub(super) fn reify_handles(
         reifier: sites.reifier,
     }
     .comp(&body, &());
+    if sites.reifier.why.is_some() {
+        return None;
+    }
     // A caller of a driver performs the island's effects even when it
     // mints no driver of its own. A closed row has no tail to extend, so
     // its signature must take the same ambient row as the driver here.
@@ -2660,8 +2663,63 @@ struct Runners<'a, 'b> {
     reifier: &'a mut Reifier<'b>,
 }
 
+impl Runners<'_, '_> {
+    fn needs_driver(&self, comp: &TypedComp) -> bool {
+        matches!(comp.kind(), TypedCompKind::Call { callee, .. }
+            if self.reifier.members.contains(callee)
+                && !abi::answers_with_effect_cell(comp.sig().result()))
+    }
+}
+
 impl Rewrite for Runners<'_, '_> {
     type Ctx = ();
+
+    // A direct method or function stored as a callback is an eta expansion.
+    // Its call now drives a cell at the island's ambient row. As in settle,
+    // give the implementation that row but keep the verified callback type
+    // at the boundary. The island may also serve unrelated IO callers.
+    async fn value_step(
+        &mut self,
+        stk: &mut Stk,
+        value: &TypedValue,
+        cx: &Self::Ctx,
+    ) -> TypedValue {
+        let mut rebuilt = self.descend_value_step(stk, value, cx).await;
+        let TypedValueKind::Thunk(original) = value.kind() else {
+            return rebuilt;
+        };
+        let TypedCompKind::Lam(_, call) = original.kind() else {
+            return rebuilt;
+        };
+        if !self.needs_driver(call) {
+            return rebuilt;
+        }
+        let TypedValueKind::Thunk(lambda) = &mut rebuilt.kind else {
+            return rebuilt;
+        };
+        let CoreType::Function(fun) = lambda.sig().result() else {
+            return rebuilt;
+        };
+        let Some(row) = self.reifier.settled_row(fun.body().effects()) else {
+            return rebuilt;
+        };
+        if row == *fun.body().effects() {
+            return rebuilt;
+        }
+        let wide = CoreFnSig::new(
+            fun.quantifiers().to_vec(),
+            fun.params().to_vec(),
+            CompSig::new(fun.body().result().clone(), row),
+        );
+        lambda.sig = CompSig::new(
+            CoreType::Function(Box::new(wide)),
+            lambda.sig().effects().clone(),
+        );
+        rebuilt.ty = CoreType::Thunk(Box::new(lambda.sig().clone()));
+        self.reifier
+            .bridge(rebuilt, value.ty().clone())
+            .unwrap_or_else(|| value.clone())
+    }
 
     async fn comp_step(&mut self, stk: &mut Stk, comp: &TypedComp, cx: &Self::Ctx) -> TypedComp {
         let TypedCompKind::Call {
@@ -2672,9 +2730,7 @@ impl Rewrite for Runners<'_, '_> {
         else {
             return self.descend_comp_step(stk, comp, cx).await;
         };
-        if !self.reifier.members.contains(callee)
-            || abi::answers_with_effect_cell(comp.sig().result())
-        {
+        if !self.needs_driver(comp) {
             return self.descend_comp_step(stk, comp, cx).await;
         }
         // A call inside a polymorphic thunk can supply its own open row.
@@ -2695,17 +2751,14 @@ impl Rewrite for Runners<'_, '_> {
                 );
             }
         }
+        let Some(ambient) = self.reifier.settled_row(comp.sig().effects()) else {
+            return comp.clone();
+        };
         let call = TypedComp::new(
-            CompSig::new(abi::eff(island.clone()), comp.sig().effects().clone()),
+            CompSig::new(abi::eff(island.clone()), ambient.clone()),
             comp.kind().clone(),
         );
-        driven_clause(
-            call,
-            comp.sig().result(),
-            comp.sig().effects(),
-            &island,
-            self.reifier,
-        )
+        driven_clause(call, comp.sig().result(), &ambient, &island, self.reifier)
     }
 }
 
@@ -3528,9 +3581,7 @@ mod tests {
         vec![f, main]
     }
 
-    /// The descriptors `enter` gives `f`'s parameters under a flow, once the
-    /// instantiation fixpoint has made `e` reifying for it.
-    fn descriptors_under(flow: &ThunkFlow) -> BTreeMap<Sym, Carrier> {
+    fn with_reifier<T>(flow: &ThunkFlow, test: impl FnOnce(&mut Reifier<'_>) -> T) -> T {
         let fns = program();
         let env = env_with(&[(TICK, "Tick", Type::Int)]);
         let cells = BTreeSet::from([Sym::new(TICK)]);
@@ -3577,7 +3628,64 @@ mod tests {
             why: None,
         };
         reifier.enter(&fns[0]).expect("the rows join");
-        reifier.names
+        test(&mut reifier)
+    }
+
+    fn descriptors_under(flow: &ThunkFlow) -> BTreeMap<Sym, Carrier> {
+        with_reifier(flow, |reifier| reifier.names.clone())
+    }
+
+    // An unrelated caller adds IO to the shared cell producer. The callback
+    // still has to fit its original constructor field or dictionary slot.
+    #[test]
+    fn driven_callback_keeps_its_declared_row() {
+        with_reifier(&flow_with(BTreeMap::new()), |reifier| {
+            let io = EffRow::singleton("IO");
+            reifier.island = io.clone();
+            for row in [EffRow::Empty, EffRow::Var(Sym::new("tail"))] {
+                let call = TypedComp::new(
+                    CompSig::new(int(), row.clone()),
+                    TypedCompKind::Call {
+                        callee: Sym::new("f"),
+                        instantiation: vec![
+                            CoreInstantiation::Row(row.clone()),
+                            CoreInstantiation::Row(EffRow::Empty),
+                        ],
+                        args: vec![
+                            nullary_thunk(returning(row.clone())),
+                            nullary_thunk(returning(EffRow::Empty)),
+                        ],
+                    },
+                );
+                let callback = nullary_thunk(call);
+                let declared = callback.ty().clone();
+                let ret = TypedComp::new(
+                    CompSig::new(declared.clone(), EffRow::Empty),
+                    TypedCompKind::Return(callback),
+                );
+                let out = Runners { reifier }.comp(&ret, &());
+                let TypedCompKind::Return(value) = out.kind() else {
+                    panic!()
+                };
+                assert_eq!(value.ty(), &declared);
+                let mut implementation = value;
+                while let TypedValueKind::LoweredRepr { value, .. } = implementation.kind() {
+                    implementation = value;
+                }
+                let TypedValueKind::Thunk(lambda) = implementation.kind() else {
+                    panic!()
+                };
+                let TypedCompKind::Lam(_, body) = lambda.kind() else {
+                    panic!()
+                };
+                let TypedCompKind::Bind(head, _, _) = body.kind() else {
+                    panic!()
+                };
+                let ambient = union_rows(&row, &io).unwrap();
+                assert_eq!(body.sig().effects(), &ambient);
+                assert_eq!(head.sig().effects(), &ambient);
+            }
+        });
     }
 
     fn flow_with(param: BTreeMap<Sym, Vec<Sig>>) -> ThunkFlow {

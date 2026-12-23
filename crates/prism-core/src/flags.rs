@@ -80,6 +80,27 @@ pub enum EffectRoute {
     Cells,
 }
 
+impl EffectRoute {
+    /// Every route, in the order the diagnostics and documentation list them.
+    pub const ALL: [Self; 3] = [Self::Auto, Self::Selective, Self::Cells];
+
+    /// The spelling shared by `PRISM_EFFECT_ROUTE`, the manifest and the
+    /// artifact identity.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Selective => "selective",
+            Self::Cells => "cells",
+        }
+    }
+
+    #[must_use]
+    pub fn parse(s: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|route| route.label() == s)
+    }
+}
+
 /// Optional proposals with independently checked fallbacks.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CheckedPass {
@@ -292,7 +313,11 @@ impl WarnDupes {
 pub struct DynFlags {
     /// `PRISM_PASS_FUEL` limits optional optimizer and effect lowering passes.
     pub pass_fuel: PassFuel,
-    /// Restrict lowering for the differential oracle.
+    /// `PRISM_EFFECT_ROUTE` (default `auto`): restrict effect lowering to one
+    /// construction. `cells` reifies every operation and skips the optional
+    /// state specialization; `selective` reports a declined selective
+    /// construction instead of retrying with cells. Observations are identical
+    /// on every route, so this is a cost and differential-testing control.
     pub effect_route: EffectRoute,
     #[cfg(feature = "test-hooks")]
     pub test_proposal: Option<(CheckedPass, Proposal)>,
@@ -619,7 +644,7 @@ impl DynFlags {
                     .and_then(|v| v.parse().ok())
                     .or(base.pass_fuel.0),
             ),
-            effect_route: base.effect_route,
+            effect_route: effect_route_from_env(base.effect_route),
             #[cfg(feature = "test-hooks")]
             test_proposal: base.test_proposal,
             thread_nontail: env_bool("PRISM_THREAD_NONTAIL", base.thread_nontail),
@@ -703,6 +728,7 @@ impl DynFlags {
             "direct-object" => self.direct_object = toml_bool(key, val)?,
             "scheduler" => self.scheduler = toml_parsed(key, val, Scheduler::parse)?,
             "erasures" => self.erasures = toml_bool(key, val)?,
+            "effect-route" => self.effect_route = toml_parsed(key, val, EffectRoute::parse)?,
             "thread-nontail" => self.thread_nontail = toml_bool(key, val)?,
             "sign-mode" => self.sign_mode = toml_parsed(key, val, SignMode::parse)?,
             "warn-dupes" => self.warn_dupes = toml_parsed(key, val, WarnDupes::parse)?,
@@ -813,6 +839,22 @@ fn backend_opt_from_env(base: BackendOpt) -> BackendOpt {
             "ignoring invalid PRISM_BACKEND_OPT={s:?} (expected {}); using {}",
             BackendOpt::levels(),
             base.as_str()
+        );
+        base
+    })
+}
+
+// A misspelled route must not silently measure or test the default one, so an
+// unrecognized value is reported once and falls back to `base`.
+fn effect_route_from_env(base: EffectRoute) -> EffectRoute {
+    let Ok(s) = env::var("PRISM_EFFECT_ROUTE") else {
+        return base;
+    };
+    EffectRoute::parse(&s).unwrap_or_else(|| {
+        let expected = EffectRoute::ALL.map(EffectRoute::label).join(", ");
+        eprintln!(
+            "ignoring invalid PRISM_EFFECT_ROUTE={s:?} (expected {expected}); using {}",
+            base.label()
         );
         base
     })

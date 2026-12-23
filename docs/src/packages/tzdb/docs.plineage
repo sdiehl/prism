@@ -37,7 +37,7 @@
       }
     },
     {
-      "id": "prism-core-hash-v2:ec4dd5214226978ac1656a94e9e8809a066640ba441d79919fcba782796b5075",
+      "id": "prism-core-hash-v2:566bdfefa90ca18ce4b0cdc4833f6ca70ef78fd1a8bc69f17026d6f5039b19d2",
       "kind": "stdlib-root",
       "payload": {
         "role": "stdlib",
@@ -45,7 +45,7 @@
         "origin": null,
         "artifact_kind": "embedded-stdlib",
         "scheme": "prism-core-hash-v2",
-        "root": "ec4dd5214226978ac1656a94e9e8809a066640ba441d79919fcba782796b5075"
+        "root": "566bdfefa90ca18ce4b0cdc4833f6ca70ef78fd1a8bc69f17026d6f5039b19d2"
       }
     },
     {
@@ -103,57 +103,14 @@
       }
     },
     {
-      "id": "sha256:a2ac8ab18e5ee4384983c3c087761be6c770a03d128318b41b49aa4db5978bef",
-      "kind": "request",
-      "payload": {
-        "kind": "docs",
-        "path": "packages/tzdb",
-        "entry": "packages/tzdb"
-      }
-    },
-    {
-      "id": "sha256:a66839fb9007405ada29845ee148fd96a0e18c022329e5f38cb7c8ca00e6c1e4",
-      "kind": "doctest",
-      "payload": {
-        "location": "Tzdb::offset_minutes_at",
-        "output_scheme": "sha256",
-        "output_digest": "3f3335ffee5eec5349cc90197c982b1e19d2a456fccd36b453e5f072bffeefab"
-      }
-    },
-    {
-      "id": "sha256:b14459c46a9b08f899aac1db9bca2e4911615305744b36e56bbcbf5be135ecc7",
-      "kind": "docs-generator",
-      "payload": {
-        "format": "prism-docs-markdown-v1"
-      }
-    },
-    {
-      "id": "sha256:be26802c025fd6600be15c0b407ae3157f819e90b78fe494de7f4d928140ebca",
-      "kind": "doctest",
-      "payload": {
-        "location": "Tzdb::find_zone",
-        "output_scheme": "sha256",
-        "output_digest": "5426d2ca50f244fb43fe9eafc82da08f33f3b4f8d9140802bd0102e780b629d6"
-      }
-    },
-    {
-      "id": "sha256:cfc221b19f290f384a76a2caf419b08b9b77048f3dc849038cabb5a4e34d2b61",
-      "kind": "doctest",
-      "payload": {
-        "location": "Tzdb::days_from_civil",
-        "output_scheme": "sha256",
-        "output_digest": "6b86b273ff34fce19d6b804eff5a3f5747ada4eaa22f1d49c01e52ddb7875b4b"
-      }
-    },
-    {
-      "id": "sha256:d9c9fdc168254604da0f0db469969a1f3b6ec7fe03175b16b82016b9594ea4c8",
+      "id": "sha256:7f6bbb2531a22fefa94270cb79277f02e073945e8e63b5c693285c3b4a097a76",
       "kind": "compiler-identity",
       "payload": {
-        "fingerprint": "compiler=0.33.0;hash-scheme=prism-core-hash-v2;target=aarch64-apple-darwin;backend=docs;source-root=prism-core-hash-v2:0b42928b21bd41c6117346b5060fb98631290a56d3ebbfd60cb1629d239e15e6;stdlib-root=prism-core-hash-v2:ec4dd5214226978ac1656a94e9e8809a066640ba441d79919fcba782796b5075;opt=O1;passes=level-default;disabled=none;backend-opt=2;scheduler=cooperative;erasures=true;fuse=false;borrow-infer=true;rt-checks=false;native-kont-frames=false;",
+        "fingerprint": "compiler=0.35.0;hash-scheme=prism-core-hash-v2;target=aarch64-apple-darwin;backend=docs;source-root=prism-core-hash-v2:0b42928b21bd41c6117346b5060fb98631290a56d3ebbfd60cb1629d239e15e6;stdlib-root=prism-core-hash-v2:566bdfefa90ca18ce4b0cdc4833f6ca70ef78fd1a8bc69f17026d6f5039b19d2;opt=O1;passes=level-default;disabled=none;backend-opt=2;scheduler=cooperative;erasures=true;fuse=false;borrow-infer=true;rt-checks=false;native-kont-frames=false;",
         "rows": [
           {
             "key": "compiler",
-            "value": "0.33.0"
+            "value": "0.35.0"
           },
           {
             "key": "hash-scheme",
@@ -173,7 +130,7 @@
           },
           {
             "key": "stdlib-root",
-            "value": "prism-core-hash-v2:ec4dd5214226978ac1656a94e9e8809a066640ba441d79919fcba782796b5075"
+            "value": "prism-core-hash-v2:566bdfefa90ca18ce4b0cdc4833f6ca70ef78fd1a8bc69f17026d6f5039b19d2"
           },
           {
             "key": "opt",
@@ -219,6 +176,49 @@
       }
     },
     {
+      "id": "sha256:a2ac8ab18e5ee4384983c3c087761be6c770a03d128318b41b49aa4db5978bef",
+      "kind": "request",
+      "payload": {
+        "kind": "docs",
+        "path": "packages/tzdb",
+        "entry": "packages/tzdb"
+      }
+    },
+    {
+      "id": "sha256:a66839fb9007405ada29845ee148fd96a0e18c022329e5f38cb7c8ca00e6c1e4",
+      "kind": "doctest",
+      "payload": {
+        "location": "Tzdb::offset_minutes_at",
+        "output_scheme": "sha256",
+        "output_digest": "3f3335ffee5eec5349cc90197c982b1e19d2a456fccd36b453e5f072bffeefab"
+      }
+    },
+    {
+      "id": "sha256:b14459c46a9b08f899aac1db9bca2e4911615305744b36e56bbcbf5be135ecc7",
+      "kind": "docs-generator",
+      "payload": {
+        "format": "prism-docs-markdown-v1"
+      }
+    },
+    {
+      "id": "sha256:be26802c025fd6600be15c0b407ae3157f819e90b78fe494de7f4d928140ebca",
+      "kind": "doctest",
+      "payload": {
+        "location": "Tzdb::find_zone",
+        "output_scheme": "sha256",
+        "output_digest": "5426d2ca50f244fb43fe9eafc82da08f33f3b4f8d9140802bd0102e780b629d6"
+      }
+    },
+    {
+      "id": "sha256:cfc221b19f290f384a76a2caf419b08b9b77048f3dc849038cabb5a4e34d2b61",
+      "kind": "doctest",
+      "payload": {
+        "location": "Tzdb::days_from_civil",
+        "output_scheme": "sha256",
+        "output_digest": "6b86b273ff34fce19d6b804eff5a3f5747ada4eaa22f1d49c01e52ddb7875b4b"
+      }
+    },
+    {
       "id": "sha256:ddf8d448ad62b5f58fc9e318b0cf0f314f6d500e59010e1e06010a6e4d7fb48a",
       "kind": "doctest",
       "payload": {
@@ -255,7 +255,7 @@
     },
     {
       "from": "sha256:a2ac8ab18e5ee4384983c3c087761be6c770a03d128318b41b49aa4db5978bef",
-      "to": "prism-core-hash-v2:ec4dd5214226978ac1656a94e9e8809a066640ba441d79919fcba782796b5075",
+      "to": "prism-core-hash-v2:566bdfefa90ca18ce4b0cdc4833f6ca70ef78fd1a8bc69f17026d6f5039b19d2",
       "kind": "input"
     },
     {
@@ -290,6 +290,11 @@
     },
     {
       "from": "sha256:a2ac8ab18e5ee4384983c3c087761be6c770a03d128318b41b49aa4db5978bef",
+      "to": "sha256:7f6bbb2531a22fefa94270cb79277f02e073945e8e63b5c693285c3b4a097a76",
+      "kind": "identified-by"
+    },
+    {
+      "from": "sha256:a2ac8ab18e5ee4384983c3c087761be6c770a03d128318b41b49aa4db5978bef",
       "to": "sha256:a66839fb9007405ada29845ee148fd96a0e18c022329e5f38cb7c8ca00e6c1e4",
       "kind": "produced"
     },
@@ -307,11 +312,6 @@
       "from": "sha256:a2ac8ab18e5ee4384983c3c087761be6c770a03d128318b41b49aa4db5978bef",
       "to": "sha256:cfc221b19f290f384a76a2caf419b08b9b77048f3dc849038cabb5a4e34d2b61",
       "kind": "produced"
-    },
-    {
-      "from": "sha256:a2ac8ab18e5ee4384983c3c087761be6c770a03d128318b41b49aa4db5978bef",
-      "to": "sha256:d9c9fdc168254604da0f0db469969a1f3b6ec7fe03175b16b82016b9594ea4c8",
-      "kind": "identified-by"
     },
     {
       "from": "sha256:a2ac8ab18e5ee4384983c3c087761be6c770a03d128318b41b49aa4db5978bef",

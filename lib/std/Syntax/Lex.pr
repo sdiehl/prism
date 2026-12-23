@@ -731,6 +731,21 @@ fn lx_unterminated(
       qo :: _ => LxUntermStr(qo)
       [] => LxUntermHole(lx_head0(braces))
 
+-- The offset just past the char literal opened at `p` inside a hole, or `n` when
+-- it never closes. Its quotes and braces are text, so both hole scans step over
+-- it whole.
+fn lx_char_end(text : String, p : Int, n : Int) : Int =
+  if p >= n then
+    n
+  else
+    let b = byte_at(text, p)
+    if b == lx_b("'") then
+      p + 1
+    elif b == lx_b("\\") then
+      lx_char_end(text, lx_skip_cp(text, p + 1, n), n)
+    else
+      lx_char_end(text, p + lx_cp_len(b), n)
+
 -- lint: allow(L0101, L0103)
 fn lx_scan_str(
   text : String,
@@ -758,6 +773,16 @@ fn lx_scan_str(
     let top = lx_head0(depth)
     if b == lx_b("\\") then
       lx_scan_str(text, p + 1, n, depth, quotes, braces, true)
+    elif b == lx_b("'") && top > 0 then
+      lx_scan_str(
+          text,
+          lx_char_end(text, p + 1, n),
+          n,
+          depth,
+          quotes,
+          braces,
+          false,
+        )
     elif b == lx_b("\"") && top == 0 then
       let d2 = lx_tail(depth)
       let q2 = lx_tail(quotes)
@@ -821,6 +846,8 @@ fn lx_hole_go(
     let top = lx_head0(depth)
     if b == lx_b("\\") then
       lx_hole_go(text, p + 1, n, depth, true)
+    elif b == lx_b("'") && top > 0 then
+      lx_hole_go(text, lx_char_end(text, p + 1, n), n, depth, false)
     elif b == lx_b("\"") && top == 0 then
       lx_hole_go(text, p + 1, n, lx_tail(depth), false)
     elif b == lx_b("\"") then

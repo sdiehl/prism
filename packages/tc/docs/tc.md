@@ -217,7 +217,7 @@ The row of `labels` over `tail`, open to whatever the tail admits.
 ### `run_tc`
 
 ```prism,sig
-run_tc : forall e0 a. (() -> a ! {Control.Solve.Solve(Sol), TcFail, Var@slots@2, e0}) -> Result(a, TcError) ! {e0}
+run_tc : forall e0 a. (() -> a ! {Control.Solve.Solve(Sol), TcFail, e0}) -> Result(a, TcError) ! {e0}
 ```
 
 Run a checking computation against a fresh solver, catching refusals.
@@ -225,7 +225,7 @@ Run a checking computation against a fresh solver, catching refusals.
 ### `run_tc_with`
 
 ```prism,sig
-run_tc_with : forall e0 a. ((Sol, Sol) -> Sol, () -> a ! {Control.Solve.Solve(Sol), TcFail, Var@slots@2, e0}) -> Result(a, TcError) ! {e0}
+run_tc_with : forall e0 a. ((Sol, Sol) -> Sol, () -> a ! {Control.Solve.Solve(Sol), TcFail, e0}) -> Result(a, TcError) ! {e0}
 ```
 
 `run_tc` with an explicit join policy: the solver strategy is the handler, so a different `combine` swaps the strategy without touching a single rule.

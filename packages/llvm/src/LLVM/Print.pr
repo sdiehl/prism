@@ -1,0 +1,334 @@
+-- | Pure LLVM 22 assembly printer. Strings and identifiers are escaped as
+-- UTF-8 bytes. Caller supplied names exclude the @ and % sigils.
+
+-- lint: allow-file(L0108)
+-- The constructors are the vocabulary of this module.
+-- lint: allow(L0106)
+import LLVM.IR (..)
+import Data.List (zip_with, map, append)
+
+-- | Target LLVM major version.
+pub let llvm_major = 22
+
+fn nibble(n : Int) : Int = byte_at("0123456789ABCDEF", n)
+
+fn quoted(s : String) : String =
+  var out := buf_push(buf_empty(), 34)
+  var i := 0
+  while i < byte_len(s) do
+    let c = byte_at(s, i)
+    if c >= 32 && c <= 126 && not(c == 34 || c == 92) then
+      out := buf_push(out, c)
+    else
+      out := buf_push(out, 92)
+      out := buf_push(out, nibble(c / 16))
+      out := buf_push(out, nibble(mod(c, 16)))
+    i += 1
+  string_of_buf(buf_push(out, 34))
+
+fn plain(c : Int) : Bool =
+  c >= 65 && c <= 90
+    || c >= 97 && c <= 122
+    || c == 95
+    || c == 46
+    || c == 36
+    || c == 45
+
+fn ident(s : String) : String =
+  var i := 0
+  while i < byte_len(s) do
+    let c = byte_at(s, i)
+    if not(plain(c) || i > 0 && c >= 48 && c <= 57) then
+      return quoted(s)
+    i += 1
+  s
+
+fn hex64(x : U64) : String =
+  var out := buf_empty()
+  var shift := 60
+  while shift >= 0 do
+    let digit = u64_and(u64_shr(x, to_u64(shift)), 15u64)
+    out := buf_push(out, nibble(int_of_u64(digit)))
+    shift -= 4
+  "0x{string_of_buf(out)}"
+
+fn comma(xs : List(String)) : String =
+  match xs of
+    [] => ""
+    x :: more => concat_all(x :: map(after_comma, more))
+
+fn after_comma(s : String) : String = concat(", ", s)
+
+fn aggregate(t : Ty, inner : String) : String =
+  match t of
+    ArrayTy(_, _) => "[{inner}]"
+    Vector(_, _) => "<{inner}>"
+    Packed(_) => concat_all(["<\{ ", inner, " \}>"])
+    _ => concat_all(["\{ ", inner, " \}"])
+
+-- | Render an LLVM type, including named structure references.
+pub fn render_type(t : Ty) : String =
+  match t of
+    Void => "void"
+    Bits(n) => "i{n}"
+    F32 => "float"
+    F64 => "double"
+    Ptr => "ptr"
+    ArrayTy(n, elem_ty) => "[{n} x {render_type(elem_ty)}]"
+    Vector(n, elem_ty) => "<{n} x {render_type(elem_ty)}>"
+    Struct(ts) | Packed(ts) => aggregate(t, comma(map(render_type, ts)))
+    Named(name) => "%{ident(name)}"
+
+fn operand(v : Value) : String =
+  match v of
+    Local(_, name) => "%{ident(name)}"
+    Global(name) => "@{ident(name)}"
+    Integer(_, n) => show_int(n)
+    Word64(n) => show_u64(n)
+    RealBits(_, bits) => hex64(bits)
+    Zero(_) => "zeroinitializer"
+    Poison(_) => "poison"
+    NullPtr => "null"
+    Bytes(s) => "c{quoted(s)}"
+    Aggregate(t, values) => aggregate(t, comma(map(render_value, values)))
+    PtrAsInt(name, t) => "ptrtoint (ptr @{ident(name)} to {render_type(t)})"
+
+-- | Render an operand with its type.
+pub fn render_value(v : Value) : String = "{render_type(type_of(v))} {operand(v)}"
+
+fn opcode(x : Op) : String =
+  match x of
+    Add => "add"
+    Sub => "sub"
+    Mul => "mul"
+    UDiv => "udiv"
+    SDiv => "sdiv"
+    URem => "urem"
+    SRem => "srem"
+    Shl => "shl"
+    LShr => "lshr"
+    AShr => "ashr"
+    And => "and"
+    Or => "or"
+    Xor => "xor"
+    FAdd => "fadd"
+    FSub => "fsub"
+    FMul => "fmul"
+    FDiv => "fdiv"
+    FRem => "frem"
+
+fn ipred(x : IPred) : String =
+  match x of
+    IEq => "eq"
+    INe => "ne"
+    IUgt => "ugt"
+    IUge => "uge"
+    IUlt => "ult"
+    IUle => "ule"
+    ISgt => "sgt"
+    ISge => "sge"
+    ISlt => "slt"
+    ISle => "sle"
+
+fn fpred(x : FPred) : String =
+  match x of
+    Oeq => "oeq"
+    One => "one"
+    Ogt => "ogt"
+    Oge => "oge"
+    Olt => "olt"
+    Ole => "ole"
+    OrdF => "ord"
+    Uno => "uno"
+    Ueq => "ueq"
+    Une => "une"
+    Ugt => "ugt"
+    Uge => "uge"
+    Ult => "ult"
+    Ule => "ule"
+
+fn cast_name(x : Cast) : String =
+  match x of
+    Trunc => "trunc"
+    ZExt => "zext"
+    SExt => "sext"
+    FPTrunc => "fptrunc"
+    FPExt => "fpext"
+    FPToUI => "fptoui"
+    FPToSI => "fptosi"
+    UIToFP => "uitofp"
+    SIToFP => "sitofp"
+    PtrToInt => "ptrtoint"
+    IntToPtr => "inttoptr"
+    BitCast => "bitcast"
+
+fn convention(cc : Convention) : String =
+  match cc of
+    CCall => ""
+    FastCC => "fastcc "
+    TailCC => "tailcc "
+
+fn linkage(l : Linkage) : String =
+  match l of
+    External => ""
+    Internal => "internal "
+    Private => "private "
+    Appending => "appending "
+
+fn marker(mode : Tail) : String =
+  match mode of
+    Normal => ""
+    TailCall => "tail "
+    MustTail => "musttail "
+
+fn attribute(a : Attr) : String =
+  match a of
+    NoUnwind => " nounwind"
+    NoReturn => " noreturn"
+    AlwaysInline => " alwaysinline"
+    NoInline => " noinline"
+    Cold => " cold"
+    WillReturn => " willreturn"
+    NoRecurse => " norecurse"
+    ReadOnly => " memory(read)"
+    MemoryNone => " memory(none)"
+    StringAttr(k, v) => " {quoted(k)}={quoted(v)}"
+
+fn parameters(xs : List(String), variadic : Bool) : String =
+  if variadic then
+    comma(append(xs, ["..."]))
+  else
+    comma(xs)
+
+fn call_text(c : Call) : String =
+  let s = c.sig
+  let varargs =
+    if s.variadic then
+      " ({parameters(map(render_type, s.params), true)})"
+    else
+      ""
+  let head =
+    "{marker(c.mode)}call {convention(s.cc)}{render_type(s.result)}{varargs}"
+  "{head} {operand(c.callee)}({comma(map(render_value, c.args))})"
+
+fn incoming(pair : (Value, String)) : String =
+  match pair of
+    (v, label) => "[ {operand(v)}, %{ident(label)} ]"
+
+fn binary(op : String, x : Value, y : Value) : String =
+  "{op} {render_value(x)}, {operand(y)}"
+
+fn expr(e : Expr) : String =
+  match e of
+    Binary(op, x, y) => binary(opcode(op), x, y)
+    NegFloat(x) => "fneg {render_value(x)}"
+    ICmp(p, x, y) => binary("icmp {ipred(p)}", x, y)
+    FCmp(p, x, y) => binary("fcmp {fpred(p)}", x, y)
+    Convert(op, x, t) => "{cast_name(op)} {render_value(x)} to {render_type(t)}"
+    Select(c, x, y) =>
+      "select {render_value(c)}, {render_value(x)}, {render_value(y)}"
+    Alloca(t) => "alloca {render_type(t)}"
+    Load(t, p) => "load {render_type(t)}, {render_value(p)}"
+    Gep(t, p, indices) =>
+      "getelementptr {render_type(t)}, {comma(map(render_value, p :: indices))}"
+    InBoundsGep(t, p, indices) =>
+      "getelementptr inbounds {render_type(t)}, {comma(map(render_value, p :: indices))}"
+    CallExpr(c) => call_text(c)
+    Phi(t, edges) => "phi {render_type(t)} {comma(map(incoming, edges))}"
+    Extract(_, v, n) => "extractvalue {render_value(v)}, {n}"
+    Insert(v, x, n) => "insertvalue {render_value(v)}, {render_value(x)}, {n}"
+    ExtractLane(v, n) => "extractelement {render_value(v)}, {render_value(n)}"
+    InsertLane(v, x, n) =>
+      "insertelement {render_value(v)}, {render_value(x)}, {render_value(n)}"
+    Shuffle(x, y, indices) =>
+      "shufflevector {render_value(x)}, {render_value(y)}, {render_value(indices)}"
+
+fn instruction(inst : Instruction) : String =
+  match inst of
+    Assign(name, e) => "  %{ident(name)} = {expr(e)}\n"
+    Store(v, p) => "  store {render_value(v)}, {render_value(p)}\n"
+    CallVoid(c) => "  {call_text(c)}\n"
+
+fn case_line(pair : (Value, String)) : String =
+  match pair of
+    (v, label) => "    {render_value(v)}, label %{ident(label)}\n"
+
+fn terminator(term : Terminator) : String =
+  match term of
+    Return(v) => "ret {render_value(v)}"
+    ReturnVoid => "ret void"
+    Jump(label) => "br label %{ident(label)}"
+    Branch(c, yes, no) =>
+      "br {render_value(c)}, label %{ident(yes)}, label %{ident(no)}"
+    Switch(v, d, cases) =>
+      "switch {render_value(v)}, label %{ident(d)} [\n{concat_all(map(case_line, cases))}  ]"
+    Unreachable => "unreachable"
+
+fn block_text(b : Block) : String =
+  match b of
+    Block(label, body, term) =>
+      "{ident(label)}:\n{concat_all(map(instruction, body))}  {terminator(term)}\n"
+
+fn param_text(t : Ty, name : String) : String =
+  "{render_type(t)} %{ident(name)}"
+
+fn header(
+  name : String,
+  s : Signature,
+  args : List(String),
+  attrs : List(Attr)
+) : String =
+  let prefix = "{convention(s.cc)}{render_type(s.result)} @{ident(name)}"
+  "{prefix}({parameters(args, s.variadic)}){concat_all(map(attribute, attrs))}"
+
+fn storage(kind : Storage) : String =
+  match kind of
+    Constant => "constant"
+    Mutable => "global"
+
+fn global_text(
+  name : String,
+  link : Linkage,
+  kind : Storage,
+  v : Value
+) : String =
+  "@{ident(name)} = {linkage(link)}{storage(kind)} {render_value(v)}"
+
+fn placement(p : Placement) : String =
+  let section =
+    match p.section of
+      None => ""
+      Some(s) => ", section {quoted(s)}"
+  match p.alignment of
+    None => section
+    Some(n) => "{section}, align {n}"
+
+-- | Render one top-level definition or declaration.
+pub fn render_item(item : Item) : String =
+  match item of
+    TypeDef(name, t) => "%{ident(name)} = type {render_type(t)}\n"
+    ExternalData(name, kind, t) =>
+      "@{ident(name)} = external {storage(kind)} {render_type(t)}\n"
+    Data(name, link, kind, v) => "{global_text(name, link, kind, v)}\n"
+    PlacedData(name, link, kind, v, where_at) =>
+      "{global_text(name, link, kind, v)}{placement(where_at)}\n"
+    Declare(name, s, attrs) =>
+      "declare {header(name, s, map(render_type, s.params), attrs)}\n"
+    Define(name, link, s, names, attrs, blocks) =>
+      let args = zip_with(param_text, s.params, names)
+      let head = header(name, s, args, attrs)
+      "define {linkage(link)}{head} \{\n{concat_all(map(block_text, blocks))}\}\n"
+
+fn directive(key : String, value : Option(String)) : String =
+  match value of
+    None => ""
+    Some(s) => "{key} = {quoted(s)}\n"
+
+-- | Render an entire module in declaration order.
+pub fn render(m : Module) : String =
+  concat_all([
+      directive("source_filename", Some(m.source)),
+      directive("target datalayout", m.layout),
+      directive("target triple", m.triple),
+      concat_all(map(render_item, m.items)),
+    ])

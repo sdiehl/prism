@@ -28,7 +28,9 @@ import Data.String (contains)
 import Data.Result (result_or)
 import Data.Name (Name, Binder, fresh_binder, bound_name, name_id)
 import Data.Scope (Scope, scope_empty, scope_push, scope_lookup)
-import Data.UnionFind.Payload (UnionFind, ufp_empty, ufp_find, ufp_insert, ufp_set, ufp_union_with)
+import Data.UnionFind.Payload (
+  UnionFind, ufp_empty, ufp_find, ufp_insert, ufp_set, ufp_union_with
+)
 
 -- The surface syntax: types and terms as the programmer spells them.
 

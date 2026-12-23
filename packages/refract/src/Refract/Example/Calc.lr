@@ -1,0 +1,58 @@
+// Integer arithmetic, with one token per operator.
+
+use Refract.Example.Token (..);
+
+grammar;
+
+extern {
+    type Location = Int;
+    type Error = String;
+
+    enum Token {
+        "num" => Number(<Int>),
+        "+" => Plus,
+        "-" => Minus,
+        "*" => Times,
+        "/" => Divide,
+        "^" => Power,
+        "," => Comma,
+        "(" => Open,
+        ")" => Close,
+    }
+}
+
+lexer {
+    skip r"\s+",
+    r"\d+" => Number(number(<>)),
+    "+", "-", "*", "/", "^", ",", "(", ")",
+}
+
+Comma<T>: List(T) = {
+    <x:T> <xs:("," <T>)*> ","? => x :: xs,
+};
+
+pub Exprs: List(Int) = <Comma<Expr>>;
+
+pub Expr: Int = {
+    #[precedence(level="0")]
+    <"num">,
+    "(" <Expr> ")",
+
+    #[precedence(level="1")] #[assoc(side="right")]
+    <a:Expr> "^" <b:Expr> => power(a, b),
+
+    #[precedence(level="2")]
+    "-" <Expr> => 0 - <>,
+
+    #[precedence(level="3")] #[assoc(side="left")]
+    <a:Expr> "*" <b:Expr> => a * b,
+    <a:Expr> "/" <b:Expr> =>?
+        if b == 0 then
+          Err("division by zero")
+        else
+          Ok(a / b),
+
+    #[precedence(level="4")] #[assoc(side="left")]
+    <a:Expr> "+" <b:Expr> => a + b,
+    <a:Expr> "-" <b:Expr> => a - b,
+};

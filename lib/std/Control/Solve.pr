@@ -17,8 +17,12 @@
 -- exactly once in tail position, so the compiler is free to lower the
 -- whole run to direct state updates. Opt-in: not in Base.
 
-import Data.UnionFind.Payload (UnionFind, ufp_empty, ufp_find, ufp_insert, ufp_set, ufp_union_with)
-import Data.PagedArray (PagedArray, paged_empty, paged_length, paged_get, paged_push, paged_set)
+import Data.UnionFind.Payload (
+  UnionFind, ufp_empty, ufp_find, ufp_insert, ufp_set, ufp_union_with
+)
+import Data.PagedArray (
+  PagedArray, paged_empty, paged_length, paged_get, paged_push, paged_set
+)
 import Data.Result (result_or)
 
 -- | Allocate (`sv_fresh`), look up (`sv_find`), solve (`sv_assign`), and

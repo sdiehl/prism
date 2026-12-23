@@ -1,4 +1,7 @@
-import Net (Listener, Net, net_close, net_listen, net_local_addr, run_net, listener_address, with_tcp_listener)
+import Net (
+  Listener, Net, net_close, net_listen, net_local_addr, run_net,
+  listener_address, with_tcp_listener
+)
 
 effect Abort
   never abort(String) : String

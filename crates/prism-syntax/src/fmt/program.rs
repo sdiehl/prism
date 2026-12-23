@@ -42,7 +42,11 @@ impl Fmt<'_> {
             }
         };
         for i in &prog.imports {
-            items.push((i.span.start, i.span.end, fmt_import(i)));
+            let mut import = declaration(i.span.start, i.span.end, fmt_import(i));
+            if i.reexport {
+                import = format!("{} {import}", kw::PUB);
+            }
+            items.push((i.span.start, i.span.end, import));
         }
         for d in &prog.types {
             items.push((

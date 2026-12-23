@@ -1,0 +1,155 @@
+-- | The values of Prism's literals. An offset in an error counts from the start
+-- of the literal.
+
+-- lint: allow-file(L0108)
+import Data.Char (is_digit)
+import Data.List (filter, foldl, map)
+import Data.String (split, str_join, str_slice)
+import Syntax.Lex (..)
+import Syntax.Source (Span)
+import Syntax.Token (..)
+
+-- | A token that is only its text.
+pub fn fixed(s : String) : Token =
+  Token {
+    kind = TFixed(s),
+    span = Span { lo = 0, hi = 0 },
+    value = None
+  }
+
+-- | A token of kind `k` with a value.
+pub fn valued(k : TokenKind, s : String) : Token =
+  Token {
+    kind = k,
+    span = Span { lo = 0, hi = 0 },
+    value = Some(s)
+  }
+
+-- The first `_` that is not between two digits.
+fn misplaced(s : String, i : Int) : Option(Int) =
+  if i >= byte_len(s) then
+    None
+  elif (byte_at(s, i) == 95
+      && not(is_digit(byte_at(s, i - 1)) && is_digit(byte_at(s, i + 1)))) then
+    Some(i)
+  else
+    misplaced(s, i + 1)
+
+-- | A number without its separators.
+pub fn number(k : TokenKind, s : String) : Result(Token, LexError) =
+  match misplaced(s, 1) of
+    Some(i) => Err(LxNumberSep(i))
+    None =>
+      let plain = str_join("", split(95, s))
+      Ok(
+          valued(
+              k,
+              if k == TFloat then show_float(parse_float(plain)) else plain,
+            ),
+        )
+
+fn escape(c : Int) : Option(Int) =
+  match c of
+    110 => Some(10)
+    116 => Some(9)
+    114 => Some(13)
+    34 => Some(34)
+    92 => Some(92)
+    123 => Some(123)
+    125 => Some(125)
+    _ => None
+
+-- | A character. One with an unknown escape is a backslash.
+pub fn character(s : String) : Token =
+  let inner = str_slice(s, 1, byte_len(s) - 1)
+  let value =
+    if byte_at(inner, 0) /= 92 then
+      inner
+    elif byte_at(inner, 1) == 39 then
+      "'"
+    else
+      match escape(byte_at(inner, 1)) of
+        Some(c) => string_of_buf(buf_push(buf_empty(), c))
+        None => "\\"
+  valued(TChar, value)
+
+fn cook(s : String, i : Int, end : Int, out : Buf) : Result(String, LexError) =
+  if i >= end then
+    Ok(string_of_buf(out))
+  else
+    let c = byte_at(s, i)
+    if c /= 92 then
+      cook(s, i + 1, end, buf_push(out, c))
+    else
+      match escape(byte_at(s, i + 1)) of
+        Some(d) => cook(s, i + 2, end, buf_push(out, d))
+        None => Err(LxInvalid(i + 1))
+
+fn last_brace(s : String, i : Int) : Int =
+  if i <= 0 || byte_at(s, i) == 123 then
+    i
+  else
+    last_brace(s, i - 1)
+
+-- | The error for a string part that ends in a hole with nothing in it.
+pub fn empty_hole(s : String) : LexError =
+  LxEmptyHole(last_brace(s, byte_len(s) - 1))
+
+-- | The part of a string between two delimiters, without its escapes. A bad
+-- escape is located only in a string with holes, as the compiler does.
+pub fn cooked(k : TokenKind, s : String) : Result(Token, LexError) =
+  match cook(s, 1, byte_len(s) - 1, buf_empty()) of
+    Ok(v) => Ok(valued(k, v))
+    Err(e) => Err(if k == TStr then LxInvalid(0) else e)
+
+fn is_inline(c : Int) : Bool = c == 32 || c == 9
+
+-- The end of the run of bytes from `i` that `f` accepts.
+fn run_of(f : (Int) -> Bool, s : String, i : Int) : Int =
+  if i < byte_len(s) && f(byte_at(s, i)) then
+    run_of(f, s, i + 1)
+  else
+    i
+
+fn all_are(f : (Int) -> Bool, s : String) : Bool =
+  run_of(f, s, 0) == byte_len(s)
+
+fn is_blank(s : String) : Bool =
+  all_are(\(c) -> is_inline(c) || c == 10 || c == 12 || c == 13, s)
+
+fn shared(a : String, b : String, i : Int) : Int =
+  if (i < byte_len(a) && i < byte_len(b) && byte_at(a, i) == byte_at(b, i)) then
+    shared(a, b, i + 1)
+  else
+    i
+
+fn margin(xs : List(String)) : Int =
+  let indent = \(s) -> str_slice(s, 0, run_of(is_inline, s, 0))
+  match map(indent, filter(\(s) -> not(is_blank(s)), xs)) of
+    [] => 0
+    a :: rest =>
+      byte_len(foldl(\(m, b) -> str_slice(m, 0, shared(m, b, 0)), a, rest))
+
+fn without_last(xs : List(String)) : List(String) =
+  match xs of
+    [_, z] if all_are(is_inline, z) => take_first(xs)
+    x :: rest => x :: without_last(rest)
+    [] => []
+
+fn take_first(xs : List(String)) : List(String) =
+  match xs of
+    x :: _ => [x]
+    [] => []
+
+-- | A raw string, less the line breaks against its delimiters and the
+-- indentation its lines share.
+pub fn raw(s : String) : Token =
+  let lines = split(10, str_slice(s, 4, byte_len(s) - 3))
+  let body =
+    match lines of
+      a :: b :: rest if all_are(is_inline, a) => b :: rest
+      _ => lines
+  let kept = without_last(body)
+  let n = margin(kept)
+  let cut = \(l) -> if is_blank(l) then "" else str_slice(l, n, byte_len(l))
+  valued(TStr, str_join("\n", map(cut, kept)))

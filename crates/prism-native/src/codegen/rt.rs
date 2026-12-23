@@ -398,7 +398,7 @@ pub const NATIVE_KONT_TAILCALL: &str = native_kont::TAILCALL_SYMBOL;
 pub const NATIVE_KONT_LEAVE: &str = native_kont::LEAVE_SYMBOL;
 
 /// Physical C types after tagging, boxing and register conversion.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize)]
 pub enum AbiType {
     Word,
     Pointer,
@@ -408,7 +408,7 @@ pub enum AbiType {
 }
 
 /// A physical function prototype shared by native backends.
-#[derive(Debug, Eq, PartialEq)]
+#[derive(Debug, Eq, PartialEq, serde::Serialize)]
 pub struct Signature {
     pub params: Vec<AbiType>,
     pub result: AbiType,

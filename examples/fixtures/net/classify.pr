@@ -12,7 +12,11 @@
 -- listener, the client, and the accepted socket below are 1, 2, and 3.
 
 import Data.Bytes (string_to_bytes)
-import Net (Bytes, Listener, Net, NetError, Stream, listener_address, net_accept, net_close, net_peer_addr, net_recv, net_send, run_net, with_tcp_accept, with_tcp_connection, with_tcp_listener)
+import Net (
+  Bytes, Listener, Net, NetError, Stream, listener_address, net_accept,
+  net_close, net_peer_addr, net_recv, net_send, run_net, with_tcp_accept,
+  with_tcp_connection, with_tcp_listener
+)
 import Wire (wire_len)
 
 -- Larger than any address space a host offers, so the allocation behind the read

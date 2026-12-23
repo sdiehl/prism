@@ -18,6 +18,7 @@
   - [Spectra](./packages/spectra/index.md)
   - [Typst](./packages/typst/index.md)
   - [Tc](./packages/tc/index.md)
+  - [Refract](./packages/refract/index.md)
 
 ---
 

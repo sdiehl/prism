@@ -46,7 +46,9 @@ use serde_json::value::RawValue;
 #[cfg(feature = "mlir")]
 use prism_native::emit_mlir;
 #[cfg(feature = "native")]
-use prism_native::{emit_llvm_with_native_kont_table, native_kont_state_map};
+use prism_native::{
+    emit_llvm_with_native_kont_table, lowered_json, native_kont_state_map, post_effect_json,
+};
 
 #[cfg(feature = "native")]
 use super::build::compiled;
@@ -130,6 +132,10 @@ pub enum DumpPhase {
     UsageSummaryMd,
     UsageSummaryJson,
     #[cfg(feature = "native")]
+    PostEffectJson,
+    #[cfg(feature = "native")]
+    LoweredJson,
+    #[cfg(feature = "native")]
     Llvm,
     #[cfg(feature = "mlir")]
     Mlir,
@@ -179,6 +185,10 @@ impl DumpPhase {
         Self::UsageSummary,
         Self::UsageSummaryMd,
         Self::UsageSummaryJson,
+        #[cfg(feature = "native")]
+        Self::PostEffectJson,
+        #[cfg(feature = "native")]
+        Self::LoweredJson,
         #[cfg(feature = "native")]
         Self::Llvm,
         #[cfg(feature = "mlir")]
@@ -230,6 +240,10 @@ impl DumpPhase {
             Self::UsageSummary => "usage-summary",
             Self::UsageSummaryMd => "usage-summary-md",
             Self::UsageSummaryJson => "usage-summary-json",
+            #[cfg(feature = "native")]
+            Self::PostEffectJson => "post-effect-json",
+            #[cfg(feature = "native")]
+            Self::LoweredJson => "lowered-json",
             #[cfg(feature = "native")]
             Self::Llvm => "llvm",
             #[cfg(feature = "mlir")]
@@ -794,6 +808,24 @@ pub fn dump_on(phase: DumpPhase, src: &str, roots: &[Root], cfg: &Config) -> Res
         DumpPhase::UsageSummaryJson => {
             let (rows, tier) = usage_summary_data(src, roots, cfg)?;
             usage_summary_json(&rows, &tier)
+        }
+        #[cfg(feature = "native")]
+        DumpPhase::PostEffectJson => {
+            let (checked, core, ctors, _) = lowered_core(src, roots, cfg)?;
+            let pure = checked
+                .defs
+                .decls
+                .iter()
+                .filter(|decl| decl.pure)
+                .map(|decl| decl.name.as_str())
+                .collect();
+            post_effect_json(&core, &ctors, &pure)
+                .map_err(|error| Error::CodegenDump(error.to_string()))
+        }
+        #[cfg(feature = "native")]
+        DumpPhase::LoweredJson => {
+            let (_, core, ctors, _) = compiled(src, roots, cfg)?;
+            lowered_json(&core, &ctors).map_err(|error| Error::CodegenDump(error.to_string()))
         }
         #[cfg(feature = "native")]
         DumpPhase::Llvm => {

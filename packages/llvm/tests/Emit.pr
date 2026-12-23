@@ -1,0 +1,166 @@
+-- Assemble every instruction family and execute a nested phi with a real C ABI call.
+-- lint: allow-file(L0108)
+-- lint: allow(L0106)
+import LLVM (..)
+
+fn ints() =
+  let x = param(0)
+  let y = Integer(i64, 3)
+  let ops =
+    [Add, Sub, Mul, UDiv, SDiv, URem, SRem, Shl, LShr, AShr, And, Or, Xor]
+  for op in sof(ops) do
+    build(Binary(op, x, y))
+    ()
+  for pred in (sof([IEq, INe, IUgt, IUge, IUlt, IUle, ISgt, ISge, ISlt, ISle])) do
+    icmp(pred, x, y)
+    ()
+  let small = build(Convert(Trunc, x, i8))
+  build(Convert(SExt, small, i64))
+  build(Convert(ZExt, small, i64))
+  build(Convert(BitCast, x, F64))
+  let address = build(Convert(IntToPtr, x, Ptr))
+  build(Convert(PtrToInt, address, i64))
+  build(Convert(SIToFP, x, F64))
+  build(Convert(UIToFP, x, F64))
+  ret(x)
+
+fn floats() =
+  let x = param(0)
+  let y = RealBits(F64, 4607182418800017408u64)
+  for op in sof([FAdd, FSub, FMul, FDiv, FRem]) do
+    build(Binary(op, x, y))
+    ()
+  let preds =
+    [Oeq, One, Ogt, Oge, Olt, Ole, OrdF, Uno, Ueq, Une, Ugt, Uge, Ult, Ule]
+  for pred in sof(preds) do
+    build(FCmp(pred, x, y))
+    ()
+  let f = build(Convert(FPTrunc, x, F32))
+  build(Convert(FPExt, f, F64))
+  build(Convert(FPToUI, x, i64))
+  build(Convert(FPToSI, x, i64))
+  ret(build(NegFloat(x)))
+
+fn vectors() =
+  let v = Vector(2, i32)
+  let x = build(InsertLane(Poison(v), Integer(i32, 21), Integer(i32, 0)))
+  let order = Aggregate(v, [Zero(i32), Zero(i32)])
+  let both = build(Shuffle(x, Poison(v), order))
+  let result = build(ExtractLane(add(both, both), Zero(i32)))
+  let pair = build(Insert(Zero(Struct([i32, Ptr])), result, 0))
+  ret(build(Extract(i32, pair, 0)))
+
+fn choose() =
+  let x = param(0)
+  let c = icmp(IEq, x, Integer(i32, 42))
+  ret(
+      if_value(
+          c,
+          \() -> if_value(c, \() -> x, \() -> Zero(i32)),
+          \() -> build(Select(c, x, Integer(i32, 1))),
+        ),
+    )
+
+fn dispatch() =
+  let x = param(0)
+  finish(Switch(x, "bad case", [(Zero(i32), "done")]))
+  start_block("bad case")
+  finish(Unreachable)
+  start_block("done")
+  finish(ReturnVoid)
+
+fn indirect() =
+  let f = param(0)
+  let c =
+    Call { mode = TailCall, sig = signature(i32, []), callee = f, args = [] }
+  ret(build(CallExpr(c)))
+
+fn forward() =
+  let x = param(0)
+  let c = Call {
+    mode = MustTail,
+    sig = signature(i32, [i32]),
+    callee = Global("choose"),
+    args = [x]
+  }
+  ret(build(CallExpr(c)))
+
+fn entry_body(output, forward_fn, action) =
+  let p = build(Alloca(i32))
+  let dest = build(Gep(i32, p, [Zero(i64)]))
+  let x = call(signature(i32, [Ptr]), Global("indirect"), [Global("vectors")])
+  store(x, dest)
+  let y = build(Load(i32, dest))
+  let z = invoke(forward_fn, [y])
+  invoke(output, [Global("format"), z])
+  invoke_void(action, [Zero(i32)])
+  ret(sub(z, Integer(i32, 42)))
+
+fn declarations() =
+  let cc =
+    Signature { result = Void, params = [], variadic = false, cc = FastCC }
+  let tc =
+    Signature { result = Void, params = [], variadic = false, cc = TailCC }
+  let packed = Packed([i8, i32])
+  [
+      TypeDef("Pair", Struct([i64, Ptr])),
+      Data("pair", Internal, Mutable, Zero(Named("Pair"))),
+      Data("hello \"λ\"", Private, Constant, Bytes("quote\"\\\nλ")),
+      Data(
+          "format",
+          Private,
+          Constant,
+          Bytes(concat("%d\n", str_of_char(chr(0)))),
+        ),
+      Data("pointer", Private, Constant, PtrAsInt("format", i64)),
+      Data("packed", Private, Constant, Aggregate(packed, [
+          Zero(i8),
+          Zero(i32),
+        ])),
+      Data("list", Private, Constant, Aggregate(ArrayTy(2, i32), [
+          Zero(i32),
+          Zero(i32),
+        ])),
+      Data("record", Private, Constant, Aggregate(Struct([Ptr, i64]), [
+          NullPtr,
+          Word64(18446744073709551615u64),
+        ])),
+      Declare("foreign", cc, [NoUnwind, NoReturn, NoInline, Cold, ReadOnly]),
+      Declare("other", tc, [
+          AlwaysInline,
+          WillReturn,
+          MemoryNone,
+          StringAttr("key", "a\"b"),
+        ]),
+    ]
+
+fn program() =
+  for item in sof(declarations()) do
+    add_item(item)
+  let variadic =
+    Signature { result = i32, params = [Ptr], variadic = true, cc = CCall }
+  let output = declare("printf", variadic, [])
+  let unary = signature(i32, [i32])
+  function("ints", Internal, signature(i64, [i64]), [], ints)
+  function("floats", Internal, signature(F64, [F64]), [], floats)
+  function("vectors", Internal, signature(i32, []), [NoRecurse], vectors)
+  function("choose", Internal, unary, [], choose)
+  let action =
+    function("dispatch", Internal, signature(Void, [i32]), [], dispatch)
+  function("indirect", Internal, signature(i32, [Ptr]), [], indirect)
+  let f = function("forward", Internal, unary, [], forward)
+  function("main", External, signature(i32, []), []) fn
+    entry_body(output, f, action)
+  ()
+
+fn main() =
+  match assemble("Prism LLVM", program) of
+    Ok(m) =>
+      let target = Module {
+        source = m.source,
+        triple = Some("unknown-unknown-unknown"),
+        layout = Some("e"),
+        items = m.items
+      }
+      print(render(target))
+    Err(msg) => println(msg)

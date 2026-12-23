@@ -3,6 +3,7 @@ mod dispatch;
 mod emit;
 pub mod isa;
 mod llvm;
+mod lowered;
 mod mangle;
 #[cfg(feature = "mlir")]
 mod mlir;
@@ -29,6 +30,7 @@ pub use llvm::{
     scc_closure_summary as llvm_scc_closure_summary, scc_function_map as llvm_scc_function_map,
     whole_function_map as llvm_function_map,
 };
+pub use lowered::{lowered_json, post_effect_json};
 pub use mangle::{apply_symbol, lam_symbol};
 pub use mangle::{native_symbol, trmc_symbol, MAIN_SYMBOL};
 pub use native_kont::{

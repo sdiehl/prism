@@ -1,4 +1,7 @@
-import Concurrent (Async, Completed, Was_Cancelled, cancel, channel, fork, on_cancel, recv, run_async, send, try_await, yield)
+import Concurrent (
+  Async, Completed, Was_Cancelled, cancel, channel, fork, on_cancel, recv,
+  run_async, send, try_await, yield
+)
 
 -- A segment exits when the scheduler takes the receive continuation.
 -- Its cleanup only traces exits. The resource owner surrounds the whole run.

@@ -4,13 +4,14 @@
 -- The Rust front end parses each target, hands the surface artifacts and the
 -- known-name list in as arguments, and renders whatever this module prints;
 -- the package never touches a file and never parses Prism itself. One line
--- per record, tab-separated: a `LINT` header once, then per document a
+-- per record, tab-separated: a `LINT` header, registered `RULE` codes, then per document a
 -- `SUPPRESSED` count so the gate can keep score of allow pragmas and one
--- `FINDING` per finding in source order.
+-- `FINDING` per finding in source order. `DERIVE` candidates need a
+-- compiler check before the CLI can recommend the edit.
 
 import Data.List (filter)
 import Data.String (split)
-import Findings (Finding)
+import Findings (Finding, fd_codes, fd_l0203)
 import Rules (lint_report)
 import Syntax.Codec (codec_error_message, decode_surface)
 import Syntax.Source (line_col)
@@ -55,8 +56,13 @@ fn print_findings(
     f :: rest =>
       match line_col(text, f.span.lo) of
         (line, col) =>
+          let tag =
+            if f.code == fd_l0203 then
+              "DERIVE"
+            else
+              "FINDING"
           println(
-              "FINDING\t{f.code}\t{path}\t{line}\t{col}\t{f.span.lo}\t{f.span.hi}\t{f.message}",
+              "{tag}\t{f.code}\t{path}\t{line}\t{col}\t{f.span.lo}\t{f.span.hi}\t{f.message}",
             )
       print_findings(path, text, rest)
 
@@ -83,8 +89,16 @@ fn lint_docs(known : List(String), i : Int, n : Int) : Unit ! {IO, Env} =
       )
     lint_docs(known, i + 1, n)
 
+fn print_codes(codes : List(String)) : Unit ! {IO} =
+  match codes of
+    [] => ()
+    code :: rest =>
+      println("RULE\t{code}")
+      print_codes(rest)
+
 fn main() =
   let known = known_list(arg(0))
   let n = nat_of(arg(1))
   println("LINT\t{lint_protocol}")
+  print_codes(fd_codes())
   lint_docs(known, 0, n)

@@ -1,4 +1,6 @@
-import Math (sqrt2, sqrt1_2, ln2, ln10, log2e, log10e, phi, half_pi, quarter_pi, inv_pi)
+import Math (
+  sqrt2, sqrt1_2, ln2, ln10, log2e, log10e, phi, half_pi, quarter_pi, inv_pi
+)
 
 fn main() =
   println(show(sqrt2))

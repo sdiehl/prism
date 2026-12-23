@@ -1,0 +1,29 @@
+-- Command line driver: `refract grammar.lr parser.pr`.
+
+-- lint: allow-file(L0108)
+import Data.List (last)
+import Data.String (split)
+import Refract (..)
+
+fn base_name(path : String) : String = unwrap_or(path, last(split(47, path)))
+
+fn run(source : String, target : String) : Int =
+  let text = read_file(source)
+  let name = base_name(source)
+  match compile(name, text) of
+    Err(faults) =>
+      eprintln(show_faults(source, text, faults))
+      1
+    Ok(out) =>
+      match write_file(target, out.text) of
+        Err(e) =>
+          eprintln("{target}: {e}")
+          1
+        Ok(_) => 0
+
+fn main() =
+  if args_count() == 2 then
+    exit(run(arg(0), arg(1)))
+  else
+    eprintln("usage: refract GRAMMAR.lr PARSER.pr")
+    exit(2)

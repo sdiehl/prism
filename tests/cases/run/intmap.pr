@@ -4,7 +4,9 @@
 
 import Data.IntMap (..)
 import Data.IntSet (..)
-import Quickcheck (Config, Cfg, check_with, show_outcome, gen_list, gen_pair, gen_i64, gen_int)
+import Quickcheck (
+  Config, Cfg, check_with, show_outcome, gen_list, gen_pair, gen_i64, gen_int
+)
 
 -- Rotate a list left by `n`, a cheap way to spell a different insertion order.
 fn rotate_by(n, xs) = append(drop(n, xs), take(n, xs))

@@ -1,0 +1,1313 @@
+-- | What the actions of the Prism grammar build. Everything here is a pure
+-- function of trees and spans, so the grammar stays a page of productions.
+
+import Data.Foldable (all, length)
+import Data.List (append, foldr, is_nil, map)
+import Data.Maybe (..)
+import Data.Char (is_upper)
+import Data.String (contains, ends_with, split, str_join)
+import Syntax.Diagnostic (..)
+import Syntax.Source (..)
+import Syntax.Ast (..)
+import Syntax.Parse.Build (..)
+import Syntax.Parse.DeclClass (DeclClaims, lift_decl_claims, no_claims)
+import Syntax.Parse.Support (refuse, surface_int)
+
+-- | An item still waiting for its visibility and its deprecation message.
+pub alias ItemOf = (Option(String), Option(String)) -> Item
+
+-- | The span from `lo` to `hi`.
+pub fn extent(lo : Int, hi : Int) : Span = Span { lo = lo, hi = hi }
+
+-- | An optional list, empty when absent.
+pub fn or_none(xs : Option(List(a))) : List(a) =
+  match xs of
+    Some(ys) => ys
+    None => []
+
+-- | A list and the optional item after its last separator.
+pub fn with_last(xs : List(a), last : Option(a)) : List(a) =
+  match last of
+    None => xs
+    Some(x) => append(xs, [x])
+
+fn refused(span : Span, message : String) : Result(a, Diagnostic) =
+  Err(refuse(span, message))
+
+-- | Accept `value` when a contextual word is the one the form expects.
+pub fn when_word(
+  accepted : Bool,
+  value : a,
+  span : Span,
+  message : String
+) : Result(a, Diagnostic) =
+  if accepted then
+    Ok(value)
+  else
+    refused(span, message)
+
+-- | `expected` before, `found` after: the message for a misplaced word.
+pub fn expected_word(expected : String, word : String) : String =
+  "expected {expected}, found `{word}`"
+
+-- | The empty effect row.
+pub fn pure_row() : Row = Row { labels = [], tail = None }
+
+-- | A parenthesized group before an arrow is a parameter list.
+pub fn domain(ty : Ty) : List(Ty) =
+  match ty of
+    TyTuple(ts) => ts
+    _ => [ty]
+
+-- | Attach an effect row to a function type. Any other type refuses it.
+pub fn row_on_function(
+  ty : Ty,
+  row : Option(Row),
+  span : Span
+) : Result(Ty, Diagnostic) =
+  match (ty, row) of
+    (_, None) => Ok(ty)
+    (TyFun(params, _, cod), Some(r)) => Ok(TyFun(params, r, cod))
+    _ => refused(span, "effect row `! \{..\}` only applies to a function type")
+
+-- | Refuse a usage annotation on an unparenthesized function type.
+pub fn usage_order(span : Span) : Result(a, Diagnostic) =
+  refused(
+      span,
+      "parenthesize the function type before `@`: write `((a) -> b ! \{E\}) @ fact`",
+    )
+
+-- | A type under its usage facts. A row tail is reserved and refused.
+pub fn usage_type(
+  base : Ty,
+  row : (List(String), Bool),
+  span : Span
+) : Result(Ty, Diagnostic) =
+  match row of
+    (_, true) =>
+      refused(
+          span,
+          "usage-row polymorphism (`@ \{fact | tail\}`) is reserved but not implemented",
+        )
+    (facts, false) =>
+      match validate_usage_facts(facts, []) of
+        Ok(kept) => Ok(TyUsage(base, kept))
+        Err(message) => refused(span, message)
+
+-- | A shape from its axes and optional tail. A repeated axis is refused.
+pub fn shape(
+  axes : List(EffLabel),
+  tail : Option(String),
+  span : Span
+) : Result(Ty, Diagnostic) =
+  match duplicate_axis(axes, []) of
+    Some(name) => refused(span, "duplicate shape axis `{name}`")
+    None => Ok(TyShape(Row { labels = axes, tail = tail }))
+
+-- | The largest dimension literal.
+let max_dimension = 18446744073709551615
+
+-- | A dimension from a natural literal with no width suffix.
+pub fn dimension(raw : String, span : Span) : Result(Ty, Diagnostic) =
+  match split_int(raw) of
+    (digits, SufNone) =>
+      match parse_int(digits) of
+        Some(n) if n <= max_dimension => Ok(TyNat(n))
+        _ => refused(span, "dimension literal is too large")
+    _ =>
+      refused(
+          span,
+          "a dimension is a plain natural literal; drop the width suffix",
+        )
+
+-- | Refuse arithmetic between dimensions.
+pub fn dimension_sum(span : Span) : Result(a, Diagnostic) =
+  refused(
+      span,
+      "arithmetic on dimensions is not supported: a dimension is a plain natural literal (`0`, `1`, `2`, ...) or a type variable, and dimensions unify by equality only",
+    )
+
+-- | The kind a name spells: `Type`, `Shape`, `Row` or `Nat`.
+pub fn kind_named(name : String, span : Span) : Result(Kind, Diagnostic) =
+  if name == "Type" then
+    Ok(KType)
+  elif name == "Shape" then
+    Ok(KShape)
+  elif name == "Row" then
+    Ok(KRow)
+  elif name == "Nat" then
+    Ok(KNat)
+  else
+    refused(span, "unknown kind `{name}`")
+
+-- | What a return annotation declares: the result, the effects of the call,
+-- and the claims made on the declaration.
+pub type Returned = Returned {
+  ty: Option(Ty),
+  eff: Option(Row),
+  claims: DeclClaims
+}
+
+-- | A declaration with no return annotation.
+pub fn unannotated() : Returned =
+  Returned { ty = None, eff = None, claims = no_claims() }
+
+-- | A return annotation from its result type and optional effect row.
+pub fn returned(ty : Ty, row : Option(Row)) : Returned =
+  let (ret, eff) =
+    match row of
+      None => (ty, None)
+      Some(r) => attach_decl_effect(ty, r)
+  let (kept, claims) = lift_decl_claims(ret)
+  Returned { ty = Some(kept), eff = eff, claims = claims }
+
+-- | Refuse the retired form that put the effect row before the result.
+pub fn retired_return(span : Span) : Result(a, Diagnostic) =
+  refused(
+      span,
+      "the effect row now follows the result type: write `: Result ! \{Effects\}` instead of `: !\{Effects\} Result`",
+    )
+
+-- | A binder before its position in the parameter list is known.
+pub fn param(
+  is_borrow : Bool,
+  pat : Sp(Pat),
+  ty : Option(Ty),
+  dflt : Option(Sp(Expr))
+) : Param =
+  let (name, kept) =
+    match pat.node of
+      PVar(n) => (n, None)
+      PWild => ("_", None)
+      _ => ("arg@", Some(pat))
+  Param {
+    name = name,
+    pat = kept,
+    ty = ty,
+    is_borrow = is_borrow,
+    dflt = dflt
+  }
+
+-- | Name each parameter that is a pattern after its position.
+pub fn numbered(at : Int, params : List(Param)) : List(Param) =
+  match params of
+    [] => []
+    p :: rest =>
+      let named =
+        match p.pat of
+          None => p
+          Some(_) => Param { ..p, name = "arg@{at}" }
+      named :: numbered(at + 1, rest)
+
+-- | The test flag and totality claim spelled by the words before `fn`.
+pub fn fn_mods(
+  words : List(String),
+  span : Span
+) : Result((Bool, Option(String)), Diagnostic) =
+  match classify_fn_mod_words(words) of
+    Some(mods) => Ok(mods)
+    None =>
+      let text = str_join(" ", words)
+      refused(
+          span,
+          "`{text}` is not a declaration modifier; expected `test`, `total`, or `assume total` before `fn`",
+        )
+
+-- | The largest allocation budget a `fip` annotation can state.
+let max_fip_budget = 4294967295
+
+-- | The allocation budget of a `fip` annotation, as the text the tree stores.
+pub fn fip_budget(raw : String, span : Span) : Result(String, Diagnostic) =
+  match split_int(raw) of
+    (digits, SufNone) =>
+      match parse_int(digits) of
+        Some(0) => Ok("")
+        Some(n) if n <= max_fip_budget => Ok("({digits})")
+        _ => refused(span, "allocation budget `{digits}` is out of range")
+    _ =>
+      refused(
+          span,
+          "an allocation budget is a plain integer; drop the width suffix",
+        )
+
+fn is_type_kind(k : Kind) : Bool =
+  match k of
+    KType => true
+    _ => false
+
+-- | A top-level `let`: a declaration without parameters or claims.
+pub fn constant(
+  name : String,
+  ty : Option(Ty),
+  body : Sp(Expr),
+  span : Span
+) : ItemOf =
+  let decl =
+    Decl {
+      name = name,
+      params = [],
+      ret = ty,
+      eff = None,
+      constraints = [],
+      body = body,
+      wheres = [],
+      reqs = [],
+      enss = [],
+      measure = None,
+      is_test = false,
+      totality = None,
+      fip_word = None,
+      is_replayable = false,
+      is_no_alloc = false,
+      is_bounded_stack = false,
+      is_linear = false,
+      span = span
+    }
+  \(vis, dep) -> IDecl { decl = decl, declkind = "const", vis = vis, dep = dep }
+
+-- | A data declaration. A newtype whose parameters all have kind `Type`
+-- records no kinds.
+-- lint: allow(L0103)
+pub fn data(
+  nt : Bool,
+  name : String,
+  params : List((String, Kind)),
+  ctors : List(Ctor),
+  derivs : List(Deriving),
+  span : Span
+) : ItemOf =
+  let kinds = map(\(p) -> snd(p), params)
+  \(vis, dep) -> IData { nt = nt, name = name, params = map(\(p) -> fst(p), params), param_kinds = if nt && all(is_type_kind, kinds) then [] else kinds, ctors = ctors, derivs = derivs, span = span, vis = vis, dep = dep }
+
+-- | A newtype declaration, which needs one constructor with one field.
+pub fn newtype_data(
+  name : String,
+  params : List((String, Kind)),
+  ctor : Ctor,
+  derivs : List(Deriving),
+  span : Span
+) : Result(ItemOf, Diagnostic) =
+  let single =
+    match ctor.shape of
+      CPositional([_]) => true
+      CRecord([_]) => true
+      _ => false
+  when_word(
+      single,
+      data(true, name, params, [ctor], derivs, span),
+      span,
+      "a newtype must have exactly one constructor with one field",
+    )
+
+-- | The grade an operation declares. `many` is the default and stores nothing.
+pub fn grade(word : String, span : Span) : Result(Option(String), Diagnostic) =
+  if word == "never" || word == "once" then
+    Ok(Some(word))
+  elif word == "many" then
+    Ok(None)
+  else
+    refused(
+        span,
+        "`{word}` is not a grade: an operation grade is `never`, `once`, or `many`, or omit it for `many`",
+      )
+
+-- | Refuse a braced body where the declaration family uses layout.
+pub fn braced_body(
+  family : String,
+  member : String,
+  span : Span
+) : Result(a, Diagnostic) =
+  refused(
+      span,
+      "{family} bodies use layout: remove the braces and put each {member} on its own indented line",
+    )
+
+-- | A pattern declaration from its clauses. A `view` clause is required.
+pub fn pattern_item(
+  name : String,
+  params : List(String),
+  forty : String,
+  clauses : List(PatternClause),
+  span : Span
+) : Result(ItemOf, Diagnostic) =
+  match (collect_pattern_clauses(name, length(params), clauses, None, None)) of
+    Err(d) => Err(d)
+    Ok((None, _)) => refused(span, "pattern `{name}` needs a `view` clause")
+    Ok((Some(view), make)) =>
+      Ok() fn(vis, dep)
+        IPattern {
+          name = name,
+          params = params,
+          forty = forty,
+          viewfn = view,
+          makefn = make,
+          span = span,
+          vis = vis,
+          dep = dep
+        }
+
+-- | A stable block from its rungs, converters and migrations.
+pub fn stable_item(
+  name : String,
+  entries : List(StableEntry),
+  span : Span
+) : Result(ItemOf, Diagnostic) =
+  let start =
+    StableParts {
+      rungs = [],
+      converters = [],
+      migrations = [],
+      has_migrations = false,
+      saw_body = false
+    }
+  match stable_parts(span, name, start, entries) of
+    Err(d) => Err(d)
+    Ok(parts) =>
+      when_word(
+          not(is_nil(parts.rungs)),
+          \(vis, dep) -> IStable { name = name, rungs = parts.rungs, converters = parts.converters, migrations = parts.migrations, span = span, vis = vis, dep = dep },
+          span,
+          "`stable {name}` declares no version rungs",
+        )
+
+fn stable_parts(
+  span : Span,
+  name : String,
+  parts : StableParts,
+  entries : List(StableEntry)
+) : Result(StableParts, Diagnostic) =
+  match entries of
+    [] => Ok(parts)
+    e :: rest =>
+      match add_stable_entry(span, name, parts, e) of
+        Err(d) => Err(d)
+        Ok(next) => stable_parts(span, name, next, rest)
+
+-- | One migration route between two versions, up and down.
+pub fn version_route(
+  word : String,
+  up : (String, MigrationDir),
+  down : (String, MigrationDir),
+  at_word : Span,
+  span : Span
+) : Result(MigrationRoute, Diagnostic) =
+  if word /= "version" then
+    refused(at_word, expected_word("`auto` or `version(...)`", word))
+  else
+    when_word(
+        fst(up) == "upgrade" && fst(down) == "downgrade",
+        MVersion(snd(up), snd(down)),
+        span,
+        "`version(...)` takes `upgrade = ..., downgrade = ...`",
+      )
+
+-- | `value; rest`.
+pub fn seq(value : Sp(Expr), rest : Sp(Expr), lo : Int, hi : Int) : Sp(Expr) =
+  match try_scrutinee(value) of
+    Some(scrutinee) => build_try_stmt(None, scrutinee, rest, lo)
+    None => authored(ELet("_", value, rest), lo, hi)
+
+-- | `let name = value; rest`.
+pub fn let_stmt(
+  name : Sp(String),
+  value : Sp(Expr),
+  rest : Sp(Expr),
+  lo : Int,
+  hi : Int
+) : Sp(Expr) =
+  match try_scrutinee(value) of
+    Some(scrutinee) =>
+      let binder = authored(PVar(name.node), name.span.lo, name.span.hi)
+      build_try_stmt(Some(binder), scrutinee, rest, lo)
+    None => authored(ELet(name.node, value, rest), lo, hi)
+
+-- | `let pat = value in body`.
+pub fn let_in(
+  pat : Sp(Pat),
+  value : Sp(Expr),
+  body : Sp(Expr),
+  lo : Int
+) : Sp(Expr) =
+  let arm = Arm { pat = pat, guard = None, body = body }
+  synthesized(EMatch(value, [arm]), lo, lo)
+
+-- | A `var` statement and the statements in its scope.
+-- lint: allow(L0103)
+pub fn var_stmt(
+  name : String,
+  ty : Option(Ty),
+  value : Sp(Expr),
+  rest : Sp(Expr),
+  lo : Int,
+  hi : Int
+) : Sp(Expr) =
+  let init =
+    match ty of
+      None => value
+      Some(t) => synthesized(EAnn(value, t), lo, hi)
+  authored(EVarDecl(name, init, rest), lo, hi)
+
+-- | The statements a `with` covers, or the marker for a block that ends there.
+pub fn with_rest(rest : Option(Sp(Expr)), lo : Int, hi : Int) : Sp(Expr) =
+  match rest of
+    Some(body) => body
+    None => authored(EMarker("with"), lo, hi)
+
+-- | A `with` statement: the rest of the block becomes the call's last argument.
+pub fn with_call(
+  binder : Option(String),
+  call : Sp(Expr),
+  rest : Sp(Expr),
+  lo : Int,
+  hi : Int
+) : Sp(Expr) =
+  let params =
+    match binder of
+      None => []
+      Some(name) => [path_param(name, None)]
+  let body = synthesized(ELam(params, rest), lo, lo)
+  let node =
+    match call.node of
+      ECall(head, args) => ECall(head, append(args, [body]))
+      _ => ECall(call, [body])
+  authored(node, lo, hi)
+
+-- | The branches after an `if` that has no `else`, and what follows them.
+pub type OpenIf = OpenIf {
+  branches: List((Sp(Expr), Sp(Expr))),
+  rest: Option(Sp(Expr))
+}
+
+-- | One more `elif` branch in front of an open chain.
+pub fn more_branches(cond : Sp(Expr), yes : Sp(Expr), tail : OpenIf) : OpenIf =
+  OpenIf { ..tail, branches = (cond, yes) :: tail.branches }
+
+-- | An `if` without `else`, closed over the statements that follow it.
+pub fn open_if(
+  cond : Sp(Expr),
+  yes : Sp(Expr),
+  tail : OpenIf,
+  lo : Int,
+  hi : Int
+) : Sp(Expr) =
+  let chain = open_chain(cond, yes, tail.branches, lo)
+  match tail.rest of
+    None => chain
+    Some(rest) => seq(chain, rest, lo, hi)
+
+fn open_chain(
+  cond : Sp(Expr),
+  yes : Sp(Expr),
+  branches : List((Sp(Expr), Sp(Expr))),
+  lo : Int
+) : Sp(Expr) =
+  match branches of
+    [] =>
+      let hi = yes.span.hi
+      authored(EIf(cond, yes, zero_width(EUnit, hi)), lo, hi)
+    (c, y) :: rest =>
+      let no = open_chain(c, y, rest, lo)
+      authored(EIf(cond, yes, no), lo, no.span.hi)
+
+-- | Refuse a word that begins no handler clause.
+pub fn clause_word(word : String, span : Span) : Result(a, Diagnostic) =
+  refused(
+      span,
+      "`{word}` is not a handler clause: write `finally => ...` for the cleanup clause, `return x => ...`, `op(params) resume k => ...`, `once op(params) => ...`, `never op(params) => ...`, or `val name = ...`",
+    )
+
+-- | An operation clause awaiting its body. The tail names the continuation.
+pub fn operation(
+  name : String,
+  params : List(String),
+  tail : Option((String, String)),
+  span : Span
+) : Result((Sp(Expr)) -> HandlerArm, Diagnostic) =
+  match tail of
+    Some((word, k)) if word == "resume" =>
+      Ok(\(body) -> HOp(name, params, k, body))
+    _ =>
+      refused(span, "a multishot clause names its continuation after `resume`")
+
+-- | A clause for an operation graded `once` or `never`.
+pub fn graded_arm(
+  word : String,
+  name : String,
+  params : List(String),
+  body : Sp(Expr),
+  span : Span
+) : Result(HandlerArm, Diagnostic) =
+  if word == "once" then
+    Ok(HOnce(name, params, body))
+  elif word == "never" then
+    Ok(HNever(name, params, body))
+  elif word == "many" then
+    refused(
+        span,
+        "a `many` clause binds a continuation after `resume` and takes no leading grade",
+      )
+  else
+    refused(span, "unknown handler grade (expected `once` or `never`)")
+
+-- | A float operator that is now spelled without its dot.
+pub fn retired(op : String, lo : Int, hi : Int) : Result(String, Diagnostic) =
+  refused(
+      extent(lo, hi),
+      "the float dot-operator `{op}.` was removed: write `{op}`",
+    )
+
+-- | A path literal from the field accesses after `#path`.
+pub fn path_literal(
+  word : String,
+  operand : Sp(Expr),
+  span : Span
+) : Result(Sp(Expr), Diagnostic) =
+  if word /= path_word() then
+    refused(span, "expected `path` after `#` here")
+  else
+    match path_fields(operand, []) of
+      None => refused(span, path_fields_only_msg())
+      Some(fields) => finish_path_literal(fields, span)
+
+-- | A postfix `?` applied to a value.
+pub fn try_mark(value : Sp(Expr), lo : Int, hi : Int) : Sp(Expr) =
+  authored(ECall(zero_width(EMarker("try"), lo), [value]), lo, hi)
+
+-- | A call, with argument names when any argument is labelled.
+pub fn call(
+  callee : Sp(Expr),
+  args : List(Sp(Expr)),
+  names : Option(List(String)),
+  lo : Int,
+  hi : Int
+) : Sp(Expr) =
+  let head =
+    match names of
+      None => callee
+      Some(ns) => authored(EInst(callee, ns), lo, hi)
+  authored(ECall(head, args), lo, hi)
+
+-- | `receiver.name(args)` is a call of `name` with the receiver first.
+pub fn dot_call(
+  receiver : Sp(Expr),
+  name : String,
+  args : List(Sp(Expr)),
+  lo : Int,
+  hi : Int
+) : Sp(Expr) =
+  let head = synthesized(EVar(name), lo, lo)
+  authored(ECall(head, receiver :: args), lo, hi)
+
+-- | The arguments of a call followed by a trailing `fn` block.
+pub fn trailing(
+  args : List(Sp(Expr)),
+  params : List(Param),
+  body : Sp(Expr),
+  lo : Int
+) : List(Sp(Expr)) =
+  append(args, [authored(ELam(params, body), lo, body.span.hi)])
+
+-- | An integer literal split into digits and width suffix.
+pub fn int_literal(raw : String) : Expr =
+  let (digits, suffix) = split_int(raw)
+  EInt(digits, suffix)
+
+-- | An interpolated string as a call over its pieces, which all sit at the
+-- opening quote.
+-- lint: allow(L0103)
+pub fn interpolation(
+  first : String,
+  hole : Sp(Expr),
+  parts : List((String, Sp(Expr))),
+  last : String,
+  lo : Int,
+  hi : Int
+) : Sp(Expr) =
+  let piece = \(s) -> zero_width(EStr(s), lo)
+  let tail = foldr(
+      \(part, rest) -> piece(fst(part)) :: snd(part) :: rest,
+      [piece(last)],
+      parts,
+    )
+  let pieces = piece(first) :: hole :: tail
+  authored(ECall(zero_width(EMarker("interp"), lo), pieces), lo, hi)
+
+-- | `?Con.field.field` starts at a case and goes on through its fields.
+pub fn case_steps(name : String) : List(PathStep) =
+  match split(char_at(".", 0), name) of
+    [] => []
+    ctor :: fields => PSCase(ctor) :: map(PSField, fields)
+
+fn validate_usage_facts(
+  facts : List(String),
+  accepted : List(String)
+) : Result(List(String), String) =
+  match facts of
+    [] =>
+      if is_nil(accepted) then
+        Err("a usage row cannot be empty")
+      else
+        Ok(accepted)
+    fact :: rest =>
+      if not(known_usage_fact(fact)) then
+        Err("unknown usage fact `{fact}`")
+      elif has_name(fact, accepted) then
+        Err("duplicate usage fact `{fact}`")
+      else
+        match conflicting_usage_fact(fact, accepted) of
+          Some(prior) =>
+            Err(
+                "usage facts `{prior}` and `{fact}` contradict each other (same axis)",
+              )
+          None => validate_usage_facts(rest, insert_usage_fact(fact, accepted))
+
+fn known_usage_fact(fact : String) : Bool =
+  fact == "aliased"
+    || fact == "bounded_stack"
+    || fact == "linear"
+    || fact == "local"
+    || fact == "many"
+    || fact == "noalloc"
+    || fact == "noescape"
+    || fact == "once"
+    || fact == "portable"
+    || fact == "unique"
+
+fn usage_axis(fact : String) : String =
+  if fact == "portable" then
+    "mobility"
+  elif fact == "local" || fact == "noescape" then
+    "escape"
+  elif fact == "once" || fact == "many" then
+    "multiplicity"
+  elif fact == "unique" || fact == "aliased" then
+    "aliasing"
+  elif fact == "noalloc" then
+    "allocation"
+  else
+    "fip"
+
+fn usage_axis_exclusive(fact : String) : Bool =
+  fact /= "linear" && fact /= "bounded_stack"
+
+fn conflicting_usage_fact(
+  fact : String,
+  accepted : List(String)
+) : Option(String) =
+  match accepted of
+    [] => None
+    prior :: rest =>
+      if (usage_axis_exclusive(fact) && usage_axis(prior) == usage_axis(fact)) then
+        Some(prior)
+      else
+        conflicting_usage_fact(fact, rest)
+
+fn has_name(fact : String, facts : List(String)) : Bool =
+  match facts of
+    [] => false
+    x :: rest =>
+      if x == fact then
+        true
+      else
+        has_name(fact, rest)
+
+fn insert_usage_fact(fact : String, facts : List(String)) : List(String) =
+  match facts of
+    [] => [fact]
+    x :: rest =>
+      if fact < x then
+        Cons(fact, facts)
+      else
+        Cons(x, insert_usage_fact(fact, rest))
+
+fn duplicate_axis(axes : List(EffLabel), seen : List(String)) : Option(String) =
+  match axes of
+    [] => None
+    axis :: rest =>
+      if has_name(axis.name, seen) then
+        Some(axis.name)
+      else
+        duplicate_axis(rest, Cons(axis.name, seen))
+
+-- The optic literal's reserved binders and the constructor it expands to. A lens
+-- names a whole structure and the one part it focuses; neither binder is
+-- spellable in source, so no name an author writes can collide with them.
+fn path_word() : String = "path"
+
+fn path_whole() : String = "whole@"
+
+fn path_part() : String = "part@"
+
+fn path_lens() : String = "lens"
+
+-- The binder a compound path write reads its focus through.
+fn path_focus() : String = "focus@"
+
+-- Refused when a step focuses more than one place. The literal denotes a lens,
+-- which names exactly one focus, so admitting a fan-out step would change what
+-- the literal is rather than extend it.
+fn path_fields_only_msg() : String =
+  "a path literal takes field steps only (`#path a.b.c`): `each`, `[i]`, `?Ctor` and `where` focus more than one place, so build those with `traversal` instead of a path literal"
+
+-- Refused when an anchored literal names a type and then stops: the anchor only
+-- says what the whole is, so without a field there is nothing to focus.
+fn path_anchor_msg() : String =
+  "an anchored path literal needs at least one field after the type: `#path Type.field`"
+
+-- The field names the operand denotes, outermost first. The operand is whatever
+-- the ordinary expression rules made of the chain, so its root is the first
+-- field rather than a value. Anything focusing something other than one field
+-- chain is refused.
+fn path_fields(e : Sp(Expr), acc : List(String)) : Option(List(String)) =
+  match e.node of
+    -- A qualified head lexes as one dotted token, so the root may carry several
+    -- segments; the caller decides whether the first of them is a type anchor.
+    EVar(root) => Some(append(acc, split(char_at(".", 0), root)))
+    EField(base, field) =>
+      match path_fields(base, acc) of
+        None => None
+        Some(fields) => Some(append(fields, [field]))
+    -- The bracketed read spelling is the same path written another way and
+    -- flattens to the same steps.
+    EReadPath(base, steps) =>
+      match path_fields(base, acc) of
+        None => None
+        Some(fields) => path_step_fields(steps, fields)
+    _ => None
+
+fn path_step_fields(
+  steps : List(PathStep),
+  acc : List(String)
+) : Option(List(String)) =
+  match steps of
+    [] => Some(acc)
+    step :: rest =>
+      match step of
+        PSField(field) => path_step_fields(rest, append(acc, [field]))
+        _ => None
+
+fn path_param(name : String, ty : Option(Ty)) : Param =
+  Param {
+    name = name,
+    pat = None,
+    ty = ty,
+    is_borrow = false,
+    dflt = None
+  }
+
+-- Read the chain out of the whole, one field at a time.
+fn path_read(fields : List(String), acc : Sp(Expr), span : Span) : Sp(Expr) =
+  match fields of
+    [] => acc
+    field :: rest =>
+      path_read(rest, authored(EField(acc, field), span.lo, span.hi), span)
+
+-- The lens the literal expands to: a getter that reads the chain and a setter
+-- that writes it back. Every piece stands for the one form the author wrote, so
+-- all of them carry the literal's own extent; only the call itself is
+-- synthesized, since that is the node the formatter restores the surface from.
+fn path_lens_expr(
+  fields : List(String),
+  whole_ty : Option(Ty),
+  span : Span
+) : Sp(Expr) =
+  let read =
+    path_read(fields, authored(EVar(path_whole()), span.lo, span.hi), span)
+  let getter =
+    authored(ELam([path_param(path_whole(), whole_ty)], read), span.lo, span.hi)
+  let update = PathUpdate {
+    path = map(\(field) -> PSField(field), fields),
+    op = POSet(authored(EVar(path_part()), span.lo, span.hi))
+  }
+  let write = authored(
+      EPathUpdate(authored(EVar(path_whole()), span.lo, span.hi), [update]),
+      span.lo,
+      span.hi,
+    )
+  let setter = authored(
+      ELam(
+          [path_param(path_whole(), whole_ty), path_param(path_part(), None)],
+          write,
+        ),
+      span.lo,
+      span.hi,
+    )
+  synthesized(
+      ECall(authored(EVar(path_lens()), span.lo, span.hi), [getter, setter]),
+      span.lo,
+      span.hi,
+    )
+
+fn finish_path_literal(
+  all : List(String),
+  span : Span
+) : Result(Sp(Expr), Diagnostic) =
+  match all of
+    [] => Err(refuse(span, path_anchor_msg()))
+    head :: rest =>
+      -- An uppercase head is a root-type anchor rather than a field, since
+      -- fields are lowercase. It rides both binders as an ordinary annotation,
+      -- which is what lets the literal sit inline where nothing else names the
+      -- whole type.
+      if str_len(head) > 0 && is_upper(char_at(head, 0)) then
+        match rest of
+          [] => Err(refuse(span, path_anchor_msg()))
+          _ => Ok(path_lens_expr(rest, Some(TyCon(head, Nil)), span))
+      else
+        Ok(path_lens_expr(all, None, span))
+
+-- `p <op>= e` at a path focus: a modifier that reads the focus, applies the
+-- operator, and writes the result back. The lambda is a node the parser invents
+-- and it stands for the whole update, so it carries the update's extent.
+-- | The path update a compound assignment makes at its focus.
+pub fn compound_path_op(op : String, value : Sp(Expr), span : Span) : PathOp =
+  let focus = authored(EVar(path_focus()), span.lo, span.hi)
+  let body = synthesized(EBin(op, focus, value), span.lo, span.hi)
+  POModify(
+      synthesized(
+          ELam([path_param(path_focus(), None)], body),
+          span.lo,
+          span.hi,
+        ),
+    )
+
+-- A statement compound reads its focus first and sets it, the shape `a[i] += e`
+-- already has, rather than closing over the right operand in a modifier lambda:
+-- the roots here are mutable cells or ambient state, so the re-read is a pure
+-- perform, and with no lambda there is nothing for the escape analysis to
+-- mistake for a captured cell.
+-- | The right side of a compound assignment that reads its target back.
+pub fn compound_read_back(
+  lhs : Sp(Expr),
+  op : String,
+  value : Sp(Expr),
+  span : Span
+) : Sp(Expr) =
+  let read = synthesized(lhs.node, span.lo, span.hi)
+  synthesized(EBin(op, read, value), span.lo, span.hi)
+
+fn assign_lhs_msg() : String =
+  "the left side of `:=` must be a variable, an index `a[i]`, or a field path rooted at a variable (`x.a[i].b`)"
+
+fn compound_lhs_msg() : String =
+  "the left side of a compound assignment must be a variable, an index `a[i]`, or a field path rooted at a variable (`x.a[i].b`)"
+
+-- The two path routes a statement lvalue may take before the plain forms are
+-- tried: a field path rooted at a binder, or one rooted at ambient state.
+fn assign_route(lhs : Sp(Expr), op : PathOp, span : Span) : Option(Sp(Expr)) =
+  match lvalue_path(lhs.node) of
+    Some(LPath(root, steps)) =>
+      if has_field_step(steps) then
+        Some(path_assign(root, steps, op, span))
+      else
+        state_route(lhs, op, span)
+    None => state_route(lhs, op, span)
+
+fn state_route(lhs : Sp(Expr), op : PathOp, span : Span) : Option(Sp(Expr)) =
+  match state_lvalue(lhs.node) of
+    None => None
+    Some(steps) =>
+      match steps of
+        [] => None
+        _ => Some(state_assign(steps, op, span))
+
+-- A statement lvalue flattened to a root binder and the steps taken from it.
+type LPath = LPath(String, List(PathStep))
+
+-- The lvalue shapes a statement assignment accepts beyond a bare name: a chain
+-- of field accesses and index steps over a root binder, flattened to the steps
+-- the brace form takes. A dotted (qualified) or uppercase root names a
+-- constructor rather than a binder and is never assignable, so it declines.
+fn lvalue_path(e : Expr) : Option(LPath) =
+  match e of
+    EVar(x) =>
+      if (contains(".", x) || str_len(x) > 0 && is_upper(char_at(x, 0))) then
+        None
+      else
+        Some(LPath(x, Nil))
+    EField(base, field) =>
+      match lvalue_path(base.node) of
+        None => None
+        Some(LPath(root, steps)) =>
+          Some(LPath(root, append(steps, [PSField(field)])))
+    EIndex(base, key) =>
+      match lvalue_path(base.node) of
+        None => None
+        Some(LPath(root, steps)) =>
+          Some(LPath(root, append(steps, [PSIndex(key)])))
+    _ => None
+
+-- Whether a flattened lvalue needs the path route: any field step does. A chain
+-- of index steps alone keeps the older assign forms, so programs written before
+-- the path route existed desugar exactly as they did.
+fn has_field_step(steps : List(PathStep)) : Bool =
+  match steps of
+    [] => false
+    step :: rest =>
+      match step of
+        PSField(_) => true
+        _ => has_field_step(rest)
+
+-- The ambient-state lvalue: a path rooted at a literal `get()` call, as in
+-- `get().metas.next += 1`. The root spells the operation actually performed, so
+-- nothing implicit is invented.
+fn state_lvalue(e : Expr) : Option(List(PathStep)) =
+  match e of
+    ECall(callee, args) =>
+      match args of
+        _ :: _ => None
+        [] =>
+          match callee.node of
+            EVar(name) =>
+              if name == state_get() then
+                Some(Nil)
+              else
+                None
+            _ => None
+    EField(base, field) =>
+      match state_lvalue(base.node) of
+        None => None
+        Some(steps) => Some(append(steps, [PSField(field)]))
+    EIndex(base, key) =>
+      match state_lvalue(base.node) of
+        None => None
+        Some(steps) => Some(append(steps, [PSIndex(key)]))
+    _ => None
+
+-- The ambient-state operations a `get()`-rooted statement stands for.
+fn state_get() : String = "get"
+
+fn state_put() : String = "put"
+
+-- `x.a[i].b OP rhs` is the brace update it abbreviates, `x := { x | a[i].b OP
+-- rhs }`. The brace node is synthesized, which is what the formatter matches on
+-- to restore the statement surface; a hand-written `x := { x | ... }` is
+-- authored and keeps its explicit form.
+fn path_assign(
+  root : String,
+  steps : List(PathStep),
+  op : PathOp,
+  span : Span
+) : Sp(Expr) =
+  let update = synthesized(
+      EPathUpdate(authored(EVar(root), span.lo, span.hi), [
+          PathUpdate { path = steps, op = op },
+        ]),
+      span.lo,
+      span.hi,
+    )
+  authored(EAssign(root, update), span.lo, span.hi)
+
+-- `get().a.b OP rhs` is the longhand it abbreviates, `put({ get() | a.b OP rhs
+-- })`, with both names resolving in the program's own scope. The brace node is
+-- synthesized for the same reason as the binder-rooted form.
+fn state_assign(steps : List(PathStep), op : PathOp, span : Span) : Sp(Expr) =
+  let read = authored(
+      ECall(authored(EVar(state_get()), span.lo, span.hi), []),
+      span.lo,
+      span.hi,
+    )
+  let update = synthesized(
+      EPathUpdate(read, [PathUpdate { path = steps, op = op }]),
+      span.lo,
+      span.hi,
+    )
+  authored(
+      ECall(authored(EVar(state_put()), span.lo, span.hi), [update]),
+      span.lo,
+      span.hi,
+    )
+
+-- `lvalue := value`: assign to a mutable binder, to an index target `a[i]`, or
+-- to a field path, which is the brace update it abbreviates. Any other left side
+-- is refused.
+-- | An assignment to a variable, or an update through a field or index path.
+pub fn build_assign(
+  lhs : Sp(Expr),
+  value : Sp(Expr),
+  span : Span
+) : Result(Sp(Expr), Diagnostic) =
+  match assign_route(lhs, POSet(value), span) of
+    Some(routed) => Ok(routed)
+    None =>
+      match lhs.node of
+        EVar(name) => Ok(authored(EAssign(name, value), span.lo, span.hi))
+        EIndex(recv, key) =>
+          Ok(authored(EIndexAssign(recv, key, value), span.lo, span.hi))
+        _ => Err(refuse(lhs.span, assign_lhs_msg()))
+
+-- | A compound assignment such as `x += e`, to a variable or through a path.
+pub fn build_compound(
+  lhs : Sp(Expr),
+  op : String,
+  value : Sp(Expr),
+  span : Span
+) : Result(Sp(Expr), Diagnostic) =
+  let written = POSet(compound_read_back(lhs, op, value, span))
+  match assign_route(lhs, written, span) of
+    Some(routed) => Ok(routed)
+    None =>
+      match lhs.node of
+        EVar(name) =>
+          let read = authored(EVar(name), span.lo, span.hi)
+          let rhs = synthesized(EBin(op, read, value), span.lo, span.hi)
+          Ok(authored(EAssign(name, rhs), span.lo, span.hi))
+        EIndex(recv, key) =>
+          let read = synthesized(EIndex(recv, key), span.lo, span.hi)
+          let rhs = synthesized(EBin(op, read, value), span.lo, span.hi)
+          Ok(authored(EIndexAssign(recv, key, rhs), span.lo, span.hi))
+        _ => Err(refuse(lhs.span, compound_lhs_msg()))
+
+-- | The byte length of an `i64` or `u64` suffix.
+let width_suffix_len = 3
+
+fn split_int(raw : String) : (String, Suffix) =
+  let n = byte_len(raw)
+  if ends_with("i64", raw) then
+    (surface_int(substring(raw, 0, n - width_suffix_len)), SufI64)
+  elif ends_with("u64", raw) then
+    (surface_int(substring(raw, 0, n - width_suffix_len)), SufU64)
+  else
+    (surface_int(raw), SufNone)
+
+fn try_scrutinee(e : Sp(Expr)) : Option(Sp(Expr)) =
+  match e.node of
+    ECall(head, args) =>
+      match head.node of
+        EMarker(marker) =>
+          if marker == "try" then
+            match args of
+              [scrutinee] => Some(scrutinee)
+              _ => None
+          else
+            None
+        _ => None
+    _ => None
+
+fn build_try_stmt(
+  binder : Option(Sp(Pat)),
+  scrutinee : Sp(Expr),
+  rest : Sp(Expr),
+  lo : Int
+) : Sp(Expr) =
+  let span = scrutinee.span
+  let ok_value =
+    match binder of
+      None => authored(PWild, span.lo, span.hi)
+      Some(pat) => pat
+  let ok = authored(PCtor("Ok", [ok_value]), span.lo, span.hi)
+  let err_value = authored(PVar("e@"), span.lo, span.hi)
+  let err = authored(PCtor("Err", [err_value]), span.lo, span.hi)
+  let err_ctor = authored(EVar("Err"), span.lo, span.hi)
+  let err_var = authored(EVar("e@"), span.lo, span.hi)
+  let rethrow = authored(ECall(err_ctor, [err_var]), span.lo, span.hi)
+  let arms = [
+      Arm { pat = ok, guard = None, body = rest },
+      Arm { pat = err, guard = None, body = rethrow },
+    ]
+  synthesized(EMatch(scrutinee, arms), lo, lo)
+
+-- | A `let` with a pattern, as a match with one arm over the rest of the block.
+pub fn build_pattern_let_stmt(
+  pat : Sp(Pat),
+  value : Sp(Expr),
+  rest : Sp(Expr),
+  lo : Int
+) : Sp(Expr) =
+  match try_scrutinee(value) of
+    Some(scrutinee) => build_try_stmt(Some(pat), scrutinee, rest, lo)
+    None =>
+      let arm = Arm { pat = pat, guard = None, body = rest }
+      synthesized(EMatch(value, [arm]), lo, lo)
+
+-- `let pat = value else fallback`: a two-arm match whose first arm binds the
+-- rest of the block and whose wildcard arm is the fallback. The wildcard
+-- carries the fallback's span so a pattern that cannot fail reports its dead
+-- arm there.
+-- | A `let ... else`: the fallback runs when the pattern does not match.
+pub fn build_let_else_stmt(
+  pat : Sp(Pat),
+  value : Sp(Expr),
+  fallback : Sp(Expr),
+  rest : Sp(Expr),
+  lo : Int
+) : Sp(Expr) =
+  let wild = authored(PWild, fallback.span.lo, fallback.span.hi)
+  let arms = [
+      Arm { pat = pat, guard = None, body = rest },
+      Arm { pat = wild, guard = None, body = fallback },
+    ]
+  synthesized(EMatch(value, arms), lo, lo)
+
+-- | A parsed pattern-declaration clause before its family-level invariants have
+-- been checked.
+pub type PatternClause = PatternClause { word: String, expr: Sp(Expr), span: Span }
+
+-- | The three surface forms admitted in a stable block share one comma-separated
+-- sequence, but have different ordering rules after parsing.
+pub type StableEntry
+  = SERung(Rung)
+  | SEConverter(Converter)
+  | SEMigrations(List(Migration))
+
+type StableParts = StableParts {
+  rungs: List(Rung),
+  converters: List(Converter),
+  migrations: List(Migration),
+  has_migrations: Bool,
+  saw_body: Bool
+}
+
+fn add_stable_entry(
+  span : Span,
+  family : String,
+  parts : StableParts,
+  entry : StableEntry
+) : Result(StableParts, Diagnostic) =
+  match entry of
+    SERung(rung) =>
+      if parts.saw_body then
+        Err(
+            refuse(
+                rung.span,
+                "rung `{rung.name}` must come before the converters and migrations in `stable {family}`",
+              ),
+          )
+      else
+        Ok(StableParts { ..parts, rungs = append(parts.rungs, [rung]) })
+    SEConverter(converter) =>
+      Ok(
+          StableParts {
+            ..parts,
+            converters = append(parts.converters, [converter]),
+            saw_body = true
+          },
+        )
+    SEMigrations(rows) =>
+      if parts.has_migrations then
+        Err(refuse(span, "`stable {family}` has two migration tables"))
+      else
+        Ok(
+            StableParts {
+              ..parts,
+              migrations = rows,
+              has_migrations = true,
+              saw_body = true
+            },
+          )
+
+fn collect_pattern_clauses(
+  pattern_name : String,
+  make_arity : Int,
+  clauses : List(PatternClause),
+  viewfn : Option(Sp(Expr)),
+  makefn : Option(Sp(Expr))
+) : Result((Option(Sp(Expr)), Option(Sp(Expr))), Diagnostic) =
+  match clauses of
+    [] => Ok((viewfn, makefn))
+    clause :: rest =>
+      let want =
+        if clause.word == "view" then
+          1
+        else
+          make_arity
+      match clause_arity(clause.word, clause.expr) of
+        None =>
+          Err(refuse(clause.span, "`{clause.word}` clause must be a lambda"))
+        Some(got) =>
+          if got /= want then
+            Err(
+                refuse(
+                    clause.span,
+                    "`{clause.word}` for pattern `{pattern_name}` must take {want} argument(s), this lambda takes {got}",
+                  ),
+              )
+          elif clause.word == "view" then
+            match viewfn of
+              Some(_) =>
+                Err(
+                    refuse(
+                        clause.span,
+                        "duplicate `view` clause in pattern `{pattern_name}`",
+                      ),
+                  )
+              None =>
+                collect_pattern_clauses(
+                    pattern_name,
+                    make_arity,
+                    rest,
+                    Some(clause.expr),
+                    makefn,
+                  )
+          else
+            match makefn of
+              Some(_) =>
+                Err(
+                    refuse(
+                        clause.span,
+                        "duplicate `make` clause in pattern `{pattern_name}`",
+                      ),
+                  )
+              None =>
+                collect_pattern_clauses(
+                    pattern_name,
+                    make_arity,
+                    rest,
+                    viewfn,
+                    Some(clause.expr),
+                  )
+
+-- A view may be a class method name. Makes and all other view expressions
+-- remain lambdas, matching the authoritative parse-time normalization.
+fn clause_arity(word : String, e : Sp(Expr)) : Option(Int) =
+  match e.node of
+    ELam(params, _) => Some(length(params))
+    EVar(_) =>
+      if word == "view" then
+        Some(1)
+      else
+        None
+    _ => None
+
+-- | The direction a migration expression names: `auto` or an expression.
+pub fn migration_dir(e : Sp(Expr)) : MigrationDir =
+  match e.node of
+    EVar(name) =>
+      if name == "auto" then
+        DAuto
+      else
+        DExpr(e)
+    _ => DExpr(e)
+
+fn attach_decl_effect(ty : Ty, row : Row) : (Ty, Option(Row)) =
+  match ty of
+    TyFun(params, _, ret) => (TyFun(params, row, ret), None)
+    TyForall(vars, body) =>
+      match attach_decl_effect(body, row) of
+        (body2, None) => (TyForall(vars, body2), None)
+        (_, Some(eff)) => (ty, Some(eff))
+    _ => (ty, Some(row))
+
+fn classify_fn_mod_words(words : List(String)) : Option((Bool, Option(String))) =
+  match words of
+    [] => Some((false, None))
+    [a] =>
+      if a == "test" then
+        Some((true, None))
+      elif a == "total" then
+        Some((false, Some("prove")))
+      else
+        None
+    [a, b] =>
+      if a == "test" && b == "total" then
+        Some((true, Some("prove")))
+      elif a == "assume" && b == "total" then
+        Some((false, Some("assume")))
+      else
+        None
+    [a, b, c] =>
+      if a == "test" && b == "assume" && c == "total" then
+        Some((true, Some("assume")))
+      else
+        None
+    _ => None

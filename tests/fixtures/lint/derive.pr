@@ -1,0 +1,11 @@
+-- | The field has no equality or display instance.
+type Hidden = Hidden(Int)
+
+-- | A valid suggestion.
+pub type Simple = Simple(Int)
+
+-- | Derivation would fail for the hidden field.
+pub type Wrapper = Wrapper(Hidden)
+
+-- | Already has equality.
+pub type Partial = Partial(String) deriving (Eq)

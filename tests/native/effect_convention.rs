@@ -63,6 +63,7 @@ const CASES: &[(&str, &str)] = &[
     ("foreign_choice", "3020\n"),
     ("operation_carrier", "25\n"),
     ("mixed_stores", "8\n"),
+    ("captured_callback", "true\ntrue\ntrue\ntrue\n"),
     ("reified_stream_consumer", "true\nfalse\n"),
     ("masked_ask", "1001\n1100\n1101\n3\n"),
     ("paired_fold_take", "24\n4\n35\n"),

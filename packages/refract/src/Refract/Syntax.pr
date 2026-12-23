@@ -1,0 +1,295 @@
+-- | The grammar tree a `.lr` file parses to.
+
+-- lint: allow-file(L0108)
+import Data.Foldable (elem, find)
+import Data.List (append, map)
+import Data.Maybe (map_option)
+import Data.String (str_join, str_slice)
+import Refract.Layout (carrier, closing, heading, opener, opening)
+
+-- | Verbatim Prism source lifted out of a grammar. Lines are dedented so that
+-- prefixing each one with the same indent preserves layout.
+pub type Code = Code { text: String, at: Int } deriving (Eq, Show)
+
+-- | How a symbol's value reaches the action: dropped, passed by position from
+-- `<X>`, or bound by `<name:X>`.
+pub type Pick = Skip | Chosen | Named(String) deriving (Eq, Show)
+
+-- | A grammar symbol before macro expansion. `Terminal` holds the quoted
+-- spelling. `Lo` and `Hi` are the source positions `@L` and `@R`.
+pub type Sym
+  = Terminal(String)
+  | Rule(String)
+  | Apply(String, List(Sym))
+  | Maybe(Sym)
+  | Many(Sym)
+  | Some1(Sym)
+  | Group(List(Part))
+  | Lo
+  | Hi
+  deriving (Eq, Show)
+
+-- | One symbol of an alternative with its binding.
+pub type Part = Part { pick: Pick, sym: Sym } deriving (Eq, Show)
+
+-- | What an alternative computes. `Try` actions return a `Result`, and an
+-- `Err` stops the parse.
+pub type Action = Default | Do(Code) | Try(Code) deriving (Eq, Show)
+
+-- | The side a precedence tier associates on.
+pub type Side
+  = OnLeft
+  | OnRight
+  | Neither
+  | Both
+  deriving (Eq, Show)
+
+-- | An attribute on a rule or alternative.
+pub type Attr = Level(Int) | Assoc(Side) | Inline deriving (Eq, Show)
+
+-- | One alternative of a rule.
+pub type Alt = Alt {
+  attrs: List(Attr),
+  parts: List(Part),
+  action: Action,
+  at: Int
+} deriving (Eq, Show)
+
+-- | A rule with its parameters and alternatives.
+pub type RuleDef = RuleDef {
+  attrs: List(Attr),
+  public: Bool,
+  name: String,
+  params: List(String),
+  ty: Option(String),
+  alts: List(Alt),
+  at: Int
+} deriving (Eq, Show)
+
+-- | An offside rule: the terminals it inserts and the roles, in the sense of
+-- `Refract.Layout`, of the terminals it watches.
+pub type Block = Block {
+  eager: Bool,
+  always: Bool,
+  open: String,
+  separator: String,
+  close: String,
+  roles: List((String, Int)),
+  at: Int
+} deriving (Eq, Show)
+
+-- | One `extern` entry. `Assign` is `type Location` or `type Error`. `Tokens`
+-- maps terminal spellings to token patterns.
+pub type Extern
+  = Assign(String, Code)
+  | Tokens(String, List((String, Code)))
+  | Comments(Int, List(String))
+  | Layout(Block)
+  deriving (Eq, Show)
+
+-- | What a lexer rule matches: a quoted literal, or the text of a regex.
+pub type Pattern = Exactly(String) | Matching(String) deriving (Eq, Show)
+
+-- | Where a lexer rule leaves the mode stack.
+pub type Move = Stay | Enter(String) | Leave deriving (Eq, Show)
+
+-- | One rule of a lexer. A skipped match makes no token.
+pub type Scan = Scan {
+  shape: Pattern,
+  skipped: Bool,
+  move: Move,
+  action: Action,
+  at: Int
+} deriving (Eq, Show)
+
+-- | A lexer mode. It also has the rules of its parent, which lose to its own.
+pub type Mode = Mode {
+  name: String,
+  parent: Option(String),
+  scans: List(Scan),
+  at: Int
+} deriving (Eq, Show)
+
+-- | A top-level item after the `grammar` line.
+pub type Item
+  = Define(RuleDef)
+  | Outside(List(Extern))
+  | Lexer(Mode)
+  deriving (Eq, Show)
+
+-- | A parsed grammar.
+pub type Grammar = Grammar {
+  uses: List(Code),
+  params: Code,
+  items: List(Item)
+} deriving (Eq, Show)
+
+-- | A fault in a grammar at a byte offset of its source.
+pub type Fault = Fault { at: Int, message: String } deriving (Eq, Show)
+
+-- | The canonical spelling of a symbol, unique per symbol.
+pub fn show_sym(s : Sym) : String =
+  match s of
+    Terminal(t) => t
+    Rule(r) => r
+    Apply(f, xs) => "{f}<{str_join(", ", map(show_sym, xs))}>"
+    Maybe(x) => "{show_sym(x)}?"
+    Many(x) => "{show_sym(x)}*"
+    Some1(x) => "{show_sym(x)}+"
+    Group(ps) => "({str_join(" ", map(show_part, ps))})"
+    Lo => "@L"
+    Hi => "@R"
+
+fn show_part(p : Part) : String =
+  match p.pick of
+    Skip => show_sym(p.sym)
+    Chosen => "<{show_sym(p.sym)}>"
+    Named(n) => "<{n}:{show_sym(p.sym)}>"
+
+-- | Read an attribute such as `precedence(level="1")` from its three words.
+pub fn attribute(
+  at : Int,
+  name : String,
+  key : String,
+  value : String
+) : Result(Attr, Fault) =
+  let word = str_slice(value, 1, byte_len(value) - 1)
+  let bad =
+    Err(Fault { at = at, message = "unknown attribute {name}({key}={value})" })
+  if name == "precedence" && key == "level" then
+    match number(word, 0, 0) of
+      Some(n) => Ok(Level(n))
+      None => bad
+  elif name == "assoc" && key == "side" then
+    let sides =
+      [("left", OnLeft), ("right", OnRight), ("none", Neither), ("all", Both)]
+    match find(\(s) -> fst(s) == word, sides) of
+      Some((_, side)) => Ok(Assoc(side))
+      None => bad
+  else
+    bad
+
+fn number(s : String, i : Int, n : Int) : Option(Int) =
+  if i == byte_len(s) then
+    if i == 0 then
+      None
+    else
+      Some(n)
+  else
+    let d = byte_at(s, i) - 48
+    if d >= 0 && d < 10 then
+      number(s, i + 1, n * 10 + d)
+    else
+      None
+
+fn fault(at : Int, message : String) : Result(a, Fault) =
+  Err(Fault { at = at, message = message })
+
+-- | Read `comment "a" "b";`.
+pub fn comments(
+  at : Int,
+  word : String,
+  spellings : List(String)
+) : Result(Extern, Fault) =
+  if word == "comment" then
+    Ok(Comments(at, spellings))
+  else
+    fault(at, "unknown declaration {word}")
+
+fn is_mode(word : String) : Bool =
+  elem(word, ["eager", "lazy", "always", "deeper"])
+
+-- | Read `layout eager deeper { open = "a"; ... }`.
+pub fn layout(
+  at : Int,
+  word : String,
+  modes : List(String),
+  settings : List((Int, String, List(String)))
+) : Result(Extern, Fault) =
+  let start =
+    Block {
+      eager = elem("eager", modes),
+      always = elem("always", modes),
+      open = "",
+      separator = "",
+      close = "",
+      roles = [],
+      at = at
+    }
+  if not(word == "layout") then
+    fault(at, "unknown declaration {word}")
+  else
+    match find(\(m) -> not(is_mode(m)), modes) of
+      Some(m) => fault(at, "unknown layout mode {m}")
+      None => configure(start, settings)
+
+fn configure(
+  b : Block,
+  settings : List((Int, String, List(String)))
+) : Result(Extern, Fault) =
+  match settings of
+    [] =>
+      if elem("", [b.open, b.separator, b.close]) then
+        fault(b.at, "a layout needs open, separator and close")
+      else
+        Ok(Layout(b))
+    (_, key, [t]) :: rest if key == "open" => configure({ b | open = t }, rest)
+    (_, key, [t]) :: rest if key == "separator" =>
+      configure({ b | separator = t }, rest)
+    (_, key, [t]) :: rest if key == "close" =>
+      configure({ b | close = t }, rest)
+    (at, key, ts) :: rest =>
+      match lookup(key, roles()) of
+        None => fault(at, "unknown layout setting {key}")
+        Some(role) =>
+          let more = map(\(t) -> (t, role), ts)
+          configure({ b | roles = append(more, b.roles) }, rest)
+
+fn roles() : List((String, Int)) =
+  [
+      ("opener", opener),
+      ("carrier", carrier),
+      ("opening", opening),
+      ("closing", closing),
+      ("heading", heading),
+    ]
+
+fn lookup(key : String, xs : List((String, Int))) : Option(Int) =
+  map_option(snd, find(\(x) -> fst(x) == key, xs))
+
+-- | Read the words around the braces of `lexer hole extends code { ... }`.
+pub fn mode(
+  at : Int,
+  words : List(String),
+  scans : List(Scan)
+) : Result(Item, Fault) =
+  let named = \(name, parent) -> Ok(Lexer(Mode { name = name, parent = parent, scans = scans, at = at }))
+  match words of
+    [] => named("", None)
+    [name] => named(name, None)
+    [name, word, parent] if word == "extends" => named(name, Some(parent))
+    _ =>
+      fault(
+          at,
+          "a lexer is written lexer, lexer name or lexer name extends other",
+        )
+
+-- | Read a lexer rule from its shape, the words around it and its action.
+pub fn scan(
+  at : Int,
+  before : List(String),
+  shape : Pattern,
+  after : List(String),
+  action : Action
+) : Result(Scan, Fault) =
+  let made = \(move) -> Scan { shape = shape, skipped = before == ["skip"], move = move, action = action, at = at }
+  if not(before == [] || before == ["skip"]) then
+    fault(at, "only skip can come before a lexer pattern")
+  elif before == ["skip"] && not(action == Default) then
+    fault(at, "a skipped match has no token, so it cannot have an action")
+  else
+    match after of
+      [] => Ok(made(Stay))
+      [word] if word == "pop" => Ok(made(Leave))
+      [word, name] if word == "push" => Ok(made(Enter(name)))
+      _ => fault(at, "only push name or pop can come after a lexer pattern")

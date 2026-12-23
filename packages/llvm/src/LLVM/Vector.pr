@@ -1,0 +1,102 @@
+-- | Fixed vectors and aggregate register values. A vector operation is the
+-- same instruction as its scalar counterpart with vector operands.
+import LLVM.IR (
+  Value, Ty, Vector, Struct, Zero, Poison, Integer, Bits, F32, F64, Ptr, i32,
+  Binary, FAdd, FSub, FMul, FPred, FCmp, Select, Convert, BitCast, ExtractLane,
+  InsertLane, Extract, Insert, Shuffle, type_of
+)
+import LLVM.Builder (Build, build, invalid_ir)
+import Data.Foldable (length)
+import Data.List (map, reverse)
+
+-- | Reinterpret equal-width numeric scalars or vectors without conversion.
+pub fn bitcast(v : Value, dest : Ty) : Value ! {Build} =
+  if type_of(v) == dest then
+    v
+  else
+    build(Convert(BitCast, v, dest))
+
+-- | Add scalar floats or floating lanes.
+pub fn fadd(x : Value, y : Value) : Value ! {Build} = build(Binary(FAdd, x, y))
+
+-- | Subtract scalar floats or floating lanes.
+pub fn fsub(x : Value, y : Value) : Value ! {Build} = build(Binary(FSub, x, y))
+
+-- | Multiply scalar floats or floating lanes.
+pub fn fmul(x : Value, y : Value) : Value ! {Build} = build(Binary(FMul, x, y))
+
+-- | Compare floats. A vector comparison produces one i1 per lane.
+pub fn fcmp(p : FPred, x : Value, y : Value) : Value ! {Build} =
+  build(FCmp(p, x, y))
+
+-- | Select a whole value with i1 or select lane by lane with a vector of i1.
+pub fn select(c : Value, x : Value, y : Value) : Value ! {Build} =
+  build(Select(c, x, y))
+
+fn vector_type(n : Int, elem_ty : Ty) : Ty ! {Build} =
+  if n <= 0 then
+    invalid_ir("empty vector")
+  match elem_ty of
+    Bits(_) | F32 | F64 | Ptr => Vector(n, elem_ty)
+    _ => invalid_ir("invalid lane type")
+
+-- | Broadcast one scalar to a fixed number of lanes.
+pub fn splat(n : Int, x : Value) : Value ! {Build} =
+  let t = vector_type(n, type_of(x))
+  let seed = build(InsertLane(Poison(t), x, Zero(i32)))
+  build(Shuffle(seed, Poison(t), Zero(Vector(n, i32))))
+
+-- | Construct a vector of equal-typed scalar operands in lane order.
+pub fn pack_vector(xs : List(Value)) : Value ! {Build} =
+  match xs of
+    [] => invalid_ir("empty vector")
+    first :: _ =>
+      let t = vector_type(length(xs), type_of(first))
+      var v := Poison(t)
+      var i := 0
+      for x in sof(xs) do
+        v := build(InsertLane(v, x, Integer(i32, i)))
+        i += 1
+      v
+
+-- | Extract a fixed lane. Use ExtractLane directly for a runtime index.
+pub fn lane(v : Value, i : Int) : Value ! {Build} =
+  match type_of(v) of
+    Vector(n, _) =>
+      if i < 0 || i >= n then
+        invalid_ir("lane out of bounds")
+      build(ExtractLane(v, Integer(i32, i)))
+    _ => invalid_ir("expected vector")
+
+-- | Return all lanes in index order.
+pub fn unpack_vector(v : Value) : List(Value) ! {Build} =
+  match type_of(v) of
+    Vector(n, _) =>
+      var xs := []
+      var i := 0
+      while i < n do
+        xs := lane(v, i) :: xs
+        i += 1
+      reverse(xs)
+    _ => invalid_ir("expected vector")
+
+-- | Construct an unpacked literal structure, preserving each field type.
+pub fn pack_struct(xs : List(Value)) : Value ! {Build} =
+  var v := Zero(Struct(map(type_of, xs)))
+  var i := 0
+  for x in sof(xs) do
+    v := build(Insert(v, x, i))
+    i += 1
+  v
+
+-- | Extract fields of a literal structure in declaration order.
+pub fn unpack_struct(v : Value) : List(Value) ! {Build} =
+  match type_of(v) of
+    Struct(ts) =>
+      var xs := []
+      var i := 0
+      for t in sof(ts) do
+        xs := build(Extract(t, v, i)) :: xs
+        i += 1
+      reverse(xs)
+    _ => invalid_ir("expected literal struct")

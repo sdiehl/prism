@@ -1,0 +1,157 @@
+-- | The offside rule. Indentation becomes open, separator and close tokens,
+-- so a grammar for an indented language is an ordinary bracketed grammar.
+
+-- lint: allow-file(L0108)
+import Data.List (foldl, is_nil, reverse)
+
+-- | A layout rule. `eager` makes the whole input one block. `always` opens a
+-- block at the token after any opener. Without it a block opens only where
+-- that token starts a deeper line. `shape` adds up the roles of a token.
+pub type Offside(t) = Offside {
+  eager: Bool,
+  always: Bool,
+  open: t,
+  separator: t,
+  close: t,
+  shape: (t) -> Int
+}
+
+-- | The next token may open a block.
+pub let opener : Int = 1
+
+-- | An opener that stays pending across a bracket group on its own line.
+pub let carrier : Int = 2
+
+-- | Suspends layout until the matching `closing`.
+pub let opening : Int = 4
+
+-- | Ends an `opening`.
+pub let closing : Int = 8
+
+-- | The end of the line this token is on may open a block.
+pub let heading : Int = 16
+
+let lf : Int = 10
+
+type State(t) = State {
+  -- Columns of the open blocks, innermost first.
+  blocks: List(Int),
+  pending: Bool,
+  carrying: Bool,
+  headed: Bool,
+  depth: Int,
+  -- The scan position, and its line and column.
+  at: Int,
+  line: Int,
+  column: Int,
+  started: Bool,
+  hi: Int,
+  out: List((Int, t, Int))
+}
+
+fn has(shape : Int, role : Int) : Bool = shape / role % 2 == 1
+
+-- Columns count characters, so continuation bytes are free.
+fn walk(s : String, i : Int, end : Int, line : Int, column : Int) : (Int, Int) =
+  if i >= end then
+    (line, column)
+  else
+    let c = byte_at(s, i)
+    if c == lf then
+      walk(s, i + 1, end, line + 1, 0)
+    elif c >= 128 && c < 192 then
+      walk(s, i + 1, end, line, column)
+    else
+      walk(s, i + 1, end, line, column + 1)
+
+fn is_deeper(column : Int, blocks : List(Int)) : Bool =
+  match blocks of
+    [] => true
+    top :: _ => column > top
+
+-- Close the blocks a new line has left. An eager outermost block stays open.
+fn settle(
+  o : Offside(t),
+  hi : Int,
+  column : Int,
+  blocks : List(Int),
+  out : List((Int, t, Int))
+) : (List(Int), List((Int, t, Int))) =
+  match blocks of
+    top :: _ if top == column => (blocks, (hi, o.separator, hi) :: out)
+    top :: rest if top > column && not(o.eager && is_nil(rest)) =>
+      settle(o, hi, column, rest, (hi, o.close, hi) :: out)
+    _ => (blocks, out)
+
+fn step(
+  o : Offside(t),
+  s : String,
+  st : State(t),
+  item : (Int, t, Int)
+) : State(t) =
+  let (lo, token, hi) = item
+  let shape = (o.shape)(token)
+  let (line, column) = walk(s, st.at, lo, st.line, st.column)
+  let fresh = not(st.started) || line > st.line
+  let free = st.depth == 0
+  let pending = st.pending || st.headed && fresh && free
+  let first = o.eager && not(st.started)
+  let opens = pending && (o.always || fresh && is_deeper(column, st.blocks))
+  let (blocks, out) =
+    if free && (first || opens) then
+      (column :: st.blocks, (lo, o.open, lo) :: st.out)
+    elif free && fresh then
+      settle(o, st.hi, column, st.blocks, st.out)
+    else
+      (st.blocks, st.out)
+  let carrying =
+    if free then
+      has(shape, carrier) || st.carrying && not(fresh) && has(shape, opening)
+    else
+      st.carrying
+  let depth =
+    if has(shape, opening) then
+      st.depth + 1
+    elif has(shape, closing) then
+      max(0, st.depth - 1)
+    else
+      st.depth
+  let landed = has(shape, closing) && depth == 0 && carrying
+  let end = max(lo, hi - 1)
+  let (line2, column2) = walk(s, lo, end, line, column)
+  State {
+    blocks = blocks,
+    pending = landed || (if free then has(shape, opener) else pending),
+    carrying = carrying && not(landed),
+    headed = has(shape, heading) || st.headed && not(fresh),
+    depth = depth,
+    at = end,
+    line = line2,
+    column = column2,
+    started = true,
+    hi = hi,
+    out = item :: out
+  }
+
+-- | Insert the layout tokens. `s` is the text the token ranges refer to.
+pub fn lay_out(
+  o : Offside(t),
+  s : String,
+  tokens : List((Int, t, Int))
+) : List((Int, t, Int)) =
+  let start =
+    State {
+      blocks = [],
+      pending = false,
+      carrying = false,
+      headed = false,
+      depth = 0,
+      at = 0,
+      line = 0,
+      column = 0,
+      started = false,
+      hi = 0,
+      out = []
+    }
+  let st = foldl(\(st, item) -> step(o, s, st, item), start, tokens)
+  reverse(foldl(\(out, _) -> (st.hi, o.close, st.hi) :: out, st.out, st.blocks))
