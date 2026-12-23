@@ -1,0 +1,116 @@
+-- Exercise vector ABI round trips, saturating casts and object-file metadata.
+-- lint: allow-file(L0108)
+-- lint: allow(L0106)
+import LLVM (..)
+
+fn as_word(bits) = Integer(i64, bits)
+
+fn wide() =
+  let a = param(0)
+  let b = param(1)
+  let pair = pack_vector([a, b])
+  let ints = bitcast(pair, Vector(4, i32))
+  let raised = add(ints, splat(4, Integer(i32, 1)))
+  let same = sub(raised, splat(4, Integer(i32, 1)))
+  let pair_again = bitcast(same, Vector(2, i64))
+  let toggled = build(Binary(Xor, pair_again, Zero(Vector(2, i64))))
+  let ones = splat(2, as_word(-1))
+  let masked = build(Binary(And, toggled, ones))
+  ret(build(Binary(Or, masked, Zero(Vector(2, i64)))))
+
+fn fields() =
+  let words = unpack_vector(param(0))
+  ret(pack_struct(words))
+
+fn check_words(pack, split) =
+  let v = invoke(pack, [as_word(17), as_word(25)])
+  let record = invoke(split, [v])
+  match unpack_struct(record) of
+    [x, y] => icmp(IEq, add(x, y), as_word(42))
+    _ => invalid_ir("expected two words")
+
+fn check_floats() =
+  let one = RealBits(F64, 4607182418800017408u64)
+  let nan = RealBits(F64, 9221120237041090561u64)
+  let xs = pack_vector([nan, one])
+  let ys = splat(2, Zero(F64))
+  let high = select(fcmp(Ogt, xs, ys), xs, ys)
+  let low = select(fcmp(Olt, xs, ys), xs, ys)
+  let diff = fsub(high, low)
+  let single = build(Convert(FPTrunc, lane(diff, 1), F32))
+  let vs = splat(4, single)
+  let squared = fmul(vs, vs)
+  let doubled = fadd(squared, squared)
+  let answer = build(Convert(FPExt, lane(doubled, 3), F64))
+  let ordered = fcmp(Oeq, lane(high, 0), Zero(F64))
+  let correct = fcmp(Oeq, answer, RealBits(F64, 4611686018427387904u64))
+  build(Binary(And, ordered, correct))
+
+fn check_casts(sat, unary) =
+  let nan = RealBits(F64, 9221120237041090561u64)
+  let inf = RealBits(F64, 9218868437227405312u64)
+  let a = icmp(IEq, invoke(sat, [nan]), Zero(i64))
+  let b = icmp(IEq, invoke(sat, [inf]), Word64(9223372036854775807u64))
+  var x := RealBits(F64, 4607182418800017408u64)
+  for f in sof(unary) do
+    x := invoke(f, [x])
+  let same = fcmp(Oeq, x, RealBits(F64, 4607182418800017408u64))
+  build(Binary(And, build(Binary(And, a, b)), same))
+
+fn entry(pack, split, sat, unary) =
+  let a = check_words(pack, split)
+  let b = check_floats()
+  let c = check_casts(sat, unary)
+  let ok = build(Binary(And, a, build(Binary(And, b, c))))
+  let cell = Global("message")
+  let ptr = build(InBoundsGep(i8, cell, [as_word(24)]))
+  let ch = build(Load(i8, ptr))
+  let first = icmp(IEq, ch, Integer(i8, 65))
+  ret(select(build(Binary(And, ok, first)), Zero(i32), Integer(i32, 1)))
+
+fn globals(section) =
+  add_item(ExternalData("observer", Mutable, i64))
+  let text = Bytes(concat("A", str_of_char(chr(0))))
+  let ty = Struct([i64, i64, i64, type_of(text)])
+  let cell = Aggregate(ty, [as_word(-1), as_word(1), as_word(1), text])
+  let aligned = Placement { section = None, alignment = Some(8) }
+  add_item(PlacedData("message", Private, Constant, cell, aligned))
+  let row = Struct([Ptr, Ptr, Ptr, Ptr])
+  let record =
+    Aggregate(row, [Global("main"), Global("message"), NullPtr, NullPtr])
+  let table = Aggregate(ArrayTy(1, row), [record])
+  let placed = Placement { section = Some(section), alignment = Some(8) }
+  add_item(PlacedData("descriptors", Internal, Constant, table, placed))
+  retain_globals(["descriptors"])
+
+fn program(section) =
+  globals(section)
+  let vec = Vector(2, i64)
+  let pack =
+    function("wide", Internal, signature(vec, [i64, i64]), [NoUnwind], wide)
+  let split = function(
+      "fields",
+      Internal,
+      signature(Struct([i64, i64]), [vec]),
+      [],
+      fields,
+    )
+  let sat = intrinsic(SaturateI64)
+  let unary = [
+      intrinsic(FloorF),
+      intrinsic(CeilF),
+      intrinsic(RoundAway),
+      intrinsic(TruncF),
+      intrinsic(SqrtF),
+      intrinsic(AbsF),
+    ]
+  intrinsic(SaturateI64)
+  function("main", External, signature(i32, []), []) fn
+    entry(pack, split, sat, unary)
+  ()
+
+fn main() =
+  let section = arg(0)
+  match assemble("Wide", \() -> program(section)) of
+    Ok(m) => print(render(m))
+    Err(msg) => println(msg)

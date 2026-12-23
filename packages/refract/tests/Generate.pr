@@ -1,0 +1,53 @@
+-- Grammars that are wrong, and what is said about them.
+import Data.String (str_join)
+import Refract (..)
+import Test (expect, expect_text)
+
+fn grammar_of(rules : String) : String =
+  let head = [
+      "use Token (..);",
+      "grammar;",
+      "extern \{",
+      "  type Error = String;",
+      "  enum Token \{ \"a\" => A, \"b\" => B \}",
+      "\}",
+    ]
+  "{str_join("\n", head)}\n{rules}"
+
+fn faults(rules : String) : String =
+  let source = grammar_of(rules)
+  match compile("t.lr", source) of
+    Ok(_) => "accepted"
+    Err(fs) => show_faults("t.lr", source, fs)
+
+-- Expect a fault message that contains `part`.
+fn refuses(part : String, rules : String) =
+  let text = faults(rules)
+  expect(contains(part, text), text)
+
+test fn accepts_a_grammar() =
+  expect_text("accepted", faults("pub S: Unit = \"a\"* \"b\" => ();"))
+
+test fn reports_conflicts() =
+  refuses(
+      "ambiguous after",
+      "pub S: Unit = \{ S \"a\" S => (), \"b\" => () \};",
+    )
+
+test fn reports_unknown_names() =
+  refuses("Missing", "pub S: Unit = Missing => ();")
+  refuses("\"c\"", "pub S: Unit = \"c\" => ();")
+
+test fn reports_rules_that_never_finish() =
+  refuses("S", "pub S: Unit = \"a\" S => ();")
+
+test fn locates_syntax_errors() = refuses("t.lr:7:", "pub S: Unit = = ;")
+
+fn with_lexer(rules : String) : String =
+  "lexer \{ {rules} \} pub S: Unit = \"a\" => ();"
+
+test fn reports_lexers_that_cannot_work() =
+  refuses("matches the empty string", with_lexer("r\"a*\" => A"))
+  refuses("never matches", with_lexer("r\"[a-z]+\" => A, r\"ab\" => B"))
+  refuses("not a terminal", with_lexer("\"c\""))
+  refuses("far", with_lexer("\"a\" push far"))

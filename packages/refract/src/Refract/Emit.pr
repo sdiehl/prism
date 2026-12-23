@@ -1,0 +1,592 @@
+-- | The printer for generated parsers. The module it writes needs only
+-- `Refract.Runtime` and whatever the grammar's own `use` lines name.
+
+-- lint: allow-file(L0106, L0108)
+import Data.Char (is_upper, to_lower_c)
+import Data.Foldable (any, elem, is_empty, length)
+import Data.List (
+  append, concat_map, filter, flatten, foldl, foldr, head, map, range, reverse
+)
+import Data.Map (..)
+import Data.Maybe (..)
+import Data.String (
+  chars, lines_of, split, str_join, str_of_char, str_repeat, str_slice
+)
+import Refract.Automaton (..)
+import Refract.Expand (..)
+import Refract.Lex (literal_end, unquoted)
+import Refract.Runtime (Tables)
+import Refract.Syntax (Code)
+
+type Out = Out {
+  plain: Plain,
+  kinds: Map(String, Int),
+  acts: Map(String, (Int, Act))
+}
+
+fn escape(c : Char) : String =
+  if elem(c, ['\\', '"', '{', '}']) then
+    "\\{str_of_char(c)}"
+  else
+    str_of_char(c)
+
+fn quoted(s : String) : String = "\"{str_join("", map(escape, chars(s)))}\""
+
+fn unique(seen : Map(String, Int), xs : List(String)) : Map(String, Int) =
+  match xs of
+    [] => seen
+    x :: rest =>
+      if map_member(x, seen) then
+        unique(seen, rest)
+      else
+        unique(map_insert(x, map_size(seen), seen), rest)
+
+fn acts_in(r : Recipe) : List(Act) =
+  match r of
+    Call(a, xs) => append(concat_map(acts_in, xs), [a])
+    Present(x) => acts_in(x)
+    Link(x, xs) => append(acts_in(x), acts_in(xs))
+    Flip(x) => acts_in(x)
+    Tuple(xs) => concat_map(acts_in, xs)
+    _ => []
+
+fn gather(
+  seen : Map(String, (Int, Act)),
+  xs : List(Act)
+) : Map(String, (Int, Act)) =
+  match xs of
+    [] => seen
+    a :: rest =>
+      if map_member(a.key, seen) then
+        gather(seen, rest)
+      else
+        gather(map_insert(a.key, (map_size(seen), a), seen), rest)
+
+fn in_order(m : Map(String, (Int, a))) : List((Int, a)) =
+  let pairs = map_from_list(map_values(m))
+  map_to_list(pairs)
+
+fn kind(out : Out, s : Int) : String =
+  let ty = array_get(out.plain.types, s)
+  "LrSem{unwrap_or(0, map_lookup(ty, out.kinds))}"
+
+-- Actions ---------------------------------------------------------------------
+
+fn indent(n : Int, code : String) : String =
+  let pad = str_repeat(" ", n)
+  let line = \(l) -> if byte_len(l) == 0 then l else "{pad}{l}"
+  lines_of(map(line, split(10, code)))
+
+fn show_act(out : Out, i : Int, a : Act) : String =
+  let params = map(\(p) -> "{fst(p)} : {snd(p)}", a.params)
+  let ty =
+    if a.fallible then
+      "Result({a.ty}, {out.plain.error_ty})"
+    else
+      a.ty
+  let head = "fn lr_act_{i}({str_join(", ", params)}) : {ty} ="
+  "-- {a.key}\n{head}\n{indent(2, a.code.text)}"
+
+-- Reductions ------------------------------------------------------------------
+
+-- Fallible calls are bound outside the value they feed, innermost first.
+type Built = Built { text: String, binds: List((String, String)), next: Int }
+
+fn pure_text(text : String, next : Int) : Built =
+  Built { text = text, binds = [], next = next }
+
+fn wrap(f : (String) -> String, b : Built) : Built = { b | text = f(b.text) }
+
+fn build_all(
+  out : Out,
+  n : Int,
+  k : Int,
+  xs : List(Recipe)
+) : (List(String), List((String, String)), Int) =
+  match xs of
+    [] => ([], [], k)
+    x :: rest =>
+      let a = build_recipe(out, n, k, x)
+      let (texts, binds, next) = build_all(out, n, a.next, rest)
+      (a.text :: texts, append(a.binds, binds), next)
+
+fn build_recipe(out : Out, n : Int, k : Int, r : Recipe) : Built =
+  match r of
+    Slot(i) => pure_text("v{i}", k)
+    Start(i) => pure_text(if i == n then "at" else "lo{i}", k)
+    Stop(i) =>
+      pure_text(
+          if i == 0 then "LR.end_of({if n == 0 then "stack" else "rest"})" else "hi{i - 1}",
+          k,
+        )
+    Absent => pure_text("None", k)
+    Empty => pure_text("[]", k)
+    Present(x) => wrap(\(t) -> "Some({t})", build_recipe(out, n, k, x))
+    Flip(Empty) => pure_text("[]", k)
+    Flip(x) => wrap(\(t) -> "LR.in_order({t})", build_recipe(out, n, k, x))
+    Tuple(xs) =>
+      let (texts, binds, next) = build_all(out, n, k, xs)
+      Built { text = "({str_join(", ", texts)})", binds = binds, next = next }
+    Link(x, xs) =>
+      let a = build_recipe(out, n, k, x)
+      let b = build_recipe(out, n, a.next, xs)
+      Built {
+        text = "{a.text} :: {b.text}",
+        binds = append(a.binds, b.binds),
+        next = b.next
+      }
+    Call(act, xs) =>
+      let (texts, binds, next) = build_all(out, n, k, xs)
+      let i = map_or(0, fst, map_lookup(act.key, out.acts))
+      let call = "lr_act_{i}({str_join(", ", texts)})"
+      if act.fallible then
+        let name = "r{next}"
+        let bound = append(binds, [(name, call)])
+        Built { text = name, binds = bound, next = next + 1 }
+      else
+        Built { text = call, binds = binds, next = next }
+
+fn uses(f : (Recipe) -> Bool, r : Recipe) : Bool =
+  f(r) || any(\(x) -> uses(f, x), subrecipes(r))
+
+fn subrecipes(r : Recipe) : List(Recipe) =
+  match r of
+    Call(_, xs) => xs
+    Tuple(xs) => xs
+    Present(x) => [x]
+    Flip(x) => [x]
+    Link(x, xs) => [x, xs]
+    _ => []
+
+fn show_cell(out : Out, p : Production, n : Int, e : (Int, Int)) : String =
+  let (i, s) = e
+  let v =
+    if uses(\(r) -> r == Slot(i), p.recipe) then
+      "{kind(out, s)}(v{i})"
+    else
+      "_"
+  let lo =
+    if i == 0 || uses(\(r) -> r == Start(i), p.recipe) then
+      "lo{i}"
+    else
+      "_"
+  let hi =
+    if i == n - 1 || uses(\(r) -> r == Stop(i + 1), p.recipe) then
+      "hi{i}"
+    else
+      "_"
+  "LR.Cell(_, {v}, {lo}, {hi})"
+
+fn bind_all(
+  binds : List((String, String)),
+  final : String,
+  depth : Int
+) : String =
+  match binds of
+    [] => indent(depth, final)
+    (name, call) :: rest =>
+      lines_of([
+          indent(depth, "match {call} of"),
+          indent(depth + 2, "Err(e) => LR.Refused(e)"),
+          indent(depth + 2, "Ok({name}) =>"),
+          bind_all(rest, final, depth + 4),
+        ])
+
+fn show_reduction(out : Out, i : Int, p : Production) : String =
+  let n = length(p.rhs)
+  let b = build_recipe(out, n, 0, p.recipe)
+  let names = map(\(s) -> " {array_get(out.plain.names, s)}", p.rhs)
+  let title = "-- {array_get(out.plain.names, p.lhs)} ={str_join("", names)}"
+  let ty = "LR.Step(LrSem, {out.plain.error_ty})"
+  let at =
+    if n == 0 || uses(\(r) -> r == Start(n), p.recipe) then
+      "at"
+    else
+      "_at"
+  let head =
+    "fn lr_reduce_{i}(stack : List(LR.Cell(LrSem)), {at} : Int) : {ty} ="
+  let value = "{kind(out, p.lhs)}({b.text})"
+  if n == 0 then
+    lines_of([
+        title,
+        head,
+        bind_all(b.binds, "LR.Reduced({value}, at, at, stack)", 2),
+      ])
+  else
+    let cells = reverse(map(\(e) -> show_cell(out, p, n, e), numbered(p.rhs)))
+    let final = "LR.Reduced({value}, lo0, hi{n - 1}, rest)"
+    lines_of([
+        title,
+        head,
+        "  match stack of",
+        "    {str_join(" :: ", cells)} :: rest =>",
+        bind_all(b.binds, final, 6),
+        "    _ => LR.Corrupt",
+      ])
+
+-- The module ------------------------------------------------------------------
+
+fn show_term(out : Out, e : (Int, Term)) : String =
+  let (i, t) = e
+  let held = map(\(p) -> "v{p}", range(0, t.holes))
+  let value =
+    match held of
+      [] => "token"
+      [v] => v
+      _ => "({str_join(", ", held)})"
+  "    {t.accepts} => ({i}, {kind(out, i)}({value}))"
+
+-- Token patterns may hold a string literal, which Prism patterns cannot. The
+-- entries that differ only in that literal share one arm, and a function
+-- finds the terminal by length, then first byte, then one comparison.
+
+fn cut_literal(s : String, i : Int) : Option((String, String, String)) =
+  if i >= byte_len(s) then
+    None
+  elif byte_at(s, i) == 34 then
+    let j = unwrap_or(byte_len(s), literal_end(s, i))
+    Some((str_slice(s, 0, i), str_slice(s, i, j), str_slice(s, j, byte_len(s))))
+  else
+    cut_literal(s, i + 1)
+
+-- An arm, or a pattern for a spelled token with one spelling and terminal.
+type Arm = Whole(String) | Spelled(String, List((String, Int)))
+
+fn add_arm(out : Out, arms : List(Arm), e : (Int, Term)) : List(Arm) =
+  let (i, t) = e
+  match cut_literal(t.accepts, 0) of
+    None => Whole(show_term(out, e)) :: arms
+    Some((before, word, after)) =>
+      let shape = "{before}word{after}"
+      let same = \(a) -> match a of { Spelled(s, _) => s == shape, _ => false }
+      if any(same, arms) then
+        map(\(a) -> extend(shape, (word, i), a), arms)
+      else
+        Spelled(shape, [(word, i)]) :: arms
+
+fn extend(shape : String, entry : (String, Int), a : Arm) : Arm =
+  match a of
+    Spelled(s, xs) if s == shape => Spelled(s, entry :: xs)
+    _ => a
+
+fn group_by(f : (a) -> Int, xs : List(a)) : List((Int, List(a))) =
+  let add =
+    \(x, m) -> map_insert(f(x), x :: unwrap_or([], map_lookup(f(x), m)), m)
+  map_to_list(foldr(add, Tip, xs))
+
+fn show_case(e : (Int, List(String))) : List(String) =
+  match e of
+    (n, [line]) => ["  {n} => {line}"]
+    (n, body) => "  {n} =>" :: map(\(l) -> "    {l}", body)
+
+fn show_switch(
+  subject : String,
+  other : Int,
+  arms : List((Int, List(String)))
+) : List(String) =
+  flatten([
+      ["match {subject} of"],
+      concat_map(show_case, arms),
+      ["  _ => {other}"],
+    ])
+
+fn show_words(other : Int, xs : List((String, Int))) : List(String) =
+  match xs of
+    [] => ["{other}"]
+    (w, i) :: rest =>
+      match show_words(other, rest) of
+        [last] => ["if word == {w} then", "  {i}", "else", "  {last}"]
+        first :: more =>
+          flatten([["if word == {w} then", "  {i}", "el{first}"], more])
+        [] => []
+
+fn show_spelled(
+  out : Out,
+  other : Int,
+  n : Int,
+  xs : List((String, Int))
+) : String =
+  let size = \((w, _)) -> byte_len(unquoted(w))
+  let first = \((w, _)) -> byte_at(unquoted(w), 0)
+  let inner = \((k, ys)) -> (k, show_switch("byte_at(word, 0)", other, map(\((c, zs)) -> (c, show_words(other, zs)), group_by(first, ys))))
+  let body =
+    show_switch("byte_len(word)", other, map(inner, group_by(size, xs)))
+  lines_of(flatten([
+      [
+          "fn lr_spelled_{n}(token : {out.plain.token_ty}, word : String) : (Int, LrSem) =",
+          "  let i =",
+        ],
+      map(\(l) -> "    {l}", body),
+      ["  (i, {kind(out, other)}(token))"],
+    ]))
+
+fn show_arm(e : (Int, Arm)) : String =
+  match e of
+    (_, Whole(line)) => line
+    (n, Spelled(shape, _)) => "    {shape} => lr_spelled_{n}(token, word)"
+
+-- The classifier. The last terminal is the one for unknown spellings.
+fn show_classify(out : Out) : List(String) =
+  let p = out.plain
+  let arms = numbered(
+      reverse(foldl(\(xs, e) -> add_arm(out, xs, e), [], numbered(p.terms))),
+    )
+  let other = length(p.terms) - 1
+  let head = [
+      "fn lr_classify(token : {p.token_ty}) : (Int, LrSem) =",
+      "  match token of",
+    ]
+  let spelled = \(e) -> match e of { (n, Spelled(_, xs)) => [show_spelled(out, other, n, xs)], _ => [] }
+  lines_of(append(head, map(show_arm, arms))) :: concat_map(spelled, arms)
+
+fn lower(c : Int) : String = string_of_buf(buf_push(buf_empty(), to_lower_c(c)))
+
+-- `BlockExpr` gives `_block_expr`.
+fn snake(s : String, i : Int, small : Bool) : String =
+  if i == byte_len(s) then
+    ""
+  else
+    let c = byte_at(s, i)
+    let gap =
+      if i == 0 && not(c == 95) || is_upper(c) && small then
+        "_"
+      else
+        ""
+    "{gap}{lower(c)}{snake(s, i + 1, not(is_upper(c)) && not(c == 95))}"
+
+-- What a public parser does to its input before the machine reads it.
+fn prepared(p : Plain) : (String, String) =
+  let kept =
+    if is_empty(p.comments) then
+      "tokens"
+    else
+      "TR.without_comments(lr_is_comment, tokens)"
+  match p.layout of
+    None => ("", kept)
+    Some(_) => ("text : String, ", "LY.lay_out(lr_offside(), text, {kept})")
+
+fn show_start(out : Out, single : Bool, e : (Int, (String, String))) : String =
+  let (i, (name, ty)) = e
+  let p = out.plain
+  let sem = "LrSem{unwrap_or(0, map_lookup(ty, out.kinds))}"
+  let other =
+    if single then
+      []
+    else
+      ["    Ok(_) => Err(LR.Damaged)"]
+  let rest =
+    if single then
+      []
+    else
+      ["        _ => Err(LR.Damaged)"]
+  let (text, input) = prepared(p)
+  let tokens = "List((Int, {p.token_ty}, Int))"
+  let fails = "LR.ParseError({p.error_ty})"
+  let run = [
+      "-- | Parse a complete `{name}` from tokens with their source ranges.",
+      "pub fn parse{snake(name, 0, false)}({text}tokens : {tokens}) : Result({ty}, {fails}) =",
+      "  match LR.run_machine(lr_machine(), {i}, {input}) of",
+      "    Err(e) => Err(e)",
+      "    Ok({sem}(v)) => Ok(v)",
+    ]
+  let prefix = [
+      "",
+      "-- | Parse the longest `{name}` at the front of tokens the parser can read as is.",
+      "pub fn prefix{snake(name, 0, false)}(tokens : {tokens}) : Result(LR.Prefix({p.token_ty}, {ty}), {fails}) =",
+      "  match LR.run_prefix(lr_machine(), {i}, tokens) of",
+      "    Err(e) => Err(e)",
+      "    Ok(p) =>",
+      "      match p.value of",
+      "        {sem}(v) => Ok(LR.Prefix(v, p.rest, p.wanted))",
+    ]
+  lines_of(flatten([run, other, prefix, rest]))
+
+fn show_comments(p : Plain) : String =
+  let tests = map(\(i) -> "i == {i}", p.comments)
+  lines_of([
+      "fn lr_is_comment(token : {p.token_ty}) : Bool =",
+      "  let i = fst(lr_classify(token))",
+      "  {str_join(" || ", tests)}",
+      "",
+      "-- | The comments and blank lines in a token stream, in source order.",
+      "pub fn trivia(text : String, tokens : List((Int, {p.token_ty}, Int))) : List(TR.Event({p.token_ty})) =",
+      "  TR.trivia(lr_is_comment, text, tokens)",
+    ])
+
+-- The roles of terminal `i` are byte `i` of a string.
+fn show_offside(p : Plain, o : Offside) : String =
+  let shapes = map(\(n) -> str_of_char(chr(48 + n)), o.shapes)
+  lines_of([
+      "fn lr_offside() : LY.Offside({p.token_ty}) =",
+      "  LY.Offside(",
+      "      {o.eager},",
+      "      {o.always},",
+      "      {o.open},",
+      "      {o.separator},",
+      "      {o.close},",
+      "      \\(token) -> byte_at(\"{str_join("", shapes)}\", fst(lr_classify(token))) - 48,",
+      "    )",
+    ])
+
+fn show_tables(t : Tables) : String =
+  let names = str_join(", ", map(quoted, array_to_list(t.terminals)))
+  let packed = [
+      t.arity,
+      t.target,
+      t.action_row,
+      t.action_check,
+      t.action_next,
+      t.goto_row,
+      t.goto_check,
+      t.goto_next,
+    ]
+  let fields =
+    "array_of_list([{names}])" :: show(t.starts) :: map(quoted, packed)
+  indent(8, str_join(",\n", fields))
+
+-- The lexer -------------------------------------------------------------------
+
+fn lexer_act(p : Plain, e : (Int, (String, Product))) : List(String) =
+  let (i, (_, made)) = e
+  match made of
+    Computed(code, held) => [show_token(i, code, held, p.token_ty)]
+    Checked(code, held) =>
+      [show_token(i, code, held, "Result({p.token_ty}, {p.error_ty})")]
+    _ => []
+
+fn show_token(i : Int, code : Code, held : Bool, ty : String) : String =
+  let param =
+    if held then
+      "lexeme : String"
+    else
+      ""
+  let body = indent(2, fill_hole("lexeme", code.text))
+  "fn lr_token_{i}({param}) : {ty} =\n{body}"
+
+fn token_call(i : Int, held : Bool) : String =
+  if held then
+    "lr_token_{i}(LX.lexeme(text, lo, hi))"
+  else
+    "lr_token_{i}()"
+
+fn lexer_arm(e : (Int, (String, Product))) : String =
+  let (i, (name, made)) = e
+  let value =
+    match made of
+      Nothing => "LX.Skipped"
+      Made(token) => "LX.Produced({token})"
+      Computed(_, held) => "LX.Produced({token_call(i, held)})"
+      Checked(_, held) => "LX.tried({token_call(i, held)})"
+  "    -- {name}\n    {i} => {value}"
+
+fn show_lexer(p : Plain, l : Lexical) : List(String) =
+  let rules = map(\((i, r)) -> (i + 1, r), numbered(l.rules))
+  let a = l.automaton
+  let start = map_or(0, snd, head(l.modes))
+  let tokenize = lines_of([
+      "-- | Split text into tokens with their source ranges.",
+      "pub fn tokenize(text : String) : Result(List((Int, {p.token_ty}, Int)), LR.ParseError({p.error_ty})) =",
+      "  LX.run_lexer(lr_lexer(), {start}, text)",
+    ])
+  let dispatch = lines_of(flatten([
+      [
+          "fn lr_lex(rule : Int, text : String, lo : Int, hi : Int) : LX.Lexed({p.token_ty}, {p.error_ty}) =",
+          "  match rule of",
+        ],
+      map(lexer_arm, rules),
+      ["    _ => LX.Skipped"],
+    ]))
+  let fields = show(a.width) :: map(quoted, [a.classes, a.next, a.accept])
+  let build = lines_of([
+      "fn lr_lexer() : LX.Lexer({p.token_ty}, {p.error_ty}) =",
+      "  LX.Lexer(",
+      "      LX.Automaton(",
+      indent(8, str_join(",\n", fields)),
+      "      ),",
+      "      {quoted(l.moves)},",
+      "      lr_lex,",
+      "    )",
+    ])
+  flatten([
+      [tokenize],
+      concat_map(\(e) -> lexer_act(p, e), rules),
+      [dispatch, build],
+    ])
+
+fn parser_sections(plain : Plain, t : Tables) : List(String) =
+  let count = length(plain.starts)
+  let first = length(plain.terms) + 1
+  let types = array_to_list(plain.types)
+  let live = filter(
+      \(e) -> fst(e) < first - 1 || fst(e) >= first + count,
+      numbered(types),
+    )
+  let kinds = unique(Tip, map(snd, live))
+  let real = filter(\(e) -> fst(e) >= count, numbered(plain.productions))
+  let recipes = map(\(e : (Int, Production)) -> snd(e).recipe, real)
+  let out = Out {
+    plain = plain,
+    kinds = kinds,
+    acts = gather(Tip, concat_map(acts_in, recipes))
+  }
+  let named = map_to_list(
+      map_from_list(map(\(e) -> (snd(e), fst(e)), map_to_list(kinds))),
+    )
+  let sums = map(\(e) -> "LrSem{fst(e)}({snd(e)})", named)
+  let sem = "type LrSem\n  = {str_join("\n  | ", sums)}"
+  let step = "LR.Step(LrSem, {plain.error_ty})"
+  let machine = "LR.Machine({plain.token_ty}, LrSem, {plain.error_ty})"
+  let dispatch = lines_of(append(append(["fn lr_reduce(p : Int, stack : List(LR.Cell(LrSem)), at : Int) : {step} =", "  match p of"], map(\(e) -> "    {fst(e)} => lr_reduce_{fst(e)}(stack, at)", real)), [
+      "    _ => LR.Corrupt",
+    ]))
+  let build = lines_of([
+      "fn lr_machine() : {machine} =",
+      "  LR.Machine(",
+      "      LR.Tables(",
+      "{show_tables(t)},",
+      "      ),",
+      "      lr_classify,",
+      "      lr_reduce,",
+      "    )",
+    ])
+  flatten([
+      map(
+          \(e) -> show_start(out, map_size(kinds) == 1, e),
+          numbered(plain.starts),
+        ),
+      [sem],
+      map(\(e) -> show_act(out, fst(e), snd(e)), in_order(out.acts)),
+      map(\(e) -> show_reduction(out, fst(e), snd(e)), real),
+      if is_empty(plain.comments) then [] else [show_comments(plain)],
+      map_or([], \(o) -> [show_offside(plain, o)], plain.layout),
+      show_classify(out),
+      [dispatch, build],
+    ])
+
+-- | The source text of a parser module. `source` names the grammar file. There
+-- are no tables for a grammar that is only a lexer.
+pub fn render(
+  source : String,
+  uses_ : List(Code),
+  plain : Plain,
+  t : Option(Tables),
+  lexer : Option(Lexical)
+) : String =
+  let imports = map(\(c : Code) -> "import {c.text}", uses_)
+  let header = [
+      "-- Generated by refract from {source}. Do not edit.",
+      "-- lint: allow-file(L0101, L0102, L0103, L0106, L0107, L0108)",
+      lines_of(flatten([
+          imports,
+          if is_some(plain.layout) then ["import Refract.Layout as LY"] else [],
+          ["import Refract.Runtime as LR"],
+          if is_some(lexer) then ["import Refract.Scanner as LX"] else [],
+          if is_empty(plain.comments) then [] else ["import Refract.Trivia as TR"],
+        ])),
+    ]
+  let sections = flatten([
+      header,
+      map_or([], \(x) -> parser_sections(plain, x), t),
+      map_or([], \(l) -> show_lexer(plain, l), lexer),
+    ])
+  "{str_join("\n\n", sections)}\n"

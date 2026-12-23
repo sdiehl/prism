@@ -2283,9 +2283,13 @@ This provides white-box reuse: tools can use the real lexer, parser, representat
 
 ## 26. Bootstrapping and Self-Hosting {#bootstrapping-and-self-hosting}
 
-The compiler is currently written in Rust. The bootstrap path is conventional: Rust is stage 0, it builds the Prism compiler sources as stage 1, and stage 1 builds stage 2. Agreement between stages is the practical fixed-point check.
+The reference compiler is written in Rust. A second compiler, written in Prism, compiles itself to a native fixed point. Rust is stage 0 and builds the Prism compiler's sources as stage 1. Stage 1 builds stage 2, and stage 2 builds stage 3. Stages 2 and 3 agree byte for byte at Typed Core, lowered Core, LLVM IR and the linked executable.
 
-Prism is already bootstrapping itself in pieces. The standard library contains the lexer, layout pass, parser families, syntax codecs, and compiler-facing data structures. The current work brings those pieces together until the compiler can consume its own source and the remaining compiler phases can move into the library. At the endpoint, the compiler is an open compiler architecture: ordinary Prism modules expose the compiler as a standard-library surface, and the compiler can inspect, transform, and rebuild itself.
+The Prism compiler is two programs. The frontend parses, checks and elaborates a project to Typed Core, then optimizes it and lowers effects. The driver inserts ownership operations, emits LLVM IR through the `llvm` package, and calls clang to link the C runtime. Both are built from the standard library's lexer, layout pass, parser families, syntax codecs and compiler-facing data structures.
+
+The fixed point is a claim about the compiler's own sources, not the whole language. It is verified on macOS arm64 at clang `-O0`. The Rust compiler remains the reference: it ships as `prism`, defines the diagnostics, and is the oracle that every program compiled by the Prism compiler is compared against. Both compilers share the C runtime and clang.
+
+At the endpoint, the compiler is an open compiler architecture: ordinary Prism modules expose the compiler as a standard-library surface, and the compiler can inspect, transform, and rebuild itself.
 
 `prism bootstrap check FILE` runs the T1 checker from the `tc` package. Rust first accepts the program and exports `tc-input`, resolved syntax, surface syntax, and checker facts. Prism decodes those artifacts and independently infers the supported declaration subset, including polymorphic effect rows and handlers. Handler type arguments are lexical evidence: anonymous bodies and named private instances share one instantiation with their clauses, while clause bodies remain in the surrounding scope. `Data.Diff` locates the first fact that differs.
 
@@ -2319,7 +2323,7 @@ The `prism-bootstrap-check-v2` report separates parity from coverage. Unsupporte
 
 Two parsers exist today and that is not a permanent arrangement, so the terms under which one of them stops being maintained are written down before the question is live rather than after. Should parser authority move to the Prism implementation, the Rust/LALRPOP parser becomes a diverse comparison oracle for exactly one release and nothing else. Operationally that means the differential and self-parse gates keep running it, a grammar change lands in the Prism parser first and is mirrored into the oracle only so far as keeping the diff meaningful requires, and a divergence between the two is judged with the Prism parser as the authority and the oracle as the second opinion. The release after the transfer either deletes the oracle or records an explicit decision to keep paying for it, with the cost named. The one outcome ruled out in advance is drifting into maintaining two changing grammars because nobody chose, which is the failure this paragraph exists to prevent. A rollback path to the Rust parser stays available during the transition, and it is explicit and visible in the gates rather than a silent production fallback, because a fallback nobody can see is indistinguishable from the transfer not having happened.
 
-This is also a whole-program compiler experiment in the spirit of Stalin and MLton. Rust sets a deliberately high performance bar. Prism sets a second bar by measuring how much shorter the compiler becomes when its own language and libraries express the implementation. The interesting result is the code delta between the Rust implementation and the Prism implementation, not a claim that the bootstrap is finished today.
+This is also a whole-program compiler experiment in the spirit of Stalin and MLton. Rust sets a deliberately high performance bar. Prism sets a second bar by measuring how much shorter the compiler becomes when its own language and libraries express the implementation. The interesting result is the code delta between the Rust implementation and the Prism implementation. The fixed point makes that delta measurable. It does not retire the Rust compiler.
 
 The project is a one-person hobby project built to explore language and compiler architecture. That makes the loop unusually direct: design a feature, use it in the compiler, then measure whether the compiler became clearer, smaller, or faster.
 
@@ -2359,6 +2363,17 @@ The everyday commands: build, run, check, format, inspect, index, document, comp
 | `prism why-output ARTIFACT [OUTPUT]` | Explain how a built artifact or output was produced.                |
 | `prism clean [path]`                 | Remove a project's build artifacts.                                 |
 | `prism repl`                         | Start the interactive shell.                                        |
+
+`prism lint` uses the nearest `prism.toml` for each source file. For example,
+
+```toml
+[lints.prism]
+L0203 = "allow"
+L0202 = "warn"
+L0109 = "deny"
+```
+
+`allow` counts suppressed findings, `warn` reports them without failing, and `deny` fails the command (the default). Local `-- lint: allow(...)` and `-- lint: allow-file(...)` directives still take precedence. `--advisory` keeps findings nonfatal. Unknown rule codes and levels are errors.
 
 Test compilation has an explicit production-neutral boundary. Production mode removes `test fn` declarations before module interfaces, Core identities, and backend artifacts are taken; test mode retains them, validates the restricted signature and effect world, and builds a deterministic manifest whose logical ids, Core digests, and dependency-closure digests are independent of discovery order. The runner synthesizes one private entry point per selected test and evaluates each in a fresh interpreter world, classifying normal return, `fail`, fault, unhandled effect, explicit exit, and harness failure without allowing state or captured output to leak between cases.
 
@@ -2572,6 +2587,7 @@ These are read by the compiler at build time. They select toolchain inputs, cach
 | `PRISM_OPT_LEVEL`            | Core optimizer level used when `-O` is not passed (same values as `-O`).                                                                                                                                                                                                     |
 | `PRISM_SCHEDULER`            | Default cooperative scheduler policy, `cooperative`/`fifo` or `lifo`; overridden by `--scheduler`.                                                                                                                                                                           |
 | `PRISM_ERASURES`             | `0` disables local variable and loop-control erasure before effect lowering.                                                                                                                                                                                                 |
+| `PRISM_EFFECT_ROUTE`         | Restrict effect lowering to one construction: `auto` (default), `selective`, or `cells`, which reifies every operation and skips state specialization. Output is identical on every route; only cost changes.                                                                |
 | `PRISM_PASS_FUEL`            | Limit Core passes and lowering steps. Required conversions still run at zero. Use `scripts/bisect-passes.py FILE [EXPECTED]` with a release build to find the first divergent step.                                                                                          |
 | `PRISM_THREAD_NONTAIL`       | By default the compiler can thread work after a resumption as an answer transformer. Set to `0` to disable this rewrite.                                                                                                                                                     |
 | `PRISM_NATIVE_KONT_FRAMES`   | If set, add frame-preservation flags to native builds so experimental native-kont frame capture is less optimizer-dependent; off by default.                                                                                                                                 |

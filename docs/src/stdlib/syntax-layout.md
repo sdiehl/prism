@@ -20,7 +20,7 @@ Apply layout to the raw tokens of the same source text.
 
 ### `layout`
 
-```prism,sig,h-2cf8f814d72c82ba8a281d255de4fbf6de61d413b70a00dc1e8ebb157678311d
+```prism,sig,h-09b995284412253127c05e0e624fab5260de74ca34234912c328b12fe5f572a0
 layout : (String) -> Result(List(Syntax.Token.Token), Syntax.Lex.LexError)
 ```
 

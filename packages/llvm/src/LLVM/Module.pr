@@ -1,0 +1,95 @@
+-- | Module construction. Function handles retain their signatures so
+-- callers can reuse the exact declaration even for indirect calls.
+import LLVM.IR (
+  Item, TypeDef, Data, PlacedData, ExternalData, Declare, Define, Module,
+  Signature, Value, Global, Call, Normal, Linkage, Attr, ir_module
+)
+import LLVM.Builder (Build, define_with, call, call_void)
+import Data.List (reverse)
+import Data.Map (map_empty, map_insert, map_lookup)
+
+-- | A callable operand with its calling convention and parameter types.
+pub type Function = Function { sig: Signature, address: Value } deriving (Eq, Show)
+
+-- | Append module items, reporting a failed definition once at the boundary.
+pub effect Assemble
+  add_item(Item) : Unit
+  never invalid_module(String) : a
+
+fn symbol(item : Item) : String =
+  match item of
+    TypeDef(name, _) => "%{name}"
+    ExternalData(
+      name,
+      _,
+      _
+    ) | PlacedData(
+      name,
+      _,
+      _,
+      _,
+      _
+    ) | Data(name, _, _, _) | Declare(name, _, _) | Define(name, _, _, _, _, _) =>
+      "@{name}"
+
+fn repeated_declaration(previous : Item, item : Item) : Bool =
+  match item of
+    Declare(_, _, _) | ExternalData(_, _, _) => previous == item
+    _ => false
+
+-- | Collect module items in emission order. Named types have a separate
+-- namespace from global variables and functions.
+pub fn assemble(
+  source : String,
+  body : () -> Unit ! {Assemble}
+) : Result(Module, String) =
+  var seen := map_empty
+  var items := []
+  handle body() with
+    add_item(item) resume k =>
+      let key = symbol(item)
+      match map_lookup(key, seen) of
+        None =>
+          seen := map_insert(key, item, seen)
+          items := item :: items
+          k(())
+        Some(old) =>
+          if repeated_declaration(old, item) then
+            k(())
+          else
+            Err("conflicting definition {key}")
+    never invalid_module(msg) => Err(msg)
+    return _ => Ok(ir_module(source, reverse(items)))
+
+-- | Declare an external function and keep its signature for later calls.
+pub fn declare(
+  name : String,
+  sig : Signature,
+  attrs : List(Attr)
+) : Function ! {Assemble} =
+  add_item(Declare(name, sig, attrs))
+  Function { sig = sig, address = Global(name) }
+
+-- | Add a function in a fresh instruction scope.
+pub fn function(
+  name : String,
+  link : Linkage,
+  sig : Signature,
+  attrs : List(Attr),
+  body : () -> Unit ! {Build}
+) : Function ! {Assemble} =
+  match define_with(name, link, sig, attrs, body) of
+    Ok(item) =>
+      add_item(item)
+      Function { sig = sig, address = Global(name) }
+    Err(msg) => invalid_module(msg)
+
+-- | Call a non-void function using its original signature.
+pub fn invoke(f : Function, args : List(Value)) : Value ! {Build} =
+  call(f.sig, f.address, args)
+
+-- | Call a void function using its original signature.
+pub fn invoke_void(f : Function, args : List(Value)) : Unit ! {Build} =
+  call_void(
+      Call { mode = Normal, sig = f.sig, callee = f.address, args = args },
+    )

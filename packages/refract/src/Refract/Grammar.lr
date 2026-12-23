@@ -1,0 +1,155 @@
+// The grammar of grammars. `Parser.pr` is generated from this file.
+
+use Data.Maybe (is_some);
+use Refract.Lex (..);
+use Refract.Syntax (..);
+
+grammar;
+
+extern {
+    type Location = Int;
+    type Error = Fault;
+
+    enum Token {
+        "grammar" => KwGrammar,
+        "use" => KwUse,
+        "pub" => KwPub,
+        "extern" => KwExtern,
+        "enum" => KwEnum,
+        "lexer" => KwLexer,
+        "type" => KwType,
+        "mut" => KwMut,
+        "name" => Ident(<String>),
+        "name<" => Macro(<String>),
+        "string" => Quoted(<String>),
+        "regex" => Regexp(<String>),
+        ": type" => TyAnn(<String>),
+        "=>" => ActDo(<Code>),
+        "=>?" => ActTry(<Code>),
+        "code" => Raw(<Code>),
+        "@L" => AtL,
+        "@R" => AtR,
+        "#" => Pound,
+        "{" => LBrace,
+        "}" => RBrace,
+        "[" => LBrack,
+        "]" => RBrack,
+        "(" => LParen,
+        ")" => RParen,
+        "<" => LAngle,
+        ">" => RAngle,
+        "," => Comma,
+        ":" => Colon,
+        ";" => Semi,
+        "=" => Equals,
+        "?" => Quest,
+        "*" => Star,
+        "+" => Plus,
+    }
+}
+
+// One or more, separated by commas, with an optional trailing comma.
+Comma<T>: List(T) = {
+    <x:T> <xs:("," <T>)*> ","? => x :: xs,
+};
+
+pub Grammar: Grammar = {
+    <uses:Use*> "grammar" <params:"code"> ";"+ <items:Item*> =>
+        Grammar { uses = uses, params = params, items = items },
+};
+
+Use: Code = "use" <"code"> ";";
+
+Item: Item = {
+    <RuleDef> => Define(<>),
+    "extern" "{" <Extern*> "}" ";"* => Outside(<>),
+    <at:@L> "lexer" <words:"name"*> "{" <scans:Comma<Scan>> "}" ";"* =>?
+        mode(at, words, scans),
+};
+
+Scan: Scan =
+    <at:@L> <before:"name"*> <shape:Pattern> <after:"name"*> <action:Action> =>?
+        scan(at, before, shape, after, action);
+
+Pattern: Pattern = {
+    <"string"> => Exactly(<>),
+    <"regex"> => Matching(<>),
+};
+
+Extern: Extern = {
+    "type" <name:"name"> "=" <code:"code"> ";" => Assign(name, code),
+    "enum" <name:"name"> "{" <entries:Comma<Entry>> "}" => Tokens(name, entries),
+    "enum" <name:"name"> "{" "}" => Tokens(name, []),
+    <at:@L> <word:"name"> <spellings:"string"+> ";" =>? comments(at, word, spellings),
+    <at:@L> <word:"name"> <modes:"name"*> "{" <settings:Setting*> "}" =>?
+        layout(at, word, modes, settings),
+};
+
+Setting: (Int, String, List(String)) = <@L> <"name"> "=" <"string"+> ";";
+
+Entry: (String, Code) = <"string"> <"=>">;
+
+RuleDef: RuleDef = {
+    <attrs:Attr*> <public:"pub"?> <at:@L> <head:Head> <ty:(":" <": type">)?> "=" <alts:Body> =>
+        let (name, params) = head
+        RuleDef {
+          attrs = attrs,
+          public = is_some(public),
+          name = name,
+          params = params,
+          ty = ty,
+          alts = alts,
+          at = at
+        },
+};
+
+Head: (String, List(String)) = {
+    <"name"> => (<>, []),
+    <"name<"> <Comma<"name">> ">" => (<>),
+};
+
+Body: List(Alt) = {
+    "{" <Comma<Alt>> "}" ";"*,
+    <Alt> ";"+ => [<>],
+};
+
+Alt: Alt = {
+    <attrs:Attr*> <at:@L> <parts:Part+> <action:Action> =>
+        Alt { attrs = attrs, parts = parts, action = action, at = at },
+    <attrs:Attr*> <at:@L> <code:"=>"> =>
+        Alt { attrs = attrs, parts = [], action = Do(code), at = at },
+};
+
+Action: Action = {
+    () => Default,
+    <"=>"> => Do(<>),
+    <"=>?"> => Try(<>),
+};
+
+Part: Part = {
+    <Sym> => Part { pick = Skip, sym = <> },
+    "<" <Sym> ">" => Part { pick = Chosen, sym = <> },
+    "<" "mut"? <name:"name"> ":" <sym:Sym> ">" => Part { pick = Named(name), sym = sym },
+};
+
+Sym: Sym = {
+    <Sym> "?" => Maybe(<>),
+    <Sym> "*" => Many(<>),
+    <Sym> "+" => Some1(<>),
+    <"string"> => Terminal(<>),
+    <"name"> => Rule(<>),
+    <"name<"> <Comma<Sym>> ">" => Apply(<>),
+    "(" <Part*> ")" => Group(<>),
+    "@L" => Lo,
+    "@R" => Hi,
+};
+
+Attr: Attr = {
+    "#" "[" <at:@L> <name:"name"> "(" <key:"name"> "=" <value:"string"> ")" "]" =>?
+        attribute(at, name, key, value),
+    "#" "[" <at:@L> <name:"name"> "]" =>?
+        if name == "inline" then
+          Ok(Inline)
+        else
+          Err(Fault { at = at, message = "unknown attribute {name}" }),
+};

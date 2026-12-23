@@ -19,7 +19,9 @@ import Data.List (..)
 import Data.Maybe (..)
 import Data.Result (..)
 import Data.String (..)
-import Json (Json, JNull, JBool, JInt, JFloat, JStr, JArr, JObj, decode, json_error_message)
+import Json (
+  Json, JNull, JBool, JInt, JFloat, JStr, JArr, JObj, decode, json_error_message
+)
 import Syntax.Source (..)
 import Syntax.Token (..)
 import Syntax.Ast (..)

@@ -304,12 +304,12 @@ impl ArtifactIdentity {
         if let Some(limit) = self.pass_fuel {
             rows.push(ArtifactRow::new(ArtifactField::PassFuel, limit.to_string()));
         }
-        match self.effect_route {
-            EffectRoute::Auto => {}
-            EffectRoute::Cells => rows.push(ArtifactRow::new(ArtifactField::EffectRoute, "cells")),
-            EffectRoute::Selective => {
-                rows.push(ArtifactRow::new(ArtifactField::EffectRoute, "selective"));
-            }
+        // The default route is omitted so existing artifact identities stand.
+        if self.effect_route != EffectRoute::Auto {
+            rows.push(ArtifactRow::new(
+                ArtifactField::EffectRoute,
+                self.effect_route.label(),
+            ));
         }
         if !self.thread_nontail {
             rows.push(ArtifactRow::new(ArtifactField::ThreadNontail, "false"));

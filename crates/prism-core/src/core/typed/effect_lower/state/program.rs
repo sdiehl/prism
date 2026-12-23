@@ -10,18 +10,19 @@ use super::super::super::verify::{row_included, union_rows};
 use super::super::abi;
 use super::super::checks::kind_name;
 use super::super::latent;
-use super::super::peel;
 use super::super::walk;
+use super::super::{as_var, peel};
 use super::reify;
 use super::reify::analysis::{self, DriverSites};
+use super::retype::innermost;
 use super::thread::thunk_row;
 use super::thread::Threader;
 use super::uniformity::producer_ops;
 use super::{
-    flow, name_ambient, names, plan_producer, residual_row, returned_ambient, threaded_thunk_type,
-    widen_buried, widen_stored, BTreeMap, BTreeSet, CompSig, CoreFnSig, CoreQuantifier, CoreType,
-    DriftLog, EffRow, FoldPlan, Latent, ProducerPlan, Retyped, Sig, StateAnalysis, Sym, ThunkFlow,
-    TypedBinder, TypedComp, TypedCoreFn, TypedValue, VerifyEnv,
+    binds_ambient, flow, name_ambient, names, plan_producer, residual_row, returned_ambient,
+    threaded_thunk_type, widen_buried, widen_stored, BTreeMap, BTreeSet, CompSig, CoreFnSig,
+    CoreQuantifier, CoreType, DriftLog, EffRow, FoldPlan, Latent, ProducerPlan, Retyped, Sig,
+    StateAnalysis, Sym, ThunkFlow, TypedBinder, TypedComp, TypedCoreFn, TypedValue, VerifyEnv,
 };
 use crate::core::typed::traverse::{Rewrite, Visit};
 use crate::core::typed::{TypedCompKind, TypedValueKind};
@@ -254,14 +255,32 @@ pub fn thread_program(
     };
     // Signature prepass: every call site rebuilds from its callee's
     // transformed signature, so those signatures exist before any body does.
+    let sign = |f: &TypedCoreFn, own: Option<&BTreeSet<Sym>>| {
+        threaded_signature(f, fns, plan, &folded, &threader.cells, own)
+            .map_err(|why| format!("`{}`: {why}", f.name().as_str()))
+    };
     let mut bodies = Vec::with_capacity(fns.len());
     for f in fns {
-        let (sig, params, body) = match threaded_signature(f, fns, plan, &folded, &threader.cells) {
+        let (sig, params, body) = match sign(f, None) {
             Ok(sig) => sig,
-            Err(why) => return analysis.decline(format!("`{}`: {why}", f.name().as_str())),
+            Err(why) => return analysis.decline(why),
         };
         threader.signatures.insert(f.name(), sig);
         bodies.push((params, body));
+    }
+    // Which callbacks bind their own ambient is known once every result type
+    // is; a function taking one is then signed again with it so typed.
+    let own = own_ambients(fns, plan, &folded, &threader.cells, &threader.signatures);
+    for (f, planned) in fns.iter().zip(&mut bodies) {
+        let Some(own) = own.get(&f.name()) else {
+            continue;
+        };
+        let (sig, params, body) = match sign(f, Some(own)) {
+            Ok(sig) => sig,
+            Err(why) => return analysis.decline(why),
+        };
+        threader.signatures.insert(f.name(), sig);
+        *planned = (params, body);
     }
     // The free-monad combinators reified cells call join the program after
     // threading and thread nothing themselves; a continuation handed to one
@@ -780,6 +799,203 @@ fn minted_analysis(fns: &[TypedCoreFn], latent: &Latent, flow: &ThunkFlow) -> (L
     (extended, flow)
 }
 
+/// Whether `ty` is a carrier whose own residual row is closed: the one shape
+/// that, kept past the scope building it, binds the row it is forced at.
+fn closed_carrier(ty: &CoreType, plan: &FoldPlan, env: &VerifyEnv) -> bool {
+    let CoreType::Thunk(inner) = ty else {
+        return false;
+    };
+    let CoreType::Function(fun) = inner.result() else {
+        return false;
+    };
+    matches!(
+        residual_row(fun.body().effects(), &plan.ops, env).tail(),
+        EffRow::Empty
+    )
+}
+
+/// A carrier a direct call hands a callee position.
+type Handed = (Sym, usize, BTreeSet<Sym>);
+
+/// What one function does with the carriers it builds and is handed, each
+/// taken as the names forcing it forces: a lambda the names its body does, a
+/// read of a name that name.
+///
+/// A lambda stored in data, or returned at a type that binds its ambient, is
+/// forced at a row its force site names and takes its evidence there. A
+/// callback it forces receives that evidence, so the callback cannot be typed
+/// at the one row the function itself runs at.
+struct Kept<'a> {
+    plan: &'a FoldPlan,
+    env: &'a VerifyEnv,
+    /// Each name bound to a carrier.
+    bound: BTreeMap<Sym, BTreeSet<Sym>>,
+    /// The carriers a store or the result holds.
+    held: BTreeSet<Sym>,
+    handed: Vec<Handed>,
+}
+
+impl Kept<'_> {
+    fn carrier(&self, v: &TypedValue) -> Option<BTreeSet<Sym>> {
+        let v = peel(innermost(v));
+        let TypedValueKind::Thunk(c) = &v.kind else {
+            return as_var(v).map(|name| BTreeSet::from([name]));
+        };
+        let closed = matches!(c.kind(), TypedCompKind::Lam(..))
+            && closed_carrier(v.ty(), self.plan, self.env);
+        closed.then(|| {
+            let forced = walk::subterms(c).filter_map(|sub| match sub.kind() {
+                TypedCompKind::App { callee, .. } => match callee.kind() {
+                    TypedCompKind::Force(v) => as_var(innermost(v)),
+                    _ => None,
+                },
+                _ => None,
+            });
+            forced.collect()
+        })
+    }
+
+    /// Every name forcing `carrier` forces, read through each binding.
+    fn forced(&self, carrier: &BTreeSet<Sym>) -> BTreeSet<Sym> {
+        let mut pending: Vec<Sym> = carrier.iter().copied().collect();
+        let mut forced = BTreeSet::new();
+        while let Some(name) = pending.pop() {
+            if forced.insert(name) {
+                pending.extend(self.bound.get(&name).into_iter().flatten());
+            }
+        }
+        forced
+    }
+
+    /// What the carriers `f` keeps force, and what each carrier it hands a
+    /// callee position does; `returned` says its result binds its own ambient.
+    fn callbacks(
+        f: &TypedCoreFn,
+        plan: &FoldPlan,
+        env: &VerifyEnv,
+        returned: bool,
+    ) -> (BTreeSet<Sym>, Vec<Handed>) {
+        let mut kept = Kept {
+            plan,
+            env,
+            bound: BTreeMap::new(),
+            held: BTreeSet::new(),
+            handed: Vec::new(),
+        };
+        kept.walk_comp(f.body());
+        let mut tails = if returned { vec![f.body()] } else { Vec::new() };
+        while let Some(c) = tails.pop() {
+            match c.kind() {
+                TypedCompKind::Bind(_, _, n) => tails.push(n),
+                TypedCompKind::If(_, t, e) => tails.extend([t.as_ref(), e.as_ref()]),
+                TypedCompKind::Case(_, arms) => tails.extend(arms.iter().map(|(_, b)| b)),
+                TypedCompKind::Return(v) => kept.held.extend(kept.carrier(v).unwrap_or_default()),
+                _ => {}
+            }
+        }
+        let handed = kept.handed.iter();
+        let handed = handed.map(|(callee, index, carrier)| (*callee, *index, kept.forced(carrier)));
+        (kept.forced(&kept.held), handed.collect())
+    }
+}
+
+impl Visit for Kept<'_> {
+    fn value(&mut self, value: &TypedValue) -> bool {
+        let fields: Vec<&TypedValue> = match &value.kind {
+            TypedValueKind::NewtypeRepr { value, .. } => vec![value],
+            TypedValueKind::Ctor { fields, .. }
+            | TypedValueKind::Tuple(fields)
+            | TypedValueKind::UnboxedTuple(fields) => fields.iter().collect(),
+            TypedValueKind::UnboxedRecord(fields) => fields.iter().map(|(_, v)| v).collect(),
+            _ => Vec::new(),
+        };
+        for field in fields {
+            self.held.extend(self.carrier(field).unwrap_or_default());
+        }
+        true
+    }
+
+    fn comp(&mut self, comp: &TypedComp) -> bool {
+        match comp.kind() {
+            TypedCompKind::Bind(first, binder, _) => {
+                if let TypedCompKind::Return(value) = first.kind() {
+                    if let Some(carrier) = self.carrier(value) {
+                        self.bound.insert(binder.name(), carrier);
+                    }
+                }
+            }
+            TypedCompKind::Call { callee, args, .. } => {
+                for (index, arg) in args.iter().enumerate() {
+                    if let Some(carrier) = self.carrier(arg) {
+                        self.handed.push((*callee, index, carrier));
+                    }
+                }
+            }
+            _ => {}
+        }
+        true
+    }
+}
+
+/// The callback parameters of each function that bind their own ambient.
+///
+/// A parameter does when a carrier the function keeps forces it, and when the
+/// function hands it, or a lambda forcing it, to a position that itself does.
+/// `signatures` are those every parameter running at its function's row gives.
+fn own_ambients(
+    fns: &[TypedCoreFn],
+    plan: &FoldPlan,
+    analysis: &StateAnalysis<'_>,
+    cells: &BTreeMap<Sym, BTreeSet<usize>>,
+    signatures: &BTreeMap<Sym, CoreFnSig>,
+) -> BTreeMap<Sym, BTreeSet<Sym>> {
+    let StateAnalysis { flow, env, .. } = analysis;
+    let named = |f: &TypedCoreFn, index: usize| f.params().get(index).map(TypedBinder::name);
+    // Only a carrier with a closed residual of its own binds an ambient.
+    let eligible = |f: &TypedCoreFn, name: Sym| {
+        f.params()
+            .iter()
+            .position(|parameter| parameter.name() == name)
+            .is_some_and(|index| {
+                let carries = flow.param.get(&f.name()).and_then(|sigs| sigs.get(index));
+                carries.is_some_and(|sig| sig.iter().any(|m| plan.ops.contains(&m.id)))
+                    && !cells.get(&f.name()).is_some_and(|at| at.contains(&index))
+                    && closed_carrier(&f.sig().params()[index], plan, env)
+            })
+    };
+    let by_name: BTreeMap<Sym, &TypedCoreFn> = fns.iter().map(|f| (f.name(), f)).collect();
+    let mut own: BTreeMap<Sym, BTreeSet<Sym>> = BTreeMap::new();
+    let mut handed = Vec::new();
+    for f in fns {
+        if !f.sig().params().iter().any(threads_at_position) {
+            continue;
+        }
+        let returned = signatures
+            .get(&f.name())
+            .is_some_and(|sig| binds_ambient(sig.body().result()));
+        let (mut kept, hands) = Kept::callbacks(f, plan, env, returned);
+        kept.retain(|name| eligible(f, *name));
+        if !kept.is_empty() {
+            own.insert(f.name(), kept);
+        }
+        handed.extend(hands.into_iter().map(|hand| (f, hand)));
+    }
+    let mut grew = !own.is_empty();
+    while grew {
+        grew = false;
+        for (f, (callee, index, names)) in &handed {
+            let keeps = by_name
+                .get(callee)
+                .and_then(|callee| named(callee, *index))
+                .is_some_and(|name| own.get(callee).is_some_and(|kept| kept.contains(&name)));
+            for name in names.iter().filter(|name| keeps && eligible(f, **name)) {
+                grew |= own.entry(f.name()).or_default().insert(*name);
+            }
+        }
+    }
+    own
+}
+
 /// The signature pass commits the evidence layout and returned operations.
 /// Body construction must not infer either again from the rewritten terms.
 enum BodyPlan {
@@ -800,6 +1016,7 @@ fn threaded_signature(
     plan: &FoldPlan,
     analysis: &StateAnalysis<'_>,
     cells: &BTreeMap<Sym, BTreeSet<usize>>,
+    own: Option<&BTreeSet<Sym>>,
 ) -> Result<(CoreFnSig, Vec<TypedBinder>, BodyPlan), String> {
     let StateAnalysis {
         ids,
@@ -840,6 +1057,12 @@ fn threaded_signature(
         {
             continue;
         }
+        // A callback a kept lambda forces is forced at the row that lambda
+        // binds, so it binds its own the same way; any other runs at the
+        // row this function does.
+        let own = params
+            .get(index)
+            .is_some_and(|parameter| own.is_some_and(|own| own.contains(&parameter.name())));
         let transform = |ty: &CoreType| {
             let buried = widen_buried(ty, plan, ids, env)?;
             if carried.is_empty() || !threads_at_position(&buried) {
@@ -850,13 +1073,14 @@ fn threaded_signature(
                     producer.as_ref().map(|p| &p.row),
                 ))
             } else {
+                let ambient = (!own || !closed_carrier(&buried, plan, env)).then_some(&row);
                 threaded_thunk_type(
                     &buried,
                     &carried,
                     plan,
                     ids,
                     env,
-                    Some(&row),
+                    ambient,
                     Some(f.sig().body().effects()),
                     Some(sig),
                 )

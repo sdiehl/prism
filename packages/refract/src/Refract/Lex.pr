@@ -1,0 +1,395 @@
+-- | The grammar lexer. Embedded Prism (actions, types, token patterns, imports)
+-- is one `Raw` token, found by balancing brackets, so the grammar never needs
+-- to understand it.
+
+-- lint: allow-file(L0108)
+import Data.Char (is_alnum, is_alpha, is_space)
+import Data.List (reverse, map, filter, foldl)
+import Data.Maybe (..)
+import Data.String (rtrim_idx, split, str_join, str_repeat, str_slice, trim)
+import Refract.Syntax (Code, Fault)
+
+-- | A grammar token.
+pub type Token
+  = KwGrammar
+  | KwUse
+  | KwPub
+  | KwExtern
+  | KwEnum
+  | KwLexer
+  | KwType
+  | KwMut
+  | Ident(String)
+  | Macro(String)
+  | Quoted(String)
+  | Regexp(String)
+  | TyAnn(String)
+  | ActDo(Code)
+  | ActTry(Code)
+  | Raw(Code)
+  | AtL
+  | AtR
+  | Pound
+  | LBrace
+  | RBrace
+  | LBrack
+  | RBrack
+  | LParen
+  | RParen
+  | LAngle
+  | RAngle
+  | Comma
+  | Colon
+  | Semi
+  | Equals
+  | Quest
+  | Star
+  | Plus
+  deriving (Eq, Show)
+
+-- Where raw code ends: at `;` only, at `,` `}` or `;`, or at a lone `=`.
+type Stop = AtSemi | AtItem | AtEquals deriving (Eq)
+
+let quote : Int = 34
+
+let slash : Int = 92
+
+let tick : Int = 39
+
+let lf : Int = 10
+
+fn is_name_start(c : Int) : Bool = is_alpha(c) || c == 95
+
+fn is_name(c : Int) : Bool = is_alnum(c) || c == 95
+
+fn peek(s : String, i : Int) : Int =
+  if i < byte_len(s) then
+    byte_at(s, i)
+  else
+    0
+
+fn eol(s : String, i : Int) : Int =
+  if i >= byte_len(s) || byte_at(s, i) == lf then
+    i
+  else
+    eol(s, i + 1)
+
+-- Both comment spellings, since raw code uses `--` and grammars use `//`.
+fn is_comment(s : String, i : Int) : Bool =
+  let c = peek(s, i)
+  (c == 47 || c == 45) && peek(s, i + 1) == c
+
+fn skip(s : String, i : Int) : Int =
+  if is_space(peek(s, i)) then
+    skip(s, i + 1)
+  elif is_comment(s, i) then
+    skip(s, eol(s, i))
+  else
+    i
+
+fn name_end(s : String, i : Int) : Int =
+  if is_name(peek(s, i)) then
+    name_end(s, i + 1)
+  else
+    i
+
+fn is_triple(s : String, i : Int) : Bool =
+  peek(s, i) == quote && peek(s, i + 1) == quote && peek(s, i + 2) == quote
+
+fn triple_end(s : String, i : Int) : Option(Int) =
+  if i >= byte_len(s) then
+    None
+  elif is_triple(s, i) then
+    Some(i + 3)
+  else
+    triple_end(s, i + 1)
+
+-- The offset after a string literal whose body starts at `i`. An
+-- interpolation hole may itself hold strings.
+fn string_end(s : String, i : Int, holes : Bool) : Option(Int) =
+  let c = peek(s, i)
+  if i >= byte_len(s) then
+    None
+  elif c == slash then
+    string_end(s, i + 2, holes)
+  elif c == quote then
+    Some(i + 1)
+  elif holes && c == 123 then
+    match code_end(s, i + 1, AtItem, 0) of
+      Some(j) => string_end(s, j + 1, holes)
+      None => None
+  else
+    string_end(s, i + 1, holes)
+
+-- | The offset after the string literal at `i`.
+pub fn literal_end(s : String, i : Int) : Option(Int) =
+  if is_triple(s, i) then
+    triple_end(s, i + 3)
+  else
+    string_end(s, i + 1, true)
+
+-- | The text a quoted literal from `lex` stands for.
+pub fn unquoted(s : String) : String = unescaped(s, 1, buf_empty())
+
+fn unescaped(s : String, i : Int, out : Buf) : String =
+  if i >= byte_len(s) - 1 then
+    string_of_buf(out)
+  elif byte_at(s, i) /= slash then
+    unescaped(s, i + 1, buf_push(out, byte_at(s, i)))
+  else
+    let c = byte_at(s, i + 1)
+    let meant =
+      if c == 110 then
+        lf
+      elif c == 114 then
+        13
+      elif c == 116 then
+        9
+      else
+        c
+    unescaped(s, i + 2, buf_push(out, meant))
+
+-- A character literal, as opposed to a tick inside or before a name.
+fn char_end(s : String, i : Int) : Int =
+  if peek(s, i + 1) == slash then
+    i + 4
+  elif peek(s, i + 2) == tick then
+    i + 3
+  else
+    i + 1
+
+fn stops(s : String, i : Int, stop : Stop) : Bool =
+  let c = byte_at(s, i)
+  match stop of
+    AtSemi => c == 59
+    AtItem => c == 59 || c == 44 || c == 125
+    AtEquals => c == 61 && peek(s, i + 1) /= 62
+
+-- The offset of the first stopping byte outside brackets and literals.
+-- lint: allow(L0101)
+fn code_end(s : String, i : Int, stop : Stop, depth : Int) : Option(Int) =
+  if i >= byte_len(s) then
+    None
+  else
+    let c = byte_at(s, i)
+    if c == quote then
+      match literal_end(s, i) of
+        Some(j) => code_end(s, j, stop, depth)
+        None => None
+    elif c == tick then
+      code_end(s, char_end(s, i), stop, depth)
+    elif is_comment(s, i) then
+      code_end(s, eol(s, i), stop, depth)
+    elif depth == 0 && stops(s, i, stop) then
+      Some(i)
+    elif c == 40 || c == 91 || c == 123 then
+      code_end(s, i + 1, stop, depth + 1)
+    elif c == 41 || c == 93 || c == 125 then
+      if depth == 0 then
+        None
+      else
+        code_end(s, i + 1, stop, depth - 1)
+    else
+      code_end(s, i + 1, stop, depth)
+
+fn indent_of(line : String, i : Int) : Int =
+  if peek(line, i) == 32 then
+    indent_of(line, i + 1)
+  else
+    i
+
+fn line_start(s : String, i : Int) : Int =
+  if i == 0 || byte_at(s, i - 1) == lf then
+    i
+  else
+    line_start(s, i - 1)
+
+fn unindent(n : Int, line : String) : String =
+  str_slice(line, min(n, indent_of(line, 0)), byte_len(line))
+
+fn padded(n : Int, s : String) : String = "{str_repeat(" ", n)}{s}"
+
+fn has_text(line : String) : Bool = not(trim(line) == "")
+
+-- Normalize the code in `[lo, hi)`. Code on its own line keeps its column.
+-- Code that follows other text on its line keeps its later lines nested.
+fn code_of(s : String, lo : Int, hi : Int) : Code =
+  match split(lf, str_slice(s, lo, hi)) of
+    [] => Code { text = "", at = lo }
+    head :: rest =>
+      let below = filter(has_text, rest)
+      let least = foldl(\(m, l) -> min(m, indent_of(l, 0)), 1000000, below)
+      let start = line_start(s, lo)
+      let fresh = start + indent_of(str_slice(s, start, lo), 0) == lo
+      let col =
+        if fresh then
+          lo - start
+        else
+          max(0, least - 2)
+      let base = min(col, least)
+      let lines =
+        padded(col - base, head) :: map(\(l) -> unindent(base, l), below)
+      Code { text = trim_end(str_join("\n", lines)), at = lo }
+
+fn trim_end(s : String) : String = str_slice(s, 0, rtrim_idx(s, byte_len(s)))
+
+-- lint: allow(L0101)
+fn word(name : String, called : Bool) : Token =
+  if called then
+    Macro(name)
+  elif name == "grammar" then
+    KwGrammar
+  elif name == "use" then
+    KwUse
+  elif name == "pub" then
+    KwPub
+  elif name == "extern" then
+    KwExtern
+  elif name == "enum" then
+    KwEnum
+  elif name == "lexer" then
+    KwLexer
+  elif name == "type" then
+    KwType
+  elif name == "mut" then
+    KwMut
+  else
+    Ident(name)
+
+fn punct(c : Int) : Option(Token) =
+  match c of
+    35 => Some(Pound)
+    40 => Some(LParen)
+    41 => Some(RParen)
+    42 => Some(Star)
+    43 => Some(Plus)
+    44 => Some(Comma)
+    58 => Some(Colon)
+    59 => Some(Semi)
+    60 => Some(LAngle)
+    61 => Some(Equals)
+    62 => Some(RAngle)
+    63 => Some(Quest)
+    91 => Some(LBrack)
+    93 => Some(RBrack)
+    123 => Some(LBrace)
+    125 => Some(RBrace)
+    _ => None
+
+-- The raw region a token opens, if any.
+fn opens(t : Token, prev : Option(Token), angle : Int) : Option(Stop) =
+  match t of
+    KwUse => Some(AtSemi)
+    KwGrammar => Some(AtSemi)
+    Colon =>
+      if angle == 0 then
+        Some(AtEquals)
+      else
+        None
+    Equals =>
+      if prev == Some(KwType) then
+        Some(AtSemi)
+      else
+        None
+    _ => None
+
+type Scan = Scan {
+  pos: Int,
+  angle: Int,
+  -- The token that opened a `type X =` line, or the last token.
+  prev: Option(Token),
+  out: List((Int, Token, Int))
+}
+
+fn emit(st : Scan, lo : Int, t : Token, hi : Int) : Scan =
+  let angle =
+    match t of
+      LAngle => st.angle + 1
+      Macro(_) => st.angle + 1
+      RAngle => max(0, st.angle - 1)
+      Semi => 0
+      _ => st.angle
+  let prev =
+    match (st.prev, t) of
+      (Some(KwType), Ident(_)) => st.prev
+      _ => Some(t)
+  Scan { pos = hi, angle = angle, prev = prev, out = (lo, t, hi) :: st.out }
+
+fn fault(at : Int, message : String) : Result(a, Fault) =
+  Err(Fault { at = at, message = message })
+
+fn raw(
+  s : String,
+  st : Scan,
+  stop : Stop,
+  wrap : (Code) -> Token
+) : Result(Scan, Fault) =
+  let lo = skip(s, st.pos)
+  match code_end(s, lo, stop, 0) of
+    None => fault(st.pos, "this code is never closed")
+    Some(hi) => Ok(emit(st, lo, wrap(code_of(s, lo, hi)), hi))
+
+fn after(
+  s : String,
+  before : Scan,
+  lo : Int,
+  t : Token,
+  hi : Int
+) : Result(Scan, Fault) =
+  let st = emit(before, lo, t, hi)
+  match opens(t, before.prev, before.angle) of
+    None => Ok(st)
+    Some(AtEquals) => raw(s, st, AtEquals, \(c) -> TyAnn(c.text))
+    Some(stop) => raw(s, st, stop, Raw)
+
+-- lint: allow(L0101)
+fn step(s : String, st : Scan) : Result(Scan, Fault) =
+  let i = st.pos
+  let c = byte_at(s, i)
+  if c == 114 && peek(s, i + 1) == quote then
+    match string_end(s, i + 2, false) of
+      Some(j) => Ok(emit(st, i, Regexp(str_slice(s, i + 2, j - 1)), j))
+      None => fault(i, "unterminated regex")
+  elif is_name_start(c) then
+    let j = name_end(s, i)
+    let called = peek(s, j) == 60
+    let end =
+      if called then
+        j + 1
+      else
+        j
+    after(s, st, i, word(str_slice(s, i, j), called), end)
+  elif is_name(c) then
+    let j = name_end(s, i)
+    after(s, st, i, Ident(str_slice(s, i, j)), j)
+  elif c == quote then
+    match string_end(s, i + 1, false) of
+      Some(j) => Ok(emit(st, i, Quoted(str_slice(s, i, j)), j))
+      None => fault(i, "unterminated string")
+  elif c == 61 && peek(s, i + 1) == 62 then
+    if peek(s, i + 2) == 63 then
+      raw(s, { st | pos = i + 3 }, AtItem, ActTry)
+    else
+      raw(s, { st | pos = i + 2 }, AtItem, ActDo)
+  elif c == 64 && peek(s, i + 1) == 76 then
+    Ok(emit(st, i, AtL, i + 2))
+  elif c == 64 && peek(s, i + 1) == 82 then
+    Ok(emit(st, i, AtR, i + 2))
+  else
+    match punct(c) of
+      Some(t) => after(s, st, i, t, i + 1)
+      None => fault(i, "unexpected character")
+
+-- lint: allow(L0105)
+fn scan(s : String, st : Scan) : Result(List((Int, Token, Int)), Fault) =
+  let i = skip(s, st.pos)
+  if i >= byte_len(s) then
+    Ok(reverse(st.out))
+  else
+    match step(s, { st | pos = i }) of
+      Ok(next) => scan(s, next)
+      Err(e) => Err(e)
+
+-- | Tokenize a grammar into `(lo, token, hi)` triples.
+pub fn lex(s : String) : Result(List((Int, Token, Int)), Fault) =
+  scan(s, Scan { pos = 0, angle = 0, prev = None, out = [] })

@@ -1,0 +1,27 @@
+-- | Tokens and arithmetic for the calculator grammar.
+
+-- lint: allow-file(L0108)
+import Data.Maybe (unwrap_or)
+
+-- | One constructor per terminal of `Calc.lr`.
+pub type Token
+  = Number(Int)
+  | Plus
+  | Minus
+  | Times
+  | Divide
+  | Power
+  | Comma
+  | Open
+  | Close
+  deriving (Eq, Show)
+
+-- | The value of a run of digits.
+pub fn number(digits : String) : Int = unwrap_or(0, parse_int(digits))
+
+-- | `a` to the power `b`, for `b` at least zero.
+pub fn power(a : Int, b : Int) : Int =
+  if b <= 0 then
+    1
+  else
+    a * power(a, b - 1)

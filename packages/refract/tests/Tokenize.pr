@@ -1,0 +1,68 @@
+-- Run generated lexers.
+import Data.List (map)
+import Data.String (str_join)
+import Refract.Example.Template (parse_expr, tokenize)
+import Refract.Prism.Lexer as P
+import Refract.Runtime (show_parse_error)
+import Syntax.Lex (lex_code, lex_offset)
+import Syntax.Token (Token, kind_name)
+import Test (expect_text)
+
+fn template(s : String) : String =
+  match tokenize(s) of
+    Err(e) => show_parse_error(\(m : String) -> m, e)
+    Ok(tokens) =>
+      match parse_expr(tokens) of
+        Ok(v) => v
+        Err(e) => show_parse_error(\(m : String) -> m, e)
+
+test fn a_mode_reads_strings_inside_holes_inside_strings() =
+  expect_text("a [x] b", template("\"a \{x\} b\""))
+  expect_text("1[x]2[y]34", template("\"1\{x\}2\{\{y\} + \"3\"\}4\""))
+  expect_text("<[a]>", template("\"<\{\"\{a\}\"\}>\" -- done"))
+  expect_text("\{\"\}", template("\"\\\{\\\"\}\""))
+
+test fn an_action_refuses_a_match() =
+  expect_text("empty hole", template("\"a\{ \}\""))
+  expect_text("unterminated string", template("x + \"abc"))
+  expect_text("unexpected \"é\"", template("x + é"))
+
+fn shown(t : Token) : String =
+  match t.value of
+    Some(v) => "{kind_name(t.kind)}:{v}"
+    None => kind_name(t.kind)
+
+-- The tokens of some Prism text, each with where it ends.
+fn prism(s : String) : String =
+  match P.tokenize(s) of
+    Ok(tokens) => str_join(" ", map(\((_, t, hi)) -> "{shown(t)}@{hi}", tokens))
+    Err(e) => show_parse_error(\(f) -> "{lex_code(f)} at {lex_offset(f)}", e)
+
+test fn the_longest_match_wins_and_then_the_first_rule() =
+  expect_text(
+      "if@2 ident:iffy@7 Int@11 qual:Int.max@19",
+      prism("if iffy Int Int.max"),
+    )
+  expect_text(
+      "int:1@1 ..@3 float:2.5@6 /=.@9 int:7i64@13",
+      prism("1..2.5/=.7i64"),
+    )
+
+test fn a_match_is_measured_in_bytes() =
+  expect_text("char:λ@4 str:→ 😀@14", prism("'λ'\"→ 😀\""))
+
+test fn a_brace_in_a_literal_does_not_end_a_hole() =
+  expect_text(
+      "istart:a@3 char:\}@6 \{@8 \}@10 iend:b@14",
+      prism("\"a\{'\}' \{ \} \}b\""),
+    )
+
+test fn a_raw_string_loses_its_shared_indent() =
+  expect_text(
+      "str:a\n  \"b\"\n@23",
+      prism("r\"\"\"\n  a\n    \"b\"\n\n  \"\"\""),
+    )
+
+test fn a_literal_reports_what_is_wrong_with_it() =
+  expect_text("E7004 at 2", prism("10_.5"))
+  expect_text("E7001 at 2", prism("\"a\{ \}\""))

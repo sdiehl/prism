@@ -1,0 +1,47 @@
+// The raw tokens of Prism: everything before layout. A string with holes is
+// `istart`, the tokens of each hole with `imid` between them, and `iend`.
+
+use Refract.Prism.Literal (..);
+use Syntax.Lex (..);
+use Syntax.Token (..);
+
+grammar;
+
+extern {
+    type Error = LexError;
+
+    enum Token {}
+}
+
+lexer code {
+    skip r"[ \t\f\r\n]+",
+    skip r"--.*",
+
+    r"fn|fip|fbip|replayable|logic|requires|ensures|pub|import|as|type|newtype|stable|opaque|effect|error|throw|try|catch|transact|probe|alias|class|instance|canonical|pattern|deriving|where|given|handle|with|handler|mask|val|return|let|var|borrow|in|for|while|loop|break|continue|do|if|then|else|elif|match|of|each|forall|true|false|using" => fixed(<>),
+    r"Int|Bool|Unit|Float|Char|String|I64|U64" => fixed(<>),
+    r"</>|==\.|/=\.|<=\.|>=\.|->|<-|=>|<\.|>\.|==|/=|<=|>=|&&|\|\||\|>|>>|<<|\+\.|-\.|\+=|-=|\*=|%=|\*\.|/\.|:=|::|\.\.|\?\?|\?\.|<|>|=|\||\\|\+|-|\*|/|%|\^|~|\(|\)|\[|\]|,|:|!|@|#|\.|\?" => fixed(<>),
+    r"\{" push code => fixed(<>),
+    r"\}" pop => fixed(<>),
+
+    r"[a-z_]\w*" => valued(TIdent, <>),
+    r"[A-Z]\w*" => valued(TUid, <>),
+    r"[A-Z]\w*(\.[A-Za-z_]\w*)+" => valued(TQual, <>),
+
+    r"\d[\d_]*([iu]64)?" =>? number(TInt, <>),
+    r"\d[\d_]*(\.[\d_]+([eE][+-]?[\d_]+)?|[eE][+-]?[\d_]+)" =>? number(TFloat, <>),
+    r"'(\\(.|\n)|[^'\\\n])'" => character(<>),
+
+    r"r\"{3}([^\"]|\"{1,2}[^\"])*\"{3}" => raw(<>),
+    r"\"([^\"\\{]|\\(.|\n))*\"" =>? cooked(TStr, <>),
+    r"\"([^\"\\{]|\\(.|\n))*\{" push hole =>? cooked(TIStart, <>),
+    r"\"([^\"\\{]|\\(.|\n))*\{[ \t\f\r\n]*\}" =>? Err(empty_hole(<>)),
+    r"\"([^\"\\{]|\\(.|\n))*" =>? Err(LxUntermStr(0)),
+    r"r\"{3}([^\"]|\"{1,2}[^\"])*" =>? Err(LxUntermStr(0)),
+}
+
+lexer hole extends code {
+    r"\}([^\"\\{]|\\(.|\n))*\{" =>? cooked(TIMid, <>),
+    r"\}([^\"\\{]|\\(.|\n))*\"" pop =>? cooked(TIEnd, <>),
+    r"\}([^\"\\{]|\\(.|\n))*\{[ \t\f\r\n]*\}" =>? Err(empty_hole(<>)),
+    r"\}([^\"\\{]|\\(.|\n))*" =>? Err(LxUntermStr(0)),
+}

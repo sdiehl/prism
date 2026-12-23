@@ -1,0 +1,17 @@
+[package]
+name = "refract"
+version = "0.1.0"
+authors = ["Stephen Diehl <stephen.m.diehl@gmail.com>"]
+maintainers = ["stephen.m.diehl@gmail.com"]
+license = "MIT"
+description = "An LR(1) parser generator whose grammar format is parsed by its own output."
+changes-files = ["../../CHANGELOG.md"]
+license-files = ["../../LICENSE"]
+readme-files = ["README.md"]
+homepage = "https://github.com/sdiehl/prism"
+issues = "https://github.com/sdiehl/prism/issues"
+online-doc = "https://sdiehl.github.io/prism/packages/refract/index.html"
+repo = "git+https://github.com/sdiehl/prism.git"
+
+[bin]
+entry = "src/Main.pr"

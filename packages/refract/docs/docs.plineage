@@ -1,0 +1,509 @@
+{
+  "format": "prism-lineage-graph-v1",
+  "variant": "docs",
+  "nodes": [
+    {
+      "id": "blake3:141417264c9593e14bb5dc76acceb0ada3380a201bec22b0565e5e79967f5a9b",
+      "kind": "artifact",
+      "payload": {
+        "kind": "docs-page",
+        "path": "refract-example-calc.md",
+        "digest_scheme": "blake3",
+        "digest": "141417264c9593e14bb5dc76acceb0ada3380a201bec22b0565e5e79967f5a9b",
+        "bytes": 1336
+      }
+    },
+    {
+      "id": "blake3:1a74c8c23268c1da485cda2fdbef4c8ec42089f1baaa45673b276557a5a017a0",
+      "kind": "artifact",
+      "payload": {
+        "kind": "docs-page",
+        "path": "refract-automaton.md",
+        "digest_scheme": "blake3",
+        "digest": "1a74c8c23268c1da485cda2fdbef4c8ec42089f1baaa45673b276557a5a017a0",
+        "bytes": 1165
+      }
+    },
+    {
+      "id": "blake3:2532e546003a238714d2705f054678edb54486abb2094bd1b3ed911138ba0120",
+      "kind": "artifact",
+      "payload": {
+        "kind": "docs-page",
+        "path": "refract-parser.md",
+        "digest_scheme": "blake3",
+        "digest": "2532e546003a238714d2705f054678edb54486abb2094bd1b3ed911138ba0120",
+        "bytes": 673
+      }
+    },
+    {
+      "id": "blake3:381acb826cd3e493e3c77c3030bdf2f17867c1a6fed0e3f5f154ff0d54c8a726",
+      "kind": "artifact",
+      "payload": {
+        "kind": "docs-page",
+        "path": "refract-trivia.md",
+        "digest_scheme": "blake3",
+        "digest": "381acb826cd3e493e3c77c3030bdf2f17867c1a6fed0e3f5f154ff0d54c8a726",
+        "bytes": 1586
+      }
+    },
+    {
+      "id": "blake3:3a56e4777f8941cc0e98bba9b9e6aa2c54113300b1796fe5cdde73bb77cffed7",
+      "kind": "artifact",
+      "payload": {
+        "kind": "docs-page",
+        "path": "index.md",
+        "digest_scheme": "blake3",
+        "digest": "3a56e4777f8941cc0e98bba9b9e6aa2c54113300b1796fe5cdde73bb77cffed7",
+        "bytes": 3163
+      }
+    },
+    {
+      "id": "blake3:3aab6735fd2ec7ff49e804cd08d961e2b200db84887cd615eb0dac93fec9933d",
+      "kind": "artifact",
+      "payload": {
+        "kind": "docs-page",
+        "path": "refract-prism-literal.md",
+        "digest_scheme": "blake3",
+        "digest": "3aab6735fd2ec7ff49e804cd08d961e2b200db84887cd615eb0dac93fec9933d",
+        "bytes": 1342
+      }
+    },
+    {
+      "id": "blake3:3e75e0a23b6214b3dd0b7693ece1e433843d46cab8d5f0f7c1c0357ce41a5766",
+      "kind": "artifact",
+      "payload": {
+        "kind": "docs-page",
+        "path": "refract-expand.md",
+        "digest_scheme": "blake3",
+        "digest": "3e75e0a23b6214b3dd0b7693ece1e433843d46cab8d5f0f7c1c0357ce41a5766",
+        "bytes": 2885
+      }
+    },
+    {
+      "id": "blake3:4037851d03a3220d347e04e47acfa7d341219f41aa05c8df05057aa9dc325349",
+      "kind": "artifact",
+      "payload": {
+        "kind": "docs-page",
+        "path": "refract-regex.md",
+        "digest_scheme": "blake3",
+        "digest": "4037851d03a3220d347e04e47acfa7d341219f41aa05c8df05057aa9dc325349",
+        "bytes": 715
+      }
+    },
+    {
+      "id": "blake3:4e95ccb355ced8fbecfee332927bc22ff4714bff8d951e995fa99cf5f8e08bca",
+      "kind": "artifact",
+      "payload": {
+        "kind": "docs-page",
+        "path": "refract-example-piece.md",
+        "digest_scheme": "blake3",
+        "digest": "4e95ccb355ced8fbecfee332927bc22ff4714bff8d951e995fa99cf5f8e08bca",
+        "bytes": 662
+      }
+    },
+    {
+      "id": "blake3:564b95b287d2731bd46215d51e6fe1168e98f063b8cde0939a175d65cc4f8fad",
+      "kind": "artifact",
+      "payload": {
+        "kind": "docs-page",
+        "path": "refract-lex.md",
+        "digest_scheme": "blake3",
+        "digest": "564b95b287d2731bd46215d51e6fe1168e98f063b8cde0939a175d65cc4f8fad",
+        "bytes": 1190
+      }
+    },
+    {
+      "id": "blake3:6b26231f2c9baa5ba8ac8617502a83d56dedbfcd05964fba7c1141f299398e26",
+      "kind": "artifact",
+      "payload": {
+        "kind": "docs-page",
+        "path": "refract-example-token.md",
+        "digest_scheme": "blake3",
+        "digest": "6b26231f2c9baa5ba8ac8617502a83d56dedbfcd05964fba7c1141f299398e26",
+        "bytes": 598
+      }
+    },
+    {
+      "id": "blake3:6f3c1c57fea6883d534d8d05662401e85429bb60d0cd457636840f08ab41e77f",
+      "kind": "artifact",
+      "payload": {
+        "kind": "docs-page",
+        "path": "refract-example-template.md",
+        "digest_scheme": "blake3",
+        "digest": "6f3c1c57fea6883d534d8d05662401e85429bb60d0cd457636840f08ab41e77f",
+        "bytes": 842
+      }
+    },
+    {
+      "id": "blake3:78113626353d94a389151de84028b9feb58761ff0924eb6c55f191afb9c75f2b",
+      "kind": "artifact",
+      "payload": {
+        "kind": "docs-page",
+        "path": "refract-layout.md",
+        "digest_scheme": "blake3",
+        "digest": "78113626353d94a389151de84028b9feb58761ff0924eb6c55f191afb9c75f2b",
+        "bytes": 1303
+      }
+    },
+    {
+      "id": "blake3:85e11ec40fa809cca6afb74b7302ed6f384d82cedc7cbcf891da4410d6c75bae",
+      "kind": "artifact",
+      "payload": {
+        "kind": "docs-page",
+        "path": "refract.md",
+        "digest_scheme": "blake3",
+        "digest": "85e11ec40fa809cca6afb74b7302ed6f384d82cedc7cbcf891da4410d6c75bae",
+        "bytes": 1115
+      }
+    },
+    {
+      "id": "blake3:8d2fdbce8fc5ccc77b82e1e7b9964c279ebc0f0f115f7280defd5a69e9917ed7",
+      "kind": "artifact",
+      "payload": {
+        "kind": "docs-page",
+        "path": "refract-scanner.md",
+        "digest_scheme": "blake3",
+        "digest": "8d2fdbce8fc5ccc77b82e1e7b9964c279ebc0f0f115f7280defd5a69e9917ed7",
+        "bytes": 1561
+      }
+    },
+    {
+      "id": "blake3:90be8775889d899544bfff94c4caf68d36e564dc051358af34c4d2e454faf5e2",
+      "kind": "artifact",
+      "payload": {
+        "kind": "docs-page",
+        "path": "refract-syntax.md",
+        "digest_scheme": "blake3",
+        "digest": "90be8775889d899544bfff94c4caf68d36e564dc051358af34c4d2e454faf5e2",
+        "bytes": 4744
+      }
+    },
+    {
+      "id": "blake3:a11c0cb6b29bf26b14c8140db7425389e79ee85f948a668d4966c39aaff8e8f6",
+      "kind": "artifact",
+      "payload": {
+        "kind": "docs-page",
+        "path": "main.md",
+        "digest_scheme": "blake3",
+        "digest": "a11c0cb6b29bf26b14c8140db7425389e79ee85f948a668d4966c39aaff8e8f6",
+        "bytes": 84
+      }
+    },
+    {
+      "id": "blake3:ae1e144d337fae922b78b48592f925b19cb660f41e249bb59846186fbf7ecc10",
+      "kind": "artifact",
+      "payload": {
+        "kind": "docs-page",
+        "path": "refract-prism-parser.md",
+        "digest_scheme": "blake3",
+        "digest": "ae1e144d337fae922b78b48592f925b19cb660f41e249bb59846186fbf7ecc10",
+        "bytes": 1790
+      }
+    },
+    {
+      "id": "blake3:d1679fe58bfbcb836a58cd0e5ae0f388cf9b4a3188ae613af3effac11720a677",
+      "kind": "artifact",
+      "payload": {
+        "kind": "docs-page",
+        "path": "refract-runtime.md",
+        "digest_scheme": "blake3",
+        "digest": "d1679fe58bfbcb836a58cd0e5ae0f388cf9b4a3188ae613af3effac11720a677",
+        "bytes": 2916
+      }
+    },
+    {
+      "id": "blake3:e6cde933a8fdeb2bd03933ca73226daf8c49029278a31779462bd9c2bc7a7401",
+      "kind": "artifact",
+      "payload": {
+        "kind": "docs-page",
+        "path": "refract-table.md",
+        "digest_scheme": "blake3",
+        "digest": "e6cde933a8fdeb2bd03933ca73226daf8c49029278a31779462bd9c2bc7a7401",
+        "bytes": 591
+      }
+    },
+    {
+      "id": "blake3:f31e9677cd518db5a6a11b79c8296d6a8befea4c99fff84a6db04964e9a5d3ec",
+      "kind": "artifact",
+      "payload": {
+        "kind": "docs-page",
+        "path": "refract-prism-sugar.md",
+        "digest_scheme": "blake3",
+        "digest": "f31e9677cd518db5a6a11b79c8296d6a8befea4c99fff84a6db04964e9a5d3ec",
+        "bytes": 12914
+      }
+    },
+    {
+      "id": "blake3:f3a23ba06efab8cccae8de9f52a822b8f7e33d1ffcaa39d3cee1943391fbbde0",
+      "kind": "artifact",
+      "payload": {
+        "kind": "docs-page",
+        "path": "refract-prism-lexer.md",
+        "digest_scheme": "blake3",
+        "digest": "f3a23ba06efab8cccae8de9f52a822b8f7e33d1ffcaa39d3cee1943391fbbde0",
+        "bytes": 340
+      }
+    },
+    {
+      "id": "blake3:f7ca047665c68bf1856a2f46f20754f1274870a7d1a6878193378724332759f8",
+      "kind": "artifact",
+      "payload": {
+        "kind": "docs-page",
+        "path": "refract-emit.md",
+        "digest_scheme": "blake3",
+        "digest": "f7ca047665c68bf1856a2f46f20754f1274870a7d1a6878193378724332759f8",
+        "bytes": 562
+      }
+    },
+    {
+      "id": "prism-core-hash-v2:14b83f3c7df938e14408ccfcf8332695c13fff804aa77a21ca9f843173aa571c",
+      "kind": "source-root",
+      "payload": {
+        "role": "source",
+        "name": null,
+        "origin": null,
+        "artifact_kind": "namespace",
+        "scheme": "prism-core-hash-v2",
+        "root": "14b83f3c7df938e14408ccfcf8332695c13fff804aa77a21ca9f843173aa571c"
+      }
+    },
+    {
+      "id": "prism-core-hash-v2:566bdfefa90ca18ce4b0cdc4833f6ca70ef78fd1a8bc69f17026d6f5039b19d2",
+      "kind": "stdlib-root",
+      "payload": {
+        "role": "stdlib",
+        "name": null,
+        "origin": null,
+        "artifact_kind": "embedded-stdlib",
+        "scheme": "prism-core-hash-v2",
+        "root": "566bdfefa90ca18ce4b0cdc4833f6ca70ef78fd1a8bc69f17026d6f5039b19d2"
+      }
+    },
+    {
+      "id": "sha256:680909286c00ea68dda7dda689645b9b196ff69bb3aaf5ea25ae15b3571b9b7a",
+      "kind": "request",
+      "payload": {
+        "kind": "docs",
+        "path": "packages/refract",
+        "entry": "packages/refract"
+      }
+    },
+    {
+      "id": "sha256:b14459c46a9b08f899aac1db9bca2e4911615305744b36e56bbcbf5be135ecc7",
+      "kind": "docs-generator",
+      "payload": {
+        "format": "prism-docs-markdown-v1"
+      }
+    },
+    {
+      "id": "sha256:b16af5a38adc840f4e29d170adcd3a5241ea90db394d7d521007ab8720bc884d",
+      "kind": "compiler-identity",
+      "payload": {
+        "fingerprint": "compiler=0.35.0;hash-scheme=prism-core-hash-v2;target=aarch64-apple-darwin;backend=docs;source-root=prism-core-hash-v2:14b83f3c7df938e14408ccfcf8332695c13fff804aa77a21ca9f843173aa571c;stdlib-root=prism-core-hash-v2:566bdfefa90ca18ce4b0cdc4833f6ca70ef78fd1a8bc69f17026d6f5039b19d2;opt=O1;passes=level-default;disabled=none;backend-opt=2;scheduler=cooperative;erasures=true;fuse=false;borrow-infer=true;rt-checks=false;native-kont-frames=false;",
+        "rows": [
+          {
+            "key": "compiler",
+            "value": "0.35.0"
+          },
+          {
+            "key": "hash-scheme",
+            "value": "prism-core-hash-v2"
+          },
+          {
+            "key": "target",
+            "value": "aarch64-apple-darwin"
+          },
+          {
+            "key": "backend",
+            "value": "docs"
+          },
+          {
+            "key": "source-root",
+            "value": "prism-core-hash-v2:14b83f3c7df938e14408ccfcf8332695c13fff804aa77a21ca9f843173aa571c"
+          },
+          {
+            "key": "stdlib-root",
+            "value": "prism-core-hash-v2:566bdfefa90ca18ce4b0cdc4833f6ca70ef78fd1a8bc69f17026d6f5039b19d2"
+          },
+          {
+            "key": "opt",
+            "value": "O1"
+          },
+          {
+            "key": "passes",
+            "value": "level-default"
+          },
+          {
+            "key": "disabled",
+            "value": "none"
+          },
+          {
+            "key": "backend-opt",
+            "value": "2"
+          },
+          {
+            "key": "scheduler",
+            "value": "cooperative"
+          },
+          {
+            "key": "erasures",
+            "value": "true"
+          },
+          {
+            "key": "fuse",
+            "value": "false"
+          },
+          {
+            "key": "borrow-infer",
+            "value": "true"
+          },
+          {
+            "key": "rt-checks",
+            "value": "false"
+          },
+          {
+            "key": "native-kont-frames",
+            "value": "false"
+          }
+        ]
+      }
+    }
+  ],
+  "edges": [
+    {
+      "from": "sha256:680909286c00ea68dda7dda689645b9b196ff69bb3aaf5ea25ae15b3571b9b7a",
+      "to": "blake3:141417264c9593e14bb5dc76acceb0ada3380a201bec22b0565e5e79967f5a9b",
+      "kind": "produced"
+    },
+    {
+      "from": "sha256:680909286c00ea68dda7dda689645b9b196ff69bb3aaf5ea25ae15b3571b9b7a",
+      "to": "blake3:1a74c8c23268c1da485cda2fdbef4c8ec42089f1baaa45673b276557a5a017a0",
+      "kind": "produced"
+    },
+    {
+      "from": "sha256:680909286c00ea68dda7dda689645b9b196ff69bb3aaf5ea25ae15b3571b9b7a",
+      "to": "blake3:2532e546003a238714d2705f054678edb54486abb2094bd1b3ed911138ba0120",
+      "kind": "produced"
+    },
+    {
+      "from": "sha256:680909286c00ea68dda7dda689645b9b196ff69bb3aaf5ea25ae15b3571b9b7a",
+      "to": "blake3:381acb826cd3e493e3c77c3030bdf2f17867c1a6fed0e3f5f154ff0d54c8a726",
+      "kind": "produced"
+    },
+    {
+      "from": "sha256:680909286c00ea68dda7dda689645b9b196ff69bb3aaf5ea25ae15b3571b9b7a",
+      "to": "blake3:3a56e4777f8941cc0e98bba9b9e6aa2c54113300b1796fe5cdde73bb77cffed7",
+      "kind": "produced"
+    },
+    {
+      "from": "sha256:680909286c00ea68dda7dda689645b9b196ff69bb3aaf5ea25ae15b3571b9b7a",
+      "to": "blake3:3aab6735fd2ec7ff49e804cd08d961e2b200db84887cd615eb0dac93fec9933d",
+      "kind": "produced"
+    },
+    {
+      "from": "sha256:680909286c00ea68dda7dda689645b9b196ff69bb3aaf5ea25ae15b3571b9b7a",
+      "to": "blake3:3e75e0a23b6214b3dd0b7693ece1e433843d46cab8d5f0f7c1c0357ce41a5766",
+      "kind": "produced"
+    },
+    {
+      "from": "sha256:680909286c00ea68dda7dda689645b9b196ff69bb3aaf5ea25ae15b3571b9b7a",
+      "to": "blake3:4037851d03a3220d347e04e47acfa7d341219f41aa05c8df05057aa9dc325349",
+      "kind": "produced"
+    },
+    {
+      "from": "sha256:680909286c00ea68dda7dda689645b9b196ff69bb3aaf5ea25ae15b3571b9b7a",
+      "to": "blake3:4e95ccb355ced8fbecfee332927bc22ff4714bff8d951e995fa99cf5f8e08bca",
+      "kind": "produced"
+    },
+    {
+      "from": "sha256:680909286c00ea68dda7dda689645b9b196ff69bb3aaf5ea25ae15b3571b9b7a",
+      "to": "blake3:564b95b287d2731bd46215d51e6fe1168e98f063b8cde0939a175d65cc4f8fad",
+      "kind": "produced"
+    },
+    {
+      "from": "sha256:680909286c00ea68dda7dda689645b9b196ff69bb3aaf5ea25ae15b3571b9b7a",
+      "to": "blake3:6b26231f2c9baa5ba8ac8617502a83d56dedbfcd05964fba7c1141f299398e26",
+      "kind": "produced"
+    },
+    {
+      "from": "sha256:680909286c00ea68dda7dda689645b9b196ff69bb3aaf5ea25ae15b3571b9b7a",
+      "to": "blake3:6f3c1c57fea6883d534d8d05662401e85429bb60d0cd457636840f08ab41e77f",
+      "kind": "produced"
+    },
+    {
+      "from": "sha256:680909286c00ea68dda7dda689645b9b196ff69bb3aaf5ea25ae15b3571b9b7a",
+      "to": "blake3:78113626353d94a389151de84028b9feb58761ff0924eb6c55f191afb9c75f2b",
+      "kind": "produced"
+    },
+    {
+      "from": "sha256:680909286c00ea68dda7dda689645b9b196ff69bb3aaf5ea25ae15b3571b9b7a",
+      "to": "blake3:85e11ec40fa809cca6afb74b7302ed6f384d82cedc7cbcf891da4410d6c75bae",
+      "kind": "produced"
+    },
+    {
+      "from": "sha256:680909286c00ea68dda7dda689645b9b196ff69bb3aaf5ea25ae15b3571b9b7a",
+      "to": "blake3:8d2fdbce8fc5ccc77b82e1e7b9964c279ebc0f0f115f7280defd5a69e9917ed7",
+      "kind": "produced"
+    },
+    {
+      "from": "sha256:680909286c00ea68dda7dda689645b9b196ff69bb3aaf5ea25ae15b3571b9b7a",
+      "to": "blake3:90be8775889d899544bfff94c4caf68d36e564dc051358af34c4d2e454faf5e2",
+      "kind": "produced"
+    },
+    {
+      "from": "sha256:680909286c00ea68dda7dda689645b9b196ff69bb3aaf5ea25ae15b3571b9b7a",
+      "to": "blake3:a11c0cb6b29bf26b14c8140db7425389e79ee85f948a668d4966c39aaff8e8f6",
+      "kind": "produced"
+    },
+    {
+      "from": "sha256:680909286c00ea68dda7dda689645b9b196ff69bb3aaf5ea25ae15b3571b9b7a",
+      "to": "blake3:ae1e144d337fae922b78b48592f925b19cb660f41e249bb59846186fbf7ecc10",
+      "kind": "produced"
+    },
+    {
+      "from": "sha256:680909286c00ea68dda7dda689645b9b196ff69bb3aaf5ea25ae15b3571b9b7a",
+      "to": "blake3:d1679fe58bfbcb836a58cd0e5ae0f388cf9b4a3188ae613af3effac11720a677",
+      "kind": "produced"
+    },
+    {
+      "from": "sha256:680909286c00ea68dda7dda689645b9b196ff69bb3aaf5ea25ae15b3571b9b7a",
+      "to": "blake3:e6cde933a8fdeb2bd03933ca73226daf8c49029278a31779462bd9c2bc7a7401",
+      "kind": "produced"
+    },
+    {
+      "from": "sha256:680909286c00ea68dda7dda689645b9b196ff69bb3aaf5ea25ae15b3571b9b7a",
+      "to": "blake3:f31e9677cd518db5a6a11b79c8296d6a8befea4c99fff84a6db04964e9a5d3ec",
+      "kind": "produced"
+    },
+    {
+      "from": "sha256:680909286c00ea68dda7dda689645b9b196ff69bb3aaf5ea25ae15b3571b9b7a",
+      "to": "blake3:f3a23ba06efab8cccae8de9f52a822b8f7e33d1ffcaa39d3cee1943391fbbde0",
+      "kind": "produced"
+    },
+    {
+      "from": "sha256:680909286c00ea68dda7dda689645b9b196ff69bb3aaf5ea25ae15b3571b9b7a",
+      "to": "blake3:f7ca047665c68bf1856a2f46f20754f1274870a7d1a6878193378724332759f8",
+      "kind": "produced"
+    },
+    {
+      "from": "sha256:680909286c00ea68dda7dda689645b9b196ff69bb3aaf5ea25ae15b3571b9b7a",
+      "to": "prism-core-hash-v2:14b83f3c7df938e14408ccfcf8332695c13fff804aa77a21ca9f843173aa571c",
+      "kind": "input"
+    },
+    {
+      "from": "sha256:680909286c00ea68dda7dda689645b9b196ff69bb3aaf5ea25ae15b3571b9b7a",
+      "to": "prism-core-hash-v2:566bdfefa90ca18ce4b0cdc4833f6ca70ef78fd1a8bc69f17026d6f5039b19d2",
+      "kind": "input"
+    },
+    {
+      "from": "sha256:680909286c00ea68dda7dda689645b9b196ff69bb3aaf5ea25ae15b3571b9b7a",
+      "to": "sha256:b14459c46a9b08f899aac1db9bca2e4911615305744b36e56bbcbf5be135ecc7",
+      "kind": "identified-by"
+    },
+    {
+      "from": "sha256:680909286c00ea68dda7dda689645b9b196ff69bb3aaf5ea25ae15b3571b9b7a",
+      "to": "sha256:b16af5a38adc840f4e29d170adcd3a5241ea90db394d7d521007ab8720bc884d",
+      "kind": "identified-by"
+    }
+  ]
+}

@@ -8,7 +8,7 @@ use super::super::judgment::{judge_handle, HandleClass};
 use super::super::program::stripped_type;
 use super::super::reify::{close_thunk_row, residual_type};
 use super::super::retype::{graft_arrow, innermost};
-use super::super::{carried_ops, op_list, threaded_thunk_type, Channel};
+use super::super::{binds_ambient, carried_ops, op_list, threaded_thunk_type, Channel};
 use super::{
     accumulator_type, body_folds, carrier_ops, clause_type, core_subtype, evidence_depth, flow,
     instantiate_constructor, instantiate_fn, label_instantiation, mem, names, residual_row,
@@ -275,10 +275,16 @@ impl Threader<'_> {
                                 }
                             }
                             let param = applied.as_ref()?.params().get(i)?;
-                            Some(Receiver::call(
-                                thunk_row(param)?.clone(),
-                                callee.map_or_else(BTreeSet::new, |f| self.param_carried(f, i)),
-                            ))
+                            let row = thunk_row(param)?.clone();
+                            let carried =
+                                callee.map_or_else(BTreeSet::new, |f| self.param_carried(f, i));
+                            // A parameter binding its own ambient is forced at
+                            // a row its callee names later, as a store is.
+                            Some(if binds_ambient(param) {
+                                Receiver::stored(row, carried)
+                            } else {
+                                Receiver::call(row, carried)
+                            })
                         })
                         .flatten(),
                 );
@@ -567,6 +573,10 @@ impl Threader<'_> {
         for (i, a) in args.iter().enumerate() {
             let want = applied.and_then(|applied| applied.params().get(i)).cloned();
             let forced = callee.map_or_else(BTreeSet::new, |callee| self.param_carried(callee, i));
+            let returning = mem::replace(
+                &mut self.returning,
+                want.as_ref().is_some_and(binds_ambient),
+            );
             let a = stk
                 .descend(|stk| {
                     self.rewrite_value_forced_step(
@@ -578,7 +588,9 @@ impl Threader<'_> {
                         &forced,
                     )
                 })
-                .await?;
+                .await;
+            self.returning = returning;
+            let a = a?;
             let cells = callee.is_some_and(|callee| {
                 self.cells
                     .get(&callee)

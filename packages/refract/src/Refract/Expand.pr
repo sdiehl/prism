@@ -1,0 +1,827 @@
+-- | Expansion of a grammar into plain productions. Macros, repetition, groups,
+-- options, precedence tiers and inline rules all disappear here, and each
+-- production keeps a small recipe for its value.
+
+-- lint: allow-file(L0106, L0108)
+import Data.List (append, concat_map, filter, foldl, map, range, reverse, zip)
+import Data.Char (is_alnum)
+import Data.Foldable (any, elem, find, is_empty, length, sum)
+import Data.Map (..)
+import Data.Maybe (..)
+import Data.String (index_of, str_join, str_slice)
+import Refract.Lex (literal_end)
+import Refract.Syntax (..)
+
+-- | A user action as a function: `key` is unique per rule instance and
+-- alternative, `params` are name and type pairs.
+pub type Act = Act {
+  key: String,
+  code: Code,
+  fallible: Bool,
+  params: List((String, String)),
+  ty: String
+} deriving (Eq, Show)
+
+-- | How to build a value from the popped stack entries. `Start(i)` is where
+-- entry `i` begins and `Stop(i)` is where the entry before it ended.
+pub type Recipe
+  = Slot(Int)
+  | Start(Int)
+  | Stop(Int)
+  | Call(Act, List(Recipe))
+  | Absent
+  | Present(Recipe)
+  | Empty
+  | Link(Recipe, Recipe)
+  | Flip(Recipe)
+  | Tuple(List(Recipe))
+  deriving (Eq, Show)
+
+-- | A production over symbol numbers. Terminals come first, then nonterminals.
+pub type Production = Production {
+  lhs: Int,
+  rhs: List(Int),
+  recipe: Recipe,
+  at: Int
+} deriving (Eq, Show)
+
+-- | A terminal: its spelling, token pattern with holes named `v0`, `v1` and so
+-- on, the number of holes and its value type.
+pub type Term = Term {
+  name: String,
+  accepts: String,
+  holes: Int,
+  ty: String
+} deriving (Eq, Show)
+
+-- | A grammar ready for table construction. The first production of each
+-- public rule is the start production with the same position in `starts`. A
+-- grammar that is only a lexer has none.
+pub type Plain = Plain {
+  names: Array(String),
+  types: Array(String),
+  terms: List(Term),
+  starts: List((String, String)),
+  productions: List(Production),
+  token_ty: String,
+  error_ty: String,
+  comments: List(Int),
+  layout: Option(Offside)
+}
+
+-- | An offside rule over terminal numbers: the expressions for the tokens it
+-- inserts and the summed roles of each terminal.
+pub type Offside = Offside {
+  eager: Bool,
+  always: Bool,
+  open: String,
+  separator: String,
+  close: String,
+  shapes: List(Int)
+} deriving (Eq, Show)
+
+type Env = Env {
+  rules: Map(String, RuleDef),
+  terms: Map(String, (Int, Term)),
+  token_ty: String
+}
+
+-- A run of symbols with the values it produces.
+type Frag = Frag { rhs: List(Sym), values: List(Recipe) }
+
+error Halt(Fault)
+
+let max_nesting : Int = 200
+
+fn halt(at : Int, message : String) : a ! {Halt} =
+  throw Halt(Fault { at = at, message = message })
+
+-- | `foldl` with the step last, so that it can be a trailing block.
+pub fn fold_do(z : b, xs : List(a), f : (b, a) -> b ! {| e}) : b ! { | e} =
+  foldl(f, z, xs)
+
+-- | Pair each element with its position.
+pub fn numbered(xs : List(a)) : List((Int, a)) = zip(range(0, length(xs)), xs)
+
+fn shift(n : Int, r : Recipe) : Recipe =
+  let go = \(x) -> shift(n, x)
+  match r of
+    Slot(i) => Slot(i + n)
+    Start(i) => Start(i + n)
+    Stop(i) => Stop(i + n)
+    Call(a, xs) => Call(a, map(go, xs))
+    Present(x) => Present(go(x))
+    Link(x, xs) => Link(go(x), go(xs))
+    Flip(x) => Flip(go(x))
+    Tuple(xs) => Tuple(map(go, xs))
+    Absent => Absent
+    Empty => Empty
+
+fn tuple(xs : List(Recipe)) : Recipe =
+  match xs of
+    [x] => x
+    _ => Tuple(xs)
+
+fn tuple_ty(ts : List(String)) : String =
+  match ts of
+    [] => "Unit"
+    [t] => t
+    _ => "({str_join(", ", ts)})"
+
+-- The parts whose values count: the named ones, else the chosen ones, else all.
+fn picked(parts : List(Part)) : List(Bool) =
+  let chosen = \(p : Part) -> p.pick == Chosen
+  if any(is_named, parts) then
+    map(is_named, parts)
+  elif any(chosen, parts) then
+    map(chosen, parts)
+  else
+    map(\(_) -> true, parts)
+
+fn keep(flags : List(Bool), xs : List(a)) : List(a) =
+  match (flags, xs) of
+    (true :: fs, x :: rest) => x :: keep(fs, rest)
+    (false :: fs, _ :: rest) => keep(fs, rest)
+    _ => []
+
+-- Macro parameters ------------------------------------------------------------
+
+fn subst(m : Map(String, Sym), s : Sym) : Sym =
+  let go = \(x) -> subst(m, x)
+  match s of
+    Rule(r) => unwrap_or(s, map_lookup(r, m))
+    Apply(f, xs) => Apply(f, map(go, xs))
+    Maybe(x) => Maybe(go(x))
+    Many(x) => Many(go(x))
+    Some1(x) => Some1(go(x))
+    Group(ps) => Group(map(\(p : Part) -> { p | sym = go(p.sym) }, ps))
+    _ => s
+
+fn is_word(c : Int) : Bool = is_alnum(c) || c == 95
+
+fn word_end(s : String, i : Int) : Int =
+  if i < byte_len(s) && is_word(byte_at(s, i)) then
+    word_end(s, i + 1)
+  else
+    i
+
+fn rename_words(m : Map(String, String), s : String, i : Int) : String =
+  if i >= byte_len(s) then
+    ""
+  else
+    let j = max(i + 1, word_end(s, i))
+    let w = str_slice(s, i, j)
+    "{unwrap_or(w, map_lookup(w, m))}{rename_words(m, s, j)}"
+
+-- A rule with its macro arguments filled in.
+fn instance_of(env : Env, at : Int, s : Sym, fuel : Int) : RuleDef ! {Halt} =
+  let (name, args) =
+    match s of
+      Apply(f, xs) => (f, xs)
+      _ => (show_sym(s), [])
+  match map_lookup(name, env.rules) of
+    None => halt(at, "no rule or terminal is named {name}")
+    Some(r) =>
+      if not(length(args) == length(r.params)) then
+        halt(
+            at,
+            "{name} takes {length(r.params)} arguments, not {length(args)}",
+          )
+      elif is_empty(args) then
+        r
+      else
+        let syms = map_from_list(zip(r.params, args))
+        let tys = map(\(a) -> sym_ty(env, at, a, fuel), args)
+        let words = map_from_list(zip(r.params, tys))
+        let fill = \(p : Part) -> { p | sym = subst(syms, p.sym) }
+        { r
+        | ty = map_option(\(t) -> rename_words(words, t, 0), r.ty)
+        , alts = map(\(a : Alt) -> { a | parts = map(fill, a.parts) }, r.alts)
+        }
+
+-- Types -----------------------------------------------------------------------
+
+fn parts_ty(
+  env : Env,
+  at : Int,
+  ps : List(Part),
+  fuel : Int
+) : String ! {Halt} =
+  tuple_ty(
+      map(\(p : Part) -> sym_ty(env, at, p.sym, fuel), keep(picked(ps), ps)),
+    )
+
+fn sym_ty(env : Env, at : Int, s : Sym, fuel : Int) : String ! {Halt} =
+  if fuel == 0 then
+    halt(at, "cannot infer the type of {show_sym(s)}, so annotate it")
+  else
+    match s of
+      Lo => "Int"
+      Hi => "Int"
+      Maybe(x) => "Option({sym_ty(env, at, x, fuel - 1)})"
+      Many(x) => "List({sym_ty(env, at, x, fuel - 1)})"
+      Some1(x) => "List({sym_ty(env, at, x, fuel - 1)})"
+      Group(ps) => parts_ty(env, at, ps, fuel - 1)
+      _ =>
+        match terminal(env, s) of
+          Some((_, t)) => t.ty
+          None => rule_ty(env, instance_of(env, at, s, fuel - 1), fuel - 1)
+
+fn rule_ty(env : Env, r : RuleDef, fuel : Int) : String ! {Halt} =
+  match r.ty of
+    Some(t) => t
+    None =>
+      match find(\(a : Alt) -> a.action == Default, r.alts) of
+        Some(a) => parts_ty(env, a.at, a.parts, fuel)
+        None => halt(r.at, "{r.name} needs a type annotation")
+
+fn terminal(env : Env, s : Sym) : Option((Int, Term)) =
+  match s of
+    Terminal(t) => map_lookup(t, env.terms)
+    Rule(r) =>
+      if map_member(r, env.rules) then
+        None
+      else
+        map_lookup(r, env.terms)
+    _ => None
+
+-- Fragments -------------------------------------------------------------------
+
+fn one(rhs : List(Sym), value : Recipe) : Frag =
+  Frag { rhs = rhs, values = [value] }
+
+fn value(f : Frag) : Recipe = tuple(f.values)
+
+fn join(a : Frag, b : Frag) : Frag =
+  let n = length(a.rhs)
+  Frag {
+    rhs = append(a.rhs, b.rhs),
+    values = append(a.values, map(\(v) -> shift(n, v), b.values))
+  }
+
+-- Every way to spell a sequence, keeping the values that count.
+fn spell_parts(
+  env : Env,
+  at : Int,
+  ps : List(Part),
+  fuel : Int
+) : List(Frag) ! {Halt} =
+  let flags = picked(ps)
+  fold_do([Frag { rhs = [], values = [] }], zip(ps, flags)) fn(done, item)
+    let (p, flag) = item
+    let next = spell(env, at, p.sym, fuel)
+    let kept =
+      if flag then
+        next
+      else
+        map(\(f : Frag) -> { f | values = [] }, next)
+    concat_map(\(a) -> map(\(b) -> join(a, b), kept), done)
+
+fn spell(env : Env, at : Int, s : Sym, fuel : Int) : List(Frag) ! {Halt} =
+  if fuel == 0 then
+    halt(at, "{show_sym(s)} is inlined into itself")
+  else
+    match s of
+      Lo => [one([], Start(0))]
+      Hi => [one([], Stop(0))]
+      Some1(_) => [one([s], Flip(Slot(0)))]
+      Many(x) => [one([], Empty), one([Some1(x)], Flip(Slot(0)))]
+      Maybe(x) =>
+        let some = map(
+            \(f : Frag) -> { f | values = [Present(value(f))] },
+            spell(env, at, x, fuel - 1),
+          )
+        one([], Absent) :: some
+      Group(ps) =>
+        map(
+            \(f : Frag) -> { f | values = [value(f)] },
+            spell_parts(env, at, ps, fuel - 1),
+          )
+      _ => spell_name(env, at, s, fuel)
+
+fn spell_name(env : Env, at : Int, s : Sym, fuel : Int) : List(Frag) ! {Halt} =
+  match terminal(env, s) of
+    Some((_, t)) => [one([Terminal(t.name)], Slot(0))]
+    None =>
+      let r = instance_of(env, at, s, max_nesting)
+      if elem(Inline, r.attrs) then
+        map(snd, spell_rule(env, show_sym(s), r, fuel - 1))
+      else
+        [one([s], Slot(0))]
+
+-- Actions ---------------------------------------------------------------------
+
+-- | Replace every `<>` in an action.
+pub fn fill_hole(args : String, s : String) : String =
+  let i = index_of("<>", s)
+  if i < 0 then
+    s
+  else
+    let rest = str_slice(s, i + 2, byte_len(s))
+    "{str_slice(s, 0, i)}{args}{fill_hole(args, rest)}"
+
+-- | Whether an action uses `<>`.
+pub fn is_hole(code : Code) : Bool = index_of("<>", code.text) >= 0
+
+fn part_name(i : Int, p : Part) : String =
+  match p.pick of
+    Named(n) => n
+    _ => "x{i}"
+
+fn name_parts(i : Int, ps : List(Part)) : List(String) =
+  match ps of
+    [] => []
+    p :: rest => part_name(i, p) :: name_parts(i + 1, rest)
+
+fn is_named(p : Part) : Bool =
+  match p.pick of
+    Named(_) => true
+    _ => false
+
+-- Unnamed values reach the action only through `<>`.
+-- lint: allow(L0103)
+fn act_of(
+  env : Env,
+  key : String,
+  ty : String,
+  a : Alt,
+  code : Code,
+  fallible : Bool
+) : (Act, Bool) ! {Halt} =
+  let parts = keep(picked(a.parts), a.parts)
+  let used = is_hole(code) || any(is_named, parts)
+  let live =
+    if used then
+      parts
+    else
+      []
+  let names = name_parts(0, live)
+  let tys = map(\(p : Part) -> sym_ty(env, a.at, p.sym, max_nesting), live)
+  let filled = { code | text = fill_hole(str_join(", ", names), code.text) }
+  let act =
+    Act {
+      key = key,
+      code = filled,
+      fallible = fallible,
+      params = zip(names, tys),
+      ty = ty
+    }
+  (act, used)
+
+fn spell_alt(
+  env : Env,
+  key : String,
+  ty : String,
+  a : Alt,
+  fuel : Int
+) : List((Int, Frag)) ! {Halt} =
+  let frags = spell_parts(env, a.at, a.parts, fuel)
+  match a.action of
+    Default => map(\(f : Frag) -> (a.at, one(f.rhs, value(f))), frags)
+    Do(code) => apply(act_of(env, key, ty, a, code, false), a.at, frags)
+    Try(code) => apply(act_of(env, key, ty, a, code, true), a.at, frags)
+
+fn apply(pair : (Act, Bool), at : Int, frags : List(Frag)) : List((Int, Frag)) =
+  let (act, used) = pair
+  map(
+      \(f : Frag) -> (at, one(f.rhs, Call(act, if used then f.values else []))),
+      frags,
+    )
+
+fn spell_rule(
+  env : Env,
+  name : String,
+  r : RuleDef,
+  fuel : Int
+) : List((Int, Frag)) ! {Halt} =
+  let ty = rule_ty(env, r, max_nesting)
+  let number = \(e) -> spell_alt(env, "{name}/{fst(e)}", ty, snd(e), fuel)
+  concat_map(number, numbered(r.alts))
+
+-- The productions of one nonterminal. A repeated symbol collects its list
+-- backwards, and every use of it flips the list once.
+fn spell_nonterminal(
+  env : Env,
+  at : Int,
+  s : Sym
+) : List((Int, Frag)) ! {Halt} =
+  match s of
+    Some1(x) =>
+      let items = spell(env, at, x, max_nesting)
+      let first =
+        map(\(f : Frag) -> (at, one(f.rhs, Link(value(f), Empty))), items)
+      let more = map(
+          \(f : Frag) -> (at, one(s :: f.rhs, Link(shift(1, value(f)), Slot(0)))),
+          items,
+        )
+      append(first, more)
+    _ =>
+      spell_rule(
+          env,
+          show_sym(s),
+          instance_of(env, at, s, max_nesting),
+          max_nesting,
+        )
+
+-- Precedence ------------------------------------------------------------------
+
+fn level_of(a : Alt) : Option(Int) =
+  fold_do(None, a.attrs) fn(found, x)
+    match x of
+      Level(n) => Some(n)
+      _ => found
+
+fn side_of(default : Side, a : Alt) : Side =
+  fold_do(default, a.attrs) fn(found, x)
+    match x of
+      Assoc(s) => s
+      _ => found
+
+-- Rename each direct mention of `name`, numbering them left to right.
+fn retarget(
+  name : String,
+  to : (Int) -> String,
+  k : Int,
+  s : Sym
+) : (Sym, Int) =
+  let under = \(wrap, x) -> on_fst(wrap, retarget(name, to, k, x))
+  match s of
+    Rule(r) if r == name => (Rule(to(k)), k + 1)
+    Maybe(x) => under(Maybe, x)
+    Many(x) => under(Many, x)
+    Some1(x) => under(Some1, x)
+    Group(ps) =>
+      let (qs, n) = retarget_parts(name, to, k, ps)
+      (Group(qs), n)
+    Apply(f, xs) =>
+      let wrapped = map(\(x) -> Part { pick = Skip, sym = x }, xs)
+      let (qs, n) = retarget_parts(name, to, k, wrapped)
+      (Apply(f, map(\(q : Part) -> q.sym, qs)), n)
+    _ => (s, k)
+
+fn on_fst(f : (a) -> b, p : (a, c)) : (b, c) =
+  let (x, y) = p
+  (f(x), y)
+
+fn retarget_parts(
+  name : String,
+  to : (Int) -> String,
+  k : Int,
+  ps : List(Part)
+) : (List(Part), Int) =
+  match ps of
+    [] => ([], k)
+    p :: rest =>
+      let (s, n) = retarget(name, to, k, p.sym)
+      let (qs, m) = retarget_parts(name, to, n, rest)
+      ({ p | sym = s } :: qs, m)
+
+fn tier_name(name : String, n : Int) : String = "{name}#{n}"
+
+fn aim(name : String, own : String, below : Option(String), a : Alt) : Alt =
+  let (_, n) = retarget_parts(name, \(_) -> name, 0, a.parts)
+  let to = \(i) -> match below of { None => name, Some(lower) => if stays(side_of(Both, a), i, n) then own else lower }
+  { a | parts = fst(retarget_parts(name, to, 0, a.parts)) }
+
+-- Whether operand `i` of `n` may be another expression of the same level.
+fn stays(side : Side, i : Int, n : Int) : Bool =
+  match side of
+    Both => true
+    Neither => false
+    OnLeft => i == 0
+    OnRight => i == n - 1
+
+-- One tier. Operands on the associative side stay in the tier and the others
+-- drop to the tier below. The tightest tier is self-contained: its mentions
+-- of the rule sit between delimiters and mean the whole rule.
+fn tier(
+  r : RuleDef,
+  own : String,
+  below : Option(String),
+  alts : List(Alt)
+) : RuleDef =
+  let through =
+    match below of
+      None => []
+      Some(lower) =>
+        let part = Part { pick = Skip, sym = Rule(lower) }
+        [Alt { attrs = [], parts = [part], action = Default, at = r.at }]
+  { r
+  | name = own
+  , public = r.public && own == r.name
+  , alts = append(map(\(a) -> aim(r.name, own, below, a), alts), through)
+  }
+
+-- An alternative without a level continues the previous one, side included.
+fn inherit(
+  r : RuleDef,
+  last : Option((Int, Side)),
+  alts : List(Alt)
+) : List((Int, Alt)) ! {Halt} =
+  match alts of
+    [] => []
+    a :: rest =>
+      let (n, side) =
+        match (level_of(a), last) of
+          (Some(n), _) => (n, side_of(Both, a))
+          (None, Some((n, side))) => (n, side_of(side, a))
+          (None, None) =>
+            halt(a.at, "the first alternative of {r.name} needs a precedence")
+      (n, { a | attrs = [Assoc(side)] }) :: inherit(r, Some((n, side)), rest)
+
+fn tiers(r : RuleDef) : List(RuleDef) ! {Halt} =
+  if not(any(\(a) -> is_some(level_of(a)), r.alts)) then
+    [r]
+  elif is_empty(r.params) then
+    let alts = inherit(r, None, r.alts)
+    let levels = map_keys(map_from_list(map(\(p) -> (fst(p), ()), alts)))
+    tiers_go(r, None, levels, alts)
+  else
+    halt(r.at, "{r.name} cannot have both parameters and precedence")
+
+fn tiers_go(
+  r : RuleDef,
+  below : Option(String),
+  levels : List(Int),
+  alts : List((Int, Alt))
+) : List(RuleDef) =
+  match levels of
+    [] => []
+    n :: rest =>
+      let own =
+        if is_empty(rest) then
+          r.name
+        else
+          tier_name(r.name, n)
+      let mine = map(snd, filter(\(p) -> fst(p) == n, alts))
+      tier(r, own, below, mine) :: tiers_go(r, Some(own), rest, alts)
+
+-- The extern block ------------------------------------------------------------
+
+fn skip_type(s : String, i : Int, depth : Int) : Int =
+  if i >= byte_len(s) then
+    i
+  else
+    let c = byte_at(s, i)
+    if c == 62 && depth == 0 then
+      i
+    elif c == 40 then
+      skip_type(s, i + 1, depth + 1)
+    elif c == 41 then
+      skip_type(s, i + 1, depth - 1)
+    else
+      skip_type(s, i + 1, depth)
+
+-- Replace each `<T>` in a token pattern with a variable, collecting the types.
+fn read_holes(s : String, i : Int, n : Int) : (String, List(String)) =
+  if i >= byte_len(s) then
+    ("", [])
+  else
+    let c = byte_at(s, i)
+    if c == 34 then
+      let j = unwrap_or(byte_len(s), literal_end(s, i))
+      let (text, tys) = read_holes(s, j, n)
+      ("{str_slice(s, i, j)}{text}", tys)
+    elif c == 60 then
+      let j = skip_type(s, i + 1, 0)
+      let (text, tys) = read_holes(s, j + 1, n + 1)
+      ("v{n}{text}", str_slice(s, i + 1, j) :: tys)
+    else
+      let (text, tys) = read_holes(s, i + 1, n)
+      ("{str_slice(s, i, i + 1)}{text}", tys)
+
+fn term_of(token_ty : String, entry : (String, Code)) : Term =
+  let (name, code) = entry
+  let (accepts, tys) = read_holes(code.text, 0, 0)
+  let ty =
+    if is_empty(tys) then
+      token_ty
+    else
+      tuple_ty(tys)
+  Term { name = name, accepts = accepts, holes = length(tys), ty = ty }
+
+fn check_spelled(
+  terms : List(Term),
+  entries : List((String, Code))
+) : Unit ! {Halt} =
+  let is_open = any(\(t : Term) -> t.accepts == "_", terms)
+  let is_spelled = \(t : Term) -> index_of("\"", t.accepts) >= 0
+  match (find(
+        \((t, _)) -> is_spelled(t) && (t.holes > 0 || not(is_open)),
+        zip(terms, entries),
+      )) of
+    None => ()
+    Some((t, (_, code))) =>
+      halt(
+          code.at,
+          if t.holes > 0 then "{t.name} spells its token, so it cannot carry values" else "tokens matched by spelling need a last entry `_` for the rest",
+        )
+
+fn add_terms(
+  terms : List(Term),
+  i : Int,
+  m : Map(String, (Int, Term))
+) : Map(String, (Int, Term)) =
+  match terms of
+    [] => m
+    t :: rest => add_terms(rest, i + 1, map_insert(t.name, (i, t), m))
+
+fn add_rules(
+  rs : List(RuleDef),
+  m : Map(String, RuleDef)
+) : Map(String, RuleDef) ! {Halt} =
+  match rs of
+    [] => m
+    r :: rest =>
+      if map_member(r.name, m) then
+        halt(r.at, "{r.name} is defined twice")
+      else
+        add_rules(rest, map_insert(r.name, r, m))
+
+fn assigned(name : String, default : String, xs : List(Extern)) : String =
+  match xs of
+    [] => default
+    Assign(n, c) :: _ if n == name => c.text
+    _ :: rest => assigned(name, default, rest)
+
+-- Comments and layout ---------------------------------------------------------
+
+fn known(env : Env, at : Int, name : String) : (Int, Term) ! {Halt} =
+  match map_lookup(name, env.terms) of
+    Some(t) => t
+    None => halt(at, "no terminal is spelled {name}")
+
+fn comments_of(env : Env, x : Extern) : List(Int) ! {Halt} =
+  match x of
+    Comments(at, names) => map(\(n) -> fst(known(env, at, n)), names)
+    _ => []
+
+fn inserted(env : Env, at : Int, name : String) : String ! {Halt} =
+  let (_, t) = known(env, at, name)
+  if t.holes > 0 then
+    halt(at, "layout cannot insert {name}, whose token carries values")
+  else
+    t.accepts
+
+fn offside_of(env : Env, n : Int, b : Block) : Offside ! {Halt} =
+  let roles = map(\((t, r)) -> (fst(known(env, b.at, t)), r), b.roles)
+  let shape = \(i) -> sum(map(\((t, r)) -> if t == i then r else 0, roles))
+  Offside {
+    eager = b.eager,
+    always = b.always,
+    open = inserted(env, b.at, b.open),
+    separator = inserted(env, b.at, b.separator),
+    close = inserted(env, b.at, b.close),
+    shapes = map(shape, range(0, n))
+  }
+
+fn layout_of(env : Env, n : Int, xs : List(Extern)) : Option(Offside) ! {Halt} =
+  match xs of
+    [] => None
+    Layout(b) :: _ => Some(offside_of(env, n, b))
+    _ :: rest => layout_of(env, n, rest)
+
+-- Numbering -------------------------------------------------------------------
+
+type Work = Work {
+  queue: List((Int, Sym)),
+  seen: Map(String, Int),
+  count: Int,
+  names: List(String),
+  types: List(String),
+  done: List(Production)
+}
+
+fn enlist(env : Env, at : Int, s : Sym, w : Work) : (Int, Work) ! {Halt} =
+  match terminal(env, s) of
+    Some((i, _)) => (i, w)
+    None =>
+      let key = show_sym(s)
+      match map_lookup(key, w.seen) of
+        Some(i) => (i, w)
+        None =>
+          let i = w.count
+          let ty = sym_ty(env, at, s, max_nesting)
+          (
+              i,
+              { w | queue = (at, s) :: w.queue, seen = map_insert(key, i, w.seen), count = i + 1, names = key :: w.names, types = ty :: w.types },
+            )
+
+fn enlist_all(
+  env : Env,
+  at : Int,
+  xs : List(Sym),
+  w : Work
+) : (List(Int), Work) ! {Halt} =
+  match xs of
+    [] => ([], w)
+    x :: rest =>
+      let (i, w1) = enlist(env, at, x, w)
+      let (is, w2) = enlist_all(env, at, rest, w1)
+      (i :: is, w2)
+
+fn produce(
+  env : Env,
+  lhs : Int,
+  items : List((Int, Frag)),
+  w : Work
+) : Work ! {Halt} =
+  match items of
+    [] => w
+    (at, f) :: rest =>
+      let (rhs, w1) = enlist_all(env, at, f.rhs, w)
+      let p = Production { lhs = lhs, rhs = rhs, recipe = value(f), at = at }
+      produce(env, lhs, rest, { w1 | done = p :: w1.done })
+
+-- Breadth first: each round takes the symbols the last round discovered.
+-- lint: allow(L0105)
+fn exhaust(env : Env, w : Work) : Work ! {Halt} =
+  match reverse(w.queue) of
+    [] => w
+    batch =>
+      let next =
+        fold_do({ w | queue = [] }, batch) fn(acc, item)
+          let (at, s) = item
+          let lhs = unwrap_or(0, map_lookup(show_sym(s), acc.seen))
+          produce(env, lhs, spell_nonterminal(env, at, s), acc)
+      exhaust(env, next)
+
+fn externs_of(i : Item) : List(Extern) =
+  match i of
+    Outside(xs) => xs
+    _ => []
+
+fn rules_of(i : Item) : List(RuleDef) =
+  match i of
+    Define(r) => [r]
+    _ => []
+
+fn is_lexer(i : Item) : Bool =
+  match i of
+    Lexer(_) => true
+    _ => false
+
+fn plain(g : Grammar) : Plain ! {Halt} =
+  let externs = concat_map(externs_of, g.items)
+  let written = concat_map(rules_of, g.items)
+  let (token_ty, entries) =
+    match find(is_tokens, externs) of
+      Some(Tokens(t, es)) => (t, es)
+      _ => halt(0, "the grammar needs an extern block with an enum of tokens")
+  let terms = map(\(e) -> term_of(token_ty, e), entries)
+  check_spelled(terms, entries)
+  let env = Env {
+    rules = add_rules(concat_map(tiers, written), Tip),
+    terms = add_terms(terms, 0, Tip),
+    token_ty = token_ty
+  }
+  let publics = filter(\(r : RuleDef) -> r.public, written)
+  if (is_empty(publics) && not(is_empty(written) && any(is_lexer, g.items))) then
+    halt(0, "the grammar needs a pub rule")
+  let eof = length(terms)
+  let first = eof + 1
+  let count = length(publics)
+  let work =
+    Work {
+      queue = [],
+      seen = Tip,
+      count = first + count,
+      names = append(
+          map(\(r : RuleDef) -> "{r.name}!", reverse(publics)),
+          "end of input" :: reverse(map(\(t : Term) -> t.name, terms)),
+        ),
+      types = append(
+          map(\(_) -> "Unit", publics),
+          "Unit" :: reverse(map(\(t : Term) -> t.ty, terms)),
+        ),
+      done = []
+    }
+  let (w0, _, starts) =
+    fold_do((work, 0, []), publics) fn(acc, r)
+      let (w, i, sts) = acc
+      let (s, w1) = enlist(env, r.at, Rule(r.name), w)
+      let p =
+        Production { lhs = first + i, rhs = [s], recipe = Slot(0), at = r.at }
+      let ty = sym_ty(env, r.at, Rule(r.name), max_nesting)
+      ({ w1 | done = p :: w1.done }, i + 1, (r.name, ty) :: sts)
+  let w = exhaust(env, w0)
+  Plain {
+    names = array_of_list(reverse(w.names)),
+    types = array_of_list(reverse(w.types)),
+    terms = terms,
+    starts = reverse(starts),
+    productions = reverse(w.done),
+    token_ty = token_ty,
+    error_ty = assigned("Error", "String", externs),
+    comments = concat_map(\(x) -> comments_of(env, x), externs),
+    layout = layout_of(env, length(terms), externs)
+  }
+
+fn is_tokens(x : Extern) : Bool =
+  match x of
+    Tokens(_, _) => true
+    _ => false
+
+-- | Expand a parsed grammar to productions.
+pub fn expand(g : Grammar) : Result(Plain, Fault) =
+  try Ok(plain(g)) catch { Halt(f) => Err(f) }

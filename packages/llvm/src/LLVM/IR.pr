@@ -1,0 +1,253 @@
+-- | LLVM 22 IR. Operands carry their types. A block ends with exactly one
+-- terminator, separate from the instructions that produce SSA values.
+
+-- | Scalar, aggregate and fixed-width vector types. Pointers are opaque.
+pub type Ty
+  = Void
+  | Bits(Int)
+  | F32
+  | F64
+  | Ptr
+  | ArrayTy(Int, Ty)
+  | Vector(Int, Ty)
+  | Struct(List(Ty))
+  | Packed(List(Ty))
+  | Named(String)
+  deriving (Eq, Show)
+
+-- | Single-bit integer.
+pub let i1 = Bits(1)
+
+-- | Byte.
+-- lint: allow(L0108)
+pub let i8 = Bits(8)
+
+-- | 32-bit integer.
+-- lint: allow(L0108)
+pub let i32 = Bits(32)
+
+-- | 64-bit integer.
+-- lint: allow(L0108)
+pub let i64 = Bits(64)
+
+-- | Typed reference or constant. RealBits holds an exact IEEE double bit
+-- pattern, also used by LLVM to spell exactly representable float constants.
+pub type Value
+  = Local(Ty, String)
+  | Global(String)
+  | Integer(Ty, Int)
+  | Word64(U64)
+  | RealBits(Ty, U64)
+  | Zero(Ty)
+  | Poison(Ty)
+  | NullPtr
+  | Bytes(String)
+  | Aggregate(Ty, List(Value))
+  | PtrAsInt(String, Ty)
+  deriving (Eq, Show)
+
+-- | LLVM type of a value.
+pub fn type_of(v : Value) : Ty =
+  match v of
+    Local(
+      t,
+      _
+    ) | Integer(
+      t,
+      _
+    ) | RealBits(t, _) | Zero(t) | Poison(t) | Aggregate(t, _) | PtrAsInt(_, t) =>
+      t
+    Word64(_) => i64
+    Global(_) | NullPtr => Ptr
+    Bytes(s) => ArrayTy(byte_len(s), i8)
+
+-- | Integer and floating-point binary instructions.
+pub type Op
+  = Add
+  | Sub
+  | Mul
+  | UDiv
+  | SDiv
+  | URem
+  | SRem
+  | Shl
+  | LShr
+  | AShr
+  | And
+  | Or
+  | Xor
+  | FAdd
+  | FSub
+  | FMul
+  | FDiv
+  | FRem
+  deriving (Eq, Show)
+
+-- | Integer comparisons.
+pub type IPred
+  = IEq
+  | INe
+  | IUgt
+  | IUge
+  | IUlt
+  | IUle
+  | ISgt
+  | ISge
+  | ISlt
+  | ISle
+  deriving (Eq, Show)
+
+-- | Floating-point comparisons, including unordered comparisons.
+pub type FPred
+  = Oeq
+  | One
+  | Ogt
+  | Oge
+  | Olt
+  | Ole
+  | OrdF
+  | Uno
+  | Ueq
+  | Une
+  | Ugt
+  | Uge
+  | Ult
+  | Ule
+  deriving (Eq, Show)
+
+-- | Numeric, pointer and bit-preserving conversions.
+pub type Cast
+  = Trunc
+  | ZExt
+  | SExt
+  | FPTrunc
+  | FPExt
+  | FPToUI
+  | FPToSI
+  | UIToFP
+  | SIToFP
+  | PtrToInt
+  | IntToPtr
+  | BitCast
+  deriving (Eq, Show)
+
+-- | Linkage of definitions.
+pub type Linkage
+  = External
+  | Internal
+  | Private
+  | Appending
+  deriving (Eq, Show)
+
+-- | Calling convention at a declaration, definition or call site.
+pub type Convention = CCall | FastCC | TailCC deriving (Eq, Show)
+
+-- | Call site tail marker.
+pub type Tail = Normal | TailCall | MustTail deriving (Eq, Show)
+
+-- | Function attributes.
+pub type Attr
+  = NoUnwind
+  | NoReturn
+  | AlwaysInline
+  | NoInline
+  | Cold
+  | WillReturn
+  | NoRecurse
+  | ReadOnly
+  | MemoryNone
+  | StringAttr(String, String)
+  deriving (Eq, Show)
+
+-- | Parameter types precede any variadic arguments.
+pub type Signature = Signature {
+  result: Ty,
+  params: List(Ty),
+  variadic: Bool,
+  cc: Convention
+} deriving (Eq, Show)
+
+-- | Fixed arity, default calling convention.
+pub fn signature(result : Ty, params : List(Ty)) : Signature =
+  Signature { result = result, params = params, variadic = false, cc = CCall }
+
+-- | Direct or indirect invocation.
+pub type Call = Call {
+  mode: Tail,
+  sig: Signature,
+  callee: Value,
+  args: List(Value)
+} deriving (Eq, Show)
+
+-- | Value-producing operations.
+pub type Expr
+  = Binary(Op, Value, Value)
+  | NegFloat(Value)
+  | ICmp(IPred, Value, Value)
+  | FCmp(FPred, Value, Value)
+  | Convert(Cast, Value, Ty)
+  | Select(Value, Value, Value)
+  | Alloca(Ty)
+  | Load(Ty, Value)
+  | Gep(Ty, Value, List(Value))
+  | InBoundsGep(Ty, Value, List(Value))
+  | CallExpr(Call)
+  | Phi(Ty, List((Value, String)))
+  | Extract(Ty, Value, Int)
+  | Insert(Value, Value, Int)
+  | ExtractLane(Value, Value)
+  | InsertLane(Value, Value, Value)
+  | Shuffle(Value, Value, Value)
+  deriving (Eq, Show)
+
+-- | Instructions with and without an SSA result.
+pub type Instruction
+  = Assign(String, Expr)
+  | Store(Value, Value)
+  | CallVoid(Call)
+  deriving (Eq, Show)
+
+-- | Control flow edges and exits.
+pub type Terminator
+  = Return(Value)
+  | ReturnVoid
+  | Jump(String)
+  | Branch(Value, String, String)
+  | Switch(Value, String, List((Value, String)))
+  | Unreachable
+  deriving (Eq, Show)
+
+-- | A named basic block, in execution order.
+pub type Block = Block(String, List(Instruction), Terminator) deriving (Eq, Show)
+
+-- | Storage of a global definition.
+pub type Storage = Constant | Mutable deriving (Eq, Show)
+
+-- | Optional target section and byte alignment for a global.
+pub type Placement = Placement {
+  section: Option(String),
+  alignment: Option(Int)
+} deriving (Eq, Show)
+
+-- | Module items in source order. Function parameter names follow the
+-- signature's fixed parameter order.
+pub type Item
+  = TypeDef(String, Ty)
+  | ExternalData(String, Storage, Ty)
+  | Data(String, Linkage, Storage, Value)
+  | PlacedData(String, Linkage, Storage, Value, Placement)
+  | Declare(String, Signature, List(Attr))
+  | Define(String, Linkage, Signature, List(String), List(Attr), List(Block))
+  deriving (Eq, Show)
+
+-- | A module may leave the target to the consuming toolchain.
+pub type Module = Module {
+  source: String,
+  triple: Option(String),
+  layout: Option(String),
+  items: List(Item)
+} deriving (Eq, Show)
+
+-- | Build a target-independent module.
+pub fn ir_module(source : String, items : List(Item)) : Module =
+  Module { source = source, triple = None, layout = None, items = items }

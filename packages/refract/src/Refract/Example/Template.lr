@@ -1,0 +1,55 @@
+// Strings with nested holes, read by a lexer with two modes. A name stands
+// for itself in square brackets.
+
+use Data.List (append, concat_map);
+use Data.String (str_join);
+use Refract.Example.Piece (..);
+
+grammar;
+
+extern {
+    type Error = String;
+
+    enum Piece {
+        "name" => Name(<String>),
+        "text" => Text(<String>),
+        "opened" => Opened(<String>),
+        "middle" => Middle(<String>),
+        "closed" => Closed(<String>),
+        "+" => Join,
+        "{" => Open,
+        "}" => Close,
+    }
+}
+
+lexer code {
+    skip r"\s+",
+    skip r"--.*",
+    "+",
+    "{" push code,
+    "}" pop,
+    r"[a-z_]\w*" => Name(<>),
+    r"\"([^\"\\{]|\\.)*\"" => Text(inside(<>)),
+    r"\"([^\"\\{]|\\.)*\{" push hole => Opened(inside(<>)),
+    r"\"([^\"\\{]|\\.)*\{\s*\}" =>? Err("empty hole"),
+    r"\"([^\"\\{]|\\.)*" =>? Err("unterminated string"),
+}
+
+lexer hole extends code {
+    r"\}([^\"\\{]|\\.)*\{" => Middle(inside(<>)),
+    r"\}([^\"\\{]|\\.)*\"" pop => Closed(inside(<>)),
+}
+
+pub Expr: String = {
+    <a:Expr> "+" <b:Term> => str_join("", [a, b]),
+    <Term>,
+};
+
+Term: String = {
+    <"name"> => str_join("", ["[", <>, "]"]),
+    <"text">,
+    <a:"opened"> <x:Expr> <rest:("middle" Expr)*> <z:"closed"> =>
+        let inner = concat_map(\((m, e)) -> [m, e], rest)
+        str_join("", append(a :: x :: inner, [z])),
+    "{" <Expr> "}",
+};

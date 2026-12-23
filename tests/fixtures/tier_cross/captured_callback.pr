@@ -1,0 +1,32 @@
+import Quickcheck (..)
+
+fn draw(size : Int) : Int ! {Random} = gen_run(gen_int, size)
+
+-- A stored lambda forces the callback it captures.
+fn stored(m : (Int) -> a ! {Random}) : Gen(a) = Gen(\(size) -> m(size))
+
+-- The callback is stored as it is.
+fn bare(m : (Int) -> a ! {Random}) : Gen(a) = Gen(m)
+
+-- The callback is handed to a function that stores it.
+fn handed(m : (Int) -> a ! {Random}) : Gen(a) = stored(m)
+
+-- A lambda forcing the callback is handed to a function that stores it.
+fn wrapped(m : (Int) -> a ! {Random}) : Gen(a) = stored(\(size) -> m(size + 1))
+
+fn caught(d : Bool, action : () -> Bool ! {Fail | e}) : Bool =
+  handle action() with
+    never fail() => d
+    return r => r
+
+fn reflexive(x : Int) : Bool = caught(false, \() -> x == x)
+
+fn holds(g : Gen(Int)) : Bool = passed(quickcheck(g, reflexive))
+
+fn body() =
+  println(show(holds(stored(\(s) -> draw(s)))))
+  println(show(holds(bare(\(s) -> draw(s)))))
+  println(show(holds(handed(\(s) -> draw(s)))))
+  println(show(holds(wrapped(\(s) -> draw(s)))))
+
+fn main() = default(body, ())

@@ -1,0 +1,102 @@
+-- | An LR(1) parser generator. A `.lr` grammar compiles to a Prism module of
+-- typed reductions and packed tables, with a lexer if the grammar has one.
+
+-- lint: allow-file(L0106, L0108)
+import Data.List (append, is_nil, map)
+import Data.Maybe (map_option, map_or)
+import Data.String (lines_of)
+import Refract.Automaton (lexical)
+import Refract.Emit (render)
+import Refract.Expand (Plain, expand)
+import Refract.Lex (lex)
+import Refract.Parser (parse_grammar)
+import Refract.Runtime (..)
+import Refract.Syntax (..)
+import Refract.Table (Built, build)
+
+-- | A generated module and the number of parser states behind it.
+pub type Output = Output { text: String, states: Int } deriving (Eq, Show)
+
+-- | Parse the text of a grammar.
+pub fn read_grammar(source : String) : Result(Grammar, Fault) =
+  match lex(source) of
+    Err(f) => Err(f)
+    Ok(tokens) =>
+      match parse_grammar(tokens) of
+        Ok(g) => Ok(g)
+        Err(Rejected(_, _, f)) => Err(f)
+        Err(Unexpected(lo, hi, got, want)) =>
+          let message = show_parse_error(
+              \(f : Fault) -> f.message,
+              Unexpected(lo, hi, got, want),
+            )
+          Err(Fault { at = lo, message = message })
+        Err(Damaged) =>
+          Err(Fault { at = 0, message = "the parser tables are damaged" })
+
+fn tables_of(plain : Plain) : Result(Option(Built), List(Fault)) =
+  if is_nil(plain.starts) then
+    Ok(None)
+  else
+    match build(plain) of
+      Ok(b) => Ok(Some(b))
+      Err(fs) => Err(fs)
+
+-- | Generate a parser from a parsed grammar. `name` is written into the header.
+pub fn generate(name : String, g : Grammar) : Result(Output, List(Fault)) =
+  if not(g.params.text == "") then
+    Err([
+        Fault {
+          at = g.params.at,
+          message = "grammar parameters are not supported"
+        },
+      ])
+  else
+    match expand(g) of
+      Err(f) => Err([f])
+      Ok(plain) =>
+        match (tables_of(plain), lexical(g.items, plain.terms)) of
+          (Err(fs), Err(more)) => Err(append(fs, more))
+          (Err(fs), _) => Err(fs)
+          (_, Err(fs)) => Err(fs)
+          (Ok(b), Ok(lexer)) =>
+            Ok(
+                Output {
+                  text = render(
+                      name,
+                      g.uses,
+                      plain,
+                      map_option(\(x : Built) -> x.tables, b),
+                      lexer,
+                    ),
+                  states = map_or(0, \(x : Built) -> x.states, b)
+                },
+              )
+
+-- | Compile the text of a grammar to the text of a parser module.
+pub fn compile(name : String, source : String) : Result(Output, List(Fault)) =
+  match read_grammar(source) of
+    Err(f) => Err([f])
+    Ok(g) => generate(name, g)
+
+fn position(
+  s : String,
+  i : Int,
+  end : Int,
+  line : Int,
+  column : Int
+) : (Int, Int) =
+  if i >= end then
+    (line, column)
+  elif byte_at(s, i) == 10 then
+    position(s, i + 1, end, line + 1, 1)
+  else
+    position(s, i + 1, end, line, column + 1)
+
+-- | Render faults as `name:line:column: message` lines.
+pub fn show_faults(name : String, source : String, faults : List(Fault)) : String =
+  let show_one = \(f : Fault) -> locate(name, position(source, 0, min(f.at, byte_len(source)), 1, 1), f.message)
+  lines_of(map(show_one, faults))
+
+fn locate(name : String, at : (Int, Int), message : String) : String =
+  "{name}:{fst(at)}:{snd(at)}: {message}"

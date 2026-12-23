@@ -24,12 +24,12 @@ compaction, above it is not.
 
 | component        | Rust raw | Rust code | Prism raw | Prism code | ratio |
 | ---------------- | -------: | --------: | --------: | ---------: | ----: |
-| lexer and layout |    1,795 |     1,439 |     1,653 |      1,215 |  0.84 |
+| lexer and layout |    1,795 |     1,439 |     1,680 |      1,238 |  0.86 |
 | parser           |    2,724 |     2,046 |     7,835 |      6,740 |  3.29 |
 | surface AST      |    2,151 |     1,492 |       366 |        208 |  0.14 |
-| syntax codecs    |     none |      none |     3,052 |      2,508 |   n/a |
-| lint             |     none |      none |     1,192 |        868 |   n/a |
-| checker          |   14,155 |    11,272 |     6,848 |      5,748 |  0.51 |
+| syntax codecs    |     none |      none |     3,054 |      2,510 |   n/a |
+| lint             |     none |      none |     1,206 |        880 |   n/a |
+| checker          |   14,155 |    11,272 |     6,852 |      5,752 |  0.51 |
 
 What each row counts:
 
@@ -64,7 +64,7 @@ What each row counts:
 ## Verdicts
 
 - **lexer and layout**, threshold control, recorded rather than judged: recorded
-  at 0.84. The Prism side was deliberately written to track the Rust side token
+  at 0.86. The Prism side was deliberately written to track the Rust side token
   for token so the two can be diffed, so what this row measures is that decision
   and not the language.
 - **parser**, threshold ratio 0.50 or lower: FAILED at 3.29. The pre-registered

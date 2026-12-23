@@ -50,11 +50,11 @@ Add the directed edge `u -> v`, keeping each successor list sorted and duplicate
 
 ### `graph_from_edges`
 
-```prism,sig,h-e2dbceeef4e9490f554fabe40acdc6b9755d1d89fc2b69cfe1d97a221ab06bbc
+```prism,sig,h-229a6e22f491f73b0e2208dbf8c7b448fdebdf7c32df342eadf71507e0b9aacf
 graph_from_edges : forall a b. (List((b, b))) -> Map(b, List(b), a) given Ord(b)
 ```
 
-Build a graph from a list of directed `(from, to)` edges.
+Build a graph from directed edges in O(E log(E + 1)) time. Successors are sorted and duplicate edges appear once.
 
 ### `graph_nodes`
 

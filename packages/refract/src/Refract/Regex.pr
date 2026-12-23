@@ -1,0 +1,304 @@
+-- | Regular expressions over bytes. A pattern is written over codepoints, and
+-- each class becomes the byte sequences of its UTF-8 encoding.
+
+-- lint: allow-file(L0106, L0108)
+import Data.Char (is_alnum, is_digit)
+import Data.Foldable (elem)
+import Data.List (append, concat_map, filter, foldl, foldr, is_nil, map, range)
+import Data.Maybe (..)
+import Data.String (chars, str_of_char)
+
+-- | `Bytes` matches one byte in any of its ranges, and `Repeat` is one or more.
+pub type Regex
+  = Empty
+  | Bytes(List((Int, Int)))
+  | Seq(Regex, Regex)
+  | Either(Regex, Regex)
+  | Repeat(Regex)
+  deriving (Eq, Show)
+
+error Bad(String)
+
+let last_point : Int = 1114111
+
+let max_repeat : Int = 255
+
+fn join(a : Regex, b : Regex) : Regex =
+  match (a, b) of
+    (Empty, _) => b
+    (_, Empty) => a
+    _ => Seq(a, b)
+
+fn maybe_once(a : Regex) : Regex = Either(Empty, a)
+
+-- | The regex for exactly these bytes.
+pub fn exactly(s : String) : Regex =
+  let one = \(i) -> Bytes([(byte_at(s, i), byte_at(s, i))])
+  foldr(\(i, r) -> join(one(i), r), Empty, range(0, byte_len(s)))
+
+-- Classes ---------------------------------------------------------------------
+
+alias Ranges = List((Int, Int))
+
+-- Sorted ranges with overlapping and adjacent neighbours joined.
+fn merged(xs : Ranges) : Ranges =
+  match xs of
+    (a, b) :: (c, d) :: rest if c <= b + 1 => merged((a, max(b, d)) :: rest)
+    x :: rest => x :: merged(rest)
+    [] => []
+
+fn gaps(from : Int, xs : Ranges) : Ranges =
+  match xs of
+    [] =>
+      if from > last_point then
+        []
+      else
+        [(from, last_point)]
+    (a, b) :: rest =>
+      if a > from then
+        (from, a - 1) :: gaps(b + 1, rest)
+      else
+        gaps(b + 1, rest)
+
+fn inverse(xs : Ranges) : Ranges = gaps(0, merged(sort(xs)))
+
+-- The byte ranges of all codepoints from `lo` to `hi`, which have `n` bytes
+-- each and differ in a way every byte position can express on its own.
+fn encoded(lo : Int, hi : Int, n : Int) : Regex =
+  if n == 1 then
+    Bytes([(lo, hi)])
+  else
+    let lead =
+      if n == 2 then
+        192
+      elif n == 3 then
+        224
+      else
+        240
+    let unit = power(n - 1)
+    let head = Bytes([(lead + lo / unit, lead + hi / unit)])
+    let tail =
+      \(k) -> Bytes([(128 + lo / power(k) % 64, 128 + hi / power(k) % 64)])
+    foldl(\(r, i) -> Seq(r, tail(n - 1 - i)), head, range(1, n))
+
+fn power(k : Int) : Int =
+  if k == 0 then
+    1
+  else
+    64 * power(k - 1)
+
+-- Split until the low `k` continuation bytes are either fixed by a shared
+-- prefix or cover their whole range.
+fn split_at(lo : Int, hi : Int, n : Int, k : Int) : List(Regex) =
+  let unit = power(k)
+  if k == n then
+    [encoded(lo, hi, n)]
+  elif lo / unit == hi / unit then
+    split_at(lo, hi, n, k + 1)
+  elif lo % unit > 0 then
+    let cut = (lo / unit + 1) * unit
+    append(split_at(lo, cut - 1, n, 1), split_at(cut, hi, n, k))
+  elif hi % unit < unit - 1 then
+    let cut = hi / unit * unit
+    append(split_at(lo, cut - 1, n, k), split_at(cut, hi, n, 1))
+  else
+    split_at(lo, hi, n, k + 1)
+
+fn wide(r : (Int, Int)) : List(Regex) =
+  let part = \((n, a, b)) -> (n, max(a, fst(r)), min(b, snd(r)))
+  let sizes = [(2, 128, 2047), (3, 2048, 65535), (4, 65536, last_point)]
+  let real = filter(\((_, a, b)) -> a <= b, map(part, sizes))
+  concat_map(\((n, a, b)) -> split_at(a, b, n, 1), real)
+
+fn one_of(xs : Ranges) : Regex ! {Bad} =
+  let rs = merged(sort(xs))
+  let narrow =
+    concat_map(\((a, b)) -> if a < 128 then [(a, min(b, 127))] else [], rs)
+  let start =
+    if is_nil(narrow) then
+      []
+    else
+      [Bytes(narrow)]
+  match append(start, concat_map(wide, rs)) of
+    [] => throw Bad("this class matches nothing")
+    r :: more => foldl(Either, r, more)
+
+-- Parsing ---------------------------------------------------------------------
+
+let digits_ : Ranges = [(48, 57)]
+
+let words_ : Ranges = [(48, 57), (65, 90), (95, 95), (97, 122)]
+
+let spaces_ : Ranges = [(9, 13), (32, 32)]
+
+fn hex(c : Int) : Option(Int) =
+  if is_digit(c) then
+    Some(c - 48)
+  elif c >= 97 && c <= 102 then
+    Some(c - 87)
+  elif c >= 65 && c <= 70 then
+    Some(c - 55)
+  else
+    None
+
+fn point(cs : List(Int), n : Int) : (Ranges, List(Int)) ! {Bad} =
+  match cs of
+    125 :: rest if n <= last_point => ([(n, n)], rest)
+    c :: rest =>
+      match hex(c) of
+        Some(d) if n <= last_point => point(rest, n * 16 + d)
+        _ => throw Bad("a codepoint is written \\u\{2192\}")
+    [] => throw Bad("a codepoint is written \\u\{2192\}")
+
+-- What follows a backslash.
+-- lint: allow(L0101)
+fn escaped(cs : List(Int)) : (Ranges, List(Int)) ! {Bad} =
+  match cs of
+    [] => throw Bad("nothing follows the last backslash")
+    117 :: 123 :: rest => point(rest, 0)
+    c :: rest =>
+      let plain = \(n) -> ([(n, n)], rest)
+      if c == 110 then
+        plain(10)
+      elif c == 114 then
+        plain(13)
+      elif c == 116 then
+        plain(9)
+      elif c == 102 then
+        plain(12)
+      elif c == 100 then
+        (digits_, rest)
+      elif c == 119 then
+        (words_, rest)
+      elif c == 115 then
+        (spaces_, rest)
+      elif c == 68 then
+        (inverse(digits_), rest)
+      elif c == 87 then
+        (inverse(words_), rest)
+      elif c == 83 then
+        (inverse(spaces_), rest)
+      elif is_alnum(c) || c > 127 then
+        throw Bad("unknown escape \\{str_of_char(chr(c))}")
+      else
+        plain(c)
+
+fn one(cs : List(Int)) : (Ranges, List(Int)) ! {Bad} =
+  match cs of
+    92 :: rest => escaped(rest)
+    c :: rest => ([(c, c)], rest)
+    [] => throw Bad("this class is never closed")
+
+-- The rest of a class, up to its bracket. A `-` at either end is itself.
+fn members(cs : List(Int), acc : Ranges) : (Ranges, List(Int)) ! {Bad} =
+  match cs of
+    93 :: rest => (acc, rest)
+    _ =>
+      match one(cs) of
+        (xs, 45 :: 93 :: rest) => ((45, 45) :: append(xs, acc), rest)
+        (xs, 45 :: rest) =>
+          match (xs, one(rest)) of
+            ([(a, b)], ([(c, d)], more)) if a == b && c == d && a <= c =>
+              members(more, (a, c) :: acc)
+            _ => throw Bad("this range runs backwards or has a class as an end")
+        (xs, rest) => members(rest, append(xs, acc))
+
+fn atom(cs : List(Int)) : (Regex, List(Int)) ! {Bad} =
+  match cs of
+    [] => (Empty, [])
+    40 :: rest =>
+      let body =
+        match rest of
+          63 :: 58 :: more => more
+          _ => rest
+      match choice(body) of
+        (r, 41 :: more) => (r, more)
+        _ => throw Bad("this group is never closed")
+    91 :: 94 :: rest =>
+      let (xs, more) = members(rest, [])
+      (one_of(inverse(xs)), more)
+    91 :: rest =>
+      let (xs, more) = members(rest, [])
+      (one_of(xs), more)
+    46 :: rest => (one_of(inverse([(10, 10)])), rest)
+    92 :: rest =>
+      let (xs, more) = escaped(rest)
+      (one_of(xs), more)
+    c :: rest =>
+      if elem(c, [42, 43, 63, 123]) then
+        throw Bad("{str_of_char(chr(c))} has nothing to repeat")
+      elif c == 94 || c == 36 then
+        throw Bad("anchors are not supported, write \\{str_of_char(chr(c))} for the character")
+      else
+        (one_of([(c, c)]), rest)
+
+fn count(
+  cs : List(Int),
+  n : Int,
+  any : Bool
+) : (Option(Int), List(Int)) ! {Bad} =
+  match cs of
+    c :: rest if is_digit(c) =>
+      let m = n * 10 + c - 48
+      if m > max_repeat then
+        throw Bad("a count can be at most {max_repeat}")
+      else
+        count(rest, m, true)
+    _ => (if any then Some(n) else None, cs)
+
+fn copies(a : Regex, n : Int) : Regex =
+  foldl(\(r, _) -> join(a, r), Empty, range(0, n))
+
+-- Each optional copy is nested in the one before it.
+fn up_to(a : Regex, n : Int) : Regex =
+  foldl(\(r, _) -> maybe_once(join(a, r)), Empty, range(0, n))
+
+fn counted(a : Regex, cs : List(Int)) : (Regex, List(Int)) ! {Bad} =
+  match count(cs, 0, false) of
+    (Some(n), 125 :: rest) => (copies(a, n), rest)
+    (Some(n), 44 :: rest) =>
+      match count(rest, 0, false) of
+        (None, 125 :: more) => (join(copies(a, n), maybe_once(Repeat(a))), more)
+        (Some(m), 125 :: more) if m >= n =>
+          (join(copies(a, n), up_to(a, m - n)), more)
+        _ => throw Bad("a count is written \{2\}, \{2,\} or \{2,4\}")
+    _ => throw Bad("a count is written \{2\}, \{2,\} or \{2,4\}")
+
+fn repeated(a : Regex, cs : List(Int)) : (Regex, List(Int)) ! {Bad} =
+  let (r, rest) =
+    match cs of
+      42 :: more => (maybe_once(Repeat(a)), more)
+      43 :: more => (Repeat(a), more)
+      63 :: more => (maybe_once(a), more)
+      123 :: more => counted(a, more)
+      _ => (a, cs)
+  match (cs, rest) of
+    (c :: _, d :: _) if elem(c, [42, 43, 63, 123]) && elem(d, [42, 43, 63]) =>
+      throw Bad("one repeat follows another, and the longest match always wins")
+    _ => (r, rest)
+
+fn sequence(cs : List(Int), acc : Regex) : (Regex, List(Int)) ! {Bad} =
+  match cs of
+    [] => (acc, cs)
+    124 :: _ => (acc, cs)
+    41 :: _ => (acc, cs)
+    _ =>
+      let (a, rest) = atom(cs)
+      let (b, more) = repeated(a, rest)
+      sequence(more, join(acc, b))
+
+fn choice(cs : List(Int)) : (Regex, List(Int)) ! {Bad} =
+  match sequence(cs, Empty) of
+    (a, 124 :: rest) =>
+      let (b, more) = choice(rest)
+      (Either(a, b), more)
+    done => done
+
+fn whole(s : String) : Regex ! {Bad} =
+  match choice(map(ord, chars(s))) of
+    (r, []) => r
+    _ => throw Bad("this ) has no matching (")
+
+-- | Parse the text of a regex.
+pub fn regex(s : String) : Result(Regex, String) =
+  try Ok(whole(s)) catch { Bad(m) => Err(m) }

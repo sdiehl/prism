@@ -1,0 +1,153 @@
+-- | Comments and blank lines. They leave the token stream before parsing and
+-- come back attached to source ranges, so a formatter loses nothing.
+
+-- lint: allow-file(L0108)
+import Data.List (filter, foldl, foldr, reverse)
+import Data.Map (..)
+import Data.Maybe (..)
+
+-- | A comment token or a run of blank lines, with its source range.
+pub type Event(t) = Note(Int, t, Int) | Blank(Int, Int) deriving (Eq, Show)
+
+-- | Trivia by the range it belongs to. `loose` has no range to belong to.
+pub type Attached(t) = Attached {
+  before: Map((Int, Int), List(Event(t))),
+  after: Map((Int, Int), List(Event(t))),
+  loose: List(Event(t))
+}
+
+let lf : Int = 10
+
+fn newlines(s : String, i : Int, end : Int, n : Int) : Int =
+  if i >= end then
+    n
+  else
+    newlines(s, i + 1, end, if byte_at(s, i) == lf then n + 1 else n)
+
+-- | The tokens that are not comments.
+pub fn without_comments(
+  is_comment : (t) -> Bool,
+  tokens : List((Int, t, Int))
+) : List((Int, t, Int)) =
+  filter(\((_, t, _)) -> not(is_comment(t)), tokens)
+
+fn gap(
+  s : String,
+  from : Int,
+  to : Int,
+  out : List(Event(t))
+) : List(Event(t)) =
+  if newlines(s, from, to, 0) > 1 then
+    Blank(from, to) :: out
+  else
+    out
+
+-- lint: allow(L0105)
+fn collect(
+  is_comment : (t) -> Bool,
+  s : String,
+  tokens : List((Int, t, Int)),
+  from : Int,
+  out : List(Event(t))
+) : List(Event(t)) =
+  match tokens of
+    [] => reverse(gap(s, from, byte_len(s), out))
+    (lo, t, hi) :: rest =>
+      let next = gap(s, from, lo, out)
+      collect(
+          is_comment,
+          s,
+          rest,
+          hi,
+          if is_comment(t) then Note(lo, t, hi) :: next else next,
+        )
+
+-- | The comments and blank lines of a token stream, in source order.
+pub fn trivia(
+  is_comment : (t) -> Bool,
+  s : String,
+  tokens : List((Int, t, Int))
+) : List(Event(t)) =
+  collect(is_comment, s, tokens, 0, [])
+
+-- The first index whose key is at least `k`.
+fn search(xs : Array((Int, Int)), k : Int, lo : Int, hi : Int) : Int =
+  if lo >= hi then
+    lo
+  else
+    let mid = (lo + hi) / 2
+    if fst(array_get(xs, mid)) < k then
+      search(xs, k, mid + 1, hi)
+    else
+      search(xs, k, lo, mid)
+
+-- One range per key, chosen by `pick`, in key order.
+fn index(
+  pick : (Int, Int) -> Int,
+  pairs : List((Int, Int))
+) : Array((Int, Int)) =
+  let add = \(m, (k, v)) -> map_insert(k, map_or(v, \(old) -> pick(old, v), map_lookup(k, m)), m)
+  array_of_list(map_to_list(foldl(add, Tip, pairs)))
+
+fn push(
+  k : (Int, Int),
+  e : Event(t),
+  m : Map((Int, Int), List(Event(t)))
+) : Map((Int, Int), List(Event(t))) =
+  map_insert(k, e :: unwrap_or([], map_lookup(k, m)), m)
+
+-- The outermost range that ends last before `at` on the same line.
+fn beside(s : String, ends : Array((Int, Int)), at : Int) : Option((Int, Int)) =
+  let i = search(ends, at + 1, 0, array_len(ends)) - 1
+  if i < 0 then
+    None
+  else
+    let (hi, lo) = array_get(ends, i)
+    if newlines(s, hi, at, 0) == 0 then
+      Some((lo, hi))
+    else
+      None
+
+fn give(
+  s : String,
+  starts : Array((Int, Int)),
+  ends : Array((Int, Int)),
+  e : Event(t),
+  acc : Attached(t)
+) : Attached(t) =
+  let (at, mine) =
+    match e of
+      Note(lo, _, _) => (lo, beside(s, ends, lo))
+      Blank(lo, _) => (lo, None)
+  let i = search(starts, at, 0, array_len(starts))
+  match mine of
+    Some(k) => { acc | after = push(k, e, acc.after) }
+    None =>
+      if i < array_len(starts) then
+        { acc | before = push(array_get(starts, i), e, acc.before) }
+      else
+        { acc | loose = e :: acc.loose }
+
+-- | Give each event to a range: a comment to the range that ends before it on
+-- its line, anything else to the next range. Of ranges that share an edge the
+-- outermost wins.
+pub fn attach(
+  s : String,
+  ranges : List((Int, Int)),
+  events : List(Event(t))
+) : Attached(t) =
+  let starts = index(max, ranges)
+  let ends = index(min, map(\((lo, hi)) -> (hi, lo), ranges))
+  foldr(
+      \(e, acc) -> give(s, starts, ends, e, acc),
+      Attached { before = Tip, after = Tip, loose = [] },
+      events,
+    )
+
+-- | The trivia that comes before a range.
+pub fn leading(range : (Int, Int), a : Attached(t)) : List(Event(t)) =
+  unwrap_or([], map_lookup(range, a.before))
+
+-- | The comments that end a range's line.
+pub fn trailing(range : (Int, Int), a : Attached(t)) : List(Event(t)) =
+  unwrap_or([], map_lookup(range, a.after))

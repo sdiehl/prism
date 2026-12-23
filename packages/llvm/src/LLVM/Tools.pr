@@ -1,0 +1,196 @@
+-- | Run LLVM tools through Proc. Each stage communicates over binary pipes.
+
+import LLVM.IR (Module)
+import LLVM.Print (render, llvm_major)
+import Proc (
+  Proc, command, collect, Feed, Capture, ExitStatus, check, text, max_capture
+)
+import Data.String (contains)
+import Data.Bytes (write_bytes)
+import Wire (bytes_of_buf)
+
+-- | Executables, bounds per invocation and optional target override.
+pub type Toolchain = Toolchain {
+  assembler: String,
+  optimizer: String,
+  disassembler: String,
+  codegen: String,
+  deadline_ms: Int,
+  max_output: Int,
+  triple: Option(String)
+} deriving (Eq, Show)
+
+let default_deadline_ms = 120000
+
+-- | Resolve executables on PATH. Allow two minutes per tool.
+pub let llvm_tools =
+  Toolchain {
+    assembler = "llvm-as",
+    optimizer = "opt",
+    disassembler = "llvm-dis",
+    codegen = "llc",
+    deadline_ms = default_deadline_ms,
+    max_output = max_capture,
+    triple = None
+  }
+
+-- | LLVM default optimization pipelines and corresponding code generation levels.
+pub type Level
+  = O0
+  | O1
+  | O2
+  | O3
+  deriving (Eq, Show)
+
+-- | Failures retain the executable, process status and diagnostic where available.
+pub type ToolError
+  = ToolFailed(String, ExitStatus, String)
+  | VersionMismatch(String, String)
+  | InvalidText(String)
+  | WriteFailed(String, String)
+  deriving (Eq, Show)
+
+-- | Assembled binary LLVM IR.
+opaque type Bitcode = Bitcode(Buf)
+
+-- | Relocatable object ready for the system linker.
+opaque type ObjectFile = ObjectFile(Buf)
+
+-- | Get the raw bitcode buffer.
+pub fn bitcode_bytes(b : Bitcode) : Buf =
+  match b of
+    Bitcode(data) => data
+
+-- | Get the raw object buffer.
+pub fn object_bytes(o : ObjectFile) : Buf =
+  match o of
+    ObjectFile(data) => data
+
+fn invoke_tool(
+  t : Toolchain,
+  program : String,
+  args : List(String),
+  data : Buf
+) : Result(Buf, ToolError) ! {Proc} =
+  let base = command(program, args)
+  let o = collect(
+      { base | input = Feed(data), stdout_policy = Capture(t.max_output), deadline_ms = Some(t.deadline_ms) },
+    )
+  match check(o) of
+    Ok(bytes) => Ok(bytes)
+    Err(status) =>
+      let diagnostic =
+        match text(o.err) of
+          Some(s) => s
+          None => "<non-UTF-8 stderr>"
+      Err(ToolFailed(program, status, diagnostic))
+
+fn decode_output(program, data) =
+  match text(data) of
+    Some(s) => Ok(s)
+    None => Err(InvalidText(program))
+
+fn version(t, program) =
+  let data = invoke_tool(t, program, ["--version"], buf_empty())?
+  let s = decode_output(program, data)?
+  if contains("LLVM version {llvm_major}.", s) then
+    Ok(())
+  else
+    Err(VersionMismatch(program, s))
+
+-- | Check all four LLVM major versions once at startup.
+pub fn check_tools(t : Toolchain) : Result(Unit, ToolError) ! {Proc} =
+  version(t, t.assembler)?
+  version(t, t.optimizer)?
+  version(t, t.disassembler)?
+  version(t, t.codegen)
+
+-- | Ask LLVM to parse and verify a module without retaining bitcode.
+pub fn verify(t : Toolchain, m : Module) : Result(Unit, ToolError) ! {Proc} =
+  let _ = invoke_tool(
+      t,
+      t.assembler,
+      ["-disable-output", "-"],
+      buf_of_string(render(m)),
+    )?
+  Ok(())
+
+-- | Parse and verify assembly text.
+pub fn assemble_ir(
+  t : Toolchain,
+  ir : String
+) : Result(Bitcode, ToolError) ! {Proc} =
+  let data = invoke_tool(t, t.assembler, ["-o", "-", "-"], buf_of_string(ir))?
+  Ok(Bitcode(data))
+
+-- | Serialize a module after LLVM verification.
+pub fn bitcode(t : Toolchain, m : Module) : Result(Bitcode, ToolError) ! {Proc} =
+  assemble_ir(t, render(m))
+
+-- | Recover assembly text from bitcode.
+pub fn disassemble(
+  t : Toolchain,
+  b : Bitcode
+) : Result(String, ToolError) ! {Proc} =
+  let data = invoke_tool(t, t.disassembler, ["-o", "-", "-"], bitcode_bytes(b))?
+  decode_output(t.disassembler, data)
+
+fn target(t : Toolchain, args) =
+  match t.triple of
+    None => args
+    Some(s) => Cons("-mtriple={s}", args)
+
+-- | Run the selected opt pipeline.
+pub fn optimize(
+  t : Toolchain,
+  level : Level,
+  b : Bitcode
+) : Result(Bitcode, ToolError) ! {Proc} =
+  let args = target(t, ["-passes=default<{level_name(level)}>", "-o", "-", "-"])
+  let data = invoke_tool(t, t.optimizer, args, bitcode_bytes(b))?
+  Ok(Bitcode(data))
+
+-- | Generate position-independent machine code with llc.
+pub fn emit_object(
+  t : Toolchain,
+  level : Level,
+  b : Bitcode
+) : Result(ObjectFile, ToolError) ! {Proc} =
+  let args = target(t, [
+      "-{level_name(level)}",
+      "-relocation-model=pic",
+      "-filetype=obj",
+      "-o",
+      "-",
+      "-",
+    ])
+  let data = invoke_tool(t, t.codegen, args, bitcode_bytes(b))?
+  Ok(ObjectFile(data))
+
+-- | Verify, optimize and emit a relocatable object in memory.
+pub fn compile(
+  t : Toolchain,
+  level : Level,
+  m : Module
+) : Result(ObjectFile, ToolError) ! {Proc} =
+  let b = bitcode(t, m)?
+  let optimized = optimize(t, level, b)?
+  emit_object(t, level, optimized)
+
+fn save(path, data) =
+  match write_bytes(path, bytes_of_buf(data)) of
+    Ok(_) => Ok(())
+    Err(msg) => Err(WriteFailed(path, msg))
+
+-- | Write a bitcode file without text conversion.
+pub fn write_bitcode(path : String, b : Bitcode) = save(path, bitcode_bytes(b))
+
+-- | Write a binary object file.
+pub fn write_object(path : String, o : ObjectFile) = save(path, object_bytes(o))
+
+fn level_name(level : Level) : String =
+  match level of
+    O0 => "O0"
+    O1 => "O1"
+    O2 => "O2"
+    O3 => "O3"

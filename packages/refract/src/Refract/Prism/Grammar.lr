@@ -1,0 +1,967 @@
+use Data.List (append, flatten, map);
+use Data.Maybe (..);
+use Data.String (split);
+use Syntax.Ast (..);
+use Syntax.Diagnostic (..);
+use Syntax.Source (..);
+use Syntax.Token (..);
+use Syntax.Parse.Build (..);
+use Syntax.Parse.PatternSemantics (..);
+use Syntax.Parse.Support (refuse, surface_float);
+use Refract.Prism.Sugar (..);
+
+grammar;
+
+extern {
+    type Location = Int;
+    type Error = Diagnostic;
+
+    enum Token {
+        "fn" => Token { kind = TFixed("fn"), .. },
+        "fip" => Token { kind = TFixed("fip"), .. },
+        "fbip" => Token { kind = TFixed("fbip"), .. },
+        "replayable" => Token { kind = TFixed("replayable"), .. },
+        "logic" => Token { kind = TFixed("logic"), .. },
+        "requires" => Token { kind = TFixed("requires"), .. },
+        "ensures" => Token { kind = TFixed("ensures"), .. },
+        "pub" => Token { kind = TFixed("pub"), .. },
+        "import" => Token { kind = TFixed("import"), .. },
+        "as" => Token { kind = TFixed("as"), .. },
+        "type" => Token { kind = TFixed("type"), .. },
+        "newtype" => Token { kind = TFixed("newtype"), .. },
+        "stable" => Token { kind = TFixed("stable"), .. },
+        "opaque" => Token { kind = TFixed("opaque"), .. },
+        "effect" => Token { kind = TFixed("effect"), .. },
+        "error" => Token { kind = TFixed("error"), .. },
+        "throw" => Token { kind = TFixed("throw"), .. },
+        "try" => Token { kind = TFixed("try"), .. },
+        "catch" => Token { kind = TFixed("catch"), .. },
+        "transact" => Token { kind = TFixed("transact"), .. },
+        "probe" => Token { kind = TFixed("probe"), .. },
+        "alias" => Token { kind = TFixed("alias"), .. },
+        "class" => Token { kind = TFixed("class"), .. },
+        "instance" => Token { kind = TFixed("instance"), .. },
+        "canonical" => Token { kind = TFixed("canonical"), .. },
+        "pattern" => Token { kind = TFixed("pattern"), .. },
+        "deriving" => Token { kind = TFixed("deriving"), .. },
+        "where" => Token { kind = TFixed("where"), .. },
+        "given" => Token { kind = TFixed("given"), .. },
+        "handle" => Token { kind = TFixed("handle"), .. },
+        "with" => Token { kind = TFixed("with"), .. },
+        "handler" => Token { kind = TFixed("handler"), .. },
+        "mask" => Token { kind = TFixed("mask"), .. },
+        "val" => Token { kind = TFixed("val"), .. },
+        "return" => Token { kind = TFixed("return"), .. },
+        "let" => Token { kind = TFixed("let"), .. },
+        "var" => Token { kind = TFixed("var"), .. },
+        "borrow" => Token { kind = TFixed("borrow"), .. },
+        "in" => Token { kind = TFixed("in"), .. },
+        "for" => Token { kind = TFixed("for"), .. },
+        "while" => Token { kind = TFixed("while"), .. },
+        "loop" => Token { kind = TFixed("loop"), .. },
+        "break" => Token { kind = TFixed("break"), .. },
+        "continue" => Token { kind = TFixed("continue"), .. },
+        "do" => Token { kind = TFixed("do"), .. },
+        "if" => Token { kind = TFixed("if"), .. },
+        "then" => Token { kind = TFixed("then"), .. },
+        "else" => Token { kind = TFixed("else"), .. },
+        "elif" => Token { kind = TFixed("elif"), .. },
+        "match" => Token { kind = TFixed("match"), .. },
+        "of" => Token { kind = TFixed("of"), .. },
+        "each" => Token { kind = TFixed("each"), .. },
+        "forall" => Token { kind = TFixed("forall"), .. },
+        "true" => Token { kind = TFixed("true"), .. },
+        "false" => Token { kind = TFixed("false"), .. },
+        "using" => Token { kind = TFixed("using"), .. },
+        "Int" => Token { kind = TFixed("Int"), .. },
+        "Bool" => Token { kind = TFixed("Bool"), .. },
+        "Unit" => Token { kind = TFixed("Unit"), .. },
+        "Float" => Token { kind = TFixed("Float"), .. },
+        "Char" => Token { kind = TFixed("Char"), .. },
+        "String" => Token { kind = TFixed("String"), .. },
+        "I64" => Token { kind = TFixed("I64"), .. },
+        "U64" => Token { kind = TFixed("U64"), .. },
+        "str" => Token { kind = TStr, value = Some(<String>), .. },
+        "istart" => Token { kind = TIStart, value = Some(<String>), .. },
+        "imid" => Token { kind = TIMid, value = Some(<String>), .. },
+        "iend" => Token { kind = TIEnd, value = Some(<String>), .. },
+        "->" => Token { kind = TFixed("->"), .. },
+        "<-" => Token { kind = TFixed("<-"), .. },
+        "=>" => Token { kind = TFixed("=>"), .. },
+        "=" => Token { kind = TFixed("="), .. },
+        "&&" => Token { kind = TFixed("&&"), .. },
+        "||" => Token { kind = TFixed("||"), .. },
+        "|>" => Token { kind = TFixed("|>"), .. },
+        ">>" => Token { kind = TFixed(">>"), .. },
+        "<<" => Token { kind = TFixed("<<"), .. },
+        "|" => Token { kind = TFixed("|"), .. },
+        "\\" => Token { kind = TFixed("\\"), .. },
+        "+." => Token { kind = TFixed("+."), .. },
+        "-." => Token { kind = TFixed("-."), .. },
+        "+=" => Token { kind = TFixed("+="), .. },
+        "-=" => Token { kind = TFixed("-="), .. },
+        "*=" => Token { kind = TFixed("*="), .. },
+        "%=" => Token { kind = TFixed("%="), .. },
+        "+" => Token { kind = TFixed("+"), .. },
+        "-" => Token { kind = TFixed("-"), .. },
+        "*." => Token { kind = TFixed("*."), .. },
+        "*" => Token { kind = TFixed("*"), .. },
+        "/." => Token { kind = TFixed("/."), .. },
+        "/" => Token { kind = TFixed("/"), .. },
+        "%" => Token { kind = TFixed("%"), .. },
+        "^" => Token { kind = TFixed("^"), .. },
+        "~" => Token { kind = TFixed("~"), .. },
+        "==." => Token { kind = TFixed("==."), .. },
+        "/=." => Token { kind = TFixed("/=."), .. },
+        "<." => Token { kind = TFixed("<."), .. },
+        "<=." => Token { kind = TFixed("<=."), .. },
+        ">." => Token { kind = TFixed(">."), .. },
+        ">=." => Token { kind = TFixed(">=."), .. },
+        "==" => Token { kind = TFixed("=="), .. },
+        "/=" => Token { kind = TFixed("/="), .. },
+        "<" => Token { kind = TFixed("<"), .. },
+        "<=" => Token { kind = TFixed("<="), .. },
+        ">" => Token { kind = TFixed(">"), .. },
+        ">=" => Token { kind = TFixed(">="), .. },
+        "(" => Token { kind = TFixed("("), .. },
+        ")" => Token { kind = TFixed(")"), .. },
+        "{" => Token { kind = TFixed("\{"), .. },
+        "}" => Token { kind = TFixed("\}"), .. },
+        "[" => Token { kind = TFixed("["), .. },
+        "]" => Token { kind = TFixed("]"), .. },
+        "," => Token { kind = TFixed(","), .. },
+        ":=" => Token { kind = TFixed(":="), .. },
+        "::" => Token { kind = TFixed("::"), .. },
+        "</>" => Token { kind = TFixed("</>"), .. },
+        ":" => Token { kind = TFixed(":"), .. },
+        "!" => Token { kind = TFixed("!"), .. },
+        "@" => Token { kind = TFixed("@"), .. },
+        "#" => Token { kind = TFixed("#"), .. },
+        ".." => Token { kind = TFixed(".."), .. },
+        "." => Token { kind = TFixed("."), .. },
+        "?" => Token { kind = TFixed("?"), .. },
+        "??" => Token { kind = TFixed("??"), .. },
+        "?." => Token { kind = TFixed("?."), .. },
+        "v{" => Token { kind = TVOpen, .. },
+        "v}" => Token { kind = TVClose, .. },
+        "v;" => Token { kind = TVSemi, .. },
+        "ident" => Token { kind = TIdent, value = Some(<String>), .. },
+        "uid" => Token { kind = TUid, value = Some(<String>), .. },
+        "qual" => Token { kind = TQual, value = Some(<String>), .. },
+        "int" => Token { kind = TInt, value = Some(<String>), .. },
+        "float" => Token { kind = TFloat, value = Some(<String>), .. },
+        "char" => Token { kind = TChar, value = Some(<String>), .. },
+        "other token" => _,
+    }
+}
+
+Comma<T>: List(T) = {
+    <xs:(<T> ",")*> <x:T?> => with_last(xs, x),
+};
+
+Listed<T>: List(T) = {
+    <x:T> <xs:("," <T>)*> ","? => x :: xs,
+};
+
+Lines<T>: List(T) = {
+    <xs:(<T> LineEnd)*> <x:T?> => with_last(xs, x),
+};
+
+LineEnd: Unit = {
+    "," => (),
+    "v;" => (),
+};
+
+pub Program: List(Item) = "v{" <Items> "v}";
+
+Items: List(Item) = {
+    <xs:(<TopItem> "v;")*> <x:TopItem?> => with_last(xs, x),
+};
+
+TopItem: Item = {
+    <i:Named> => i(None),
+    <i:Plain> => i,
+    <m:Deprecated> "v;" <i:Named> => i(Some(m.node)),
+    <m:Deprecated> "v;" Plain =>?
+        Err(refuse(m.span, "a `deprecated` annotation must precede a named declaration")),
+    <m:Deprecated> "v;" Deprecated =>?
+        Err(refuse(m.span, "a `deprecated` annotation must be followed by a declaration")),
+};
+
+Deprecated: Sp(String) = {
+    <l:@L> <w:"ident"> <text:"str"> <r:@R> =>? when_word(
+        w == "deprecated", authored(text, l, r), extent(l, r),
+        expected_word("`deprecated` before a string", w)),
+};
+
+Named: (Option(String)) -> Item = {
+    "opaque" <i:DataItem> => \(dep) -> i(Some("opaque"), dep),
+    "pub" <i:NamedItem> => \(dep) -> i(Some("pub"), dep),
+    <i:NamedItem> => \(dep) -> i(None, dep),
+};
+
+Plain: Item = {
+    <i:Import> => i(false),
+    "pub" <i:Import> => i(true),
+    "pub"? <i:Unnamed> => i,
+};
+
+NamedItem: ItemOf = {
+    DataItem,
+    Effect,
+    ErrorItem,
+    Alias,
+    Class,
+    Pattern,
+    Stable,
+    Const,
+    <d:Fn> => \(vis, dep) -> IDecl { decl = d, declkind = "fn", vis = vis, dep = dep },
+    "logic" <d:Fn> => \(vis, dep) -> IDecl { decl = d, declkind = "logic-fn", vis = vis, dep = dep },
+};
+
+Unnamed: Item = {
+    Instance,
+    <l:@L> "canonical" <cls:"uid"> "(" <head:Type> ")" "=" <name:"ident"> <r:@R> =>
+        ICanonical { cls = cls, head = head, name = name, span = extent(l, r) },
+};
+
+Import: (Bool) -> Item = {
+    <l:@L> "import" <p:ModPath> <a:("as" <"uid">)?> <ns:("(" <Comma<ImportName>> ")")?> <r:@R> =>
+        \(again) -> IImport {
+            path = p, mod_alias = a, names = ns, glob = false, reexport = again, span = extent(l, r)
+        },
+    <l:@L> "import" <p:ModPath> <a:("as" <"uid">)?> "(" ".." ")" <r:@R> =>
+        \(again) -> IImport {
+            path = p, mod_alias = a, names = None, glob = true, reexport = again, span = extent(l, r)
+        },
+};
+
+ModPath: List(String) = {
+    <u:"uid"> => [u],
+    <q:"qual"> => split(char_at(".", 0), q),
+};
+
+ImportName: String = { "ident", "uid" };
+
+DataItem: ItemOf = {
+    <l:@L> "type" <name:"uid"> <ps:KindedParams?> "=" <cs:Listing<Ctor>> <ds:Deriving?> <r:@R> =>
+        data(false, name, or_none(ps), cs, or_none(ds), extent(l, r)),
+    <l:@L> "type" <name:"uid"> <ps:KindedParams?> "=" "v{" <c:Ctor> <cs:("v;"? "|" <Ctor>)*> <ds:("v;"? <Deriving>)?> "v}" <r:@R> =>
+        data(false, name, or_none(ps), c :: cs, or_none(ds), extent(l, r)),
+    <l:@L> "newtype" <name:"uid"> <ps:KindedParams?> "=" <c:Ctor> <ds:Deriving?> <r:@R> =>?
+        newtype_data(name, or_none(ps), c, or_none(ds), extent(l, r)),
+};
+
+Listing<T>: List(T) = {
+    <x:T> <xs:("|" <T>)*> => x :: xs,
+};
+
+Deriving: List(Deriving) = "deriving" "(" <Comma<DeriveName>> ")";
+
+DeriveName: Deriving = {
+    <l:@L> <n:"uid"> <r:@R> => Deriving { name = n, span = extent(l, r) },
+};
+
+TyParams: List(String) = "(" <Comma<"ident">> ")";
+
+KindedParams: List((String, Kind)) = "(" <Comma<KindedParam>> ")";
+
+KindedParam: (String, Kind) = {
+    <s:"ident"> => (s, KType),
+    <s:"ident"> <k:KindOf> => (s, k),
+};
+
+KindOf: Kind = <l:@L> ":" <k:"uid"> <r:@R> =>? kind_named(k, extent(l, r));
+
+Ctor: Ctor = {
+    <l:@L> <name:"uid"> <r:@R> <args:TyArgs?> =>
+        Ctor { name = name, shape = CPositional(or_none(args)), span = extent(l, r) },
+    <l:@L> <name:"uid"> <r:@R> "{" <fs:Comma<RecordField>> "}" =>
+        Ctor { name = name, shape = CRecord(fs), span = extent(l, r) },
+};
+
+Alias: ItemOf = {
+    <l:@L> "alias" <name:"uid"> TyParams? "=" "{" <ls:Comma<EffLabel>> "}" <r:@R> =>
+        \(vis, dep) -> IEffAlias {
+            name = name, labels = ls, span = extent(l, r), vis = vis, dep = dep
+        },
+    <l:@L> "alias" <name:"uid"> <ps:TyParams?> "=" <t:Type> <r:@R> =>
+        \(vis, dep) -> ISynonym {
+            name = name, params = or_none(ps), ty = t, span = extent(l, r), vis = vis, dep = dep
+        },
+};
+
+ErrorItem: ItemOf = {
+    <l:@L> "error" <name:"uid"> <args:TyArgs?> <r:@R> =>
+        \(vis, dep) -> IError {
+            name = name, arg_types = or_none(args), span = extent(l, r), vis = vis, dep = dep
+        },
+};
+
+Effect: ItemOf = {
+    <l:@L> "effect" <name:"uid"> <ps:TyParams?> "v{" <ops:Lines<EffOp>> "v}" <r:@R> =>
+        \(vis, dep) -> IEffect {
+            name = name, params = or_none(ps), ops = ops, span = extent(l, r), vis = vis, dep = dep
+        },
+    "effect" "uid" TyParams? <i:BracedEffect> => i,
+};
+
+BracedEffect: ItemOf = <l:@L> "{" <r:@R> =>? braced_body("effect", "operation", extent(l, r));
+
+EffOp: EffOp = {
+    <l:@L> <name:"ident"> <r:@R> "(" <ps:Comma<EffOpParam>> ")" ":" <ret:Type> =>
+        EffOp { name = name, params = ps, ret = ret, grade = None, span = extent(l, r) },
+    <g:Grade> <l:@L> <name:"ident"> <r:@R> "(" <ps:Comma<EffOpParam>> ")" ":" <ret:Type> =>
+        EffOp { name = name, params = ps, ret = ret, grade = g, span = extent(l, r) },
+};
+
+Grade: Option(String) = <l:@L> <w:"ident"> <r:@R> =>? grade(w, extent(l, r));
+
+EffOpParam: Ty = {
+    Type,
+    "ident" ":" <t:Type> => t,
+};
+
+Class: ItemOf = {
+    <l:@L> "class" <name:"uid"> "(" <p:"ident"> ")" <sup:Given?> <ms:("v{" <Lines<Method>> "v}")?> <r:@R> =>
+        \(vis, dep) -> IClass {
+            name = name, param = p, supers = map(\(c) -> c.cls, or_none(sup)), methods = or_none(ms),
+            span = extent(l, r), vis = vis, dep = dep
+        },
+    "class" "uid" "(" "ident" ")" Given? <i:BracedClass> => i,
+};
+
+BracedClass: ItemOf = <l:@L> "{" <r:@R> =>? braced_body("class", "method", extent(l, r));
+
+Method: Method = {
+    <l:@L> <name:"ident"> <r:@R> ":" <ty:Type> =>
+        Method { name = name, ty = ty, span = extent(l, r) },
+};
+
+Instance: Item = {
+    <l:@L> "instance" <name:"ident"> ":" <cls:"uid"> "(" <head:Type> ")" <ctx:Given?> <ds:("v{" <Lines<Fn>> "v}")?> <r:@R> =>
+        IInstance {
+            name = name, cls = cls, head = head, context = or_none(ctx), decls = or_none(ds),
+            span = extent(l, r)
+        },
+    "instance" "ident" ":" "uid" "(" Type ")" Given? <i:BracedInstance> => i,
+};
+
+BracedInstance: Item = <l:@L> "{" <r:@R> =>? braced_body("instance", "member", extent(l, r));
+
+Given: List(Constraint) = "given" <c:Constraint> <cs:("," <Constraint>)*> => c :: cs;
+
+Constraint: Constraint = {
+    <l:@L> <cls:"uid"> "(" <ty:Type> ")" <r:@R> =>
+        Constraint { cls = cls, ty = ty, span = extent(l, r) },
+};
+
+Pattern: ItemOf = {
+    <l:@L> "pattern" <name:"uid"> "(" <ps:Comma<"ident">> ")" "for" <ty:"uid"> "=" <cs:PatClauses> <r:@R> =>?
+        pattern_item(name, ps, ty, cs, extent(l, r)),
+};
+
+PatClauses: List(PatternClause) = {
+    <c:PatClause> => [c],
+    "v{" <cs:(<PatClause> "v;")*> <c:PatClause?> "v}" => with_last(cs, c),
+};
+
+PatClause: PatternClause = {
+    <l:@L> <w:"ident"> <e:Expr> <r:@R> =>? when_word(
+        w == "view" || w == "make", PatternClause { word = w, expr = e, span = extent(l, r) },
+        extent(l, r), "expected `view` or `make` in pattern declaration"),
+};
+
+Stable: ItemOf = {
+    <l:@L> "stable" <name:"uid"> "{" <es:Comma<StableEntry>> "}" <r:@R> =>?
+        stable_item(name, es, extent(l, r)),
+};
+
+StableEntry: StableEntry = {
+    <r:Rung> => SERung(r),
+    <c:Converter> => SEConverter(c),
+    <l:@L> <w:"ident"> <r:@R> "{" <ms:Migration*> "}" =>? when_word(
+        w == "migrations", SEMigrations(ms), extent(l, r),
+        expected_word("a version rung, `upgrade`, `downgrade`, or `migrations`", w)),
+};
+
+Migration: Migration = {
+    <l:@L> <from:"uid"> "->" <to:"uid"> "=" <route:Route> <r:@R> =>
+        Migration { from = from, to = to, route = route, span = extent(l, r) },
+};
+
+Route: MigrationRoute = {
+    <l:@L> <w:"ident"> <r:@R> =>? when_word(
+        w == "auto", MAuto, extent(l, r), expected_word("`auto` or `version(...)`", w)),
+    <l:@L> <w:"ident"> <m:@R> "(" <up:VersionArg> "," <down:VersionArg> ","? ")" <r:@R> =>?
+        version_route(w, up, down, extent(l, m), extent(l, r)),
+};
+
+VersionArg: (String, MigrationDir) = <n:"ident"> "=" <e:Expr> => (n, migration_dir(e));
+
+Rung: Rung = {
+    <l:@L> <name:"uid"> "=" "{" <base:RungBase> "}" <h:Frozen?> <r:@R> =>
+        Rung { name = name, base = fst(base), fields = snd(base), frozen = h, span = extent(l, r) },
+};
+
+RungBase: (Option(String), List(RungField)) = {
+    ".." <base:"uid"> <fs:("," <RungField>)*> => (Some(base), fs),
+    <fs:Comma<RungField>> => (None, fs),
+};
+
+RungField: RungField = {
+    <name:"ident"> ":" <ty:Type> <d:("=" <Expr>)?> =>
+        RungField { name = name, ty = ty, dflt = d },
+};
+
+Frozen: String = {
+    <l:@L> <w:"ident"> <r:@R> <h:"str"> =>? when_word(
+        w == "frozen", h, extent(l, r), expected_word("`frozen` after a rung", w)),
+};
+
+Converter: Converter = {
+    <l:@L> <w:"ident"> <m:@R> <from:"uid"> "->" <to:"uid"> "=" "{" ".." <base:Expr> <fs:("," <NamedExpr>)*> "}" <drop:DropLoss?> <r:@R> =>?
+        when_word(
+            w == "upgrade" || w == "downgrade",
+            Converter {
+                dir = w, from = from, to = to, base = base, overrides = fs,
+                drop_loss = or_none(drop), span = extent(l, r)
+            },
+            extent(l, m), expected_word("`upgrade` or `downgrade`", w)),
+};
+
+DropLoss: List(String) = {
+    <l:@L> <w:"ident"> <r:@R> "(" <ns:Comma<"ident">> ")" =>? when_word(
+        w == "drop_loss", ns, extent(l, r), expected_word("`drop_loss`", w)),
+};
+
+Fn: Decl = {
+    <l:@L> <mods:FnMods> <rep:"replayable"?> <credit:Fip?> "fn" <name:"ident"> "(" <ps:Comma<Param>> ")" <ret:Returned> <ctx:Given?> <reqs:("requires" <Expr>)*> <enss:Ensures*> <dec:Decreases?> "=" <body:ExprOrBlock> <wh:Where?> <r:@R> =>
+        Decl {
+            name = name, params = numbered(0, ps), ret = ret.ty, eff = ret.eff,
+            constraints = or_none(ctx), body = body, wheres = or_none(wh), reqs = reqs, enss = enss,
+            measure = dec, is_test = fst(mods), totality = snd(mods), fip_word = credit,
+            is_replayable = is_some(rep), is_no_alloc = ret.claims.no_alloc,
+            is_bounded_stack = ret.claims.bounded_stack, is_linear = ret.claims.linear,
+            span = extent(l, r)
+        },
+};
+
+FnMods: (Bool, Option(String)) = {
+    <l:@L> <a:"ident"> <b:"ident"> <c:"ident"> <r:@R> =>? fn_mods([a, b, c], extent(l, r)),
+    <l:@L> <a:"ident"> <b:"ident"> <r:@R> =>? fn_mods([a, b], extent(l, r)),
+    <l:@L> <a:"ident"> <r:@R> =>? fn_mods([a], extent(l, r)),
+    => (false, None),
+};
+
+Fip: String = {
+    "fip" <b:FipBudget?> => concat("fip", unwrap_or("", b)),
+    "fbip" <b:FipBudget?> => concat("fbip", unwrap_or("", b)),
+};
+
+FipBudget: String = <l:@L> "(" <n:"int"> ")" <r:@R> =>? fip_budget(n, extent(l, r));
+
+Ensures: Ensure = {
+    "ensures" "|" <name:"ident"> "|" <e:Expr> => Ensure { binder = name, expr = e },
+};
+
+Decreases: Sp(Expr) = {
+    <l:@L> <w:"ident"> <e:Expr> <r:@R> =>? when_word(
+        w == "decreases", e, extent(l, r), expected_word("`decreases` or `=`", w)),
+};
+
+Const: ItemOf = {
+    <l:@L> "let" <name:"ident"> <ty:Ann?> "=" <body:ExprOrBlock> <r:@R> =>
+        constant(name, ty, body, extent(l, r)),
+};
+
+Where: List(NamedExpr) = {
+    "where" "v{" <xs:(<WhereBind> "v;")*> <x:WhereBind?> "v}" => with_last(xs, x),
+};
+
+WhereBind: NamedExpr = <n:"ident"> "=" <e:ExprOrBlock> => NamedExpr { name = n, value = e };
+
+Returned: Returned = {
+    ":" <r:RetType> => returned(fst(r), snd(r)),
+    => unannotated(),
+    <r:RetiredReturn> => r,
+};
+
+RetiredReturn: Returned = <l:@L> ":" "!" <r:@R> =>? retired_return(extent(l, r));
+
+RetType: (Ty, Option(Row)) = {
+    "forall" <vs:"ident"+> "." <r:RetType> => (TyForall(vs, fst(r)), snd(r)),
+    <t:Arrow> <row:ArrowEff?> => (t, row),
+};
+
+Param: Param = {
+    <b:"borrow"?> <p:Pat> <ty:Ann?> <d:(":=" <Expr>)?> => param(is_some(b), p, ty, d),
+};
+
+LambdaParam: Param = <b:"borrow"?> <p:Pat> <ty:Ann?> => param(is_some(b), p, ty, None);
+
+Ann: Ty = ":" <Type>;
+
+EffLabel: EffLabel = {
+    <s:"ident"> => EffLabel { name = s, args = [] },
+    <s:"uid"> <args:TyArgs?> => EffLabel { name = s, args = or_none(args) },
+    <s:"qual"> <args:TyArgs?> => EffLabel { name = s, args = or_none(args) },
+};
+
+TyArgs: List(Ty) = "(" <Comma<TypeArg>> ")";
+
+TypeArg: Ty = {
+    Type,
+    "{" <ls:Comma<EffLabel>> <tl:RowTail?> "}" => TyRowLit(Row { labels = ls, tail = tl }),
+    <l:@L> "{" <ls:Listed<Axis>> <tl:RowTail?> "}" <r:@R> =>? shape(ls, tl, extent(l, r)),
+    Dimension,
+};
+
+Axis: EffLabel = {
+    <s:"ident"> ":" <d:"ident"> => EffLabel { name = s, args = [TyVar(d)] },
+    <s:"ident"> ":" <d:Dimension> => EffLabel { name = s, args = [d] },
+};
+
+Dimension: Ty = {
+    <l:@L> <n:"int"> <r:@R> =>? dimension(n, extent(l, r)),
+    <l:@L> DimTerm ("+" DimTerm)+ <r:@R> =>? dimension_sum(extent(l, r)),
+};
+
+DimTerm: Unit = {
+    "int" => (),
+    "ident" => (),
+};
+
+pub Type: Ty = {
+    "forall" <vs:"ident"+> "." <t:Type> => TyForall(vs, t),
+    <l:@L> <t:Arrow> <row:ArrowEff?> <r:@R> =>? row_on_function(t, row, extent(l, r)),
+    <l:@L> Arrow ArrowEff "@" UsageRow <r:@R> =>? usage_order(extent(l, r)),
+};
+
+Arrow: Ty = {
+    "(" ")" "->" <cod:Arrow> => TyFun([], pure_row(), cod),
+    <dom:UsedType> "->" <cod:Arrow> => TyFun(domain(dom), pure_row(), cod),
+    UsedType,
+};
+
+RowTail: String = "|" <"ident">;
+
+ArrowEff: Row = {
+    "!" "{" <ls:Comma<EffLabel>> <tl:RowTail?> "}" => Row { labels = ls, tail = tl },
+    "!" => pure_row(),
+};
+
+UsedType: Ty = {
+    <l:@L> <t:AType> "@" <row:UsageRow> <r:@R> =>? usage_type(t, row, extent(l, r)),
+    AType,
+};
+
+UsageRow: (List(String), Bool) = {
+    "{" <fs:Comma<"ident">> <tl:RowTail?> "}" => (fs, is_some(tl)),
+    <f:"ident"> => ([f], false),
+};
+
+AType: Ty = {
+    "Int" => TyInt,
+    "I64" => TyI64,
+    "U64" => TyU64,
+    "Bool" => TyBool,
+    "Unit" => TyUnit,
+    "Float" => TyFloat,
+    "Char" => TyChar,
+    "String" => TyStr,
+    "[" <t:Type> "]" => TyCon("List", [t]),
+    <v:"ident"> <args:TyArgs> => TyApp(v, args),
+    <v:"ident"> => TyVar(v),
+    <n:"uid"> <args:TyArgs?> => TyCon(n, or_none(args)),
+    <n:"qual"> <args:TyArgs?> => TyCon(n, or_none(args)),
+    "(" <t:Type> ")" => t,
+    "(" <t:Type> "," <ts:Comma<Type>> ")" => TyTuple(t :: ts),
+    "#" "(" <ts:Comma<Type>> ")" => TyUnboxedTuple(ts),
+    "#" "{" <fs:Comma<RecordField>> "}" => TyUnboxedRecord(fs),
+};
+
+RecordField: CField = <n:"ident"> ":" <ty:Type> => CField { name = n, ty = ty };
+
+ExprOrBlock: Sp(Expr) = { Expr, Block };
+
+Block: Sp(Expr) = <l:@L> "v{" <b:Stmts> "v}" <r:@R> => widened(b, l, r);
+
+Stmts: Sp(Expr) = {
+    Expr,
+    <l:@L> <e:Expr> "v;" <rest:Stmts> <r:@R> => seq(e, rest, l, r),
+    <l:@L> "if" <c:Expr> "then" <t:ExprOrBlock> <tail:OpenIf> <r:@R> => open_if(c, t, tail, l, r),
+    <l:@L> "let" <x:Name> "=" <v:Expr> "in"? "v;" <rest:Stmts> <r:@R> => let_stmt(x, v, rest, l, r),
+    <l:@L> "let" <x:Name> "=" <v:Block> "v;" <rest:Stmts> <r:@R> => let_stmt(x, v, rest, l, r),
+    <l:@L> "let" <p:LetPat> "=" <v:Expr> "in"? "v;" <rest:Stmts> => build_pattern_let_stmt(p, v, rest, l),
+    <l:@L> "let" <p:LetPat> "=" <v:Block> "v;" <rest:Stmts> => build_pattern_let_stmt(p, v, rest, l),
+    <l:@L> "let" <p:LetPat> "=" <v:Expr> "else" <fb:ExprOrBlock> "v;" <rest:Stmts> =>
+        build_let_else_stmt(p, v, fb, rest, l),
+    <l:@L> "let" <p:LetPat> "=" <v:Expr> "v;" "else" <fb:ExprOrBlock> "v;" <rest:Stmts> =>
+        build_let_else_stmt(p, v, fb, rest, l),
+    <l:@L> "let" <p:LetPat> "=" <v:Block> "v;" "else" <fb:ExprOrBlock> "v;" <rest:Stmts> =>
+        build_let_else_stmt(p, v, fb, rest, l),
+    <l:@L> "var" <x:"ident"> <ty:Ann?> ":=" <v:Expr> "v;" <rest:Stmts> <r:@R> =>
+        var_stmt(x, ty, v, rest, l, r),
+    <l:@L> "with" <x:"ident"> "<-" "handler" <arms:HandleArms> <rest:("v;" <Stmts>)?> <r:@R> =>
+        authored(ENamedHandle(x, with_rest(rest, l, r), arms), l, r),
+    <l:@L> "with" <x:"ident"> "<-" <c:Call> <rest:("v;" <Stmts>)?> <r:@R> =>
+        with_call(Some(x), c, with_rest(rest, l, r), l, r),
+    <l:@L> "with" <c:Call> <rest:("v;" <Stmts>)?> <r:@R> =>
+        with_call(None, c, with_rest(rest, l, r), l, r),
+    <l:@L> "with" "handler" <arms:HandleArms> <rest:("v;" <Stmts>)?> <r:@R> =>
+        synthesized(EHandle(with_rest(rest, l, r), arms, false), l, l),
+};
+
+Name: Sp(String) = <l:@L> <x:"ident"> <r:@R> => authored(x, l, r);
+
+pub Expr: Sp(Expr) = {
+    <l:@L> "if" <c:Expr> "then" <t:ExprOrBlock> <e:IfElse> <r:@R> => authored(EIf(c, t, e), l, r),
+    <l:@L> "let" <x:Name> "=" <v:Expr> "in" <b:Expr> <r:@R> => authored(ELet(x.node, v, b), l, r),
+    <l:@L> "let" <p:LetPat> "=" <v:Expr> "in" <b:Expr> => let_in(p, v, b, l),
+    <l:@L> "\\" "(" <ps:Comma<LambdaParam>> ")" "->" <b:Expr> <r:@R> =>
+        authored(ELam(numbered(0, ps), b), l, r),
+    <l:@L> "match" <s:Pipe> "of" <arms:MatchArms> <r:@R> => authored(EMatch(s, arms), l, r),
+    <l:@L> "handle" <b:Expr> "with" <Partial> <arms:HandleArms> <r:@R> =>
+        authored(EHandle(b, arms, true), l, r),
+    <l:@L> "handle" <b:Expr> "with" <arms:HandleArms> <r:@R> =>
+        authored(EHandle(b, arms, false), l, r),
+    <l:@L> "throw" <n:"uid"> <args:Args?> <r:@R> => authored(EThrow(n, or_none(args)), l, r),
+    <l:@L> "try" <b:ExprOrBlock> "v;"? "catch" <arms:CatchArms> <r:@R> =>
+        authored(ETryCatch(b, arms), l, r),
+    <l:@L> "transact" <b:ExprOrBlock> "v;"? "else" <fb:ExprOrBlock> <r:@R> =>
+        authored(ETransact(b, fb), l, r),
+    <l:@L> "probe" <name:"str"> "do" <b:ExprOrBlock> <r:@R> => authored(EProbe(name, b), l, r),
+    <l:@L> <w:"ident"> <k:Reflected> <n:ReflectName> <r:@R> =>? when_word(
+        w == "reflect", authored(EReflect(k, n), l, r), extent(l, r),
+        "expected `reflect` before `{k}`, found `{w}`"),
+    <l:@L> "for" <x:"ident"> "in" <s:Pipe> <qs:("," <Qual>)*> "do" <b:ExprOrBlock> <r:@R> =>
+        authored(EFor(x, s, qs, b), l, r),
+    <l:@L> "while" <c:Expr> "do" <b:ExprOrBlock> <r:@R> => authored(EWhile(c, b), l, r),
+    <l:@L> "loop" <b:ExprOrBlock> <r:@R> => authored(ELoop(b), l, r),
+    <l:@L> "return" <e:Expr> <r:@R> => authored(EReturn(e), l, r),
+    <l:@L> <lhs:Call> ":=" <v:Expr> <r:@R> =>? build_assign(lhs, v, extent(l, r)),
+    <l:@L> <lhs:Call> <op:CompoundOp> <v:Expr> <r:@R> =>? build_compound(lhs, op, v, extent(l, r)),
+    Default,
+};
+
+Partial: Unit = {
+    <l:@L> <w:"ident"> <r:@R> =>? when_word(
+        w == "partial", (), extent(l, r), "unknown handler mode (expected `partial`)"),
+};
+
+Reflected: String = {
+    "fn" => "fn",
+    "type" => "type",
+};
+
+ReflectName: String = { "ident", "uid", "qual" };
+
+Args: List(Sp(Expr)) = "(" <Comma<Expr>> ")";
+
+CompoundOp: String = {
+    "+=" => "+",
+    "-=" => "-",
+    "*=" => "*",
+    "%=" => "%",
+};
+
+Qual: Qual = {
+    "let" <x:"ident"> "=" <e:Pipe> => QBind(x, e),
+    "if" <g:Pipe> => QGuard(g),
+};
+
+IfElse: Sp(Expr) = {
+    "v;"? "else" <e:ExprOrBlock> => e,
+    <l:@L> "v;"? "elif" <c:Expr> "then" <t:ExprOrBlock> <e:IfElse> <r:@R> =>
+        authored(EIf(c, t, e), l, r),
+};
+
+OpenIf: OpenIf = {
+    => OpenIf { branches = [], rest = None },
+    "v;" <rest:Stmts> => OpenIf { branches = [], rest = Some(rest) },
+    "v;"? "elif" <c:Expr> "then" <t:ExprOrBlock> <tail:OpenIf> => more_branches(c, t, tail),
+};
+
+MatchArms: List(Arm) = {
+    "{" <Lines<Arm>> "}",
+    "v{" <Lines<Arm>> "v}",
+};
+
+Arm: Arm = <p:Pat> <g:("if" <Expr>)?> "=>" <b:ExprOrBlock> => Arm { pat = p, guard = g, body = b };
+
+CatchArms: List(CatchArm) = {
+    "{" <Comma<CatchArm>> "}",
+    "v{" <Lines<CatchArm>> "v}",
+};
+
+CatchArm: CatchArm = {
+    <l:@L> <n:"uid"> <bs:("(" <Comma<"ident">> ")")?> "=>" <b:ExprOrBlock> <r:@R> =>
+        CatchArm { name = n, binders = or_none(bs), body = b, span = extent(l, r) },
+};
+
+HandleArms: List(HandlerArm) = {
+    "{" <Comma<HandlerArm>> "}",
+    "v{" <Lines<HandlerArm>> "v}",
+};
+
+HandlerArm: HandlerArm = {
+    "return" <x:"ident"> "=>" <b:ExprOrBlock> => HReturn(x, b),
+    "val" <x:"ident"> "=" <b:ExprOrBlock> => HVal(x, b),
+    <op:Operation> "=>" <b:ExprOrBlock> => op(b),
+    <l:@L> <w:"ident"> <n:"ident"> "(" <ps:Comma<"ident">> ")" <r:@R> "=>" <b:ExprOrBlock> =>?
+        graded_arm(w, n, ps, b, extent(l, r)),
+    <Finally> "=>" <b:ExprOrBlock> => HFinally(b),
+};
+
+Operation: (Sp(Expr)) -> HandlerArm = {
+    <l:@L> <n:"ident"> "(" <ps:Comma<"ident">> ")" <m:@R> <k:Resume?> =>?
+        operation(n, ps, k, extent(l, m)),
+};
+
+Resume: (String, String) = <w:"ident"> <k:"ident">;
+
+Finally: Unit = {
+    <l:@L> <w:"ident"> <r:@R> =>?
+        if w == "finally" then Ok(()) else clause_word(w, extent(l, r)),
+};
+
+LetPat: Sp(Pat) = {
+    CtorPat,
+    PatList,
+    TuplePat,
+    ConsPat,
+};
+
+Pat: Sp(Pat) = {
+    <l:@L> <p:ConsOrPat> <ps:("|" <ConsOrPat>)+> <r:@R> => authored(POr(p :: ps), l, r),
+    ConsOrPat,
+};
+
+ConsOrPat: Sp(Pat) = { ConsPat, PatAlt };
+
+ConsPat: Sp(Pat) = {
+    <l:@L> <h:PatAlt> "::" <t:ConsOrPat> <r:@R> => authored(PCtor("Cons", [h, t]), l, r),
+};
+
+PatAlt: Sp(Pat) = {
+    CtorPat,
+    <l:@L> <n:"uid"> "{" <fs:PatFields> "}" <r:@R> => authored(PRecord(n, fst(fs), snd(fs)), l, r),
+    PatAtom,
+};
+
+CtorPat: Sp(Pat) = {
+    <l:@L> <n:"uid"> <ps:PatArgs?> <r:@R> => authored(PCtor(n, or_none(ps)), l, r),
+    <l:@L> <n:"qual"> <ps:PatArgs?> <r:@R> => authored(PCtor(n, or_none(ps)), l, r),
+};
+
+PatArgs: List(Sp(Pat)) = "(" <Comma<Pat>> ")";
+
+TuplePat: Sp(Pat) = {
+    <l:@L> "(" <p:Pat> "," <ps:Comma<Pat>> ")" <r:@R> => authored(PTuple(p :: ps), l, r),
+};
+
+PatFields: (List(PatField), Bool) = {
+    <fs:(<PatField> ",")*> ".." => (fs, true),
+    <fs:Comma<PatField>> => (fs, false),
+};
+
+PatField: PatField = {
+    <n:"ident"> "=" <p:Pat> => PatField { name = n, pat = p },
+    <n:Name> => PatField { name = n.node, pat = authored(PVar(n.node), n.span.lo, n.span.hi) },
+};
+
+PatAtom: Sp(Pat) = {
+    <l:@L> <v:"ident"> <r:@R> => authored(if v == "_" then PWild else PVar(v), l, r),
+    <l:@L> <n:"int"> <r:@R> => pattern_int(n, false, extent(l, r)),
+    <l:@L> <f:"float"> <r:@R> => pattern_float(f, false, extent(l, r)),
+    <l:@L> "-" <n:"int"> <r:@R> => pattern_int(n, true, extent(l, r)),
+    <l:@L> "-" <f:"float"> <r:@R> => pattern_float(f, true, extent(l, r)),
+    <l:@L> <c:"char"> <r:@R> => authored(PChar(c), l, r),
+    <l:@L> "true" <r:@R> => authored(PBool(true), l, r),
+    <l:@L> "false" <r:@R> => authored(PBool(false), l, r),
+    PatList,
+    TuplePat,
+};
+
+PatList: Sp(Pat) = {
+    <l:@L> "[" "]" <r:@R> => authored(PCtor("Nil", []), l, r),
+    <l:@L> "[" <ps:Listed<Pat>> "]" <r:@R> => pattern_list(ps, extent(l, r)),
+};
+
+Left<Op, Same, Next>: Sp(Expr) = {
+    <l:@L> <a:Same> <op:Op> <b:Next> <r:@R> => authored(EBin(op, a, b), l, r),
+};
+
+Default: Sp(Expr) = {
+    <l:@L> <a:Pipe> "??" <b:Default> <r:@R> => authored(EDefault(a, b), l, r),
+    Pipe,
+};
+
+Pipe: Sp(Expr) = {
+    <l:@L> <x:Pipe> "|>" <f:Compose> <r:@R> => authored(EPipe(x, f), l, r),
+    Compose,
+};
+
+Compose: Sp(Expr) = {
+    <l:@L> <f:Compose> ">>" <g:Or> <r:@R> => authored(ECompose("forward", f, g), l, r),
+    <l:@L> <f:Compose> "<<" <g:Or> <r:@R> => authored(ECompose("backward", f, g), l, r),
+    Or,
+};
+
+Or: Sp(Expr) = {
+    <l:@L> <a:Or> "||" <b:And> <r:@R> => authored(EBin("||", a, b), l, r),
+    And,
+};
+
+And: Sp(Expr) = {
+    <l:@L> <a:And> "&&" <b:Cmp> <r:@R> => authored(EBin("&&", a, b), l, r),
+    Cmp,
+};
+
+Cmp: Sp(Expr) = { Left<CmpOp, Joined, Joined>, Joined };
+
+Joined: Sp(Expr) = {
+    <l:@L> <a:Joined> "</>" <b:Cons> <r:@R> => authored(EPathJoin(a, b), l, r),
+    Cons,
+};
+
+Cons: Sp(Expr) = {
+    <l:@L> <h:Add> "::" <t:Cons> <r:@R> => authored(ECons(h, t), l, r),
+    Add,
+};
+
+Add: Sp(Expr) = { Left<AddOp, Add, Mul>, Mul };
+
+Mul: Sp(Expr) = { Left<MulOp, Mul, Neg>, Neg };
+
+CmpOp: String = {
+    "==" => "==",
+    "/=" => "/=",
+    "<" => "<",
+    "<=" => "<=",
+    ">" => ">",
+    ">=" => ">=",
+    <l:@L> "==." <r:@R> =>? retired("==", l, r),
+    <l:@L> "/=." <r:@R> =>? retired("/=", l, r),
+    <l:@L> "<." <r:@R> =>? retired("<", l, r),
+    <l:@L> "<=." <r:@R> =>? retired("<=", l, r),
+    <l:@L> ">." <r:@R> =>? retired(">", l, r),
+    <l:@L> ">=." <r:@R> =>? retired(">=", l, r),
+};
+
+AddOp: String = {
+    "+" => "+",
+    "-" => "-",
+    <l:@L> "+." <r:@R> =>? retired("+", l, r),
+    <l:@L> "-." <r:@R> =>? retired("-", l, r),
+};
+
+MulOp: String = {
+    "*" => "*",
+    "/" => "/",
+    "%" => "%",
+    <l:@L> "*." <r:@R> =>? retired("*", l, r),
+    <l:@L> "/." <r:@R> =>? retired("/", l, r),
+};
+
+Neg: Sp(Expr) = {
+    <l:@L> "-" <e:Neg> <r:@R> => authored(ENeg(e), l, r),
+    Pow,
+};
+
+Pow: Sp(Expr) = {
+    <l:@L> <a:Call> "^" <b:Neg> <r:@R> => authored(EBin("^", a, b), l, r),
+    <l:@L> "#" <w:"ident"> <e:Call> <r:@R> =>? path_literal(w, e, extent(l, r)),
+    Call,
+};
+
+Call: Sp(Expr) = {
+    <l:@L> <e:Call> "." <f:"ident"> <r:@R> => authored(EField(e, f), l, r),
+    <l:@L> <e:Call> "." "#" <f:"ident"> <r:@R> => authored(EUnboxedField(e, f), l, r),
+    <l:@L> <e:Call> "." "[" <p:Path> "]" <r:@R> => authored(EReadPath(e, p), l, r),
+    <l:@L> <e:Call> "?." <f:"ident"> <r:@R> => authored(EOptChain(e, f), l, r),
+    <l:@L> <e:Call> "?" <r:@R> => try_mark(e, l, r),
+    CallTight,
+};
+
+CallTight: Sp(Expr) = {
+    <l:@L> <f:CallTight> "(" <args:Comma<Expr>> <ns:("using" <Listed<"ident">>)?> ")" <r:@R> =>
+        call(f, args, ns, l, r),
+    <l:@L> <f:CallTight> <args:Args> "fn" <ps:TrailerParams> <b:Block> <r:@R> =>
+        call(f, trailing(args, ps, b, l), None, l, r),
+    <l:@L> <f:CallTight> "[" <k:Expr> "]" <r:@R> => authored(EIndex(f, k), l, r),
+    <l:@L> <f:CallTight> "[" <k:Expr> "," <ks:Listed<Expr>> "]" <r:@R> =>
+        authored(EIndex(f, synthesized(EList(k :: ks), l, r)), l, r),
+    <l:@L> <e:Call> "." <m:"ident"> <args:Args> <r:@R> => dot_call(e, m, args, l, r),
+    <l:@L> <e:Call> "." <m:"ident"> <args:Args?> "fn" <ps:TrailerParams> <b:Block> <r:@R> =>
+        dot_call(e, m, trailing(or_none(args), ps, b, l), l, r),
+    Atom,
+};
+
+TrailerParams: List(Param) = {
+    => [],
+    "(" <p:LambdaParam> <ps:("," <LambdaParam>)*> ")" => numbered(0, p :: ps),
+};
+
+Atom: Sp(Expr) = {
+    <l:@L> <e:AtomNode> <r:@R> => authored(e, l, r),
+    <l:@L> "error" <m:@R> <args:Args> <r:@R> => call(authored(EVar("error"), l, m), args, None, l, r),
+    <l:@L> <s:"istart"> <h:Expr> <ps:(<"imid"> <Expr>)*> <e:"iend"> <r:@R> =>
+        interpolation(s, h, ps, e, l, r),
+    <l:@L> "(" <e:Expr> ")" <r:@R> => widened(e, l, r),
+};
+
+AtomNode: Expr = {
+    "mask" "<" <eff:"uid"> ">" "(" <e:Expr> ")" => EMask(eff, e),
+    <n:"int"> => int_literal(n),
+    <f:"float"> => EFloat(surface_float(f)),
+    <c:"char"> => EChar(c),
+    <s:"str"> => EStr(s),
+    "true" => EBool(true),
+    "false" => EBool(false),
+    "break" => EBreak,
+    "continue" => EContinue,
+    "(" ")" => EUnit,
+    "?" <n:"ident"> => EHole(n),
+    <x:"ident"> => EVar(x),
+    <x:"uid"> => EVar(x),
+    <x:"qual"> => EVar(x),
+    "(" <e:Expr> ":" <t:Type> ")" => EAnn(e, t),
+    "(" <e:Expr> "," <es:Comma<Expr>> ")" => ETuple(e :: es),
+    "#" "(" <es:Comma<Expr>> ")" => EUnboxedTuple(es),
+    "#" "{" <fs:Comma<NamedExpr>> "}" => EUnboxedRecord(fs),
+    "[" "]" => EList([]),
+    "[" <es:Listed<Expr>> "]" => EList(es),
+    "[" <es:Listed<Expr>> ".." <hi:Expr> "]" => ERange(es, hi),
+    "[" <h:Pipe> "for" <x:"ident"> "in" <s:Pipe> <qs:("," <Qual>)*> "]" => EComp(h, x, s, qs),
+    <n:"uid"> "{" <fs:Comma<NamedExpr>> "}" => ERecord(n, fs),
+    <n:"uid"> "{" ".." <base:Expr> <fs:("," <NamedExpr>)*> "}" => ERecordUpdate(base, n, fs),
+    "{" <base:Expr> "|" <ups:Listed<PathUpdate>> "}" => EPathUpdate(base, ups),
+};
+
+NamedExpr: NamedExpr = <n:"ident"> "=" <e:Expr> => NamedExpr { name = n, value = e };
+
+Path: List(PathStep) = <p:PathPart> <ps:("." <PathPart>)*> => flatten(p :: ps);
+
+PathPart: List(PathStep) = {
+    <p:PathHead> <ix:PathIndex*> => append(p, ix),
+    PathIndex+,
+};
+
+PathHead: List(PathStep) = {
+    <f:"ident"> => [PSField(f)],
+    "each" => [PSEach],
+    "?" <c:"uid"> => [PSCase(c)],
+    "?" <c:"qual"> => case_steps(c),
+    "(" <p:Path> "where" <e:Expr> ")" => append(p, [PSWhere(e)]),
+};
+
+PathIndex: PathStep = "[" <e:Expr> "]" => PSIndex(e);
+
+PathUpdate: PathUpdate = {
+    <p:Path> "=" <e:Expr> => PathUpdate { path = p, op = POSet(e) },
+    <p:Path> "~" <e:Expr> => PathUpdate { path = p, op = POModify(e) },
+    <l:@L> <p:Path> <op:CompoundOp> <e:Expr> <r:@R> =>
+        PathUpdate { path = p, op = compound_path_op(op, e, extent(l, r)) },
+};

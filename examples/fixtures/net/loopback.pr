@@ -11,7 +11,11 @@
 
 import Data.Bytes (bytes_concat, bytes_to_string, string_to_bytes)
 import Data.String (starts_with)
-import Net (Bytes, Chunk, End, Listener, Net, NetError, Stream, listener_address, local_address, peer_address, receive, run_net, send_all, with_tcp_accept, with_tcp_connection, with_tcp_listener)
+import Net (
+  Bytes, Chunk, End, Listener, Net, NetError, Stream, listener_address,
+  local_address, peer_address, receive, run_net, send_all, with_tcp_accept,
+  with_tcp_connection, with_tcp_listener
+)
 import Wire (wire_len)
 
 let message : String = "hello, prism"

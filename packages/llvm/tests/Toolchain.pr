@@ -1,0 +1,47 @@
+-- lint: allow-file(L0108)
+-- lint: allow(L0106)
+import LLVM (..)
+-- lint: allow(L0106)
+import LLVM.Tools (..)
+import Proc (Proc, run_proc)
+import Data.String (contains)
+
+fn example() =
+  let a = Integer(i32, 21)
+  ret(add(a, a))
+
+fn rejected(t) =
+  let bad = Define("bad", External, signature(i32, []), [], [], [
+      Block("entry", [], ReturnVoid),
+    ])
+  match verify(t, ir_module("bad", [bad])) of
+    Err(ToolFailed(_, _, msg)) => not(msg == "")
+    _ => false
+
+fn pipeline(t, m) =
+  let b = bitcode(t, m)?
+  let optimized = optimize(t, O2, b)?
+  let s = disassemble(t, optimized)?
+  write_bitcode(arg(4), optimized)?
+  let obj = emit_object(t, O2, optimized)?
+  write_object(arg(5), obj)?
+  Ok(contains("ret i32 42", s))
+
+fn exercise(t, m) =
+  check_tools(t)?
+  verify(t, m)?
+  let folded = pipeline(t, m)?
+  let obj = compile(t, O0, m)?
+  write_object(arg(6), obj)?
+  Ok(folded && rejected(t))
+
+fn driver() : Unit ! {Proc, IO, Env} =
+  let t = { llvm_tools | assembler = arg(0), optimizer = arg(1), disassembler = arg(2), codegen = arg(3) }
+  match define("main", i32, [], example) of
+    Err(msg) => println(msg)
+    Ok(f) =>
+      match exercise(t, ir_module("example", [f])) of
+        Err(e) => println(show(e))
+        Ok(ok) => println(show(ok))
+
+fn main() : Unit ! {IO, Env} = run_proc(driver)

@@ -149,6 +149,17 @@ fn typed_interchange_checks_callback_fields_and_primitive_containers() {
     let tokens = r#"[1,"Plan",0,1,"Make",2,"Con","Array",1,"Con","Buf",0,"Fun",0,"Extend","Read",1,"Int","Empty","Unit",1,"read","Read",1,"a",0,0,"Var","a"]"#;
     let module = with_declarations(tokens).replace("/2", "/3");
     assert!(interchange::decode_module(module.as_bytes()).is_ok());
+    // The ambient IO label needs no declaration, and fixed-width scalars are
+    // field types like any other.
+    for good in [
+        module.replace(r#""Extend","Read",1,"Int""#, r#""Extend","IO",0"#),
+        module.replace(r#""Con","Buf",0"#, r#""Tuple",3,"I64","U64","Char""#),
+    ] {
+        assert!(
+            interchange::decode_module(good.as_bytes()).is_ok(),
+            "{good}"
+        );
+    }
     for bad in [
         module.replace(r#""Array",1,"Con","Buf",0"#, r#""Array",0"#),
         module.replace(r#""Buf",0"#, r#""Buf",1,"Int""#),

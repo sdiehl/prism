@@ -1,0 +1,247 @@
+-- | The driver every generated parser runs on. The parse stack is an ordinary
+-- heap list, so nesting depth in the input costs memory, never machine stack.
+
+-- lint: allow-file(L0108)
+import Data.List (reverse, drop)
+import Data.String (str_join)
+
+-- | A stack entry: the state it entered, its value and its source range.
+pub type Cell(v) = Cell(Int, v, Int, Int) deriving (Eq, Show)
+
+-- | The outcome of reducing one production.
+pub type Step(v, e)
+  = Reduced(v, Int, Int, List(Cell(v)))
+  | Refused(e)
+  | Corrupt
+  deriving (Eq, Show)
+
+-- | Why a parse stopped. `Unexpected` holds the offending range, the terminal
+-- found and every terminal that could have come next. `Rejected` is an action's
+-- own error with the range it covered. `Damaged` means the tables and the
+-- reductions come from different grammars, which generated code never does.
+pub type ParseError(e)
+  = Unexpected(Int, Int, String, List(String))
+  | Rejected(Int, Int, e)
+  | Damaged
+  deriving (Eq, Show)
+
+-- | Packed tables. Each string is a sequence of three-digit base-64 numbers.
+-- A row is a displacement into `next`, valid where `check` names the column.
+pub type Tables = Tables {
+  terminals: Array(String),
+  starts: Int,
+  arity: String,
+  target: String,
+  action_row: String,
+  action_check: String,
+  action_next: String,
+  goto_row: String,
+  goto_check: String,
+  goto_next: String
+}
+
+-- | A generated parser: its tables, its token classifier and its reductions.
+pub type Machine(t, v, e) = Machine {
+  tables: Tables,
+  classify: (t) -> (Int, v),
+  reduce: (Int, List(Cell(v)), Int) -> Step(v, e)
+}
+
+let digit_base : Int = 48
+
+let digit_width : Int = 3
+
+fn digit(s : String, i : Int) : Int = byte_at(s, i) - digit_base
+
+-- | The `i`th number of a packed table.
+pub fn packed(s : String, i : Int) : Int =
+  let at = i * digit_width
+  (digit(s, at) * 64 + digit(s, at + 1)) * 64 + digit(s, at + 2)
+
+fn cell(row : String, check : String, next : String, r : Int, c : Int) : Int =
+  let at = packed(row, r) + c
+  if packed(check, at) == c + 1 then
+    packed(next, at)
+  else
+    0
+
+-- Zero is an error, odd numbers shift and even numbers reduce.
+fn action(t : Tables, state : Int, terminal : Int) : Int =
+  cell(t.action_row, t.action_check, t.action_next, state, terminal)
+
+fn goto(t : Tables, state : Int, production : Int) : Int =
+  cell(
+      t.goto_row,
+      t.goto_check,
+      t.goto_next,
+      state,
+      packed(t.target, production),
+    )
+
+fn top(stack : List(Cell(v)), start : Int) : Int =
+  match stack of
+    Cell(s, _, _, _) :: _ => s
+    [] => start
+
+-- Whether a terminal can follow a stack. Reductions are replayed on states
+-- alone, so no action runs.
+fn viable(t : Tables, states : List(Int), terminal : Int) : Bool =
+  match states of
+    [] => false
+    state :: _ =>
+      let act = action(t, state, terminal)
+      if act == 0 then
+        false
+      elif act % 2 == 1 then
+        true
+      else
+        let p = act / 2 - 1
+        if p < t.starts then
+          true
+        else
+          let rest = drop(packed(t.arity, p), states)
+          match rest of
+            [] => false
+            under :: _ => viable(t, goto(t, under, p) :: rest, terminal)
+
+fn states_of(stack : List(Cell(v)), start : Int) : List(Int) =
+  match stack of
+    [] => [start]
+    Cell(s, _, _, _) :: rest => s :: states_of(rest, start)
+
+fn expected(
+  t : Tables,
+  states : List(Int),
+  i : Int,
+  out : List(String)
+) : List(String) =
+  if i < 0 then
+    out
+  elif viable(t, states, i) then
+    expected(t, states, i - 1, array_get(t.terminals, i) :: out)
+  else
+    expected(t, states, i - 1, out)
+
+type Settled(v, e)
+  = Shift(Int, List(Cell(v)))
+  | Accept(v)
+  | Stuck
+  | Failed(ParseError(e))
+
+-- Reduce until the terminal shifts.
+-- lint: allow(L0103)
+fn settle(
+  m : Machine(t, v, e),
+  start : Int,
+  stack : List(Cell(v)),
+  terminal : Int,
+  lo : Int
+) : Settled(v, e) =
+  let act = action(m.tables, top(stack, start), terminal)
+  if act == 0 then
+    Stuck
+  elif act % 2 == 1 then
+    Shift((act - 1) / 2, stack)
+  else
+    let p = act / 2 - 1
+    if p < m.tables.starts then
+      match stack of
+        Cell(_, v, _, _) :: _ => Accept(v)
+        [] => Failed(Damaged)
+    else
+      match (m.reduce)(p, stack, lo) of
+        Reduced(v, from, to, rest) =>
+          let state = goto(m.tables, top(rest, start), p)
+          settle(m, start, Cell(state, v, from, to) :: rest, terminal, lo)
+        Refused(e) =>
+          let (from, to) = extent(packed(m.tables.arity, p), stack, lo)
+          Failed(Rejected(from, to, e))
+        Corrupt => Failed(Damaged)
+
+fn extent(n : Int, stack : List(Cell(v)), lo : Int) : (Int, Int) =
+  match stack of
+    Cell(_, _, _, hi) :: _ if n > 0 => (extent_lo(n, stack, lo), hi)
+    _ => (lo, lo)
+
+fn extent_lo(n : Int, stack : List(Cell(v)), lo : Int) : Int =
+  match stack of
+    Cell(_, _, from, _) :: rest if n > 0 => extent_lo(n - 1, rest, from)
+    _ => lo
+
+-- | Where the input under a stack ended.
+pub fn end_of(stack : List(Cell(v))) : Int =
+  match stack of
+    Cell(_, _, _, hi) :: _ => hi
+    [] => 0
+
+-- | A value read from the front of the input. `wanted` names the terminals
+-- that would have continued it.
+pub type Prefix(t, v) = Prefix {
+  value: v,
+  rest: List((Int, t, Int)),
+  wanted: () -> List(String)
+}
+
+fn wanted(t : Tables, start : Int, stack : List(Cell(v))) : List(String) =
+  expected(t, states_of(stack, start), array_len(t.terminals) - 1, [])
+
+-- The error is judged on the stack from before the token's reductions. Merged
+-- states can reduce once or twice before noticing an error, and only that
+-- stack knows every terminal that was allowed.
+-- lint: allow(L0103)
+fn drive(
+  m : Machine(t, v, e),
+  start : Int,
+  early : Bool,
+  stack : List(Cell(v)),
+  tokens : List((Int, t, Int)),
+  end : Int
+) : Result(Prefix(t, v), ParseError(e)) =
+  let eof = array_len(m.tables.terminals) - 1
+  let stuck = \(terminal, lo, hi) -> Err(Unexpected(lo, hi, array_get(m.tables.terminals, terminal), wanted(m.tables, start, stack)))
+  let finish = \(terminal, lo, hi) -> match settle(m, start, stack, eof, lo) of { Accept(v) => Ok(Prefix(v, tokens, \() -> wanted(m.tables, start, stack))), Failed(e) => Err(e), _ => stuck(terminal, lo, hi) }
+  match tokens of
+    [] => finish(eof, end, end)
+    (lo, token, hi) :: rest =>
+      let (terminal, v) = (m.classify)(token)
+      match settle(m, start, stack, terminal, lo) of
+        Shift(state, under) =>
+          drive(m, start, early, Cell(state, v, lo, hi) :: under, rest, hi)
+        Stuck =>
+          if early then
+            finish(terminal, lo, hi)
+          else
+            stuck(terminal, lo, hi)
+        Failed(e) => Err(e)
+        Accept(_) => Err(Damaged)
+
+-- | Run a machine from one of its start states over `(lo, token, hi)` triples.
+pub fn run_machine(
+  m : Machine(t, v, e),
+  start : Int,
+  tokens : List((Int, t, Int))
+) : Result(v, ParseError(e)) =
+  match drive(m, start, false, [], tokens, 0) of
+    Ok(p) => Ok(p.value)
+    Err(e) => Err(e)
+
+-- | Like `run_machine`, but stop at the first token that cannot continue.
+pub fn run_prefix(
+  m : Machine(t, v, e),
+  start : Int,
+  tokens : List((Int, t, Int))
+) : Result(Prefix(t, v), ParseError(e)) =
+  drive(m, start, true, [], tokens, 0)
+
+-- | Render an error as one line of text.
+pub fn show_parse_error(show_user : (e) -> String, err : ParseError(e)) : String =
+  match err of
+    Rejected(_, _, e) => show_user(e)
+    Damaged => "the parser tables are damaged"
+    Unexpected(_, _, got, []) => "unexpected {got}"
+    Unexpected(_, _, got, [one]) => "unexpected {got}, expected {one}"
+    Unexpected(_, _, got, want) =>
+      "unexpected {got}, expected one of {str_join(", ", want)}"
+
+-- | A repetition's values in source order. They accumulate newest first.
+pub fn in_order(xs : List(a)) : List(a) = reverse(xs)

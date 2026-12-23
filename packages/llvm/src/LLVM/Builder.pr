@@ -1,0 +1,332 @@
+-- | A scoped instruction builder. Each function starts in entry with its
+-- own deterministic supply of SSA names and block labels.
+-- The constructors are the vocabulary of this module.
+-- lint: allow(L0106)
+import LLVM.IR (..)
+import Data.List (nth, reverse)
+import Data.Foldable (all)
+import Data.Set (set_from_list, set_member, set_insert)
+
+-- | Construction operations handled by define. Reserve labels before
+-- branching, then start each destination once its predecessor is closed.
+pub effect Build
+  param(Int) : Value
+  current_block() : String
+  fresh_id() : Int
+  start_block(String) : Unit
+  append_inst(Instruction) : Unit
+  finish(Terminator) : Unit
+  never invalid_ir(String) : a
+
+fn parameter_names(ts : List(Ty), n : Int) : List(String) =
+  match ts of
+    [] => []
+    _ :: rest => "arg{n}" :: parameter_names(rest, n + 1)
+
+fn valid_return(t : Ty, term : Terminator) : Bool =
+  match term of
+    ReturnVoid => t == Void
+    Return(v) => type_of(v) == t && not(t == Void)
+    _ => true
+
+fn is_phi(inst : Instruction) : Bool =
+  match inst of
+    Assign(_, Phi(_, _)) => true
+    _ => false
+
+-- | Build a definition with explicit linkage, convention and attributes.
+pub fn define_with(
+  name : String,
+  link : Linkage,
+  sig : Signature,
+  attrs : List(Attr),
+  body : () -> Unit ! {Build}
+) : Result(Item, String) =
+  let names = parameter_names(sig.params, 0)
+  var next := 0
+  var label := "entry"
+  var labels := set_from_list(["entry"])
+  var closed := false
+  var ordinary := false
+  var insts := []
+  var blocks := []
+  handle body() with
+    param(i) resume k =>
+      match nth(i, sig.params) of
+        None => Err("no parameter {i} in {name}")
+        Some(t) => k(Local(t, "arg{i}"))
+    current_block() resume k => k(label)
+    fresh_id() resume k =>
+      let n = next
+      next += 1
+      k(n)
+    start_block(dest) resume k =>
+      if not(closed) then
+        Err("missing terminator in {label}")
+      elif set_member(dest, labels) then
+        Err("duplicate block {dest}")
+      else
+        labels := set_insert(dest, labels)
+        label := dest
+        closed := false
+        ordinary := false
+        k(())
+    append_inst(inst) resume k =>
+      if closed then
+        Err("instruction after terminator in {label}")
+      elif ordinary && is_phi(inst) then
+        Err("late phi in {label}")
+      else
+        ordinary := not(is_phi(inst))
+        insts := inst :: insts
+        k(())
+    finish(term) resume k =>
+      if closed then
+        Err("duplicate terminator in {label}")
+      elif not(valid_return(sig.result, term)) then
+        Err("wrong return type in {name}")
+      else
+        blocks := Block(label, reverse(insts), term) :: blocks
+        insts := []
+        closed := true
+        k(())
+    never invalid_ir(msg) => Err(msg)
+    return _ =>
+      let known = labels
+      if not(closed) then
+        Err("missing terminator in {label}")
+      elif (all(\(b) -> destinations(b, \(dest) -> set_member(dest, known)), blocks)) then
+        Ok(Define(name, link, sig, names, attrs, reverse(blocks)))
+      else
+        Err("undefined branch destination in {name}")
+
+fn destinations(b : Block, known : (String) -> Bool) : Bool =
+  match b of
+    Block(_, _, Jump(dest)) => known(dest)
+    Block(_, _, Branch(_, yes, no)) => known(yes) && known(no)
+    Block(_, _, Switch(_, dest, cases)) =>
+      known(dest) && all(\(edge) -> known(snd(edge)), cases)
+    _ => true
+
+-- | Build a function with external linkage and the default calling convention.
+pub fn define(
+  name : String,
+  result : Ty,
+  params : List(Ty),
+  body : () -> Unit ! {Build}
+) : Result(Item, String) =
+  define_with(name, External, signature(result, params), [], body)
+
+-- | Reserve a unique forward label.
+pub fn fresh_block(hint : String) : String ! {Build} = "bb{fresh_id()}.{hint}"
+
+fn require_type(t : Ty, v : Value) : Unit ! {Build} =
+  if type_of(v) == t then
+    ()
+  else
+    invalid_ir("operand type mismatch")
+
+fn compare_type(x : Value, y : Value) : Ty ! {Build} =
+  let t = type_of(x)
+  require_type(t, y)
+  match t of
+    Vector(n, _) => Vector(n, i1)
+    _ => i1
+
+fn check_edges(t : Ty, edges : List((Value, String))) : Unit ! {Build} =
+  match edges of
+    [] => ()
+    (v, _) :: rest =>
+      require_type(t, v)
+      check_edges(t, rest)
+
+fn check_args(
+  ts : List(Ty),
+  vs : List(Value),
+  variadic : Bool
+) : Unit ! {Build} =
+  match (ts, vs) of
+    ([], []) => ()
+    ([], _) =>
+      if variadic then
+        ()
+      else
+        invalid_ir("too many arguments")
+    (_, []) => invalid_ir("too few arguments")
+    (t :: rest, v :: more) =>
+      require_type(t, v)
+      check_args(rest, more, variadic)
+
+fn check_call(c : Call) : Ty ! {Build} =
+  require_type(Ptr, c.callee)
+  check_args(c.sig.params, c.args, c.sig.variadic)
+  c.sig.result
+
+fn lane_type(v : Value) : Ty ! {Build} =
+  match type_of(v) of
+    Vector(_, t) => t
+    _ => invalid_ir("expected vector")
+
+fn floating(op : Op) : Bool =
+  match op of
+    FAdd | FSub | FMul | FDiv | FRem => true
+    _ => false
+
+fn scalar(t : Ty) : Ty =
+  match t of
+    Vector(_, lane) => lane
+    _ => t
+
+fn require_number(v : Value, real : Bool) : Unit ! {Build} =
+  match (scalar(type_of(v)), real) of
+    (Bits(_), false) | (F32, true) | (F64, true) => ()
+    _ => invalid_ir("wrong numeric operand kind")
+
+fn bit_width(t : Ty) : Int ! {Build} =
+  match t of
+    Bits(n) => n
+    F32 => float_width
+    F64 => double_width
+    Vector(n, lane) => n * bit_width(lane)
+    _ => invalid_ir("expected an integer, float or vector")
+
+let float_width = 32
+
+let double_width = 64
+
+fn check_cast(x : Value, dest : Ty) : Ty ! {Build} =
+  let width = bit_width(type_of(x))
+  if width == bit_width(dest) then
+    dest
+  else
+    invalid_ir("bitcast changes width")
+
+fn check_index(v : Value) : Unit ! {Build} =
+  match type_of(v) of
+    Bits(_) => ()
+    _ => invalid_ir("expected integer lane index")
+
+fn result_type(e : Expr) : Ty ! {Build} =
+  match e of
+    Binary(op, x, y) =>
+      require_number(x, floating(op))
+      require_type(type_of(x), y)
+      type_of(x)
+    NegFloat(x) =>
+      require_number(x, true)
+      type_of(x)
+    ICmp(_, x, y) =>
+      if not(scalar(type_of(x)) == Ptr) then
+        require_number(x, false)
+      compare_type(x, y)
+    FCmp(_, x, y) =>
+      require_number(x, true)
+      compare_type(x, y)
+    Convert(BitCast, x, t) => check_cast(x, t)
+    Convert(_, _, t) | Extract(t, _, _) => t
+    Select(c, x, y) =>
+      require_type(type_of(x), y)
+      if not(type_of(c) == i1) then
+        require_type(compare_type(x, y), c)
+      type_of(x)
+    Alloca(_) => Ptr
+    Load(t, p) =>
+      require_type(Ptr, p)
+      t
+    Gep(_, p, _) | InBoundsGep(_, p, _) =>
+      require_type(Ptr, p)
+      Ptr
+    CallExpr(c) => check_call(c)
+    Phi(t, edges) =>
+      match edges of
+        [] => invalid_ir("empty phi")
+        _ => check_edges(t, edges)
+      t
+    Insert(v, _, _) => type_of(v)
+    ExtractLane(v, index) =>
+      check_index(index)
+      lane_type(v)
+    InsertLane(v, x, index) =>
+      check_index(index)
+      require_type(lane_type(v), x)
+      type_of(v)
+    Shuffle(x, y, indices) =>
+      require_type(type_of(x), y)
+      match type_of(indices) of
+        Vector(n, t) =>
+          if not(t == i32) then
+            invalid_ir("shuffle indices must be i32")
+          Vector(n, lane_type(x))
+        _ => invalid_ir("expected vector indices")
+
+-- | Append a value-producing instruction and return its SSA operand.
+pub fn build(e : Expr) : Value ! {Build} =
+  let t = result_type(e)
+  if t == Void then
+    invalid_ir("void instruction cannot produce a value")
+  let name = "v{fresh_id()}"
+  append_inst(Assign(name, e))
+  Local(t, name)
+
+-- | Add two integer operands.
+pub fn add(x : Value, y : Value) : Value ! {Build} = build(Binary(Add, x, y))
+
+-- | Subtract two integer operands.
+pub fn sub(x : Value, y : Value) : Value ! {Build} = build(Binary(Sub, x, y))
+
+-- | Multiply two integer operands.
+pub fn mul(x : Value, y : Value) : Value ! {Build} = build(Binary(Mul, x, y))
+
+-- | Compare integer operands.
+pub fn icmp(p : IPred, x : Value, y : Value) : Value ! {Build} =
+  build(ICmp(p, x, y))
+
+-- | Store a typed value through an opaque pointer.
+pub fn store(v : Value, p : Value) : Unit ! {Build} =
+  require_type(Ptr, p)
+  append_inst(Store(v, p))
+
+-- | Call a function returning a value.
+pub fn call(sig : Signature, callee : Value, args : List(Value)) : Value ! {Build} =
+  build(
+      CallExpr(Call { mode = Normal, sig = sig, callee = callee, args = args }),
+    )
+
+-- | Invoke a void function.
+pub fn call_void(c : Call) : Unit ! {Build} =
+  if not(check_call(c) == Void) then
+    invalid_ir("expected void call")
+  append_inst(CallVoid(c))
+
+-- | Return from the current function.
+pub fn ret(v : Value) : Unit ! {Build} = finish(Return(v))
+
+-- | Branch to a reserved label.
+pub fn jump(dest : String) : Unit ! {Build} = finish(Jump(dest))
+
+-- | Conditionally branch to one of two labels.
+pub fn branch(c : Value, yes : String, no : String) : Unit ! {Build} =
+  require_type(i1, c)
+  finish(Branch(c, yes, no))
+
+-- | Emit a diamond and merge its two results. Nested builders may change the
+-- current block, so take each predecessor label after running its callback.
+pub fn if_value(
+  c : Value,
+  yes : () -> Value ! {Build},
+  no : () -> Value ! {Build}
+) : Value ! {Build} =
+  let a = fresh_block("then")
+  let b = fresh_block("else")
+  let join = fresh_block("join")
+  branch(c, a, b)
+  start_block(a)
+  let x = yes()
+  let left = current_block()
+  jump(join)
+  start_block(b)
+  let y = no()
+  let right = current_block()
+  jump(join)
+  start_block(join)
+  build(Phi(type_of(x), [(x, left), (y, right)]))

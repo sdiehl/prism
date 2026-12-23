@@ -515,10 +515,10 @@ fn case_of_case(x: &TypedBinder, rhs: &TypedComp, body: &TypedComp) -> Option<Ty
     if !matches!(&rhs.kind, TypedCompKind::Case(..) | TypedCompKind::If(..)) {
         return None;
     }
-    let cont = cont_on(x.name, body)?;
     if comp_nodes(body) > COC_SIZE_LIMIT {
         return None;
     }
+    let cont = cont_on(x.name, body)?;
     match &rhs.kind {
         TypedCompKind::Case(scrut, arms) => {
             // `K` is floated under each arm's pattern binders; a binder that
@@ -557,22 +557,26 @@ fn case_of_case(x: &TypedBinder, rhs: &TypedComp, body: &TypedComp) -> Option<Ty
 // its temporary product. Only the bind spine moves; effects retain their
 // order and no handler, branch or suspension boundary is crossed.
 fn case_of_sequence(x: &TypedBinder, rhs: &TypedComp, body: &TypedComp) -> Option<TypedComp> {
-    let cont = cont_on(x.name, body)?;
-    let mut free = free_comp_vars(body);
-    free.remove(&x.name);
     let mut prefix = Vec::new();
     let mut result = rhs;
     while let TypedCompKind::Bind(head, binder, rest) = result.kind() {
-        if free.contains(&binder.name()) {
-            return None;
-        }
         prefix.push((head, binder));
         result = rest;
     }
     if prefix.is_empty() {
         return None;
     }
-    let mut out = cont.select(&ret_known(result)?)?;
+    // The free-variable walks below cost the whole continuation, so they run
+    // only for a right-hand side that can collapse. Running them at every bind
+    // makes a long decision chain quadratic.
+    let known = ret_known(result)?;
+    let cont = cont_on(x.name, body)?;
+    let mut free = free_comp_vars(body);
+    free.remove(&x.name);
+    if prefix.iter().any(|(_, b)| free.contains(&b.name())) {
+        return None;
+    }
+    let mut out = cont.select(&known)?;
     for (head, binder) in prefix.into_iter().rev() {
         let row = union_rows(head.sig().effects(), out.sig().effects()).ok()?;
         out = TypedComp::new(

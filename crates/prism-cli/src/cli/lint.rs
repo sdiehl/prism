@@ -6,21 +6,28 @@
 //! tab-separated line protocol. This module walks the targets, hosts the
 //! session, and renders the report.
 
+use crate::project::find_manifest;
 use crate::DumpPhase;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
+use std::{fs, path};
 
 use prism_common::format::FormatTag;
 use serde::{Deserialize, Serialize};
 
 use super::{glob_pr, resolve_input, tool_package_source, CmdError, CmdResult};
-use crate::error::Error;
+use crate::error::{Error, SourceMap};
+use crate::fmt::decl::fmt_data;
+use crate::parse::parse;
+use crate::types::{EQ_CLASS, SHOW_CLASS};
 use crate::{dump_on, interpret_io_on_with_args, with_prelude, Config, OptLevel, Root};
 
 const REPORT_SCHEMA: FormatTag = FormatTag::new("prism-lint-v1");
 const PROTOCOL_VERSION: &str = "1";
+const RECORD_RULE: &str = "RULE";
 const RECORD_HEADER: &str = "LINT";
 const RECORD_SUPPRESSED: &str = "SUPPRESSED";
+const RECORD_DERIVE: &str = "DERIVE";
 const RECORD_FINDING: &str = "FINDING";
 const RECORD_ERROR: &str = "ERROR";
 const SURFACE_PHASE: DumpPhase = DumpPhase::SurfaceSyntax;
@@ -61,8 +68,74 @@ struct NamespaceMeta {
     name: String,
 }
 
+#[derive(Clone, Copy, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+enum Level {
+    Allow,
+    Warn,
+    Deny,
+}
+
+#[derive(Default, Deserialize)]
+struct Manifest {
+    #[serde(default)]
+    lints: Lints,
+}
+
+#[derive(Default, Deserialize)]
+struct Lints {
+    #[serde(default)]
+    prism: BTreeMap<String, Level>,
+}
+
+#[derive(Default)]
+struct Policy {
+    packages: BTreeMap<PathBuf, Lints>,
+    files: BTreeMap<String, PathBuf>,
+}
+
+impl Policy {
+    fn discover(&mut self, file: &Path) -> Result<(), String> {
+        let absolute = path::absolute(file).map_err(|e| e.to_string())?;
+        let Some(manifest) = find_manifest(&absolute) else {
+            return Ok(());
+        };
+        if !self.packages.contains_key(&manifest) {
+            let fail = |reason| format!("{}: {reason}", manifest.display());
+            let src = fs::read_to_string(&manifest).map_err(|e| fail(e.to_string()))?;
+            let config: Manifest = toml::from_str(&src).map_err(|e| fail(e.to_string()))?;
+            self.packages.insert(manifest.clone(), config.lints);
+        }
+        self.files.insert(file.display().to_string(), manifest);
+        Ok(())
+    }
+
+    fn validate(&self, codes: &BTreeSet<&str>) -> Result<(), String> {
+        for (path, lints) in &self.packages {
+            for code in lints.prism.keys() {
+                if !codes.contains(code.as_str()) {
+                    return Err(format!("{}: unknown lint rule {code}", path.display()));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn level(&self, path: &str, code: &str) -> Option<Level> {
+        self.packages
+            .get(self.files.get(path)?)?
+            .prism
+            .get(code)
+            .copied()
+    }
+}
+
 #[derive(Serialize)]
 struct Finding {
+    #[serde(skip)]
+    derive_candidate: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    level: Option<Level>,
     code: String,
     path: String,
     line: usize,
@@ -105,11 +178,21 @@ pub fn lint_cmd(paths: &[PathBuf], json: bool, advisory: bool, cfg: &Config) -> 
     // surface artifacts. Explicitly named files must parse, while files
     // reached by walking a directory are skipped with a notice, so one
     // unparseable fixture cannot fail a whole-tree run.
+    let mut policy = Policy::default();
+    let mut inputs = BTreeMap::new();
     let mut documents = Vec::new();
     for (path, strict) in &targets {
+        policy.discover(path).map_err(|m| lint_error(m, ""))?;
         let (src, roots, name, _out) = resolve_input(path, cfg)?;
         match dump_on(SURFACE_PHASE, &src, &roots, cfg) {
-            Ok(surface) => documents.push((surface, path.display().to_string())),
+            Ok(surface) => {
+                let path = path.display().to_string();
+                inputs.insert(
+                    path.clone(),
+                    (SourceMap::new(&src).user().to_owned(), roots),
+                );
+                documents.push((surface, path));
+            }
             Err(e) if *strict => return Err((e, src, name)),
             Err(_) => eprintln!("{}: skipped (does not parse)", path.display()),
         }
@@ -152,7 +235,15 @@ pub fn lint_cmd(paths: &[PathBuf], json: bool, advisory: bool, cfg: &Config) -> 
     .map_err(|e| lint_error(format!("lint rules failed to run: {e}"), ""))?;
     let protocol_text = String::from_utf8(output)
         .map_err(|e| lint_error(format!("lint rules emitted non-UTF-8 output: {e}"), ""))?;
-    let (findings, suppressed) = parse_protocol(&protocol_text).map_err(|m| lint_error(m, ""))?;
+    let (mut findings, suppressed) =
+        parse_protocol(&protocol_text, &policy).map_err(|m| lint_error(m, ""))?;
+
+    findings.retain(|f| {
+        !f.derive_candidate
+            || inputs
+                .get(&f.path)
+                .is_some_and(|(src, roots)| derives_check(src, roots, cfg, f))
+    });
 
     let report = LintReport {
         schema: REPORT_SCHEMA,
@@ -167,13 +258,46 @@ pub fn lint_cmd(paths: &[PathBuf], json: bool, advisory: bool, cfg: &Config) -> 
     } else {
         render_text(&report);
     }
-    if !advisory && !report.findings.is_empty() {
-        return Err(lint_error(
-            format!("{} lint findings", report.findings.len()),
-            "",
-        ));
+    let errors = report
+        .findings
+        .iter()
+        .filter(|f| f.level != Some(Level::Warn))
+        .count();
+    if !advisory && errors > 0 {
+        return Err(lint_error(format!("{errors} lint findings"), ""));
     }
     Ok(())
+}
+
+// Check the proposed declaration in its original module. This uses the
+// compiler's instance resolution, including imports, aliases, constraints and
+// handwritten instances. Suppressed proposals never pay for a checker run.
+fn derives_check(src: &str, roots: &[Root], cfg: &Config, finding: &Finding) -> bool {
+    let Ok(parsed) = parse(src) else { return false };
+    let Some(mut data) = parsed
+        .program
+        .types
+        .into_iter()
+        .find(|d| [d.span.start, d.span.end] == finding.span)
+    else {
+        return false;
+    };
+    for class in [EQ_CLASS, SHOW_CLASS] {
+        if !data.deriving.iter().any(|(name, _)| name == class) {
+            data.deriving.push((class.to_owned(), data.span));
+        }
+    }
+    let mut candidate = src.to_owned();
+    candidate.replace_range(data.span.start..data.span.end, &fmt_data(&data));
+    // A nested module imports from the package source root. Standalone
+    // lint-only manifests may have no buildable project.
+    if let Ok(path) = path::absolute(&finding.path) {
+        if let Ok(search) = crate::search_path(&path, cfg.flags()) {
+            return crate::check_on_in(&search.with_prelude(&candidate), &search.roots, cfg)
+                .is_ok();
+        }
+    }
+    crate::check_on_in(&with_prelude(&candidate), roots, cfg).is_ok()
 }
 
 fn lint_error(message: String, src: &str) -> CmdError {
@@ -221,19 +345,30 @@ fn known_names(namespace_text: &str) -> Result<Vec<String>, String> {
     Ok(known)
 }
 
-fn parse_protocol(text: &str) -> Result<(Vec<Finding>, usize), String> {
+fn parse_protocol(text: &str, policy: &Policy) -> Result<(Vec<Finding>, usize), String> {
     let mut findings = Vec::new();
     let mut suppressed = 0usize;
+    let mut codes = BTreeSet::new();
     let mut saw_header = false;
     for line in text.lines() {
         let fields: Vec<_> = line.split('\t').collect();
         match fields.as_slice() {
             [RECORD_HEADER, PROTOCOL_VERSION] if !saw_header => saw_header = true,
+            [RECORD_RULE, code] => {
+                codes.insert(*code);
+            }
             [RECORD_SUPPRESSED, _path, count] => {
                 suppressed += parse_number(count, "suppressed count")?;
             }
-            [RECORD_FINDING, code, path, line_no, col, lo, hi, message] => {
+            [tag @ (RECORD_FINDING | RECORD_DERIVE), code, path, line_no, col, lo, hi, message] => {
+                let level = policy.level(path, code);
+                if level == Some(Level::Allow) {
+                    suppressed += 1;
+                    continue;
+                }
                 findings.push(Finding {
+                    derive_candidate: *tag == RECORD_DERIVE,
+                    level,
                     code: (*code).to_owned(),
                     path: (*path).to_owned(),
                     line: parse_number(line_no, "finding line")?,
@@ -255,6 +390,7 @@ fn parse_protocol(text: &str) -> Result<(Vec<Finding>, usize), String> {
     if !saw_header {
         return Err("incomplete lint protocol".into());
     }
+    policy.validate(&codes)?;
     Ok((findings, suppressed))
 }
 
@@ -265,8 +401,13 @@ fn parse_number(text: &str, label: &str) -> Result<usize, String> {
 
 fn render_text(report: &LintReport) {
     for f in &report.findings {
+        let label = if f.level == Some(Level::Warn) {
+            "warning: "
+        } else {
+            ""
+        };
         println!(
-            "{}:{}:{}: [{}] {}",
+            "{}:{}:{}: {label}[{}] {}",
             f.path, f.line, f.col, f.code, f.message
         );
     }
@@ -302,7 +443,8 @@ mod tests {
     #[test]
     fn protocol_decodes_findings_and_sums_suppressions() {
         let text = "LINT\t1\nSUPPRESSED\ta.pr\t2\nFINDING\tL0101\ta.pr\t3\t5\t40\t60\tdeep\nSUPPRESSED\tb.pr\t1\n";
-        let (findings, suppressed) = parse_protocol(text).expect("complete protocol");
+        let (findings, suppressed) =
+            parse_protocol(text, &super::Policy::default()).expect("complete protocol");
         assert_eq!(suppressed, 3);
         assert_eq!(findings.len(), 1);
         assert_eq!(findings[0].code, "L0101");
@@ -311,8 +453,12 @@ mod tests {
 
     #[test]
     fn protocol_rejects_missing_header_and_decode_errors() {
-        assert!(parse_protocol("SUPPRESSED\ta.pr\t0\n").is_err());
-        assert!(parse_protocol("LINT\t1\nERROR\ta.pr\tbad schema\n").is_err());
+        assert!(parse_protocol("SUPPRESSED\ta.pr\t0\n", &super::Policy::default()).is_err());
+        assert!(parse_protocol(
+            "LINT\t1\nERROR\ta.pr\tbad schema\n",
+            &super::Policy::default()
+        )
+        .is_err());
     }
 
     #[test]

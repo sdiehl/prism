@@ -1365,8 +1365,10 @@ impl Threader<'_> {
                         }
                     }
                 }
+                // The evidence handed on is judged with the source arguments:
+                // a carrier typed at another row than this site's takes neither.
                 if let Ok(applied) = instantiate_fn(fun, &inst) {
-                    for (arg, want) in a.iter().zip(applied.params()).take(args.len()) {
+                    for (arg, want) in a.iter().zip(applied.params()) {
                         self.accepts(arg, want)?;
                     }
                 }

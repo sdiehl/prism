@@ -35,10 +35,16 @@
 -- lint: allow-file(L0108)
 
 import Data.String (split)
-import Data.Bytes (Bytes, bytes_index, bytes_length, bytes_slice, bytes_to_string, string_to_bytes)
+import Data.Bytes (
+  Bytes, bytes_index, bytes_length, bytes_slice, bytes_to_string,
+  string_to_bytes
+)
 import Data.Pretty as Pretty
 import Test (expect_equal, expect_text)
-import Typst.Value (Length, Pt, Em, Fr, Percent, Color, Rgb, Alignment, AHorizon, Dir, Ttb, show_length, show_color, show_alignment, show_dir)
+import Typst.Value (
+  Length, Pt, Em, Fr, Percent, Color, Rgb, Alignment, AHorizon, Dir, Ttb,
+  show_length, show_color, show_alignment, show_dir
+)
 pub import Typst.Value (..)
 
 -- | A markup-mode document fragment.

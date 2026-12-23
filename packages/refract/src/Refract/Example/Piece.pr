@@ -1,0 +1,29 @@
+-- | Tokens for the template grammar, whose strings hold expressions.
+
+-- lint: allow-file(L0108)
+import Data.String (str_slice)
+
+-- | A string without holes is one `Text`. Otherwise `Opened`, any number of
+-- `Middle` and `Closed` surround the tokens of its holes.
+pub type Piece
+  = Name(String)
+  | Text(String)
+  | Opened(String)
+  | Middle(String)
+  | Closed(String)
+  | Join
+  | Open
+  | Close
+  deriving (Eq, Show)
+
+fn unescape(s : String, i : Int, out : Buf) : String =
+  if i >= byte_len(s) then
+    string_of_buf(out)
+  elif byte_at(s, i) == 92 then
+    unescape(s, i + 2, buf_push(out, byte_at(s, i + 1)))
+  else
+    unescape(s, i + 1, buf_push(out, byte_at(s, i)))
+
+-- | The text between the delimiters of a lexeme, without its backslashes.
+pub fn inside(lexeme : String) : String =
+  unescape(str_slice(lexeme, 1, byte_len(lexeme) - 1), 0, buf_empty())

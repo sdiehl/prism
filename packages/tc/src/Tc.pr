@@ -35,7 +35,9 @@
 -- Bool
 -- ```
 
-import Control.Solve (Solve, eval_solve, sv_assign, sv_equiv, sv_find, sv_fresh, sv_root, sv_union)
+import Control.Solve (
+  Solve, eval_solve, sv_assign, sv_equiv, sv_find, sv_fresh, sv_root, sv_union
+)
 import Control.Fresh (Fresh)
 import Data.String (str_join)
 import Data.Char (is_lower)

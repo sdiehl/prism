@@ -8,7 +8,9 @@
 -- closed, so it is the case that would shift the numbering if a run inherited
 -- the last one's table.
 
-import Net (Listener, Net, net_listen, net_local_addr, run_net, with_tcp_listener)
+import Net (
+  Listener, Net, net_listen, net_local_addr, run_net, with_tcp_listener
+)
 
 fn liveness(h : Int) : String ! {Net | e} =
   match net_local_addr(h) of

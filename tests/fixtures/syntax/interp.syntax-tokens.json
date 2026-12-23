@@ -2,8 +2,8 @@
   "schema": "prism-syntax-tokens-v1",
   "compiler": "<version>",
   "source": {
-    "digest": "985da653818178a2b85a9be956094a5acc7ae10b7cc450d6abf24e4d8cdc08ff",
-    "text": "-- Interpolation and layout edges: nested holes, bare-indent bodies, blanks.\neffect Env\n  read(String) : String\n\nclass Render(a)\n  render : (a) -> String\n\ninstance renderInt : Render(Int)\n  fn render(v) = \"v={v}\"\n\nfn nested(name : String) : String =\n  \"outer {concat(\"inner {name} deep\", read(\"home\"))} tail\"\n\nfn multiline() : Int =\n  let a = let b = 1 in let c = 2 in b + c\n  a\n\n-- The raw form is the same token and the same kind of value; only its spelling\n-- differs. Its body has no holes and no escapes, so a brace is a brace and a\n-- backslash is a backslash, and the indentation every line shares belongs to\n-- this file rather than to the string.\nfn raw() : String = r\"\"\"\n  {not_a_hole} and \\n\n    one step further in\n  \"\"\"\n"
+    "digest": "8237d4fd82975cf418e82ac19df91fc3f968899d815d8e3f15839207c7f804ce",
+    "text": "-- Interpolation and layout edges: nested holes, bare-indent bodies, blanks.\neffect Env\n  read(String) : String\n\nclass Render(a)\n  render : (a) -> String\n\ninstance renderInt : Render(Int)\n  fn render(v) = \"v={v}\"\n\nfn nested(name : String) : String =\n  \"outer {concat(\"inner {name} deep\", read(\"home\"))} tail\"\n\nfn multiline() : Int =\n  let a = let b = 1 in let c = 2 in b + c\n  a\n\n-- A char literal in a hole is text to the scan that finds where the hole ends.\nfn quoted(c : Char) : String =\n  \"brace {c == '}'} {c == '{'} quote {c == '\"'} {c == '\\''} end\"\n\n-- The raw form is the same token and the same kind of value; only its spelling\n-- differs. Its body has no holes and no escapes, so a brace is a brace and a\n-- backslash is a backslash, and the indentation every line shares belongs to\n-- this file rather than to the string.\nfn raw() : String = r\"\"\"\n  {not_a_hole} and \\n\n    one step further in\n  \"\"\"\n"
   },
   "raw": [
     {
@@ -622,58 +622,262 @@
     {
       "kind": "fn",
       "span": [
-        656,
-        658
+        460,
+        462
       ]
     },
     {
       "kind": "ident",
       "span": [
-        659,
-        662
+        463,
+        469
+      ],
+      "value": "quoted"
+    },
+    {
+      "kind": "(",
+      "span": [
+        469,
+        470
+      ]
+    },
+    {
+      "kind": "ident",
+      "span": [
+        470,
+        471
+      ],
+      "value": "c"
+    },
+    {
+      "kind": ":",
+      "span": [
+        472,
+        473
+      ]
+    },
+    {
+      "kind": "Char",
+      "span": [
+        474,
+        478
+      ]
+    },
+    {
+      "kind": ")",
+      "span": [
+        478,
+        479
+      ]
+    },
+    {
+      "kind": ":",
+      "span": [
+        480,
+        481
+      ]
+    },
+    {
+      "kind": "String",
+      "span": [
+        482,
+        488
+      ]
+    },
+    {
+      "kind": "=",
+      "span": [
+        489,
+        490
+      ]
+    },
+    {
+      "kind": "istart",
+      "span": [
+        493,
+        501
+      ],
+      "value": "brace "
+    },
+    {
+      "kind": "ident",
+      "span": [
+        501,
+        502
+      ],
+      "value": "c"
+    },
+    {
+      "kind": "==",
+      "span": [
+        503,
+        505
+      ]
+    },
+    {
+      "kind": "char",
+      "span": [
+        506,
+        509
+      ],
+      "value": "}"
+    },
+    {
+      "kind": "imid",
+      "span": [
+        509,
+        512
+      ],
+      "value": " "
+    },
+    {
+      "kind": "ident",
+      "span": [
+        512,
+        513
+      ],
+      "value": "c"
+    },
+    {
+      "kind": "==",
+      "span": [
+        514,
+        516
+      ]
+    },
+    {
+      "kind": "char",
+      "span": [
+        517,
+        520
+      ],
+      "value": "{"
+    },
+    {
+      "kind": "imid",
+      "span": [
+        520,
+        529
+      ],
+      "value": " quote "
+    },
+    {
+      "kind": "ident",
+      "span": [
+        529,
+        530
+      ],
+      "value": "c"
+    },
+    {
+      "kind": "==",
+      "span": [
+        531,
+        533
+      ]
+    },
+    {
+      "kind": "char",
+      "span": [
+        534,
+        537
+      ],
+      "value": "\""
+    },
+    {
+      "kind": "imid",
+      "span": [
+        537,
+        540
+      ],
+      "value": " "
+    },
+    {
+      "kind": "ident",
+      "span": [
+        540,
+        541
+      ],
+      "value": "c"
+    },
+    {
+      "kind": "==",
+      "span": [
+        542,
+        544
+      ]
+    },
+    {
+      "kind": "char",
+      "span": [
+        545,
+        549
+      ],
+      "value": "'"
+    },
+    {
+      "kind": "iend",
+      "span": [
+        549,
+        555
+      ],
+      "value": " end"
+    },
+    {
+      "kind": "fn",
+      "span": [
+        833,
+        835
+      ]
+    },
+    {
+      "kind": "ident",
+      "span": [
+        836,
+        839
       ],
       "value": "raw"
     },
     {
       "kind": "(",
       "span": [
-        662,
-        663
+        839,
+        840
       ]
     },
     {
       "kind": ")",
       "span": [
-        663,
-        664
+        840,
+        841
       ]
     },
     {
       "kind": ":",
       "span": [
-        665,
-        666
+        842,
+        843
       ]
     },
     {
       "kind": "String",
       "span": [
-        667,
-        673
+        844,
+        850
       ]
     },
     {
       "kind": "=",
       "span": [
-        674,
-        675
+        851,
+        852
       ]
     },
     {
       "kind": "str",
       "span": [
-        676,
-        732
+        853,
+        909
       ],
       "value": "{not_a_hole} and \\n\n  one step further in"
     }
@@ -1414,66 +1618,291 @@
     {
       "kind": "fn",
       "span": [
-        656,
-        658
+        460,
+        462
       ]
     },
     {
       "kind": "ident",
       "span": [
-        659,
-        662
+        463,
+        469
+      ],
+      "value": "quoted"
+    },
+    {
+      "kind": "(",
+      "span": [
+        469,
+        470
+      ]
+    },
+    {
+      "kind": "ident",
+      "span": [
+        470,
+        471
+      ],
+      "value": "c"
+    },
+    {
+      "kind": ":",
+      "span": [
+        472,
+        473
+      ]
+    },
+    {
+      "kind": "Char",
+      "span": [
+        474,
+        478
+      ]
+    },
+    {
+      "kind": ")",
+      "span": [
+        478,
+        479
+      ]
+    },
+    {
+      "kind": ":",
+      "span": [
+        480,
+        481
+      ]
+    },
+    {
+      "kind": "String",
+      "span": [
+        482,
+        488
+      ]
+    },
+    {
+      "kind": "=",
+      "span": [
+        489,
+        490
+      ]
+    },
+    {
+      "kind": "v{",
+      "span": [
+        493,
+        493
+      ]
+    },
+    {
+      "kind": "istart",
+      "span": [
+        493,
+        501
+      ],
+      "value": "brace "
+    },
+    {
+      "kind": "ident",
+      "span": [
+        501,
+        502
+      ],
+      "value": "c"
+    },
+    {
+      "kind": "==",
+      "span": [
+        503,
+        505
+      ]
+    },
+    {
+      "kind": "char",
+      "span": [
+        506,
+        509
+      ],
+      "value": "}"
+    },
+    {
+      "kind": "imid",
+      "span": [
+        509,
+        512
+      ],
+      "value": " "
+    },
+    {
+      "kind": "ident",
+      "span": [
+        512,
+        513
+      ],
+      "value": "c"
+    },
+    {
+      "kind": "==",
+      "span": [
+        514,
+        516
+      ]
+    },
+    {
+      "kind": "char",
+      "span": [
+        517,
+        520
+      ],
+      "value": "{"
+    },
+    {
+      "kind": "imid",
+      "span": [
+        520,
+        529
+      ],
+      "value": " quote "
+    },
+    {
+      "kind": "ident",
+      "span": [
+        529,
+        530
+      ],
+      "value": "c"
+    },
+    {
+      "kind": "==",
+      "span": [
+        531,
+        533
+      ]
+    },
+    {
+      "kind": "char",
+      "span": [
+        534,
+        537
+      ],
+      "value": "\""
+    },
+    {
+      "kind": "imid",
+      "span": [
+        537,
+        540
+      ],
+      "value": " "
+    },
+    {
+      "kind": "ident",
+      "span": [
+        540,
+        541
+      ],
+      "value": "c"
+    },
+    {
+      "kind": "==",
+      "span": [
+        542,
+        544
+      ]
+    },
+    {
+      "kind": "char",
+      "span": [
+        545,
+        549
+      ],
+      "value": "'"
+    },
+    {
+      "kind": "iend",
+      "span": [
+        549,
+        555
+      ],
+      "value": " end"
+    },
+    {
+      "kind": "v}",
+      "span": [
+        555,
+        555
+      ]
+    },
+    {
+      "kind": "v;",
+      "span": [
+        555,
+        555
+      ]
+    },
+    {
+      "kind": "fn",
+      "span": [
+        833,
+        835
+      ]
+    },
+    {
+      "kind": "ident",
+      "span": [
+        836,
+        839
       ],
       "value": "raw"
     },
     {
       "kind": "(",
       "span": [
-        662,
-        663
+        839,
+        840
       ]
     },
     {
       "kind": ")",
       "span": [
-        663,
-        664
+        840,
+        841
       ]
     },
     {
       "kind": ":",
       "span": [
-        665,
-        666
+        842,
+        843
       ]
     },
     {
       "kind": "String",
       "span": [
-        667,
-        673
+        844,
+        850
       ]
     },
     {
       "kind": "=",
       "span": [
-        674,
-        675
+        851,
+        852
       ]
     },
     {
       "kind": "str",
       "span": [
-        676,
-        732
+        853,
+        909
       ],
       "value": "{not_a_hole} and \\n\n  one step further in"
     },
     {
       "kind": "v}",
       "span": [
-        732,
-        732
+        909,
+        909
       ]
     }
   ],
@@ -1528,24 +1957,38 @@
       ]
     },
     {
-      "kind": "comment",
+      "kind": "blank",
       "span": [
-        460,
-        537
+        555,
+        557
       ]
     },
     {
       "kind": "comment",
       "span": [
-        538,
-        615
+        557,
+        636
       ]
     },
     {
       "kind": "comment",
       "span": [
-        616,
-        655
+        637,
+        714
+      ]
+    },
+    {
+      "kind": "comment",
+      "span": [
+        715,
+        792
+      ]
+    },
+    {
+      "kind": "comment",
+      "span": [
+        793,
+        832
       ]
     }
   ]

@@ -1,5 +1,22 @@
 # Changelog
 
+## 0.35.0 - Eggnog
+
+- Prism is now bootstrapped: the compiler written in Prism rebuilds itself byte for byte.
+- The new `llvm` package builds and prints LLVM 22 IR in pure Prism.
+- The new `refract` package generates LR(1) parsers from grammars with Prism actions.
+- Refract grammars can also define lexers with modes, comments and indentation layout.
+- `LLVM.Tools` runs LLVM to verify and optimize IR and emit bitcode or object files.
+- `prism dump post-effect-json` exports Core before reference counting.
+- `prism dump lowered-json` exports Core after ownership insertion and reuse.
+- `prism.toml` sets lint levels for a project under `[lints.prism]`.
+- `prism fmt` wraps long import lists.
+- `Syntax.Lex` no longer ends an interpolation hole at a brace inside a character literal.
+- Effect lowering preserves callback rows when unrelated callers perform IO.
+- A lambda stored in a value can call a callback argument that performs its own effects.
+- Large generated parsers compile faster by skipping redundant scope checks.
+- `graph_from_edges` avoids quadratic copying for nodes with many successors.
+
 ## 0.34.0 - Frost
 
 - The Prism frontend now compiles its own sources to Typed Core.

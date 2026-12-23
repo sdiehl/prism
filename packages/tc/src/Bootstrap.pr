@@ -22,7 +22,9 @@ import Syntax.Lex (lex_raw)
 import Syntax.Cursor (cursor_of, cursor_at_end)
 import Syntax.Parse.Type (parse_type)
 import Syntax.Parse.Support (PTook, depth_budget)
-import Syntax.Codec (decode_resolved, decode_surface, decode_tc_input, codec_error_message)
+import Syntax.Codec (
+  decode_resolved, decode_surface, decode_tc_input, codec_error_message
+)
 import Syntax.Resolved (ResolvedDoc, RFunction, rnode_count)
 import Syntax.Source (Span)
 import Syntax.TcInput (TcInputDoc)

@@ -1,0 +1,2 @@
+-- lint: allow-file(L0203)
+pub type Allowed = Allowed(Int)

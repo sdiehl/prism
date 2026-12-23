@@ -26,15 +26,19 @@ use crate::core::{
 };
 use crate::types::{
     coeffect::CoeffectRow,
-    ty::{EffRow, Kind, Label, ARRAY, BUF},
+    ty::{EffRow, Kind, Label, ARRAY, BUF, FLOAT_BUF, INT_BUF},
     CtorInfo, Type,
 };
 
 const EFFECT_SCHEMA: &str = "prism.typed-core/3";
+const KINDED_SCHEMA: &str = "prism.typed-core/4";
 const INVALID_OP: &str = "invalid typed Core operation";
 const MODULE_SCHEMA: &str = "prism.typed-core/2";
 const INVALID_DATA: &str = "invalid typed Core data declaration";
+/// Built-in buffer types a data field may hold without a declaration.
+const OPAQUE_BUFFERS: [&str; 3] = [BUF, FLOAT_BUF, INT_BUF];
 const SCHEMA: &str = "prism.typed-core/1";
+const UNSUPPORTED: &str = "unsupported typed Core schema";
 /// Largest encoded document accepted by the interchange decoder.
 pub const MAX_BYTES: usize = 64 * 1024 * 1024;
 // Keep per-stream and constructor expansion limits independent of the
@@ -176,15 +180,178 @@ struct Operation {
     name: Sym,
     effect: Sym,
     params: Vec<Sym>,
-    locals: Vec<Sym>,
+    locals: Vec<CoreQuantifier>,
     inputs: Vec<Type>,
     result: Type,
 }
 
 struct Data {
     name: Sym,
+    params: Vec<CoreQuantifier>,
+    variants: Vec<(Sym, Vec<Type>)>,
+}
+
+/// An operation as written before parameters carried kinds.
+struct PlainOperation {
+    name: Sym,
+    effect: Sym,
+    params: Vec<Sym>,
+    locals: Vec<Sym>,
+    inputs: Vec<Type>,
+    result: Type,
+}
+
+/// A data declaration as written before parameters carried kinds.
+struct PlainData {
+    name: Sym,
     params: Vec<Sym>,
     variants: Vec<(Sym, Vec<Type>)>,
+}
+
+impl From<PlainOperation> for Operation {
+    fn from(op: PlainOperation) -> Self {
+        Self {
+            name: op.name,
+            effect: op.effect,
+            params: op.params,
+            locals: op.locals.into_iter().map(CoreQuantifier::Type).collect(),
+            inputs: op.inputs,
+            result: op.result,
+        }
+    }
+}
+
+impl From<PlainData> for Data {
+    fn from(data: PlainData) -> Self {
+        Self {
+            name: data.name,
+            params: data.params.into_iter().map(CoreQuantifier::Type).collect(),
+            variants: data.variants,
+        }
+    }
+}
+
+/// The declarations a module schema carries.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Declarations {
+    Data,
+    Effects,
+    Kinded,
+}
+
+impl Declarations {
+    fn of(schema: &str) -> Option<Self> {
+        match schema {
+            MODULE_SCHEMA => Some(Self::Data),
+            EFFECT_SCHEMA => Some(Self::Effects),
+            KINDED_SCHEMA => Some(Self::Kinded),
+            _ => None,
+        }
+    }
+}
+
+const fn quantified(quantifier: &CoreQuantifier) -> (Sym, Kind) {
+    match quantifier {
+        CoreQuantifier::Type(name) => (*name, Kind::Type),
+        CoreQuantifier::Row(name) => (*name, Kind::Row),
+    }
+}
+
+/// The names a declaration may mention in its field and operation types.
+struct Scope<'a> {
+    types: BTreeSet<Sym>,
+    rows: BTreeSet<Sym>,
+    kinds: &'a BTreeMap<Sym, Vec<Kind>>,
+    labels: &'a BTreeMap<Sym, usize>,
+}
+
+impl<'a> Scope<'a> {
+    /// Bind the quantifiers of one declaration. A repeated name is refused.
+    fn new(
+        quantifiers: &[CoreQuantifier],
+        kinds: &'a BTreeMap<Sym, Vec<Kind>>,
+        labels: &'a BTreeMap<Sym, usize>,
+    ) -> Option<Self> {
+        let mut scope = Self {
+            types: BTreeSet::new(),
+            rows: BTreeSet::new(),
+            kinds,
+            labels,
+        };
+        for quantifier in quantifiers {
+            let (name, kind) = quantified(quantifier);
+            let fresh = !scope.types.contains(&name) && !scope.rows.contains(&name);
+            let bound = if kind == Kind::Row {
+                &mut scope.rows
+            } else {
+                &mut scope.types
+            };
+            if !fresh || !bound.insert(name) {
+                return None;
+            }
+        }
+        Some(scope)
+    }
+
+    fn check_row<'t>(&self, row: &'t EffRow, pending: &mut Vec<&'t Type>) -> Result<()> {
+        let mut tail = row;
+        while let EffRow::Extend(label, rest) = tail {
+            let ambient = label.name.as_str() == names::IO_EFFECT && label.args.is_empty();
+            if !ambient && self.labels.get(&label.name) != Some(&label.args.len()) {
+                return Err(INVALID_DATA);
+            }
+            pending.extend(&label.args);
+            tail = rest;
+        }
+        match tail {
+            EffRow::Empty => Ok(()),
+            EffRow::Var(name) if self.rows.contains(name) => Ok(()),
+            _ => Err(INVALID_DATA),
+        }
+    }
+
+    fn check_types(&self, mut pending: Vec<&Type>) -> Result<()> {
+        while let Some(ty) = pending.pop() {
+            match ty {
+                Type::Int
+                | Type::I64
+                | Type::U64
+                | Type::Float
+                | Type::Char
+                | Type::Bool
+                | Type::Unit
+                | Type::Str => (),
+                Type::Tuple(fields) => pending.extend(fields),
+                Type::Var(v) if self.types.contains(v) => (),
+                Type::Con(key, fields)
+                    if OPAQUE_BUFFERS.contains(&key.as_str()) && fields.is_empty() => {}
+                Type::Con(key, fields) if key.as_str() == ARRAY && fields.len() == ARRAY_ARITY => {
+                    pending.extend(fields);
+                }
+                Type::Fun(inputs, row, result) => {
+                    self.check_row(row, &mut pending)?;
+                    pending.extend(inputs);
+                    pending.push(result);
+                }
+                Type::Con(key, fields) => {
+                    let kinds = self
+                        .kinds
+                        .get(key)
+                        .filter(|kinds| kinds.len() == fields.len())
+                        .ok_or(INVALID_DATA)?;
+                    for (field, kind) in fields.iter().zip(kinds) {
+                        match (kind, field) {
+                            (Kind::Row, Type::Row(row)) => self.check_row(row, &mut pending)?,
+                            (Kind::Row, _) => return Err(INVALID_DATA),
+                            _ => pending.push(field),
+                        }
+                    }
+                }
+                _ => return Err(INVALID_DATA),
+            }
+        }
+        Ok(())
+    }
 }
 
 /// Decode a self-contained module. Constructor tags are declaration ordinals,
@@ -196,12 +363,20 @@ pub fn decode_module(bytes: &[u8]) -> Result<VerifiedModule> {
     let doc = read_document(bytes)?;
     let mut remaining = MODULE_TOKENS;
     let (constructors, env) = match (doc.schema.as_str(), doc.declarations) {
-        (SCHEMA, None) => (BTreeMap::new(), VerifyEnv::new()),
-        (schema @ (MODULE_SCHEMA | EFFECT_SCHEMA), Some(tokens)) => {
-            remaining = remaining.checked_sub(tokens.len()).ok_or(LIMIT)?;
-            read_environment(tokens.into_iter(), schema == EFFECT_SCHEMA)?
+        // A module without declarations still calls the internal builtins
+        // whose signatures the environment carries.
+        (SCHEMA, None) => {
+            let constructors = BTreeMap::new();
+            let env = super::build_verify_env(&constructors, &BTreeMap::new())
+                .map_err(|_| INVALID_DATA)?;
+            (constructors, env)
         }
-        _ => return Err("unsupported typed Core schema"),
+        (schema, Some(tokens)) => {
+            let layout = Declarations::of(schema).ok_or(UNSUPPORTED)?;
+            remaining = remaining.checked_sub(tokens.len()).ok_or(LIMIT)?;
+            read_environment(tokens.into_iter(), layout)?
+        }
+        _ => return Err(UNSUPPORTED),
     };
     let program = verify_functions(doc.functions, &env, remaining)?;
     Ok(VerifiedModule {
@@ -211,23 +386,34 @@ pub fn decode_module(bytes: &[u8]) -> Result<VerifiedModule> {
     })
 }
 
+fn read<T: Wire>(input: &mut Input) -> Result<T> {
+    Stack::new().enter(|stk| T::read(stk, input)).finish()
+}
+
 fn read_environment(
     mut input: Input,
-    effects: bool,
+    layout: Declarations,
 ) -> Result<(BTreeMap<String, CtorInfo>, VerifyEnv)> {
-    let data = Stack::new()
-        .enter(|stk| Vec::<Data>::read(stk, &mut input))
-        .finish()?;
-    let arities: BTreeMap<_, _> = data.iter().map(|d| (d.name, d.params.len())).collect();
-    if arities.len() != data.len() {
+    let data: Vec<Data> = if layout == Declarations::Kinded {
+        read(&mut input)?
+    } else {
+        let plain: Vec<PlainData> = read(&mut input)?;
+        plain.into_iter().map(Data::from).collect()
+    };
+    let kinds: BTreeMap<_, Vec<_>> = data
+        .iter()
+        .map(|d| (d.name, d.params.iter().map(|q| quantified(q).1).collect()))
+        .collect();
+    if kinds.len() != data.len() {
         return Err(INVALID_DATA);
     }
-    let operations = if effects {
-        Stack::new()
-            .enter(|stk| Vec::<Operation>::read(stk, &mut input))
-            .finish()?
-    } else {
-        Vec::new()
+    let operations: Vec<Operation> = match layout {
+        Declarations::Data => Vec::new(),
+        Declarations::Effects => {
+            let plain: Vec<PlainOperation> = read(&mut input)?;
+            plain.into_iter().map(Operation::from).collect()
+        }
+        Declarations::Kinded => read(&mut input)?,
     };
     let mut labels = BTreeMap::new();
     for op in &operations {
@@ -245,20 +431,21 @@ fn read_environment(
     // the verification environment. Bound that expansion independently.
     let mut slots = MAX_TOKENS;
     for d in data {
-        let params: BTreeSet<_> = d.params.iter().copied().collect();
-        if params.len() != d.params.len() || d.variants.is_empty() {
+        let scope = Scope::new(&d.params, &kinds, &labels).ok_or(INVALID_DATA)?;
+        if d.variants.is_empty() {
             return Err(INVALID_DATA);
         }
+        let (params, param_kinds): (Vec<_>, Vec<_>) = d.params.iter().map(quantified).unzip();
         for (tag, (name, args)) in d.variants.into_iter().enumerate() {
             if kw::is_or_null_ctor(name.as_str()) {
                 return Err(INVALID_DATA);
             }
-            slots = slots.checked_sub(d.params.len()).ok_or(LIMIT)?;
-            check_types(args.iter().collect(), &params, &arities, &labels)?;
+            slots = slots.checked_sub(params.len()).ok_or(LIMIT)?;
+            scope.check_types(args.iter().collect())?;
             let info = CtorInfo {
                 type_name: d.name,
-                params: d.params.clone(),
-                param_kinds: vec![Kind::Type; d.params.len()],
+                params: params.clone(),
+                param_kinds: param_kinds.clone(),
                 args,
                 tag,
                 fields: Vec::new(),
@@ -275,23 +462,20 @@ fn read_environment(
             return Err(INVALID_OP);
         }
         let args = op.params.iter().copied().map(Type::Var).collect();
-        let vars: Vec<_> = op.params.into_iter().chain(op.locals).collect();
-        let bound: BTreeSet<_> = vars.iter().copied().collect();
-        if bound.len() != vars.len() {
-            return Err(INVALID_OP);
-        }
-        check_types(
-            op.inputs.iter().chain([&op.result]).collect(),
-            &bound,
-            &arities,
-            &labels,
-        )?;
+        let quantifiers: Vec<_> = op
+            .params
+            .into_iter()
+            .map(CoreQuantifier::Type)
+            .chain(op.locals)
+            .collect();
+        let scope = Scope::new(&quantifiers, &kinds, &labels).ok_or(INVALID_OP)?;
+        scope.check_types(op.inputs.iter().chain([&op.result]).collect())?;
         // The producer cannot authorize once-only optimizations. The
         // native driver uses the conservative default grade for all ops.
         env.insert_operation(
             op.name,
             OperationSig::new(
-                vars.into_iter().map(CoreQuantifier::Type).collect(),
+                quantifiers,
                 op.inputs.iter().map(lower_value_type).collect(),
                 lower_value_type(&op.result),
                 Label {
@@ -305,45 +489,6 @@ fn read_environment(
         return Err(INVALID_DATA);
     }
     Ok((constructors, env))
-}
-
-fn check_types(
-    mut pending: Vec<&Type>,
-    params: &BTreeSet<Sym>,
-    arities: &BTreeMap<Sym, usize>,
-    labels: &BTreeMap<Sym, usize>,
-) -> Result<()> {
-    while let Some(ty) = pending.pop() {
-        match ty {
-            Type::Int | Type::Float | Type::Bool | Type::Unit | Type::Str => (),
-            Type::Tuple(fields) => pending.extend(fields),
-            Type::Var(v) if params.contains(v) => (),
-            Type::Con(key, fields) if key.as_str() == BUF && fields.is_empty() => (),
-            Type::Con(key, fields) if key.as_str() == ARRAY && fields.len() == ARRAY_ARITY => {
-                pending.extend(fields);
-            }
-            Type::Fun(inputs, row, result) => {
-                let mut tail = row;
-                while let EffRow::Extend(label, rest) = tail {
-                    if labels.get(&label.name) != Some(&label.args.len()) {
-                        return Err(INVALID_DATA);
-                    }
-                    pending.extend(&label.args);
-                    tail = rest;
-                }
-                if !matches!(tail, EffRow::Empty) {
-                    return Err(INVALID_DATA);
-                }
-                pending.extend(inputs);
-                pending.push(result);
-            }
-            Type::Con(key, fields) if arities.get(key) == Some(&fields.len()) => {
-                pending.extend(fields);
-            }
-            _ => return Err(INVALID_DATA),
-        }
-    }
-    Ok(())
 }
 
 fn verify_functions(
@@ -549,6 +694,19 @@ record!(Operation {
     result
 });
 record!(Data {
+    name,
+    params,
+    variants
+});
+record!(PlainOperation {
+    name,
+    effect,
+    params,
+    locals,
+    inputs,
+    result
+});
+record!(PlainData {
     name,
     params,
     variants

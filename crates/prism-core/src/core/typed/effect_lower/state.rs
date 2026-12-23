@@ -1321,6 +1321,27 @@ pub(super) fn returned_ambient(
     Some(Sym::from(names::evidence_row(&numbered)))
 }
 
+/// Whether a carrier binds the row its own force site runs at.
+///
+/// Such a carrier takes all of its evidence where it is forced, at a row that
+/// site names, so whoever builds it builds it for every row at once.
+pub(super) fn binds_ambient(ty: &CoreType) -> bool {
+    let CoreType::Thunk(inner) = ty else {
+        return false;
+    };
+    let CoreType::Function(fun) = inner.result() else {
+        return false;
+    };
+    let EffRow::Var(tail) = fun.body().effects().tail() else {
+        return false;
+    };
+    names::is_evidence_row(tail.as_str())
+        && fun
+            .quantifiers()
+            .iter()
+            .any(|q| matches!(q, CoreQuantifier::Row(name) if name == tail))
+}
+
 /// The fused value-channel operations a row names.
 fn carried_ops(row: &EffRow, plan: &FoldPlan, env: &VerifyEnv) -> BTreeSet<Sym> {
     let named: BTreeSet<Sym> = row.labels().into_iter().map(|label| label.name).collect();
