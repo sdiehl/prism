@@ -20,9 +20,10 @@
 -- bound stated in comparisons excludes the cost of the `Ord` comparison itself.
 
 import Data.Map (
-  map_empty, map_insert, map_member, map_delete, map_size, map_keys
+  map_empty, map_insert, map_member, map_delete, map_size, map_keys, map_min
 )
 import Data.List (foldl, filter)
+import Data.Foldable (all)
 
 -- | The empty set. Time complexity: O(1).
 pub let set_empty : Map(k, Unit) = map_empty
@@ -138,3 +139,35 @@ pub fn set_difference(
   s2 : Map(k, Unit)
 ) : Map(k, Unit) given Ord(k) =
   set_from_list(filter(\(x) -> not(set_member(x, s2)), set_to_list(s1)))
+
+-- | Union an arbitrary number of sets.
+pub fn set_unions(sets : List(Map(k, Unit))) : Map(k, Unit) given Ord(k) =
+  foldl(set_union, set_empty, sets)
+
+-- | Is every member of the first set present in the second?
+pub fn set_subset(a : Map(k, Unit), b : Map(k, Unit)) : Bool given Ord(k) =
+  all(\(x) -> set_member(x, b), map_keys(a))
+
+-- | Do the sets have no elements in common?
+pub fn set_disjoint(a : Map(k, Unit), b : Map(k, Unit)) : Bool given Ord(k) =
+  all(\(x) -> not(set_member(x, b)), map_keys(a))
+
+-- | Map in ascending order and coalesce duplicate results.
+pub fn set_map(f : (k) -> j, s : Map(k, Unit)) : Map(j, Unit) given Ord(j) =
+  foldl(\(acc, x) -> set_insert(f(x), acc), set_empty, set_to_list(s))
+
+-- | Keep the elements satisfying a predicate.
+pub fn set_filter(
+  keep : (k) -> Bool,
+  s : Map(k, Unit)
+) : Map(k, Unit) given Ord(k) =
+  set_from_list(filter(keep, set_to_list(s)))
+
+-- | Accumulate in ascending order.
+pub fn set_fold(f, initial, s) = foldl(f, initial, set_to_list(s))
+
+-- | Remove and return the least element and the remaining set.
+pub fn set_pop_min(s : Map(k, Unit)) : Option((k, Map(k, Unit))) given Ord(k) =
+  match map_min(s) of
+    None => None
+    Some((key, _)) => Some((key, set_delete(key, s)))

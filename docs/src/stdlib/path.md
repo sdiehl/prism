@@ -104,6 +104,24 @@ path_eq(mappend(mempty(), p), p) && path_eq(mappend(p, mempty()), p)
 true
 ```
 
+### `eqPath`
+
+```prism,def,h-4cdea7ecea75fe0b0e39e4a1e5bf603815d118a60d53024841c1f1f2e218bea8
+instance eqPath : Eq(Path)
+```
+
+### `ordPath`
+
+```prism,def,h-1bf7110b9a1175687c50773e190c70ba6cc3c15cb38f40433424311729cff0db
+instance ordPath : Ord(Path)
+```
+
+### `showPath`
+
+```prism,def,h-b673d55b43d5f1a74220f1598696f8a1da91b8c98ac7fbe66f495dc34adc70b6
+instance showPath : Show(Path)
+```
+
 ## Functions and Values
 
 ### `path`
@@ -150,7 +168,7 @@ The root directory.
 
 ### `path_str`
 
-```prism,sig,h-f334b3fe9799e31dd37dc8d076cdd4428395e6333c2936bed5de2544da4f7346
+```prism,sig,h-8fffdaf5061220b33f2c704237734f7126c2445631a86567d1079658870d0b74
 path_str : (Path.Path) -> String
 ```
 
@@ -242,8 +260,24 @@ The file name before its extension.
 
 ### `path_eq`
 
-```prism,sig,h-527fae39d8fd962f13607611b3a00a32f07a3702b96aec3c4976dc74e224fe56
+```prism,sig,h-8b1292550686f399a5779c4e762eac000d94ce5c2cb14c5070b11e1baa14b9b7
 path_eq : (Path.Path, Path.Path) -> Bool
 ```
 
 Equality of paths is equality of their lexical forms.
+
+### `path_cmp`
+
+```prism,sig,h-4c53fc20fa4803957ad84daf739e406fbd574bcfeb0fceb161b8d955e7eecb07
+path_cmp : (Path.Path, Path.Path) -> Int
+```
+
+The order of two paths, as `-1`, `0`, or `1`: a relative path sorts before an absolute one, and otherwise the first differing component decides, with a path sorting before every path it is a prefix of. Components compare by their bytes, so the order is the same on every host and in every locale, and a directory's contents sort together, straight after the directory.
+
+```prism,mod=Path
+path_cmp(relative(["src", "a.pr"]), relative(["src-old", "a.pr"]))
+```
+
+```output
+-1
+```

@@ -53,6 +53,10 @@ pub fn why(target: &str, cfg: &Config) -> CmdResult {
     pkg_report(pkg_why(target, cfg), target)
 }
 
+pub fn vendor(name: &str, dir: Option<&Path>, cfg: &Config) -> CmdResult {
+    pkg_report(crate::pkg::vendor::vendor(name, dir, cfg), name)
+}
+
 pub fn export(file: &Path, out: Option<PathBuf>, cfg: &Config) -> CmdResult {
     let (full, roots, _name, default_out) = resolve_input(file, cfg)?;
     let user_src = user_source(file)?;
@@ -98,7 +102,7 @@ pub fn audit(cfg: &Config, allow_unsigned: bool) -> CmdResult {
 }
 
 // The package root a committed artifact lives in: the directory itself when given a
-// directory, otherwise the parent of the `prism.toml` or `.pr` file.
+// directory, otherwise the parent of the manifest or `.pr` file.
 fn package_root(path: &Path) -> PathBuf {
     if path.is_dir() {
         path.to_path_buf()

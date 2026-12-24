@@ -43,12 +43,13 @@ pub type Layer(a) = Layer { kids: (a) -> List(a), rebuild: (a, List(a)) -> a }
 -- direction of the translation is readable at the call site.
 -- lint: allow(L0204)
 pub fn plate_layer() : Layer(a) given Plate(a) =
-  Layer { kids = children, rebuild = plate_rebuild }
+  Layer { kids = children, rebuild = lay_plate_rebuild }
 
 -- The `Fail` a `Plate` instance raises on a mis-shaped replacement list,
 -- discharged to the node unchanged. Discharging it here is what makes the
 -- adapted `rebuild` pure, which is what the record field asks for.
-fn plate_rebuild(x : a, cs : List(a)) : a given Plate(a) =
+-- | Rebuild from ordered children, preserving the original on a shape mismatch.
+pub fn lay_plate_rebuild(x : a, cs : List(a)) : a given Plate(a) =
   handle rebuild(x, cs) with
     never fail() => x
     return r => r

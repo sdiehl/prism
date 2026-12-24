@@ -174,7 +174,7 @@ run_incr_store(".prism-store", "report") fn
 
 ### `run_incr_durable_replay`
 
-```prism,sig,h-39b8e6d82befc3c86b6e760940eb3c7111dff8a357f4e364d3b975e7a1174b51
+```prism,sig,h-678affe17bae6e856d8cef07768716a281caf33dd80762d417521c8e6587bb5c
 run_incr_durable_replay : forall e0 a. (String, String, () -> a ! {Fail, IO, Incr.IncrRaw, Output, e0}) -> a ! {Fail, IO, e0}
 ```
 
@@ -188,7 +188,7 @@ run_incr_durable_replay("run.snap", "job") fn
 
 ### `run_incr_store_replay`
 
-```prism,sig,h-87d7b56aa1f5e8a374f6a47413ba5d6c8a829ab62fab767c9e91f2f847388be6
+```prism,sig,h-a7c38d1fbeb060b84a4c3182a2ec6ab49de71099b685ed58869d934f4954aff6
 run_incr_store_replay : forall e0 a. (String, String, () -> a ! {Fail, IO, Incr.IncrRaw, Output, e0}) -> a ! {Fail, IO, e0}
 ```
 

@@ -165,3 +165,59 @@ set_to_list(set_difference(set_from_list([1, 2, 3]), set_from_list([2, 3])))
 ```output
 [1]
 ```
+
+### `set_unions`
+
+```prism,sig,h-0f4c881f6a008b04238ebe4d93da1ac82b814ad17f9f080b580e09443249c844
+set_unions : forall a b c. (List(Map(c, Unit, a))) -> Map(c, Unit, b) given Ord(c)
+```
+
+Union an arbitrary number of sets.
+
+### `set_subset`
+
+```prism,sig,h-e06684d601fd6e3c1aea99b5e2e7ca04d6deed2844760061f09dbb735836c281
+set_subset : forall a b c. (Map(c, Unit, a), Map(c, Unit, b)) -> Bool given Ord(c)
+```
+
+Is every member of the first set present in the second?
+
+### `set_disjoint`
+
+```prism,sig,h-6c608b3988110ea8a3bde5cdd48457bd69a8c240c948279868147bfe3622d19e
+set_disjoint : forall a b c. (Map(c, Unit, a), Map(c, Unit, b)) -> Bool given Ord(c)
+```
+
+Do the sets have no elements in common?
+
+### `set_map`
+
+```prism,sig,h-ba1f1acd4aa939ca35ebc423223271a033dc8cc0a916062f52f78972b042ef96
+set_map : forall a b c d. ((c) -> d, Map(c, Unit, a)) -> Map(d, Unit, b) given Ord(d)
+```
+
+Map in ascending order and coalesce duplicate results.
+
+### `set_filter`
+
+```prism,sig,h-2f9c9ebc36f3258fb7898daab7015d15949ad5b7c0dd55f643ec8065079d3a6a
+set_filter : forall a b c. ((c) -> Bool, Map(c, Unit, a)) -> Map(c, Unit, b) given Ord(c)
+```
+
+Keep the elements satisfying a predicate.
+
+### `set_fold`
+
+```prism,sig,h-8bf1cb18fd2c55ab7779277e4ab667bdaf2e23220c3bd9f255aba19bb9531d7a
+set_fold : forall e0 a b c d. ((a, b) -> a ! {e0}, a, Map(b, c, d)) -> a ! {e0}
+```
+
+Accumulate in ascending order.
+
+### `set_pop_min`
+
+```prism,sig,h-4bf2a8d3e1b6c25827c13ec4663312496f01094e090a96b39e69a0faeaed3bc1
+set_pop_min : forall a b. (Map(b, Unit, a)) -> Option((b, Map(b, Unit, a))) given Ord(b)
+```
+
+Remove and return the least element and the remaining set.

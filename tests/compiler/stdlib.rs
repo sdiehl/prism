@@ -49,6 +49,51 @@ fn stdlib_module_is_importable_qualified() {
 }
 
 #[test]
+fn persistent_collections_and_guest_language() {
+    for source in [
+        include_str!("../stdlib_fixtures/analysis_laws.pr"),
+        include_str!("../stdlib_fixtures/scopes.pr"),
+        include_str!("../stdlib_fixtures/traversal.pr"),
+        include_str!("../stdlib_fixtures/unification.pr"),
+        include_str!("../stdlib_fixtures/collection_laws.pr"),
+        include_str!("../stdlib_fixtures/guest_language.pr"),
+    ] {
+        assert_eq!(out(source), "true\n");
+    }
+}
+
+// The filesystem libraries against a tree held in memory: glob matching,
+// discovery order, and what a temporary scope and an atomic replacement leave
+// behind when the producer fails or the scope is abandoned.
+#[test]
+fn globs_discovery_and_scoped_storage_hold_in_memory() {
+    for source in [
+        include_str!("../stdlib_fixtures/glob.pr"),
+        include_str!("../stdlib_fixtures/filesystem.pr"),
+    ] {
+        assert_eq!(out(source), "true\n");
+    }
+}
+
+// The TOML reader over every value form and table header the format has, and
+// each refusal with the position a reader would point at.
+#[test]
+fn toml_documents_read_or_refuse_with_a_position() {
+    assert_eq!(out(include_str!("../stdlib_fixtures/toml.pr")), "true\n");
+}
+
+// The manifest editor over each way a `config()` can hold its dependencies:
+// the bytes it changes when the list is written in place, and its reason when
+// the list is computed.
+#[test]
+fn a_manifest_gains_a_dependency_or_is_left_alone() {
+    assert_eq!(
+        out(include_str!("../stdlib_fixtures/project_edit.pr")),
+        "true\n"
+    );
+}
+
+#[test]
 fn control_recursion_laws_effects_and_order_hold() {
     assert_eq!(
         out(RECURSION_LAWS),

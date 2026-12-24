@@ -1,0 +1,26 @@
+-- | Demand-driven, keyed queries over Incr. Create one table per provider
+-- inside run_incr. All dependencies must be read through Incr.get.
+import Incr (Incr, IncrRaw, memo, get)
+import Data.Map (map_empty, map_lookup, map_insert)
+import Wire (Serialize)
+
+-- | A table of memo nodes. Keys identify computations within one provider.
+opaque type Queries(k, v) = Queries((k) -> v ! {IncrRaw, Fail}, Map(k, Incr(v)))
+
+-- | No memo node is allocated until its key is demanded.
+pub fn queries(provider : (k) -> v ! {IncrRaw, Fail}) : Queries(k, v) =
+  Queries(provider, map_empty)
+
+-- | Demand a result and retain the returned table for subsequent requests.
+-- The incremental engine rechecks dependencies after input changes.
+pub fn query(
+  table : Queries(k, v),
+  key : k
+) : (Queries(k, v), v) ! {IncrRaw, Fail} given Ord(k), Serialize(v) =
+  match table of
+    Queries(provider, nodes) =>
+      match map_lookup(key, nodes) of
+        Some(node) => (table, get(node))
+        None =>
+          let node = memo(\() -> provider(key))
+          (Queries(provider, map_insert(key, node, nodes)), get(node))

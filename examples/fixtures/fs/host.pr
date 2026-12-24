@@ -1,0 +1,202 @@
+-- The `Fs` capability against the host and against a tree in memory. One
+-- script runs under both handlers inside a directory of its own and reports
+-- every answer with paths spelled from that directory, so the two reports can
+-- be compared line for line and the host's is the same on every machine.
+
+import Filesystem (..)
+import Temp (..)
+import Glob (glob)
+import Path (Path, path_str, relative, join, components)
+import Proc (..)
+import Shell as Sh
+
+fn under(top : Path, p : Path) : String =
+  path_str(relative(strip(components(top), components(p))))
+
+fn strip(xs : List(String), ys : List(String)) : List(String) =
+  match (xs, ys) of
+    (_ :: xs2, _ :: ys2) => strip(xs2, ys2)
+    _ => ys
+
+fn why(top : Path, e : FsError) : String =
+  match e of
+    Missing(p) => "missing {under(top, p)}"
+    NotDirectory(p) => "not-directory {under(top, p)}"
+    IsDirectory(p) => "is-directory {under(top, p)}"
+    NotUtf8(p) => "not-utf8 {under(top, p)}"
+    Refused(p, _) => "refused {under(top, p)}"
+
+fn said(
+  top : Path,
+  label : String,
+  r : Result(a, FsError)
+) : String given Show(a) =
+  match r of
+    Ok(x) => "{label} ok {show(x)}"
+    Err(e) => "{label} err {why(top, e)}"
+
+fn names(r : Result(List(Entry), FsError)) : Result(List(String), FsError) =
+  match r of
+    Ok(es) => Ok(map(\(e) -> "{show(e.kind)} {e.name}", es))
+    Err(e) => Err(e)
+
+fn strs(r : Result(List(Path), FsError)) : Result(List(String), FsError) =
+  match r of
+    Ok(ps) => Ok(map(path_str, ps))
+    Err(e) => Err(e)
+
+fn sources(top : Path) : Result(List(String), FsError) ! {Fs} =
+  match (glob("**/*.pr"), glob("**/deep")) of
+    (Ok(wanted), Ok(skipped)) => strs(discover(top, [wanted], [skipped]))
+    _ => Ok(Nil)
+
+fn staged_then_gone(top : Path) : String ! {Fs} =
+  match fresh_dir(top, ".stage") of
+    Ok(d) =>
+      let made = is_dir_at(d)
+      let _removed = remove_all(d)
+      "fresh made {show(made)} left {show(exists_at(d))}"
+    Err(e) => "fresh err {why(top, e)}"
+
+fn script(top : Path) : List(String) ! {Fs} =
+  let at = \(names) -> join(top, relative(names))
+  let src = at(["src"])
+  [
+      said(top, "make", make_dir(at(["src", "deep", "er"]))),
+      said(top, "make-again", make_dir(src)),
+      said(top, "write", write_text(at(["src", "b.pr"]), "bee")),
+      said(top, "write", write_text(at(["src", "a.pr"]), "ay")),
+      said(top, "write-dash", write_text(at(["src", "-rf"]), "")),
+      said(top, "write-spaced", write_text(at(["src", "two words"]), "")),
+      said(top, "write-newline", write_text(at(["src", "new\nline"]), "")),
+      said(top, "write-star", write_text(at(["src", "*"]), "")),
+      said(top, "write-hidden", write_text(at(["src", ".hidden"]), "")),
+      said(top, "write-accent", write_text(at(["src", "naïve.pr"]), "")),
+      said(
+          top,
+          "write-deep",
+          write_text(at(["src", "deep", "er", "x.pr"]), "x"),
+        ),
+      said(top, "write-no-parent", write_text(at(["nope", "f"]), "x")),
+      said(top, "write-under-file", write_text(at(["src", "a.pr", "f"]), "x")),
+      said(top, "write-over-dir", write_text(src, "x")),
+      said(top, "list", names(list_dir(src))),
+      said(top, "list-missing", names(list_dir(at(["nope"])))),
+      said(top, "list-file", names(list_dir(at(["src", "a.pr"])))),
+      "inspect-file {show(inspect(at(["src", "b.pr"])))}",
+      "inspect-dir {show(inspect(src))}",
+      "inspect-none {show(inspect(at(["nope"])))}",
+      said(top, "read", read_text(at(["src", "a.pr"]))),
+      said(top, "read-missing", read_text(at(["src", "zz"]))),
+      said(top, "read-dir", read_text(src)),
+      said(top, "walk", strs(walk(top))),
+      said(top, "discover", sources(top)),
+      said(top, "move", move_over(at(["src", "a.pr"]), at(["src", "b.pr"]))),
+      said(top, "read-moved", read_text(at(["src", "b.pr"]))),
+      said(top, "move-missing", move_over(at(["src", "a.pr"]), at([
+          "src",
+          "b.pr",
+        ]))),
+      said(top, "move-onto-dir", move_over(at(["src", "b.pr"]), at([
+          "src",
+          "deep",
+        ]))),
+      said(top, "move-dir", move_over(at(["src", "deep"]), at(["moved"]))),
+      said(top, "walk", strs(walk(top))),
+      staged_then_gone(top),
+      said(top, "fresh-nested", fresh_dir(top, "a/b")),
+      said(top, "fresh-missing", fresh_dir(at(["nope"]), "x")),
+      said(top, "remove", remove_all(at(["moved"]))),
+      said(top, "remove-again", remove_all(at(["moved"]))),
+      said(top, "replace", write_text_atomic(at(["src", "b.pr"]), "replaced")),
+      said(top, "read-replaced", read_text(at(["src", "b.pr"]))),
+      said(top, "replace-no-parent", write_text_atomic(at(["nope", "f"]), "x")),
+      said(top, "list", names(list_dir(src))),
+    ]
+
+fn in_memory() : List(String) =
+  let work = relative(["work"])
+  match with_fake_fs(Nil, \() -> with_fake_dir(work)) of
+    (lines, _) => lines
+
+fn with_fake_dir(work : Path) : List(String) ! {Fs} =
+  let _made = make_dir(work)
+  match with_temp_dir(work, "prism-fs", script) of
+    Ok(lines) => lines
+    Err(e) => [explain(e)]
+
+fn on_host() : List(String) ! {Fs, Env} =
+  match with_scratch_dir("prism-fs", script) of
+    Ok(lines) => lines
+    Err(e) => [explain(e)]
+
+fn link(target : String, at : Path) : Bool ! {Proc} =
+  Sh.exits_ok(command("ln", ["-s", target, path_str(at)]))
+
+-- What only a real disk has. A link is reported and never followed, so a link
+-- back to its own directory cannot make a walk loop, and removing a tree takes
+-- the link and leaves what it pointed at.
+fn links(top : Path) : List(String) ! {Fs, Proc} =
+  let at = \(names) -> join(top, relative(names))
+  let _made = make_dir(at(["real"]))
+  let _kept = make_dir(at(["kept"]))
+  let _written = write_text(at(["real", "f.pr"]), "f")
+  let _precious = write_text(at(["kept", "precious"]), "p")
+  let linked = link("real", at(["alias"]))
+    && link(".", at(["real", "loop"]))
+    && link("nowhere", at(["dangling"]))
+    && link("../kept", at(["real", "out"]))
+  [
+      "linked {show(linked)}",
+      "inspect-link {show(inspect(at(["alias"])))}",
+      "inspect-dangling {show(inspect(at(["dangling"])))}",
+      said(top, "list", names(list_dir(top))),
+      said(top, "walk", strs(walk(top))),
+      said(top, "remove-real", remove_all(at(["real"]))),
+      said(top, "kept", read_text(at(["kept", "precious"]))),
+    ]
+
+fn failing_link(staged : Path) : Result(Buf, Sh.ShellError) ! {Proc} =
+  Sh.run(command("/bin/sh", [
+      "-c",
+      "printf partial > \"$1\"; echo 'ld: symbol not found' >&2; exit 1",
+      "link",
+      path_str(staged),
+    ]))
+
+-- A link step that writes part of its output and fails: the previous
+-- executable stands, byte for byte, and the child's own error is the answer.
+fn failed_link(top : Path) : List(String) ! {Fs, Proc} =
+  let app = join(top, relative(["app"]))
+  let _built = write_text(app, "previous build")
+  let answer =
+    match replace_file(app, failing_link) of
+      Ok(_) => "replaced"
+      Err(NotReplaced(e)) => "not replaced: {Sh.render(e)}"
+      Err(ReplaceFailed(e)) => "failed: {why(top, e)}"
+  [
+      answer,
+      said(top, "previous", read_text(app)),
+      said(top, "left", names(list_dir(top))),
+    ]
+
+fn host_only(top : Path) : List(String) ! {Fs, Proc} =
+  let _made = make_dir(join(top, relative(["links"])))
+  let _made2 = make_dir(join(top, relative(["build"])))
+  let first = links(join(top, relative(["links"])))
+  append(first, failed_link(join(top, relative(["build"]))))
+
+fn report(xs : List(String)) : Unit ! {IO} =
+  match xs of
+    [] => ()
+    x :: rest =>
+      println(x)
+      report(rest)
+
+fn main() : Unit ! {IO, Env} =
+  let host = run_filesystem(on_host)
+  report(host)
+  println("in memory agrees {show(host == in_memory())}")
+  match run_filesystem(\() -> with_scratch_dir("prism-fs", host_only)) of
+    Ok(lines) => report(lines)
+    Err(e) => println(explain(e))

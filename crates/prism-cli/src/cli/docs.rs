@@ -7,9 +7,10 @@ use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 use std::slice;
 
-use crate::cli::{base_of, file_name, glob_pr, read, resolve_input, CmdResult};
+use crate::cli::{file_name, glob_pr, read, resolve_input, CmdResult};
 use crate::error::Error;
 use crate::lineage::{BuildRequest, DocsLineage, DocsLineageInput};
+use crate::project::base_of;
 use crate::stdlib::STDLIB;
 use crate::{ModuleSource, Root};
 
@@ -270,13 +271,16 @@ fn expect_result(doctests_ok: bool, accept: bool, expect: &crate::ExpectReport) 
     }
 }
 
-// Resolve a docs PATH into modules + roots. A `prism.toml` (or a directory under
+// Resolve a docs PATH into modules + roots. A manifest (or a directory under
 // one) is a project: its `src/` modules, resolved against the project roots. A
 // plain directory documents every `.pr` file beneath it. A single `.pr` file is
 // one module. The dotted module name is the source path relative to the source
 // root.
 pub(crate) fn resolve_docs_input(path: &Path) -> Result<DocsInput, (Error, String, String)> {
-    let manifest = if path.file_name().is_some_and(|n| n == "prism.toml") {
+    let manifest = if path
+        .file_name()
+        .is_some_and(crate::project::is_manifest_name)
+    {
         Some(path.to_path_buf())
     } else if path.is_dir() {
         crate::project::find_manifest(&path.canonicalize().unwrap_or_else(|_| path.to_path_buf()))

@@ -1,10 +1,11 @@
 //! The `prism add` and `prism why` command bodies.
 //!
 //! Both operate on the project at (or above) the current directory and the
-//! content-addressed store at the configured root. `add` edits `prism.toml` and
-//! `prism.lock` in place; `why` reads the lock and reports which dependency edge
-//! pulled a hash into the build's Merkle closure. Neither is on the compile path,
-//! so a failure here never corrupts a build.
+//! content-addressed store at the configured root. `add` edits the manifest and
+//! `prism.lock` in place (a `prism.pr` whose `config()` computes its
+//! dependencies is left to its author); `why` reads the lock and reports which
+//! dependency edge pulled a hash into the build's Merkle closure. Neither is on
+//! the compile path, so a failure here never corrupts a build.
 
 use std::fmt::Write as _;
 use std::fs;
@@ -14,13 +15,14 @@ use std::path::{Path, PathBuf};
 use crate::core::{Digest, HASH_PREFIX_HEX, HASH_SCHEME};
 use crate::driver::Config;
 use crate::error::Error;
-use crate::project::{self, DepSource, License, LOCKFILE, MANIFEST};
+use crate::project::{self, DepSource, Format, License, LOCKFILE, MANIFEST, TYPED_MANIFEST};
 use crate::store::disk::{atomic_write, resolve_store_path, Store};
 
 use super::lock::{Lock, LockEntry};
 use super::resolve::{resolve_closure, trace};
 use super::signed_index_pointer;
 use super::transport::DiskTransport;
+use super::typed::{self, literal, Unedited};
 use super::writer::{render_source, set_dependency};
 
 /// `prism pkg init`: create a minimal package directory from scratch.
@@ -67,19 +69,22 @@ pub fn init(
 
     fs::create_dir_all(dir.join("src"))?;
     fs::write(
-        dir.join(MANIFEST),
+        dir.join(TYPED_MANIFEST),
         format!(
-            r#"[package]
-name = {name:?}
-version = {version:?}
-authors = [{author:?}]
-maintainers = [{maintainer:?}]
-license = {:?}
+            r"import Project (..)
 
-[bin]
-entry = "src/main.pr"
-"#,
-            license.as_str()
+fn config() : Project =
+  {{ project({}, {})
+  | authors = [{}]
+  , maintainers = [{}]
+  , license = {}
+  }}
+",
+            literal(name),
+            literal(version),
+            literal(author),
+            literal(maintainer),
+            literal(license.as_str())
         ),
     )?;
     fs::write(
@@ -101,8 +106,8 @@ fn required_init_metadata<'a>(field: &str, value: &'a str) -> Result<&'a str, Er
     }
 }
 
-/// `prism add <git-url-or-hash>`: record a dependency in `prism.toml`, and pin its
-/// resolved root hash in `prism.lock` when it can be resolved locally.
+/// `prism add <git-url-or-hash>`: record a dependency in the project manifest,
+/// and pin its resolved root hash in `prism.lock` when it can be resolved locally.
 ///
 /// The argument is a bare content-hash pin (`<scheme>:<hex>` or a bare hex digest)
 /// or a git reference `<url>@<tag>`. A hash pin resolves to itself and is always
@@ -111,19 +116,30 @@ fn required_init_metadata<'a>(field: &str, value: &'a str) -> Result<&'a str, Er
 ///
 /// # Errors
 /// Fails when no project is found, the argument is neither a pin nor a git
-/// reference, or a filesystem error occurs.
+/// reference, a `prism.pr` does not write its dependencies in place, or a
+/// filesystem error occurs.
 pub fn add(arg: &str, cfg: &Config) -> Result<String, Error> {
     let root = project_root(Path::new("."))?;
     let (name, source) = parse_add_arg(arg)?;
 
-    let manifest_path = root.join(MANIFEST);
-    let text = fs::read_to_string(&manifest_path)?;
-    let edited = set_dependency(&text, &name, &render_source(&source));
-
+    let manifest_path = project::manifest_in(&root);
+    let format = Format::of(&manifest_path);
     let store = Store::open_or_create(resolve_store_path(cfg.flags().store_path.as_deref()))?;
-    let mut report = format!("added dependency `{name}` to {MANIFEST}");
+    // A bundle that names its package is added under that name, which is the
+    // name the resolver will hold the pin to.
+    let name = match &source {
+        DepSource::Hash(pin) => super::vendor::bundle_name(&root, &store, pin).unwrap_or(name),
+        _ => name,
+    };
+    // The pin is settled first. Editing a typed manifest runs a program, which
+    // a reference that does not resolve should not have to wait for.
+    let pin = lockable_pin(&name, &source, cfg)?;
+    let text = fs::read_to_string(&manifest_path)?;
+    let edited = with_dependency(format, &text, &name, &source)?;
 
-    if let Some(pin) = lockable_pin(&name, &source, cfg)? {
+    let mut report = format!("added dependency `{name}` to {}", format.file());
+
+    if let Some(pin) = pin {
         let mut lock = load_lock(&root)?;
         lock.set(LockEntry {
             name: name.clone(),
@@ -147,6 +163,19 @@ pub fn add(arg: &str, cfg: &Config) -> Result<String, Error> {
         report.push_str("\n  (editable path dependencies are not pinned in prism.lock)");
     }
     Ok(report)
+}
+
+// The manifest `text` with `name` set to `source`, in the syntax `format` reads.
+pub(super) fn with_dependency(
+    format: Format,
+    text: &str,
+    name: &str,
+    source: &DepSource,
+) -> Result<String, Unedited> {
+    match format {
+        Format::Toml => Ok(set_dependency(text, name, &render_source(source))),
+        Format::Typed => typed::set_dependency(text, name, source),
+    }
 }
 
 /// `prism why <name-or-hash>`: trace which dependency edge pulled a hash into the
@@ -196,13 +225,14 @@ pub fn why(target: &str, cfg: &Config) -> Result<String, Error> {
 
 // The nearest enclosing project root, or an error if the caller is not inside a
 // project.
-fn project_root(start: &Path) -> Result<PathBuf, Error> {
+pub(super) fn project_root(start: &Path) -> Result<PathBuf, Error> {
     let start = start.canonicalize().unwrap_or_else(|_| start.to_path_buf());
     project::find_manifest(&start)
         .and_then(|m| m.parent().map(Path::to_path_buf))
         .ok_or_else(|| {
             Error::ResolvePackage(format!(
-                "no {MANIFEST} found: `prism add`/`prism why` operate inside a project"
+                "no {TYPED_MANIFEST} or {MANIFEST} found: `prism add`/`prism why` operate inside a \
+                 project"
             ))
         })
 }

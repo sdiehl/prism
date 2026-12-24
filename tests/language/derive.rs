@@ -81,9 +81,27 @@ fn stable_derives_when_every_component_is_stable() {
 type Rec = R { a: Int, b: String, c: Bool } deriving (Stable)
 type Wrap(x) = W(x) deriving (Stable)
 type Nested = N(Rec, Wrap(Int)) deriving (Stable)
+type Shelf = S { items: List(Rec), spare: Option(Wrap(String)) } deriving (Stable)
 fn main() = println("ok")
 "#;
     assert_eq!(run(src), "ok\n");
+}
+
+// A list or an option is as stable as what it holds, so an unstable element
+// still refuses the derive through either.
+#[test]
+fn stable_rejects_a_container_of_a_non_stable_type() {
+    for field in ["List((Unit) -> Unit)", "Option((Unit) -> Unit)"] {
+        let src = format!(
+            r#"import Wire (..)
+type Hooks = H {{ run: {field} }} deriving (Stable)
+fn main() = println("x")
+"#
+        );
+        let err = check_err(&src);
+        assert!(err.contains("cannot derive Stable for Hooks"), "{err}");
+        assert!(err.contains("not Stable"), "{err}");
+    }
 }
 
 #[test]

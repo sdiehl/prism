@@ -1,0 +1,31 @@
+import Json
+import Project (..)
+import Project.Toml (project_of_toml)
+
+fn base() : Project =
+  {{ project("a", "1")
+  | authors = ["A <a@example.com>"]
+  , maintainers = ["a@example.com"]
+  , license = "MIT"
+  }}
+
+fn decoded(text : String) : String =
+  match project_of_toml(text) of
+    Ok(p) => "ok {{Json.to_json_string(p)}}"
+    Err(why) => "no {{why}}"
+
+fn judged(p : Project) : String =
+  let verdict =
+    match project_problems(p) of
+      [] => "ok"
+      why :: _ => why
+  lines_of([Json.to_json_string(p), verdict])
+
+fn main() =
+  let _read =
+    println(lines_of(map(decoded, [
+      {texts}
+    ])))
+  println(lines_of(map(judged, [
+      {projects}
+    ])))

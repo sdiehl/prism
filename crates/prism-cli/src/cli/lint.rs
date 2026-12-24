@@ -6,7 +6,7 @@
 //! tab-separated line protocol. This module walks the targets, hosts the
 //! session, and renders the report.
 
-use crate::project::find_manifest;
+use crate::project::{find_manifest, Format, Schema};
 use crate::DumpPhase;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -88,6 +88,21 @@ struct Lints {
     prism: BTreeMap<String, Level>,
 }
 
+impl Lints {
+    fn of(schema: &Schema) -> Self {
+        let level = |level| match level {
+            crate::project::Level::Allow => Level::Allow,
+            crate::project::Level::Warn => Level::Warn,
+            crate::project::Level::Deny => Level::Deny,
+        };
+        Self {
+            prism: (schema.lints.iter())
+                .map(|lint| (lint.rule.clone(), level(lint.level)))
+                .collect(),
+        }
+    }
+}
+
 #[derive(Default)]
 struct Policy {
     packages: BTreeMap<PathBuf, Lints>,
@@ -103,8 +118,17 @@ impl Policy {
         if !self.packages.contains_key(&manifest) {
             let fail = |reason| format!("{}: {reason}", manifest.display());
             let src = fs::read_to_string(&manifest).map_err(|e| fail(e.to_string()))?;
-            let config: Manifest = toml::from_str(&src).map_err(|e| fail(e.to_string()))?;
-            self.packages.insert(manifest.clone(), config.lints);
+            // A `prism.toml` is read for its lint table alone, so a manifest still
+            // being written lints. A `prism.pr` has only the project it evaluates to.
+            let lints = match Format::of(&manifest) {
+                Format::Toml => {
+                    toml::from_str::<Manifest>(&src)
+                        .map_err(|e| fail(e.to_string()))?
+                        .lints
+                }
+                Format::Typed => Lints::of(&Schema::from_typed(&src).map_err(fail)?),
+            };
+            self.packages.insert(manifest.clone(), lints);
         }
         self.files.insert(file.display().to_string(), manifest);
         Ok(())

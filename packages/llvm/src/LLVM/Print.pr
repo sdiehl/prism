@@ -12,19 +12,21 @@ pub let llvm_major = 22
 
 fn nibble(n : Int) : Int = byte_at("0123456789ABCDEF", n)
 
-fn quoted(s : String) : String =
-  var out := buf_push(buf_empty(), 34)
-  var i := 0
-  while i < byte_len(s) do
+fn quote_bytes(s : String, i : Int, out : Buf) : Buf =
+  if i == byte_len(s) then
+    buf_push(out, 34)
+  else
     let c = byte_at(s, i)
-    if c >= 32 && c <= 126 && not(c == 34 || c == 92) then
-      out := buf_push(out, c)
-    else
-      out := buf_push(out, 92)
-      out := buf_push(out, nibble(c / 16))
-      out := buf_push(out, nibble(mod(c, 16)))
-    i += 1
-  string_of_buf(buf_push(out, 34))
+    let next =
+      if c >= 32 && c <= 126 && not(c == 34 || c == 92) then
+        buf_push(out, c)
+      else
+        let escape = buf_push(out, 92)
+        buf_push(buf_push(escape, nibble(c / 16)), nibble(mod(c, 16)))
+    quote_bytes(s, i + 1, next)
+
+fn quoted(s : String) : String =
+  string_of_buf(quote_bytes(s, 0, buf_push(buf_empty(), 34)))
 
 fn plain(c : Int) : Bool =
   c >= 65 && c <= 90
@@ -34,23 +36,32 @@ fn plain(c : Int) : Bool =
     || c == 36
     || c == 45
 
-fn ident(s : String) : String =
-  var i := 0
-  while i < byte_len(s) do
+-- Keep the common path a direct scan, including in a self-hosted compiler.
+fn plain_name(s : String, i : Int) : Bool =
+  if i == byte_len(s) then
+    true
+  else
     let c = byte_at(s, i)
-    if not(plain(c) || i > 0 && c >= 48 && c <= 57) then
-      return quoted(s)
-    i += 1
-  s
+    if plain(c) || i > 0 && c >= 48 && c <= 57 then
+      plain_name(s, i + 1)
+    else
+      false
+
+fn ident(s : String) : String =
+  if plain_name(s, 0) then
+    s
+  else
+    quoted(s)
+
+fn hex_digits(x : U64, shift : Int, out : Buf) : Buf =
+  if shift < 0 then
+    out
+  else
+    let digit = u64_and(u64_shr(x, to_u64(shift)), 15u64)
+    hex_digits(x, shift - 4, buf_push(out, nibble(int_of_u64(digit))))
 
 fn hex64(x : U64) : String =
-  var out := buf_empty()
-  var shift := 60
-  while shift >= 0 do
-    let digit = u64_and(u64_shr(x, to_u64(shift)), 15u64)
-    out := buf_push(out, nibble(int_of_u64(digit)))
-    shift -= 4
-  "0x{string_of_buf(out)}"
+  string_of_buf(hex_digits(x, 60, buf_of_string("0x")))
 
 fn comma(xs : List(String)) : String =
   match xs of

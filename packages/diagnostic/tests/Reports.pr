@@ -1,0 +1,52 @@
+import Diagnostic (..)
+import Data.SourceMap (span_of, source_file)
+import Test (expect, expect_text)
+import Json (decode, encode, json_field, JObj, JArr)
+import Data.String (starts_with)
+
+test fn mismatch() =
+  let actual = source_file("Use.pr", "let x\n\tλ")
+  let expected = source_file("Def.pr", "Int")
+  match (span_of(actual, 7, 9), span_of(expected, 0, 3)) of
+    (Some(a), Some(b)) =>
+      let d = report_error("E1", "mismatch")
+        |> primary(a, "found")
+        |> secondary(b, "required")
+        |> note("detail")
+        |> help("convert")
+        |> suggest(a, "1")
+      expect_text(
+          "error[E1]: mismatch\n  --> Use.pr:2:2\n2 |     λ\n  |     ^ found\n  --> Def.pr:1:1\n1 | Int\n  | --- required\nnote: detail\nhelp: convert\nsuggestion at Use.pr:2:2: 1",
+          plain_report(d),
+        )
+      expect(
+          starts_with(str_of_char(chr(27)), color_report(d)),
+          "missing color",
+        )
+      match decode(json_report(d)) of
+        Ok(JObj(fields)) =>
+          expect_text(
+              "\"prism-diagnostic-v1\"",
+              encode(json_field(fields, "schema")),
+            )
+          expect_text("\"E1\"", encode(json_field(fields, "code")))
+          match json_field(fields, "details") of
+            JArr([JObj(first), JObj(second), _, _, JObj(edit)]) =>
+              expect_text("\"Use.pr\"", encode(json_field(first, "file")))
+              expect_text("\"Def.pr\"", encode(json_field(second, "file")))
+              expect_text("7", encode(json_field(first, "start")))
+              expect_text("9", encode(json_field(first, "end")))
+              expect_text("\"1\"", encode(json_field(edit, "replacement")))
+            _ => expect(false, "missing labels or edit")
+        _ => expect(false, "invalid JSON")
+    _ => expect(false, "valid spans")
+
+test fn end_of_file() =
+  match span_of(source_file("End", "x\n"), 2, 2) of
+    Some(span) =>
+      let d = report_warning("W", "empty") |> primary(span, "here")
+      expect_text(
+          "warning[W]: empty\n  --> End:2:1\n2 | \n  | ^ here",
+          plain_report(d),
+        )
+    None => expect(false, "EOF is valid")

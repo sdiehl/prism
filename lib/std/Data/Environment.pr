@@ -1,0 +1,35 @@
+-- | Bind names and arbitrary payloads together. Retain the outer value to
+-- leave a scope. The namespace parameter keeps different binder sorts apart.
+import Data.Name (Binder)
+import Data.Map (map_empty, map_lookup, map_insert)
+import Data.List (foldl)
+
+-- | A persistent snapshot of the currently visible bindings.
+opaque type Environment(space, a) = Env(Map(String, (Binder(space), a)))
+
+-- | A snapshot without bindings.
+pub let env_empty : Environment(space, a) = Env(map_empty)
+
+-- | Shadow only the spelling of the supplied binder.
+pub fn env_bind(
+  env : Environment(space, a),
+  b : Binder(space),
+  value : a
+) : Environment(space, a) =
+  match env of
+    Env(m) => Env(map_insert(b.hint, (b, value), m))
+
+-- | Enter a group of preallocated binders from left to right. Last wins.
+pub fn env_extend(
+  env : Environment(space, a),
+  bindings : List((Binder(space), a))
+) : Environment(space, a) =
+  foldl(\(acc, pair) -> env_bind(acc, fst(pair), snd(pair)), env, bindings)
+
+-- | Look up the binder and payload in the same snapshot.
+pub fn env_lookup(
+  borrow env : Environment(space, a),
+  spelling : String
+) : Option((Binder(space), a)) =
+  match env of
+    Env(m) => map_lookup(spelling, m)

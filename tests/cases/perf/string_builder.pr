@@ -1,0 +1,8 @@
+import Data.String.Builder (build_string, write)
+
+fn emit(n) =
+  if n > 0 then
+    write("0123456789abcdef")
+    emit(n - 1)
+
+fn main() = println(byte_len(build_string(\() -> emit(__N__))))

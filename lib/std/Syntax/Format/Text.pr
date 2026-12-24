@@ -1,0 +1,200 @@
+-- | Widths, indentation and literal spellings shared by the formatter.
+
+import Data.String (..)
+import Data.List (foldl, map)
+
+-- | The column a line may not run past.
+pub let line_width : Int = 80
+
+-- | Columns per indentation level.
+pub let indent_unit : Int = 2
+
+-- | The line feed byte.
+pub let byte_lf : Int = 10
+
+let byte_tab : Int = 9
+
+let byte_cr : Int = 13
+
+let byte_space : Int = 32
+
+-- The width of the `, ` between two items on one line.
+let separator_width : Int = 2
+
+-- | Whether `b` is a space, a tab or a line ending.
+pub fn is_blank_byte(b : Int) : Bool =
+  b == byte_space || b == byte_lf || b == byte_tab || b == byte_cr
+
+-- | Display width of `s`, counted in Unicode scalar values.
+pub fn text_width(s : String) : Int = str_len(s)
+
+-- | The whitespace that opens a line at indentation level `n`.
+pub fn ind(n : Int) : String = str_repeat("  ", n)
+
+-- | The column indentation level `n` starts at.
+pub fn indent_col(n : Int) : Int = n * indent_unit
+
+fn all_within(ls : List(String)) : Bool =
+  match ls of
+    [] => true
+    l :: rest => text_width(l) <= line_width && all_within(rest)
+
+-- | Whether `s` stays inside the line when its first line starts at `col`.
+-- Later lines carry their own indentation, so they are measured from zero.
+pub fn fits_at(col : Int, s : String) : Bool =
+  match split(byte_lf, s) of
+    [] => col <= line_width
+    first :: rest => col + text_width(first) <= line_width && all_within(rest)
+
+-- | Whether `s` holds a line break.
+pub fn multiline(s : String) : Bool = contains("\n", s)
+
+-- | A parenthesized tuple; a single element keeps the comma that makes it one.
+pub fn tuple_parens(parts : List(String)) : String =
+  let body = str_join(", ", parts)
+  match parts of
+    [_] => "({body},)"
+    _ => "({body})"
+
+-- | `s` in parentheses when `cond` holds.
+pub fn paren_if(cond : Bool, s : String) : String =
+  if cond then
+    "({s})"
+  else
+    s
+
+fn push_text(buf, s : String, i : Int) =
+  if i >= byte_len(s) then
+    buf
+  else
+    push_text(buf_push(buf, byte_at(s, i)), s, i + 1)
+
+-- The escape for a control byte, or the empty string when `b` is not one.
+fn control_escape(b : Int) : String =
+  if b == byte_lf then
+    "\\n"
+  elif b == byte_tab then
+    "\\t"
+  elif b == byte_cr then
+    "\\r"
+  else
+    ""
+
+-- The escape `b` needs inside a literal, or the empty string when it stands
+-- for itself. Braces are escaped only where a bare one would open a hole.
+-- lint: allow(L0108)
+fn byte_escape(b : Int, braces : Bool) : String =
+  if b == 92 then
+    "\\\\"
+  elif b == 34 then
+    "\\\""
+  elif braces && b == 123 then
+    "\\\{"
+  elif braces && b == 125 then
+    "\\\}"
+  else
+    control_escape(b)
+
+fn escape_go(s : String, i : Int, braces : Bool, buf) =
+  if i >= byte_len(s) then
+    buf
+  else
+    let b = byte_at(s, i)
+    let esc = byte_escape(b, braces)
+    if esc == "" then
+      escape_go(s, i + 1, braces, buf_push(buf, b))
+    else
+      escape_go(s, i + 1, braces, push_text(buf, esc, 0))
+
+-- | The body of a string literal that denotes `s`: backslash, quote, the
+-- control escapes and both braces (a bare brace would open a hole).
+pub fn escape_str(s : String) : String =
+  string_of_buf(escape_go(s, 0, true, buf_empty()))
+
+-- | The body of a quoted message, where braces are ordinary characters.
+pub fn escape_plain(s : String) : String =
+  string_of_buf(escape_go(s, 0, false, buf_empty()))
+
+-- | The character literal that denotes the one-character string `c`.
+pub fn fmt_char(c : String) : String =
+  let inner =
+    if c == "\\" then
+      "\\\\"
+    elif c == "'" then
+      "\\'"
+    elif c == "\n" then
+      "\\n"
+    elif c == "\t" then
+      "\\t"
+    elif c == "\r" then
+      "\\r"
+    else
+      c
+  "'{inner}'"
+
+-- | Indent every non-empty line of `s` by one level.
+pub fn indent_block(s : String) : String =
+  str_join(
+      "\n",
+      map(\(l) -> if l == "" then l else concat("  ", l), split(byte_lf, s)),
+    )
+
+-- | The total width of `parts` joined by a two-column separator.
+pub fn joined_width(parts : List(String)) : Int =
+  foldl(\(n, p) -> n + text_width(p) + separator_width, 0, parts)
+
+-- The digits of a mantissa with its decimal point removed, and how many of
+-- them stand ahead of the point.
+fn mantissa_digits(m : String) : (String, Int) =
+  let dot = index_of(".", m)
+  if dot < 0 then
+    (m, byte_len(m))
+  else
+    (concat(str_slice(m, 0, dot), str_slice(m, dot + 1, byte_len(m))), dot)
+
+fn drop_lead_zeros(s : String) : String =
+  if byte_len(s) > 1 && starts_with("0", s) then
+    drop_lead_zeros(str_slice(s, 1, byte_len(s)))
+  else
+    s
+
+fn drop_trail_zeros(s : String) : String =
+  if byte_len(s) > 1 && ends_with("0", s) then
+    drop_trail_zeros(str_slice(s, 0, byte_len(s) - 1))
+  else
+    s
+
+-- Digits with the decimal point `point` places in, written without an exponent.
+fn positional(digits : String, point : Int) : String =
+  let n = byte_len(digits)
+  if point <= 0 then
+    "0.{str_repeat("0", 0 - point)}{digits}"
+  elif point >= n then
+    "{drop_lead_zeros(concat(digits, str_repeat("0", point - n)))}.0"
+  else
+    let whole = drop_lead_zeros(str_slice(digits, 0, point))
+    "{whole}.{drop_trail_zeros(str_slice(digits, point, n))}"
+
+fn unsigned_float(f : String) : String =
+  let lower = index_of("e", f)
+  let mark =
+    if lower >= 0 then
+      lower
+    else
+      index_of("E", f)
+  if mark < 0 then
+    f
+  else
+    match parse_int(str_slice(f, mark + 1, byte_len(f))) of
+      Some(exp) =>
+        match mantissa_digits(str_slice(f, 0, mark)) of
+          (digits, point) => positional(digits, point + exp)
+      None => f
+
+-- | A float literal in positional notation: a shortest round-trip spelling
+-- that carries an exponent is written out digit for digit.
+pub fn fmt_float(f : String) : String =
+  if starts_with("-", f) then
+    concat("-", unsigned_float(str_slice(f, 1, byte_len(f))))
+  else
+    unsigned_float(f)

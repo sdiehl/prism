@@ -1,0 +1,241 @@
+-- | What every printer reads: the source text and the comments and blank
+-- lines the lexer set aside, indexed so a range query costs a binary search.
+
+import Data.String (..)
+import Syntax.Format.Text (byte_lf, ind, escape_str)
+import Syntax.Token (..)
+import Syntax.Source (..)
+
+-- | The source being formatted and its trivia in source order.
+-- lint: allow(L0203)
+pub type Cx = Cx { src: String, trivia: Array(Trivia), count: Int }
+
+-- | How an expression may spread: `Layout` may open an indented block, `Flat`
+-- must stay inside delimiters.
+pub type Mode = Layout | Flat deriving (Eq, Show)
+
+-- | Whether `m` is the block layout.
+pub fn is_layout(m : Mode) : Bool =
+  match m of
+    Layout => true
+    Flat => false
+
+-- | A context over `src` and the trivia its lexer produced.
+pub fn make_cx(src : String, trivia : List(Trivia)) : Cx =
+  let arr = array_of_list(trivia)
+  Cx { src = src, trivia = arr, count = array_len(arr) }
+
+-- A binary search halves its range.
+let halves : Int = 2
+
+-- The bytes that mark a numeric spelling worth keeping: a digit separator
+-- and either case of the exponent letter.
+let byte_underscore : Int = 95
+
+let byte_lower_e : Int = 101
+
+let byte_upper_e : Int = 69
+
+fn lower(cx : Cx, pos : Int, lo : Int, hi : Int) : Int =
+  if lo >= hi then
+    lo
+  else
+    let mid = (lo + hi) / halves
+    if trivia_span(array_get(cx.trivia, mid)).lo < pos then
+      lower(cx, pos, mid + 1, hi)
+    else
+      lower(cx, pos, lo, mid)
+
+-- | The index of the first trivium that starts at or after `pos`.
+pub fn first_at(cx : Cx, pos : Int) : Int = lower(cx, pos, 0, cx.count)
+
+-- | The source text of `[lo, hi)`, or the empty string when the context has
+-- no source that far.
+pub fn verbatim(cx : Cx, lo : Int, hi : Int) : String =
+  if lo < 0 || hi < lo || hi > byte_len(cx.src) then
+    ""
+  else
+    str_slice(cx.src, lo, hi)
+
+fn comment_in(cx : Cx, i : Int, hi : Int) : Bool =
+  if i >= cx.count then
+    false
+  else
+    match array_get(cx.trivia, i) of
+      TComment(s) => s.hi <= hi
+      TBlockComment(s) => s.hi <= hi && comment_in(cx, i + 1, hi)
+      TBlank(s) => s.hi <= hi && comment_in(cx, i + 1, hi)
+
+-- | Whether a line comment lies inside `[lo, hi)`.
+pub fn has_comments(cx : Cx, lo : Int, hi : Int) : Bool =
+  lo < hi && comment_in(cx, first_at(cx, lo), hi)
+
+-- Where a run of leading comments stops and what each line opens with.
+type Lead = Lead { hi: Int, pad: String }
+
+fn lead_go(cx : Cx, i : Int, to : Lead, gap : Bool, acc : String) : String =
+  if i >= cx.count then
+    acc
+  else
+    match array_get(cx.trivia, i) of
+      TComment(s) =>
+        if s.hi > to.hi then
+          acc
+        else
+          let sep =
+            if gap && acc /= "" then
+              "\n"
+            else
+              ""
+          let line = "{acc}{sep}{to.pad}{verbatim(cx, s.lo, s.hi)}\n"
+          lead_go(cx, i + 1, to, false, line)
+      TBlockComment(s) =>
+        if s.hi > to.hi then
+          acc
+        else
+          lead_go(cx, i + 1, to, gap, acc)
+      TBlank(s) =>
+        if s.hi > to.hi then
+          acc
+        else
+          lead_go(cx, i + 1, to, true, acc)
+
+-- | The comment lines inside `[lo, hi)`, each indented to level `indent` and
+-- ended by a newline. A blank line between two comments survives as one.
+pub fn lead_comments(cx : Cx, lo : Int, hi : Int, indent : Int) : String =
+  if lo >= hi then
+    ""
+  else
+    lead_go(
+        cx,
+        first_at(cx, lo),
+        Lead { hi = hi, pad = ind(indent) },
+        false,
+        "",
+      )
+
+fn line_end_from(s : String, i : Int) : Int =
+  if i >= byte_len(s) || byte_at(s, i) == byte_lf then
+    i
+  else
+    line_end_from(s, i + 1)
+
+fn trail_go(cx : Cx, i : Int, hi : Int) : Option((String, Int)) =
+  if i >= cx.count then
+    None
+  else
+    match array_get(cx.trivia, i) of
+      TComment(s) =>
+        if s.hi > hi then
+          None
+        else
+          Some((verbatim(cx, s.lo, s.hi), s.hi))
+      TBlockComment(s) =>
+        if s.hi > hi then
+          None
+        else
+          trail_go(cx, i + 1, hi)
+      TBlank(s) =>
+        if s.hi > hi then
+          None
+        else
+          trail_go(cx, i + 1, hi)
+
+-- | The comment that shares the line `after` sits on, with its end offset.
+pub fn trailing_comment(cx : Cx, after : Int) : Option((String, Int)) =
+  trail_go(cx, first_at(cx, after), line_end_from(cx.src, after))
+
+fn leading_go(
+  cx : Cx,
+  i : Int,
+  hi : Int,
+  started : Bool,
+  acc : String
+) : String =
+  if i >= cx.count then
+    acc
+  else
+    match array_get(cx.trivia, i) of
+      TComment(s) =>
+        if s.hi > hi then
+          acc
+        else
+          leading_go(cx, i + 1, hi, true, "{acc}{verbatim(cx, s.lo, s.hi)}\n")
+      TBlockComment(s) =>
+        if s.hi > hi then
+          acc
+        else
+          leading_go(cx, i + 1, hi, started, acc)
+      TBlank(s) =>
+        if s.hi > hi then
+          acc
+        elif started then
+          leading_go(cx, i + 1, hi, true, concat(acc, "\n"))
+        else
+          leading_go(cx, i + 1, hi, false, acc)
+
+-- | The trivia between two top-level items: comments one per line, and a
+-- blank line kept only when something has already been written (`started`).
+pub fn leading_trivia(cx : Cx, lo : Int, hi : Int, started : Bool) : String =
+  if lo >= hi then
+    ""
+  else
+    leading_go(cx, first_at(cx, lo), hi, started, "")
+
+fn tail_go(cx : Cx, i : Int, acc : String) : String =
+  if i >= cx.count then
+    acc
+  else
+    match array_get(cx.trivia, i) of
+      TComment(s) => tail_go(cx, i + 1, "{acc}{verbatim(cx, s.lo, s.hi)}\n")
+      TBlockComment(_) => tail_go(cx, i + 1, acc)
+      TBlank(_) => tail_go(cx, i + 1, concat(acc, "\n"))
+
+-- | Everything the lexer set aside from `pos` to the end of the source.
+pub fn trailing_trivia(cx : Cx, pos : Int) : String =
+  tail_go(cx, first_at(cx, pos), "")
+
+fn keeps_spelling(s : String, i : Int) : Bool =
+  if i >= byte_len(s) then
+    false
+  else
+    let b = byte_at(s, i)
+    b == byte_underscore
+      || b == byte_lower_e
+      || b == byte_upper_e
+      || keeps_spelling(s, i + 1)
+
+-- | A numeric literal: the authored spelling when it carries digit separators
+-- or an exponent, the plain one otherwise.
+pub fn lit_text(cx : Cx, span : Span, plain : String) : String =
+  let written = verbatim(cx, span.lo, span.hi)
+  if keeps_spelling(written, 0) then
+    written
+  else
+    plain
+
+-- | Whether the context has no source text behind it, as when a tree is
+-- printed without ever having been parsed.
+pub fn is_bare(cx : Cx) : Bool = byte_len(cx.src) == 0
+
+-- | A float literal: the authored spelling when it carries digit separators
+-- or an exponent, `positional` when it does not, and `shortest` when there is
+-- no source to consult.
+pub fn float_text(
+  cx : Cx,
+  span : Span,
+  shortest : String,
+  positional : String
+) : String =
+  if is_bare(cx) then
+    shortest
+  else
+    lit_text(cx, span, positional)
+
+-- | A string literal: a raw literal verbatim, anything else re-escaped.
+pub fn str_text(cx : Cx, span : Span, value : String) : String =
+  let written = verbatim(cx, span.lo, span.hi)
+  if (starts_with("r\"\"\"", written) && ends_with("\"\"\"", written)) then
+    written
+  else
+    "\"{escape_str(value)}\""

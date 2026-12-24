@@ -1,0 +1,3 @@
+import Util (twice)
+
+pub fn area(w : Int, h : Int) : Int = twice(w * h)

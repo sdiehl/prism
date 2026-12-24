@@ -6,8 +6,9 @@ use std::collections::BTreeSet;
 use std::io;
 
 use super::front::{run_front, FrontRequest};
-use super::identity::{layers_of, stdlib_layers};
-use super::input::{field, hash_root_identities};
+use super::identity::{compiler_binary_fingerprint, layers_of, stdlib_layers};
+use super::input::{field, hash_root_identities, source_inputs_digest};
+use super::ArtifactBackend;
 use super::Config;
 use crate::core::{contract_digest, CoreFn, ElaboratedCore};
 use crate::error::Error;
@@ -23,6 +24,8 @@ const RECIPE_DOMAIN: &str = "prism-config-recipe-v1";
 const WIRE: &str = "Wire";
 const JSON: &str = "Json";
 const CODEC: &str = "prism_config_materialize";
+const PROJECTION_QUERY: &str = "config-projection";
+const PROJECTION_SCHEMA: &str = "prism-config-projection-query-v1";
 
 #[derive(Debug)]
 pub struct Profile {
@@ -55,6 +58,84 @@ impl From<Error> for Failure {
     fn from(value: Error) -> Self {
         Self::Front(value)
     }
+}
+
+// The durable key of one projection: everything the evaluated value depends
+// on. `None` when the compiler cache is off, matching every other durable query.
+fn projection_key(
+    src: &str,
+    roots: &[Root],
+    cfg: &Config,
+    entry: &str,
+    budget: usize,
+) -> Result<Option<String>, Error> {
+    if !cfg.flags().compiler_cache || cfg.flags().store {
+        return Ok(None);
+    }
+    let mut h = blake3::Hasher::new();
+    field(&mut h, PROJECTION_SCHEMA.as_bytes());
+    field(&mut h, compiler_binary_fingerprint()?.as_bytes());
+    field(
+        &mut h,
+        cfg.artifact_identity_for(ArtifactBackend::Frontend)
+            .fingerprint()
+            .as_bytes(),
+    );
+    field(
+        &mut h,
+        source_inputs_digest(src, roots, cfg.flags().query_threads)?.as_bytes(),
+    );
+    field(&mut h, entry.as_bytes());
+    field(&mut h, &(budget as u64).to_le_bytes());
+    Ok(Some(h.finalize().to_hex().to_string()))
+}
+
+fn recorded(cfg: &Config, key: &str) -> Result<Option<String>, Error> {
+    let store = cfg.open_store()?;
+    let Some(hash) = store.get_query(PROJECTION_QUERY, key)? else {
+        return Ok(None);
+    };
+    Ok(String::from_utf8(store.get(&hash)?).ok())
+}
+
+fn record(cfg: &Config, key: &str, projection: &str) -> Result<(), Error> {
+    let store = cfg.open_store()?;
+    let hash = blake3::hash(projection.as_bytes()).to_hex().to_string();
+    store.put(&hash, projection.as_bytes())?;
+    store.put_query(PROJECTION_QUERY, key, &hash)?;
+    Ok(())
+}
+
+/// The JSON projection of a nullary configuration entry.
+///
+/// The projection is a function of the raw source closure, the compiler binary
+/// and the step budget, so a successful evaluation is recorded in the durable
+/// store and served from it until one of those inputs changes. A rejected entry
+/// is never recorded: it runs again and reports its diagnostic again.
+///
+/// # Errors
+/// Rejects invalid programs, entries and codecs, and reports execution,
+/// encoding and budget failures.
+pub fn projection(
+    src: &str,
+    roots: &[Root],
+    cfg: &Config,
+    entry: &str,
+    budget: usize,
+) -> Result<String, Failure> {
+    let key = projection_key(src, roots, cfg, entry, budget)?;
+    if let Some(key) = &key {
+        if let Some(known) = recorded(cfg, key)? {
+            return Ok(known);
+        }
+    }
+    let projection = check(src, roots, cfg, entry, true)?
+        .evaluate(budget)?
+        .projection;
+    if let Some(key) = &key {
+        record(cfg, key, &projection)?;
+    }
+    Ok(projection)
 }
 
 fn closed(ty: &Type) -> bool {

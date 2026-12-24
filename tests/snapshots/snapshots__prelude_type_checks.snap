@@ -23,10 +23,13 @@ Data.List.append : forall a. (List(a), List(a)) -> List(a)
 Data.List.chunks_of : forall a. (Int, List(a)) -> List(List(a))
 Data.List.concat_map : forall e0 a b. ((a) -> List(b) ! {e0}, List(a)) -> List(b) ! {e0}
 Data.List.count : forall e0 a. ((a) -> Bool ! {e0}, List(a)) -> Int ! {e0}
+Data.List.dedup_by : forall e0 a. ((a, a) -> Bool ! {e0}, List(a)) -> List(a) ! {e0}
 Data.List.drop : forall a. (Int, List(a)) -> List(a)
 Data.List.drop_while : forall e0 a. ((a) -> Bool ! {e0}, List(a)) -> List(a) ! {e0}
 Data.List.filter : forall e0 a. ((a) -> Bool ! {e0}, List(a)) -> List(a) ! {e0}
+Data.List.filter_map : forall e0 a b. ((a) -> Option(b) ! {e0}, List(a)) -> List(b) ! {e0}
 Data.List.flatten : forall a. (List(List(a))) -> List(a)
+Data.List.fold_until : forall e0 a b. ((a, b) -> Result(a, a) ! {e0}, a, List(b)) -> a ! {e0}
 Data.List.foldl : forall e0 a b. ((a, b) -> a ! {e0}, a, List(b)) -> a ! {e0}
 Data.List.foldr : forall e0 a b. ((a, b) -> b ! {e0}, b, List(a)) -> b ! {e0}
 Data.List.head : forall a. (List(a)) -> Option(a)
@@ -36,10 +39,12 @@ Data.List.last : forall a. (List(a)) -> Option(a)
 Data.List.list_ap : forall e0 a b. (List((b) -> a ! {e0}), List(b)) -> List(a) ! {e0}
 Data.List.list_to_option : forall a. (List(a)) -> Option(a)
 Data.List.map : forall e0 a b. ((b) -> a ! {e0}, List(b)) -> List(a) ! {e0}
+Data.List.map_accum : forall e0 a b c. ((a, b) -> (a, c) ! {e0}, a, List(b)) -> (a, List(c)) ! {e0}
 Data.List.maximum : (List(Int)) -> Option(Int)
 Data.List.minimum : (List(Int)) -> Option(Int)
 Data.List.nth : forall a. (Int, List(a)) -> Option(a)
 Data.List.partition : forall e0 a. ((a) -> Bool ! {e0}, List(a)) -> (List(a), List(a)) ! {e0}
+Data.List.partition_map : forall e0 a b c. ((a) -> Result(b, c) ! {e0}, List(a)) -> (List(c), List(b)) ! {e0}
 Data.List.position : forall e0 a. ((a) -> Bool ! {e0}, List(a)) -> Option(Int) ! {e0}
 Data.List.position_go : forall e0 a. ((a) -> Bool ! {e0}, Int, List(a)) -> Option(Int) ! {e0}
 Data.List.range : (Int, Int) -> List(Int)
@@ -47,6 +52,7 @@ Data.List.replicate : forall a. (Int, a) -> List(a)
 Data.List.reverse : forall a. (List(a)) -> List(a)
 Data.List.scan_left : forall e0 a b. ((a, b) -> a ! {e0}, a, List(b)) -> List(a) ! {e0}
 Data.List.singleton : forall a. (a) -> List(a)
+Data.List.sort_by : forall e0 a. ((a, a) -> Int ! {e0}, List(a)) -> List(a) ! {e0}
 Data.List.split_at : forall a. (Int, List(a)) -> (List(a), List(a))
 Data.List.tabulate : forall e0 a. (Int, (Int) -> a ! {e0}) -> List(a) ! {e0}
 Data.List.tail : forall a. (List(a)) -> List(a)
@@ -54,18 +60,30 @@ Data.List.take : forall a. (Int, List(a)) -> List(a)
 Data.List.take_while : forall e0 a. ((a) -> Bool ! {e0}, List(a)) -> List(a) ! {e0}
 Data.List.unzip : forall a b. (List((a, b))) -> (List(a), List(b))
 Data.List.zip : forall a b. (List(a), List(b)) -> List((a, b))
+Data.List.zip_exact : forall a b. (List(a), List(b)) -> Option(List((a, b)))
 Data.List.zip_with : forall e0 a b c. ((b, c) -> a ! {e0}, List(b), List(c)) -> List(a) ! {e0}
+Data.List@accumulate : forall a b. ((a, b), List(b)) -> (a, List(b))
 Data.List@count_go : forall e0 a. ((a) -> Bool ! {e0}, List(a), Int) -> Int ! {e0}
+Data.List@exact : forall a b. (List(a), List(b), List((a, b))) -> Option(List((a, b)))
+Data.List@keep_distinct : forall e0 a. ((a, a) -> Bool ! {e0}, List(a), a) -> List(a) ! {e0}
+Data.List@merge_sorted : forall e0 a. ((a, a) -> Int ! {e0}, List(a), List(a), List(a)) -> List(a) ! {e0}
+Data.List@sort_halves : Int
 Data.List@tabulate_go : forall e0 a. (Int, Int, (Int) -> a ! {e0}) -> List(a) ! {e0}
+Data.Map.map_adjust : forall a b c. (b, (c) -> c, Map(b, c, a)) -> Map(b, c, a)
+Data.Map.map_alter : forall a b c. (b, (Option(c)) -> Option(c), Map(b, c, a)) -> Map(b, c, a)
 Data.Map.map_balance : forall a b c. (Map(a, b, c)) -> Map(a, b, c)
 Data.Map.map_bf : forall a b c. (Map(a, b, c)) -> Int
 Data.Map.map_delete : forall a b c. (b, Map(b, c, a)) -> Map(b, c, a)
+Data.Map.map_difference : forall a b c d e. (Map(c, d, a), Map(c, e, b)) -> Map(c, d, a)
 Data.Map.map_empty : forall a b c. Map(a, b, c)
 Data.Map.map_from_list : forall a b c. (List((b, c))) -> Map(b, c, a)
+Data.Map.map_from_list_with : forall a b c. ((b, b) -> b, List((c, b))) -> Map(c, b, a)
 Data.Map.map_height : forall a b c. (Map(a, b, c)) -> Int
 Data.Map.map_insert : forall a b c. (b, c, Map(b, c, a)) -> Map(b, c, a)
+Data.Map.map_insert_with : forall a b c. ((b, b) -> b, c, b, Map(c, b, a)) -> Map(c, b, a)
 Data.Map.map_keys : forall a b c. (Map(a, b, c)) -> List(a)
 Data.Map.map_lookup : forall a b c. (b, Map(b, c, a)) -> Option(c)
+Data.Map.map_lookup_default : forall a b c. (b, c, Map(b, c, a)) -> c
 Data.Map.map_map_values : forall e0 a b c d e. ((e) -> d ! {e0}, Map(a, e, b)) -> Map(a, d, c) ! {e0}
 Data.Map.map_member : forall a b c. (b, Map(b, c, a)) -> Bool
 Data.Map.map_min : forall a b c. (Map(a, b, c)) -> Option((a, b))
@@ -75,6 +93,8 @@ Data.Map.map_rot_right : forall a b c. (Map(a, b, c)) -> Map(a, b, c)
 Data.Map.map_size : forall a b c. (Map(a, b, c)) -> Int
 Data.Map.map_to_list : forall a b c. (Map(a, b, c)) -> List((a, b))
 Data.Map.map_to_lists : forall a b c. (Map(a, b, c)) -> (List(a), List(b))
+Data.Map.map_traverse : forall e0 a b c d e. ((c, d) -> e ! {e0}, Map(c, d, a)) -> Map(c, e, b) ! {e0}
+Data.Map.map_union_with : forall a b c d. ((c, c) -> c, Map(d, c, a), Map(d, c, b)) -> Map(d, c, a)
 Data.Map.map_values : forall a b c. (Map(a, b, c)) -> List(b)
 Data.Map@map_extract_min : forall a b c. (Map(a, b, c)) -> Option(((a, b), Map(a, b, c)))
 Data.Map@map_keys_go : forall a b c. (Map(a, b, c), List(a)) -> List(a)
@@ -109,14 +129,21 @@ Data.Result.option_of_result : forall a b. (Result(a, b)) -> Option(a)
 Data.Result.result_or : forall a b. (a, Result(a, b)) -> a
 Data.Set.set_delete : forall a b. (b, Map(b, Unit, a)) -> Map(b, Unit, a)
 Data.Set.set_difference : forall a b c d. (Map(d, Unit, a), Map(d, Unit, b)) -> Map(d, Unit, c)
+Data.Set.set_disjoint : forall a b c. (Map(c, Unit, a), Map(c, Unit, b)) -> Bool
 Data.Set.set_empty : forall a b. Map(a, Unit, b)
+Data.Set.set_filter : forall a b c. ((c) -> Bool, Map(c, Unit, a)) -> Map(c, Unit, b)
+Data.Set.set_fold : forall e0 a b c d. ((a, b) -> a ! {e0}, a, Map(b, c, d)) -> a ! {e0}
 Data.Set.set_from_list : forall a b. (List(b)) -> Map(b, Unit, a)
 Data.Set.set_insert : forall a b. (b, Map(b, Unit, a)) -> Map(b, Unit, a)
 Data.Set.set_intersection : forall a b c d. (Map(d, Unit, a), Map(d, Unit, b)) -> Map(d, Unit, c)
+Data.Set.set_map : forall a b c d. ((c) -> d, Map(c, Unit, a)) -> Map(d, Unit, b)
 Data.Set.set_member : forall a b. (b, Map(b, Unit, a)) -> Bool
+Data.Set.set_pop_min : forall a b. (Map(b, Unit, a)) -> Option((b, Map(b, Unit, a)))
 Data.Set.set_size : forall a b c. (Map(a, b, c)) -> Int
+Data.Set.set_subset : forall a b c. (Map(c, Unit, a), Map(c, Unit, b)) -> Bool
 Data.Set.set_to_list : forall a b c. (Map(a, b, c)) -> List(a)
 Data.Set.set_union : forall a b c. (Map(c, Unit, a), Map(c, Unit, b)) -> Map(c, Unit, a)
+Data.Set.set_unions : forall a b c. (List(Map(c, Unit, a))) -> Map(c, Unit, b)
 Data.String.chars : (String) -> List(Char)
 Data.String.chars_from : (String, Int) -> List(Char)
 Data.String.contains : (String, String) -> Bool

@@ -57,6 +57,8 @@ mod finally_parity;
 mod float_fmt;
 #[path = "native/float_math_conformance.rs"]
 mod float_math_conformance;
+#[path = "native/fs_parity.rs"]
+mod fs_parity;
 #[path = "native/fuse_parity.rs"]
 mod fuse_parity;
 #[path = "native/gate_cache_identity.rs"]

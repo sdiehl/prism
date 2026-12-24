@@ -1,0 +1,296 @@
+-- | Compare measured executions without treating a changed decision as a cause.
+import Json (
+  Json, JObj, JArr, JStr, JInt, decode, FromJson, ToJson, to_json_string
+)
+import Data.List (map, sort_by, filter, nth, head, last, append, filter_map)
+import Data.Foldable (length, find, any)
+import Data.Maybe (unwrap_or, is_some)
+import Data.Index (group_by)
+import Data.Map (map_lookup_default)
+import Data.Set (set_size, set_from_list, set_member)
+import Data.String (str_join)
+
+-- | Static facts for one emitted product.
+pub type Point = Point {
+  site: String,
+  route: String,
+  constructor: String,
+  tag: Int,
+  words: Int,
+  outcome: String,
+  capacity: Option(Int),
+  release: Option(String),
+  later_use: Option(String)
+} deriving (FromJson, ToJson, Eq, Show)
+
+type Header = Header {
+  format: String,
+  subject: String,
+  function: String,
+  backend: String,
+  input: String,
+  workload: String,
+  output: String,
+  target: String,
+  clang: String,
+  opt: String,
+  runtime: String,
+  samples_ns: List(Int),
+  sites: List(Point)
+} deriving (FromJson)
+
+-- | Site counters from one profiled execution.
+pub type Evidence = Evidence {
+  point: Point,
+  fresh: Int,
+  hits: Int,
+  misses: Int
+} deriving (ToJson, Eq, Show)
+
+-- | Range and median of uninstrumented process times.
+pub type Timing = Timing {
+  samples: Int,
+  low_ns: Int,
+  median_ns: Int,
+  high_ns: Int
+} deriving (ToJson, Eq, Show)
+
+-- | Pairing is explicit, with unmatched sites retained.
+pub type Change = Change {
+  baseline: Option(Evidence),
+  current: Option(Evidence),
+  alignment: String,
+  difference: String
+} deriving (ToJson, Eq, Show)
+
+-- | Whole-run timing and ordered differences for one function.
+pub type Comparison = Comparison {
+  format: String,
+  function: String,
+  before: Timing,
+  after: Timing,
+  baseline_backend: String,
+  current_backend: String,
+  baseline_subject: String,
+  current_subject: String,
+  timing: String,
+  first_divergence: Option(Change),
+  sites: List(Change),
+  note: String
+} deriving (ToJson, Eq, Show)
+
+fn header(j : Json) : Option(Header) = optional(\() -> from_json(j))
+
+fn rows(
+  ps : List(Point),
+  events : List(Json)
+) : Result(List(Evidence), String) =
+  match (ps, events) of
+    ([], []) => Ok([])
+    (
+      p :: rest,
+      JArr([JStr(path), JInt(fresh), JInt(hits), JInt(misses)]) :: more
+    ) =>
+      let valid =
+        if p.outcome == "reuse_attempt" then
+          fresh == misses
+        else
+          hits == 0 && misses == 0
+      if (path /= p.site || fresh < 0 || hits < 0 || misses < 0 || not(valid)) then
+        Err("inconsistent site counts")
+      else
+        let tail = rows(rest, more)?
+        Ok(
+            Evidence { point = p, fresh = fresh, hits = hits, misses = misses } :: tail,
+          )
+    _ => Err("profile site mismatch")
+
+fn read_run(name, text) =
+  match decode(text) of
+    Ok(JObj(obj)) =>
+      match (header(JObj(obj)), assoc_get(obj, "events")) of
+        (Some(h), Some(JArr(events))) if h.format == "prism-alloc-profile-v1" =>
+          if name /= h.function then
+            Err("function mismatch")
+          elif (length(h.samples_ns) == 0 || any(\(n) -> n <= 0, h.samples_ns)) then
+            Err("invalid timings")
+          else
+            let sites = rows(h.sites, events)?
+            let paths = map(\(x : Evidence) -> x.point.site, sites)
+            if set_size(set_from_list(paths)) /= length(paths) then
+              Err("duplicate profile site")
+            else
+              Ok((h, sites))
+        _ => Err("missing or unsupported allocation profile fields")
+    _ => Err("invalid allocation profile")
+
+let halves = 2
+
+fn summary(samples) =
+  let xs = sort_by(\(a, b) -> cmp(a, b), samples)
+  let n = length(xs)
+  let a = unwrap_or(0, nth((n - 1) / halves, xs))
+  let b = unwrap_or(0, nth(n / halves, xs))
+  Timing {
+    samples = n,
+    low_ns = unwrap_or(0, head(xs)),
+    median_ns = a + (b - a) / halves,
+    high_ns = unwrap_or(0, last(xs))
+  }
+
+let minimum_runs = 3
+
+fn signal(a : Timing, b : Timing) =
+  if min(a.samples, b.samples) < minimum_runs then
+    "insufficient samples"
+  elif b.low_ns > a.high_ns then
+    "slower samples"
+  elif b.high_ns < a.low_ns then
+    "faster samples"
+  else
+    "noisy or overlapping samples"
+
+fn difference(a : Evidence, b : Evidence) =
+  let p = a.point
+  let q = b.point
+  if p.capacity /= q.capacity then
+    "matched capacity"
+  elif is_some(p.later_use) /= is_some(q.later_use) then
+    "later use"
+  elif is_some(p.release) /= is_some(q.release) then
+    "shell release"
+  elif p.outcome /= q.outcome then
+    if (p.outcome == "layout_mismatch" || q.outcome == "layout_mismatch") then
+      "exact field count"
+    else
+      "static decision"
+  elif a.fresh + a.hits /= b.fresh + b.hits then
+    "execution count"
+  elif a.hits /= b.hits || a.misses /= b.misses then
+    "runtime reuse"
+  else
+    "unchanged"
+
+fn layout(e : Evidence) =
+  let p = e.point
+  "{p.route}/{p.tag}/{p.words}"
+
+fn path_of(e : Evidence) = e.point.site
+
+fn aligned_path(c : Change) =
+  match c.current of
+    None => None
+    Some(y) => Some(path_of(y))
+
+fn align(a : Header, b : Header, xs : List(Evidence), ys : List(Evidence)) =
+  let same = a.backend == b.backend
+  let shared = a.input == b.input
+  let paths = group_by(path_of, ys)
+  let layouts = (group_by(layout, xs), group_by(layout, ys))
+  let paired = map(\(x) -> match_site(x, paths, layouts, same, shared), xs)
+  let seen = set_from_list(filter_map(aligned_path, paired))
+  let remaining = filter(\(y) -> not(set_member(path_of(y), seen)), ys)
+  append(paired, map(\(y) -> unpaired(None, Some(y)), remaining))
+
+fn match_site(x, paths, layouts, same, shared) =
+  let (old, new) = layouts
+  let key = layout(x)
+  match map_lookup_default(path_of(x), [], paths) of
+    [y] if same && layout(y) == key && x.point.constructor == y.point.constructor =>
+      pair(x, y, true)
+    _ =>
+      match ((map_lookup_default(key, [], old), map_lookup_default(key, [], new))) of
+        ([_], [y]) if shared => pair(x, y, false)
+        _ => unpaired(Some(x), None)
+
+fn unpaired(a, b) =
+  Change {
+    baseline = a,
+    current = b,
+    alignment = "unmatched",
+    difference = "unmatched"
+  }
+
+fn pair(x, y, same) =
+  let how =
+    if same then
+      "structural path"
+    else
+      "unique branch and layout candidate"
+  Change {
+    baseline = Some(x),
+    current = Some(y),
+    alignment = how,
+    difference = difference(x, y)
+  }
+
+fn changed(c : Change) =
+  c.difference /= "unchanged" && c.difference /= "unmatched"
+
+-- | Compare whole-program samples and one function's allocation sites in traversal order.
+pub fn compare_runs(name, baseline, current) : Result(Comparison, String) =
+  let (a, xs) = read_run(name, baseline)?
+  let (b, ys) = read_run(name, current)?
+  if a.workload /= b.workload || a.output /= b.output then
+    Err("workload or output mismatch")
+  elif (a.target /= b.target
+      || a.clang /= b.clang
+      || a.opt /= b.opt
+      || a.runtime /= b.runtime) then
+    Err("target, flags or runtime mismatch")
+  else
+    let before = summary(a.samples_ns)
+    let after = summary(b.samples_ns)
+    let changes = align(a, b, xs, ys)
+    Ok(
+        Comparison {
+          format = "prism-why-slower-v1",
+          function = name,
+          baseline_backend = a.backend,
+          current_backend = b.backend,
+          baseline_subject = a.subject,
+          current_subject = b.subject,
+          before = before,
+          after = after,
+          timing = signal(before, after),
+          first_divergence = find(changed, changes),
+          sites = changes,
+          note = "Whole-program wall time. Confirm any suspected cause with a controlled rerun."
+        },
+      )
+
+-- | Encode the versioned comparison.
+pub fn comparison_json(c : Comparison) : String = to_json_string(c)
+
+fn row_text(row : Option(Evidence)) =
+  match row of
+    None => "unmatched"
+    Some(e) =>
+      let p = e.point
+      let layout =
+        match p.capacity of
+          None => "fields {p.words}"
+          Some(n) => "fields {p.words}, capacity {n}"
+      let counts =
+        if e.fresh == 0 && e.hits == 0 then
+          "unexecuted"
+        else
+          "{e.fresh} fresh, {e.hits} hits, {e.misses} misses"
+      "{p.site} {p.outcome} ({layout}, {counts})"
+
+fn change_text(c : Change) =
+  "{c.difference} [{c.alignment}]  {row_text(c.baseline)} -> {row_text(c.current)}"
+
+-- | Render timing confidence and site deltas.
+pub fn comparison_text(c : Comparison) : String =
+  let title =
+    "{c.function}  {c.baseline_backend} -> {c.current_backend}  {c.timing}"
+  let times = "median {c.before.median_ns} -> {c.after.median_ns} ns"
+  let first =
+    match c.first_divergence of
+      None => "No aligned site diverged."
+      Some(row) => "First difference in {row.difference}."
+  str_join(
+      "\n",
+      title :: times :: first :: append(map(change_text, c.sites), [c.note]),
+    )

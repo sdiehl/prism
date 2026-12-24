@@ -25,6 +25,8 @@ use super::{
 use std::collections::BTreeMap;
 
 #[cfg(feature = "native")]
+use crate::core::hash_str;
+#[cfg(feature = "native")]
 use crate::core::residual_effects;
 #[cfg(feature = "native")]
 use crate::core::LoweredCore;
@@ -37,12 +39,12 @@ use crate::store::disk::CommitStats;
 #[cfg(feature = "native")]
 use crate::types::{Checked, CtorInfo};
 #[cfg(feature = "native")]
-use prism_native::rt::RuntimeProfile;
-#[cfg(feature = "native")]
 use prism_native::{
     emit_llvm_bc_with_native_kont_table, emit_llvm_with_native_kont_table, llvm_function_map,
     llvm_scc_function_map,
 };
+#[cfg(feature = "native")]
+use prism_native::{lowered_json, rt::RuntimeProfile};
 
 #[cfg(feature = "mlir")]
 use std::fs;
@@ -96,6 +98,33 @@ pub(super) fn compiled(
     let (checked, lowered, ctors, hashes) = lowered_core_with_identity(src, roots, cfg)?;
     residual_effects(&lowered).map_err(Error::InternalInvariant)?;
     Ok((checked, lowered, ctors, hashes))
+}
+
+/// The verified post-ownership body used for one allocation query. This
+/// diagnostic projection is never accepted as compiler input.
+///
+/// # Errors
+/// Fails if compilation fails or the definition did not survive lowering.
+#[cfg(feature = "native")]
+pub fn allocation_subject(
+    src: &str,
+    roots: &[Root],
+    cfg: &Config,
+    function: &str,
+) -> Result<(String, String), Error> {
+    let (_, core, ctors, _) = compiled(src, roots, cfg)?;
+    let f = core
+        .fns
+        .iter()
+        .find(|f| f.name.as_str() == function)
+        .ok_or_else(|| {
+            Error::CodegenDump(format!(
+                "no lowered function `{function}` (it may have been inlined or removed, try -O 0)"
+            ))
+        })?;
+    let unit = lowered_json(&core, &ctors).map_err(|err| Error::CodegenDump(err.to_string()))?;
+    let body = serde_json::to_string(&f.body).map_err(|err| Error::CodegenDump(err.to_string()))?;
+    Ok((body, hash_str(unit.trim()).into_string()))
 }
 
 /// # Errors

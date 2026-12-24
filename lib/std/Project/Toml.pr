@@ -1,0 +1,289 @@
+-- | Read a `prism.toml` manifest into the `Project` schema. Dependencies, lints
+-- and flags come back sorted by name, since a TOML table has no order worth
+-- keeping. A reason names the table and key at fault.
+--
+-- ```prism
+-- import Project (..)
+--
+-- fn main() =
+--   let text =
+--     "[package]\nname = \"demo\"\nversion = \"0.1.0\"\nauthors = [\"a\"]\nmaintainers = [\"a\"]\nlicense = \"MIT\"\n[bin]\nentry = \"src/main.pr\"\n[dependencies]\nllvm = \{ path = \"../llvm\" \}\n"
+--   match project_of_toml(text) of
+--     Ok(p) => println(show(p.dependencies))
+--     Err(reason) => println(reason)
+-- ```
+-- ```output
+-- [Project.Dependency { name = "llvm", source = Project.Local { path = "../llvm" } }]
+-- ```
+
+import Data.Foldable (elem)
+import Data.List (sort_by)
+import Data.String (trim)
+import Project (..)
+import Toml (..)
+
+fn blank(s : String) : Bool = trim(s) == ""
+
+-- The value at `key` when it is a non-blank string.
+fn text_at(table : Toml, key : String) : Option(String) =
+  match toml_get(table, key) of
+    Some(TomlStr(s)) =>
+      if blank(s) then
+        None
+      else
+        Some(s)
+    _ => None
+
+fn required(table : Toml, key : String) : Result(String, String) =
+  match text_at(table, key) of
+    Some(s) => Ok(s)
+    None => Err("[package] {key} must be a non-empty string")
+
+fn present(table : Toml, key : String) : Result(Option(String), String) =
+  match toml_get(table, key) of
+    None => Ok(None)
+    Some(_) =>
+      match text_at(table, key) of
+        Some(s) => Ok(Some(s))
+        None => Err("[package] {key} must be a non-empty string")
+
+-- Every element as a non-blank string, or `None` when one is anything else.
+fn texts(values : List(Toml)) : Option(List(String)) =
+  match values of
+    [] => Some([])
+    TomlStr(s) :: rest =>
+      if blank(s) then
+        None
+      else
+        match texts(rest) of
+          Some(more) => Some(s :: more)
+          None => None
+    _ => None
+
+fn people(table : Toml, key : String) : Result(List(String), String) =
+  let reason = "[package] {key} must be a non-empty array of strings"
+  match toml_get(table, key) of
+    Some(TomlList(values)) =>
+      match texts(values) of
+        Some(first :: rest) => Ok(first :: rest)
+        _ => Err(reason)
+    _ => Err(reason)
+
+fn files(table : Toml, key : String) : Result(List(String), String) =
+  let reason = "[package] {key} must be an array of non-empty strings"
+  match toml_get(table, key) of
+    None => Ok([])
+    Some(TomlList(values)) =>
+      match texts(values) of
+        Some(paths) => Ok(paths)
+        None => Err(reason)
+    Some(_) => Err(reason)
+
+fn license(table : Toml) : Result(String, String) =
+  match required(table, "license") of
+    Err(reason) => Err(reason)
+    Ok(id) =>
+      if elem(id, project_licenses()) then
+        Ok(id)
+      else
+        Err("[package] license: unsupported SPDX license identifier `{id}`")
+
+-- A string value that may be any text, as the lenient keys are read.
+fn loose(table : Option(Toml), key : String) : Option(String) =
+  match table of
+    Some(found) =>
+      match toml_get(found, key) of
+        Some(TomlStr(s)) => Some(s)
+        _ => None
+    None => None
+
+fn entry(doc : Toml) : Result(String, String) =
+  match loose(toml_get(doc, "bin"), "entry") of
+    Some(path) => Ok(path)
+    None => Err("[bin] entry must be a string")
+
+fn source_of(name : String, value : Toml) : Result(Source, String) =
+  match value of
+    TomlStr(s) =>
+      match pin_digest(s) of
+        Some(_) => Ok(Pinned { pin = s })
+        None => Ok(Local { path = s })
+    TomlTable(_) =>
+      match ((
+            loose(Some(value), "git"),
+            loose(Some(value), "version"),
+            loose(Some(value), "path"),
+          )) of
+        (Some(url), Some(tag), _) => Ok(Git { url = url, tag = tag })
+        (Some(_), None, _) =>
+          Err("git dependency `{name}` needs a `version` tag")
+        (None, _, Some(path)) => Ok(Local { path = path })
+        _ =>
+          Err(
+              "dependency `{name}` must set `path`, `git` (with `version`), or be a `{pin_scheme()}:<hex>` pin string",
+            )
+    _ => Err("dependency `{name}` must be a path/pin string or an inline table")
+
+fn level_of(rule : String, value : Toml) : Result(Level, String) =
+  let word =
+    match value of
+      TomlStr(s) => s
+      _ => ""
+  if word == "allow" then
+    Ok(Allow)
+  elif word == "warn" then
+    Ok(Warn)
+  elif word == "deny" then
+    Ok(Deny)
+  else
+    Err("[lints.prism] {rule} must be `allow`, `warn` or `deny`")
+
+fn setting_of(name : String, value : Toml) : Result(Setting, String) =
+  match value of
+    TomlBool(on) => Ok(Switch(on))
+    TomlInt(n) => Ok(Count(n))
+    TomlStr(choice) => Ok(Choice(choice))
+    _ => Err("[flags] {name} must be a boolean, an integer or a string")
+
+-- Decode each entry of a table with `decode`, stopping at the first failure.
+fn entries(
+  pairs : List((String, Toml)),
+  decode : (String, Toml) -> Result(a, String)
+) : Result(List(a), String) =
+  match pairs of
+    [] => Ok([])
+    (key, value) :: rest =>
+      match (decode(key, value), entries(rest, decode)) of
+        (Err(reason), _) => Err(reason)
+        (_, Err(reason)) => Err(reason)
+        (Ok(first), Ok(more)) => Ok(first :: more)
+
+fn key_of(pair : (String, Toml)) : String =
+  match pair of
+    (key, _) => key
+
+fn by_key(pairs : List((String, Toml))) : List((String, Toml)) =
+  sort_by(\(a, b) -> str_cmp(key_of(a), key_of(b)), pairs)
+
+-- The table at `path` decoded entry by entry in key order. A missing table is
+-- empty and any other value there is the error `shape`.
+fn table_at(
+  doc : Toml,
+  path : List(String),
+  shape : String,
+  decode : (String, Toml) -> Result(a, String)
+) : Result(List(a), String) =
+  match toml_at(doc, path) of
+    None => Ok([])
+    Some(TomlTable(pairs)) => entries(by_key(pairs), decode)
+    Some(_) => Err(shape)
+
+fn dependency_of(name : String, value : Toml) : Result(Dependency, String) =
+  match source_of(name, value) of
+    Ok(source) => Ok(Dependency { name = name, source = source })
+    Err(reason) => Err(reason)
+
+fn lint_of(rule : String, value : Toml) : Result(Lint, String) =
+  match level_of(rule, value) of
+    Ok(level) => Ok(Lint { rule = rule, level = level })
+    Err(reason) => Err(reason)
+
+fn flag_of(name : String, value : Toml) : Result(Flag, String) =
+  match setting_of(name, value) of
+    Ok(setting) => Ok(Flag { flag = name, setting = setting })
+    Err(reason) => Err(reason)
+
+-- One field of the manifest: read it and set it, or say why it is unusable.
+type Step = Step((Project) -> Result(Project, String))
+
+fn place(
+  found : Result(a, String),
+  put : (Project, a) -> Project,
+  p : Project
+) : Result(Project, String) =
+  match found of
+    Ok(v) => Ok(put(p, v))
+    Err(reason) => Err(reason)
+
+fn field(found : Result(a, String), put : (Project, a) -> Project) : Step =
+  Step(\(p) -> place(found, put, p))
+
+fn run(steps : List(Step), p : Project) : Result(Project, String) =
+  match steps of
+    [] => Ok(p)
+    Step(step) :: rest =>
+      match step(p) of
+        Ok(next) => run(rest, next)
+        Err(reason) => Err(reason)
+
+fn or_default(found : Option(String), fallback : String) : String =
+  match found of
+    Some(s) => s
+    None => fallback
+
+-- The fields in the order a reader fills them in, so the first one at fault is
+-- the one reported.
+fn steps(doc : Toml, pkg : Toml) : List(Step) =
+  [
+      field(required(pkg, "name"), \(p, v) -> { p | name = v }),
+      field(required(pkg, "version"), \(p, v) -> { p | version = v }),
+      field(people(pkg, "authors"), \(p, v) -> { p | authors = v }),
+      field(people(pkg, "maintainers"), \(p, v) -> { p | maintainers = v }),
+      field(license(pkg), \(p, v) -> { p | license = v }),
+      field(present(pkg, "description"), \(p, v) -> { p | description = v }),
+      field(present(pkg, "homepage"), \(p, v) -> { p | homepage = v }),
+      field(present(pkg, "issues"), \(p, v) -> { p | issues = v }),
+      field(present(pkg, "online-doc"), \(p, v) -> { p | online_doc = v }),
+      field(present(pkg, "repo"), \(p, v) -> { p | repo = v }),
+      field(files(pkg, "changes-files"), \(p, v) -> { p | changes_files = v }),
+      field(files(pkg, "license-files"), \(p, v) -> { p | license_files = v }),
+      field(files(pkg, "readme-files"), \(p, v) -> { p | readme_files = v }),
+      field(entry(doc), \(p, v) -> { p | entry = v }),
+      field(
+          Ok(or_default(loose(Some(pkg), "src"), "src")),
+          \(p, v) -> { p | source_dir = v },
+        ),
+      field(Ok(loose(Some(pkg), "prelude")), \(p, v) -> { p | prelude = v }),
+      field(
+          table_at(
+              doc,
+              ["dependencies"],
+              "[dependencies] must be a table",
+              dependency_of,
+            ),
+          \(p, v) -> { p | dependencies = v },
+        ),
+      field(
+          table_at(
+              doc,
+              ["lints", "prism"],
+              "[lints.prism] must be a table",
+              lint_of,
+            ),
+          \(p, v) -> { p | lints = v },
+        ),
+      field(
+          table_at(doc, ["flags"], "[flags] must be a table", flag_of),
+          \(p, v) -> { p | flags = v },
+        ),
+    ]
+
+-- | Decode the text of a `prism.toml` into a `Project`, or say why not. A
+-- syntax error reads `line:column: reason`.
+--
+-- ```prism
+-- match project_of_toml("[package]\nname = \"demo\"\n") of
+--   Ok(_) => println("accepted")
+--   Err(reason) => println(reason)
+-- ```
+-- ```output
+-- [package] version must be a non-empty string
+-- ```
+pub fn project_of_toml(text : String) : Result(Project, String) =
+  match toml_parse(text) of
+    Err(e) => Err(toml_error_message(e))
+    Ok(doc) =>
+      match toml_get(doc, "package") of
+        Some(TomlTable(pairs)) =>
+          run(steps(doc, TomlTable(pairs)), project("", ""))
+        _ => Err("missing [package] table")

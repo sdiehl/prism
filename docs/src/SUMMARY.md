@@ -19,6 +19,10 @@
   - [Typst](./packages/typst/index.md)
   - [Tc](./packages/tc/index.md)
   - [Refract](./packages/refract/index.md)
+  - [SemVer](./packages/semver/index.md)
+  - [Terminal](./packages/terminal/index.md)
+  - [Diagnostic](./packages/diagnostic/index.md)
+  - [LLVM](./packages/llvm/index.md)
 
 ---
 

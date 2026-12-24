@@ -1,0 +1,2203 @@
+-- | The expression printers.
+--
+-- An expression is tried on one line first (`inline`), and only when that
+-- fails or overflows does it take a broken form (`fmt_expr_break`). A block
+-- body is a sequence of statements (`fmt_block`), each of which restores the
+-- surface statement the parser lowered: `let`, `var`, `with`, `let ... else`
+-- and the postfix `?`.
+
+import Data.Foldable (any, length)
+import Data.List (append, filter, map, reverse)
+import Data.Maybe (is_some)
+import Data.String (..)
+import Syntax.Ast (..)
+import Syntax.Format.Context (
+  Cx, Mode, Layout, Flat, is_layout, verbatim, has_comments, lead_comments,
+  trailing_comment, lit_text, is_bare, float_text, str_text
+)
+import Syntax.Format.Doc (
+  Doc, LNil, LLine, LSoft, LNest, LAlt, LGroup, LCat, ltext, punctuate, block,
+  render_at
+)
+import Syntax.Format.Ops (
+  binop_prec, level_tight, level_compose, level_pipe, level_default,
+  needs_paren_at, low_prec_operand, cons_operand_needs_paren,
+  path_operand_needs_paren, neg_operand_needs_paren, needs_left_paren,
+  needs_right_paren
+)
+import Syntax.Format.Pat (fmt_pat_inline, fmt_pat)
+import Syntax.Format.Text (
+  line_width, indent_unit, byte_lf, is_blank_byte, text_width, ind, indent_col,
+  fits_at, multiline, tuple_parens, paren_if, escape_str, escape_plain,
+  fmt_char, fmt_float
+)
+import Syntax.Format.Type (fmt_ty)
+import Syntax.Source (..)
+import Syntax.Walk (expr_any)
+
+-- Extra columns a scrutinee or condition leaves for the keywords around it.
+let head_reserve : Int = 16
+
+-- Columns a list item sits past its opener, and its closer past the line.
+let item_nest : Int = 4
+
+let close_nest : Int = 2
+
+let op_nest : Int = 2
+
+-- An arm sits one level inside its `match`, and a body broken onto its own
+-- line one further; the qualifiers of a `for` sit as deep.
+let body_depth : Int = 2
+
+-- The longest record literal that may stay on one line.
+let max_inline_fields : Int = 4
+
+let path_whole : String = "whole@"
+
+let path_part : String = "part@"
+
+let path_focus : String = "focus@"
+
+-- Sequencing ------------------------------------------------------------------
+
+fn need(o : Option(a), k : (a) -> Option(b)) : Option(b) =
+  match o of
+    Some(x) => k(x)
+    None => None
+
+fn each_some(f : (a) -> Option(b), xs : List(a)) : Option(List(b)) =
+  match xs of
+    [] => Some([])
+    x :: rest =>
+      with y <- need(f(x))
+      with ys <- need(each_some(f, rest))
+      Some(Cons(y, ys))
+
+fn fitting(o : Option(String), col : Int) : Option(String) =
+  match o of
+    Some(s) =>
+      if fits_at(col, s) then
+        o
+      else
+        None
+    None => None
+
+fn commas(parts : List(String)) : String = str_join(", ", parts)
+
+fn start_of(e : Sp(Expr)) : Int = span_of(e).lo
+
+fn end_of(e : Sp(Expr)) : Int = span_of(e).hi
+
+fn split_last(xs : List(a)) : Option((List(a), a)) =
+  match reverse(xs) of
+    [] => None
+    final :: init => Some((reverse(init), final))
+
+fn is_var(e : Sp(Expr), name : String) : Bool =
+  match node_of(e) of
+    EVar(v) => v == name
+    _ => false
+
+fn suffix_word(s : Suffix) : String =
+  match s of
+    SufNone => ""
+    SufI64 => "i64"
+    SufU64 => "u64"
+
+fn skip_blank(s : String, i : Int) : Int =
+  if i < byte_len(s) && is_blank_byte(byte_at(s, i)) then
+    skip_blank(s, i + 1)
+  else
+    i
+
+fn trim_start(s : String) : String = str_slice(s, skip_blank(s, 0), byte_len(s))
+
+-- Break predicates ------------------------------------------------------------
+
+fn is_record_lit(e : Sp(Expr)) : Bool =
+  match node_of(e) of
+    ERecord(_, _) => true
+    ERecordUpdate(_, _, _) => true
+    EPathUpdate(_, _) => true
+    _ => false
+
+fn is_nested_control(e : Sp(Expr)) : Bool =
+  match node_of(e) of
+    EHandle(_, _, _) => true
+    ETryCatch(_, _) => true
+    _ => false
+
+fn step_traverses(s : PathStep) : Bool =
+  match s of
+    PSField(_) => false
+    _ => true
+
+fn crowded(fields : List(NamedExpr)) : Bool =
+  length(fields) > max_inline_fields
+    || any(\(f) -> expr_any(is_record_lit, f.value), fields)
+
+-- Whether a node must take its broken form even when it would fit on a line.
+fn wants_break(e : Sp(Expr)) : Bool =
+  match node_of(e) of
+    ERecord(_, fields) => crowded(fields)
+    ERecordUpdate(_, _, fields) => crowded(fields)
+    EPathUpdate(_, ups) =>
+      length(ups) > 1 && any(\(u) -> any(step_traverses, u.path), ups)
+    ETryCatch(body, arms) =>
+      expr_any(is_nested_control, body)
+        || any(\(a) -> expr_any(is_nested_control, a.body), arms)
+    _ => false
+
+fn is_block_form(e : Expr) : Bool =
+  match e of
+    EMatch(_, _) => true
+    EIf(_, _, _) => true
+    EFor(_, _, _, _) => true
+    EWhile(_, _) => true
+    ELoop(_) => true
+    ETransact(_, _) => true
+    _ => false
+
+-- | Whether a node written as a block stays a block.
+pub fn forces_break(e : Sp(Expr)) : Bool =
+  wants_break(e) || is_block_form(node_of(e)) && not(is_synth(e))
+
+fn is_block_body(e : Expr) : Bool =
+  match e of
+    ELet(_, _, _) => true
+    EHandle(_, _, _) => true
+    EMatch(_, _) => true
+    EIf(_, _, _) => true
+    EVarDecl(_, _, _) => true
+    EAssign(_, _) => true
+    EThrow(_, _) => true
+    ETryCatch(_, _) => true
+    EFor(_, _, _, _) => true
+    EWhile(_, _) => true
+    ELoop(_) => true
+    ETransact(_, _) => true
+    EProbe(_, _) => true
+    ENamedHandle(_, _, _) => true
+    _ => false
+
+-- | A call whose last argument is a lambda with a statement body: it prints as
+-- a trailing `fn` block.
+pub fn block_trailing_call(e : Sp(Expr)) : Bool =
+  match node_of(e) of
+    ECall(_, args) =>
+      match split_last(args) of
+        Some((_, final)) =>
+          match node_of(final) of
+            ELam(_, body) => is_block_body(node_of(body))
+            _ => false
+        None => false
+    _ => false
+
+fn offside_body(body : Sp(Expr)) : Bool = is_nested_control(body)
+
+-- Call shapes -----------------------------------------------------------------
+
+type Shape
+  = SPath(String)
+  | SRecv(Sp(Expr))
+  | SDot(String, Sp(Expr), List(Sp(Expr)))
+  | SInst(Sp(Expr), List(String), List(Sp(Expr)))
+  | SPlain(Sp(Expr), List(Sp(Expr)))
+
+fn is_with_call(args : List(Sp(Expr))) : Bool =
+  match split_last(args) of
+    Some((_, final)) =>
+      match node_of(final) of
+        ELam(_, _) => is_synth(final)
+        _ => false
+    None => false
+
+fn dot_parts(
+  f : Sp(Expr),
+  args : List(Sp(Expr))
+) : Option((String, Sp(Expr), List(Sp(Expr)))) =
+  match node_of(f) of
+    EVar(name) =>
+      if is_synth(f) then
+        match args of
+          first :: rest => Some((name, first, rest))
+          [] => None
+      else
+        None
+    _ => None
+
+fn getter_fields(body : Sp(Expr), acc : List(String)) : Option(List(String)) =
+  match node_of(body) of
+    EField(base, f) => getter_fields(base, Cons(f, acc))
+    EVar(v) =>
+      if v == path_whole then
+        Some(acc)
+      else
+        None
+    _ => None
+
+-- The type a path literal is anchored at: empty for none.
+fn param_anchor(p : Param) : Option(String) =
+  match p.ty of
+    None => Some("")
+    Some(t) =>
+      match t of
+        TyCon(name, targs) =>
+          match targs of
+            [] => Some(name)
+            _ => None
+        _ => None
+
+fn step_field(s : PathStep) : Option(String) =
+  match s of
+    PSField(f) => Some(f)
+    _ => None
+
+fn written_fields(write : Sp(Expr)) : Option(List(String)) =
+  match node_of(write) of
+    EPathUpdate(base, ups) =>
+      match ups of
+        [u] =>
+          match u.op of
+            POSet(part) =>
+              if (is_var(base, path_whole) && is_var(part, path_part)) then
+                each_some(step_field, u.path)
+              else
+                None
+            POModify(_) => None
+        _ => None
+    _ => None
+
+-- The anchor both lambdas of a lens name, when they name the same one.
+fn lens_anchor(gp : Param, sw : Param) : Option(String) =
+  with anchor <- need(param_anchor(gp))
+  with other <- need(param_anchor(sw))
+  if other == anchor then
+    Some(anchor)
+  else
+    None
+
+fn lens_spelling(
+  anchor : String,
+  read : Sp(Expr),
+  write : Sp(Expr)
+) : Option(String) =
+  with fields <- need(getter_fields(read, []))
+  with written <- need(written_fields(write))
+  let path = str_join(".", fields)
+  if path == "" || str_join(".", written) /= path then
+    None
+  elif anchor == "" then
+    Some("#path {path}")
+  else
+    Some("#path {anchor}.{path}")
+
+fn lens_path(get : Sp(Expr), set : Sp(Expr)) : Option(String) =
+  match (node_of(get), node_of(set)) of
+    (ELam(gps, read), ELam(sps, write)) =>
+      match (gps, sps) of
+        ([gp], [sw, sp]) =>
+          let named = gp.name == path_whole
+            && sw.name == path_whole
+            && sp.name == path_part
+          if named && not(is_some(sp.ty)) then
+            with anchor <- need(lens_anchor(gp, sw))
+            lens_spelling(anchor, read, write)
+          else
+            None
+        _ => None
+    _ => None
+
+fn path_lit(f : Sp(Expr), args : List(Sp(Expr))) : Option(String) =
+  match args of
+    [get, set] =>
+      if is_var(f, "lens") then
+        lens_path(get, set)
+      else
+        None
+    _ => None
+
+-- The single path update a `get().a.b := v` state statement was lowered to.
+fn state_assign_parts(
+  f : Sp(Expr),
+  args : List(Sp(Expr))
+) : Option(PathUpdate) =
+  match args of
+    [arg] =>
+      if is_var(f, "put") && is_synth(arg) then
+        match node_of(arg) of
+          EPathUpdate(base, ups) =>
+            match (node_of(base), ups) of
+              (ECall(g, gargs), [u]) =>
+                match gargs of
+                  [] =>
+                    if is_var(g, "get") then
+                      Some(u)
+                    else
+                      None
+                  _ => None
+              _ => None
+          _ => None
+      else
+        None
+    _ => None
+
+fn is_marker(f : Sp(Expr), name : String) : Bool =
+  match node_of(f) of
+    EMarker(m) => m == name
+    _ => false
+
+fn call_shape(f : Sp(Expr), args : List(Sp(Expr))) : Shape =
+  match path_lit(f, args) of
+    Some(lit) => SPath(lit)
+    None =>
+      match (is_marker(f, "try"), args) of
+        (true, [recv]) => SRecv(recv)
+        _ =>
+          match dot_parts(f, args) of
+            Some((name, recv, rest)) => SDot(name, recv, rest)
+            None =>
+              match node_of(f) of
+                EInst(inner, names) => SInst(inner, names, args)
+                _ => SPlain(f, args)
+
+fn loose_operand(e : Expr) : Bool =
+  match e of
+    EBin(_, _, _) => true
+    ENeg(_) => true
+    EHandle(_, _, _) => true
+    EAssign(_, _) => true
+    ECons(_, _) => true
+    EPathJoin(_, _) => true
+    _ => false
+
+fn dot_recv_parens(e : Expr) : Bool = low_prec_operand(e) || loose_operand(e)
+
+fn is_field(e : Expr) : Bool =
+  match e of
+    EField(_, _) => true
+    _ => false
+
+fn callee_parens(e : Expr) : Bool = dot_recv_parens(e) || is_field(e)
+
+-- Compound assignment ---------------------------------------------------------
+
+fn compound_op(op : String) : Bool =
+  op == "+" || op == "-" || op == "*" || op == "%"
+
+fn as_compound(
+  v : Sp(Expr),
+  lhs_ok : (Expr) -> Bool
+) : Option((String, Sp(Expr))) =
+  if is_synth(v) then
+    match node_of(v) of
+      EBin(op, lhs, rhs) =>
+        if compound_op(op) && lhs_ok(node_of(lhs)) then
+          Some((op, rhs))
+        else
+          None
+      _ => None
+  else
+    None
+
+fn names_var(e : Expr, x : String) : Bool =
+  match e of
+    EVar(n) => n == x
+    _ => false
+
+fn is_index(e : Expr) : Bool =
+  match e of
+    EIndex(_, _) => true
+    _ => false
+
+fn is_place(e : Expr) : Bool =
+  match e of
+    EField(_, _) => true
+    EIndex(_, _) => true
+    _ => false
+
+fn as_compound_assign(x : String, v : Sp(Expr)) : Option((String, Sp(Expr))) =
+  as_compound(v, \(lhs) -> names_var(lhs, x))
+
+fn as_path_compound(v : Sp(Expr)) : Option((String, Sp(Expr))) =
+  if is_synth(v) then
+    match node_of(v) of
+      ELam(ps, body) =>
+        match ps of
+          [p] =>
+            if p.name == path_focus then
+              as_compound(body, \(lhs) -> names_var(lhs, path_focus))
+            else
+              None
+          _ => None
+      _ => None
+  else
+    None
+
+fn as_path_assign(x : String, v : Sp(Expr)) : Option(PathUpdate) =
+  if is_synth(v) then
+    match node_of(v) of
+      EPathUpdate(base, ups) =>
+        match ups of
+          [u] =>
+            if is_var(base, x) then
+              Some(u)
+            else
+              None
+          _ => None
+      _ => None
+  else
+    None
+
+-- The operator and right-hand side of a path write in statement position.
+fn stmt_op_surface(op : PathOp) : Option((String, Sp(Expr))) =
+  match op of
+    POSet(e) =>
+      match as_compound(e, is_place) of
+        Some((sym, rhs)) => Some(("{sym}=", rhs))
+        None => Some((":=", e))
+    POModify(e) =>
+      match as_path_compound(e) of
+        Some((sym, rhs)) => Some(("{sym}=", rhs))
+        None => None
+
+-- The operator and right-hand side of a path write inside a record update.
+fn path_op_surface(op : PathOp) : (String, Sp(Expr)) =
+  match op of
+    POSet(e) => ("=", e)
+    POModify(e) =>
+      match as_path_compound(e) of
+        Some((sym, rhs)) => ("{sym}=", rhs)
+        None => ("~", e)
+
+-- One line --------------------------------------------------------------------
+
+fn child_mode(paren : Bool, mode : Mode) : Mode =
+  if paren then
+    Flat
+  else
+    mode
+
+fn inline_all(
+  cx : Cx,
+  es : List(Sp(Expr)),
+  mode : Mode
+) : Option(List(String)) =
+  each_some(\(x) -> inline(cx, x, mode), es)
+
+fn inline_elems(
+  cx : Cx,
+  e : Sp(Expr),
+  elems : List(Sp(Expr))
+) : Option(List(String)) =
+  if not(has_comments(cx, start_of(e), end_of(e))) then
+    inline_all(cx, elems, Flat)
+  else
+    None
+
+fn inline_named(cx : Cx, f : NamedExpr) : Option(String) =
+  with v <- need(inline(cx, f.value, Flat))
+  Some("{f.name} = {v}")
+
+fn squash(s : String) : String =
+  str_join(" ", filter(\(l) -> l /= "", map(trim, split(byte_lf, s))))
+
+fn interp_parts(cx : Cx, args : List(Sp(Expr)), lit : Bool) : Option(String) =
+  match args of
+    [] => Some("")
+    a :: rest =>
+      if lit then
+        match node_of(a) of
+          EStr(s) =>
+            with more <- need(interp_parts(cx, rest, false))
+            Some(concat(escape_str(s), more))
+          _ => None
+      else
+        let hole =
+          match inline(cx, a, Flat) of
+            Some(s) => s
+            None => squash(fmt_expr_break(cx, a, 0, Flat))
+        with more <- need(interp_parts(cx, rest, true))
+        Some("\{{hole}\}{more}")
+
+fn fmt_interp(cx : Cx, f : Sp(Expr), args : List(Sp(Expr))) : Option(String) =
+  if is_marker(f, "interp") then
+    with body <- need(interp_parts(cx, args, true))
+    Some("\"{body}\"")
+  else
+    None
+
+fn step_base(s : PathStep) : String =
+  match s of
+    PSField(f) => f
+    PSEach => "each"
+    PSCase(c) => "?{c}"
+    _ => ""
+
+fn path_segs(cx : Cx, steps : List(PathStep)) : Option(List((Bool, String))) =
+  match steps of
+    [] => Some([])
+    step :: rest =>
+      match step of
+        PSIndex(e) =>
+          with k <- need(inline(cx, e, Flat))
+          with more <- need(path_segs(cx, rest))
+          Some(Cons((false, "[{k}]"), more))
+        PSWhere(_) => path_segs(cx, rest)
+        _ =>
+          let base = step_base(step)
+          match rest of
+            PSWhere(p) :: after =>
+              with ps <- need(inline(cx, p, Flat))
+              with more <- need(path_segs(cx, after))
+              Some(Cons((true, "({base} where {ps})"), more))
+            _ =>
+              with more <- need(path_segs(cx, rest))
+              Some(Cons((true, base), more))
+
+fn join_segs(segs : List((Bool, String)), first : Bool) : String =
+  match segs of
+    [] => ""
+    seg :: rest =>
+      match seg of
+        (dot, text) =>
+          let sep =
+            if dot && not(first) then
+              "."
+            else
+              ""
+          "{sep}{text}{join_segs(rest, false)}"
+
+fn fmt_path(cx : Cx, steps : List(PathStep)) : Option(String) =
+  with segs <- need(path_segs(cx, steps))
+  Some(join_segs(segs, true))
+
+fn statement_target(
+  cx : Cx,
+  base : String,
+  steps : List(PathStep),
+  projected : Bool
+) : Option(String) =
+  match steps of
+    [] => Some(base)
+    step :: rest =>
+      match step of
+        PSField(field) => statement_target(cx, "{base}.{field}", rest, true)
+        PSIndex(key) =>
+          with k <- need(index_key_inline(cx, key))
+          let root = paren_if(projected, base)
+          statement_target(cx, "{root}[{k}]", rest, false)
+        _ => None
+
+fn path_write(cx : Cx, base : String, u : PathUpdate) : Option(String) =
+  with path <- need(statement_target(cx, base, u.path, false))
+  with surface <- need(stmt_op_surface(u.op))
+  match surface of
+    (sigil, rhs) =>
+      with r <- need(inline(cx, rhs, Flat))
+      Some("{path} {sigil} {r}")
+
+fn fmt_path_assign(cx : Cx, x : String, v : Sp(Expr)) : Option(String) =
+  with u <- need(as_path_assign(x, v))
+  path_write(cx, x, u)
+
+fn fmt_state_stmt(
+  cx : Cx,
+  f : Sp(Expr),
+  args : List(Sp(Expr))
+) : Option(String) =
+  with u <- need(state_assign_parts(f, args))
+  path_write(cx, "get()", u)
+
+-- A multi-key index was lowered to a list; print the keys bare.
+fn index_key_inline(cx : Cx, key : Sp(Expr)) : Option(String) =
+  match node_of(key) of
+    EList(es) =>
+      if is_synth(key) then
+        with parts <- need(inline_all(cx, es, Flat))
+        Some(commas(parts))
+      else
+        inline(cx, key, Flat)
+    _ => inline(cx, key, Flat)
+
+-- | A parameter as written: an optional `borrow`, the name or pattern, the
+-- annotation and the default.
+pub fn fmt_param(cx : Cx, p : Param) : String =
+  let pre =
+    if p.is_borrow then
+      "borrow "
+    else
+      ""
+  let head =
+    match p.pat of
+      Some(pt) => fmt_pat_inline(pt)
+      None => p.name
+  let base =
+    match p.ty of
+      Some(t) => "{pre}{head} : {fmt_ty(t)}"
+      None => concat(pre, head)
+  match p.dflt of
+    Some(d) => "{base} := {fmt_expr(cx, d, 0, Flat)}"
+    None => base
+
+fn fmt_params(cx : Cx, ps : List(Param)) : String =
+  commas(map(\(p) -> fmt_param(cx, p), ps))
+
+fn fmt_lam_head(cx : Cx, ps : List(Param)) : String =
+  "\\({fmt_params(cx, ps)}) ->"
+
+fn inline_neg(cx : Cx, inner : Sp(Expr), mode : Mode) : Option(String) =
+  let paren = neg_operand_needs_paren(node_of(inner))
+  with s <- need(inline(cx, inner, child_mode(paren, mode)))
+  let body = paren_if(paren, s)
+  if starts_with("-", body) then
+    Some("- {body}")
+  else
+    Some("-{body}")
+
+fn inline_if(
+  cx : Cx,
+  e : Sp(Expr),
+  mode : Mode,
+  first : Bool
+) : Option(String) =
+  match node_of(e) of
+    EIf(c, t, el) =>
+      let key =
+        if first then
+          "if"
+        else
+          "elif"
+      with sc <- need(inline(cx, c, mode))
+      with st <- need(inline(cx, t, mode))
+      with rest <- need(inline_if(cx, el, mode, false))
+      Some("{key} {sc} then {st} {rest}")
+    _ =>
+      with s <- need(inline(cx, e, mode))
+      Some("else {s}")
+
+fn inline_shape(cx : Cx, shape : Shape, mode : Mode) : Option(String) =
+  match shape of
+    SPath(lit) => Some(lit)
+    SRecv(recv) =>
+      with r <- need(inline(cx, recv, Flat))
+      Some("{paren_if(dot_recv_parens(node_of(recv)), r)}?")
+    SDot(name, recv, rest) =>
+      with r <- need(inline(cx, recv, Flat))
+      with a <- need(inline_all(cx, rest, Flat))
+      Some("{paren_if(dot_recv_parens(node_of(recv)), r)}.{name}({commas(a)})")
+    SInst(inner, names, args) =>
+      with i <- need(inline(cx, inner, mode))
+      with a <- need(inline_all(cx, args, Flat))
+      let callee = paren_if(callee_parens(node_of(inner)), i)
+      match a of
+        [] => Some("{callee}(using {commas(names)})")
+        _ => Some("{callee}({commas(a)}, using {commas(names)})")
+    SPlain(f, args) =>
+      with g <- need(inline(cx, f, mode))
+      with a <- need(inline_all(cx, args, Flat))
+      Some("{paren_if(callee_parens(node_of(f)), g)}({commas(a)})")
+
+fn inline_call(
+  cx : Cx,
+  e : Sp(Expr),
+  f : Sp(Expr),
+  args : List(Sp(Expr)),
+  mode : Mode
+) : Option(String) =
+  match fmt_interp(cx, f, args) of
+    Some(s) => Some(s)
+    None =>
+      if (not(is_with_call(args) || has_comments(cx, end_of(f), end_of(e)))) then
+        match fmt_state_stmt(cx, f, args) of
+          Some(s) => Some(s)
+          None => inline_shape(cx, call_shape(f, args), mode)
+      else
+        None
+
+fn inline_arm(cx : Cx, a : Arm, mode : Mode) : Option(String) =
+  let p = fmt_pat_inline(a.pat)
+  with b <- need(inline(cx, a.body, mode))
+  match a.guard of
+    Some(g) =>
+      with sg <- need(inline(cx, g, mode))
+      Some("{p} if {sg} => {b}")
+    None => Some("{p} => {b}")
+
+fn inline_catch(cx : Cx, a : CatchArm) : Option(String) =
+  with s <- need(inline(cx, a.body, Flat))
+  match a.binders of
+    [] => Some("{a.name} => {s}")
+    _ => Some("{a.name}({commas(a.binders)}) => {s}")
+
+fn inline_quals(cx : Cx, quals : List(Qual)) : Option(String) =
+  match quals of
+    [] => Some("")
+    q :: rest =>
+      with more <- need(inline_quals(cx, rest))
+      match q of
+        QGuard(g) =>
+          with s <- need(inline(cx, g, Flat))
+          Some(", if {s}{more}")
+        QBind(y, v) =>
+          with s <- need(inline(cx, v, Flat))
+          Some(", let {y} = {s}{more}")
+
+fn inline_update(cx : Cx, u : PathUpdate) : Option(String) =
+  match path_op_surface(u.op) of
+    (sigil, v) =>
+      with ps <- need(fmt_path(cx, u.path))
+      with vs <- need(inline(cx, v, Flat))
+      Some("{ps} {sigil} {vs}")
+
+fn inline_binary(
+  cx : Cx,
+  a : Sp(Expr),
+  b : Sp(Expr),
+  shape : (Bool, String, Bool),
+  mode : Mode
+) : Option(String) =
+  match shape of
+    (ap, op, bp) =>
+      with sa <- need(inline(cx, a, child_mode(ap, mode)))
+      with sb <- need(inline(cx, b, child_mode(bp, mode)))
+      Some("{paren_if(ap, sa)} {op} {paren_if(bp, sb)}")
+
+fn inline_record(cx : Cx, e : Sp(Expr)) : Option(String) =
+  match node_of(e) of
+    ERecord(name, fields) =>
+      with fs <- need(each_some(\(f) -> inline_named(cx, f), fields))
+      match fs of
+        [] => Some("{name} \{\}")
+        _ => Some("{name} \{ {commas(fs)} \}")
+    ERecordUpdate(base, name, fields) =>
+      with b <- need(inline(cx, base, Flat))
+      with fs <- need(each_some(\(f) -> inline_named(cx, f), fields))
+      Some("{name} \{ ..{b}, {commas(fs)} \}")
+    EPathUpdate(base, ups) =>
+      with b <- need(inline(cx, base, Flat))
+      with us <- need(each_some(\(u) -> inline_update(cx, u), ups))
+      Some("\{ {b} | {commas(us)} \}")
+    EUnboxedRecord(fields) =>
+      if not(has_comments(cx, start_of(e), end_of(e))) then
+        with fs <- need(each_some(\(f) -> inline_named(cx, f), fields))
+        match fs of
+          [] => Some("#\{\}")
+          _ => Some("#\{ {commas(fs)} \}")
+      else
+        None
+    _ => None
+
+fn inline_assign(cx : Cx, e : Sp(Expr), mode : Mode) : Option(String) =
+  match node_of(e) of
+    EAssign(x, v) =>
+      match fmt_path_assign(cx, x, v) of
+        Some(s) => Some(s)
+        None =>
+          match as_compound_assign(x, v) of
+            Some((op, rhs)) =>
+              with r <- need(inline(cx, rhs, mode))
+              Some("{x} {op}= {r}")
+            None =>
+              with r <- need(inline(cx, v, mode))
+              Some("{x} := {r}")
+    EIndexAssign(recv, key, value) =>
+      with r <- need(inline(cx, recv, mode))
+      with k <- need(index_key_inline(cx, key))
+      let target = "{paren_if(callee_parens(node_of(recv)), r)}[{k}]"
+      match as_compound(value, is_index) of
+        Some((op, rhs)) =>
+          with s <- need(inline(cx, rhs, mode))
+          Some("{target} {op}= {s}")
+        None =>
+          with s <- need(inline(cx, value, mode))
+          Some("{target} := {s}")
+    EIndexSet(recv, key, value) =>
+      with r <- need(inline(cx, recv, mode))
+      with k <- need(inline(cx, key, Flat))
+      with v <- need(inline(cx, value, Flat))
+      Some("{r}[{k}] := {v}")
+    _ => None
+
+fn inline_loop(cx : Cx, e : Sp(Expr)) : Option(String) =
+  match node_of(e) of
+    EFor(x, s, quals, body) =>
+      with ss <- need(inline(cx, s, Flat))
+      with b <- need(inline(cx, body, Flat))
+      with qs <- need(inline_quals(cx, quals))
+      Some("for {x} in {ss}{qs} do {b}")
+    EComp(head, x, s, quals) =>
+      with h <- need(inline(cx, head, Flat))
+      with ss <- need(inline(cx, s, Flat))
+      with qs <- need(inline_quals(cx, quals))
+      Some("[{h} for {x} in {ss}{qs}]")
+    EWhile(c, body) =>
+      with b <- need(inline(cx, body, Flat))
+      with sc <- need(inline(cx, c, Flat))
+      Some("while {sc} do {b}")
+    ELoop(body) =>
+      with b <- need(inline(cx, body, Flat))
+      Some("loop {b}")
+    ETransact(body, fallback) =>
+      with b <- need(inline(cx, body, Flat))
+      with f <- need(inline(cx, fallback, Flat))
+      Some("transact {b} else {f}")
+    EProbe(name, body) =>
+      with b <- need(inline(cx, body, Flat))
+      Some("probe \"{escape_plain(name)}\" do {b}")
+    ETryCatch(body, arms) =>
+      with b <- need(inline(cx, body, Flat))
+      with parts <- need(each_some(\(a) -> inline_catch(cx, a), arms))
+      Some("try {b} catch \{ {commas(parts)} \}")
+    _ => None
+
+fn inline_sugar(cx : Cx, e : Sp(Expr), mode : Mode) : Option(String) =
+  match node_of(e) of
+    EDefault(a, b) =>
+      let ap = needs_paren_at(node_of(a), level_pipe)
+      let bp = needs_paren_at(node_of(b), level_default)
+      with sa <- need(inline(cx, a, mode))
+      with sb <- need(inline(cx, b, mode))
+      Some("{paren_if(ap, sa)} ?? {paren_if(bp, sb)}")
+    ECons(h, t) =>
+      let hp = cons_operand_needs_paren(node_of(h), true)
+      let tp = cons_operand_needs_paren(node_of(t), false)
+      inline_binary(cx, h, t, (hp, "::", tp), mode)
+    EPathJoin(a, b) =>
+      let ap = path_operand_needs_paren(node_of(a), true)
+      let bp = path_operand_needs_paren(node_of(b), false)
+      inline_binary(cx, a, b, (ap, "</>", bp), mode)
+    ECompose(dir, f, g) =>
+      let op =
+        if dir == "forward" then
+          ">>"
+        else
+          "<<"
+      with sf <- need(inline(cx, f, mode))
+      with sg <- need(inline(cx, g, mode))
+      let left = paren_if(needs_paren_at(node_of(f), level_compose), sf)
+      let right = paren_if(needs_paren_at(node_of(g), level_tight), sg)
+      Some("{left} {op} {right}")
+    EOptChain(r, field) =>
+      with s <- need(inline(cx, r, mode))
+      Some("{s}?.{field}")
+    EReadPath(base, steps) =>
+      with b <- need(inline(cx, base, mode))
+      with path <- need(fmt_path(cx, steps))
+      Some("{b}.[{path}]")
+    EThrow(name, args) =>
+      match args of
+        [] => Some("throw {name}")
+        _ =>
+          with parts <- need(inline_all(cx, args, Flat))
+          Some("throw {name}({commas(parts)})")
+    ERange(pre, stop) =>
+      with parts <- need(inline_all(cx, pre, mode))
+      with s <- need(inline(cx, stop, mode))
+      Some("[{commas(parts)}..{s}]")
+    EBreak => Some("break")
+    EContinue => Some("continue")
+    EReflect(kind, name) => Some("reflect {kind} {name}")
+    EReturn(v) =>
+      with s <- need(inline(cx, v, mode))
+      Some("return {s}")
+    EAssign(_, _) => inline_assign(cx, e, mode)
+    EIndexAssign(_, _, _) => inline_assign(cx, e, mode)
+    EIndexSet(_, _, _) => inline_assign(cx, e, mode)
+    _ => inline_loop(cx, e)
+
+-- A destructuring `let p = v in body`. A formatted file keeps the author's
+-- spelling of one, so this form is only produced when there is no source.
+fn inline_let_pat(
+  cx : Cx,
+  s : Sp(Expr),
+  arms : List(Arm),
+  mode : Mode
+) : Option(String) =
+  match arms of
+    [a] =>
+      if (is_bare(cx) && not(is_layout(mode)) && not(is_some(a.guard))) then
+        with sv <- need(inline(cx, s, mode))
+        with sb <- need(inline(cx, a.body, mode))
+        Some("let {fmt_pat_inline(a.pat)} = {sv} in {sb}")
+      else
+        None
+    _ => None
+
+fn inline_list(cx : Cx, e : Sp(Expr), elems : List(Sp(Expr))) : Option(String) =
+  match elems of
+    [] => Some("[]")
+    _ =>
+      with parts <- need(inline_elems(cx, e, elems))
+      Some("[{commas(parts)}]")
+
+fn inline_pipe(
+  cx : Cx,
+  x : Sp(Expr),
+  f : Sp(Expr),
+  mode : Mode
+) : Option(String) =
+  with sx <- need(inline(cx, x, mode))
+  with sf <- need(inline(cx, f, mode))
+  let left = paren_if(needs_paren_at(node_of(x), level_pipe), sx)
+  let right = paren_if(needs_paren_at(node_of(f), level_compose), sf)
+  Some("{left} |> {right}")
+
+-- A `let ... in`, which only a delimited position can hold.
+fn inline_let(
+  cx : Cx,
+  x : String,
+  parts : (Sp(Expr), Sp(Expr)),
+  mode : Mode
+) : Option(String) =
+  match parts of
+    (v, b) =>
+      if is_layout(mode) then
+        None
+      else
+        with sv <- need(inline(cx, v, mode))
+        with sb <- need(inline(cx, b, mode))
+        Some("let {x} = {sv} in {sb}")
+
+fn inline_match(
+  cx : Cx,
+  s : Sp(Expr),
+  arms : List(Arm),
+  mode : Mode
+) : Option(String) =
+  with ss <- need(inline(cx, s, mode))
+  with parts <- need(each_some(\(a) -> inline_arm(cx, a, mode), arms))
+  Some("match {ss} of \{ {commas(parts)} \}")
+
+fn inline_index(
+  cx : Cx,
+  recv : Sp(Expr),
+  key : Sp(Expr),
+  mode : Mode
+) : Option(String) =
+  with r <- need(inline(cx, recv, mode))
+  with k <- need(index_key_inline(cx, key))
+  Some("{paren_if(callee_parens(node_of(recv)), r)}[{k}]")
+
+-- | The expression on one line, or `None` when it has no one-line form.
+pub fn inline(cx : Cx, e : Sp(Expr), mode : Mode) : Option(String) =
+  match node_of(e) of
+    EInt(n, suf) => Some(lit_text(cx, span_of(e), concat(n, suffix_word(suf))))
+    EFloat(f) => Some(float_text(cx, span_of(e), f, fmt_float(f)))
+    ENeg(inner) => inline_neg(cx, inner, mode)
+    EChar(c) => Some(fmt_char(c))
+    EBool(b) =>
+      if b then
+        Some("true")
+      else
+        Some("false")
+    EUnit => Some("()")
+    EStr(s) => Some(str_text(cx, span_of(e), s))
+    EVar(x) => Some(x)
+    EHole(name) => Some("?{name}")
+    ETuple(elems) =>
+      with parts <- need(inline_elems(cx, e, elems))
+      Some(tuple_parens(parts))
+    EList(elems) => inline_list(cx, e, elems)
+    EUnboxedTuple(elems) =>
+      with parts <- need(inline_elems(cx, e, elems))
+      Some("#({commas(parts)})")
+    EBin(op, a, b) =>
+      let ap = needs_left_paren(node_of(a), op)
+      let bp = needs_right_paren(node_of(b), op)
+      inline_binary(cx, a, b, (ap, op, bp), mode)
+    EIf(_, _, _) => inline_if(cx, e, mode, true)
+    ECall(f, args) => inline_call(cx, e, f, args, mode)
+    EPipe(x, f) => inline_pipe(cx, x, f, mode)
+    ELet(x, v, b) => inline_let(cx, x, (v, b), mode)
+    ELam(ps, body) =>
+      if not(is_synth(e)) then
+        with b <- need(inline(cx, body, Flat))
+        Some("{fmt_lam_head(cx, ps)} {b}")
+      else
+        None
+    EMatch(s, arms) =>
+      if not(is_synth(e)) then
+        inline_match(cx, s, arms, mode)
+      else
+        inline_let_pat(cx, s, arms, mode)
+    EField(r, field) =>
+      with s <- need(inline(cx, r, mode))
+      Some("{paren_if(dot_recv_parens(node_of(r)), s)}.{field}")
+    EUnboxedField(r, field) =>
+      with s <- need(inline(cx, r, mode))
+      Some("{paren_if(dot_recv_parens(node_of(r)), s)}.#{field}")
+    EIndex(recv, key) => inline_index(cx, recv, key, mode)
+    ERecord(_, _) => inline_record(cx, e)
+    ERecordUpdate(_, _, _) => inline_record(cx, e)
+    EPathUpdate(_, _) => inline_record(cx, e)
+    EUnboxedRecord(_) => inline_record(cx, e)
+    EInst(f, names) =>
+      with s <- need(inline(cx, f, mode))
+      Some("{s}(using {commas(names)})")
+    EAnn(inner, ty) =>
+      with s <- need(inline(cx, inner, Flat))
+      Some("({s} : {fmt_ty(ty)})")
+    EMask(eff, body) =>
+      with b <- need(inline(cx, body, Flat))
+      Some("mask<{eff}>({b})")
+    EHandle(_, _, _) => None
+    EMarker(_) => None
+    EVarDecl(_, _, _) => None
+    ENamedHandle(_, _, _) => None
+    _ => inline_sugar(cx, e, mode)
+
+-- Broken across lines by the layout engine ------------------------------------
+
+fn paren_doc(parens : Bool, d : Doc) : Doc =
+  if parens then
+    LCat([ltext("("), d, ltext(")")])
+  else
+    d
+
+-- A delimited sequence that stays on one line when it fits and otherwise puts
+-- one item per line, the closer on its own.
+fn seq_block(open : String, close : String, items : List(Doc)) : Doc =
+  let between = LCat([ltext(","), LLine])
+  LGroup(LCat([
+      ltext(open),
+      LNest(item_nest, LCat([
+          LSoft,
+          LCat(punctuate(between, items)),
+          LAlt(LNil, ltext(",")),
+        ])),
+      LNest(close_nest, LCat([LSoft, ltext(close)])),
+    ]))
+
+-- Whether the last argument is a list or tuple literal the call can hug:
+-- `f(a, [` ... `])` instead of breaking after the opening parenthesis.
+fn call_hugs(final : Sp(Expr)) : Bool =
+  match node_of(final) of
+    ECall(_, args) =>
+      if is_with_call(args) then
+        false
+      else
+        match split_last(args) of
+          Some((_, arg)) => call_hugs(arg)
+          None => false
+    EList(elems) =>
+      match elems of
+        [] => false
+        _ => true
+    ETuple(_) => true
+    _ => false
+
+fn operand_doc(cx : Cx, e : Sp(Expr), base : Int, paren : Bool) : Option(Doc) =
+  with d <- need(expr_doc(cx, e, base))
+  Some(paren_doc(paren, d))
+
+fn seq_items(cx : Cx, elems : List(Sp(Expr)), base : Int) : Option(List(Doc)) =
+  each_some(\(x) -> expr_doc(cx, x, base + item_nest), elems)
+
+fn tuple_docs(items : List(Doc)) : List(Doc) =
+  match items of
+    [one] => [one, LAlt(ltext(","), LNil)]
+    _ => items
+
+fn inline_doc(cx : Cx, e : Sp(Expr)) : Option(Doc) =
+  with s <- need(inline(cx, e, Flat))
+  Some(ltext(s))
+
+fn record_doc(cx : Cx, e : Sp(Expr), base : Int) : Option(Doc) =
+  with flat <- need(inline(cx, e, Flat))
+  if base % indent_unit /= 0 then
+    Some(ltext(flat))
+  else
+    let broken = fmt_record_break(cx, e, base / indent_unit)
+    if wants_break(e) then
+      Some(ltext(broken))
+    else
+      Some(LGroup(LAlt(ltext(flat), ltext(broken))))
+
+fn hug_args(
+  cx : Cx,
+  init : List(Sp(Expr)),
+  final : Sp(Expr),
+  base : Int
+) : Option(Doc) =
+  with lead <- need(each_some(\(a) -> inline(cx, a, Flat), init))
+  with d <- need(expr_doc(cx, final, base))
+  let parts = map(\(s) -> ltext("{s}, "), lead)
+  Some(LCat(append(Cons(ltext("("), parts), [d, ltext(")")])))
+
+fn args_doc(cx : Cx, args : List(Sp(Expr)), base : Int) : Option(Doc) =
+  let hugged =
+    match split_last(args) of
+      Some((init, final)) =>
+        if call_hugs(final) then
+          Some((init, final))
+        else
+          None
+      None => None
+  match hugged of
+    Some((init, final)) => hug_args(cx, init, final, base)
+    None =>
+      with items <- need(seq_items(cx, args, base))
+      Some(seq_block("(", ")", items))
+
+fn call_doc(cx : Cx, e : Sp(Expr), base : Int) : Option(Doc) =
+  match node_of(e) of
+    ECall(f, args) =>
+      match fmt_interp(cx, f, args) of
+        Some(s) => Some(ltext(s))
+        None =>
+          if (not(is_with_call(args) || has_comments(cx, end_of(f), end_of(e)))) then
+            shape_doc(cx, call_shape(f, args), base)
+          else
+            None
+    _ => None
+
+fn shape_doc(cx : Cx, shape : Shape, base : Int) : Option(Doc) =
+  match shape of
+    SPath(lit) => Some(ltext(lit))
+    SRecv(recv) =>
+      with r <- need(operand_doc(cx, recv, base, dot_recv_parens(node_of(recv))))
+      Some(LCat([r, ltext("?")]))
+    SDot(name, recv, rest) =>
+      with r <- need(operand_doc(cx, recv, base, dot_recv_parens(node_of(recv))))
+      with a <- need(args_doc(cx, rest, base))
+      Some(LCat([r, ltext(".{name}"), a]))
+    SInst(_, _, _) => None
+    SPlain(f, args) =>
+      with callee <- need(operand_doc(cx, f, base, callee_parens(node_of(f))))
+      with a <- need(args_doc(cx, args, base))
+      Some(LCat([callee, a]))
+
+-- The left spine of same-precedence operators, outermost last: the leftmost
+-- operand, then each operator with its right operand.
+fn bin_spine(
+  op : String,
+  left : Sp(Expr),
+  right : Sp(Expr),
+  acc : List((String, Sp(Expr)))
+) : (Sp(Expr), List((String, Sp(Expr)))) =
+  let rest = Cons((op, right), acc)
+  match node_of(left) of
+    EBin(o2, l2, r2) =>
+      if (binop_prec(o2) == binop_prec(op)
+          && not(needs_left_paren(node_of(left), op))) then
+        bin_spine(o2, l2, r2, rest)
+      else
+        (left, rest)
+    _ => (left, rest)
+
+fn bin_tail(
+  cx : Cx,
+  pairs : List((String, Sp(Expr))),
+  base : Int
+) : Option(List(Doc)) =
+  match pairs of
+    [] => Some([])
+    pair :: rest =>
+      match pair of
+        (op, rhs) =>
+          with od <- need(operand_doc(
+              cx,
+              rhs,
+              base + op_nest,
+              needs_right_paren(node_of(rhs), op),
+            ))
+          with more <- need(bin_tail(cx, rest, base))
+          Some(Cons(LNest(op_nest, LCat([LLine, ltext("{op} "), od])), more))
+
+fn first_op(pairs : List((String, Sp(Expr))), fallback : String) : String =
+  match pairs of
+    pair :: _ =>
+      match pair of
+        (op, _) => op
+    [] => fallback
+
+fn bin_doc(cx : Cx, e : Sp(Expr), base : Int) : Option(Doc) =
+  match node_of(e) of
+    EBin(op, a, b) =>
+      match bin_spine(op, a, b, []) of
+        (head, pairs) =>
+          let lp = needs_left_paren(node_of(head), first_op(pairs, op))
+          with hd <- need(operand_doc(cx, head, base, lp))
+          with tail <- need(bin_tail(cx, pairs, base))
+          Some(LGroup(LCat(Cons(hd, tail))))
+    _ => None
+
+fn pipe_spine(x : Sp(Expr), acc : List(Sp(Expr))) : (Sp(Expr), List(Sp(Expr))) =
+  match node_of(x) of
+    EPipe(x2, f2) => pipe_spine(x2, Cons(f2, acc))
+    _ => (x, acc)
+
+fn stage_doc(cx : Cx, stage : Sp(Expr), base : Int) : Option(Doc) =
+  let paren = needs_paren_at(node_of(stage), level_compose)
+  with d <- need(operand_doc(cx, stage, base + op_nest, paren))
+  Some(LNest(op_nest, LCat([LLine, ltext("|> "), d])))
+
+fn pipe_doc(cx : Cx, e : Sp(Expr), base : Int) : Option(Doc) =
+  match pipe_spine(e, []) of
+    (head, stages) =>
+      let paren = needs_paren_at(node_of(head), level_pipe)
+      with hd <- need(operand_doc(cx, head, base, paren))
+      with tail <- need(each_some(\(s) -> stage_doc(cx, s, base), stages))
+      Some(LGroup(LCat(Cons(hd, tail))))
+
+-- The document of an expression whose broken lines sit at column `base`.
+fn expr_doc(cx : Cx, e : Sp(Expr), base : Int) : Option(Doc) =
+  match node_of(e) of
+    ENeg(inner) =>
+      let paren = neg_operand_needs_paren(node_of(inner))
+      with d <- need(operand_doc(cx, inner, base, paren))
+      let sep =
+        match node_of(inner) of
+          ENeg(_) =>
+            if paren then
+              ""
+            else
+              " "
+          _ => ""
+      Some(LCat([ltext("-{sep}"), d]))
+    EBin(_, _, _) => bin_doc(cx, e, base)
+    EPipe(_, _) => pipe_doc(cx, e, base)
+    ECall(_, _) => call_doc(cx, e, base)
+    EList(elems) =>
+      match elems of
+        [] => Some(ltext("[]"))
+        _ =>
+          if not(has_comments(cx, start_of(e), end_of(e))) then
+            with items <- need(seq_items(cx, elems, base))
+            Some(seq_block("[", "]", items))
+          else
+            None
+    ETuple(elems) =>
+      if not(has_comments(cx, start_of(e), end_of(e))) then
+        with items <- need(seq_items(cx, elems, base))
+        Some(seq_block("(", ")", tuple_docs(items)))
+      else
+        None
+    EField(recv, field) =>
+      with r <- need(operand_doc(cx, recv, base, dot_recv_parens(node_of(recv))))
+      Some(LCat([r, ltext(".{field}")]))
+    EIndex(recv, key) =>
+      with r <- need(operand_doc(cx, recv, base, callee_parens(node_of(recv))))
+      with k <- need(index_key_inline(cx, key))
+      Some(LCat([r, ltext("[{k}]")]))
+    ERecord(_, _) => record_doc(cx, e, base)
+    ERecordUpdate(_, _, _) => record_doc(cx, e, base)
+    _ => inline_doc(cx, e)
+
+-- Render `e` with its first line starting at column `col` of a line whose
+-- continuation lines are indented `line_cols`.
+fn render_expr(
+  cx : Cx,
+  e : Sp(Expr),
+  line_cols : Int,
+  col : Int
+) : Option(String) =
+  with doc <- need(expr_doc(cx, e, line_cols))
+  let shift = line_cols - col
+  let shifted =
+    if shift == 0 then
+      doc
+    else
+      LNest(shift, doc)
+  Some(render_at(shifted, line_width, col))
+
+-- Records ---------------------------------------------------------------------
+
+fn record_lines(
+  cx : Cx,
+  fields : List(NamedExpr),
+  indent : Int
+) : List(String) =
+  map(
+      \(f) -> "{ind(indent + 1)}{f.name} = {fmt_expr(cx, f.value, indent + 1, Flat)}",
+      fields,
+    )
+
+fn fmt_record_break(cx : Cx, e : Sp(Expr), indent : Int) : String =
+  match node_of(e) of
+    ERecord(name, fields) =>
+      let body = str_join(",\n", record_lines(cx, fields, indent))
+      "{name} \{\n{body}\n{ind(indent)}\}"
+    ERecordUpdate(base, name, fields) =>
+      let spread = "{ind(indent + 1)}..{fmt_expr(cx, base, indent + 1, Flat)}"
+      let body = str_join(",\n", Cons(spread, record_lines(cx, fields, indent)))
+      "{name} \{\n{body}\n{ind(indent)}\}"
+    _ => ""
+
+fn update_lines(
+  cx : Cx,
+  ups : List(PathUpdate),
+  indent : Int,
+  first : Bool
+) : Option(List(String)) =
+  match ups of
+    [] => Some([])
+    u :: rest =>
+      with path <- need(fmt_path(cx, u.path))
+      with more <- need(update_lines(cx, rest, indent, false))
+      let lead =
+        if first then
+          "|"
+        else
+          ","
+      match path_op_surface(u.op) of
+        (sigil, value) =>
+          let v = fmt_expr(cx, value, indent + 1, Flat)
+          Some(Cons("{ind(indent)}{lead} {path} {sigil} {v}", more))
+
+fn fmt_path_update_break(
+  cx : Cx,
+  e : Sp(Expr),
+  base : Sp(Expr),
+  ups : List(PathUpdate),
+  indent : Int
+) : String =
+  let head = "\{ {fmt_expr(cx, base, indent + 1, Flat)}"
+  match update_lines(cx, ups, indent, true) of
+    Some(lines) =>
+      str_join("\n", Cons(head, append(lines, ["{ind(indent)}\}"])))
+    None => verbatim(cx, start_of(e), end_of(e))
+
+-- Statements ------------------------------------------------------------------
+
+-- | An expression in statement position, its first line unindented.
+pub fn fmt_stmt(cx : Cx, e : Sp(Expr), indent : Int) : String =
+  match fmt_open_if(cx, e, indent) of
+    Some(s) => s
+    None =>
+      let held = block_trailing_call(e) || forces_break(e)
+      let direct =
+        if not(held || has_comments(cx, start_of(e), end_of(e))) then
+          fitting(inline(cx, e, Layout), indent_col(indent))
+        else
+          None
+      match direct of
+        Some(s) => s
+        None =>
+          match fmt_trailing(cx, e, indent) of
+            Some(s) => s
+            None =>
+              match node_of(e) of
+                ELet(_, _, _) => "({fmt_expr(cx, e, indent + 1, Flat)})"
+                _ => fmt_expr_break(cx, e, indent, Layout)
+
+fn let_broken(
+  cx : Cx,
+  name : String,
+  value : Sp(Expr),
+  indent : Int,
+  from : Int
+) : Option(String) =
+  let pad = ind(indent)
+  let head = "{pad}let {name} = "
+  let inner = ind(indent + 1)
+  let one = inline(cx, value, Layout)
+  match fitting(one, text_width(head)) of
+    Some(s) => Some(concat(head, s))
+    None =>
+      match fitting(one, text_width(inner)) of
+        Some(s) => Some("{pad}let {name} =\n{inner}{s}")
+        None =>
+          if offside_body(value) then
+            Some("{pad}let {name} =\n{fmt_block(cx, value, indent + 1, from)}")
+          else
+            match lam_offside(cx, value, indent) of
+              Some(s) => Some(concat(head, s))
+              None =>
+                with broken <- need(render_expr(cx, value, text_width(pad), text_width(head)))
+                Some(concat(head, broken))
+
+fn lam_offside(cx : Cx, value : Sp(Expr), indent : Int) : Option(String) =
+  match node_of(value) of
+    ELam(ps, body) =>
+      if not(is_synth(value)) && offside_body(body) then
+        Some(
+            "{fmt_lam_head(cx, ps)}\n{fmt_block(cx, body, indent + 1, start_of(body))}",
+          )
+      else
+        None
+    _ => None
+
+-- A `let` statement, indentation included. `from` is where its leading trivia
+-- begins.
+fn fmt_let_line(
+  cx : Cx,
+  name : String,
+  value : Sp(Expr),
+  indent : Int,
+  from : Int
+) : String =
+  let breakable =
+    not(has_comments(cx, from, end_of(value))) && not(forces_break(value))
+  let direct =
+    if breakable then
+      let_broken(cx, name, value, indent, from)
+    else
+      None
+  match direct of
+    Some(s) => s
+    None =>
+      "{ind(indent)}let {name} =\n{fmt_block(cx, value, indent + 1, from)}"
+
+fn fmt_let_else_line(
+  cx : Cx,
+  head : String,
+  value : Sp(Expr),
+  fallback : Sp(Expr),
+  indent : Int
+) : String =
+  let breakable = not(multiline(head))
+    && not(has_comments(cx, end_of(value), end_of(fallback)))
+    && not(forces_break(fallback))
+  let prefix = "{head} else "
+  let direct =
+    if breakable then
+      fitting(inline(cx, fallback, Layout), text_width(prefix))
+    else
+      None
+  match direct of
+    Some(s) => concat(prefix, s)
+    None =>
+      let body = fmt_block(cx, fallback, indent + 1, end_of(value))
+      "{head}\n{ind(indent)}else\n{body}"
+
+-- Blocks ----------------------------------------------------------------------
+
+type Step = Step { rendered: String, prev: Int, next: Sp(Expr) }
+
+fn arm_body(arm : HandlerArm) : Sp(Expr) =
+  match arm of
+    HReturn(_, b) => b
+    HOp(_, _, _, b) => b
+    HOnce(_, _, b) => b
+    HVal(_, b) => b
+    HNever(_, _, b) => b
+    HFinally(b) => b
+
+fn arm_head(arm : HandlerArm, pad : String) : String =
+  match arm of
+    HReturn(x, _) => "{pad}return {x} =>"
+    HFinally(_) => "{pad}finally =>"
+    HOp(name, params, k, _) => "{pad}{name}({commas(params)}) resume {k} =>"
+    HOnce(name, params, _) => "{pad}once {name}({commas(params)}) =>"
+    HNever(name, params, _) => "{pad}never {name}({commas(params)}) =>"
+    HVal(x, _) => "{pad}val {x} ="
+
+fn is_finally(arm : HandlerArm) : Bool =
+  match arm of
+    HFinally(_) => true
+    _ => false
+
+fn fmt_dot_recv(cx : Cx, recv : Sp(Expr), indent : Int) : String =
+  paren_if(dot_recv_parens(node_of(recv)), fmt_expr(cx, recv, indent, Flat))
+
+fn flat_args(cx : Cx, args : List(Sp(Expr)), indent : Int) : String =
+  commas(map(\(a) -> fmt_expr(cx, a, indent, Flat), args))
+
+fn fmt_shape_flat(cx : Cx, shape : Shape, indent : Int) : String =
+  match shape of
+    SPath(lit) => lit
+    SRecv(recv) => "{fmt_dot_recv(cx, recv, indent)}?"
+    SDot(name, recv, rest) =>
+      "{fmt_dot_recv(cx, recv, indent)}.{name}({flat_args(cx, rest, indent)})"
+    SInst(inner, names, args) =>
+      let callee = paren_if(
+          callee_parens(node_of(inner)),
+          fmt_expr(cx, inner, indent, Flat),
+        )
+      match args of
+        [] => "{callee}(using {commas(names)})"
+        _ => "{callee}({flat_args(cx, args, indent)}, using {commas(names)})"
+    SPlain(f, args) =>
+      let callee =
+        paren_if(callee_parens(node_of(f)), fmt_expr(cx, f, indent, Flat))
+      "{callee}({flat_args(cx, args, indent)})"
+
+-- A call on one logical line, each argument free to break on its own.
+fn fmt_call_flat(
+  cx : Cx,
+  f : Sp(Expr),
+  args : List(Sp(Expr)),
+  indent : Int
+) : String =
+  match fmt_interp(cx, f, args) of
+    Some(s) => s
+    None =>
+      match fmt_state_stmt(cx, f, args) of
+        Some(s) => s
+        None => fmt_shape_flat(cx, call_shape(f, args), indent)
+
+fn last_arm_end(body : Sp(Expr), arms : List(HandlerArm)) : Int =
+  match split_last(arms) of
+    Some((_, a)) => end_of(arm_body(a))
+    None => start_of(body)
+
+fn first_binder(p : Sp(Pat)) : Option(Sp(Pat)) =
+  match node_of(p) of
+    PCtor(_, subs) =>
+      match subs of
+        first :: _ =>
+          match node_of(first) of
+            PWild => None
+            _ => Some(first)
+        [] => None
+    _ => None
+
+fn is_wild(p : Sp(Pat)) : Bool =
+  match node_of(p) of
+    PWild => true
+    _ => false
+
+-- A synthesized match is a lowered statement: a pattern `let`, a
+-- `let ... else`, or a postfix `?`.
+fn match_step(
+  cx : Cx,
+  cur : Sp(Expr),
+  s : Sp(Expr),
+  arms : List(Arm),
+  indent : Int
+) : Option(Step) =
+  let pad = ind(indent)
+  match arms of
+    [only] =>
+      let line =
+        fmt_let_line(cx, fmt_pat_inline(only.pat), s, indent, start_of(cur))
+      Some(
+          Step {
+            rendered = line,
+            prev = start_of(only.body),
+            next = only.body
+          },
+        )
+    [first, second] =>
+      if is_wild(second.pat) then
+        let head =
+          fmt_let_line(cx, fmt_pat_inline(first.pat), s, indent, start_of(cur))
+        let line = fmt_let_else_line(cx, head, s, second.body, indent)
+        Some(
+            Step {
+              rendered = line,
+              prev = end_of(second.body),
+              next = first.body
+            },
+          )
+      else
+        let v = fmt_expr(cx, s, indent, Flat)
+        let line =
+          match first_binder(first.pat) of
+            Some(p) => "{pad}let {fmt_pat_inline(p)} = {v}?"
+            None => "{pad}{v}?"
+        Some(
+            Step {
+              rendered = line,
+              prev = start_of(first.body),
+              next = first.body
+            },
+          )
+    _ => None
+
+fn with_step(
+  cx : Cx,
+  f : Sp(Expr),
+  args : List(Sp(Expr)),
+  indent : Int
+) : Option(Step) =
+  with parts <- need(split_last(args))
+  match parts of
+    (init, final) =>
+      match node_of(final) of
+        ELam(ps, body) =>
+          let head = fmt_call_flat(cx, f, init, indent)
+          let bind =
+            match ps of
+              p :: _ => "{p.name} <- "
+              [] => ""
+          Some(
+              Step {
+                rendered = "{ind(indent)}with {bind}{head}",
+                prev = start_of(body),
+                next = body
+              },
+            )
+        _ => None
+
+fn var_step(
+  cx : Cx,
+  x : String,
+  v : Sp(Expr),
+  b : Sp(Expr),
+  indent : Int
+) : Step =
+  let pad = ind(indent)
+  let plain = "{pad}var {x} := {fmt_expr(cx, v, indent, Flat)}"
+  let line =
+    match node_of(v) of
+      EAnn(inner, ty) =>
+        if is_synth(v) then
+          "{pad}var {x} : {fmt_ty(ty)} := {fmt_expr(cx, inner, indent, Flat)}"
+        else
+          plain
+      _ => plain
+  Step { rendered = line, prev = end_of(v), next = b }
+
+-- The statement at the head of a block, when `cur` is one, with the offset its
+-- trivia ends at and the rest of the block.
+fn block_step(cx : Cx, cur : Sp(Expr), indent : Int) : Option(Step) =
+  let pad = ind(indent)
+  match node_of(cur) of
+    ELet(x, v, b) =>
+      let line =
+        if x == "_" then
+          concat(pad, fmt_stmt(cx, v, indent))
+        else
+          fmt_let_line(cx, x, v, indent, start_of(cur))
+      Some(Step { rendered = line, prev = end_of(v), next = b })
+    EVarDecl(x, v, b) => Some(var_step(cx, x, v, b, indent))
+    ECall(f, args) =>
+      if is_with_call(args) then
+        with_step(cx, f, args, indent)
+      else
+        None
+    EHandle(body, arms, _) =>
+      if is_synth(cur) then
+        let inner = fmt_handler_arms(cx, arms, indent + 1, start_of(cur))
+        Some(
+            Step {
+              rendered = "{pad}with handler\n{inner}",
+              prev = last_arm_end(body, arms),
+              next = body
+            },
+          )
+      else
+        None
+    ENamedHandle(f, body, arms) =>
+      let inner = fmt_handler_arms(cx, arms, indent + 1, start_of(cur))
+      Some(
+          Step {
+            rendered = "{pad}with {f} <- handler\n{inner}",
+            prev = last_arm_end(body, arms),
+            next = body
+          },
+        )
+    EMatch(s, arms) =>
+      if is_synth(cur) then
+        match_step(cx, cur, s, arms, indent)
+      else
+        None
+    _ => None
+
+fn block_go(
+  cx : Cx,
+  cur : Sp(Expr),
+  indent : Int,
+  prev : Int,
+  acc : List(String)
+) : List(String) =
+  let lead = lead_comments(cx, prev, start_of(cur), indent)
+  match block_step(cx, cur, indent) of
+    None => Cons("{lead}{ind(indent)}{fmt_stmt(cx, cur, indent)}", acc)
+    Some(step) =>
+      let base = concat(lead, step.rendered)
+      let trail =
+        if not(multiline(step.rendered)) then
+          trailing_comment(cx, step.prev)
+        else
+          None
+      let placed =
+        match trail of
+          Some((text, stop)) => ("{base}  {text}", stop)
+          None => (base, step.prev)
+      match placed of
+        (line, after) =>
+          if is_marker(step.next, "with") then
+            Cons(line, acc)
+          else
+            block_go(cx, step.next, indent, after, Cons(line, acc))
+
+-- | A block body: one statement per line at `indent`, comments from `from`
+-- onward carried along.
+pub fn fmt_block(cx : Cx, e : Sp(Expr), indent : Int, from : Int) : String =
+  str_join("\n", reverse(block_go(cx, e, indent, from, [])))
+
+-- A call whose last argument is a lambda, as `head fn(params)` over a block.
+fn fmt_trailing(cx : Cx, e : Sp(Expr), indent : Int) : Option(String) =
+  match node_of(e) of
+    ECall(f, args) =>
+      with parts <- need(split_last(args))
+      match parts of
+        (init, final) =>
+          match node_of(final) of
+            ELam(ps, body) =>
+              let head =
+                match dot_parts(f, init) of
+                  Some((name, recv, rest)) =>
+                    match rest of
+                      [] => "{fmt_dot_recv(cx, recv, indent)}.{name}"
+                      _ => fmt_call_flat(cx, f, init, indent)
+                  None => fmt_call_flat(cx, f, init, indent)
+              let params =
+                match ps of
+                  [] => ""
+                  _ => "({fmt_params(cx, ps)})"
+              let block = fmt_block(cx, body, indent + 1, start_of(final))
+              Some("{head} fn{params}\n{block}")
+            _ => None
+    _ => None
+
+-- The arms of an `if` chain that ends in the unit the parser supplied.
+fn if_arms(e : Sp(Expr)) : Option(List((Sp(Expr), Sp(Expr)))) =
+  match node_of(e) of
+    EIf(c, t, el) =>
+      match node_of(el) of
+        EUnit => Some([(c, t)])
+        _ =>
+          with rest <- need(if_arms(el))
+          Some(Cons((c, t), rest))
+    _ => None
+
+fn open_if_parts(
+  cx : Cx,
+  arms : List((Sp(Expr), Sp(Expr))),
+  indent : Int,
+  first : Bool
+) : List(String) =
+  match arms of
+    [] => []
+    arm :: rest =>
+      match arm of
+        (c, t) =>
+          let lead =
+            if first then
+              "if"
+            else
+              "{ind(indent)}elif"
+          let block = fmt_block(cx, t, indent + 1, end_of(c))
+          Cons(
+              "{lead} {fmt_head(cx, c, indent)} then\n{block}",
+              open_if_parts(cx, rest, indent, false),
+            )
+
+-- An `if` with no `else`: the chain ends in a unit the parser supplied.
+fn fmt_open_if(cx : Cx, e : Sp(Expr), indent : Int) : Option(String) =
+  with arms <- need(if_arms(e))
+  Some(str_join("\n", open_if_parts(cx, arms, indent, true)))
+
+fn handler_arm_lines(
+  cx : Cx,
+  arms : List(HandlerArm),
+  indent : Int,
+  prev : Int
+) : List((Bool, String)) =
+  match arms of
+    [] => []
+    arm :: rest =>
+      let body = arm_body(arm)
+      let head = arm_head(arm, ind(indent))
+      let lead = lead_comments(cx, prev, start_of(body), indent)
+      let tail =
+        fmt_arm_body(cx, body, indent, (text_width(head), start_of(body)))
+      Cons(
+          (is_finally(arm), "{lead}{head}{tail}"),
+          handler_arm_lines(cx, rest, indent, end_of(body)),
+        )
+
+fn arm_text(p : (Bool, String)) : String =
+  match p of
+    (_, s) => s
+
+fn arm_is_finally(p : (Bool, String)) : Bool =
+  match p of
+    (b, _) => b
+
+-- | The arms of a handler, one per line, with any `finally` arm last.
+pub fn fmt_handler_arms(
+  cx : Cx,
+  arms : List(HandlerArm),
+  indent : Int,
+  from : Int
+) : String =
+  let lines = handler_arm_lines(cx, arms, indent, from)
+  let ordered = append(
+      filter(\(l) -> not(arm_is_finally(l)), lines),
+      filter(arm_is_finally, lines),
+    )
+  str_join("\n", map(arm_text, ordered))
+
+-- Layout ----------------------------------------------------------------------
+
+-- | An expression whose first line starts at indentation level `indent`: on
+-- one line when it fits, broken otherwise.
+pub fn fmt_expr(cx : Cx, e : Sp(Expr), indent : Int, mode : Mode) : String =
+  let direct =
+    if not(wants_break(e)) then
+      fitting(inline(cx, e, mode), indent_col(indent))
+    else
+      None
+  match direct of
+    Some(s) => s
+    None => fmt_expr_break(cx, e, indent, mode)
+
+-- A scrutinee or condition: one line, or parenthesized and broken.
+fn fmt_head(cx : Cx, e : Sp(Expr), indent : Int) : String =
+  let direct =
+    if not(wants_break(e)) then
+      fitting(inline(cx, e, Flat), indent_col(indent) + head_reserve)
+    else
+      None
+  match direct of
+    Some(s) => s
+    None => "({fmt_expr_break(cx, e, indent + 1, Flat)})"
+
+-- The body of an arm whose head already takes `used` columns: after the arrow
+-- when it fits, as a block under it otherwise. `at` is `(used, from)`.
+fn fmt_arm_body(cx : Cx, b : Sp(Expr), indent : Int, at : (Int, Int)) : String =
+  match at of
+    (used, from) =>
+      let direct =
+        if (not(forces_break(b) || has_comments(cx, from, end_of(b)))) then
+          fitting(inline(cx, b, Layout), used + 1)
+        else
+          None
+      match direct of
+        Some(s) => " {s}"
+        None => "\n{fmt_block(cx, b, indent + 1, from)}"
+
+fn inline_or_expr(cx : Cx, e : Sp(Expr), indent : Int, mode : Mode) : String =
+  match inline(cx, e, mode) of
+    Some(s) => s
+    None => fmt_expr(cx, e, indent, mode)
+
+fn fmt_guard(cx : Cx, a : Arm, indent : Int) : String =
+  match a.guard of
+    Some(g) => " if {inline_or_expr(cx, g, indent, Flat)}"
+    None => ""
+
+fn inline_or_verbatim(cx : Cx, e : Sp(Expr)) : String =
+  match inline(cx, e, Flat) of
+    Some(s) => s
+    None => verbatim(cx, start_of(e), end_of(e))
+
+fn rendered_or(cx : Cx, e : Sp(Expr), indent : Int) : Option(String) =
+  render_expr(cx, e, indent_col(indent), indent_col(indent))
+
+fn fmt_assign_break(cx : Cx, x : String, v : Sp(Expr), indent : Int) : String =
+  match fmt_path_assign(cx, x, v) of
+    Some(s) => s
+    None =>
+      match as_compound_assign(x, v) of
+        Some((op, rhs)) => "{x} {op}= {fmt_expr(cx, rhs, indent, Flat)}"
+        None => "{x} := {fmt_expr(cx, v, indent, Flat)}"
+
+fn fmt_control_break(
+  cx : Cx,
+  e : Sp(Expr),
+  indent : Int,
+  mode : Mode
+) : String =
+  let layout = is_layout(mode)
+  match node_of(e) of
+    EHandle(body, arms, partial) =>
+      if layout && not(partial) then
+        fmt_handle_layout(cx, body, arms, indent)
+      else
+        fmt_handle_flat(cx, e, indent, mode)
+    ETryCatch(_, _) =>
+      if layout then
+        fmt_trycatch_layout(cx, e, indent)
+      else
+        inline_or_verbatim(cx, e)
+    EFor(_, _, _, _) =>
+      if layout then
+        fmt_for_layout(cx, e, indent)
+      else
+        inline_or_verbatim(cx, e)
+    ETransact(body, fallback) =>
+      if layout then
+        let first = fmt_block(cx, body, indent + 1, start_of(e))
+        let second = fmt_block(cx, fallback, indent + 1, end_of(body))
+        "transact\n{first}\n{ind(indent)}else\n{second}"
+      else
+        inline_or_verbatim(cx, e)
+    EProbe(name, body) =>
+      if layout then
+        let block = fmt_block(cx, body, indent + 1, start_of(body))
+        "probe \"{escape_plain(name)}\" do\n{block}"
+      else
+        inline_or_verbatim(cx, e)
+    EWhile(c, body) =>
+      if layout then
+        "while {fmt_head(cx, c, indent)} do\n{fmt_block(cx, body, indent + 1, end_of(c))}"
+      else
+        inline_or_verbatim(cx, e)
+    ELoop(body) =>
+      if layout then
+        "loop\n{fmt_block(cx, body, indent + 1, start_of(body))}"
+      else
+        inline_or_verbatim(cx, e)
+    _ => inline_or_verbatim(cx, e)
+
+-- | The broken form of an expression: the shape it takes when one line will
+-- not do.
+pub fn fmt_expr_break(cx : Cx, e : Sp(Expr), indent : Int, mode : Mode) : String =
+  let layout = is_layout(mode)
+  match node_of(e) of
+    EMatch(s, arms) =>
+      if layout then
+        fmt_match_layout(cx, s, arms, indent)
+      else
+        fmt_match_flat(cx, e, indent, mode)
+    EIf(c, t, el) =>
+      if layout then
+        fmt_if_layout(cx, e, indent)
+      else
+        let sc = inline_or_expr(cx, c, indent, mode)
+        let st = fmt_expr(cx, t, indent + 1, mode)
+        let se = fmt_expr(cx, el, indent + 1, mode)
+        "if {sc}\n{ind(indent + 1)}then {st}\n{ind(indent + 1)}else {se}"
+    ELet(x, v, b) =>
+      if layout then
+        "({fmt_expr(cx, e, indent + 1, Flat)})"
+      else
+        let sv = fmt_expr(cx, v, indent, mode)
+        "let {x} = {sv} in\n{ind(indent)}{fmt_expr(cx, b, indent, mode)}"
+    EPipe(x, f) =>
+      match rendered_or(cx, e, indent) of
+        Some(s) => s
+        None => fmt_pipe_break(cx, x, f, indent, mode)
+    ECall(f, args) =>
+      if has_comments(cx, end_of(f), end_of(e)) then
+        verbatim(cx, start_of(e), end_of(e))
+      else
+        match rendered_or(cx, e, indent) of
+          Some(s) => s
+          None => fmt_call_flat(cx, f, args, indent)
+    EBin(_, _, _) => rendered_or_inline(cx, e, indent)
+    EList(_) => rendered_or_inline(cx, e, indent)
+    ETuple(_) => rendered_or_inline(cx, e, indent)
+    ELam(ps, body) =>
+      if layout && not(is_synth(e)) && offside_body(body) then
+        "{fmt_lam_head(cx, ps)}\n{fmt_block(cx, body, indent + 1, start_of(body))}"
+      else
+        inline_or_verbatim(cx, e)
+    EVarDecl(_, _, _) => trim_start(fmt_block(cx, e, indent, start_of(e)))
+    ENamedHandle(_, _, _) => trim_start(fmt_block(cx, e, indent, start_of(e)))
+    EAssign(x, v) => fmt_assign_break(cx, x, v, indent)
+    ERecord(_, _) => fmt_record_break(cx, e, indent)
+    ERecordUpdate(_, _, _) => fmt_record_break(cx, e, indent)
+    EPathUpdate(base, ups) => fmt_path_update_break(cx, e, base, ups, indent)
+    _ => fmt_control_break(cx, e, indent, mode)
+
+fn rendered_or_inline(cx : Cx, e : Sp(Expr), indent : Int) : String =
+  match rendered_or(cx, e, indent) of
+    Some(s) => s
+    None => inline_or_verbatim(cx, e)
+
+fn match_arm_lines(
+  cx : Cx,
+  arms : List(Arm),
+  indent : Int,
+  prev : Int
+) : List(String) =
+  match arms of
+    [] => []
+    a :: rest =>
+      let lead = lead_comments(cx, prev, span_of(a.pat).lo, indent)
+      let head =
+        "{ind(indent)}{fmt_pat(a.pat, indent)}{fmt_guard(cx, a, indent)} =>"
+      let from =
+        match a.guard of
+          Some(g) => end_of(g)
+          None => span_of(a.pat).hi
+      let body = fmt_arm_body(cx, a.body, indent, (text_width(head), from))
+      Cons(
+          "{lead}{head}{body}",
+          match_arm_lines(cx, rest, indent, end_of(a.body)),
+        )
+
+fn fmt_match_layout(
+  cx : Cx,
+  scrut : Sp(Expr),
+  arms : List(Arm),
+  indent : Int
+) : String =
+  let s = fmt_head(cx, scrut, indent)
+  let lines = match_arm_lines(cx, arms, indent + 1, end_of(scrut))
+  "match {s} of\n{str_join("\n", lines)}"
+
+fn flat_arm(
+  cx : Cx,
+  a : Arm,
+  indent : Int,
+  mode : Mode,
+  trail : String
+) : String =
+  let ind1 = ind(indent + 1)
+  let ind2 = ind(indent + body_depth)
+  let p = concat(fmt_pat(a.pat, indent + 1), fmt_guard(cx, a, indent + 1))
+  let body = inline(cx, a.body, mode)
+  let reserve = text_width(trail)
+  let one =
+    match body of
+      Some(b) => fitting(Some("{p} => {b}"), text_width(ind1) + reserve)
+      None => None
+  match one of
+    Some(line) => "{ind1}{line}{trail}"
+    None =>
+      match fitting(body, text_width(ind2) + reserve) of
+        Some(b) => "{ind1}{p} =>\n{ind2}{b}{trail}"
+        None =>
+          let broken = fmt_expr_break(cx, a.body, indent + body_depth, mode)
+          "{ind1}{p} =>\n{ind2}{broken}{trail}"
+
+fn flat_arms(
+  cx : Cx,
+  arms : List(Arm),
+  indent : Int,
+  mode : Mode
+) : List(String) =
+  match arms of
+    [] => []
+    [final] => [flat_arm(cx, final, indent, mode, "")]
+    a :: rest =>
+      Cons(
+          flat_arm(cx, a, indent, mode, ","),
+          flat_arms(cx, rest, indent, mode),
+        )
+
+fn fmt_match_flat(cx : Cx, e : Sp(Expr), indent : Int, mode : Mode) : String =
+  match node_of(e) of
+    EMatch(s, arms) =>
+      let head = inline_or_expr(cx, s, indent, mode)
+      let lines = str_join("\n", flat_arms(cx, arms, indent, mode))
+      "match {head} of \{\n{lines}\n{ind(indent)}\}"
+    _ => ""
+
+fn elif_parts(
+  cx : Cx,
+  cur : Sp(Expr),
+  indent : Int,
+  last_then : Int
+) : List(String) =
+  match node_of(cur) of
+    EIf(c, t, el) =>
+      let block = fmt_block(cx, t, indent + 1, end_of(c))
+      Cons(
+          "{ind(indent)}elif {fmt_head(cx, c, indent)} then\n{block}",
+          elif_parts(cx, el, indent, end_of(t)),
+        )
+    _ => ["{ind(indent)}else\n{fmt_block(cx, cur, indent + 1, last_then)}"]
+
+fn fmt_if_layout(cx : Cx, e : Sp(Expr), indent : Int) : String =
+  match node_of(e) of
+    EIf(c, t, el) =>
+      let block = fmt_block(cx, t, indent + 1, end_of(c))
+      let first = "if {fmt_head(cx, c, indent)} then\n{block}"
+      str_join("\n", Cons(first, elif_parts(cx, el, indent, end_of(t))))
+    _ => ""
+
+fn fmt_pipe_break(
+  cx : Cx,
+  x : Sp(Expr),
+  f : Sp(Expr),
+  indent : Int,
+  mode : Mode
+) : String =
+  let is_let =
+    match node_of(x) of
+      ELet(_, _, _) => true
+      _ => false
+  let left =
+    if is_layout(mode) && is_let then
+      "({fmt_expr(cx, x, indent + 1, Flat)})"
+    else
+      paren_if(
+          needs_paren_at(node_of(x), level_pipe),
+          fmt_expr(cx, x, indent, mode),
+        )
+  let right = paren_if(
+      needs_paren_at(node_of(f), level_compose),
+      inline_or_expr(cx, f, indent + 1, Flat),
+    )
+  "{left}\n{ind(indent)}  |> {right}"
+
+fn with_word(partial : Bool) : String =
+  if partial then
+    "with partial"
+  else
+    "with"
+
+fn fmt_handle_layout(
+  cx : Cx,
+  body : Sp(Expr),
+  arms : List(HandlerArm),
+  indent : Int
+) : String =
+  let inner = fmt_handler_arms(cx, arms, indent + 1, end_of(body))
+  "handle {fmt_head(cx, body, indent)} with\n{inner}"
+
+fn fmt_handle_flat(cx : Cx, e : Sp(Expr), indent : Int, mode : Mode) : String =
+  match node_of(e) of
+    EHandle(body, arms, partial) =>
+      let pad = ind(indent + 1)
+      let lines = map(
+          \(a) -> "{arm_head(a, pad)} {fmt_expr(cx, arm_body(a), indent + 1, mode)}",
+          arms,
+        )
+      let head = fmt_expr(cx, body, indent, mode)
+      let inner = str_join(",\n", lines)
+      "handle {head} {with_word(partial)} \{\n{inner}\n{ind(indent)}\}"
+    _ => ""
+
+fn catch_lines(
+  cx : Cx,
+  arms : List(CatchArm),
+  indent : Int,
+  prev : Int
+) : List(String) =
+  match arms of
+    [] => []
+    a :: rest =>
+      let lead = lead_comments(cx, prev, a.span.lo, indent)
+      let head =
+        match a.binders of
+          [] => "{ind(indent)}{a.name} =>"
+          _ => "{ind(indent)}{a.name}({commas(a.binders)}) =>"
+      let body =
+        fmt_arm_body(cx, a.body, indent, (text_width(head), start_of(a.body)))
+      Cons("{lead}{head}{body}", catch_lines(cx, rest, indent, end_of(a.body)))
+
+fn fmt_trycatch_layout(cx : Cx, e : Sp(Expr), indent : Int) : String =
+  match node_of(e) of
+    ETryCatch(body, arms) =>
+      let block = fmt_block(cx, body, indent + 1, start_of(e))
+      let lines =
+        str_join("\n", catch_lines(cx, arms, indent + 1, end_of(body)))
+      "try\n{block}\n{ind(indent)}catch\n{lines}"
+    _ => ""
+
+fn fmt_qual(cx : Cx, q : Qual, indent : Int) : String =
+  match q of
+    QGuard(g) => "if {inline_or_expr(cx, g, indent, Flat)}"
+    QBind(y, v) => "let {y} = {inline_or_expr(cx, v, indent, Flat)}"
+
+fn qual_end(q : Qual) : Int =
+  match q of
+    QGuard(g) => end_of(g)
+    QBind(_, v) => end_of(v)
+
+fn fmt_for_layout(cx : Cx, e : Sp(Expr), indent : Int) : String =
+  match node_of(e) of
+    EFor(x, s, quals, body) =>
+      let head = "for {x} in {fmt_head(cx, s, indent)}"
+      let rest = map(
+          \(q) -> concat(ind(indent + body_depth), fmt_qual(cx, q, indent + body_depth)),
+          quals,
+        )
+      let from =
+        match split_last(quals) of
+          Some((_, q)) => qual_end(q)
+          None => end_of(s)
+      let block = fmt_block(cx, body, indent + 1, from)
+      "{str_join(",\n", Cons(head, rest))} do\n{block}"
+    _ => ""

@@ -1,0 +1,78 @@
+-- | Resolve lexical names and print a small language with unique local IDs.
+import Data.Index (..)
+import Data.Environment (..)
+import Data.String.Builder (..)
+import Test (expect_equal)
+import Control.Fresh (Fresh, run_fresh)
+import Data.Name (fresh_binder, name_id, bound_name)
+
+type Local = LocalValue
+
+type Expr
+  = Lit(Int)
+  | Var(String)
+  | Lam(String, Expr)
+  | Apply(Expr, Expr)
+  | LetIn(String, Expr, Expr)
+
+type Decl = Decl { name: String, body: Expr }
+
+fn render(
+  globals : Map(String, Decl),
+  env : Environment(Local, Int),
+  b : TextBuilder,
+  e : Expr
+) : Result(TextBuilder, String) ! {Fresh} =
+  match e of
+    Lit(n) => Ok(text_int(b, n))
+    Var(x) =>
+      match env_lookup(env, x) of
+        Some((_, i)) => Ok(text_int(text_append(b, "%"), i))
+        None =>
+          if map_member(x, globals) then
+            Ok(text_append(b, x))
+          else
+            Err("unknown {x}")
+    Lam(x, body) => bind_body(globals, env, text_append(b, "fn "), x, body)
+    Apply(f, arg) =>
+      let left = render(globals, env, text_append(b, "("), f)?
+      let right = render(globals, env, text_append(left, " "), arg)?
+      Ok(text_append(right, ")"))
+    LetIn(x, rhs, body) =>
+      let value = render(globals, env, text_append(b, "let "), rhs)?
+      bind_body(globals, env, text_append(value, " as "), x, body)
+
+fn bind_body(
+  globals : Map(String, Decl),
+  env : Environment(Local, Int),
+  b : TextBuilder,
+  x : String,
+  body : Expr
+) : Result(TextBuilder, String) ! {Fresh} =
+  let binder = fresh_binder(x)
+  let i = name_id(bound_name(binder))
+  let prefix = text_append(text_int(text_append(b, "%"), i), " -> ")
+  render(globals, env_bind(env, binder, i), prefix, body)
+
+fn compile_expr(ds : List(Decl), e : Expr) =
+  match index_by(\(d) -> d.name, ds) of
+    Err(Duplicate(x, _, _)) => Err("duplicate {x}")
+    Ok(globals) =>
+      let b = run_fresh(\() -> render(globals, env_empty, text_empty, e))?
+      Ok(text_finish(b))
+
+fn lexical_application() =
+  let shadow = LetIn("x", Var("x"), Var("x"))
+  let e = Lam("x", Apply(shadow, Var("x")))
+  expect_equal(Ok("fn %0 -> (let %0 as %1 -> %1 %0)"), compile_expr([], e))
+
+fn declarations_before_references() =
+  let f = Decl { name = "f", body = Lit(1) }
+  expect_equal(Err("duplicate f"), compile_expr([f, f], Var("missing")))
+  expect_equal(Err("unknown missing"), compile_expr([f], Var("missing")))
+  expect_equal(Ok("(f 1)"), compile_expr([f], Apply(Var("f"), f.body)))
+
+fn main() =
+  lexical_application()
+  declarations_before_references()
+  print(true)

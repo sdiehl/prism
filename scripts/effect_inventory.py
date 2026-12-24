@@ -51,7 +51,13 @@ def programs():
         "tests/fixtures/language/multishot/state_placement.pr",
         "tests/fixtures/language/recursion/scheme_effects.pr",
         "tests/fixtures/parser/self_parse.pr",
+        "tests/stdlib_fixtures/analysis_laws.pr",
+        "tests/stdlib_fixtures/collection_laws.pr",
+        "tests/stdlib_fixtures/guest_language.pr",
         "tests/stdlib_fixtures/recursion_laws.pr",
+        "tests/stdlib_fixtures/scopes.pr",
+        "tests/stdlib_fixtures/traversal.pr",
+        "tests/stdlib_fixtures/unification.pr",
     ):
         cases.update((path, Path(".")) for path in Path(".").glob(pattern))
     for root in (Path("packages"), Path("examples")):

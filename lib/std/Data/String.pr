@@ -17,11 +17,10 @@
 -- count. Builder bounds assume the accumulator is threaded linearly.
 
 import Data.Char (is_space, to_upper_c, to_lower_c)
-import Data.List (reverse)
+import Data.List (reverse, map)
 
 -- | Join a list of strings, placing `sep` between adjacent elements.
--- Time complexity: O(kN) in the worst case for `k` strings and `N` output bytes,
--- because the immutable suffix is copied repeatedly.
+-- Time complexity: O(k + N) for `k` strings and `N` output bytes.
 --
 -- ```prism
 -- str_join(", ", ["a", "b", "c"])
@@ -33,7 +32,7 @@ pub fn str_join(sep, xs) =
   match xs of
     [] => ""
     [x] => x
-    x :: rest => concat(x, concat(sep, str_join(sep, rest)))
+    x :: rest => concat_all(x :: map(\(part) -> concat(sep, part), rest))
 
 -- | `s` repeated `n` times (the empty string when `n <= 0`).
 -- Time complexity: O(n^2 * |s|), because each immutable suffix is copied again.
@@ -83,7 +82,7 @@ pub fn pad_right(s, w) =
     concat(s, str_repeat(" ", pad))
 
 -- | Join a list of strings with newlines between them.
--- Time complexity: the same O(kN) worst-case bound as `str_join`.
+-- Time complexity: the same O(k + N) bound as `str_join`.
 --
 -- ```prism
 -- lines_of(["one", "two"])

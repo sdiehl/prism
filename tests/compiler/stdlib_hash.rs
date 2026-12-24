@@ -80,7 +80,14 @@ fn covers_the_whole_library() {
         // key by canonical symbol (`Module.name` public, `Module@name` private);
         // shapes/classes/instances key by bare name, so defs are the reliable
         // per-module witness.
-        for (module, _) in prism::stdlib::STDLIB {
+        for (module, src) in prism::stdlib::STDLIB {
+            // A module that only re-exports another has nothing of its own.
+            let own = src.lines().map(str::trim).any(|line| {
+                !(line.is_empty() || line.starts_with("--") || line.starts_with("pub import "))
+            });
+            if !own {
+                continue;
+            }
             let dot = format!("{module}.");
             let at = format!("{module}@");
             let covered = h

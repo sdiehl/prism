@@ -300,7 +300,7 @@ The span the failure record points at: the token at the furthest position reache
 
 ### `cursor_message`
 
-```prism,sig,h-978e46ee683acd3b008f736decfe18e68f6b65ac94556c4b1a6ca41e34f7c7b9
+```prism,sig,h-fc6c6fa42a7432467fdaa1f269285554d2d341ea37a39b8bc355f14ecd76d55b
 cursor_message : (Syntax.Cursor.Cursor) -> String
 ```
 
@@ -332,7 +332,7 @@ The stable code an unmet expectation carries: the parser's end-of-input code whe
 
 ### `cursor_diagnostic`
 
-```prism,sig,h-85ce9082910a5fedd01c3435ae22007e24944df547aa452db6cda800f7613b77
+```prism,sig,h-8cd081cb85b01d85c4ec40c8589bef3eee4d4d008ae9f3ebd69d07f0228c5bca
 cursor_diagnostic : (Syntax.Cursor.Cursor) -> Syntax.Diagnostic.Diagnostic
 ```
 

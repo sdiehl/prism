@@ -2746,7 +2746,7 @@ The `test_failed` JSON event carries a `property` object with `original`, `shrun
 
 ## 13. Modules {#modules}
 
-A file is a module and a directory is a namespace prefix: `import Data.Map` loads `Data/Map.pr`. A project is a `prism.toml` manifest plus a source tree, resolved from the project root. A single-file program is one module.
+A file is a module and a directory is a namespace prefix: `import Data.Map` loads `Data/Map.pr`. A project is a manifest (`prism.pr` or `prism.toml`) plus a source tree, resolved from the project root. A single-file program is one module.
 
 `import M` brings `M`'s exports into scope under qualified names; `import M (a, b)` also brings `a` and `b` into bare scope; `import M as N` adds the alias `N`. The `pub` modifier on a declaration makes it visible to importers; `pub import M (x)` re-exports `x` through the importing module. An **opaque type** exports its name but not its constructors.
 
@@ -2843,7 +2843,20 @@ The diagnostic names every module exporting the contested name and asks for a qu
 
 ### 13.1 Projects {#projects}
 
-A single `.pr` file compiles on its own (`prism file.pr`), resolving imports relative to its own directory. A multi-file program is a **project**: a `prism.toml` manifest at the root plus a `src/` tree, where dotted module paths resolve from the source root rather than from the entry file's location. The smallest manifest names the package, release, owners, license, and entry point:
+A single `.pr` file compiles on its own (`prism file.pr`), resolving imports relative to its own directory. A file inside a project also sees the project's source tree and dependencies, so any file of a package builds as an entry. A multi-file program is a **project**: a manifest at the root plus a `src/` tree, where dotted module paths resolve from the source root rather than from the entry file's location. The manifest is `prism.pr`, a Prism file whose `config()` returns a `Project` from the standard library. It may import the standard library and nothing else, must be pure, and is evaluated under a step budget. The smallest one names the package, release, owners, and license, and takes `src/main.pr` as its entry:
+
+```prism,no_run
+import Project (..)
+
+fn config() : Project =
+  { project("myapp", "0.1.0")
+  | authors = ["A. Developer <dev@example.com>"]
+  , maintainers = ["dev@example.com"]
+  , license = "MIT"
+  }
+```
+
+A `prism.toml` describes the same project and is read when the directory has no `prism.pr`. When both exist `prism.pr` is the manifest: an error in it is reported, never replaced by the TOML file. The same project as TOML:
 
 ```toml
 [package]
@@ -2857,7 +2870,7 @@ license = "MIT"
 entry = "src/main.pr"
 ```
 
-Inside a project, the everyday verbs default to the nearest enclosing manifest: `prism build` compiles it to a native binary under a `target/` directory at the project root (rustc-style), named after the package; `prism build --watch` keeps that compiler session resident and rebuilds after project or path-dependency source edits; a bare `prism run` builds and executes that native binary, forwarding arguments after `--` and its exit status; interpreter-only flags such as `--record`, `--lineage`, `--durable`, and `--defer-holes` instead interpret the project entry. `prism check` and `prism test` operate on the project and take the same `--watch`, and `prism clean` removes `target/`. `prism run <path>` interprets an explicitly named file or project directly, while a single file is built natively with the bare top-level form `prism file.pr`. The manifest keys are:
+Inside a project, the everyday verbs default to the nearest enclosing manifest: `prism build` compiles it to a native binary under a `target/` directory at the project root (rustc-style), named after the package; `prism build --watch` keeps that compiler session resident and rebuilds after project or path-dependency source edits; a bare `prism run` builds and executes that native binary, forwarding arguments after `--` and its exit status; interpreter-only flags such as `--record`, `--lineage`, `--durable`, and `--defer-holes` instead interpret the project entry. `prism check` and `prism test` operate on the project and take the same `--watch`, and `prism clean` removes `target/`. `prism run <path>` interprets an explicitly named file or project directly, while a single file is built natively with the bare top-level form `prism file.pr`. The TOML keys follow; the `Project` record carries the same fields under snake case names, with `source_dir` for `src` and `dependencies`, `lints`, and `flags` as lists:
 
 | Key                                              | Section     | Required           | Meaning                                                                   |
 | ------------------------------------------------ | ----------- | ------------------ | ------------------------------------------------------------------------- |
@@ -2896,11 +2909,15 @@ http = { git = "github.com/prism-lang/http", version = "stable" }
 
 The table form `path = "../geometry"` names a local Prism project, and the bare string form is a path shorthand unless it starts with the `prism-core-hash-v2:` scheme prefix. Path dependencies are editable source roots: they extend the module search path and deliberately remain tied to the local filesystem while developing.
 
-`prism check --licenses` prints each transitive dependency and its validated SPDX identifier. It is a short audit view for spotting licenses such as `AGPL-3.0-only`; it does not print license-file contents.
+`prism check --licenses` prints each transitive dependency and its validated SPDX identifier. It is a short audit view for spotting licenses such as `AGPL-3.0-only`; it does not print license-file contents. A vendored dependency is audited from its bundles, which record the license of every package beneath it.
 
 A hash dependency names a source bundle directly and is already the exact accountable identity the build will use. A git dependency names an opaque `version` tag whose signed package index entry maps `(git URL, dependency name, version)` to that exact source-bundle identity: origin, display name, artifact kind, hash scheme, and root. Versions are not ranges and are not solved.
 
-`prism pkg add` writes the matching manifest row and `prism.lock` pin. A project build loads non-path dependencies from the configured package store only after the bundle digest, artifact kind, and hash scheme match the lock and signed index; git dependencies additionally require the package index to authenticate the `origin name@version -> source-bundle` pointer (unsigned indexes are accepted only under the explicit local-development signing mode). The rule is intentionally asymmetric: path dependencies are live source, while hash and git dependencies are accountable artifacts.
+`prism pkg add` writes the matching manifest entry and `prism.lock` pin. In a `prism.pr` it edits the `dependencies` list of `config()` where that list is written in place, and refuses with the entry to write by hand where `config()` computes it. A project build loads non-path dependencies from the configured package store only after the bundle digest, artifact kind, and hash scheme match the lock and signed index; git dependencies additionally require the package index to authenticate the `origin name@version -> source-bundle` pointer (unsigned indexes are accepted only under the explicit local-development signing mode). The rule is intentionally asymmetric: path dependencies are live source, while hash and git dependencies are accountable artifacts.
+
+`prism pkg vendor NAME [DIR]` makes a dependency build offline. It bundles the package in `DIR`, or at the dependency's path, together with every local package that package needs. Each package becomes one `<digest>.bundle` file in the project's `vendor` directory, and the dependency is pinned to the digest of its bundle. A dependency already pinned by hash is copied into `vendor` from the package store. A `prism.pr` manifest is edited the same way as by `prism pkg add`; where `config()` computes its dependencies the command writes the lock and prints the `pinned_dependency` entry to put in it.
+
+A build looks for a pinned bundle in `vendor` before the package store and checks its bytes against the pin wherever it is found. A bundle records its package name, version, license, the standard library it was made against, and the pins of the packages it needs, and those pins are followed in turn. The build is refused when packages need each other, one package is wanted at two pins, a pin has no bundle behind it, a bundle holds a package of another name, or a bundle was made against another standard library. A path dependency keeps working as before, and the pins it declares are resolved from its own `vendor` directory.
 
 ## 14. The Standard Prelude {#the-standard-prelude}
 

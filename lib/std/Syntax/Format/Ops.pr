@@ -1,0 +1,124 @@
+-- | Operator precedence and the parenthesization rules that follow from it.
+--
+-- Every rule answers one question: would this child, printed bare in this
+-- slot, parse back into a different tree? The slots are ranked loosest to
+-- tightest, and a child needs parentheses exactly when it binds looser than
+-- the slot it sits in.
+
+import Syntax.Ast (..)
+
+-- lint: allow-file(L0108)
+
+-- | Binding strength of a binary operator; a larger number binds tighter.
+pub fn binop_prec(op : String) : Int =
+  if op == "||" then
+    1
+  elif op == "&&" then
+    2
+  elif op == "==" || op == "/=" then
+    3
+  elif op == "<" || op == "<=" || op == ">" || op == ">=" then
+    4
+  elif op == "+" || op == "-" then
+    7
+  elif op == "*" || op == "/" || op == "%" then
+    8
+  else
+    9
+
+-- | Binding strength of the path join operator.
+pub let path_prec : Int = 5
+
+-- | Binding strength of the list cons operator.
+pub let cons_prec : Int = 6
+
+-- | Slot ranks, tightest first.
+pub let level_tight : Int = 0
+
+-- | The slot of a composition operand.
+pub let level_compose : Int = 1
+
+-- | The slot of a pipeline stage.
+pub let level_pipe : Int = 2
+
+-- | The slot of a default operand.
+pub let level_default : Int = 3
+
+-- | The loosest slot: anything prints bare.
+pub let level_top : Int = 4
+
+-- | The loosest slot an expression can occupy without parentheses.
+pub fn level(e : Expr) : Int =
+  match e of
+    EMatch(_, _) => level_top
+    EIf(_, _, _) => level_top
+    ELet(_, _, _) => level_top
+    ELam(_, _) => level_top
+    EDefault(_, _) => level_default
+    EPipe(_, _) => level_pipe
+    ECompose(_, _, _) => level_compose
+    _ => level_tight
+
+-- | Whether `e` needs parentheses in a slot of rank `slot`.
+pub fn needs_paren_at(e : Expr, slot : Int) : Bool = level(e) > slot
+
+-- | Whether `e` binds looser than every operator operand.
+pub fn low_prec_operand(e : Expr) : Bool = level(e) /= level_tight
+
+-- | Whether `e` needs parentheses as an operand of `::`.
+pub fn cons_operand_needs_paren(e : Expr, head : Bool) : Bool =
+  match e of
+    EBin(op, _, _) => binop_prec(op) < cons_prec
+    ECons(_, _) => head
+    EPathJoin(_, _) => true
+    _ => low_prec_operand(e)
+
+-- | Whether `e` needs parentheses as an operand of the path join.
+pub fn path_operand_needs_paren(e : Expr, left : Bool) : Bool =
+  match e of
+    EBin(op, _, _) => binop_prec(op) < path_prec
+    EPathJoin(_, _) => not(left)
+    ECons(_, _) => false
+    _ => low_prec_operand(e)
+
+-- | Whether `e` needs parentheses under a unary minus.
+pub fn neg_operand_needs_paren(e : Expr) : Bool =
+  match e of
+    EBin(op, _, _) => op /= "^"
+    ECons(_, _) => true
+    EPathJoin(_, _) => true
+    _ => low_prec_operand(e)
+
+fn is_cmp(op : String) : Bool = binop_prec(op) == 3 || binop_prec(op) == 4
+
+-- | Whether `e` needs parentheses as the left operand of `parent`.
+pub fn needs_left_paren(e : Expr, parent : String) : Bool =
+  let pp = binop_prec(parent)
+  match e of
+    EBin(op, _, _) =>
+      if is_cmp(op) && is_cmp(parent) then
+        true
+      else
+        let cp = binop_prec(op)
+        cp < pp || cp == pp && parent == "^"
+    ENeg(_) => parent == "^"
+    ECons(_, _) => cons_prec < pp
+    EPathJoin(_, _) => path_prec < pp
+    _ => low_prec_operand(e)
+
+-- | Whether `e` needs parentheses as the right operand of `parent`.
+pub fn needs_right_paren(e : Expr, parent : String) : Bool =
+  let pp = binop_prec(parent)
+  match e of
+    EBin(op, _, _) =>
+      if is_cmp(op) && is_cmp(parent) then
+        true
+      else
+        let cp = binop_prec(op)
+        if cp /= pp then
+          cp < pp
+        else
+          parent /= "^"
+    ECons(_, _) => cons_prec < pp
+    EPathJoin(_, _) => path_prec < pp
+    _ => low_prec_operand(e)

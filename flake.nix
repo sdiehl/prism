@@ -117,6 +117,8 @@
               ./packages/lint/src/Findings.pr
               ./packages/lint/src/Pragma.pr
               ./packages/lint/src/Limits.pr
+              ./packages/compiler-explain/src/Compiler/Explain.pr
+              ./packages/compiler-explain/src/Compiler/Compare.pr
             ];
           };
 

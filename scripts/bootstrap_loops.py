@@ -41,8 +41,8 @@ def gallery_lu(template):
     example = Path("examples/lu.pr").read_text().split("fn row(")[0]
     setup = template[template.index("fn matrix("):template.index("fn identity_perm(")]
     main = template[template.index("fn main()"):]
-    main = replace(main, "lu(a, n)", "lu(from_buffer(n, n, a))")
-    main = replace(main, "tbuf_get(r.u, n * n - 1)", "entry(r.u, n - 1, n - 1)")
+    setup = replace(setup, f"grid({ORDER}, {ORDER}, 0.0)", "zeros(n, n)")
+    main = replace(main, "lu(a, n)", "lu(a)")
     return example + setup + main
 
 
@@ -52,7 +52,7 @@ def lu():
     start = template.index("      k := j")
     end = template.index("      i += 1", start)
     loop = template[start:end]
-    helper = "fn update(a : FloatBuf, i, j, n, f) =\n  var u := a\n"
+    helper = "fn update(a : Square, i, j, n, f) =\n  var u := a\n"
     helper += "\n".join(line[4:] for line in loop.splitlines()).replace(
         "k :=", "var k :="
     )
@@ -63,9 +63,10 @@ def lu():
     yield "lu-direct", plain, ORDER
     yield "lu-for", counted(template), ORDER
     yield "lu-matrix", gallery_lu(template), ORDER
-    yield "lu-small", replace(
-        plain, f"let n = {ORDER}", f"let n = {NESTED_ORDER}"
-    ), NESTED_ORDER
+    small = replace(plain, f"let n = {ORDER}", f"let n = {NESTED_ORDER}")
+    small = replace(small, f"y: {ORDER}, x: {ORDER}", f"y: {NESTED_ORDER}, x: {NESTED_ORDER}")
+    small = small.replace(f"grid({ORDER}, {ORDER},", f"grid({NESTED_ORDER}, {NESTED_ORDER},")
+    yield "lu-small", small, NESTED_ORDER
     yield "lu-nested", (FIXTURES / "nested_lu.pr").read_text(), NESTED_ORDER
 
 

@@ -328,6 +328,24 @@ fn a_shadowing_definition_still_wins_at_the_users_own_use_sites() {
 }
 
 #[test]
+fn list_sugar_outside_the_users_file_keeps_the_preludes_list() {
+    // `a :: b` and `[a, b]` spell no constructor for resolution to rewrite, so
+    // under a user `List` the library's sugar built the user's type and failed
+    // against its own signatures. The user's sugar still builds the user's.
+    assert_eq!(
+        out(r#"type List(a) = Nil | Cons(a, List(a))
+fn len(xs) =
+  match xs of
+    [] => 0
+    _ :: rest => 1 + len(rest)
+fn main() =
+  print(len(1 :: 2 :: []))
+  print(str_join("-", split(32, "a b c")) == "a-b-c")"#),
+        "2\ntrue\n"
+    );
+}
+
+#[test]
 fn an_unshadowed_prelude_name_is_reachable_unqualified() {
     assert_eq!(out("fn main() = print(mod(7, 2))"), "1\n");
 }

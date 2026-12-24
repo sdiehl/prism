@@ -1,0 +1,37 @@
+-- | Monotone forward and backward dataflow on a directed graph.
+-- Supply one seed per node and a transfer from joined incoming facts.
+-- The visit budget bounds iteration, raising Fail on exhaustion.
+import Data.Graph (graph_reverse, graph_successors)
+import Data.Fixpoint (fix_at, fix_least_within)
+import Data.Lattice (Semilattice, lat_joins)
+import Data.List (map)
+
+fn solve_flow(
+  budget : Int,
+  uses : Map(k, List(k)),
+  seed : Map(k, v),
+  transfer : (k, v) -> v ! {Fail | e}
+) : Map(k, v) ! {Fail | e} given Ord(k), Semilattice(v) =
+  fix_least_within(budget, seed, uses) fn(node, facts)
+    transfer(
+        node,
+        lat_joins(map(\(x) -> fix_at(facts, x), graph_successors(uses, node))),
+      )
+
+-- | Join predecessor outputs before each transfer.
+pub fn forward(
+  budget : Int,
+  graph : Map(k, List(k)),
+  seed : Map(k, v),
+  transfer : (k, v) -> v ! {Fail | e}
+) : Map(k, v) ! {Fail | e} given Ord(k), Semilattice(v) =
+  solve_flow(budget, graph_reverse(graph), seed, transfer)
+
+-- | Join successor inputs before each transfer.
+pub fn backward(
+  budget : Int,
+  graph : Map(k, List(k)),
+  seed : Map(k, v),
+  transfer : (k, v) -> v ! {Fail | e}
+) : Map(k, v) ! {Fail | e} given Ord(k), Semilattice(v) =
+  solve_flow(budget, graph, seed, transfer)

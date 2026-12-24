@@ -16,7 +16,10 @@ use std::time::{Duration, Instant};
 use crate::driver::{stable_lock, CheckVerdictCache};
 use crate::error::Error;
 use crate::lineage::{BuildLineage, BuildLineageInput, BuildRequest};
-use crate::project::{LOCKFILE as PRISM_LOCK, MANIFEST as PRISM_MANIFEST};
+use crate::project::{
+    base_of, LOCKFILE as PRISM_LOCK, MANIFEST as PRISM_MANIFEST,
+    TYPED_MANIFEST as PRISM_TYPED_MANIFEST,
+};
 use crate::store::disk::{resolve_store_path, Store};
 use crate::syntax::reflect::parse_unit;
 use crate::{run_with, VerifyOptions};
@@ -39,6 +42,7 @@ pub mod run;
 pub mod store;
 pub mod test;
 pub mod type_query;
+pub mod why_alloc;
 
 pub use run::ExampleStdin;
 
@@ -65,7 +69,7 @@ const WATCH_RETEST: &str = "rerunning tests";
 const WATCH_CHECKED: &str = "checked";
 // The one diagnostic a verb raises when it was given no path and no project
 // encloses the working directory, plus each verb's half of the advice.
-const NO_MANIFEST: &str = "no prism.toml found: ";
+const NO_MANIFEST: &str = "no prism.pr or prism.toml found: ";
 pub(crate) const CHECK_WITHOUT_FILE: &str = "`prism check` without FILE checks the enclosing \
                                              project; pass a `.pr` file to check a single source";
 pub(crate) const TEST_WITHOUT_PATH: &str = "`prism test` without a path tests the enclosing \
@@ -88,9 +92,12 @@ struct WatchHistory {
 }
 
 // A CLI path argument names a project when it is a directory or points directly
-// at a `prism.toml`; otherwise it is a single-file program.
+// at a manifest; otherwise it is a single-file program.
 pub(crate) fn is_project(arg: &Path) -> bool {
-    arg.is_dir() || arg.file_name().is_some_and(|n| n == PRISM_MANIFEST)
+    arg.is_dir()
+        || arg
+            .file_name()
+            .is_some_and(crate::project::is_manifest_name)
 }
 
 pub fn read(file: &Path) -> Result<String, Error> {
@@ -132,13 +139,6 @@ pub(crate) fn tool_package_source(
     })
 }
 
-// Imports resolve relative to the entry file's directory.
-pub fn base_of(file: &Path) -> PathBuf {
-    file.parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .map_or_else(|| PathBuf::from("."), Path::to_path_buf)
-}
-
 pub fn file_name(p: &Path) -> String {
     p.to_string_lossy().into_owned()
 }
@@ -160,10 +160,11 @@ pub type Resolved = (String, Vec<crate::Root>, String, PathBuf);
 
 // Resolve a CLI argument into the source to compile, the module-resolution base,
 // a display name, and the default binary name a bare build would write. A
-// directory or a `prism.toml` is a project: the entry comes from the manifest,
+// directory or a manifest is a project: the entry comes from the manifest,
 // modules resolve from the project's `src/`, and the default binary is the
-// package name. A `.pr` file is a single-file program whose imports resolve
-// relative to its own directory and whose default binary is its stem.
+// package name. A `.pr` file is its own entry: imports resolve from its
+// directory, then from the project it sits in if there is one, and the default
+// binary is its stem.
 pub fn resolve_input(arg: &Path, cfg: &crate::Config) -> Result<Resolved, CmdError> {
     if is_project(arg) {
         let project = crate::project::load_project(arg)
@@ -187,17 +188,13 @@ pub fn resolve_input(arg: &Path, cfg: &crate::Config) -> Result<Resolved, CmdErr
         Ok((full, roots, file_name(&project.entry), out))
     } else {
         let src = read(arg).map_err(|e| (e, String::new(), file_name(arg)))?;
-        let full = crate::with_prelude(&src);
+        let search = crate::project::file_search_path(arg, cfg.flags());
+        let full = search.with_prelude(&src);
         // `factorial.pr` -> `factorial`; an extensionless arg falls back to `a.out`.
         let out = arg
             .file_stem()
             .map_or_else(|| PathBuf::from("a.out"), PathBuf::from);
-        Ok((
-            full,
-            crate::default_roots(&base_of(arg)),
-            file_name(arg),
-            out,
-        ))
+        Ok((full, search.roots, file_name(arg), out))
     }
 }
 
@@ -490,11 +487,7 @@ fn watch_state(arg: &Path, cfg: &crate::Config) -> String {
         Ok(snapshot) => format!("ok:{snapshot}"),
         Err((error, source, name)) => {
             let rendered = render_cli_error(&error, &source, &name);
-            let manifest = if arg.is_dir() {
-                arg.join(PRISM_MANIFEST)
-            } else {
-                arg.to_path_buf()
-            };
+            let manifest = crate::project::project_manifest(arg);
             let mut hasher = blake3::Hasher::new();
             watch_field(&mut hasher, rendered.as_bytes());
             if let Ok(bytes) = fs::read(manifest) {
@@ -550,7 +543,10 @@ fn watch_snapshot(arg: &Path, cfg: &crate::Config) -> Result<String, CmdError> {
 fn project_watch_paths(arg: &Path) -> Result<Vec<PathBuf>, CmdError> {
     let project = crate::project::load_project(arg)
         .map_err(|error| (error, String::new(), arg.display().to_string()))?;
+    // Both manifest names are watched, so writing a `prism.pr` beside a
+    // `prism.toml` is seen as the change of manifest it is.
     let mut paths = vec![
+        project.root.join(PRISM_TYPED_MANIFEST),
         project.root.join(PRISM_MANIFEST),
         project.root.join(PRISM_LOCK),
         project.entry,
@@ -681,7 +677,7 @@ fn project_lineage_request(arg: &Path) -> Result<Option<BuildRequest>, CmdError>
     let project = crate::project::load_project(arg)
         .map_err(|e| (e, String::new(), arg.display().to_string()))?;
     Ok(Some(BuildRequest::project(
-        &project.root.join(PRISM_MANIFEST),
+        &crate::project::manifest_in(&project.root),
         &project.entry,
     )))
 }
@@ -712,7 +708,7 @@ fn build_dispatch(
 
 // `prism clean`: wipe the `target/` build-artifact directory, cargo-clean style.
 // In a project it is the `target/` at the package root (the nearest enclosing
-// `prism.toml`); otherwise the one under `path`. A missing `target/` is success.
+// manifest); otherwise the one under `path`. A missing `target/` is success.
 pub fn clean_cmd(path: &Path) -> CmdResult {
     let start = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
     let root = crate::project::find_manifest(&start)
@@ -804,17 +800,13 @@ pub fn check_cmd(file: Option<&Path>, cfg: &crate::Config) -> CmdResult {
 pub fn licenses_cmd(file: Option<&Path>) -> CmdResult {
     let input = check_input(file)?;
     let manifest = if is_project(&input) {
-        if input.is_dir() {
-            input.join(PRISM_MANIFEST)
-        } else {
-            input
-        }
+        crate::project::project_manifest(&input)
     } else {
         let start = input.canonicalize().unwrap_or(input);
         crate::project::find_manifest(&start).ok_or_else(|| {
             (
                 Error::ResolveCommand(
-                    "`prism check --licenses` needs a project with a prism.toml".into(),
+                    "`prism check --licenses` needs a project with a manifest".into(),
                 ),
                 String::new(),
                 start.display().to_string(),
@@ -917,8 +909,7 @@ pub fn user_source(arg: &Path) -> Result<String, CmdError> {
 // The source file a patch commit is allowed to replace: the manifest entry for a
 // project input, or the explicit `.pr` file itself.
 pub fn user_entry_path(arg: &Path) -> Result<PathBuf, CmdError> {
-    let is_project = arg.is_dir() || arg.file_name().is_some_and(|n| n == PRISM_MANIFEST);
-    if is_project {
+    if is_project(arg) {
         let project = crate::project::load_project(arg)
             .map_err(|e| (e, String::new(), arg.display().to_string()))?;
         Ok(project.entry)

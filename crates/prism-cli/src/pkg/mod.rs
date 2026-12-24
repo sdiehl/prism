@@ -34,10 +34,13 @@
 pub mod cmd;
 pub mod export;
 pub mod lock;
+pub mod pins;
 pub mod resolve;
 pub mod std_source;
 pub mod transport;
 pub mod trust;
+pub mod typed;
+pub mod vendor;
 pub mod writer;
 
 use std::collections::BTreeSet;
@@ -47,17 +50,17 @@ use std::path::Path;
 use crate::core::{Digest, HASH_SCHEME};
 use crate::error::Error;
 use crate::flags::{DynFlags, SignMode};
-use crate::pkg::lock::{Lock, LockEntry};
+use crate::pkg::lock::Lock;
 use crate::pkg::transport::{DiskTransport, Transport};
 use crate::pkg::trust::{parse_index, verify_signature, IndexRow, Verdict, INDEX_KIND_SOURCE};
-use crate::project::{DepSource, Dependency};
+use crate::project::Dependency;
 use crate::resolve::{Root, SourceBundleIdentity, SourceBundleOrigin};
 use crate::store::disk::Store;
 
 use std_source::decode_source_bundle;
 
-const STD_SOURCE_LABEL_PREFIX: &str = "<stdlib ";
 const PACKAGE_SOURCE_LABEL_PREFIX: &str = "<package ";
+const STD_SOURCE_LABEL_PREFIX: &str = "<stdlib ";
 
 /// The standard library the compiler embeds, rendered as its single root hash.
 ///
@@ -169,86 +172,34 @@ fn std_source_label(root: &str) -> String {
     format!("{STD_SOURCE_LABEL_PREFIX}{root}>")
 }
 
-/// Resolve store-served package roots for a project's locked non-path dependencies.
+/// Resolve the pinned package roots of one project that has no directory of its
+/// own, so only the package store is searched.
 ///
-/// Hash dependencies are exact bundle pins: the bundle's BLAKE3 digest must equal
-/// the lockfile hash. Git dependencies add the signed-index check: the configured
+/// A hash dependency is an exact bundle pin: the bundle's BLAKE3 digest must equal
+/// the lockfile hash. A git dependency adds the signed-index check: the configured
 /// index must authenticate `origin name@version -> hash` before the source bundle
-/// is admitted to the module search path. Path dependencies are already
-/// represented as source directories in [`crate::project::Project::dep_src_dirs`].
+/// is admitted to the module search path. The pins a bundle names are followed in
+/// turn. Path dependencies are source directories and are not resolved here; a
+/// project on disk goes through [`vendor::resolve_roots`] with its local packages.
 ///
 /// # Errors
 /// Fails when a non-path dependency is missing from `prism.lock`, the lock row no
-/// longer matches the manifest source, the package bundle is absent or malformed,
-/// or a git dependency is not authenticated by the configured index policy.
+/// longer matches the manifest source, a bundle is absent or malformed, the
+/// packages found cannot be built together, or a git dependency is not
+/// authenticated by the configured index policy.
 pub fn package_source_roots(
     lock: &Lock,
     dependencies: &[Dependency],
     store_root: &Path,
     flags: &DynFlags,
 ) -> Result<Vec<Root>, Error> {
-    lock.validate_current_scheme()?;
-    let store = Store::open_or_create(store_root)?;
-    let mut roots = Vec::new();
-    for dep in dependencies {
-        match &dep.source {
-            DepSource::Path(_) => {}
-            DepSource::Hash(hex) => {
-                let entry = locked_dependency(lock, dep)?;
-                if entry.hash.as_str() != hex {
-                    return Err(Error::ResolvePackage(format!(
-                        "dependency `{}` is pinned to {} in prism.lock but {} in prism.toml",
-                        dep.name, entry.hash, hex
-                    )));
-                }
-                roots.push(package_source_root(
-                    &store,
-                    &dep.name,
-                    SourceBundleOrigin::HashPin,
-                    &entry.hash,
-                )?);
-            }
-            DepSource::Git { url, version } => {
-                let entry = locked_dependency(lock, dep)?;
-                let signed = signed_index_pointer(url, &dep.name, version, store_root, flags)?;
-                if signed.scheme != entry.scheme {
-                    return Err(Error::ResolvePackage(format!(
-                        "signed index points {}@{} under scheme {}, but prism.lock pins {}",
-                        dep.name, version, signed.scheme, entry.scheme
-                    )));
-                }
-                if signed.root != entry.hash {
-                    return Err(Error::ResolvePackage(format!(
-                        "signed index points {}@{} at {}, but prism.lock pins {}",
-                        dep.name, version, signed.root, entry.hash
-                    )));
-                }
-                roots.push(package_source_root(
-                    &store,
-                    &dep.name,
-                    SourceBundleOrigin::Git(url.clone()),
-                    &entry.hash,
-                )?);
-            }
-        }
-    }
-    Ok(roots)
-}
-
-fn locked_dependency<'a>(lock: &'a Lock, dep: &Dependency) -> Result<&'a LockEntry, Error> {
-    let entry = lock.get(&dep.name).ok_or_else(|| {
-        Error::ResolvePackage(format!(
-            "dependency `{}` is not pinned in prism.lock; run `prism add` or update the lockfile",
-            dep.name
-        ))
-    })?;
-    if entry.source != dep.source {
-        return Err(Error::ResolvePackage(format!(
-            "dependency `{}` source changed since prism.lock was written",
-            dep.name
-        )));
-    }
-    Ok(entry)
+    let project = vendor::Site {
+        name: "this project",
+        root: None,
+        local_needs: &[],
+        dependencies,
+    };
+    vendor::resolve_roots(lock, &[project], store_root, flags)
 }
 
 fn package_source_root(

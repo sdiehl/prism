@@ -1,0 +1,45 @@
+-- | Lexical bindings backed by persistent environments. A Reader handler
+-- captures a snapshot with each continuation. Allocate identities from the
+-- same Fresh run throughout a namespace, including recursive groups.
+import Data.Environment (Environment, env_lookup, env_extend)
+import Data.Name (Binder, fresh_binder)
+import Control.Reader (Reader, ask, run_reader)
+import Control.Fresh (Fresh)
+import Data.List (map)
+
+-- | Install a snapshot for a computation.
+pub fn run_scope(
+  env : Environment(s, v),
+  body : () -> a ! {Reader(Environment(s, v)) | _}
+) : a =
+  run_reader(env, body)
+
+-- | Capture the current scope.
+pub fn snapshot() : Environment(s, v) ! {Reader(Environment(s, v))} = ask()
+
+-- | Resolve an identifier to a branded binder and its payload.
+pub fn lookup_binding(name : String) : Option((Binder(s), v)) ! {Reader(Environment(s, v))} =
+  env_lookup(snapshot(), name)
+
+-- | Run under an already allocated group, restoring the parent afterwards.
+pub fn with_bindings(
+  pairs : List((Binder(s), v)),
+  body : () -> a ! {Reader(Environment(s, v)) | _}
+) : a ! {Reader(Environment(s, v)) | _} =
+  run_scope(env_extend(snapshot(), pairs), body)
+
+-- | Introduce one fresh binding.
+pub fn with_binding(
+  name : String,
+  value : v,
+  body : () -> a ! {Reader(Environment(s, v)) | _}
+) : a ! {Fresh, Reader(Environment(s, v)) | _} =
+  with_bindings([(fresh_binder(name), value)], body)
+
+-- | Allocate all identities before running any of the mutually recursive bodies.
+pub fn with_recursive(
+  entries : List((String, v)),
+  body : (List(Binder(s))) -> a ! {Reader(Environment(s, v)) | _}
+) : a ! {Fresh, Reader(Environment(s, v)) | _} =
+  let pairs = map(\(p) -> (fresh_binder(fst(p)), snd(p)), entries)
+  with_bindings(pairs, \() -> body(map(fst, pairs)))

@@ -1,0 +1,249 @@
+-- | Offline resolution of a build's packages. A `World` is every package found
+-- by following a project's pins without a network. `resolve` decides whether
+-- that world can be built and in what order. It reads no file, so the same
+-- world always gets the same answer.
+--
+-- A local package has an empty `id` and is needed with an empty `pin`. A pinned
+-- package has the digest of its bundle as its `id`.
+--
+-- ```prism
+-- import Project.Resolve (..)
+--
+-- fn verdict(world : World) : String =
+--   match resolve(world) of
+--     Ok(order) => str_join(" ", order)
+--     Err(refusal) => refusal_message(refusal)
+--
+-- fn main() =
+--   let app = Package("app", "", "std1", [Need("json", "aa11")])
+--   let json = Package("json", "aa11", "std1", [Need("text", "bb22")])
+--   let text = Package("text", "bb22", "std1", [])
+--   println(verdict(World("std1", [app, json, text])))
+--   println(verdict(World("std1", [app, json])))
+-- ```
+-- ```output
+-- text json app
+-- dependency `text` of `json` wants bb22, which is not available offline
+-- ```
+
+import Data.Foldable (any, find)
+import Data.Graph (
+  graph_add_node, graph_cycles, graph_from_edges, graph_topo_sort
+)
+import Data.List (concat_map, filter, foldl, map, reverse, sort_by)
+import Data.Map (map_empty, map_insert, map_lookup, map_to_list)
+import Data.Set (set_empty, set_insert, set_size, set_to_list)
+import Data.String (str_join)
+
+-- | One thing a package needs: a package name and the digest it is pinned to.
+-- An empty pin is a local path.
+pub type Need = Need { name: String, pin: String } deriving (Eq, Show)
+
+-- | One package of the build. `runtime` is the standard library root it was
+-- made against.
+pub type Package = Package {
+  name: String,
+  id: String,
+  runtime: String,
+  needs: List(Need)
+} deriving (Eq, Show)
+
+-- | Every package of a build, and the standard library root the build uses.
+pub type World = World {
+  runtime: String,
+  packages: List(Package)
+} deriving (Eq, Show)
+
+-- | Why a world cannot be built.
+--
+-- - `PinCycle(names)`: these packages need each other.
+-- - `PinConflict(name, pins)`: one package is wanted at more than one pin.
+-- - `PinMissing(name, wanted_by, pin)`: a pin has no bundle behind it.
+-- - `PinMisnamed(name, wanted_by, pin, found)`: a pin leads to another package.
+-- - `PinStale(name, built, current)`: a bundle was made against another
+--   standard library.
+pub type Refusal
+  = PinCycle(List(String))
+  | PinConflict(String, List(String))
+  | PinMissing(String, String, String)
+  | PinMisnamed(String, String, String, String)
+  | PinStale(String, String, String)
+  deriving (Eq, Show)
+
+-- | Decide whether `world` can be built. An accepted world comes back as its
+-- package names, every package after the ones it needs.
+--
+-- Faults are looked for in a fixed order: cycles, conflicts, missing and
+-- misnamed pins, then stale bundles. Within one kind the fault with the
+-- smallest package name is reported.
+--
+-- ```prism
+-- # import Project.Resolve (..)
+-- let a = Package("a", "", "s", [Need("b", "")])
+-- let b = Package("b", "", "s", [Need("a", "")])
+-- match resolve(World("s", [a, b])) of
+--   Ok(_) => "accepted"
+--   Err(refusal) => refusal_message(refusal)
+-- ```
+-- ```output
+-- dependency cycle through `a`, `b`
+-- ```
+pub fn resolve(world : World) : Result(List(String), Refusal) =
+  let packages = sort_by(package_order, world.packages)
+  let graph = name_graph(packages)
+  match first_fault(world.runtime, packages, graph) of
+    Some(refusal) => Err(refusal)
+    None => Ok(reverse(graph_topo_sort(graph)))
+
+-- | A refusal as one line for a terminal.
+--
+-- ```prism
+-- # import Project.Resolve (..)
+-- refusal_message(PinStale("json", "std0", "std1"))
+-- ```
+-- ```output
+-- package `json` was bundled against standard library std0, but this build uses std1
+-- ```
+pub fn refusal_message(refusal : Refusal) : String =
+  match refusal of
+    PinCycle(names) =>
+      let quoted = str_join(", ", map(\(name) -> "`{name}`", names))
+      "dependency cycle through {quoted}"
+    PinConflict(name, pins) =>
+      let shown = str_join(", ", map(show_pin, pins))
+      "package `{name}` is wanted at more than one pin: {shown}"
+    PinMissing(name, wanted_by, pin) =>
+      "dependency `{name}` of `{wanted_by}` wants {show_pin(pin)}, which is not available offline"
+    PinMisnamed(name, wanted_by, pin, found) =>
+      "dependency `{name}` of `{wanted_by}` wants {show_pin(pin)}, which holds package `{found}`"
+    PinStale(name, built, current) =>
+      "package `{name}` was bundled against standard library {built}, but this build uses {current}"
+
+fn show_pin(pin : String) : String =
+  if pin == "" then
+    "a local path"
+  else
+    pin
+
+fn text_order(a : String, b : String) : Int = cmp(a, b)
+
+fn package_order(a : Package, b : Package) : Int =
+  let by_name = text_order(a.name, b.name)
+  if by_name == 0 then
+    text_order(a.id, b.id)
+  else
+    by_name
+
+fn need_order(a : Need, b : Need) : Int =
+  let by_name = text_order(a.name, b.name)
+  if by_name == 0 then
+    text_order(a.pin, b.pin)
+  else
+    by_name
+
+-- Package names as nodes, with an edge from each package to what it needs.
+fn name_graph(packages : List(Package)) : Map(String, List(String)) =
+  let edges = concat_map(
+      \(package) -> map(\(need) -> (package.name, need.name), package.needs),
+      packages,
+    )
+  foldl(
+      \(graph, package) -> graph_add_node(graph, package.name),
+      graph_from_edges(edges),
+      packages,
+    )
+
+fn first_fault(
+  runtime : String,
+  packages : List(Package),
+  graph : Map(String, List(String))
+) : Option(Refusal) =
+  match first_cycle(graph) of
+    Some(names) => Some(PinCycle(names))
+    None =>
+      match first_conflict(packages) of
+        Some(refusal) => Some(refusal)
+        None =>
+          match first_unmet(packages, packages) of
+            Some(refusal) => Some(refusal)
+            None => first_stale(runtime, packages)
+
+-- The cycle that holds the smallest name on any cycle.
+fn first_cycle(graph : Map(String, List(String))) : Option(List(String)) =
+  foldl(
+      smaller_cycle,
+      None,
+      map(\(names) -> sort_by(text_order, names), graph_cycles(graph)),
+    )
+
+fn smaller_cycle(
+  best : Option(List(String)),
+  next : List(String)
+) : Option(List(String)) =
+  match (best, next) of
+    (Some(x :: _), y :: _) =>
+      if text_order(y, x) < 0 then
+        Some(next)
+      else
+        best
+    (None, _ :: _) => Some(next)
+    _ => best
+
+fn first_conflict(packages : List(Package)) : Option(Refusal) =
+  let needs = concat_map(\(package) -> package.needs, packages)
+  let pins = foldl(
+      \(seen, need) -> map_insert(need.name, pins_of(seen, need), seen),
+      map_empty,
+      needs,
+    )
+  match find(contested, map_to_list(pins)) of
+    Some((name, wanted)) => Some(PinConflict(name, set_to_list(wanted)))
+    None => None
+
+fn contested(entry : (String, Map(String, Unit))) : Bool =
+  let (_, wanted) = entry
+  set_size(wanted) > 1
+
+fn pins_of(
+  seen : Map(String, Map(String, Unit)),
+  need : Need
+) : Map(String, Unit) =
+  match map_lookup(need.name, seen) of
+    Some(pins) => set_insert(need.pin, pins)
+    None => set_insert(need.pin, set_empty)
+
+fn first_unmet(all : List(Package), rest : List(Package)) : Option(Refusal) =
+  match rest of
+    [] => None
+    package :: later =>
+      match (unmet(all, package.name, sort_by(need_order, package.needs))) of
+        Some(refusal) => Some(refusal)
+        None => first_unmet(all, later)
+
+fn unmet(
+  all : List(Package),
+  wanted_by : String,
+  needs : List(Need)
+) : Option(Refusal) =
+  match needs of
+    [] => None
+    need :: later =>
+      let behind = filter(\(package) -> package.id == need.pin, all)
+      if any(\(package) -> package.name == need.name, behind) then
+        unmet(all, wanted_by, later)
+      else
+        match behind of
+          package :: _ =>
+            if need.pin == "" then
+              Some(PinMissing(need.name, wanted_by, need.pin))
+            else
+              Some(PinMisnamed(need.name, wanted_by, need.pin, package.name))
+          [] => Some(PinMissing(need.name, wanted_by, need.pin))
+
+fn first_stale(runtime : String, packages : List(Package)) : Option(Refusal) =
+  match (find(
+        \(package) -> not(package.id == "") && not(package.runtime == runtime),
+        packages,
+      )) of
+    Some(package) => Some(PinStale(package.name, package.runtime, runtime))
+    None => None

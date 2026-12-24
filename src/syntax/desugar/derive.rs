@@ -1178,7 +1178,8 @@ fn stable_type_set(prog: &Program) -> BTreeSet<String> {
 
 // Whether a component type is `Stable`. A scalar always is, and a type variable
 // is taken stable because the derived instance requires `Stable` of every
-// parameter in its context; a product/named type is stable when its parts are.
+// parameter in its context; a product/named type is stable when its parts are,
+// and so is a list or an option of a stable element.
 // A function, higher-kinded application, or quantified type is never
 // frozen-serializable.
 fn is_stable(mut t: &Ty, set: &BTreeSet<String>) -> bool {
@@ -1199,6 +1200,9 @@ fn is_stable(mut t: &Ty, set: &BTreeSet<String>) -> bool {
             | Ty::Nat(_) => {}
             Ty::Tuple(ts) => pending.extend(ts),
             Ty::Con(n, args) if set.contains(n) => pending.extend(args),
+            // The prelude list and option have fixed wire encodings (a bounded
+            // length prefix, a presence tag), so each is as stable as its element.
+            Ty::Con(n, args) if n == LIST || n == OPTION => pending.extend(args),
             // A usage row is rejected in desugar before deriving; a type carrying
             // one is never frozen-serializable. Unboxed products have no derived
             // instances, so they are not frozen-serializable either.

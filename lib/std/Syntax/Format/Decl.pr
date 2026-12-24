@@ -1,0 +1,510 @@
+-- | The declaration printers: imports, types, effects, classes, instances,
+-- stable types and functions.
+
+import Data.Foldable (length)
+import Data.List (append, map)
+import Data.String (..)
+import Syntax.Ast (..)
+import Syntax.Format.Context (Cx, Mode, Layout, Flat, is_layout, has_comments)
+import Syntax.Format.Expr (
+  forces_break, block_trailing_call, fmt_param, inline, fmt_block, fmt_expr,
+  fmt_expr_break
+)
+import Syntax.Format.Text (
+  line_width, indent_unit, text_width, ind, indent_block
+)
+import Syntax.Format.Type (fmt_labels, fmt_usage, fmt_ty)
+import Syntax.Source (..)
+
+-- The most constructors a data declaration keeps on one line.
+let max_flat_ctors : Int = 3
+
+-- The columns `pub ` takes ahead of a re-exported import.
+-- A body under a contract or beside a `where` sits two levels in, and the
+-- block of a `where` binding one further.
+let nested_level : Int = 2
+
+let where_level : Int = 3
+
+let reexport_cols : Int = 4
+
+fn commas(parts : List(String)) : String = str_join(", ", parts)
+
+fn fits_line(s : String) : Bool = text_width(s) <= line_width
+
+-- Imports ---------------------------------------------------------------------
+
+fn fill_names(names : List(String), col : Int) : String =
+  match names of
+    [] => ""
+    name :: rest =>
+      let comma =
+        match rest of
+          [] => ""
+          _ => ","
+      let width = text_width(name) + text_width(comma)
+      let wrap = col > 0 && col + 1 + width > line_width
+      if wrap then
+        "\n  {name}{comma}{fill_names(rest, indent_unit + width)}"
+      elif col == 0 then
+        "  {name}{comma}{fill_names(rest, indent_unit + width)}"
+      else
+        " {name}{comma}{fill_names(rest, col + 1 + width)}"
+
+-- | An import line. A name list that does not fit is filled across lines.
+pub fn fmt_import(it : Item) : String =
+  match it of
+    IImport {
+      path = path,
+      mod_alias = mod_alias,
+      names = names,
+      glob = glob,
+      reexport = reexport,
+      span = _,
+    } =>
+      let prefix =
+        if reexport then
+          reexport_cols
+        else
+          0
+      let base = "import {str_join(".", path)}"
+      let head =
+        match mod_alias of
+          Some(a) => "{base} as {a}"
+          None => base
+      if glob then
+        "{head} (..)"
+      else
+        match names of
+          None => head
+          Some(ns) =>
+            let flat = commas(ns)
+            let open = "{head} ("
+            if (prefix + text_width(open) + text_width(flat) < line_width) then
+              "{open}{flat})"
+            else
+              "{open}\n{fill_names(ns, 0)}\n)"
+    _ => ""
+
+-- Types, effects, classes ------------------------------------------------------
+
+fn fmt_op(op : EffOp) : String =
+  let grade =
+    match op.grade of
+      Some(g) =>
+        if g == "many" then
+          ""
+        else
+          "{g} "
+      None => ""
+  "  {grade}{op.name}({commas(map(fmt_ty, op.params))}) : {fmt_ty(op.ret)}"
+
+fn name_list(params : List(String)) : String =
+  match params of
+    [] => ""
+    _ => "({commas(params)})"
+
+-- | An effect declaration: the head, then one operation per line.
+pub fn fmt_effect(
+  name : String,
+  params : List(String),
+  ops : List(EffOp)
+) : String =
+  "effect {name}{name_list(params)}\n{str_join("\n", map(fmt_op, ops))}"
+
+-- | A `given` clause for a non-empty constraint list.
+pub fn fmt_constraints(cs : List(Constraint)) : String =
+  match cs of
+    [] => ""
+    _ => " given {commas(map(\(c) -> "{c.cls}({fmt_ty(c.ty)})", cs))}"
+
+-- | A class declaration: the head, then one method signature per line.
+pub fn fmt_class(
+  name : String,
+  param : String,
+  supers : List(String),
+  methods : List(Method)
+) : String =
+  let sup =
+    match supers of
+      [] => ""
+      _ => " given {commas(map(\(s) -> "{s}({param})", supers))}"
+  let head = "class {name}({param}){sup}"
+  match methods of
+    [] => head
+    _ =>
+      "{head}\n{str_join("\n", map(\(m) -> "  {m.name} : {fmt_ty(m.ty)}", methods))}"
+
+fn fmt_cfield(f : CField) : String = "{f.name}: {fmt_ty(f.ty)}"
+
+fn fmt_ctor(c : Ctor) : String =
+  match c.shape of
+    CPositional(args) =>
+      match args of
+        [] => c.name
+        _ => "{c.name}({commas(map(fmt_ty, args))})"
+    CRecord(fields) => "{c.name} \{ {commas(map(fmt_cfield, fields))} \}"
+
+-- A lone constructor too long for one line, one field per line.
+fn wrap_ctor(c : Ctor) : Option(String) =
+  match c.shape of
+    CRecord(fields) =>
+      if length(fields) > 1 then
+        let lines = map(\(f) -> "  {fmt_cfield(f)}", fields)
+        Some("{c.name} \{\n{str_join(",\n", lines)}\n\}")
+      else
+        None
+    CPositional(args) =>
+      if length(args) > 1 then
+        let lines = map(\(t) -> "  {fmt_ty(t)}", args)
+        Some("{c.name}(\n{str_join(",\n", lines)}\n)")
+      else
+        None
+
+-- | A data declaration: on one line when short, otherwise one constructor per
+-- line.
+pub fn fmt_data(
+  head : String,
+  ctors : List(Ctor),
+  derivs : List(Deriving)
+) : String =
+  let names = commas(map(\(d) -> d.name, derivs))
+  let der =
+    match derivs of
+      [] => ""
+      _ => " deriving ({names})"
+  let parts = map(fmt_ctor, ctors)
+  let flat = "{head} = {str_join(" | ", parts)}{der}"
+  if fits_line(flat) && length(ctors) <= max_flat_ctors then
+    flat
+  else
+    match (ctors, parts) of
+      ([only], _) =>
+        match wrap_ctor(only) of
+          Some(body) => "{head} = {body}{der}"
+          None => flat
+      (_, first :: rest) =>
+        let alts = map(\(c) -> "  | {c}", rest)
+        let tail =
+          match derivs of
+            [] => []
+            _ => ["  deriving ({names})"]
+        str_join("\n", Cons(head, Cons("  = {first}", append(alts, tail))))
+      _ => flat
+
+-- Functions -------------------------------------------------------------------
+
+fn claims(d : Decl) : List(String) =
+  let stack =
+    if d.is_bounded_stack then
+      ["bounded_stack"]
+    else
+      []
+  let linear =
+    if d.is_linear then
+      ["linear"]
+    else
+      []
+  let noalloc =
+    if d.is_no_alloc then
+      ["noalloc"]
+    else
+      []
+  append(stack, append(linear, noalloc))
+
+fn ty_ann(d : Decl, t : Ty) : String =
+  match claims(d) of
+    [] => fmt_ty(t)
+    facts =>
+      match t of
+        TyFun(_, _, _) => "({fmt_ty(t)}) {fmt_usage(facts)}"
+        TyForall(_, _) => "({fmt_ty(t)}) {fmt_usage(facts)}"
+        _ => "{fmt_ty(t)} {fmt_usage(facts)}"
+
+fn eff_suffix(r : Row) : String =
+  match (r.labels, r.tail) of
+    ([], None) => ""
+    ([], Some(t)) =>
+      if starts_with("_", t) then
+        " ! \{| {t}\}"
+      else
+        " ! \{ | {t}\}"
+    (ls, Some(t)) => " ! \{{fmt_labels(ls)} | {t}\}"
+    (ls, None) => " ! \{{fmt_labels(ls)}\}"
+
+fn ret_ann(d : Decl) : String =
+  match (d.eff, d.ret) of
+    (None, None) => ""
+    (None, Some(t)) => " : {ty_ann(d, t)}"
+    (Some(r), None) => " :{eff_suffix(r)}"
+    (Some(r), Some(t)) => " : {ty_ann(d, t)}{eff_suffix(r)}"
+
+fn fn_key(d : Decl) : String =
+  let base =
+    match d.fip_word of
+      Some(word) => "{word} fn"
+      None => "fn"
+  let rep =
+    if d.is_replayable then
+      "replayable {base}"
+    else
+      base
+  let tot =
+    match d.totality of
+      Some(word) =>
+        if word == "assume" then
+          "assume total {rep}"
+        else
+          "total {rep}"
+      None => rep
+  if d.is_test then
+    "test {tot}"
+  else
+    tot
+
+-- The head through the constraints, one parameter per line when it overflows.
+fn fn_head(cx : Cx, d : Decl, close : String) : String =
+  let params = map(\(p) -> fmt_param(cx, p), d.params)
+  let rest = "{ret_ann(d)}{fmt_constraints(d.constraints)}{close}"
+  let flat = "{fn_key(d)} {d.name}({commas(params)}){rest}"
+  if not(fits_line(flat)) && length(params) > 1 then
+    let lines = map(\(p) -> "  {p}", params)
+    "{fn_key(d)} {d.name}(\n{str_join(",\n", lines)}\n){rest}"
+  else
+    flat
+
+fn stays_inline(d : Decl, mode : Mode) : Bool =
+  not(is_layout(mode)) || not(forces_break(d.body))
+
+-- The body after `prefix` on the same line, when it may and does fit.
+fn body_inline(
+  cx : Cx,
+  d : Decl,
+  mode : Mode,
+  prefix : String
+) : Option(String) =
+  if (not(has_comments(cx, d.span.lo, span_of(d.body).hi))
+      && stays_inline(d, mode)) then
+    match inline(cx, d.body, mode) of
+      Some(body) =>
+        let line = "{prefix} {body}"
+        if fits_line(line) then
+          Some(line)
+        else
+          None
+      None => None
+  else
+    None
+
+fn body_below(cx : Cx, d : Decl, mode : Mode, depth : Int) : String =
+  if is_layout(mode) then
+    fmt_block(cx, d.body, depth, d.span.lo)
+  else
+    concat(ind(depth), fmt_expr_break(cx, d.body, depth, Flat))
+
+fn fmt_where(cx : Cx, w : NamedExpr) : String =
+  let line =
+    match inline(cx, w.value, Layout) of
+      Some(inl) =>
+        if fits_line("    {w.name} = {inl}") then
+          Some("\n    {w.name} = {inl}")
+        else
+          None
+      None => None
+  match line of
+    Some(s) => s
+    None =>
+      "\n    {w.name} =\n{fmt_block(cx, w.value, where_level, span_of(w.value).lo)}"
+
+fn fmt_wheres(cx : Cx, wheres : List(NamedExpr)) : String =
+  match wheres of
+    [] => ""
+    _ => "\n  where{str_join("", map(\(w) -> fmt_where(cx, w), wheres))}"
+
+-- A contract clause: on the keyword's line when it fits, as a block below it
+-- otherwise. Every clause is measured against the widest keyword.
+fn fmt_clause(cx : Cx, word : String, e : Sp(Expr)) : String =
+  let line =
+    match inline(cx, e, Layout) of
+      Some(inl) =>
+        if fits_line("  requires {inl}") then
+          Some("\n  {word} {inl}")
+        else
+          None
+      None => None
+  match line of
+    Some(s) => s
+    None => "\n  {word}\n{fmt_block(cx, e, nested_level, span_of(e).lo)}"
+
+fn fmt_contract(cx : Cx, d : Decl, mode : Mode) : String =
+  let reqs = map(\(r) -> fmt_clause(cx, "requires", r), d.reqs)
+  let enss = map(\(e) -> fmt_clause(cx, "ensures |{e.binder}|", e.expr), d.enss)
+  let measure =
+    match d.measure of
+      Some(m) => [fmt_clause(cx, "decreases", m)]
+      None => []
+  let head =
+    "{fn_head(cx, d, "")}{str_join("", append(reqs, append(enss, measure)))}"
+  let direct =
+    match d.wheres of
+      [] => body_inline(cx, d, mode, "  =")
+      _ => None
+  match direct of
+    Some(line) => "{head}\n{line}"
+    None =>
+      "{head}\n  =\n{body_below(cx, d, mode, nested_level)}{fmt_wheres(cx, d.wheres)}"
+
+fn has_contract(d : Decl) : Bool =
+  match (d.reqs, d.enss, d.measure) of
+    ([], [], None) => false
+    _ => true
+
+fn fmt_const(cx : Cx, d : Decl, mode : Mode) : String =
+  let ann =
+    match d.ret of
+      Some(t) => " : {fmt_ty(t)}"
+      None => ""
+  let sig = "let {d.name}{ann} ="
+  match body_inline(cx, d, mode, sig) of
+    Some(line) => line
+    None => "{sig}\n{body_below(cx, d, mode, 1)}"
+
+-- | A function or constant declaration. `is_const` selects the `let` form.
+pub fn fmt_fn(cx : Cx, d : Decl, is_const : Bool, mode : Mode) : String =
+  if is_const then
+    fmt_const(cx, d, mode)
+  elif has_contract(d) then
+    fmt_contract(cx, d, mode)
+  else
+    let sig = fn_head(cx, d, " =")
+    let trailing = is_layout(mode) && block_trailing_call(d.body)
+    let direct =
+      match d.wheres of
+        [] =>
+          if not(trailing) then
+            body_inline(cx, d, mode, sig)
+          else
+            None
+        _ => None
+    match direct of
+      Some(line) => line
+      None =>
+        let depth =
+          match d.wheres of
+            [] => 1
+            _ => nested_level
+        "{sig}\n{body_below(cx, d, mode, depth)}{fmt_wheres(cx, d.wheres)}"
+
+-- | An instance declaration: the head, then each method indented.
+pub fn fmt_instance(cx : Cx, it : Item) : String =
+  match it of
+    IInstance {
+      name = name,
+      cls = cls,
+      head = head,
+      context = context,
+      decls = decls,
+      span = _,
+    } =>
+      let top =
+        "instance {name} : {cls}({fmt_ty(head)}){fmt_constraints(context)}"
+      match decls of
+        [] => top
+        _ =>
+          let methods =
+            map(\(m) -> indent_block(fmt_fn(cx, m, false, Layout)), decls)
+          "{top}\n{str_join("\n", methods)}"
+    _ => ""
+
+fn pattern_clause(cx : Cx, key : String, e : Sp(Expr)) : String =
+  match inline(cx, e, Flat) of
+    Some(s) => "  {key} {s}"
+    None => "  {key} {fmt_expr_break(cx, e, 1, Flat)}"
+
+-- | A pattern synonym: the head, the `view` clause, and the `make` clause when
+-- there is one.
+pub fn fmt_pattern_decl(cx : Cx, it : Item) : String =
+  match it of
+    IPattern {
+      name = name,
+      params = params,
+      forty = forty,
+      viewfn = viewfn,
+      makefn = makefn,
+      span = _,
+      vis = _,
+      dep = _,
+    } =>
+      let head = "pattern {name}({commas(params)}) for {forty} =\n"
+      let first = pattern_clause(cx, "view", viewfn)
+      match makefn of
+        Some(mk) => "{head}{first}\n{pattern_clause(cx, "make", mk)}"
+        None => concat(head, first)
+    _ => ""
+
+-- Stable types ----------------------------------------------------------------
+
+fn fmt_rung_field(cx : Cx, f : RungField) : String =
+  let base = "{f.name}: {fmt_ty(f.ty)}"
+  match f.dflt of
+    Some(d) => "{base} = {fmt_expr(cx, d, 0, Flat)}"
+    None => base
+
+fn fmt_rung(cx : Cx, r : Rung) : String =
+  let fields = map(\(f) -> fmt_rung_field(cx, f), r.fields)
+  let parts =
+    match r.base of
+      Some(b) => Cons("..{b}", fields)
+      None => fields
+  let line = "{r.name} = \{ {commas(parts)} \}"
+  match r.frozen of
+    Some(digest) => "{line} frozen \"{digest}\""
+    None => line
+
+fn fmt_converter(cx : Cx, c : Converter) : String =
+  let spread = "..{fmt_expr(cx, c.base, 0, Flat)}"
+  let sets =
+    map(\(o) -> "{o.name} = {fmt_expr(cx, o.value, 0, Flat)}", c.overrides)
+  let line = "{c.dir} {c.from} -> {c.to} = \{ {commas(Cons(spread, sets))} \}"
+  match c.drop_loss of
+    [] => line
+    names => "{line} drop_loss({commas(names)})"
+
+fn fmt_dir(cx : Cx, d : MigrationDir) : String =
+  match d of
+    DAuto => "auto"
+    DExpr(e) => fmt_expr(cx, e, 0, Flat)
+
+fn fmt_migration(cx : Cx, m : Migration) : String =
+  let route =
+    match m.route of
+      MAuto => "auto"
+      MVersion(up, down) =>
+        "version(upgrade = {fmt_dir(cx, up)}, downgrade = {fmt_dir(cx, down)})"
+  "  {m.from} -> {m.to} = {route}"
+
+-- | A stable type: its rungs, converters and migration table, one per line.
+pub fn fmt_stable(cx : Cx, it : Item) : String =
+  match it of
+    IStable {
+      name = name,
+      rungs = rungs,
+      converters = converters,
+      migrations = migrations,
+      span = _,
+      vis = _,
+      dep = _,
+    } =>
+      let table =
+        match migrations of
+          [] => []
+          _ =>
+            let rows =
+              str_join("\n", map(\(m) -> fmt_migration(cx, m), migrations))
+            ["migrations \{\n{rows}\n\}"]
+      let items = append(
+          map(\(r) -> fmt_rung(cx, r), rungs),
+          append(map(\(c) -> fmt_converter(cx, c), converters), table),
+        )
+      "stable {name} \{\n{str_join(",\n", map(indent_block, items))}\n\}"
+    _ => ""

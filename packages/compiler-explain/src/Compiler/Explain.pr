@@ -1,0 +1,501 @@
+-- | Explain constructor sites in verified ownership output. Paths are local
+-- to one lowered function. A reuse token is an attempt, never evidence of a hit.
+import Json (
+  Json, JObj, JArr, JStr, JInt, JNull, JBool, decode, encode, json_children,
+  json_error_message
+)
+import Data.List (map, reverse, filter, sort_by)
+import Data.Foldable (length, any)
+import Data.String (str_join, trim)
+
+-- | What the checked tree proves, or the first visible obstacle.
+pub type Outcome
+  = Attempt
+  | Live
+  | TooLarge
+  | ControlFlow
+  | NoEvidence
+  deriving (Eq, Show)
+
+-- | Fresh cells include failed reuse attempts.
+pub type Counts = Counts { fresh: Int, hits: Int, misses: Int } deriving (Eq, Show)
+
+-- | A product in a function and its local ownership evidence.
+pub type Site = Site {
+  path: String,
+  route: String,
+  constructor: String,
+  tag: Int,
+  words: Int,
+  capacity: Option(Int),
+  release: Option(String),
+  later: Option(String),
+  observed: Option(Counts),
+  outcome: Outcome
+} deriving (Eq, Show)
+
+-- | A bounded query tied to a single lowered unit.
+pub type Report = Report {
+  function: String,
+  subject: String,
+  origin: String,
+  backend: String,
+  sites: List(Site),
+  truncated: Bool
+} deriving (Eq, Show)
+
+type Shell = Shell { name: String, capacity: Int, release: Option(String) }
+
+type Scope = Scope {
+  shell: Option(Shell),
+  tokens: List((String, Shell)),
+  later: List((String, String, Json)),
+  branch: Bool,
+  route: String
+}
+
+type Trace = Trace { left: Int, rows: List(Site), truncated: Bool }
+
+-- A use must refer to the same lexical binder. Drop and Dup are compiler
+-- bookkeeping, not evidence of a subsequent source use.
+fn variable(j) =
+  match j of
+    JObj([(tag, JStr(x))]) if tag == "Var" => Some(x)
+    _ => None
+
+fn fields(p) =
+  match p of
+    JObj([(tag, JArr([JStr(ctor), JArr([])]))]) if tag == "Ctor" && ctor == "Null" =>
+      None
+    JObj([(tag, JArr([JStr(ctor), JArr([_])]))]) if tag == "Ctor" && ctor == "This" =>
+      None
+    JObj([(tag, JArr([_, JArr(xs)]))]) if tag == "Ctor" => Some(xs)
+    JObj([(tag, JArr(xs))]) if tag == "Tuple" => Some(xs)
+    _ => None
+
+fn named(x, v) =
+  match v of
+    JStr(y) => x == y
+    _ => false
+
+fn shadows(x, pat) =
+  match pat of
+    JObj([(tag, y)]) if tag == "Var" => named(x, y)
+    JObj([(tag, JArr([_, JArr(xs)]))]) if tag == "Ctor" =>
+      any(\(v) -> named(x, v), xs)
+    JObj([(tag, JArr(xs))]) if tag == "Tuple" => any(\(v) -> named(x, v), xs)
+    _ => false
+
+fn uses(x : String, j : Json) : Bool =
+  match j of
+    JObj([(tag, JStr(y))]) if tag == "Var" => x == y
+    JObj([(tag, _)]) if tag == "Drop" || tag == "Dup" => false
+    JObj([(tag, JArr([a, JStr(y), b]))]) if tag == "Bind" =>
+      uses(x, a) || not(x == y) && uses(x, b)
+    JObj([(tag, JArr([JArr(ps), b]))]) if tag == "Lam" =>
+      not(any(\(v) -> named(x, v), ps)) && uses(x, b)
+    JObj([(tag, JArr([a, JArr(arms)]))]) if tag == "Case" =>
+      uses(x, a) || any(\(arm) -> arm_uses(x, arm), arms)
+    _ => any(\(v) -> uses(x, v), json_children(j))
+
+fn arm_uses(x, arm) =
+  match arm of
+    JArr([p, body]) => not(shadows(x, p)) && uses(x, body)
+    _ => false
+
+fn later_use(x, tails) =
+  match tails of
+    [] => None
+    (path, binder, body) :: rest =>
+      if not(x == binder) && uses(x, body) then
+        Some(path)
+      else
+        later_use(x, rest)
+
+fn decide(ctx : Scope, shell : Option(Shell), n, kind) =
+  match kind of
+    Some(outcome) => (outcome, None)
+    None =>
+      match shell of
+        None => (NoEvidence, None)
+        Some(s) =>
+          match later_use(s.name, ctx.later) of
+            Some(path) => (Live, Some(path))
+            None =>
+              if n > s.capacity then
+                (TooLarge, None)
+              elif ctx.branch then
+                (ControlFlow, None)
+              else
+                (NoEvidence, None)
+
+fn record(t : Trace, ctx : Scope, product, n, kind) =
+  let (path, name, tag) = product
+  let (shell, outcome) =
+    match kind of
+      Some(token) => (assoc_get(ctx.tokens, token), Some(Attempt))
+      None => (ctx.shell, None)
+  let (reason, later) = decide(ctx, shell, n, outcome)
+  let (cap, release) =
+    match shell of
+      None => (None, None)
+      Some(s) => (Some(s.capacity), s.release)
+  let row =
+    Site {
+      path = path,
+      route = ctx.route,
+      observed = None,
+      constructor = name,
+      tag = tag,
+      words = n,
+      capacity = cap,
+      release = release,
+      later = later,
+      outcome = reason
+    }
+  { t | rows = row :: t.rows }
+
+fn arm_scope(ctx : Scope, a, pat) =
+  let shell =
+    match (variable(a), fields(pat)) of
+      (Some(x), Some(xs)) =>
+        if shadows(x, pat) then
+          None
+        else
+          Some(Shell { name = x, capacity = length(xs), release = None })
+      _ => None
+  { ctx | shell = shell, branch = false }
+
+fn released(ctx : Scope, a, path) =
+  match ctx.shell of
+    Some(s) if variable(a) == Some(s.name) =>
+      { ctx | shell = Some({ s | release = Some(path) }) }
+    _ => ctx
+
+fn bind_tail(ctx : Scope, first, x, path) =
+  match ctx.shell of
+    Some(s) if x == s.name => { ctx | shell = None }
+    _ =>
+      match first of
+        JObj([(tag, a)]) if tag == "Drop" => released(ctx, a, path)
+        _ => ctx
+
+fn scan_children(
+  t : Trace,
+  ctx,
+  path : String,
+  i : Int,
+  xs : List(Json)
+) : Trace =
+  match xs of
+    [] => t
+    x :: rest =>
+      if t.truncated then
+        t
+      else
+        scan_children(
+            walk(t, ctx, "{path}/{i}", None, x),
+            ctx,
+            path,
+            i + 1,
+            rest,
+          )
+
+fn cases(
+  t : Trace,
+  ctx : Scope,
+  subject : (String, Json),
+  i : Int,
+  xs : List(Json)
+) : Trace =
+  let (path, a) = subject
+  match xs of
+    JArr([pat, body]) :: rest =>
+      if t.truncated then
+        t
+      else
+        let scope = arm_scope({ ctx | route = "{ctx.route}/arm{i}" }, a, pat)
+        let next = walk(t, scope, "{path}/arm{i}", None, body)
+        cases(next, ctx, subject, i + 1, rest)
+    _ => t
+
+fn walk(
+  t : Trace,
+  ctx : Scope,
+  path : String,
+  token : Option(String),
+  j : Json
+) : Trace =
+  if t.left == 0 || byte_len(path) > path_limit then
+    { t | truncated = true }
+  else
+    let acc = { t | left = t.left - 1 }
+    match j of
+      JObj([(tag, JArr([a, JStr(x), b]))]) if tag == "Bind" =>
+        let tail = "{path}/rest"
+        let head = "{path}/first"
+        let inner = { ctx | later = (tail, x, b) :: ctx.later }
+        let next = walk(acc, inner, head, None, a)
+        walk(next, bind_tail(ctx, a, x, head), tail, None, b)
+      JObj([(tag, JArr([a, JArr(arms)]))]) if tag == "Case" =>
+        cases(
+            walk(acc, ctx, "{path}/scrutinee", None, a),
+            ctx,
+            (path, a),
+            0,
+            arms,
+          )
+      JObj([(tag, JArr([c, y, n]))]) if tag == "If" =>
+        let test = walk(acc, ctx, "{path}/condition", None, c)
+        let yes = { ctx | branch = true, route = "{ctx.route}/then" }
+        let no = { ctx | branch = true, route = "{ctx.route}/else" }
+        let next = walk(test, yes, "{path}/then", None, y)
+        walk(next, no, "{path}/else", None, n)
+      JObj([(tag, JObj(props))]) if tag == "WithReuse" =>
+        match ((
+              assoc_get(props, "token"),
+              assoc_get(props, "freed"),
+              assoc_get(props, "body"),
+            )) of
+          (Some(JStr(k)), Some(a), Some(body)) =>
+            let inner = released(ctx, a, path)
+            let scope =
+              match inner.shell of
+                Some(s) if variable(a) == Some(s.name) =>
+                  { inner | shell = None, tokens = (k, s) :: inner.tokens }
+                _ => inner
+            walk(acc, scope, "{path}/body", None, body)
+          _ => { acc | truncated = true }
+      JObj([(tag, JArr([cell, JObj([(_kind, payload)])]))]) if tag == "InitAt" =>
+        let head = walk(acc, ctx, "{path}/cell", None, cell)
+        scan_children(head, ctx, path, 0, json_children(payload))
+      JObj([(tag, JArr([JStr(k), value]))]) if tag == "Reuse" =>
+        walk(acc, ctx, "{path}/reuse", Some(k), value)
+      JObj([(tag, JArr([JStr(ctor), JInt(0), JArr([])]))]) if tag == "Ctor" && ctor == "Null" =>
+        acc
+      JObj([(tag, JArr([JStr(ctor), JInt(1), JArr([v])]))]) if tag == "Ctor" && ctor == "This" =>
+        walk(acc, ctx, "{path}/payload", None, v)
+      JObj([(tag, JArr([JStr(name), JInt(id), JArr(xs)]))]) if tag == "Ctor" =>
+        let next = scan_children(acc, ctx, path, 0, xs)
+        record(next, ctx, (path, name, id), length(xs), token)
+      JObj([(tag, JArr(xs))]) if tag == "Tuple" =>
+        let next = scan_children(acc, ctx, path, 0, xs)
+        record(next, ctx, (path, "tuple", 0), length(xs), token)
+      JObj([(tag, _)]) if tag == "Lam" || tag == "Thunk" => acc
+      _ => scan_children(acc, ctx, path, 0, json_children(j))
+
+-- | The same final action may have different eligibility in the two backends.
+pub type Backend = Reference | SelfHosted deriving (Eq, Show)
+
+let node_limit = 4096
+
+let path_limit = 1024
+
+-- | Inspect one verified function. Source origin is the enclosing declaration,
+-- not a guessed source range for a constructor created during optimization.
+pub fn explain(
+  backend : Backend,
+  name : String,
+  origin : String,
+  body : Json,
+  unit_hash : String
+) : Report =
+  let impl_name =
+    if backend == Reference then
+      "rust"
+    else
+      "prism"
+  let ctx =
+    Scope {
+      shell = None,
+      tokens = [],
+      later = [],
+      branch = false,
+      route = "root"
+    }
+  let initial = Trace { left = node_limit, rows = [], truncated = false }
+  let result = walk(initial, ctx, "root", None, body)
+  let content = encode(JArr([
+      JStr("prism-why-alloc-v1"),
+      JStr(impl_name),
+      JStr(unit_hash),
+      JStr(name),
+      body,
+    ]))
+  Report {
+    function = name,
+    origin = origin,
+    backend = impl_name,
+    subject = blake3(content),
+    sites = reverse(result.rows),
+    truncated = result.truncated
+  }
+
+fn code(outcome) =
+  match outcome of
+    Attempt => "reuse_attempt"
+    Live => "live_alias"
+    TooLarge => "insufficient_capacity"
+    ControlFlow => "control_flow"
+    NoEvidence => "missing_evidence"
+
+fn reason(outcome) =
+  match outcome of
+    Attempt => "reuse selected, subject to runtime uniqueness"
+    Live => "matched value used later"
+    TooLarge => "constructor exceeds matched capacity"
+    ControlFlow => "conditional path, no verified reuse"
+    NoEvidence => "no matching reuse evidence"
+
+fn optional_json(x, f) =
+  match x of
+    None => JNull
+    Some(v) => f(v)
+
+fn counts_json(c : Counts) =
+  JObj([
+      ("attempts", JInt(c.hits + c.misses)),
+      ("hits", JInt(c.hits)),
+      ("misses", JInt(c.misses)),
+      ("fresh", JInt(c.fresh)),
+    ])
+
+fn site_json(s : Site) =
+  JObj([
+      ("site", JStr(s.path)),
+      ("route", JStr(s.route)),
+      ("constructor", JStr(s.constructor)),
+      ("tag", JInt(s.tag)),
+      ("words", JInt(s.words)),
+      ("capacity", optional_json(s.capacity, JInt)),
+      ("release", optional_json(s.release, JStr)),
+      ("later_use", optional_json(s.later, JStr)),
+      ("outcome", JStr(code(s.outcome))),
+      ("reason", JStr(reason(s.outcome))),
+      ("observed", optional_json(s.observed, counts_json)),
+    ])
+
+-- | Versioned decision document. A null observation means no runtime evidence.
+pub fn report_json(r : Report) : String =
+  encode(JObj([
+      ("format", JStr("prism-why-alloc-v1")),
+      ("backend", JStr(r.backend)),
+      ("subject", JStr(r.subject)),
+      ("function", JStr(r.function)),
+      ("origin", JStr(r.origin)),
+      ("phase", JStr("ownership")),
+      ("rule", JStr("constructor-reuse")),
+      ("truncated", JBool(r.truncated)),
+      ("sites", JArr(map(site_json, r.sites))),
+    ]))
+
+fn describe(s : Site) =
+  let cap =
+    match s.capacity of
+      None => ""
+      Some(n) => ", capacity {n}"
+  let later =
+    match s.later of
+      None => ""
+      Some(path) => " at {path}"
+  let release =
+    match s.release of
+      None => ""
+      Some(path) => "  [release {path}]"
+  let stats =
+    match s.observed of
+      None => ""
+      Some(c) => "  [{c.hits} hits, {c.misses} misses, {c.fresh} fresh]"
+  "  {s.path}  {s.constructor} (fields {s.words}{cap})  {reason(s.outcome)}{later}{release}{stats}"
+
+-- | Show premise failures without implying that an allocation executed.
+pub fn report_text(r : Report) : String =
+  let title = "{r.function}  {r.origin}  [{r.backend} ownership]"
+  let lines =
+    match r.sites of
+      [] => ["  no constructor sites recorded"]
+      xs => map(describe, xs)
+  let suffix =
+    if r.truncated then
+      "\n  trace truncated"
+    else
+      ""
+  concat(str_join("\n", title :: lines), suffix)
+
+-- | Read the body of a named function from a reference lowered capture.
+pub fn lookup_body(name : String, fs : List(Json)) : Result(Json, String) =
+  match fs of
+    [] => Err("no lowered function {name}")
+    JObj(row) :: rest =>
+      match (assoc_get(row, "name"), assoc_get(row, "body")) of
+        (Some(JStr(n)), Some(body)) if n == name => Ok(body)
+        _ => lookup_body(name, rest)
+    _ => Err("invalid lowered function")
+
+-- | Read the same artifact used by the native emitter.
+pub fn query(name, origin, text) =
+  match decode(text) of
+    Err(e) => Err(json_error_message(e))
+    Ok(JObj(doc)) =>
+      match (assoc_get(doc, "format"), assoc_get(doc, "core")) of
+        (Some(JStr(v)), Some(JObj(core))) if v == "prism-lowered-v1" =>
+          match assoc_get(core, "fns") of
+            Some(JArr(fs)) =>
+              let body = lookup_body(name, fs)?
+              Ok(explain(Reference, name, origin, body, blake3(trim(text))))
+            _ => Err("missing functions")
+        _ => Err("unsupported lowered format")
+    _ => Err("expected a lowered object")
+
+-- Counts describe actual calls. A failed attempt also allocates a fresh cell.
+fn attach(sites : List(Site), rows : List(Json)) : Result(List(Site), String) =
+  match (sites, rows) of
+    ([], []) => Ok([])
+    (
+      s :: rest,
+      JArr([JStr(path), JInt(fresh), JInt(hits), JInt(misses)]) :: more
+    ) =>
+      let consistent =
+        if s.outcome == Attempt then
+          fresh == misses
+        else
+          hits == 0 && misses == 0
+      if (not(path == s.path && consistent) || fresh < 0 || hits < 0 || misses < 0) then
+        Err("inconsistent allocation profile")
+      else
+        let tail = attach(rest, more)?
+        let obs =
+          if fresh > 0 || hits > 0 then
+            Some(Counts { fresh = fresh, hits = hits, misses = misses })
+          else
+            None
+        Ok({ s | observed = obs } :: tail)
+    _ => Err("allocation profile site mismatch")
+
+-- | Join a complete ordered profile only to its original decision subject.
+pub fn with_profile(r : Report, text : String) : Result(Report, String) =
+  match decode(text) of
+    Ok(JObj(obj)) =>
+      match ((
+            assoc_get(obj, "format"),
+            assoc_get(obj, "subject"),
+            assoc_get(obj, "events"),
+          )) of
+        (Some(JStr(v)), Some(JStr(id)), Some(JArr(rows))) if v == "prism-alloc-profile-v1" =>
+          if r.truncated || not(id == r.subject) then
+            Err("stale or truncated allocation profile")
+          else
+            let sites = attach(r.sites, rows)?
+            Ok({ r | sites = sites })
+        _ => Err("unsupported allocation profile")
+    _ => Err("malformed allocation profile")
+
+fn fresh_count(s : Site) =
+  match s.observed of
+    None => 0
+    Some(c) => c.fresh
+
+-- | Stable ranking by measured fresh cells, excluding unexecuted sites.
+pub fn rank_misses(r : Report) =
+  let hot = filter(\(s) -> fresh_count(s) > 0, r.sites)
+  sort_by(\(a, b) -> cmp(fresh_count(b), fresh_count(a)), hot)

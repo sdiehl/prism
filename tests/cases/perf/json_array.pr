@@ -1,0 +1,6 @@
+import Data.List (replicate)
+import Json (JArr, JStr, encode)
+
+fn main() =
+  let parts = replicate(__N__, JStr("0123456789abcdef"))
+  println(byte_len(encode(JArr(parts))))

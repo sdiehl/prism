@@ -24,7 +24,7 @@ use crate::error::Error;
 use crate::lineage::{
     BuildLineage, BuildLineageInput, BuildRequest, RequestKind, LINEAGE_EXTENSION, LINEAGE_FORMAT,
 };
-use crate::project::MANIFEST as PRISM_MANIFEST;
+use crate::project::{existing_manifest, is_manifest_name};
 
 const CHECK_WORLD_FORMAT: FormatTag = FormatTag::new("prism-check-world-v1");
 const CHECK_WORLD_BACKEND: crate::driver::ArtifactBackend = crate::driver::ArtifactBackend::Check;
@@ -493,20 +493,20 @@ fn diff_public_api(baseline: &Value, name: &str, current: &[crate::PublicDef]) -
 
 fn world_manifests(path: &Path) -> Result<Vec<PathBuf>, (Error, String, String)> {
     if path.is_file() {
-        if path.file_name().is_some_and(|name| name == PRISM_MANIFEST) {
+        if path.file_name().is_some_and(is_manifest_name) {
             return Ok(vec![path.to_path_buf()]);
         }
         return Err((
             Error::ResolveLineage(format!(
-                "`{}` is not a package universe or prism.toml",
+                "`{}` is not a package universe or a manifest",
                 path.display()
             )),
             String::new(),
             path.display().to_string(),
         ));
     }
-    if path.join(PRISM_MANIFEST).is_file() {
-        return Ok(vec![path.join(PRISM_MANIFEST)]);
+    if let Some(manifest) = existing_manifest(path) {
+        return Ok(vec![manifest]);
     }
 
     let mut manifests = Vec::new();
@@ -534,8 +534,7 @@ fn collect_world_manifests(
         if !file_type.is_dir() {
             continue;
         }
-        let manifest = path.join(PRISM_MANIFEST);
-        if manifest.is_file() {
+        if let Some(manifest) = existing_manifest(&path) {
             manifests.push(manifest);
         } else {
             collect_world_manifests(&path, manifests)?;

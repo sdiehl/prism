@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use std::process::{self, Command};
 use std::str;
 
-use crate::cli::{base_of, read, resolve_input, CmdResult, PRISM_MANIFEST};
+use crate::cli::{is_project, read, resolve_input, CmdResult};
 use crate::driver::{ModuleCheckReport, SOURCE_EXT};
 use crate::error::Error;
 use crate::lineage::{
@@ -21,9 +21,7 @@ use crate::lineage::{
 use crate::parse::parse;
 use crate::store::cert::CertStatus;
 use crate::store::disk::{resolve_store_path, Store};
-use crate::{
-    check_modules_on, default_roots, replay_run_on, with_custom_prelude, with_prelude, Config, Root,
-};
+use crate::{check_modules_on, replay_run_on, with_custom_prelude, with_prelude, Config, Root};
 use crate::{driver as compiler_driver, lineage as lineage_model, project as project_model};
 use anstyle::{AnsiColor, Color, Style};
 
@@ -102,7 +100,7 @@ fn git_project_diff_cmd(json: bool, cfg: &Config) -> CmdResult {
     let manifest = project_model::find_manifest(&start).ok_or_else(|| {
         (
             Error::ResolveLineage(
-                "no prism.toml found: `prism diff` without OLD NEW diffs the enclosing project"
+                "no prism.pr or prism.toml found: `prism diff` without OLD NEW diffs the enclosing project"
                     .into(),
             ),
             String::new(),
@@ -585,7 +583,8 @@ pub fn why_recompiled_cmd(file: Option<&Path>, cfg: &Config) -> CmdResult {
         project_model::find_manifest(&start).ok_or_else(|| {
             (
                 Error::ResolveCommand(
-                    "no prism.toml found: pass a `.pr` file or run inside a project".into(),
+                    "no prism.pr or prism.toml found: pass a `.pr` file or run inside a project"
+                        .into(),
                 ),
                 String::new(),
                 start.display().to_string(),
@@ -746,13 +745,13 @@ fn downstream_fact_lines(
 // manifest (its roots cannot be reconstructed without it), no store is enabled,
 // or nothing was ever recorded for the scope.
 fn offline_fact_lines(input: &Path, cfg: &Config) -> Result<Option<Vec<String>>, Error> {
-    if input.exists() || input.file_name().is_some_and(|name| name == PRISM_MANIFEST) {
+    if input.exists() || is_project(input) {
         return Ok(None);
     }
     let Some(store) = fact_store(cfg)? else {
         return Ok(None);
     };
-    let roots = default_roots(&base_of(input));
+    let roots = crate::project::file_search_path(input, cfg.flags()).roots;
     let ledger = FactLedger::load(&store, &FactScope::of_roots(&roots))?;
     if ledger.current.is_empty() {
         return Ok(None);

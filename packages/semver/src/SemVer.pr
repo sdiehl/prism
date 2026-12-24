@@ -1,0 +1,169 @@
+-- | Semantic Versioning 2.0.0. Parse exact versions and compare precedence.
+-- A repository tag, dependency range or content pin is a separate concept.
+import Data.Char (is_digit, is_alnum)
+import Data.String (index_of, str_slice, split)
+
+-- | A validated version. Numeric components have arbitrary precision.
+opaque type Version = Version {
+  text: String,
+  major_number: Int,
+  minor_number: Int,
+  patch_number: Int,
+  pre: List(String),
+  metadata: List(String)
+}
+
+-- | Reasons an exact version could not be parsed.
+pub type VersionError
+  = ExpectedTriple
+  | InvalidNumber(String)
+  | InvalidPrerelease(String)
+  | InvalidBuild(String)
+  deriving (Eq, Show)
+
+-- | The exact spelling, including build metadata.
+pub fn version_text(v : Version) : String = v.text
+
+-- | Major version number.
+pub fn major(v : Version) : Int = v.major_number
+
+-- | Minor version number.
+pub fn minor(v : Version) : Int = v.minor_number
+
+-- | Patch version number.
+pub fn patch(v : Version) : Int = v.patch_number
+
+-- | Prerelease identifiers in order. Empty for a release.
+pub fn prerelease(v : Version) : List(String) = v.pre
+
+-- | Build identifiers in order. Their spelling is preserved.
+pub fn build_metadata(v : Version) : List(String) = v.metadata
+
+fn identifiers(s : String) = split(char_at(".", 0), s)
+
+-- Split at the first delimiter. Later hyphens belong to identifiers.
+fn separate(s : String, delimiter : String) =
+  let i = index_of(delimiter, s)
+  if i < 0 then
+    (s, [])
+  else
+    (str_slice(s, 0, i), identifiers(str_slice(s, i + 1, byte_len(s))))
+
+fn digits(s : String, i : Int) : Bool =
+  if i == byte_len(s) then
+    true
+  elif is_digit(byte_at(s, i)) then
+    digits(s, i + 1)
+  else
+    false
+
+fn leading_zero(s : String) =
+  byte_len(s) > 1 && byte_at(s, 0) == char_at("0", 0)
+
+fn number(s : String) : Result(Int, VersionError) =
+  if s == "" || leading_zero(s) || not(digits(s, 0)) then
+    Err(InvalidNumber(s))
+  else
+    match parse_int(s) of
+      Some(n) => Ok(n)
+      None => Err(InvalidNumber(s))
+
+fn valid_chars(s : String, i : Int) : Bool =
+  if i == byte_len(s) then
+    true
+  else
+    let c = byte_at(s, i)
+    if is_alnum(c) || c == char_at("-", 0) then
+      valid_chars(s, i + 1)
+    else
+      false
+
+fn check_ids(xs : List(String), pre : Bool) : Result(Unit, VersionError) =
+  match xs of
+    [] => Ok(())
+    x :: rest =>
+      if (x == ""
+          || not(valid_chars(x, 0))
+          || pre && leading_zero(x) && digits(x, 0)) then
+        Err(if pre then InvalidPrerelease(x) else InvalidBuild(x))
+      else
+        check_ids(rest, pre)
+
+fn parse_core(core : String) : Result((Int, Int, Int), VersionError) =
+  match identifiers(core) of
+    [a, b, c] =>
+      let x = number(a)?
+      let y = number(b)?
+      let z = number(c)?
+      Ok((x, y, z))
+    _ => Err(ExpectedTriple)
+
+-- | Parse an exact version without trimming or accepting a leading v.
+-- Numeric prerelease identifiers reject leading zeroes. Build identifiers
+-- allow them.
+--
+-- ```prism
+-- match parse_version("2.3.4-rc.1+ci") of
+--   Ok(v) => major(v)
+--   Err(_) => 0
+-- ```
+-- ```output
+-- 2
+-- ```
+pub fn parse_version(s : String) : Result(Version, VersionError) =
+  let (base, metadata) = separate(s, "+")
+  let (core, pre) = separate(base, "-")
+  let (x, y, z) = parse_core(core)?
+  check_ids(pre, true)?
+  check_ids(metadata, false)?
+  Ok(
+      Version {
+        text = s,
+        major_number = x,
+        minor_number = y,
+        patch_number = z,
+        pre = pre,
+        metadata = metadata
+      },
+    )
+
+-- Without leading zeroes, digit count then lexical order gives numeric order.
+fn compare_id(a : String, b : String) : Int =
+  match (digits(a, 0), digits(b, 0)) of
+    (true, false) => -1
+    (false, true) => 1
+    (true, true) =>
+      let size = cmp(byte_len(a), byte_len(b))
+      if size == 0 then
+        cmp(a, b)
+      else
+        size
+    _ => cmp(a, b)
+
+fn compare_ids(xs : List(String), ys : List(String)) : Int =
+  match (xs, ys) of
+    ([], []) => 0
+    ([], _) => -1
+    (_, []) => 1
+    (x :: more_x, y :: more_y) =>
+      let order = compare_id(x, y)
+      if order == 0 then
+        compare_ids(more_x, more_y)
+      else
+        order
+
+-- | Return a negative value, zero or a positive value in SemVer precedence
+-- order. Build metadata is ignored. A release follows all its prereleases.
+pub fn precedence(a : Version, b : Version) : Int =
+  if major(a) /= major(b) then
+    cmp(major(a), major(b))
+  elif minor(a) /= minor(b) then
+    cmp(minor(a), minor(b))
+  elif patch(a) /= patch(b) then
+    cmp(patch(a), patch(b))
+  else
+    match (a.pre, b.pre) of
+      ([], []) => 0
+      ([], _) => 1
+      (_, []) => -1
+      (xs, ys) => compare_ids(xs, ys)

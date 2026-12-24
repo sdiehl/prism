@@ -1,0 +1,9 @@
+import Project (..)
+
+fn config() : Project =
+  { project("util", "0.1.0")
+  | authors = ["A <a@example.com>"]
+  , maintainers = ["a@example.com"]
+  , license = "ISC"
+  , entry = "src/Util.pr"
+  }

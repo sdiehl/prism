@@ -824,6 +824,44 @@ fn alloc_cells_o2(template: &str, tag: &str, n: i64) -> i64 {
 // constant-factor slack the generic codec carries while a quadratic blowup fails.
 const LINEAR_ALLOC_RATIO_BOUND: i64 = 6;
 
+const PERF_STRING_BUILDER: &str = include_str!("../cases/perf/string_builder.pr");
+const BUILDER_WRITES: i64 = 1_000;
+const BUILDER_WRITES_LARGE: i64 = 4 * BUILDER_WRITES;
+
+// Count bytes, since copying a growing prefix still allocates only one cell per write.
+#[test]
+fn string_builder_allocation_is_linear() {
+    assert_linear_text(PERF_STRING_BUILDER, "builder_small", "builder_large");
+}
+
+#[test]
+fn json_array_allocation_is_linear() {
+    assert_linear_text(
+        include_str!("../cases/perf/json_array.pr"),
+        "json_small",
+        "json_large",
+    );
+}
+
+fn assert_linear_text(source: &str, small: &str, large: &str) {
+    require_cc();
+    let bytes = |n, tag| {
+        stat_src_o2(
+            &perf_src_n(source, n),
+            tag,
+            ALLOC_STATS,
+            ALLOCATED_BYTES_SUFFIX,
+        )
+        .unwrap()
+    };
+    let lo = bytes(BUILDER_WRITES, small);
+    let hi = bytes(BUILDER_WRITES_LARGE, large);
+    assert!(
+        lo > 0 && hi < LINEAR_ALLOC_RATIO_BOUND * lo,
+        "{small} allocated {lo} then {hi} bytes for 4x input"
+    );
+}
+
 // Encoding a list of derived records to `Bytes` is a linear pass: the derived
 // per-field encoder and the container fold both accumulate into one growable buffer
 // through `buf_append`, so cell count grows in proportion to the element count. The

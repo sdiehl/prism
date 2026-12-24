@@ -15,6 +15,7 @@ use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 
+use indoc::indoc;
 use prism::core::Digest;
 use prism::core::HASH_SCHEME;
 use prism::flags::SignMode;
@@ -126,16 +127,28 @@ fn pkg_init_prompts_and_creates_minimal_package() {
     assert!(stdout.contains("created package `demo_pkg`"), "{stdout}");
 
     let project = tmp.join("demo-dir");
-    assert!(project.join("prism.toml").is_file());
+    assert!(!project.join("prism.toml").exists());
     let main = project.join("src").join("main.pr");
     assert!(main.is_file());
-    let manifest = fs::read_to_string(project.join("prism.toml")).unwrap();
-    assert!(manifest.contains("name = \"demo_pkg\""));
-    assert!(manifest.contains("version = \"0.1.0\""));
-    assert!(manifest.contains("authors = [\"Test Author <test@example.com>\"]"));
-    assert!(manifest.contains("maintainers = [\"test@example.com\"]"));
-    assert!(manifest.contains("license = \"MIT\""));
-    assert!(manifest.contains("entry = \"src/main.pr\""));
+    assert_eq!(
+        fs::read_to_string(project.join("prism.pr")).unwrap(),
+        indoc! {r#"
+            import Project (..)
+
+            fn config() : Project =
+              { project("demo_pkg", "0.1.0")
+              | authors = ["Test Author <test@example.com>"]
+              , maintainers = ["test@example.com"]
+              , license = "MIT"
+              }
+        "#}
+    );
+    let format = prism()
+        .args(["fmt", "--check", "prism.pr"])
+        .current_dir(&project)
+        .output()
+        .expect("runs prism fmt");
+    assert_success(&format);
     assert_eq!(
         fs::read_to_string(&main).unwrap(),
         "fn main() = println(\"Hello World from Prism! Taste the rainbow.\")\n"

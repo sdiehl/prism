@@ -1,0 +1,62 @@
+import Glob (..)
+import Path (path)
+import Test (expect_equal)
+
+let deep_run : String = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaac"
+
+fn cases() : List((String, String, Bool)) =
+  [
+      ("src/**/*.pr", "src/Syntax/Parse.pr", true),
+      ("src/**/*.pr", "src/Main.pr", true),
+      ("src/**/*.pr", "src/a/b/c/d.pr", true),
+      ("src/**/*.pr", "lib/src/a.pr", false),
+      ("**/src/*.pr", "lib/src/a.pr", true),
+      ("*.md", "docs/README.md", false),
+      ("*.md", "README.md", true),
+      ("*", ".git", true),
+      ("a?c", "abc", true),
+      ("a?c", "ac", false),
+      ("a*c*e", "abcde", true),
+      ("a*c*e", "abcdc", false),
+      ("*a*a*a*a*b", deep_run, false),
+      ("[a-c]x", "bx", true),
+      ("[!a-c]x", "bx", false),
+      ("[^a-c]x", "dx", true),
+      ("[]]", "]", true),
+      ("[a-]", "-", true),
+      ("\\*", "*", true),
+      ("\\*", "a", false),
+      ("a\\/b", "a/b", false),
+      ("/usr/**/bin", "/usr/local/bin", true),
+      ("/usr/**/bin", "usr/local/bin", false),
+      ("**", "a/b/c", true),
+      ("**/a/**/b", "x/a/y/a/z/b", true),
+      ("**/a/**/b", "x/a/y/a/z/c", false),
+      ("a//./b", "a/b", true),
+      ("naïve/?", "naïve/é", true),
+    ]
+
+-- A case that does not compile or does not parse answers the opposite of what
+-- was wanted, so it shows up as a difference.
+fn verdict(c : (String, String, Bool)) : (String, String, Bool) =
+  match c of
+    (source, target, want) =>
+      match (glob(source), path(target)) of
+        (Ok(g), Ok(p)) => (source, target, glob_matches(g, p))
+        _ => (source, target, not(want))
+
+fn refusals() : List(Result(Glob, GlobError)) =
+  map(glob, ["", "[abc", "a\\", "[z-a]"])
+
+fn main() =
+  expect_equal(cases(), map(verdict, cases()))
+  expect_equal(
+      [
+          Err(EmptyPattern),
+          Err(UnclosedClass),
+          Err(TrailingEscape),
+          Err(ReversedRange),
+        ],
+      refusals(),
+    )
+  print(true)

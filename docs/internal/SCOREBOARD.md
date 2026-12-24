@@ -24,7 +24,7 @@ compaction, above it is not.
 
 | component        | Rust raw | Rust code | Prism raw | Prism code | ratio |
 | ---------------- | -------: | --------: | --------: | ---------: | ----: |
-| lexer and layout |    1,795 |     1,439 |     1,680 |      1,238 |  0.86 |
+| lexer and layout |    1,795 |     1,439 |     1,678 |      1,236 |  0.86 |
 | parser           |    2,724 |     2,046 |     7,835 |      6,740 |  3.29 |
 | surface AST      |    2,151 |     1,492 |       366 |        208 |  0.14 |
 | syntax codecs    |     none |      none |     3,054 |      2,510 |   n/a |

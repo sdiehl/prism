@@ -1,0 +1,99 @@
+-- | Immutable source text indexed by byte offsets. Lines and columns are
+-- one-based. LF starts a line and CRLF is a single line terminator.
+import Data.String (str_slice)
+
+-- | A file with its line starts. Construct once per source revision.
+opaque type SourceMap = SourceMap { path: String, text: String, starts: Array(Int) }
+
+-- | A validated half-open range in a specific revision.
+opaque type SourceSpan = SourceSpan { source: SourceMap, lo: Int, hi: Int }
+
+let search_halves = 2
+
+fn scan_lines(s, i, starts) =
+  if i >= byte_len(s) then
+    starts
+  elif byte_at(s, i) == ord('\n') then
+    scan_lines(s, i + 1, array_push(starts, i + 1))
+  else
+    scan_lines(s, i + 1, starts)
+
+-- | Index line starts in one pass.
+pub fn source_file(path : String, text : String) : SourceMap =
+  SourceMap {
+    path = path,
+    text = text,
+    starts = scan_lines(text, 0, array_push(array_empty(), 0))
+  }
+
+-- | Original source path.
+pub fn source_path(borrow file : SourceMap) = file.path
+
+-- | Source length in bytes.
+pub fn source_size(borrow file : SourceMap) = byte_len(file.text)
+
+-- | Number of lines including the empty final line after a trailing LF.
+pub fn source_lines(borrow file : SourceMap) = array_len(file.starts)
+
+let continuation_start = 128
+
+let continuation_end = 192
+
+fn boundary(file : SourceMap, i) =
+  i >= 0
+    && i <= source_size(file)
+    && (i == source_size(file)
+      || byte_at(file.text, i) < continuation_start
+      || byte_at(file.text, i) >= continuation_end)
+
+-- | Reject reversed, out-of-bounds or split UTF-8 spans. EOF is valid.
+pub fn span_of(file : SourceMap, lo : Int, hi : Int) : Option(SourceSpan) =
+  if lo <= hi && boundary(file, lo) && boundary(file, hi) then
+    Some(SourceSpan { source = file, lo = lo, hi = hi })
+  else
+    None
+
+-- | The file captured by the span.
+pub fn span_source(borrow span : SourceSpan) = span.source
+
+-- | First byte in the range.
+pub fn span_start(borrow span : SourceSpan) = span.lo
+
+-- | Exclusive end of the range.
+pub fn span_end(borrow span : SourceSpan) = span.hi
+
+-- | A view of exactly the selected bytes.
+pub fn source_excerpt(borrow span : SourceSpan) =
+  str_slice(span.source.text, span.lo, span.hi)
+
+fn locate(borrow starts, pos, lo, hi) =
+  if hi - lo <= 1 then
+    lo
+  else
+    let mid = (lo + hi) / search_halves
+    if array_get(starts, mid) <= pos then
+      locate(starts, pos, mid, hi)
+    else
+      locate(starts, pos, lo, mid)
+
+-- | Find a one-based line and byte column in logarithmic time. Clamp to the file.
+pub fn line_column(borrow file : SourceMap, offset : Int) : (Int, Int) =
+  let pos = max(0, min(offset, source_size(file)))
+  let idx = locate(file.starts, pos, 0, source_lines(file))
+  (idx + 1, pos - array_get(file.starts, idx) + 1)
+
+-- | Return a line without its terminator. Invalid line numbers yield None.
+pub fn source_line(borrow file : SourceMap, line : Int) : Option(String) =
+  if line < 1 || line > source_lines(file) then
+    None
+  else
+    let start = array_get(file.starts, line - 1)
+    let last = line == source_lines(file)
+    let stop =
+      if last then
+        source_size(file)
+      else
+        array_get(file.starts, line) - 1
+    let cr =
+      not(last) && stop > start && byte_at(file.text, stop - 1) == ord('\r')
+    Some(str_slice(file.text, start, if cr then stop - 1 else stop))

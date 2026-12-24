@@ -34,6 +34,40 @@ fn is_phi(inst : Instruction) : Bool =
     Assign(_, Phi(_, _)) => true
     _ => false
 
+type FunctionState = FunctionState {
+  next: Int,
+  label: String,
+  labels: Map(String, Unit),
+  closed: Bool,
+  ordinary: Bool,
+  insts: List(Instruction),
+  blocks: List(Block)
+}
+
+-- Resume one operation at a time so large functions need no host stack.
+type Step
+  = More((FunctionState) -> (FunctionState, Step))
+  | Done(Result(Item, String))
+
+fn run_steps(s : FunctionState, step : Step) : Result(Item, String) =
+  match step of
+    Done(result) => result
+    More(resume_step) =>
+      let (next, rest) = resume_step(s)
+      run_steps(next, rest)
+
+fn failed(msg) = Done(Err(msg))
+
+fn complete(s : FunctionState, name, link, sig : Signature, attrs) =
+  let known = s.labels
+  if not(s.closed) then
+    failed("missing terminator in {s.label}")
+  elif (all(\(b) -> destinations(b, \(dest) -> set_member(dest, known)), s.blocks)) then
+    let names = parameter_names(sig.params, 0)
+    Done(Ok(Define(name, link, sig, names, attrs, reverse(s.blocks))))
+  else
+    failed("undefined branch destination in {name}")
+
 -- | Build a definition with explicit linkage, convention and attributes.
 pub fn define_with(
   name : String,
@@ -42,63 +76,58 @@ pub fn define_with(
   attrs : List(Attr),
   body : () -> Unit ! {Build}
 ) : Result(Item, String) =
-  let names = parameter_names(sig.params, 0)
-  var next := 0
-  var label := "entry"
-  var labels := set_from_list(["entry"])
-  var closed := false
-  var ordinary := false
-  var insts := []
-  var blocks := []
-  handle body() with
-    param(i) resume k =>
-      match nth(i, sig.params) of
-        None => Err("no parameter {i} in {name}")
-        Some(t) => k(Local(t, "arg{i}"))
-    current_block() resume k => k(label)
-    fresh_id() resume k =>
-      let n = next
-      next += 1
-      k(n)
-    start_block(dest) resume k =>
-      if not(closed) then
-        Err("missing terminator in {label}")
-      elif set_member(dest, labels) then
-        Err("duplicate block {dest}")
-      else
-        labels := set_insert(dest, labels)
-        label := dest
-        closed := false
-        ordinary := false
-        k(())
-    append_inst(inst) resume k =>
-      if closed then
-        Err("instruction after terminator in {label}")
-      elif ordinary && is_phi(inst) then
-        Err("late phi in {label}")
-      else
-        ordinary := not(is_phi(inst))
-        insts := inst :: insts
-        k(())
-    finish(term) resume k =>
-      if closed then
-        Err("duplicate terminator in {label}")
-      elif not(valid_return(sig.result, term)) then
-        Err("wrong return type in {name}")
-      else
-        blocks := Block(label, reverse(insts), term) :: blocks
-        insts := []
-        closed := true
-        k(())
-    never invalid_ir(msg) => Err(msg)
-    return _ =>
-      let known = labels
-      if not(closed) then
-        Err("missing terminator in {label}")
-      elif (all(\(b) -> destinations(b, \(dest) -> set_member(dest, known)), blocks)) then
-        Ok(Define(name, link, sig, names, attrs, reverse(blocks)))
-      else
-        Err("undefined branch destination in {name}")
+  let initial =
+    FunctionState {
+      next = 0,
+      label = "entry",
+      labels = set_from_list(["entry"]),
+      closed = false,
+      ordinary = false,
+      insts = [],
+      blocks = []
+    }
+  let first =
+    handle body() with
+      param(i) resume k =>
+        match nth(i, sig.params) of
+          None => failed("no parameter {i} in {name}")
+          Some(t) => k(Local(t, "arg{i}"))
+      current_block() resume k => More(\(s) -> (s, k(s.label)))
+      fresh_id() resume k =>
+        More(\(s) -> ({ s | next = s.next + 1 }, k(s.next)))
+      start_block(dest) resume k =>
+        More() fn(s : FunctionState)
+          if not(s.closed) then
+            (s, failed("missing terminator in {s.label}"))
+          elif set_member(dest, s.labels) then
+            (s, failed("duplicate block {dest}"))
+          else
+            let next = { s | labels = set_insert(dest, s.labels), label = dest, closed = false, ordinary = false }
+            (next, k(()))
+      append_inst(inst) resume k =>
+        More() fn(s : FunctionState)
+          let phi = is_phi(inst)
+          if s.closed then
+            (s, failed("instruction after terminator in {s.label}"))
+          elif s.ordinary && phi then
+            (s, failed("late phi in {s.label}"))
+          else
+            ({ s | ordinary = not(phi), insts = inst :: s.insts }, k(()))
+      finish(term) resume k =>
+        More() fn(s : FunctionState)
+          if s.closed then
+            (s, failed("duplicate terminator in {s.label}"))
+          elif not(valid_return(sig.result, term)) then
+            (s, failed("wrong return type in {name}"))
+          else
+            let block = Block(s.label, reverse(s.insts), term)
+            (
+                { s | blocks = block :: s.blocks, insts = [], closed = true },
+                k(()),
+              )
+      never invalid_ir(msg) => failed(msg)
+      return _ => More(\(s) -> (s, complete(s, name, link, sig, attrs)))
+  run_steps(initial, first)
 
 fn destinations(b : Block, known : (String) -> Bool) : Bool =
   match b of

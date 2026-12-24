@@ -1,0 +1,20 @@
+[package]
+name = "diagnostic"
+version = "0.1.0"
+authors = ["Stephen Diehl <stephen.m.diehl@gmail.com>"]
+maintainers = ["stephen.m.diehl@gmail.com"]
+license = "MIT"
+description = "Structured source diagnostics for language tools."
+changes-files = ["../../CHANGELOG.md"]
+license-files = ["../../LICENSE"]
+readme-files = ["README.md"]
+homepage = "https://github.com/sdiehl/prism"
+issues = "https://github.com/sdiehl/prism/issues"
+online-doc = "https://sdiehl.github.io/prism/packages/diagnostic/index.html"
+repo = "git+https://github.com/sdiehl/prism.git"
+
+[bin]
+entry = "src/Diagnostic.pr"
+
+[dependencies]
+terminal = { path = "../terminal" }

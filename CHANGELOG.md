@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.36.0 - Gingerbread
+
+- The compiler written in Prism now builds and tests multi-module packages.
+- `prism bootstrap` rebuilds the compiler from a frozen copy of its dependencies.
+- Faster lexing and layout cut compiler rebuild time by 31% on an Apple M5.
+- Projects can define a typed `config()` in `prism.pr` in place of `prism.toml`.
+- `prism pkg vendor` pins dependencies by digest for offline builds.
+- `prism check --licenses` audits the licenses of vendored dependencies.
+- `prism why-alloc` explains constructor reuse and shows allocation counts by site.
+- `prism why-slower` compares timings and allocation decisions across runs.
+- `prism test` uses less memory by releasing each program before loading the next.
+- The standard library adds source maps, lexical scopes, worklists and tree walks.
+- Reusable unification and dataflow libraries work on user-defined languages.
+- The new `diagnostic` package renders labeled source ranges as text, ANSI or JSON.
+
 ## 0.35.0 - Eggnog
 
 - Prism is now bootstrapped: the compiler written in Prism rebuilds itself byte for byte.

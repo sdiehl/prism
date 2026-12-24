@@ -168,3 +168,35 @@ graph_scc(graph_from_edges([(1, 2), (2, 1), (2, 3)]))
 ```output
 [[3], [1, 2]]
 ```
+
+### `graph_cycles`
+
+```prism,sig,h-149d2e010624ca5a2e5be890c170dddeb9ec9f0de1b18c885e82696004f90cca
+graph_cycles : forall a b. (Map(b, List(b), a)) -> List(List(b)) given Ord(b)
+```
+
+Strong components containing a cycle, including singleton self-loops.
+
+### `graph_condensation`
+
+```prism,sig,h-0c2f1d9f28d6efa99be1be3bc98dba97a6a2466a35224439d1ad77ad5d8af938
+graph_condensation : forall a b c d. (Map(d, List(d), a)) -> (Map(d, Int, b), Map(Int, List(Int), c)) given Ord(d)
+```
+
+Node-to-component IDs and the acyclic component graph. IDs follow graph_scc order from zero. Isolated components remain present.
+
+### `graph_dominators`
+
+```prism,sig,h-b85c876a4637d39fdbc6f0c8147a1326d321690532050d543d5794d05d02660b
+graph_dominators : forall a b c d. (Map(d, List(d), a), d) -> Map(d, Map(d, Unit, b), c) given Ord(d)
+```
+
+Dominators including each node itself, restricted to reachable nodes.
+
+### `graph_postdominators`
+
+```prism,sig,h-dd46dbd93e1314488ac015e4f5c6471457ab3e4cb56c18b22ba2f4bc3e4784af
+graph_postdominators : forall a b c d. (Map(d, List(d), a), d) -> Map(d, Map(d, Unit, b), c) given Ord(d)
+```
+
+Dominators in reverse, restricted to nodes reaching the designated exit.

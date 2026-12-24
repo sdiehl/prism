@@ -250,7 +250,7 @@ Captured bytes as text, when they are valid UTF-8.
 
 ### `run_proc`
 
-```prism,sig,h-6f5dd751a719dfe7af55e2fdf2d2598b7191489dbd39c4a49f5c1b4459cd17b5
+```prism,sig,h-68cfb1baa7b2a7e2075ea1cd16d5e520eac42fb644bee647fd8ca229a3ee751b
 run_proc : forall e0 a. (() -> a ! {IO, Proc.Proc, e0}) -> a ! {IO, e0}
 ```
 

@@ -96,6 +96,8 @@ mod syntax_compat;
 mod syntax_diag;
 #[path = "compiler/syntax_fixtures.rs"]
 mod syntax_fixtures;
+#[path = "compiler/syntax_format.rs"]
+mod syntax_format;
 #[path = "compiler/syntax_layout.rs"]
 mod syntax_layout;
 #[path = "compiler/syntax_lex.rs"]

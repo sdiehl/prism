@@ -35,7 +35,7 @@ replay(trace, \(u) -> rng_rand()) == first
 
 ### `serialize`
 
-```prism,sig,h-dc608e777ff882eb51ab794adff0dce83c8cd062c53abf08b92e22f569a38488
+```prism,sig,h-e79d61e105cbd245c471926377ee63ca7f93210d7c7bbb5e8f1527dd5546e5e6
 serialize : (List(Replay@TraceEntry)) -> String
 ```
 

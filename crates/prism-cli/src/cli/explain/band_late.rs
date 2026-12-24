@@ -111,16 +111,18 @@ pub(super) const ENTRIES: &[Explanation] = &[
     Explanation {
         code: "E7201",
         title: "project manifest error",
-        prose: "`prism.toml` is malformed or missing a required field. The manifest must parse as \
-                TOML and carry package name, version, authors, maintainers, and a supported SPDX \
-                license identifier, \
-                plus a `[bin] entry`. Optional URLs are strings and metadata files are string \
-                arrays. A `[dependencies]` table maps each name to a path, a git source with a \
-                version, or a hash pin. A missing dependency path is also a manifest error.",
+        prose: "The package manifest is malformed or missing a required field. A package is \
+                described by `prism.pr`, whose pure `config()` returns a `Project`, or by \
+                `prism.toml`. When both exist `prism.pr` is the manifest and `prism.toml` is not \
+                read, so an error in `prism.pr` is never papered over. Either form must carry \
+                package name, version, authors, maintainers, and a supported SPDX license \
+                identifier, plus an entry file. Optional URLs are strings and metadata files are \
+                string arrays. Each dependency names a path, a git source with a version, or a \
+                hash pin. A missing dependency path is also a manifest error.",
         example: "-- A `prism.toml` with no `[package]` table, then `prism check .`:\n--   \
                   Module Error[E7201]: prism.toml: missing [package] table\nfn main() : Int =\n  \
                   0",
-        fix: "Repair the field the message names in `prism.toml`.",
+        fix: "Repair the field the message names in the manifest the message names.",
     },
     Explanation {
         code: "E7202",

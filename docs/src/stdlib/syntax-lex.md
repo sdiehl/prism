@@ -63,7 +63,7 @@ The rendered message, matching the compiler's `LexError` `Display` strings byte 
 
 ### `lex_raw`
 
-```prism,sig,h-c5a5b876a660dda3ddf7650a101f2e40413921ada277d35882a7ba04e02f6e88
+```prism,sig,h-7a1628a1dda89658abaf98a295129ecb98c3084e4199e18dacede5cfb3f3e2ea
 lex_raw : (String) -> Result(Syntax.Lex.LexRaw, Syntax.Lex.LexError)
 ```
 
@@ -71,7 +71,7 @@ Tokenize `text` into the raw token stream and its interleaved trivia, reproducin
 
 ### `lex_incomplete`
 
-```prism,sig,h-5b55c79698c20a15c8fda123a036614af6133e0faf7f2619abbbfdbd87126671
+```prism,sig,h-2783d22c86e0888d225ac38cf94af4bb808bef273d00b9f817e76ed528e3182a
 lex_incomplete : (String) -> Bool
 ```
 

@@ -1,0 +1,187 @@
+{
+  "format": "prism-lineage-graph-v1",
+  "variant": "docs",
+  "nodes": [
+    {
+      "id": "blake3:392b3ff7446aa66d5e461808812dd046fbf411b7d229a8ccab30be76dc809314",
+      "kind": "artifact",
+      "payload": {
+        "kind": "docs-page",
+        "path": "terminal.md",
+        "digest_scheme": "blake3",
+        "digest": "392b3ff7446aa66d5e461808812dd046fbf411b7d229a8ccab30be76dc809314",
+        "bytes": 1620
+      }
+    },
+    {
+      "id": "blake3:d09eb32580d4ad51a7fae27a647f860d82e80eb2132eb4f262133aeddbed4602",
+      "kind": "artifact",
+      "payload": {
+        "kind": "docs-page",
+        "path": "index.md",
+        "digest_scheme": "blake3",
+        "digest": "d09eb32580d4ad51a7fae27a647f860d82e80eb2132eb4f262133aeddbed4602",
+        "bytes": 108
+      }
+    },
+    {
+      "id": "prism-core-hash-v2:4ade827d40c1254e178a4f804b5c8a830cb09eb627e669eb37c4c8dadece09e4",
+      "kind": "source-root",
+      "payload": {
+        "role": "source",
+        "name": null,
+        "origin": null,
+        "artifact_kind": "namespace",
+        "scheme": "prism-core-hash-v2",
+        "root": "4ade827d40c1254e178a4f804b5c8a830cb09eb627e669eb37c4c8dadece09e4"
+      }
+    },
+    {
+      "id": "prism-core-hash-v2:c448aa39e46fe9543566a7b7b4244f4ff44e144792aa543a8e4cbf724a814229",
+      "kind": "stdlib-root",
+      "payload": {
+        "role": "stdlib",
+        "name": null,
+        "origin": null,
+        "artifact_kind": "embedded-stdlib",
+        "scheme": "prism-core-hash-v2",
+        "root": "c448aa39e46fe9543566a7b7b4244f4ff44e144792aa543a8e4cbf724a814229"
+      }
+    },
+    {
+      "id": "sha256:266bac0284ebfcbaf74db179e774aea13db3bcfbc5d74ef713a9e388b9a52bb8",
+      "kind": "doctest",
+      "payload": {
+        "location": "Terminal::paint",
+        "output_scheme": "sha256",
+        "output_digest": "b24d6d33736ecd5604a4b17bc9c6481039fac362bb7df044ef1c10a2bfd21db6"
+      }
+    },
+    {
+      "id": "sha256:86c2194d0926e70801ff41d442149663615a7c62fe387e94ac306fcc0fb950be",
+      "kind": "compiler-identity",
+      "payload": {
+        "fingerprint": "compiler=0.36.0;hash-scheme=prism-core-hash-v2;target=aarch64-apple-darwin;backend=docs;source-root=prism-core-hash-v2:4ade827d40c1254e178a4f804b5c8a830cb09eb627e669eb37c4c8dadece09e4;stdlib-root=prism-core-hash-v2:c448aa39e46fe9543566a7b7b4244f4ff44e144792aa543a8e4cbf724a814229;opt=O1;passes=level-default;disabled=none;backend-opt=2;scheduler=cooperative;erasures=true;fuse=false;borrow-infer=true;rt-checks=false;native-kont-frames=false;",
+        "rows": [
+          {
+            "key": "compiler",
+            "value": "0.36.0"
+          },
+          {
+            "key": "hash-scheme",
+            "value": "prism-core-hash-v2"
+          },
+          {
+            "key": "target",
+            "value": "aarch64-apple-darwin"
+          },
+          {
+            "key": "backend",
+            "value": "docs"
+          },
+          {
+            "key": "source-root",
+            "value": "prism-core-hash-v2:4ade827d40c1254e178a4f804b5c8a830cb09eb627e669eb37c4c8dadece09e4"
+          },
+          {
+            "key": "stdlib-root",
+            "value": "prism-core-hash-v2:c448aa39e46fe9543566a7b7b4244f4ff44e144792aa543a8e4cbf724a814229"
+          },
+          {
+            "key": "opt",
+            "value": "O1"
+          },
+          {
+            "key": "passes",
+            "value": "level-default"
+          },
+          {
+            "key": "disabled",
+            "value": "none"
+          },
+          {
+            "key": "backend-opt",
+            "value": "2"
+          },
+          {
+            "key": "scheduler",
+            "value": "cooperative"
+          },
+          {
+            "key": "erasures",
+            "value": "true"
+          },
+          {
+            "key": "fuse",
+            "value": "false"
+          },
+          {
+            "key": "borrow-infer",
+            "value": "true"
+          },
+          {
+            "key": "rt-checks",
+            "value": "false"
+          },
+          {
+            "key": "native-kont-frames",
+            "value": "false"
+          }
+        ]
+      }
+    },
+    {
+      "id": "sha256:b14459c46a9b08f899aac1db9bca2e4911615305744b36e56bbcbf5be135ecc7",
+      "kind": "docs-generator",
+      "payload": {
+        "format": "prism-docs-markdown-v1"
+      }
+    },
+    {
+      "id": "sha256:b9fdeff9d25dd7cda3a4fdd148b6b616b2322fd49004b92a4c0bb625bc857e65",
+      "kind": "request",
+      "payload": {
+        "kind": "docs",
+        "path": "packages/terminal",
+        "entry": "packages/terminal"
+      }
+    }
+  ],
+  "edges": [
+    {
+      "from": "sha256:b9fdeff9d25dd7cda3a4fdd148b6b616b2322fd49004b92a4c0bb625bc857e65",
+      "to": "blake3:392b3ff7446aa66d5e461808812dd046fbf411b7d229a8ccab30be76dc809314",
+      "kind": "produced"
+    },
+    {
+      "from": "sha256:b9fdeff9d25dd7cda3a4fdd148b6b616b2322fd49004b92a4c0bb625bc857e65",
+      "to": "blake3:d09eb32580d4ad51a7fae27a647f860d82e80eb2132eb4f262133aeddbed4602",
+      "kind": "produced"
+    },
+    {
+      "from": "sha256:b9fdeff9d25dd7cda3a4fdd148b6b616b2322fd49004b92a4c0bb625bc857e65",
+      "to": "prism-core-hash-v2:4ade827d40c1254e178a4f804b5c8a830cb09eb627e669eb37c4c8dadece09e4",
+      "kind": "input"
+    },
+    {
+      "from": "sha256:b9fdeff9d25dd7cda3a4fdd148b6b616b2322fd49004b92a4c0bb625bc857e65",
+      "to": "prism-core-hash-v2:c448aa39e46fe9543566a7b7b4244f4ff44e144792aa543a8e4cbf724a814229",
+      "kind": "input"
+    },
+    {
+      "from": "sha256:b9fdeff9d25dd7cda3a4fdd148b6b616b2322fd49004b92a4c0bb625bc857e65",
+      "to": "sha256:266bac0284ebfcbaf74db179e774aea13db3bcfbc5d74ef713a9e388b9a52bb8",
+      "kind": "produced"
+    },
+    {
+      "from": "sha256:b9fdeff9d25dd7cda3a4fdd148b6b616b2322fd49004b92a4c0bb625bc857e65",
+      "to": "sha256:86c2194d0926e70801ff41d442149663615a7c62fe387e94ac306fcc0fb950be",
+      "kind": "identified-by"
+    },
+    {
+      "from": "sha256:b9fdeff9d25dd7cda3a4fdd148b6b616b2322fd49004b92a4c0bb625bc857e65",
+      "to": "sha256:b14459c46a9b08f899aac1db9bca2e4911615305744b36e56bbcbf5be135ecc7",
+      "kind": "identified-by"
+    }
+  ]
+}

@@ -112,32 +112,31 @@ fn lx_digit_us(c : Int) : Bool = is_digit(c) || c == lx_b("_")
 
 -- Skip a run of whitespace from `i`, returning the first non-whitespace offset.
 fn lx_skip_ws(text : String, i : Int, n : Int) : Int =
-  var j := i
-  while j < n && lx_ws(byte_at(text, j)) do
-    j += 1
-  j
+  if i < n && lx_ws(byte_at(text, i)) then
+    lx_skip_ws(text, i + 1, n)
+  else
+    i
 
 -- Scan a [A-Za-z0-9_]* run from `i`, returning the offset just past it.
 fn lx_scan_word(text : String, i : Int, n : Int) : Int =
-  var j := i
-  while j < n && lx_word(byte_at(text, j)) do
-    j += 1
-  j
+  if i < n && lx_word(byte_at(text, i)) then
+    lx_scan_word(text, i + 1, n)
+  else
+    i
 
 -- Scan a [0-9_]* run from `i`, returning the offset just past it.
 fn lx_scan_digits(text : String, i : Int, n : Int) : Int =
-  var j := i
-  while j < n && lx_digit_us(byte_at(text, j)) do
-    j += 1
-  j
+  if i < n && lx_digit_us(byte_at(text, i)) then
+    lx_scan_digits(text, i + 1, n)
+  else
+    i
 
--- Scan a line comment body from `i` (at the `--`), returning the offset of the
--- terminating newline or end of input. The span is [i, result).
-fn lx_scan_comment(text : String, i : Int, n : Int) : Int =
-  var j := i
-  while j < n && byte_at(text, j) /= 10 do
-    j += 1
-  j
+-- Find the first newline in [i, n), returning n if there is none.
+fn lx_find_lf(text : String, i : Int, n : Int) : Int =
+  if i < n && byte_at(text, i) /= 10 then
+    lx_find_lf(text, i + 1, n)
+  else
+    i
 
 -- Scan an optional exponent `[eE][+-]?[0-9_]+` starting at `k`. Returns the
 -- offset past a well-formed exponent, or `k` unchanged when there is none.
@@ -161,12 +160,10 @@ fn lx_scan_exp(text : String, k : Int, n : Int) : Int =
 -- Scan a qualified-path tail `(\.[A-Za-z_][A-Za-z0-9_]*)+` starting at `j` (a
 -- `.` whose next byte is a segment start), returning the offset past the path.
 fn lx_scan_qual(text : String, j : Int, n : Int) : Int =
-  var k := j
-  while (lx_at(text, k) == lx_b(".") && lx_seg_start(lx_at(text, k + 1))) do
-    k := k + 2
-    while k < n && lx_word(byte_at(text, k)) do
-      k += 1
-  k
+  if (lx_at(text, j) == lx_b(".") && lx_seg_start(lx_at(text, j + 1))) then
+    lx_scan_qual(text, lx_scan_word(text, j + 2, n), n)
+  else
+    j
 
 -- The byte length of the UTF-8 codepoint led by byte `b`.
 fn lx_cp_len(b : Int) : Int =
@@ -938,7 +935,7 @@ fn lx_op(text : String, i : Int, ops : List(String)) : LxStep =
 fn lx_classify(text : String, i : Int, n : Int, tb : LxTabs) : LxStep =
   let c = byte_at(text, i)
   if c == lx_b("-") && lx_at(text, i + 1) == lx_b("-") then
-    LxComment(lx_scan_comment(text, i, n))
+    LxComment(lx_find_lf(text, i, n))
   elif is_lower(c) || c == lx_b("_") then
     lx_lower(text, i, n, array_get(tb.lower, c))
   elif is_upper(c) then
@@ -953,13 +950,8 @@ fn lx_classify(text : String, i : Int, n : Int, tb : LxTabs) : LxStep =
 -- Whether the gap [lo, hi) holds a blank line: two or more newlines. Bounded by
 -- an early exit at the second newline.
 fn lx_has_blank(text : String, lo : Int, hi : Int) : Bool =
-  var i := lo
-  var seen := 0
-  while i < hi && seen < 2 do
-    if byte_at(text, i) == 10 then
-      seen += 1
-    i += 1
-  seen >= 2
+  let first = lx_find_lf(text, lo, hi)
+  first < hi && lx_find_lf(text, first + 1, hi) < hi
 
 -- Prepend a blank-line trivium spanning [cursor, lo) when that gap is blank.
 fn lx_add_blank(

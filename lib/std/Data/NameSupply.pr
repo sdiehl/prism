@@ -1,0 +1,43 @@
+-- | Fresh branded identities with human-readable spellings that avoid a
+-- caller's reserved identifiers. Share one Fresh run across namespaces.
+import Control.Fresh (Fresh)
+import Data.Name (Binder, fresh_binder)
+import Data.Intern (Intern, intern_empty, intern, intern_id)
+import Data.List (foldl)
+import Data.Map (map_empty, map_lookup_default, map_insert)
+
+-- | A namespace's occupied spellings and next suffix per hint.
+opaque type NameSupply(s) = Supply(Intern, Map(String, Int))
+
+-- | Reserve an existing spelling.
+pub fn reserve_name(supply : NameSupply(s), name : String) : NameSupply(s) =
+  match supply of
+    Supply(names, next) => Supply(fst(intern(names, name)), next)
+
+-- | Seed a namespace with spellings already used by the input.
+pub fn name_supply(reserved : List(String)) : NameSupply(s) =
+  foldl(reserve_name, Supply(intern_empty, map_empty), reserved)
+
+fn available(names, hint, i) =
+  let candidate =
+    if i == 0 then
+      hint
+    else
+      "{hint}{i}"
+  match intern_id(names, candidate) of
+    None => (candidate, i + 1)
+    Some(_) => available(names, hint, i + 1)
+
+-- | Return a fresh binder and the supply reserving its spelling.
+pub fn supply_binder(
+  supply : NameSupply(s),
+  hint : String
+) : (Binder(s), NameSupply(s)) ! {Fresh} =
+  match supply of
+    Supply(names, next) =>
+      let (spelling, i) =
+        available(names, hint, map_lookup_default(hint, 0, next))
+      (
+          fresh_binder(spelling),
+          Supply(fst(intern(names, spelling)), map_insert(hint, i, next)),
+        )

@@ -245,7 +245,7 @@ Lex argv against the option specs (which say whether each flag takes a value). O
 
 ### `run_argv`
 
-```prism,sig,h-3b8921ccbaa9ee247991f7176451f979585f3e6ba6b458ffb58ce3572735ff00
+```prism,sig,h-946937e6cf708141cd2f838261715880c821de8db165a6708bc2a161519007d3
 run_argv : forall a. (Cli.Command(a), List(String)) -> Cli.Outcome(a)
 ```
 
@@ -263,7 +263,7 @@ Cli.Parsed((example.com, 8080))
 
 ### `help_text`
 
-```prism,sig,h-db809d3b544752f46ed0139a90a94fc15bef81277aee1e3c521e93dc85560319
+```prism,sig,h-93aae4ea3783fd7aead285d391c98f5727d1ab09160f713a3ad11ba6ea8d926f
 help_text : forall a. (Cli.Command(a)) -> String
 ```
 
@@ -304,7 +304,7 @@ error: required flag '--host' was not provided
 
 ### `run_args`
 
-```prism,sig,h-c841d68c603c455302a9c9abc322ac9f1edd26966425671ebd67453e92fd27c1
+```prism,sig,h-4f398c6f31bef533b4bd6d93f5845b41436cedcc3ca11a2771d7cb98a9ac4cd5
 run_args : forall a. (Cli.Command(a)) -> Cli.Outcome(a) ! {Env}
 ```
 

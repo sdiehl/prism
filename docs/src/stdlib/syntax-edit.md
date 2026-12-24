@@ -85,7 +85,7 @@ The edits sorted by start offset, stably: two edits starting at the same offset 
 
 ### `ed_apply`
 
-```prism,sig,h-b92cb0ca6e364c32d9e212bd757750da46b69d5236e724cd74b192a5d7308f0c
+```prism,sig,h-8c9666519e5ed12a256e2a97822264beada99fe8ffa67ff9befebc1074cb9eb3
 ed_apply : (String, List(Syntax.Edit.Edit)) -> Result(String, Syntax.Edit.EditError)
 ```
 

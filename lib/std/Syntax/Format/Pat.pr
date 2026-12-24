@@ -1,0 +1,137 @@
+-- | Patterns. A pattern lays out through the document engine, so a long
+-- constructor or record pattern breaks one item per line like any other
+-- delimited list.
+
+import Data.String (..)
+import Data.List (append, map)
+import Syntax.Ast (..)
+import Syntax.Format.Doc (
+  Doc, LGroup, LCat, unbounded_width, ltext, block, braced, render_at
+)
+import Syntax.Format.Text (line_width, indent_col, fmt_char, fmt_float)
+
+fn is_nil(p : Pat) : Bool =
+  match p of
+    PCtor(n, []) => n == "Nil"
+    _ => false
+
+fn as_cons(p : Pat) : Option((Sp(Pat), Sp(Pat))) =
+  match p of
+    PCtor(n, [h, t]) =>
+      if n == "Cons" then
+        Some((h, t))
+      else
+        None
+    _ => None
+
+-- The elements of a cons spine that ends in the empty list.
+fn closed_list(p : Sp(Pat)) : Option(List(Sp(Pat))) =
+  match as_cons(node_of(p)) of
+    None => None
+    Some((h, t)) =>
+      match closed_tail(t) of
+        Some(rest) => Some(Cons(h, rest))
+        None => None
+
+fn closed_tail(p : Sp(Pat)) : Option(List(Sp(Pat))) =
+  if is_nil(node_of(p)) then
+    Some([])
+  else
+    closed_list(p)
+
+fn bare(p : Sp(Pat)) : Bool =
+  match node_of(p) of
+    POr(_) => false
+    _ => true
+
+fn open_head(h : Sp(Pat)) : Bool =
+  match as_cons(node_of(h)) of
+    None => false
+    Some(_) =>
+      match closed_list(h) of
+        None => true
+        Some(_) => false
+
+-- The heads of an open cons spine that print with `::`, and the tail left.
+fn open_spine(p : Sp(Pat)) : (List(Sp(Pat)), Sp(Pat)) =
+  match as_cons(node_of(p)) of
+    None => ([], p)
+    Some((h, t)) =>
+      if open_head(h) || not(bare(h)) || not(bare(t)) then
+        ([], p)
+      else
+        match open_spine(t) of
+          (heads, last) => (Cons(h, heads), last)
+
+fn cons_items(heads : List(Sp(Pat)), last : Sp(Pat)) : List(Doc) =
+  match heads of
+    [] => [pat_doc(last)]
+    h :: rest => Cons(pat_doc(h), Cons(ltext(" :: "), cons_items(rest, last)))
+
+fn or_items(alts : List(Sp(Pat)), first : Bool) : List(Doc) =
+  match alts of
+    [] => []
+    a :: rest =>
+      if first then
+        Cons(pat_doc(a), or_items(rest, false))
+      else
+        Cons(ltext(" | "), Cons(pat_doc(a), or_items(rest, false)))
+
+fn suffix_text(s : Suffix) : String =
+  match s of
+    SufNone => ""
+    SufI64 => "i64"
+    SufU64 => "u64"
+
+-- A lone tuple element keeps its comma.
+fn tuple_docs(items : List(Doc)) : List(Doc) =
+  match items of
+    [only] => [LCat([only, ltext(",")])]
+    _ => items
+
+fn field_doc(f : PatField) : Doc = LCat([ltext("{f.name} = "), pat_doc(f.pat)])
+
+fn plain_doc(p : Sp(Pat)) : Doc =
+  match node_of(p) of
+    PWild => ltext("_")
+    PVar(x) => ltext(x)
+    PInt(n, suf) => ltext(concat(n, suffix_text(suf)))
+    PFloat(f) => ltext(fmt_float(f))
+    PChar(c) => ltext(fmt_char(c))
+    PBool(b) =>
+      if b then
+        ltext("true")
+      else
+        ltext("false")
+    PCtor(name, subs) =>
+      match subs of
+        [] => ltext(name)
+        _ => LCat([ltext(name), block("(", ")", map(pat_doc, subs))])
+    PTuple(subs) => block("(", ")", tuple_docs(map(pat_doc, subs)))
+    PRecord(name, fields, spread) =>
+      let items = map(field_doc, fields)
+      if spread then
+        LCat([ltext("{name} "), braced(false, append(items, [ltext("..")]))])
+      else
+        LCat([ltext("{name} "), braced(true, items)])
+    POr(alts) => LCat(or_items(alts, true))
+
+fn pat_doc(p : Sp(Pat)) : Doc =
+  if is_nil(node_of(p)) then
+    ltext("[]")
+  else
+    match closed_list(p) of
+      Some(elems) => block("[", "]", map(pat_doc, elems))
+      None =>
+        match open_spine(p) of
+          ([], _) => plain_doc(p)
+          (heads, last) => LCat(cons_items(heads, last))
+
+-- | A pattern on one line, however long.
+pub fn fmt_pat_inline(p : Sp(Pat)) : String =
+  render_at(LGroup(pat_doc(p)), unbounded_width, 0)
+
+-- | A pattern that opens at indentation level `indent` and breaks its
+-- delimited lists when it would run past the line.
+pub fn fmt_pat(p : Sp(Pat), indent : Int) : String =
+  render_at(pat_doc(p), line_width, indent_col(indent))

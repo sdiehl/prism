@@ -520,7 +520,7 @@ Delete chunks from left to right, halving the width down to one, then shrink ind
 
 ### `shrink_path`
 
-```prism,sig,h-e5429f585c2015d2e1395cacf54d6f0ff91b01d74fedd631a6c5ad5fafaaa395
+```prism,sig,h-6bf7a0dfe1b5c999ec2e9fa32660ddf62a72177e8ca8f79a16062080a21785e3
 shrink_path : (List(Int)) -> String
 ```
 
@@ -536,7 +536,7 @@ Search the same seeded stream as check_with. Reduce the first failure to a local
 
 ### `replay_case`
 
-```prism,sig,h-db6fb7a1755467ecb237efeb57908a96e2410d7167337046f4f72c2c5560cdbc
+```prism,sig,h-79ef7c8cfc5f2bf56d799a5d841fb0e60cdefa92c3ce970b7a0718847a9ae111
 replay_case : forall a. (Quickcheck.Config, Int, Quickcheck.Gen(a), (a) -> List(a), (a) -> Bool, Int, Option(String)) -> Quickcheck.PropertyResult(a)
 ```
 

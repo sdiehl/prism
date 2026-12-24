@@ -1,0 +1,29 @@
+-- One of several builds replacing the same output at once. Each writes a
+-- payload of a single repeated letter, so a reader can tell a whole output
+-- from a torn or mixed one by looking at it.
+
+import Filesystem (Fs, run_filesystem)
+import Temp (write_text_atomic)
+import Path (Path, path)
+
+fn payload(tag : String, doublings : Int) : String =
+  if doublings == 0 then
+    tag
+  else
+    let half = payload(tag, doublings - 1)
+    concat(half, half)
+
+fn rounds(target : Path, body : String, left : Int) : Int ! {Fs} =
+  if left == 0 then
+    0
+  else
+    match write_text_atomic(target, body) of
+      Ok(_) => rounds(target, body, left - 1)
+      Err(_) => 1 + rounds(target, body, left - 1)
+
+fn main() : Unit ! {IO, Env} =
+  match (path(arg(0)), parse_int(arg(2)), parse_int(arg(3))) of
+    (Ok(target), Some(doublings), Some(n)) =>
+      let body = payload(arg(1), doublings)
+      println("refused {show(run_filesystem(\() -> rounds(target, body, n)))}")
+    _ => println("usage: TARGET TAG DOUBLINGS ROUNDS")

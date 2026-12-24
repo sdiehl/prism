@@ -10,7 +10,7 @@ This module deliberately keeps declaration dispatch direct. Grammar families tha
 
 ### `parse_program`
 
-```prism,sig,h-2e36e2a8dbb10fe56e5f56afc0f2837de0a21ef543f0e88c88408c842658cf43
+```prism,sig,h-1827351399e0f617ba9032e74e9e6e4d87347ce27ec3ce34ac06ef7d7c7782b8
 parse_program : (Syntax.Cursor.Cursor, Int) -> Syntax.Parse.Support.Parsed(List(Syntax.Ast.Item))
 ```
 
@@ -18,7 +18,7 @@ Parse the complete post-layout token stream as a whole source file.
 
 ### `parse_item`
 
-```prism,sig,h-3d6e6086915712f7a02aaa1d0a178d6441505f3cbca805678552b93cf4d4dc42
+```prism,sig,h-ee2ac691b9f511818f891da6708b9831577f930856739d2c6bddb47237ac6eb7
 parse_item : (Syntax.Cursor.Cursor, Int) -> Syntax.Parse.Support.Parsed(Syntax.Ast.Item)
 ```
 

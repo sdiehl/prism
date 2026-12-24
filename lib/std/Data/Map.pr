@@ -289,3 +289,79 @@ pub fn map_map_values(f, m) =
     Tip => Tip
     Bin(h, k, v, l, r) =>
       Bin(h, k, f(v), map_map_values(f, l), map_map_values(f, r))
+
+-- | Update, insert or remove a binding. The callback sees the previous entry.
+pub fn map_alter(
+  key : k,
+  change : (Option(v)) -> Option(v),
+  m : Map(k, v)
+) : Map(k, v) given Ord(k) =
+  match change(map_lookup(key, m)) of
+    None => map_delete(key, m)
+    Some(x) => map_insert(key, x, m)
+
+-- | Return the fallback only for absent keys.
+pub fn map_lookup_default(
+  key : k,
+  fallback : v,
+  borrow m : Map(k, v)
+) : v given Ord(k) =
+  match map_lookup(key, m) of
+    None => fallback
+    Some(x) => x
+
+-- | Combine the existing value on the left with the incoming value on the right.
+pub fn map_insert_with(
+  combine : (v, v) -> v,
+  key : k,
+  value : v,
+  m : Map(k, v)
+) : Map(k, v) given Ord(k) =
+  match map_lookup(key, m) of
+    None => map_insert(key, value, m)
+    Some(old) => map_insert(key, combine(old, value), m)
+
+-- | Merge repeated keys from left to right in input order.
+pub fn map_from_list_with(
+  combine : (v, v) -> v,
+  pairs : List((k, v))
+) : Map(k, v) given Ord(k) =
+  foldl(
+      \(m, p) -> map_insert_with(combine, fst(p), snd(p), m),
+      map_empty,
+      pairs,
+    )
+
+-- | Transform an existing binding. Leave a missing key absent.
+pub fn map_adjust(key : k, f : (v) -> v, m : Map(k, v)) : Map(k, v) given Ord(k) =
+  match map_lookup(key, m) of
+    None => m
+    Some(v) => map_insert(key, f(v), m)
+
+-- | Merge maps, passing the left value before the right value on conflicts.
+pub fn map_union_with(
+  combine : (v, v) -> v,
+  left : Map(k, v),
+  right : Map(k, v)
+) : Map(k, v) given Ord(k) =
+  foldl(
+      \(m, p) -> map_insert_with(combine, fst(p), snd(p), m),
+      left,
+      map_to_list(right),
+    )
+
+-- | Remove all keys present in the right map, regardless of their values.
+pub fn map_difference(
+  left : Map(k, v),
+  right : Map(k, w)
+) : Map(k, v) given Ord(k) =
+  foldl(\(m, k) -> map_delete(k, m), left, map_keys(right))
+
+-- | Visit bindings in ascending key order, preserving the tree shape.
+pub fn map_traverse(f : (k, v) -> w ! {| e}, m : Map(k, v)) : Map(k, w) ! { | e} =
+  match m of
+    Tip => Tip
+    Bin(h, k, v, l, r) =>
+      let left = map_traverse(f, l)
+      let value = f(k, v)
+      Bin(h, k, value, left, map_traverse(f, r))

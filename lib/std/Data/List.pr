@@ -518,3 +518,86 @@ pub fn scan_left(f, z, xs) =
 -- [11, 21, 20, 40]
 -- ```
 pub fn list_ap(fs, xs) = concat_map(\(g) -> map(g, xs), fs)
+
+-- | Collect successful projections in input order.
+pub fn filter_map(f, xs) =
+  reverse(
+      foldl(
+          \(out, x) -> match f(x) of { None => out, Some(y) => Cons(y, out) },
+          [],
+          xs,
+        ),
+    )
+
+-- | Separate errors on the left and successes on the right, preserving order.
+pub fn partition_map(f, xs) =
+  let parts = foldl(
+      \(acc, x) -> match f(x) of { Err(e) => (Cons(e, fst(acc)), snd(acc)), Ok(y) => (fst(acc), Cons(y, snd(acc))) },
+      ([], []),
+      xs,
+    )
+  (reverse(fst(parts)), reverse(snd(parts)))
+
+fn exact(xs, ys, out) =
+  match (xs, ys) of
+    ([], []) => Some(out)
+    (x :: more, y :: rest) => exact(more, rest, Cons((x, y), out))
+    _ => None
+
+-- | Refuse a length mismatch in either direction.
+pub fn zip_exact(xs, ys) =
+  match exact(xs, ys, []) of
+    None => None
+    Some(out) => Some(reverse(out))
+
+fn accumulate(next, out) = (fst(next), Cons(snd(next), out))
+
+-- | Thread state left to right and return final state and mapped values.
+pub fn map_accum(f, initial, xs) =
+  let result =
+    foldl(\(acc, x) -> accumulate(f(fst(acc), x), snd(acc)), (initial, []), xs)
+  (fst(result), reverse(snd(result)))
+
+-- | Fold left until a step returns Err(final), skipping the remaining input.
+pub fn fold_until(step, initial, xs) =
+  match xs of
+    [] => initial
+    x :: rest =>
+      match step(initial, x) of
+        Err(final) => final
+        Ok(next) => fold_until(step, next, rest)
+
+let sort_halves = 2
+
+fn merge_sorted(compare, xs, ys, acc) =
+  match (xs, ys) of
+    ([], _) => foldl(\(out, x) -> Cons(x, out), ys, acc)
+    (_, []) => foldl(\(out, x) -> Cons(x, out), xs, acc)
+    (x :: left, y :: right) =>
+      if compare(x, y) <= 0 then
+        merge_sorted(compare, left, ys, Cons(x, acc))
+      else
+        merge_sorted(compare, xs, right, Cons(y, acc))
+
+-- | Stable merge sort using a negative, zero or positive comparison.
+pub fn sort_by(compare, xs) =
+  match xs of
+    [] => []
+    [_] => xs
+    _ =>
+      let (left, right) = split_at(length(xs) / sort_halves, xs)
+      merge_sorted(compare, sort_by(compare, left), sort_by(compare, right), [])
+
+-- | Keep the first of each adjacent run of equivalent elements.
+-- Sort first when equal elements are not already grouped.
+pub fn dedup_by(same, xs) =
+  reverse(foldl(\(out, x) -> keep_distinct(same, out, x), [], xs))
+
+fn keep_distinct(same, out, x) =
+  match out of
+    [] => [x]
+    y :: _ =>
+      if same(y, x) then
+        out
+      else
+        Cons(x, out)

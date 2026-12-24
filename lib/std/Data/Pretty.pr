@@ -17,6 +17,7 @@
 opaque type Doc
   = DNil
   | DText(String)
+  | Mark(String, Bool)
   | DSoft(String)
   | DHard
   | DCat(Doc, Doc)
@@ -34,7 +35,11 @@ type Mode = Flat | Brk
 type Item = Item(Int, Mode, Doc)
 
 -- The resolved output: text runs separated by indented newlines.
-type SDoc = SNil | SText(String, SDoc) | SLine(Int, SDoc)
+type SDoc
+  = SNil
+  | SMark(String, Bool, SDoc)
+  | SText(String, SDoc)
+  | SLine(Int, SDoc)
 
 -- `n` spaces (empty for n <= 0).
 fn spaces(n) =
@@ -55,6 +60,7 @@ fn fits(w, items) =
       Item(i, m, d) :: rest =>
         match d of
           DNil => fits(w, rest)
+          Mark(_, _) => fits(w, rest)
           DText(s) => fits(w - str_len(s), rest)
           DSoft(s) =>
             match m of
@@ -73,6 +79,7 @@ fn best(w, k, items) =
     Item(i, m, d) :: rest =>
       match d of
         DNil => best(w, k, rest)
+        Mark(tag, opening) => SMark(tag, opening, best(w, k, rest))
         DText(s) => SText(s, best(w, k + str_len(s), rest))
         DSoft(s) =>
           match m of
@@ -87,11 +94,31 @@ fn best(w, k, items) =
           else
             best(w, k, Cons(Item(i, Brk, x), rest))
 
-fn layout(sd) =
+fn layout(mark, sd, out) =
   match sd of
-    SNil => ""
-    SText(s, r) => concat(s, layout(r))
-    SLine(i, r) => concat("\n", concat(spaces(i), layout(r)))
+    SNil => string_of_buf(out)
+    SMark(tag, opening, r) =>
+      layout(mark, r, buf_append_str(out, mark(tag, opening)))
+    SText(s, r) => layout(mark, r, buf_append_str(out, s))
+    SLine(i, r) =>
+      layout(mark, r, buf_append_str(buf_append_str(out, "\n"), spaces(i)))
+
+-- | Parenthesize when the context binds tighter than the expression.
+pub fn at_precedence(context, precedence, d) =
+  if context > precedence then
+    parens(d)
+  else
+    d
+
+-- | Wrap a document in zero-width annotation boundaries. Plain render
+-- ignores them. Nested annotations close in reverse opening order.
+pub fn annotate(tag : String, d : Doc) : Doc =
+  DCat(Mark(tag, true), DCat(d, Mark(tag, false)))
+
+-- | Render markers after line breaking. The callback receives a tag
+-- and true on entry, false on exit.
+pub fn render_annotated(w, mark, d) =
+  layout(mark, best(w, 0, Cons(Item(0, Brk, d), Nil)), buf_empty())
 
 -- | Render a document to a string at page width `w`.
 --
@@ -102,7 +129,7 @@ fn layout(sd) =
 -- ```output
 -- hello world
 -- ```
-pub fn render(w, d) = layout(best(w, 0, Cons(Item(0, Brk, d), Nil)))
+pub fn render(w, d) = render_annotated(w, \(_, _) -> "", d)
 
 -- | Render at the conventional width of 80 columns.
 pub fn pretty(d) = render(default_width, d)
