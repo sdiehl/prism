@@ -1,0 +1,120 @@
+import Project (..)
+import Project.Edit (set_dependency, unedited_message)
+import Test (expect_equal)
+
+fn head() : String = "import Project (..)\n\nfn config() = "
+
+fn pin() : Dependency = pinned_dependency("llvm", "prism-core-hash-v2:abcd")
+
+fn entry() : String = "pinned_dependency(\"llvm\", \"prism-core-hash-v2:abcd\")"
+
+-- A manifest, and the manifest it becomes when `llvm` is pinned in it.
+fn edited() : List((String, String)) =
+  [
+      (
+          "{head()}project(\"demo\", \"0.1.0\")\n",
+          "{head()}\{ project(\"demo\", \"0.1.0\") | dependencies = [{entry()}] \}\n",
+        ),
+      (
+          "{head()}\n  \{ project(\"demo\", \"0.1.0\")\n  | license = \"MIT\"\n  \}\n",
+          "{head()}\n  \{ project(\"demo\", \"0.1.0\")\n  | license = \"MIT\"\n  , dependencies = [{entry()}]\n  \}\n",
+        ),
+      (
+          "{head()}\n  \{ project(\"demo\", \"0.1.0\")\n  | authors = [\"a\"]\n  , license = \"MIT\"\n  \}\n",
+          "{head()}\n  \{ project(\"demo\", \"0.1.0\")\n  | authors = [\"a\"]\n  , license = \"MIT\"\n  , dependencies = [{entry()}]\n  \}\n",
+        ),
+      (
+          "{head()}\{ project(\"demo\", \"0.1.0\") | dependencies = [], license = \"MIT\" \}\n",
+          "{head()}\{ project(\"demo\", \"0.1.0\") | dependencies = [{entry()}], license = \"MIT\" \}\n",
+        ),
+      (
+          "{head()}\{ project(\"demo\", \"0.1.0\") | dependencies = [path_dependency(\"a\", \"../a\")] \}\n",
+          "{head()}\{ project(\"demo\", \"0.1.0\") | dependencies = [path_dependency(\"a\", \"../a\"), {entry()}] \}\n",
+        ),
+      (
+          "{head()}\{ project(\"demo\", \"0.1.0\") | dependencies = [git_dependency(\"llvm\", \"u\", \"v1\"), path_dependency(\"b\", \"../b\")] \}\n",
+          "{head()}\{ project(\"demo\", \"0.1.0\") | dependencies = [{entry()}, path_dependency(\"b\", \"../b\")] \}\n",
+        ),
+      (
+          "{head()}\{ project(\"demo\", \"0.1.0\") | dependencies = [Dependency \{ name = \"llvm\", source = Local \{ path = \"../llvm\" \} \}] \}\n",
+          "{head()}\{ project(\"demo\", \"0.1.0\") | dependencies = [{entry()}] \}\n",
+        ),
+      (
+          "{head()}\{\n  project(\"demo\", \"0.1.0\")\n  | dependencies = [\n      path_dependency(\"a\", \"../a\"),\n    ]\n\}\n",
+          "{head()}\{\n  project(\"demo\", \"0.1.0\")\n  | dependencies = [\n      path_dependency(\"a\", \"../a\"),\n      {entry()},\n    ]\n\}\n",
+        ),
+      (
+          "{head()}Project \{ ..project(\"demo\", \"0.1.0\"), license = \"MIT\" \}\n",
+          "{head()}Project \{ ..project(\"demo\", \"0.1.0\"), license = \"MIT\", dependencies = [{entry()}] \}\n",
+        ),
+      (
+          "import Project as P\n\nfn config() = P.project(\"demo\", \"0.1.0\")\n",
+          "import Project as P\n\nfn config() = \{ P.project(\"demo\", \"0.1.0\") | dependencies = [P.{entry()}] \}\n",
+        ),
+      (
+          "import Project\n\nfn config() = Project.project(\"demo\", \"0.1.0\")\n",
+          "import Project\n\nfn config() = \{ Project.project(\"demo\", \"0.1.0\") | dependencies = [Project.{entry()}] \}\n",
+        ),
+      (
+          "import Project (project, pinned_dependency)\n\nfn config() = project(\"demo\", \"0.1.0\")\n",
+          "import Project (project, pinned_dependency)\n\nfn config() = \{ project(\"demo\", \"0.1.0\") | dependencies = [{entry()}] \}\n",
+        ),
+    ]
+
+-- A manifest that is left alone, and why.
+fn refused() : List((String, String)) =
+  [
+      (
+          "{head()}\{ project(\"demo\", \"0.1.0\") | dependencies = shared() \}\n",
+          "the `dependencies` of `config()` are not a list written in place",
+        ),
+      (
+          "{head()}\{ project(\"demo\", \"0.1.0\") | dependencies = [path_dependency(\"a\", \"../a\"), mine()] \}\n",
+          "`mine()` in the `dependencies` of `config()` is not a dependency written in place",
+        ),
+      (
+          "{head()}\{ project(\"demo\", \"0.1.0\") | dependencies = [path_dependency(name(), \"../a\")] \}\n",
+          "`path_dependency(name(), \"../a\")` in the `dependencies` of `config()` is not a dependency written in place",
+        ),
+      (
+          "{head()}\{ project(\"demo\", \"0.1.0\") | dependencies = [path_dependency(\"llvm\", \"a\"), path_dependency(\"llvm\", \"b\")] \}\n",
+          "the `dependencies` of `config()` name `llvm` twice",
+        ),
+      (
+          "{head()}\{ project(\"demo\", \"0.1.0\") | dependencies ~ more \}\n",
+          "the `dependencies` of `config()` are not a list written in place",
+        ),
+      (
+          "{head()}if release() then full() else small()\n",
+          "`config()` is not a `Project` written in place",
+        ),
+      (
+          "import Project (..)\n\nfn config(n : Int) = project(\"demo\", \"0.1.0\")\n",
+          "the manifest has no nullary `config()`",
+        ),
+      ("fn config() = 1\n", "the manifest does not import `Project`"),
+      (
+          "{head()}\{ project(\"demo\" | \}\n",
+          "the manifest does not parse: line 3, column 32",
+        ),
+    ]
+
+fn outcome(text : String) : String =
+  match set_dependency(text, pin()) of
+    Ok(out) => out
+    Err(why) => unedited_message(why)
+
+fn editing(c : (String, String)) : (String, String) =
+  match c of
+    (text, _) => (text, outcome(text))
+
+-- A refusal is compared up to the length of the expected sentence, so a parse
+-- failure is held to its position and not to the parser's list of tokens.
+fn refusing(c : (String, String)) : (String, String) =
+  match c of
+    (text, want) => (text, substring(outcome(text), 0, str_len(want)))
+
+fn main() =
+  expect_equal(edited(), map(editing, edited()))
+  expect_equal(refused(), map(refusing, refused()))
+  print(true)

@@ -28,7 +28,7 @@ Lift a cursor reply into a parse outcome.
 
 ### `parsed_fault`
 
-```prism,sig,h-8a32517a8129ed9958eae6229020a09185694731cbaf2e7d997583efb9d7c8fa
+```prism,sig,h-205a51ecfcc1dd614d9e0d4303bfc880fa19a9ba14d3181133cb75f56369b4a6
 parsed_fault : forall a. (Syntax.Parse.Support.Parsed(a)) -> Option(Syntax.Diagnostic.Diagnostic)
 ```
 

@@ -1,0 +1,33 @@
+-- | Ordered keys and insertion-ordered values. Repeated values are retained.
+import Data.Map (map_empty, map_insert, map_lookup_default, map_keys)
+import Data.List (reverse, foldl)
+
+-- | Each bucket stores its newest element first for constant-time extension.
+opaque type MultiMap(k, v) = Buckets(Map(k, List(v)))
+
+-- | An empty multimap.
+pub let multi_empty : MultiMap(k, v) = Buckets(map_empty)
+
+-- | Append one association.
+pub fn multi_insert(
+  k : k,
+  v : v,
+  m : MultiMap(k, v)
+) : MultiMap(k, v) given Ord(k) =
+  match m of
+    Buckets(b) =>
+      Buckets(map_insert(k, Cons(v, map_lookup_default(k, [], b)), b))
+
+-- | Values for a key in insertion order.
+pub fn multi_lookup(k : k, borrow m : MultiMap(k, v)) : List(v) given Ord(k) =
+  match m of
+    Buckets(b) => reverse(map_lookup_default(k, [], b))
+
+-- | Build from ordered associations.
+pub fn multi_from_list(xs : List((k, v))) : MultiMap(k, v) given Ord(k) =
+  foldl(\(m, p) -> multi_insert(fst(p), snd(p), m), multi_empty, xs)
+
+-- | Keys in ascending order.
+pub fn multi_keys(borrow m) =
+  match m of
+    Buckets(b) => map_keys(b)

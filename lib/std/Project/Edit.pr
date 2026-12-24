@@ -1,0 +1,409 @@
+-- | Edits to the dependencies of a `prism.pr`, made on its text. A manifest is
+-- a program, so an edit touches the one expression it must and leaves every
+-- other byte alone. `set_dependency` adds a dependency to the `dependencies`
+-- list of `config()`, or replaces the entry of the same name.
+--
+-- The list has to be written in place, each entry a `path_dependency`,
+-- `git_dependency` or `pinned_dependency` call or a `Dependency` record with a
+-- literal name. A list that is computed is refused, since no edit of its text
+-- is known to mean the right thing. The result always parses. Evaluate it
+-- before trusting that it is the intended project.
+--
+-- ```prism
+-- import Project (..)
+-- import Project.Edit (..)
+--
+-- fn main() =
+--   let text = "import Project (..)\n\nfn config() = project(\"demo\", \"0.1.0\")\n"
+--   match set_dependency(text, path_dependency("json", "../json")) of
+--     Ok(edited) => print(edited)
+--     Err(why) => println(unedited_message(why))
+-- ```
+-- ```output
+-- import Project (..)
+--
+-- fn config() = { project("demo", "0.1.0") | dependencies = [path_dependency("json", "../json")] }
+-- ```
+
+import Data.Foldable (any, elem)
+import Data.List (map, reverse)
+import Data.String (contains, index_of, str_slice, trim)
+import Project (..)
+import Syntax.Ast (..)
+import Syntax.Diagnostic (..)
+import Syntax.Edit (..)
+import Syntax.Format.Text (escape_str)
+import Syntax.Lex (lex_message, lex_offset)
+import Syntax.Parse (..)
+import Syntax.Source (..)
+
+-- | Why a manifest was left as it was. `NotLiteral` and `BadSplice` carry the
+-- sentence that says what stood in the way.
+pub type Unedited
+  = NoParse(String)
+  | NoConfig
+  | NoImport
+  | NotLiteral(String)
+  | BadSplice(String)
+  deriving (Eq, Show)
+
+-- | A sentence for the person who has to make the edit by hand.
+--
+-- ```prism
+-- import Project (..)
+-- import Project.Edit (..)
+--
+-- fn main() =
+--   let text = "import Project (..)\n\nfn config() = \{ project(\"demo\", \"0.1.0\") | dependencies = shared() \}\n"
+--   match set_dependency(text, path_dependency("json", "../json")) of
+--     Ok(edited) => print(edited)
+--     Err(why) => println(unedited_message(why))
+-- ```
+-- ```output
+-- the `dependencies` of `config()` are not a list written in place
+-- ```
+pub fn unedited_message(why : Unedited) : String =
+  match why of
+    NoParse(problem) => "the manifest does not parse: {problem}"
+    NoConfig => "the manifest has no nullary `config()`"
+    NoImport => "the manifest does not import `Project`"
+    NotLiteral(problem) => problem
+    BadSplice(problem) => "the edited manifest would not read: {problem}"
+
+-- | The expression that builds `dep`, as a manifest importing `Project (..)`
+-- writes it.
+--
+-- ```prism
+-- import Project (..)
+-- import Project.Edit (..)
+--
+-- fn main() =
+--   println(dependency_source(git_dependency("json", "https://example.com/json.git", "v2")))
+-- ```
+-- ```output
+-- git_dependency("json", "https://example.com/json.git", "v2")
+-- ```
+pub fn dependency_source(dep : Dependency) : String = spelled("", dep)
+
+fn quoted(s : String) : String = "\"{escape_str(s)}\""
+
+fn spelled(qual : String, dep : Dependency) : String =
+  let name = quoted(dep.name)
+  match dep.source of
+    Local { path = path } => "{qual}path_dependency({name}, {quoted(path)})"
+    Git { url = url, tag = tag } =>
+      "{qual}git_dependency({name}, {quoted(url)}, {quoted(tag)})"
+    Pinned { pin = pin } => "{qual}pinned_dependency({name}, {quoted(pin)})"
+
+fn builder(dep : Dependency) : String =
+  match dep.source of
+    Local { path = _ } => "path_dependency"
+    Git { url = _, tag = _ } => "git_dependency"
+    Pinned { pin = _ } => "pinned_dependency"
+
+fn builders() : List(String) =
+  ["path_dependency", "git_dependency", "pinned_dependency"]
+
+-- How this file spells a name from `Project`: bare under a glob or a listed
+-- import, behind the alias or the module name otherwise.
+fn qualifier(items : List(Item), want : String) : Option(String) =
+  match items of
+    [] => None
+    IImport {
+      path = path,
+      mod_alias = mod_alias,
+      names = names,
+      glob = glob,
+      reexport = _,
+      span = _,
+    } :: rest =>
+      if path == ["Project"] then
+        let listed =
+          match names of
+            Some(ns) => elem(want, ns)
+            None => false
+        if glob || listed then
+          Some("")
+        else
+          match mod_alias of
+            Some(a) => Some("{a}.")
+            None => Some("Project.")
+      else
+        qualifier(rest, want)
+    _ :: rest => qualifier(rest, want)
+
+fn config_body(items : List(Item)) : Option(Sp(Expr)) =
+  match items of
+    [] => None
+    IDecl { decl = decl, declkind = _, vis = _, dep = _ } :: rest =>
+      if decl.name == "config" then
+        match decl.params of
+          [] => Some(decl.body)
+          _ => None
+      else
+        config_body(rest)
+    _ :: rest => config_body(rest)
+
+fn field_named(name : String, fields : List(NamedExpr)) : Option(Sp(Expr)) =
+  match fields of
+    [] => None
+    f :: rest =>
+      if f.name == name then
+        Some(f.value)
+      else
+        field_named(name, rest)
+
+fn literal(e : Sp(Expr)) : Option(String) =
+  match e.node of
+    EStr(s) => Some(s)
+    _ => None
+
+fn callee(e : Sp(Expr)) : Option(String) =
+  match e.node of
+    EVar(n) => Some(n)
+    EField(_, n) => Some(n)
+    _ => None
+
+-- The name a list element gives its dependency, when it is one of the three
+-- constructor calls or a `Dependency` record, with the name a literal.
+fn entry_name(e : Sp(Expr)) : Option(String) =
+  match e.node of
+    ECall(head, first :: _) =>
+      match callee(head) of
+        Some(f) =>
+          if elem(f, builders()) then
+            literal(first)
+          else
+            None
+        None => None
+    ERecord(_, fields) =>
+      match field_named("name", fields) of
+        Some(value) => literal(value)
+        None => None
+    _ => None
+
+fn slice(text : String, s : Span) : String = str_slice(text, s.lo, s.hi)
+
+fn gap_between(text : String, a : Span, b : Span) : String =
+  str_slice(text, a.hi, b.lo)
+
+-- The span of the element naming `name`. An element that is not a plain
+-- constructor could be any dependency, so it is refused.
+fn place(
+  text : String,
+  items : List(Sp(Expr)),
+  name : String,
+  found : Option(Span)
+) : Result(Option(Span), Unedited) =
+  match items of
+    [] => Ok(found)
+    item :: rest =>
+      match entry_name(item) of
+        None =>
+          Err(
+              NotLiteral(
+                  "`{slice(text, item.span)}` in the `dependencies` of `config()` is not a dependency written in place",
+                ),
+            )
+        Some(n) =>
+          if not(n == name) then
+            place(text, rest, name, found)
+          else
+            match found of
+              Some(_) =>
+                Err(
+                    NotLiteral(
+                        "the `dependencies` of `config()` name `{name}` twice",
+                      ),
+                  )
+              None => place(text, rest, name, Some(item.span))
+
+-- The edit that puts `entry` into a list literal: over the element that already
+-- names the dependency, or after the last one. A new element borrows the
+-- separator of its neighbours when that is a comma and whitespace alone, so a
+-- list written one entry to a line stays that way.
+fn into_list(
+  text : String,
+  list : Sp(Expr),
+  items : List(Sp(Expr)),
+  name : String,
+  entry : String
+) : Result(Edit, Unedited) =
+  match place(text, items, name, None) of
+    Err(why) => Err(why)
+    Ok(Some(old)) => Ok(ed_replace(old, entry))
+    Ok(None) =>
+      match reverse(items) of
+        [] => Ok(ed_replace(list.span, "[{entry}]"))
+        [only] =>
+          let lead = str_slice(text, list.span.lo + 1, only.span.lo)
+          let sep =
+            if trim(lead) == "" && contains("\n", lead) then
+              ",{lead}"
+            else
+              ", "
+          Ok(ed_insert_at(only.span.hi, "{sep}{entry}"))
+        last :: prev :: _ =>
+          let gap = gap_between(text, prev.span, last.span)
+          let sep =
+            if trim(gap) == "," then
+              gap
+            else
+              ", "
+          Ok(ed_insert_at(last.span.hi, "{sep}{entry}"))
+
+-- The text before a new last field, borrowed from the field before it. `gap`
+-- runs from the end of one value to the start of the next, so it holds the
+-- separator, the field name and its `=`. After a base expression the separator
+-- is the `mark` that opens the fields, which a comma replaces.
+fn lead_of(gap : String, name : String, mark : String) : String =
+  let at = index_of(name, gap)
+  let lead =
+    if at < 0 then
+      ""
+    else
+      str_slice(gap, 0, at)
+  let cut = index_of(mark, lead)
+  if trim(lead) == mark && cut >= 0 then
+    "{str_slice(lead, 0, cut)},{str_slice(lead, cut + 1, str_len(lead))}"
+  else
+    ", "
+
+fn field_separator(
+  text : String,
+  base : Option(Sp(Expr)),
+  fields : List(NamedExpr)
+) : String =
+  match (reverse(fields), base) of
+    (last :: prev :: _, _) =>
+      lead_of(
+          gap_between(text, prev.value.span, last.value.span),
+          last.name,
+          ",",
+        )
+    ([only], Some(b)) =>
+      lead_of(gap_between(text, b.span, only.value.span), only.name, "|")
+    _ => ", "
+
+fn into_fields(
+  text : String,
+  base : Option(Sp(Expr)),
+  fields : List(NamedExpr),
+  name : String,
+  entry : String
+) : Result(Edit, Unedited) =
+  match (field_named("dependencies", fields), reverse(fields)) of
+    (Some(value), _) =>
+      match value.node of
+        EList(items) => into_list(text, value, items, name, entry)
+        _ => Err(computed())
+    (None, last :: _) =>
+      let sep = field_separator(text, base, fields)
+      Ok(ed_insert_at(last.value.span.hi, "{sep}dependencies = [{entry}]"))
+    (None, []) => Err(NotLiteral("`config()` sets no field of its `Project`"))
+
+fn computed() : Unedited =
+  NotLiteral("the `dependencies` of `config()` are not a list written in place")
+
+-- An update names the field it assigns outright. One that reaches deeper or
+-- modifies keeps its value under no name, since only its position matters.
+fn leading(up : PathUpdate) : String =
+  match up.path of
+    PSField(n) :: _ => n
+    _ => ""
+
+fn outright(up : PathUpdate) : Bool =
+  match (up.path, up.op) of
+    ([PSField(_)], POSet(_)) => true
+    _ => false
+
+fn assignment(up : PathUpdate) : NamedExpr =
+  let value =
+    match up.op of
+      POSet(v) => v
+      POModify(v) => v
+  NamedExpr { name = if outright(up) then leading(up) else "", value = value }
+
+-- An update into `dependencies` that is not an assignment of the whole list.
+fn reaches_in(up : PathUpdate) : Bool =
+  leading(up) == "dependencies" && not(outright(up))
+
+fn plan(
+  text : String,
+  body : Sp(Expr),
+  name : String,
+  entry : String
+) : Result(Edit, Unedited) =
+  match body.node of
+    EPathUpdate(base, ups) =>
+      if any(reaches_in, ups) then
+        Err(computed())
+      else
+        into_fields(text, Some(base), map(assignment, ups), name, entry)
+    ERecordUpdate(_, _, fields) => into_fields(text, None, fields, name, entry)
+    ERecord(_, fields) => into_fields(text, None, fields, name, entry)
+    ECall(_, _) =>
+      Ok(
+          ed_replace(
+              body.span,
+              "\{ {slice(text, body.span)} | dependencies = [{entry}] \}",
+            ),
+        )
+    _ => Err(NotLiteral("`config()` is not a `Project` written in place"))
+
+fn located(text : String, at : Int, message : String) : String =
+  let (line, column) = line_col(text, at)
+  "line {line}, column {column}: {message}"
+
+fn failure(text : String, f : ParseFailure) : String =
+  match f of
+    ParseLex(e) => located(text, lex_offset(e), lex_message(e))
+    ParseSyntax(d) => located(text, d.span.lo, d.message)
+
+-- | The manifest `text` with `dep` among the `dependencies` of its `config()`.
+-- An entry of the same name is replaced where it stands, and a new one goes
+-- after the last. A `config()` with no `dependencies` field gains one.
+--
+-- ```prism
+-- import Project (..)
+-- import Project.Edit (..)
+--
+-- fn main() =
+--   let text = "import Project (..)\n\nfn config() =\n  \{ project(\"demo\", \"0.1.0\")\n  | license = \"MIT\"\n  , dependencies = [\n      path_dependency(\"json\", \"../json\"),\n      path_dependency(\"text\", \"../text\")\n    ]\n  \}\n"
+--   match set_dependency(text, pinned_dependency("json", "prism-core-hash-v2:aa11")) of
+--     Ok(pinned) =>
+--       match set_dependency(pinned, git_dependency("http", "https://example.com/http.git", "v3")) of
+--         Ok(edited) => print(edited)
+--         Err(why) => println(unedited_message(why))
+--     Err(why) => println(unedited_message(why))
+-- ```
+-- ```output
+-- import Project (..)
+--
+-- fn config() =
+--   { project("demo", "0.1.0")
+--   | license = "MIT"
+--   , dependencies = [
+--       pinned_dependency("json", "prism-core-hash-v2:aa11"),
+--       path_dependency("text", "../text"),
+--       git_dependency("http", "https://example.com/http.git", "v3")
+--     ]
+--   }
+-- ```
+pub fn set_dependency(text : String, dep : Dependency) : Result(String, Unedited) =
+  match parse_source(text) of
+    Err(f) => Err(NoParse(failure(text, f)))
+    Ok(items) =>
+      match (config_body(items), qualifier(items, builder(dep))) of
+        (None, _) => Err(NoConfig)
+        (_, None) => Err(NoImport)
+        (Some(body), Some(qual)) =>
+          match plan(text, body, dep.name, spelled(qual, dep)) of
+            Err(why) => Err(why)
+            Ok(edit) =>
+              match ed_apply(text, [edit]) of
+                Err(e) => Err(BadSplice(ed_message(e)))
+                Ok(out) =>
+                  match parse_source(out) of
+                    Err(f) => Err(BadSplice(failure(out, f)))
+                    Ok(_) => Ok(out)

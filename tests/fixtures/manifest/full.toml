@@ -1,0 +1,34 @@
+[package]
+name = "demo"
+version = "1.2.3"
+authors = ["A. Developer <dev@example.com>", "B. Developer <b@example.com>"]
+maintainers = ["dev@example.com"]
+license = "Apache-2.0"
+description = "A small demo."
+homepage = "https://example.com/demo"
+issues = "https://example.com/demo/issues"
+online-doc = "https://docs.example.com/demo"
+repo = "git+https://example.com/demo.git"
+changes-files = ["CHANGES.md"]
+license-files = ["LICENSE"]
+readme-files = ["README.md", "GUIDE.md"]
+src = "lib"
+prelude = "lib/Prelude.pr"
+
+[bin]
+entry = "lib/Main.pr"
+
+[dependencies]
+zeta = { path = "../zeta" }
+alpha = { git = "https://example.com/alpha.git", version = "v1.0.0" }
+kernel = "prism-core-hash-v2:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+
+[lints.prism]
+L0203 = "allow"
+L0108 = "deny"
+L0101 = "warn"
+
+[flags]
+verify-opt = true
+query-threads = 2
+opt-level = "1"

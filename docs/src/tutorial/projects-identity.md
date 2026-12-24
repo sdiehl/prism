@@ -15,23 +15,22 @@ The project begins with a manifest and one source file:
 
 ```text
 rainbow/
-├── prism.toml
+├── prism.pr
 └── src/
     └── main.pr
 ```
 
-Use this manifest:
+The manifest is itself a Prism file. Its `config()` returns the `Project` the compiler builds, with `src/main.pr` as the default entry:
 
-```toml
-[package]
-name = "rainbow"
-version = "0.1.0"
-authors = ["Your Name <you@example.com>"]
-maintainers = ["you@example.com"]
-license = "MIT"
+```prism,no_run
+import Project (..)
 
-[bin]
-entry = "src/main.pr"
+fn config() : Project =
+  { project("rainbow", "0.1.0")
+  | authors = ["Your Name <you@example.com>"]
+  , maintainers = ["you@example.com"]
+  , license = "MIT"
+  }
 ```
 
 ## Put pure domain logic in a module
@@ -188,7 +187,7 @@ You do not normally need to compare those hash dumps by hand. Put the starting v
 
 ```shell
 git init
-git add prism.toml src
+git add prism.pr src
 git commit -m "Start rainbow"
 
 # Edit src/Colour.pr, then:

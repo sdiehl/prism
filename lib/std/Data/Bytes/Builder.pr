@@ -1,0 +1,30 @@
+-- | Build binary output without converting arbitrary bytes through UTF-8.
+import Data.Bytes (Bytes, bytes_index, bytes_length)
+import Wire (bytes_of_buf)
+
+-- | An appendable byte buffer. Keep an old builder to retain its prefix.
+opaque type ByteBuilder = ByteChunks(Buf)
+
+-- | Begin an empty buffer.
+pub fn byte_empty() : ByteBuilder = ByteChunks(buf_empty())
+
+-- | Append UTF-8 encoded text, including any embedded NULs.
+pub fn byte_text(b : ByteBuilder, text : String) : ByteBuilder =
+  match b of
+    ByteChunks(out) => ByteChunks(buf_append_str(out, text))
+
+fn copy_bytes(out : Buf, borrow src : Bytes, i : Int, end : Int) : Buf =
+  if i == end then
+    out
+  else
+    copy_bytes(buf_push(out, bytes_index(src, i)), src, i + 1, end)
+
+-- | Append all bytes of a slice, respecting its offset and length.
+pub fn byte_append(b : ByteBuilder, src : Bytes) : ByteBuilder =
+  match b of
+    ByteChunks(out) => ByteChunks(copy_bytes(out, src, 0, bytes_length(src)))
+
+-- | Freeze the current prefix.
+pub fn byte_finish(b : ByteBuilder) : Bytes =
+  match b of
+    ByteChunks(out) => bytes_of_buf(out)

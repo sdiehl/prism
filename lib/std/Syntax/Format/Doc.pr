@@ -1,0 +1,248 @@
+-- | The layout engine under the formatter.
+--
+-- A document is text with optional breaks. A group takes all of its breaks
+-- flat when the result fits the line and breaks all of them otherwise, and the
+-- decision is made once per group, outermost first, against the column the
+-- renderer has actually reached.
+--
+-- The fit check has two phases with different rules. The candidate group is
+-- measured strictly flat. What follows the group is then walked only to the
+-- end of the current line: a break under a frame that is already broken ends
+-- the line, so text after it cannot overflow this one. Without that stop a
+-- group's fit would depend on the whole tail of the document, and a group that
+-- sits comfortably inside a broken parent would break too.
+--
+-- Rendering can start in a slot that is already indented: the first line is
+-- not padded (the caller placed it), but the width is budgeted from that
+-- column and broken lines pad to at least that much. This is what lets a
+-- document drop into a position of a larger, string-built output.
+
+import Data.String (..)
+import Data.List (append, reverse)
+import Syntax.Format.Text (indent_unit)
+
+-- | A document. `LText` carries its width in columns beside the text, `LLine`
+-- is a space or a line break, `LSoft` is nothing or a line break, `LNest`
+-- shifts the indentation of the breaks inside it (the shift may be negative),
+-- `LAlt(flat, broken)` picks by the mode of the enclosing group, and `LGroup`
+-- is the unit of the flat-or-broken decision.
+-- lint: allow(L0203)
+pub type Doc
+  = LNil
+  | LText(String, Int)
+  | LLine
+  | LSoft
+  | LNest(Int, Doc)
+  | LAlt(Doc, Doc)
+  | LGroup(Doc)
+  | LCat(List(Doc))
+
+type Mode = MFlat | MBreak
+
+type Frame = Frame(Int, Mode, Doc)
+
+-- | A width no line reaches: rendering at it never breaks a group.
+pub let unbounded_width : Int = 1000000000
+
+-- | A piece of text, measured in Unicode scalar values.
+pub fn ltext(s : String) : Doc = LText(s, str_len(s))
+
+-- | `parts` with `sep` between each neighbouring pair.
+pub fn punctuate(sep : Doc, parts : List(Doc)) : List(Doc) =
+  match parts of
+    [] => []
+    [one] => [one]
+    first :: rest => Cons(first, Cons(sep, punctuate(sep, rest)))
+
+-- | A delimited, comma-separated list: tight on one line when it fits, one
+-- item per line (indented two columns) when it does not.
+pub fn block(open : String, close : String, items : List(Doc)) : Doc =
+  delimited(false, false, open, close, items)
+
+-- | The braced form of `block`: padded with a space inside the braces when
+-- flat, and with a comma after the last item when broken if `trailing` is set.
+pub fn braced(trailing : Bool, items : List(Doc)) : Doc =
+  delimited(true, trailing, "\{", "\}", items)
+
+fn delimited(
+  pad : Bool,
+  trailing : Bool,
+  open : String,
+  close : String,
+  items : List(Doc)
+) : Doc =
+  let edge =
+    if pad then
+      LLine
+    else
+      LSoft
+  let between = LCat([ltext(","), LLine])
+  let trail =
+    if trailing then
+      LAlt(LNil, ltext(","))
+    else
+      LNil
+  LGroup(LCat([
+      ltext(open),
+      LNest(indent_unit, LCat([edge, LCat(punctuate(between, items)), trail])),
+      edge,
+      ltext(close),
+    ]))
+
+fn spaces(n : Int) : String = str_repeat(" ", n)
+
+fn at_least_zero(n : Int) : Int =
+  if n < 0 then
+    0
+  else
+    n
+
+-- The candidate, measured flat: the columns left over, or -1 when it does not
+-- fit.
+fn fits_flat(rem : Int, stack : List(Doc)) : Int =
+  match stack of
+    [] => rem
+    d :: rest =>
+      match d of
+        LNil => fits_flat(rem, rest)
+        LSoft => fits_flat(rem, rest)
+        LText(_, w) =>
+          if w > rem then
+            0 - 1
+          else
+            fits_flat(rem - w, rest)
+        LLine =>
+          if rem == 0 then
+            0 - 1
+          else
+            fits_flat(rem - 1, rest)
+        LNest(_, inner) => fits_flat(rem, Cons(inner, rest))
+        LGroup(inner) => fits_flat(rem, Cons(inner, rest))
+        LAlt(flat, _) => fits_flat(rem, Cons(flat, rest))
+        LCat(parts) => fits_flat(rem, append(parts, rest))
+
+fn with_mode(
+  m : Mode,
+  parts : List(Doc),
+  rest : List((Mode, Doc))
+) : List((Mode, Doc)) =
+  match parts of
+    [] => rest
+    p :: ps => Cons((m, p), with_mode(m, ps, rest))
+
+-- The rest of the document, up to the end of the current line. Each pending
+-- frame carries its own mode; a group not yet decided is measured flat.
+fn fits_rest(rem : Int, tail : List((Mode, Doc)), frames : List(Frame)) : Bool =
+  match tail of
+    [] =>
+      match frames of
+        [] => true
+        Frame(_, m, d) :: more => fits_rest(rem, [(m, d)], more)
+    (m, d) :: rest =>
+      match d of
+        LNil => fits_rest(rem, rest, frames)
+        LText(_, w) =>
+          if w > rem then
+            false
+          else
+            fits_rest(rem - w, rest, frames)
+        LSoft =>
+          match m of
+            MFlat => fits_rest(rem, rest, frames)
+            MBreak => true
+        LLine =>
+          match m of
+            MFlat =>
+              if rem == 0 then
+                false
+              else
+                fits_rest(rem - 1, rest, frames)
+            MBreak => true
+        LNest(_, inner) => fits_rest(rem, Cons((m, inner), rest), frames)
+        LGroup(inner) => fits_rest(rem, Cons((MFlat, inner), rest), frames)
+        LAlt(flat, broken) =>
+          match m of
+            MFlat => fits_rest(rem, Cons((m, flat), rest), frames)
+            MBreak => fits_rest(rem, Cons((m, broken), rest), frames)
+        LCat(parts) => fits_rest(rem, with_mode(m, parts, rest), frames)
+
+fn fits(rem : Int, d : Doc, frames : List(Frame)) : Bool =
+  let left = fits_flat(rem, [d])
+  if left < 0 then
+    false
+  else
+    fits_rest(left, [], frames)
+
+fn push_parts(
+  indent : Int,
+  m : Mode,
+  parts : List(Doc),
+  rest : List(Frame)
+) : List(Frame) =
+  match parts of
+    [] => rest
+    p :: ps => Cons(Frame(indent, m, p), push_parts(indent, m, ps, rest))
+
+-- lint: allow(L0101)
+fn render_go(
+  width : Int,
+  stack : List(Frame),
+  col : Int,
+  out : List(String)
+) : List(String) =
+  match stack of
+    [] => out
+    Frame(indent, m, d) :: rest =>
+      match d of
+        LNil => render_go(width, rest, col, out)
+        LText(s, w) => render_go(width, rest, col + w, Cons(s, out))
+        LLine =>
+          match m of
+            MFlat => render_go(width, rest, col + 1, Cons(" ", out))
+            MBreak =>
+              render_go(
+                  width,
+                  rest,
+                  indent,
+                  Cons(spaces(indent), Cons("\n", out)),
+                )
+        LSoft =>
+          match m of
+            MFlat => render_go(width, rest, col, out)
+            MBreak =>
+              render_go(
+                  width,
+                  rest,
+                  indent,
+                  Cons(spaces(indent), Cons("\n", out)),
+                )
+        LNest(n, inner) =>
+          render_go(
+              width,
+              Cons(Frame(at_least_zero(indent + n), m, inner), rest),
+              col,
+              out,
+            )
+        LAlt(flat, broken) =>
+          match m of
+            MFlat =>
+              render_go(width, Cons(Frame(indent, m, flat), rest), col, out)
+            MBreak =>
+              render_go(width, Cons(Frame(indent, m, broken), rest), col, out)
+        LGroup(inner) =>
+          let chosen =
+            if fits(at_least_zero(width - col), inner, rest) then
+              MFlat
+            else
+              MBreak
+          render_go(width, Cons(Frame(indent, chosen, inner), rest), col, out)
+        LCat(parts) =>
+          render_go(width, push_parts(indent, m, parts, rest), col, out)
+
+-- | Lay out a document at `width`, starting in a slot already indented
+-- `indent` columns.
+pub fn render_at(d : Doc, width : Int, indent : Int) : String =
+  str_join(
+      "",
+      reverse(render_go(width, [Frame(indent, MBreak, d)], indent, [])),
+    )

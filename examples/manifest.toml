@@ -900,6 +900,22 @@ platforms = ["interpreter", "native"]
 expected_output = "host-dependent"
 
 [[example]]
+path = "fixtures/fs/host.pr"
+title = "Filesystem on the host and in memory"
+category = "Systems"
+role = "fixture"
+platforms = ["interpreter", "native"]
+expected_output = "host-dependent"
+
+[[example]]
+path = "fixtures/fs/replace.pr"
+title = "Atomic file replacement"
+category = "Systems"
+role = "fixture"
+platforms = ["interpreter", "native"]
+expected_output = "host-dependent"
+
+[[example]]
 path = "fixtures/proc/outcomes.pr"
 title = "Process outcomes"
 category = "Systems"

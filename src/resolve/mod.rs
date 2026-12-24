@@ -24,7 +24,7 @@ use marginalia::Span;
 use crate::error::{suggest, ErrKind, Error, TypeError};
 use crate::stdlib::STDLIB;
 use crate::syntax::ast::{
-    Binding, Constraint, Decl, EffLabel, Expr, HandlerArm, ImportDecl, MigrationDir,
+    call, evar, Binding, Constraint, Decl, EffLabel, Expr, HandlerArm, ImportDecl, MigrationDir,
     MigrationRoute, NameSites, Param, Pattern, PreludeCapture, Program, Qualifier, Row, Sugar,
     SugarArm, Surface, Ty, S,
 };
@@ -1288,6 +1288,7 @@ impl<'a> Rw<'a> {
     }
     async fn expr_step(&mut self, stk: &mut Stk, e: &mut S<Expr>) {
         let span = e.span;
+        self.list_sugar(e);
         match &mut e.node {
             // The one site whose span is the identifier and nothing else.
             Expr::Var(n) => *n = self.value_ref(n, span),
@@ -1805,6 +1806,55 @@ impl<'a> Rw<'a> {
             .moved_prelude
             .get(name)
             .map(|c| c.as_str().to_string())
+    }
+
+    /// Spell list sugar out as constructor calls where the bare spelling would
+    /// no longer mean the prelude's list.
+    ///
+    /// `a :: b` and `[a, b]` carry no name for resolution to rewrite, and later
+    /// phases read them as the bare `List`, `Cons` and `Nil`. Those names are the
+    /// user's once the user's file defines them, which is right in the user's own
+    /// code and wrong everywhere else: the prelude and every library module would
+    /// build the user's type and hand it to functions that take the prelude's. So
+    /// outside the user's region the sugar becomes the calls an explicit spelling
+    /// already resolves to. Nothing is rewritten unless one of the three names
+    /// was displaced, so a program that shadows none resolves byte-identically.
+    ///
+    /// A literal rewritten this way is a list and nothing else, so it no longer
+    /// takes a shape-indexed type from its context.
+    fn list_sugar(&self, e: &mut S<Expr>) {
+        if !matches!(e.node, Expr::List(_) | Expr::Sugar(Sugar::Cons(..))) {
+            return;
+        }
+        let moved = self.s.moved_prelude;
+        let user_region = self.module.is_empty() && !self.in_prelude;
+        if user_region
+            || ![names::LIST, names::CONS, names::NIL]
+                .iter()
+                .any(|name| moved.contains_key(*name))
+        {
+            return;
+        }
+        let span = e.span;
+        let ctor = |name: &str, at: usize| {
+            let canon = moved.get(name).map_or(name, CanonicalName::as_str);
+            evar(canon, Span::empty(at))
+        };
+        let cons = |tail, item| call(ctor(names::CONS, span.start), vec![item, tail], span);
+        // `Expr` has a destructor, so its children are swapped out, not moved.
+        let vacated = || evar(names::NIL, span);
+        let spelled = match &mut e.node {
+            Expr::Sugar(Sugar::Cons(head, tail)) => cons(
+                mem::replace(tail.as_mut(), vacated()),
+                mem::replace(head.as_mut(), vacated()),
+            ),
+            Expr::List(items) => mem::take(items)
+                .into_iter()
+                .rev()
+                .fold(ctor(names::NIL, span.end), cons),
+            _ => return,
+        };
+        e.node = spelled.node;
     }
 
     /// Map a family-qualified route path (`T.Vk.upgrade` / `T.Vk.downgrade`) to

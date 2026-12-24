@@ -8,6 +8,10 @@
 //! produced it. The records are length-prefixed rather than line-oriented after
 //! the header, so module source may contain arbitrary newlines without escaping
 //! or lossy round-trips.
+//!
+//! A package bundle is the second shape. Between the scheme line and the module
+//! table it names the package, its version and license, the standard library
+//! root it was bundled against, and the digest of every package it needs.
 
 use std::collections::BTreeMap;
 use std::str;
@@ -16,9 +20,37 @@ use crate::core::HASH_SCHEME;
 use crate::error::Error;
 
 const MAGIC: &[u8] = b"prism-source-bundle\tv1\n";
+const PACKAGE_MAGIC: &[u8] = b"prism-source-bundle\tv2\n";
 const SCHEME_FIELD: &[u8] = b"scheme\t";
 const FIELD_SEP: u8 = b'\t';
 const RECORD_SEP: u8 = b'\n';
+
+/// What a package bundle says about itself.
+///
+/// The fields sit inside the hashed bytes, so a pin on the bundle is a pin on
+/// its name, its standard library and every package it needs in turn.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BundleManifest {
+    /// Package name, which a dependency entry must match.
+    pub name: String,
+    /// Package version, carried for reports.
+    pub version: String,
+    /// SPDX license identifier, carried for the license audit.
+    pub license: String,
+    /// Standard library root the package was bundled against.
+    pub std_root: String,
+    /// Pinned packages this one needs: dependency name and bundle digest.
+    pub pins: BTreeMap<String, String>,
+}
+
+/// A decoded source bundle.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SourceBundle {
+    /// The package description, absent from a bare module table.
+    pub manifest: Option<BundleManifest>,
+    /// Dotted module names and their sources.
+    pub modules: BTreeMap<String, String>,
+}
 
 /// Encode a dotted-module source table as one deterministic store object.
 #[must_use]
@@ -28,15 +60,76 @@ where
     N: AsRef<str>,
     S: AsRef<str>,
 {
+    let mut out = MAGIC.to_vec();
+    push_field(&mut out, "scheme", &[HASH_SCHEME]);
+    push_modules(&mut out, modules);
+    out
+}
+
+/// Encode a whole package: its description, then its module table.
+///
+/// # Errors
+/// Fails when a header field holds a tab or a newline, which the line-oriented
+/// header cannot carry.
+pub fn encode_package_bundle<I, N, S>(
+    manifest: &BundleManifest,
+    modules: I,
+) -> Result<Vec<u8>, Error>
+where
+    I: IntoIterator<Item = (N, S)>,
+    N: AsRef<str>,
+    S: AsRef<str>,
+{
+    let pins = manifest.pins.keys().chain(manifest.pins.values());
+    let fields = [
+        &manifest.name,
+        &manifest.version,
+        &manifest.license,
+        &manifest.std_root,
+    ];
+    if let Some(bad) = fields
+        .into_iter()
+        .chain(pins)
+        .find(|field| field.is_empty() || field.contains(['\t', '\n']))
+    {
+        return Err(bundle_error(format!(
+            "header field {bad:?} is not one word"
+        )));
+    }
+    let mut out = PACKAGE_MAGIC.to_vec();
+    push_field(&mut out, "scheme", &[HASH_SCHEME]);
+    push_field(
+        &mut out,
+        "package",
+        &[&manifest.name, &manifest.version, &manifest.license],
+    );
+    push_field(&mut out, "std", &[&manifest.std_root]);
+    for (name, pin) in &manifest.pins {
+        push_field(&mut out, "dep", &[name, pin]);
+    }
+    push_modules(&mut out, modules);
+    Ok(out)
+}
+
+fn push_field(out: &mut Vec<u8>, key: &str, values: &[&str]) {
+    out.extend_from_slice(key.as_bytes());
+    for value in values {
+        out.push(FIELD_SEP);
+        out.extend_from_slice(value.as_bytes());
+    }
+    out.push(RECORD_SEP);
+}
+
+fn push_modules<I, N, S>(out: &mut Vec<u8>, modules: I)
+where
+    I: IntoIterator<Item = (N, S)>,
+    N: AsRef<str>,
+    S: AsRef<str>,
+{
     let mut sorted = BTreeMap::new();
     for (name, src) in modules {
         sorted.insert(name.as_ref().to_string(), src.as_ref().to_string());
     }
-
-    let mut out = MAGIC.to_vec();
-    out.extend_from_slice(SCHEME_FIELD);
-    out.extend_from_slice(HASH_SCHEME.as_bytes());
-    out.push(RECORD_SEP);
     for (name, src) in sorted {
         let name = name.as_bytes();
         let src = src.as_bytes();
@@ -47,7 +140,6 @@ where
         out.extend_from_slice(name);
         out.extend_from_slice(src);
     }
-    out
 }
 
 /// Decode a store-served source bundle into dotted module sources.
@@ -56,11 +148,28 @@ where
 /// Fails when the object has the wrong header, malformed lengths, invalid UTF-8,
 /// duplicate module names, or is truncated.
 pub fn decode_source_bundle(bytes: &[u8]) -> Result<BTreeMap<String, String>, Error> {
-    if !bytes.starts_with(MAGIC) {
+    decode_bundle(bytes).map(|bundle| bundle.modules)
+}
+
+/// Decode a source bundle of either shape.
+///
+/// # Errors
+/// Fails when the object has the wrong header, a malformed package description,
+/// malformed lengths, invalid UTF-8, duplicate module names, or is truncated.
+pub fn decode_bundle(bytes: &[u8]) -> Result<SourceBundle, Error> {
+    let (mut cursor, packaged) = if bytes.starts_with(PACKAGE_MAGIC) {
+        (PACKAGE_MAGIC.len(), true)
+    } else if bytes.starts_with(MAGIC) {
+        (MAGIC.len(), false)
+    } else {
         return Err(bundle_error("missing source bundle header"));
-    }
-    let mut cursor = MAGIC.len();
+    };
     read_scheme(bytes, &mut cursor)?;
+    let manifest = if packaged {
+        Some(read_manifest(bytes, &mut cursor)?)
+    } else {
+        None
+    };
     let mut modules = BTreeMap::new();
     while cursor < bytes.len() {
         let name_len = read_len(bytes, &mut cursor, FIELD_SEP)?;
@@ -71,7 +180,71 @@ pub fn decode_source_bundle(bytes: &[u8]) -> Result<BTreeMap<String, String>, Er
             return Err(bundle_error(format!("duplicate module `{name}`")));
         }
     }
-    Ok(modules)
+    Ok(SourceBundle { manifest, modules })
+}
+
+// Header lines open with a letter and module records with a digit, so the
+// description ends at the first line that starts a record.
+fn read_manifest(bytes: &[u8], cursor: &mut usize) -> Result<BundleManifest, Error> {
+    let package = read_fields(bytes, cursor, "package", 3)?;
+    let std_root = read_fields(bytes, cursor, "std", 1)?;
+    let mut pins = BTreeMap::new();
+    while bytes.get(*cursor).is_some_and(u8::is_ascii_alphabetic) {
+        let dep = read_fields(bytes, cursor, "dep", 2)?;
+        if !is_digest(&dep[1]) {
+            return Err(bundle_error(format!(
+                "dependency `{}` is not pinned to a digest",
+                dep[0]
+            )));
+        }
+        if pins.insert(dep[0].clone(), dep[1].clone()).is_some() {
+            return Err(bundle_error(format!("duplicate dependency `{}`", dep[0])));
+        }
+    }
+    let [name, version, license] =
+        <[String; 3]>::try_from(package).map_err(|_| bundle_error("malformed package field"))?;
+    Ok(BundleManifest {
+        name,
+        version,
+        license,
+        std_root: std_root.into_iter().next().unwrap_or_default(),
+        pins,
+    })
+}
+
+/// Whether `pin` is spelled as a digest: lowercase hex and nothing else, so it is
+/// safe to use as a file name.
+#[must_use]
+pub fn is_digest(pin: &str) -> bool {
+    !pin.is_empty()
+        && pin
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+fn read_fields(
+    bytes: &[u8],
+    cursor: &mut usize,
+    key: &str,
+    arity: usize,
+) -> Result<Vec<String>, Error> {
+    let rest = bytes.get(*cursor..).unwrap_or_default();
+    let end = rest
+        .iter()
+        .position(|byte| *byte == RECORD_SEP)
+        .ok_or_else(|| bundle_error(format!("truncated {key} field")))?;
+    let line =
+        str::from_utf8(&rest[..end]).map_err(|_| bundle_error(format!("non-utf8 {key} field")))?;
+    let mut fields = line.split('\t');
+    if fields.next() != Some(key) {
+        return Err(bundle_error(format!("missing {key} field")));
+    }
+    let values: Vec<String> = fields.map(str::to_string).collect();
+    if values.len() != arity || values.iter().any(String::is_empty) {
+        return Err(bundle_error(format!("malformed {key} field")));
+    }
+    *cursor += end + 1;
+    Ok(values)
 }
 
 fn read_scheme(bytes: &[u8], cursor: &mut usize) -> Result<(), Error> {

@@ -1,0 +1,42 @@
+import Terminal (..)
+import Test (expect_equal, expect_text)
+import Data.String (str_of_char)
+
+let escape_code = 27
+
+test fn redirected_streams_are_plain() =
+  let mode = color_mode(Auto, false, "xterm", "")
+  expect_equal(Plain, mode)
+  expect_text("error", paint(mode, [Bold, Foreground(Red)], "error"))
+  expect_equal(Ansi, color_mode(Auto, true, "xterm", ""))
+
+test fn explicit_policy_and_environment() =
+  expect_equal(Plain, color_mode(Auto, true, "dumb", ""))
+  expect_equal(Plain, color_mode(Auto, true, "xterm", "0"))
+  expect_equal(Ansi, color_mode(Always, false, "dumb", "1"))
+  expect_equal(Plain, color_mode(Never, true, "xterm", ""))
+
+test fn styles_reset_between_fragments() =
+  let e = str_of_char(chr(escape_code))
+  let spans = [
+      ([Bold, Foreground(Red)], "error"),
+      ([], ": "),
+      ([Underline, Bright(Cyan), Background(Blue)], "λ"),
+    ]
+  expect_text("error: λ", render_spans(Plain, spans))
+  expect_text(
+      "{e}[1;31merror{e}[0m: {e}[4;96;44mλ{e}[0m",
+      render_spans(Ansi, spans),
+    )
+
+test fn no_spurious_controls() =
+  expect_text("", paint(Ansi, [Bold], ""))
+  expect_text("abc", paint(Ansi, [], "abc"))
+  expect_text("", render_spans(Ansi, []))
+
+test fn bright_background_and_emphasis() =
+  let e = str_of_char(chr(escape_code))
+  expect_text(
+      "{e}[2;3;7;107mx{e}[0m",
+      paint(Ansi, [Dim, Italic, Reverse, BrightBackground(White)], "x"),
+    )

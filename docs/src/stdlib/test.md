@@ -110,7 +110,7 @@ Fail the running test with `message` unless `cond` holds.
 
 ### `expect_equal`
 
-```prism,sig,h-e8d98ca1cc1b0ef48221434ecc5b0212f52be8423484ee8e1567f5e6f2f7b9c3
+```prism,sig,h-bd895c2ed2cd5a6f720608fe9a4444dd6a5f2f7a00e69a22770b5f3dbe7b07c6
 expect_equal : forall a. (a, a) -> Unit ! {Fail, Output} given Eq(a), Show(a)
 ```
 
@@ -122,7 +122,7 @@ test fn adds() = expect_equal(4, 2 + 2)
 
 ### `expect_text`
 
-```prism,sig,h-9110266ec13ece65d5b7f5d1ee4dbfabf13d778be32e0036747b6a536d6e58ea
+```prism,sig,h-41db46efbc5b9efb762acdfa8ac58a535e718d6466087e7ebe471aa88da7cbc9
 expect_text : (String, String) -> Unit ! {Fail, Output}
 ```
 
@@ -145,7 +145,7 @@ fn main() = println(passed(quickcheck(arb_gen(), prop)))
 
 ### `property_with`
 
-```prism,sig,h-5ac9967669321b63e854f579c7bea50e89db804c6e996c4ac73e1f1c6d279096
+```prism,sig,h-98586128fad5099445c84cce7552388346db87f32302ae8c7cba46177d55b794
 property_with : forall a. (Quickcheck.Config, Int, String, Quickcheck.Gen(a), (a) -> List(a), (a) -> Bool) -> Unit ! {Fail, IO, Output} given Show(a)
 ```
 
@@ -153,7 +153,7 @@ Check a generated property using explicit seed, case count, maximum size and can
 
 ### `property`
 
-```prism,sig,h-cec0df684e9da86a3b9c152bde1a78adb22bf8705f93a2fc11fd864fbdaeca7f
+```prism,sig,h-3fc64b250a73cf1af4204f7929572fffe104f38287f62870b7341c3c8eaaa4c5
 property : forall a. (String, Quickcheck.Gen(a), (a) -> List(a), (a) -> Bool) -> Unit ! {Fail, IO, Output} given Show(a)
 ```
 

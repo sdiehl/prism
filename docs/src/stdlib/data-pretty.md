@@ -14,10 +14,11 @@ Import explicitly (`import Data.Pretty`); these names are not in Base's unqualif
 
 ### `Doc`
 
-```prism,def,h-f8a78d12f89ba855d394221c49a8f62b0d58c413d5791d1aea774d02a5eb2cb0
+```prism,def,h-6829fe25df69d4fd85d57188b712b820a56725929de106cd5fe085b6ec735cee
 type Doc
   = DNil
   | DText(String)
+  | Mark(String, Bool)
   | DSoft(String)
   | DHard
   | DCat(Doc, Doc)
@@ -29,9 +30,33 @@ A layout document. Its representation is hidden so indentation and break invaria
 
 ## Functions and Values
 
+### `at_precedence`
+
+```prism,sig,h-5dd1071413233d3e9a64b0ba59d3e9c60c37bbdc7744a6ef9bf86e025f300e05
+at_precedence : (Int, Int, Data.Pretty.Doc) -> Data.Pretty.Doc
+```
+
+Parenthesize when the context binds tighter than the expression.
+
+### `annotate`
+
+```prism,sig,h-c914ad8493979747fcf7390fa6bcf46b6c43ac828a6d1b0ccfefdf4a8855f890
+annotate : (String, Data.Pretty.Doc) -> Data.Pretty.Doc
+```
+
+Wrap a document in zero-width annotation boundaries. Plain render ignores them. Nested annotations close in reverse opening order.
+
+### `render_annotated`
+
+```prism,sig,h-8cf72e21652340f4e102dfb09072defdfd205374f05fb102fcfae1e09cc900d2
+render_annotated : forall e0. (Int, (String, Bool) -> String ! {e0}, Data.Pretty.Doc) -> String ! {e0}
+```
+
+Render markers after line breaking. The callback receives a tag and true on entry, false on exit.
+
 ### `render`
 
-```prism,sig,h-5484e6d3912ef54d0cb2265b464d889719ae4b05787b7966c02d44b81fdb85a4
+```prism,sig,h-b3af89139b173cfb7fddb85d6554af84b5585f67c8c2fbe24559b3a3294a431d
 render : (Int, Data.Pretty.Doc) -> String
 ```
 
@@ -48,7 +73,7 @@ hello world
 
 ### `pretty`
 
-```prism,sig,h-f4273513b95aa47e3ca35b4e2fa98eb18f81bd13cbd7d0e09427ccb5021da07d
+```prism,sig,h-598ed9ff5b742b6f293c9732773ce81b8bdd148479bb81f309fce925b606c319
 pretty : (Data.Pretty.Doc) -> String
 ```
 
@@ -72,7 +97,7 @@ The empty document.
 
 ### `line`
 
-```prism,sig,h-96b1561c3b27afe994d645ef023814406213c4944dc05415859ea19b61946c72
+```prism,sig,h-f1d5f237e878e1388638c7ce3eec9327a1e29d5550dbc1ae1d584a07eb251886
 line : () -> Data.Pretty.Doc
 ```
 
@@ -80,7 +105,7 @@ A break that is a space when flat and a newline when broken.
 
 ### `linebreak`
 
-```prism,sig,h-1919f53776f4297a24d540c689ebc04aff772bd03cd4cd6b153ca4849e3a8fa2
+```prism,sig,h-3abaf209187830d4842d44f0cad7aae642c3fbc68f69fda5241b449f78985a1b
 linebreak : () -> Data.Pretty.Doc
 ```
 
@@ -88,7 +113,7 @@ A break that is nothing when flat and a newline when broken.
 
 ### `softline`
 
-```prism,sig,h-760d2e17b2459f940297699862b1b1a1f112f23e6f7a15c636fda82eb151bf7b
+```prism,sig,h-18edf16a75681937666a1797399ee03644ab2c285d6843437ceae1f502f3bf64
 softline : () -> Data.Pretty.Doc
 ```
 
@@ -96,7 +121,7 @@ A `line` inside its own group: a space if it fits, a newline otherwise.
 
 ### `softbreak`
 
-```prism,sig,h-42c722db29aded75fea5f2895e04fcf515f9ecadaa92aa4a671c099572883f39
+```prism,sig,h-a9e3af166a30ca98eb97422c030506d61a3a5d94259ce41de4052b518d989d2b
 softbreak : () -> Data.Pretty.Doc
 ```
 
@@ -104,7 +129,7 @@ A `linebreak` inside its own group: nothing if it fits, a newline otherwise.
 
 ### `hardline`
 
-```prism,sig,h-123f8ef7ef59318be920dd0e9e3f516f61540d8eb34b18d9396815a2e60d2e59
+```prism,sig,h-b06cac484cfce1b700132e4ccb44c0d4a65c8b928b5765b3fc09e334db4b0ef0
 hardline : () -> Data.Pretty.Doc
 ```
 
@@ -112,7 +137,7 @@ A newline that no group can flatten away.
 
 ### `cat`
 
-```prism,sig,h-59abf908ce5261d40e316592f853a01b57f55544b9352da1d49007732971f062
+```prism,sig,h-6962078ded231e4c4e5642f589a6c784026ae71828232f5c35ce0bde79cc528b
 cat : (Data.Pretty.Doc, Data.Pretty.Doc) -> Data.Pretty.Doc
 ```
 
@@ -120,7 +145,7 @@ One document then another.
 
 ### `nest`
 
-```prism,sig,h-2502f6584a98e42afd59f8e40a5af03c7bbd6b199a45a419fd62e8967ebf5fbc
+```prism,sig,h-8823064ba6fb6e35deaa7d83a9e1755dacda11221bad13d8b0f562f35e4a88f6
 nest : (Int, Data.Pretty.Doc) -> Data.Pretty.Doc
 ```
 
@@ -128,7 +153,7 @@ Indent every break inside `d` by at least zero columns. Negative indentation is 
 
 ### `group`
 
-```prism,sig,h-c810da25bfe9de135d2a61053144c9ecb70b75a18ea61e69c61b7d959bec1056
+```prism,sig,h-ce352a4495982cb08c4d90f2a3bae011998403f0e841953afbaaf609221d3002
 group : (Data.Pretty.Doc) -> Data.Pretty.Doc
 ```
 
@@ -136,7 +161,7 @@ Try to lay `d` out flat; fall back to its broken form if it does not fit.
 
 ### `concat_docs`
 
-```prism,sig,h-3ce8d7b8ec90ecdd47f54a18d968cdcb233c1f1f7ed3a8bdc85544d2b5f3aae0
+```prism,sig,h-91e27462d1286293e0bfdcb1b78e3124095283bbef555c3627346207226c006b
 concat_docs : (List(Data.Pretty.Doc)) -> Data.Pretty.Doc
 ```
 
@@ -144,7 +169,7 @@ Concatenate a list of documents end to end.
 
 ### `join_docs`
 
-```prism,sig,h-165baa18e5153fff341f2cee9491b33fcd5b31390919af8d27f03e568f911f04
+```prism,sig,h-a4adc733c13419373f84212d732ab15bcb5842519bba86168badbdc7b835bde6
 join_docs : (Data.Pretty.Doc, List(Data.Pretty.Doc)) -> Data.Pretty.Doc
 ```
 
@@ -152,7 +177,7 @@ Put `separator` between each pair of documents. Unlike `hsep` and `vsep`, the ca
 
 ### `hsep`
 
-```prism,sig,h-2e9399777cf935ebe8804300be9d0e4161774fc9b99da7eda81a85ffb962655a
+```prism,sig,h-395d5bb4740744fcc72eb88b08b744662fa79419d826331b5ee4b324374c2bc4
 hsep : (List(Data.Pretty.Doc)) -> Data.Pretty.Doc
 ```
 
@@ -160,7 +185,7 @@ Documents separated by a single space, all on one line.
 
 ### `vsep`
 
-```prism,sig,h-66118499c44a9bce5c8d6eac20b2d98489e82a29c135666eaa01a3c0cdd4e862
+```prism,sig,h-d540d0e25b2a77d3a8ec6f7042b35b6a2b390b77a47c4901fb000fe2ff8cd80b
 vsep : (List(Data.Pretty.Doc)) -> Data.Pretty.Doc
 ```
 
@@ -168,7 +193,7 @@ Documents separated by `line` breaks (spaces or newlines under a group).
 
 ### `sep`
 
-```prism,sig,h-7efdd80fdda6ea5d1393c68bded7f511aee5ee69470434a3f0d0ab54dd9682cb
+```prism,sig,h-41a646e5a8ab5bf77c7050682f0ee4277a0886aeff1c163d94769555366dc04d
 sep : (List(Data.Pretty.Doc)) -> Data.Pretty.Doc
 ```
 
@@ -176,7 +201,7 @@ sep : (List(Data.Pretty.Doc)) -> Data.Pretty.Doc
 
 ### `enclose`
 
-```prism,sig,h-79ab717ed92ec43264a4ae8acc2dd5594f12f0971fae96b1c93cb182be63f294
+```prism,sig,h-7b158f3a9c12c2f99f3a50ffeb1bf974f87e403f056ebe5212278d96496d4b39
 enclose : (Data.Pretty.Doc, Data.Pretty.Doc, Data.Pretty.Doc) -> Data.Pretty.Doc
 ```
 
@@ -184,7 +209,7 @@ enclose : (Data.Pretty.Doc, Data.Pretty.Doc, Data.Pretty.Doc) -> Data.Pretty.Doc
 
 ### `parens`
 
-```prism,sig,h-32774754cbc52cbec52e9065882dc34e456b8d56d60183e71ebc26796e3ec1ad
+```prism,sig,h-5113cdf4610e79d4aeec7c283067e77c9bbfab4fa1b7e4ac23fb861d8ab98e7d
 parens : (Data.Pretty.Doc) -> Data.Pretty.Doc
 ```
 
@@ -192,7 +217,7 @@ parens : (Data.Pretty.Doc) -> Data.Pretty.Doc
 
 ### `brackets`
 
-```prism,sig,h-7d18d5ae501d0d295addef841b952b6dacf947f599575f5e0d99059bf8f23274
+```prism,sig,h-f1bea632959a7b673411e72644077b83d72eff461ea94ca64e375283ba0595e1
 brackets : (Data.Pretty.Doc) -> Data.Pretty.Doc
 ```
 
@@ -200,7 +225,7 @@ brackets : (Data.Pretty.Doc) -> Data.Pretty.Doc
 
 ### `braces`
 
-```prism,sig,h-49067af3c0748c486083ea6739ca9187910d2cca199e058f423d1765771629ab
+```prism,sig,h-33ceaef04a5ff036db879918c5f8d5d4ee7ec32156ed7fb1ba9b3a9c25930779
 braces : (Data.Pretty.Doc) -> Data.Pretty.Doc
 ```
 

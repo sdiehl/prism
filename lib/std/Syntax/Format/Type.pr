@@ -1,0 +1,109 @@
+-- | Types, effect rows and kinds in their surface spelling.
+
+import Data.String (..)
+import Data.List (append, map)
+import Syntax.Ast (..)
+import Syntax.Format.Text (tuple_parens)
+
+-- | One effect label: `Name` or `Name(args)`.
+pub fn fmt_label(l : EffLabel) : String =
+  match l.args of
+    [] => l.name
+    args => "{l.name}({str_join(", ", map(fmt_ty, args))})"
+
+-- | Effect labels separated by commas.
+pub fn fmt_labels(ls : List(EffLabel)) : String = str_join(", ", map(fmt_label, ls))
+
+fn row_body(r : Row) : String =
+  match r.tail of
+    Some(v) =>
+      match r.labels of
+        [] => "| {v}"
+        ls => "{fmt_labels(ls)} | {v}"
+    None => fmt_labels(r.labels)
+
+-- | The effect suffix of a function type: nothing for the pure row, otherwise
+-- ` ! \{labels | tail\}`.
+pub fn fmt_row(r : Row) : String =
+  match (r.labels, r.tail) of
+    ([], None) => ""
+    _ => " ! \{{row_body(r)}\}"
+
+-- | A usage row: `@ fact` for one fact, braces otherwise.
+pub fn fmt_usage(facts : List(String)) : String =
+  match facts of
+    [one] => "@ {one}"
+    many => "@ \{{str_join(", ", many)}\}"
+
+fn flatten_forall(vs : List(String), t : Ty) : (List(String), Ty) =
+  match t of
+    TyForall(more, inner) => flatten_forall(append(vs, more), inner)
+    _ => (vs, t)
+
+fn fmt_axis(l : EffLabel) : String =
+  match l.args of
+    t :: _ => "{l.name}: {fmt_ty(t)}"
+    [] => "{l.name}: "
+
+-- | A type in its surface spelling.
+-- lint: allow(L0101)
+pub fn fmt_ty(t : Ty) : String =
+  match t of
+    TyInt => "Int"
+    TyI64 => "I64"
+    TyU64 => "U64"
+    TyBool => "Bool"
+    TyUnit => "Unit"
+    TyFloat => "Float"
+    TyChar => "Char"
+    TyStr => "String"
+    TyVar(x) => x
+    TyApp(v, args) => "{v}({str_join(", ", map(fmt_ty, args))})"
+    TyState(_) => ""
+    TyForall(vs, inner) =>
+      match flatten_forall(vs, inner) of
+        (all, body) => "forall {str_join(" ", all)}. {fmt_ty(body)}"
+    TyFun(args, row, ret) =>
+      "({str_join(", ", map(fmt_ty, args))}) -> {fmt_ty(ret)}{fmt_row(row)}"
+    TyCon(name, args) =>
+      match args of
+        [] => name
+        _ => "{name}({str_join(", ", map(fmt_ty, args))})"
+    TyTuple(ts) => tuple_parens(map(fmt_ty, ts))
+    TyUnboxedTuple(ts) => "#({str_join(", ", map(fmt_ty, ts))})"
+    TyUnboxedRecord(fs) =>
+      "#\{ {str_join(", ", map(\(f) -> "{f.name} : {fmt_ty(f.ty)}", fs))} \}"
+    TyShape(r) =>
+      let axes = str_join(", ", map(fmt_axis, r.labels))
+      match r.tail of
+        Some(v) => "\{{axes} | {v}\}"
+        None => "\{{axes}\}"
+    TyRowLit(r) => "\{{row_body(r)}\}"
+    TyNat(n) => show(n)
+    TyUsage(inner, facts) =>
+      match inner of
+        TyFun(_, _, _) => "({fmt_ty(inner)}) {fmt_usage(facts)}"
+        TyForall(_, _) => "({fmt_ty(inner)}) {fmt_usage(facts)}"
+        _ => "{fmt_ty(inner)} {fmt_usage(facts)}"
+
+fn fmt_ty_param(name : String, kind : Option(Kind)) : String =
+  match kind of
+    Some(KShape) => "{name} : Shape"
+    Some(KRow) => "{name} : Row"
+    Some(KNat) => "{name} : Nat"
+    _ => name
+
+fn zip_kinds(names : List(String), kinds : List(Kind)) : List(String) =
+  match names of
+    [] => []
+    n :: ns =>
+      match kinds of
+        k :: ks => Cons(fmt_ty_param(n, Some(k)), zip_kinds(ns, ks))
+        [] => Cons(fmt_ty_param(n, None), zip_kinds(ns, []))
+
+-- | A type parameter list with the kinds that are written (row, natural and
+-- shape parameters); nothing at all when there are no parameters.
+pub fn fmt_ty_params(names : List(String), kinds : List(Kind)) : String =
+  match names of
+    [] => ""
+    _ => "({str_join(", ", zip_kinds(names, kinds))})"

@@ -1,0 +1,299 @@
+{
+  "format": "prism-lineage-graph-v1",
+  "variant": "docs",
+  "nodes": [
+    {
+      "id": "blake3:168bcf85141a89901ed31dc72283fdddcbba56ba64590fbd8a63e6682a348121",
+      "kind": "artifact",
+      "payload": {
+        "kind": "docs-page",
+        "path": "llvm.md",
+        "digest_scheme": "blake3",
+        "digest": "168bcf85141a89901ed31dc72283fdddcbba56ba64590fbd8a63e6682a348121",
+        "bytes": 583
+      }
+    },
+    {
+      "id": "blake3:1c8676fd1a3974650f73536e7dbe80ba05e8096214e50505ea3ceb5bfb22e253",
+      "kind": "artifact",
+      "payload": {
+        "kind": "docs-page",
+        "path": "index.md",
+        "digest_scheme": "blake3",
+        "digest": "1c8676fd1a3974650f73536e7dbe80ba05e8096214e50505ea3ceb5bfb22e253",
+        "bytes": 891
+      }
+    },
+    {
+      "id": "blake3:2c2be54a443f7cd508c4b1993175cc34b66fe4058a863b2cac1d1febf337904a",
+      "kind": "artifact",
+      "payload": {
+        "kind": "docs-page",
+        "path": "llvm-builder.md",
+        "digest_scheme": "blake3",
+        "digest": "2c2be54a443f7cd508c4b1993175cc34b66fe4058a863b2cac1d1febf337904a",
+        "bytes": 2751
+      }
+    },
+    {
+      "id": "blake3:33b6d37d99f75f5a7cea3f7af18e84854b44c07c675e52ff9bb375d66af5f8cf",
+      "kind": "artifact",
+      "payload": {
+        "kind": "docs-page",
+        "path": "llvm-intrinsic.md",
+        "digest_scheme": "blake3",
+        "digest": "33b6d37d99f75f5a7cea3f7af18e84854b44c07c675e52ff9bb375d66af5f8cf",
+        "bytes": 1126
+      }
+    },
+    {
+      "id": "blake3:4e94ab8b921e5408015d30466cf2187732326645a3b57c33f5c16a32b6244639",
+      "kind": "artifact",
+      "payload": {
+        "kind": "docs-page",
+        "path": "llvm-vector.md",
+        "digest_scheme": "blake3",
+        "digest": "4e94ab8b921e5408015d30466cf2187732326645a3b57c33f5c16a32b6244639",
+        "bytes": 2149
+      }
+    },
+    {
+      "id": "blake3:5a8ab0085f65244c78cd9c436ac670e42f9b80d1b735244f945d4eddba145398",
+      "kind": "artifact",
+      "payload": {
+        "kind": "docs-page",
+        "path": "llvm-print.md",
+        "digest_scheme": "blake3",
+        "digest": "5a8ab0085f65244c78cd9c436ac670e42f9b80d1b735244f945d4eddba145398",
+        "bytes": 823
+      }
+    },
+    {
+      "id": "blake3:7e1923959a4e76276b1fa406b562117a54a624acbaa8df49f843af39972071a4",
+      "kind": "artifact",
+      "payload": {
+        "kind": "docs-page",
+        "path": "llvm-ir.md",
+        "digest_scheme": "blake3",
+        "digest": "7e1923959a4e76276b1fa406b562117a54a624acbaa8df49f843af39972071a4",
+        "bytes": 5600
+      }
+    },
+    {
+      "id": "blake3:bbb6a522c4b86d3f04a9305fd3a13bc1ce1c07e6f9a533503de041123b8df9f5",
+      "kind": "artifact",
+      "payload": {
+        "kind": "docs-page",
+        "path": "llvm-module.md",
+        "digest_scheme": "blake3",
+        "digest": "bbb6a522c4b86d3f04a9305fd3a13bc1ce1c07e6f9a533503de041123b8df9f5",
+        "bytes": 1477
+      }
+    },
+    {
+      "id": "blake3:bf2a0a48b945cb7ce642314686db31acce712363856a9ebafff96b851ee5d574",
+      "kind": "artifact",
+      "payload": {
+        "kind": "docs-page",
+        "path": "llvm-tools.md",
+        "digest_scheme": "blake3",
+        "digest": "bf2a0a48b945cb7ce642314686db31acce712363856a9ebafff96b851ee5d574",
+        "bytes": 3086
+      }
+    },
+    {
+      "id": "prism-core-hash-v2:3243df5f07aac8b6bd9cb97d557d9336b946710f98dea4667b1e6798ea7c72f0",
+      "kind": "source-root",
+      "payload": {
+        "role": "source",
+        "name": null,
+        "origin": null,
+        "artifact_kind": "namespace",
+        "scheme": "prism-core-hash-v2",
+        "root": "3243df5f07aac8b6bd9cb97d557d9336b946710f98dea4667b1e6798ea7c72f0"
+      }
+    },
+    {
+      "id": "prism-core-hash-v2:f0779631bf61bd65c6af006122614b1f3ea7c1c576382be6f96c42587e231c04",
+      "kind": "stdlib-root",
+      "payload": {
+        "role": "stdlib",
+        "name": null,
+        "origin": null,
+        "artifact_kind": "embedded-stdlib",
+        "scheme": "prism-core-hash-v2",
+        "root": "f0779631bf61bd65c6af006122614b1f3ea7c1c576382be6f96c42587e231c04"
+      }
+    },
+    {
+      "id": "sha256:9c46eb1ea4688a34dc7d3e75c65f15de14bf8693f458963a95d602ff67f3d9fd",
+      "kind": "request",
+      "payload": {
+        "kind": "docs",
+        "path": "packages/llvm",
+        "entry": "packages/llvm"
+      }
+    },
+    {
+      "id": "sha256:a2c3009a0d8d6000d6cb7c637480c0a357384a2b8b305bb95260ea0baaef34df",
+      "kind": "compiler-identity",
+      "payload": {
+        "fingerprint": "compiler=0.36.0;hash-scheme=prism-core-hash-v2;target=aarch64-apple-darwin;backend=docs;source-root=prism-core-hash-v2:3243df5f07aac8b6bd9cb97d557d9336b946710f98dea4667b1e6798ea7c72f0;stdlib-root=prism-core-hash-v2:f0779631bf61bd65c6af006122614b1f3ea7c1c576382be6f96c42587e231c04;opt=O1;passes=level-default;disabled=none;backend-opt=2;scheduler=cooperative;erasures=true;fuse=false;borrow-infer=true;rt-checks=false;native-kont-frames=false;",
+        "rows": [
+          {
+            "key": "compiler",
+            "value": "0.36.0"
+          },
+          {
+            "key": "hash-scheme",
+            "value": "prism-core-hash-v2"
+          },
+          {
+            "key": "target",
+            "value": "aarch64-apple-darwin"
+          },
+          {
+            "key": "backend",
+            "value": "docs"
+          },
+          {
+            "key": "source-root",
+            "value": "prism-core-hash-v2:3243df5f07aac8b6bd9cb97d557d9336b946710f98dea4667b1e6798ea7c72f0"
+          },
+          {
+            "key": "stdlib-root",
+            "value": "prism-core-hash-v2:f0779631bf61bd65c6af006122614b1f3ea7c1c576382be6f96c42587e231c04"
+          },
+          {
+            "key": "opt",
+            "value": "O1"
+          },
+          {
+            "key": "passes",
+            "value": "level-default"
+          },
+          {
+            "key": "disabled",
+            "value": "none"
+          },
+          {
+            "key": "backend-opt",
+            "value": "2"
+          },
+          {
+            "key": "scheduler",
+            "value": "cooperative"
+          },
+          {
+            "key": "erasures",
+            "value": "true"
+          },
+          {
+            "key": "fuse",
+            "value": "false"
+          },
+          {
+            "key": "borrow-infer",
+            "value": "true"
+          },
+          {
+            "key": "rt-checks",
+            "value": "false"
+          },
+          {
+            "key": "native-kont-frames",
+            "value": "false"
+          }
+        ]
+      }
+    },
+    {
+      "id": "sha256:b14459c46a9b08f899aac1db9bca2e4911615305744b36e56bbcbf5be135ecc7",
+      "kind": "docs-generator",
+      "payload": {
+        "format": "prism-docs-markdown-v1"
+      }
+    },
+    {
+      "id": "sha256:cefcf8070340db0e938a20420cd0dfa5d3d02cce29200d56cded19d6d474d1fe",
+      "kind": "doctest",
+      "payload": {
+        "location": "LLVM (module)",
+        "output_scheme": "sha256",
+        "output_digest": "182fabba48661d656f3949ebb8739393447010db8dadccdd4e516fb7b34b6fd2"
+      }
+    }
+  ],
+  "edges": [
+    {
+      "from": "sha256:9c46eb1ea4688a34dc7d3e75c65f15de14bf8693f458963a95d602ff67f3d9fd",
+      "to": "blake3:168bcf85141a89901ed31dc72283fdddcbba56ba64590fbd8a63e6682a348121",
+      "kind": "produced"
+    },
+    {
+      "from": "sha256:9c46eb1ea4688a34dc7d3e75c65f15de14bf8693f458963a95d602ff67f3d9fd",
+      "to": "blake3:1c8676fd1a3974650f73536e7dbe80ba05e8096214e50505ea3ceb5bfb22e253",
+      "kind": "produced"
+    },
+    {
+      "from": "sha256:9c46eb1ea4688a34dc7d3e75c65f15de14bf8693f458963a95d602ff67f3d9fd",
+      "to": "blake3:2c2be54a443f7cd508c4b1993175cc34b66fe4058a863b2cac1d1febf337904a",
+      "kind": "produced"
+    },
+    {
+      "from": "sha256:9c46eb1ea4688a34dc7d3e75c65f15de14bf8693f458963a95d602ff67f3d9fd",
+      "to": "blake3:33b6d37d99f75f5a7cea3f7af18e84854b44c07c675e52ff9bb375d66af5f8cf",
+      "kind": "produced"
+    },
+    {
+      "from": "sha256:9c46eb1ea4688a34dc7d3e75c65f15de14bf8693f458963a95d602ff67f3d9fd",
+      "to": "blake3:4e94ab8b921e5408015d30466cf2187732326645a3b57c33f5c16a32b6244639",
+      "kind": "produced"
+    },
+    {
+      "from": "sha256:9c46eb1ea4688a34dc7d3e75c65f15de14bf8693f458963a95d602ff67f3d9fd",
+      "to": "blake3:5a8ab0085f65244c78cd9c436ac670e42f9b80d1b735244f945d4eddba145398",
+      "kind": "produced"
+    },
+    {
+      "from": "sha256:9c46eb1ea4688a34dc7d3e75c65f15de14bf8693f458963a95d602ff67f3d9fd",
+      "to": "blake3:7e1923959a4e76276b1fa406b562117a54a624acbaa8df49f843af39972071a4",
+      "kind": "produced"
+    },
+    {
+      "from": "sha256:9c46eb1ea4688a34dc7d3e75c65f15de14bf8693f458963a95d602ff67f3d9fd",
+      "to": "blake3:bbb6a522c4b86d3f04a9305fd3a13bc1ce1c07e6f9a533503de041123b8df9f5",
+      "kind": "produced"
+    },
+    {
+      "from": "sha256:9c46eb1ea4688a34dc7d3e75c65f15de14bf8693f458963a95d602ff67f3d9fd",
+      "to": "blake3:bf2a0a48b945cb7ce642314686db31acce712363856a9ebafff96b851ee5d574",
+      "kind": "produced"
+    },
+    {
+      "from": "sha256:9c46eb1ea4688a34dc7d3e75c65f15de14bf8693f458963a95d602ff67f3d9fd",
+      "to": "prism-core-hash-v2:3243df5f07aac8b6bd9cb97d557d9336b946710f98dea4667b1e6798ea7c72f0",
+      "kind": "input"
+    },
+    {
+      "from": "sha256:9c46eb1ea4688a34dc7d3e75c65f15de14bf8693f458963a95d602ff67f3d9fd",
+      "to": "prism-core-hash-v2:f0779631bf61bd65c6af006122614b1f3ea7c1c576382be6f96c42587e231c04",
+      "kind": "input"
+    },
+    {
+      "from": "sha256:9c46eb1ea4688a34dc7d3e75c65f15de14bf8693f458963a95d602ff67f3d9fd",
+      "to": "sha256:a2c3009a0d8d6000d6cb7c637480c0a357384a2b8b305bb95260ea0baaef34df",
+      "kind": "identified-by"
+    },
+    {
+      "from": "sha256:9c46eb1ea4688a34dc7d3e75c65f15de14bf8693f458963a95d602ff67f3d9fd",
+      "to": "sha256:b14459c46a9b08f899aac1db9bca2e4911615305744b36e56bbcbf5be135ecc7",
+      "kind": "identified-by"
+    },
+    {
+      "from": "sha256:9c46eb1ea4688a34dc7d3e75c65f15de14bf8693f458963a95d602ff67f3d9fd",
+      "to": "sha256:cefcf8070340db0e938a20420cd0dfa5d3d02cce29200d56cded19d6d474d1fe",
+      "kind": "produced"
+    }
+  ]
+}

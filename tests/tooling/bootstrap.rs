@@ -47,13 +47,13 @@ const MAP: &str = "lib/std/Data/Map.pr";
 #[test]
 fn bootstrap_covers_list_and_map() {
     let list = check(LIST);
-    assert_parity(&list, 468, 468);
+    assert_parity(&list, 708, 708);
     assert_eq!(
         scheme(&list, "map"),
         "forall $0 $1 $2. (($0) -> $1 ! {$2}, List($0)) -> List($1) ! {$2}"
     );
     let map = check(MAP);
-    assert_parity(&map, 424, 424);
+    assert_parity(&map, 544, 544);
     assert_eq!(
         scheme(&map, "map_insert"),
         "forall $0 $1 $2. ($0, $1, Map($0, $1, $2)) -> Map($0, $1, $2)"

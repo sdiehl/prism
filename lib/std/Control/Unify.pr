@@ -1,0 +1,265 @@
+-- | Persistent first-order unification over a client term language.
+-- Keep one solver lineage for related terms. A checkpoint is the solver
+-- itself. Successful operations return a new version. Failures leave the
+-- original version intact. Only use IDs returned by fresh_meta or rigid_meta.
+import Data.UnionFind.Payload (
+  UnionFind, ufp_empty, ufp_find, ufp_insert, ufp_set, ufp_union_with
+)
+import Data.List (zip_exact, append, map, foldl, concat_map)
+import Data.Map (map_empty, map_lookup_default, map_insert)
+import Data.Set (set_from_list, set_to_list)
+
+-- | Recognize and inject variable IDs, expose ordered children, rebuild
+-- the same constructor, and compare its nonrecursive fields.
+pub type Terms(t) = Terms {
+  meta: (t) -> Option(Int),
+  variable: (Int) -> t,
+  parts: (t) -> List(t),
+  build: (t, List(t)) -> t,
+  compatible: (t, t) -> Bool
+}
+
+type Cell(t) = Cell { level: Int, rigid: Bool, solution: Option(t) }
+
+-- | A persistent forest and the next unused variable ID.
+opaque type Solver(t) = Solver {
+  terms: Terms(t),
+  forest: UnionFind(Int, Cell(t)),
+  next: Int
+}
+
+-- | Generalized variables and their normalized body.
+opaque type Scheme(t) = Scheme(List(Int), t)
+
+-- | The reason a constraint was refused.
+pub type UnifyFailure
+  = Occurs(Int)
+  | Rigid(Int)
+  | Escapes(Int)
+  | Mismatch
+  | UnknownMeta(Int)
+  deriving (Eq, Show)
+
+-- | The caller's origin and the specific pair that failed.
+pub type Conflict(t, p) = Conflict {
+  origin: p,
+  left: t,
+  right: t,
+  reason: UnifyFailure
+} deriving (Eq, Show)
+
+-- | Begin with no variables.
+pub fn solver(terms : Terms(t)) : Solver(t) =
+  Solver { terms = terms, forest = ufp_empty, next = 0 }
+
+fn allocate(s : Solver(t), level : Int, rigid : Bool) : (Solver(t), t) =
+  let i = s.next
+  let cell = Cell { level = level, rigid = rigid, solution = None }
+  match ufp_insert(s.forest, i, cell) of
+    Ok(forest) => ({ s | forest = forest, next = i + 1 }, (s.terms.variable)(i))
+    Err(_) => fail()
+
+-- | Allocate a flexible variable at a binding level.
+pub fn fresh_meta(s, level) = allocate(s, level, false)
+
+-- | Allocate a distinct rigid variable. It can never be solved.
+pub fn rigid_meta(s, level) = allocate(s, level, true)
+
+fn root(s : Solver(t), x : t) : Option((Int, Cell(t))) =
+  match (s.terms.meta)(x) of
+    None => None
+    Some(i) => ufp_find(s.forest, i)
+
+-- Expose only the head when decomposing a pair. Normalizing both trees
+-- before every comparison makes a nested chain quadratic.
+fn head_term(s : Solver(t), x : t) : t =
+  match root(s, x) of
+    None => x
+    Some((i, c)) =>
+      match c.solution of
+        None => (s.terms.variable)(i)
+        Some(y) => head_term(s, y)
+
+-- | Follow the substitution recursively, canonicalizing aliases.
+pub fn zonk(s : Solver(t), x : t) : t =
+  match root(s, x) of
+    Some((i, c)) =>
+      match c.solution of
+        None => (s.terms.variable)(i)
+        Some(y) => zonk(s, y)
+    None => (s.terms.build)(x, map(\(y) -> zonk(s, y), (s.terms.parts)(x)))
+
+fn variables(terms : Terms(t), x : t) : List(Int) =
+  match (terms.meta)(x) of
+    Some(i) => [i]
+    None => concat_map(\(y) -> variables(terms, y), (terms.parts)(x))
+
+fn update_cell(s : Solver(t), i, c) =
+  match ufp_set(s.forest, i, c) of
+    Err(_) => Err(UnknownMeta(i))
+    Ok(forest) => Ok({ s | forest = forest })
+
+fn lower_levels(
+  s : Solver(t),
+  target : Int,
+  level : Int,
+  ids : List(Int)
+) : Result(Solver(t), UnifyFailure) =
+  match ids of
+    [] => Ok(s)
+    i :: rest =>
+      if i == target then
+        Err(Occurs(i))
+      else
+        match ufp_find(s.forest, i) of
+          None => Err(UnknownMeta(i))
+          Some((_, c)) =>
+            if c.level <= level then
+              lower_levels(s, target, level, rest)
+            elif c.rigid then
+              Err(Escapes(i))
+            else
+              let next = update_cell(s, i, { c | level = level })?
+              lower_levels(next, target, level, rest)
+
+fn bind_term(
+  s : Solver(t),
+  i : Int,
+  c : Cell(t),
+  term : t
+) : Result(Solver(t), UnifyFailure) =
+  if c.rigid then
+    Err(Rigid(i))
+  else
+    let normalized = zonk(s, term)
+    let next = lower_levels(s, i, c.level, variables(s.terms, normalized))?
+    update_cell(next, i, { c | solution = Some(normalized) })
+
+fn join_cells(a : Cell(t), b : Cell(t)) : Cell(t) =
+  { a | level = min(a.level, b.level) }
+
+fn equation(
+  s : Solver(t),
+  left : t,
+  right : t,
+  rest : List((t, t))
+) : Result((Solver(t), List((t, t))), UnifyFailure) =
+  match (root(s, left), root(s, right)) of
+    (Some((i, a)), Some((j, b))) =>
+      if i == j then
+        Ok((s, rest))
+      elif a.rigid then
+        let next = bind_term(s, j, b, left)?
+        Ok((next, rest))
+      elif b.rigid then
+        let next = bind_term(s, i, a, right)?
+        Ok((next, rest))
+      else
+        match ufp_union_with(join_cells, s.forest, i, j) of
+          Err(_) => Err(UnknownMeta(i))
+          Ok(forest) => Ok(({ s | forest = forest }, rest))
+    (Some((i, a)), None) =>
+      let next = bind_term(s, i, a, right)?
+      Ok((next, rest))
+    (None, Some((i, b))) =>
+      let next = bind_term(s, i, b, left)?
+      Ok((next, rest))
+    (None, None) =>
+      if not((s.terms.compatible)(left, right)) then
+        Err(Mismatch)
+      else
+        match zip_exact((s.terms.parts)(left), (s.terms.parts)(right)) of
+          None => Err(Mismatch)
+          Some(pairs) => Ok((s, append(pairs, rest)))
+
+fn equations(
+  s : Solver(t),
+  origin : p,
+  pending : List((t, t))
+) : Result(Solver(t), Conflict(t, p)) =
+  match pending of
+    [] => Ok(s)
+    (a, b) :: rest =>
+      let left = head_term(s, a)
+      let right = head_term(s, b)
+      match equation(s, left, right, rest) of
+        Err(reason) =>
+          Err(
+              Conflict {
+                origin = origin,
+                left = left,
+                right = right,
+                reason = reason
+              },
+            )
+        Ok((next, more)) => equations(next, origin, more)
+
+-- | Solve one constraint atomically. The origin is propagated to subterms.
+pub fn unify(
+  s : Solver(t),
+  origin : p,
+  left : t,
+  right : t
+) : Result(Solver(t), Conflict(t, p)) =
+  let ids = append(variables(s.terms, left), variables(s.terms, right))
+  match invalid_meta(ids, s.next) of
+    Some(i) =>
+      Err(
+          Conflict {
+            origin = origin,
+            left = left,
+            right = right,
+            reason = UnknownMeta(i)
+          },
+        )
+    None => equations(s, origin, [(left, right)])
+
+fn invalid_meta(ids, limit) =
+  match ids of
+    [] => None
+    i :: rest =>
+      if i < 0 || i >= limit then
+        Some(i)
+      else
+        invalid_meta(rest, limit)
+
+fn quantify(s : Solver(t), level, ids, i) =
+  match ufp_find(s.forest, i) of
+    None => ids
+    Some((_, c)) =>
+      if c.level > level && not(c.rigid) then
+        Cons(i, ids)
+      else
+        ids
+
+-- | Quantify flexible variables introduced deeper than the enclosing level.
+pub fn generalize(s : Solver(t), level : Int, x : t) : Scheme(t) =
+  let body = zonk(s, x)
+  let ids =
+    foldl(\(acc, i) -> quantify(s, level, acc, i), [], variables(s.terms, body))
+  Scheme(set_to_list(set_from_list(ids)), body)
+
+fn replace_vars(terms : Terms(t), replacements : Map(Int, t), x : t) : t =
+  match (terms.meta)(x) of
+    Some(i) => map_lookup_default(i, x, replacements)
+    None =>
+      (terms.build)(
+          x,
+          map(\(y) -> replace_vars(terms, replacements, y), (terms.parts)(x)),
+        )
+
+fn fresh_pair(level, acc, i : Int) =
+  let (next, x) = fresh_meta(fst(acc), level)
+  (next, map_insert(i, x, snd(acc)))
+
+-- | Allocate once per quantified variable, preserving repeated occurrences.
+pub fn instantiate(
+  s : Solver(t),
+  level : Int,
+  scheme : Scheme(t)
+) : (Solver(t), t) =
+  match scheme of
+    Scheme(ids, body) =>
+      let (next, subst) =
+        foldl(\(acc, i) -> fresh_pair(level, acc, i), (s, map_empty), ids)
+      (next, zonk(next, replace_vars(s.terms, subst, body)))

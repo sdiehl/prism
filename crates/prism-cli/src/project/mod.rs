@@ -1,9 +1,15 @@
-//! Project manifest (`prism.toml`) discovery and parsing.
+//! Project manifest (`prism.pr` or `prism.toml`) discovery and parsing.
 //!
-//! A project is a directory holding a `prism.toml` and a source tree under
-//! `src/`. Module dotted paths resolve from the source root, not from the entry
-//! file's own directory, so an entry nested anywhere under `src/` still sees the
-//! same module namespace.
+//! A project is a directory holding a manifest and a source tree under `src/`.
+//! Module dotted paths resolve from the source root, not from the entry file's
+//! own directory, so an entry nested anywhere under `src/` still sees the same
+//! module namespace.
+//!
+//! A directory holding both manifests is described by `prism.pr` alone:
+//! `prism.toml` is read only when `prism.pr` is absent, and a `prism.pr` that
+//! does not check is an error, never a reason to try the other file.
+
+pub mod schema;
 
 use std::collections::BTreeSet;
 use std::fmt;
@@ -14,8 +20,13 @@ use crate::core::HASH_SCHEME;
 use crate::error::Error;
 use crate::flags::DynFlags;
 
-/// The manifest filename a project is keyed by.
+pub use schema::{Flag, Format, Level, Lint, Schema, Setting, Source};
+
+/// The TOML manifest filename, read when a package has no `prism.pr`.
 pub(crate) const MANIFEST: &str = "prism.toml";
+
+/// The typed manifest filename a package is described by when it has one.
+pub(crate) const TYPED_MANIFEST: &str = "prism.pr";
 
 /// The lockfile filename beside that manifest, pinning every dependency.
 pub(crate) const LOCKFILE: &str = "prism.lock";
@@ -173,7 +184,7 @@ pub fn parse_hash_pin(s: &str) -> Option<&str> {
     (scheme == HASH_SCHEME && hex_ok).then_some(hex)
 }
 
-/// A parsed `prism.toml`:
+/// A parsed manifest, the same value from either format. As `prism.toml`:
 ///
 /// ```toml
 /// [package]
@@ -187,7 +198,7 @@ pub fn parse_hash_pin(s: &str) -> Option<&str> {
 /// [bin]
 /// entry = "src/main.pr"
 /// ```
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Manifest {
     pub name: String,
     /// Required package release label. It is metadata, not dependency identity:
@@ -226,6 +237,10 @@ pub struct Manifest {
     /// comes from (a local path, a git release named by an opaque tag, or a bare
     /// content-hash pin).
     pub dependencies: Vec<Dependency>,
+    /// The package's lint levels by rule code (`[lints.prism]`), in rule order.
+    pub lints: Vec<Lint>,
+    /// The package's compiler flags (`[flags]`), in flag order.
+    pub flags: Vec<Flag>,
 }
 
 /// One `[dependencies]` entry: a name and the source its code resolves from.
@@ -261,195 +276,136 @@ impl Manifest {
     /// Fails on malformed TOML, missing or ill-typed required package metadata,
     /// an ill-typed optional metadata field, or a missing `[bin] entry`.
     pub fn parse(text: &str) -> Result<Self, Error> {
-        let table: toml::Table =
-            toml::from_str(text).map_err(|e| Error::ResolveProject(format!("prism.toml: {e}")))?;
-        let pkg = table
-            .get("package")
-            .and_then(toml::Value::as_table)
-            .ok_or_else(|| Error::ResolveProject("prism.toml: missing [package] table".into()))?;
-        let name = required_package_string(pkg, "name")?;
-        let version = required_package_string(pkg, "version")?;
-        let authors = required_package_strings(pkg, "authors")?;
-        let maintainers = required_package_strings(pkg, "maintainers")?;
-        let license_text = required_package_string(pkg, "license")?;
-        let license = License::from_str(&license_text).map_err(|msg| {
-            Error::ResolveProject(format!("prism.toml: [package] license: {msg}"))
-        })?;
-        let description = optional_package_string(pkg, "description")?;
-        let homepage = optional_package_string(pkg, "homepage")?;
-        let issues = optional_package_string(pkg, "issues")?;
-        let online_doc = optional_package_string(pkg, "online-doc")?;
-        let repo = optional_package_string(pkg, "repo")?;
-        let changes_files = optional_package_paths(pkg, "changes-files")?;
-        let license_files = optional_package_paths(pkg, "license-files")?;
-        let readme_files = optional_package_paths(pkg, "readme-files")?;
-        let entry = table
-            .get("bin")
-            .and_then(toml::Value::as_table)
-            .and_then(|b| b.get("entry"))
-            .and_then(toml::Value::as_str)
-            .ok_or_else(|| {
-                Error::ResolveProject("prism.toml: [bin] entry must be a string".into())
-            })?;
-        let src_dir = pkg
-            .get("src")
-            .and_then(toml::Value::as_str)
-            .unwrap_or("src");
-        let prelude = pkg
-            .get("prelude")
-            .and_then(toml::Value::as_str)
-            .map(PathBuf::from);
-        let dependencies = Self::parse_deps(&table)?;
+        Self::read(Format::Toml, text)
+    }
+
+    /// Read manifest text written in `format`.
+    ///
+    /// # Errors
+    /// Fails when the text is not a valid manifest of that format. The message
+    /// names the manifest file.
+    pub fn read(format: Format, text: &str) -> Result<Self, Error> {
+        let schema = match format {
+            Format::Toml => Schema::from_toml(text),
+            Format::Typed => Schema::from_typed(text),
+        };
+        schema
+            .and_then(Self::from_schema)
+            .map_err(|why| Error::ResolveProject(format!("{}: {why}", format.file())))
+    }
+
+    /// Read the manifest file at `path`, in the format its name selects.
+    ///
+    /// # Errors
+    /// Fails when the file cannot be read or is not a valid manifest.
+    pub fn load(path: &Path) -> Result<Self, Error> {
+        let text = std::fs::read_to_string(path)?;
+        Self::read(Format::of(path), &text)
+    }
+
+    /// The manifest a schema value describes. Dependencies, lints and flags are
+    /// put in name order, so the order a `prism.pr` lists them in carries no
+    /// meaning a `prism.toml` could not express.
+    ///
+    /// # Errors
+    /// Fails on an unsupported license or a pin that is not `<scheme>:<hex>`.
+    pub fn from_schema(schema: Schema) -> Result<Self, String> {
+        let license = License::from_str(&schema.license)?;
+        let paths = |files: Vec<String>| files.into_iter().map(PathBuf::from).collect();
+        let mut dependencies = (schema.dependencies.into_iter())
+            .map(|dep| {
+                let source = match dep.source {
+                    Source::Local { path } => DepSource::Path(PathBuf::from(path)),
+                    Source::Git { url, tag } => DepSource::Git { url, version: tag },
+                    Source::Pinned { pin } => parse_hash_pin(&pin)
+                        .map(|hex| DepSource::Hash(hex.to_string()))
+                        .ok_or_else(|| {
+                            format!(
+                                "dependency `{}` pin must be written `{HASH_SCHEME}:<hex>`",
+                                dep.name
+                            )
+                        })?,
+                };
+                Ok(Dependency {
+                    name: dep.name,
+                    source,
+                })
+            })
+            .collect::<Result<Vec<_>, String>>()?;
+        dependencies.sort_by(|a, b| a.name.cmp(&b.name));
+        let (mut lints, mut flags) = (schema.lints, schema.flags);
+        lints.sort_by(|a, b| a.rule.cmp(&b.rule));
+        flags.sort_by(|a, b| a.flag.cmp(&b.flag));
         Ok(Self {
-            name,
-            version,
-            authors,
-            maintainers,
+            name: schema.name,
+            version: schema.version,
+            authors: schema.authors,
+            maintainers: schema.maintainers,
             license,
-            description,
-            homepage,
-            issues,
-            online_doc,
-            repo,
-            changes_files,
-            license_files,
-            readme_files,
-            entry: PathBuf::from(entry),
-            src_dir: PathBuf::from(src_dir),
-            prelude,
+            description: schema.description,
+            homepage: schema.homepage,
+            issues: schema.issues,
+            online_doc: schema.online_doc,
+            repo: schema.repo,
+            changes_files: paths(schema.changes_files),
+            license_files: paths(schema.license_files),
+            readme_files: paths(schema.readme_files),
+            entry: PathBuf::from(schema.entry),
+            src_dir: PathBuf::from(schema.source_dir),
+            prelude: schema.prelude.map(PathBuf::from),
             dependencies,
+            lints,
+            flags,
         })
     }
 
-    // `[dependencies]` is a table of `name = <source>`. Three source forms:
-    // `{ path = ".." }` (or a bare path string), `{ git = "..", version = ".." }`,
-    // and a bare hash-pin string `<scheme>:<hex>`. Anything else is rejected so a
-    // typo cannot silently drop a dependency.
-    fn parse_deps(table: &toml::Table) -> Result<Vec<Dependency>, Error> {
-        let Some(deps) = table.get("dependencies") else {
-            return Ok(Vec::new());
-        };
-        let deps = deps.as_table().ok_or_else(|| {
-            Error::ResolveProject("prism.toml: [dependencies] must be a table".into())
-        })?;
-        deps.iter()
-            .map(|(name, val)| {
-                Ok(Dependency {
-                    name: name.clone(),
-                    source: parse_dep_source(name, val)?,
-                })
-            })
+    /// The `[flags]` table this manifest's flags spell, as the flag reader takes it.
+    #[must_use]
+    pub fn flag_table(&self) -> toml::Table {
+        (self.flags.iter())
+            .map(|flag| (flag.flag.clone(), flag.setting.to_toml()))
             .collect()
     }
 }
 
-// One required scalar in `[package]`. Empty metadata is as absent as a missing
-// key: it cannot identify a release, license, or person to a package consumer.
-fn required_package_string(pkg: &toml::Table, key: &str) -> Result<String, Error> {
-    match pkg.get(key).and_then(toml::Value::as_str) {
-        Some(value) if !value.trim().is_empty() => Ok(value.to_string()),
-        _ => Err(Error::ResolveProject(format!(
-            "prism.toml: [package] {key} must be a non-empty string"
-        ))),
+/// The manifest that describes the package in `dir`: its `prism.pr` when it has
+/// one, otherwise `prism.toml`, whether or not that file exists.
+#[must_use]
+pub fn manifest_in(dir: &Path) -> PathBuf {
+    if has_typed_manifest(dir) {
+        dir.join(TYPED_MANIFEST)
+    } else {
+        dir.join(MANIFEST)
     }
 }
 
-// One optional scalar in `[package]`; present values still have to be useful.
-fn optional_package_string(pkg: &toml::Table, key: &str) -> Result<Option<String>, Error> {
-    pkg.get(key)
-        .map(|value| match value.as_str() {
-            Some(value) if !value.trim().is_empty() => Ok(value.to_string()),
-            _ => Err(Error::ResolveProject(format!(
-                "prism.toml: [package] {key} must be a non-empty string"
-            ))),
+// A file named exactly `prism.pr`. The directory listing settles the spelling,
+// since a case-insensitive filesystem would let a root module `Prism.pr` pass
+// for the manifest.
+fn has_typed_manifest(dir: &Path) -> bool {
+    let listed = if dir.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        dir
+    };
+    dir.join(TYPED_MANIFEST).is_file()
+        && std::fs::read_dir(listed).is_ok_and(|entries| {
+            entries
+                .flatten()
+                .any(|entry| entry.file_name() == TYPED_MANIFEST)
         })
-        .transpose()
 }
 
-// Required people fields are non-empty arrays of non-empty strings. An array
-// keeps multiple authors and maintainers structured instead of inventing a
-// delimiter inside one scalar.
-fn required_package_strings(pkg: &toml::Table, key: &str) -> Result<Vec<String>, Error> {
-    let Some(values) = pkg.get(key).and_then(toml::Value::as_array) else {
-        return Err(Error::ResolveProject(format!(
-            "prism.toml: [package] {key} must be a non-empty array of strings"
-        )));
-    };
-    let parsed: Option<Vec<String>> = values
-        .iter()
-        .map(|value| {
-            value
-                .as_str()
-                .filter(|s| !s.trim().is_empty())
-                .map(str::to_string)
-        })
-        .collect();
-    match parsed {
-        Some(parsed) if !parsed.is_empty() => Ok(parsed),
-        _ => Err(Error::ResolveProject(format!(
-            "prism.toml: [package] {key} must be a non-empty array of strings"
-        ))),
-    }
+/// The manifest file of the package in `dir`, if it has one.
+#[must_use]
+pub fn existing_manifest(dir: &Path) -> Option<PathBuf> {
+    Some(manifest_in(dir)).filter(|path| path.is_file())
 }
 
-// Optional file lists use the same array discipline and remain relative paths;
-// the package tool that consumes one decides when the file must exist.
-fn optional_package_paths(pkg: &toml::Table, key: &str) -> Result<Vec<PathBuf>, Error> {
-    let Some(value) = pkg.get(key) else {
-        return Ok(Vec::new());
-    };
-    let Some(values) = value.as_array() else {
-        return Err(Error::ResolveProject(format!(
-            "prism.toml: [package] {key} must be an array of non-empty strings"
-        )));
-    };
-    values
-        .iter()
-        .map(|value| match value.as_str() {
-            Some(path) if !path.trim().is_empty() => Ok(PathBuf::from(path)),
-            _ => Err(Error::ResolveProject(format!(
-                "prism.toml: [package] {key} must be an array of non-empty strings"
-            ))),
-        })
-        .collect()
-}
-
-// The source of one `[dependencies]` entry. A bare string is a hash pin when it
-// carries the canonical scheme prefix, otherwise the path shorthand; a table
-// selects on its key (`git` before `path`, since a git dep also names a version).
-fn parse_dep_source(name: &str, val: &toml::Value) -> Result<DepSource, Error> {
-    match val {
-        toml::Value::String(s) => Ok(parse_hash_pin(s).map_or_else(
-            || DepSource::Path(PathBuf::from(s)),
-            |hex| DepSource::Hash(hex.to_string()),
-        )),
-        toml::Value::Table(t) => {
-            if let Some(url) = t.get("git").and_then(toml::Value::as_str) {
-                let version = t
-                    .get("version")
-                    .and_then(toml::Value::as_str)
-                    .ok_or_else(|| {
-                        Error::ResolveProject(format!(
-                            "prism.toml: git dependency `{name}` needs a `version` tag"
-                        ))
-                    })?;
-                Ok(DepSource::Git {
-                    url: url.to_string(),
-                    version: version.to_string(),
-                })
-            } else if let Some(path) = t.get("path").and_then(toml::Value::as_str) {
-                Ok(DepSource::Path(PathBuf::from(path)))
-            } else {
-                Err(Error::ResolveProject(format!(
-                    "prism.toml: dependency `{name}` must set `path`, `git` (with `version`), \
-                     or be a `{HASH_SCHEME}:<hex>` pin string"
-                )))
-            }
-        }
-        _ => Err(Error::ResolveProject(format!(
-            "prism.toml: dependency `{name}` must be a path/pin string or an inline table"
-        ))),
-    }
+/// Whether `name` is one of the two manifest filenames.
+#[must_use]
+pub fn is_manifest_name(name: &std::ffi::OsStr) -> bool {
+    name == MANIFEST || name == TYPED_MANIFEST
 }
 
 /// A located project: the manifest resolved against its root directory.
@@ -496,36 +452,56 @@ pub struct Project {
     /// expanded into `dep_src_dirs`; hash and git dependencies are resolved from
     /// the package store by the CLI build path.
     pub dependencies: Vec<Dependency>,
+    /// The package names of this project's own path dependencies.
+    pub local_needs: Vec<String>,
+    /// Every package reached through path dependencies, this one excluded.
+    pub locals: Vec<LocalPackage>,
 }
 
-/// Walk up from `start` looking for the nearest enclosing `prism.toml`.
+/// A package reached through a path dependency: what the offline resolver and
+/// the bundler need to know about it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LocalPackage {
+    /// The name the package gives itself.
+    pub name: String,
+    /// Its version.
+    pub version: String,
+    /// Its license.
+    pub license: License,
+    /// Its directory, canonical where the filesystem allows.
+    pub root: PathBuf,
+    /// The base of its modules.
+    pub src_dir: PathBuf,
+    /// The package names of its own path dependencies.
+    pub local_needs: Vec<String>,
+    /// Its manifest dependencies in source order.
+    pub dependencies: Vec<Dependency>,
+}
+
+/// Walk up from `start` looking for the nearest enclosing manifest.
 #[must_use]
 pub fn find_manifest(start: &Path) -> Option<PathBuf> {
-    let mut dir: &Path = if start.is_file() {
+    let dir: &Path = if start.is_file() {
         start.parent()?
     } else {
         start
     };
-    loop {
-        let candidate = dir.join(MANIFEST);
-        if candidate.is_file() {
-            return Some(candidate);
-        }
-        dir = dir.parent()?;
-    }
+    dir.ancestors().find_map(existing_manifest)
 }
 
 /// Overlay the enclosing project's `[flags]` table onto `base`.
 ///
-/// Walks up from `start` for a `prism.toml` and applies only its `[flags]` table
-/// (the toml precedence layer, below the environment and CLI). Reading the flags
-/// is deliberately decoupled from full manifest validity: a bare `prism check
-/// file.pr` in a directory whose `prism.toml` carries only `[flags]` (no
+/// Walks up from `start` for a manifest and applies only its flags (the manifest
+/// precedence layer, below the environment and CLI). For a `prism.toml`, reading
+/// the flags is deliberately decoupled from full manifest validity: a bare `prism
+/// check file.pr` in a directory whose `prism.toml` carries only `[flags]` (no
 /// `[package]`/`[bin]`) still honors those flags. A manifest that cannot be found
 /// or read, or whose TOML does not parse, or whose `[flags]` is not a table, leaves
 /// `base` untouched (any real structural error is reported by the command's own
 /// project load); only a bad value *inside* `[flags]` is surfaced here, so a flag
-/// typo is never silently dropped.
+/// typo is never silently dropped. A `prism.pr` has no partial reading: its flags
+/// are those of the project it evaluates to, and one that does not evaluate
+/// leaves `base` untouched for the same reason.
 #[must_use]
 pub fn flag_overrides(start: &Path, base: DynFlags) -> DynFlags {
     let Some(manifest_path) = find_manifest(start) else {
@@ -534,10 +510,16 @@ pub fn flag_overrides(start: &Path, base: DynFlags) -> DynFlags {
     let Ok(text) = std::fs::read_to_string(&manifest_path) else {
         return base;
     };
-    let Ok(table) = text.parse::<toml::Table>() else {
-        return base;
+    let table = match Format::of(&manifest_path) {
+        Format::Typed => Manifest::read(Format::Typed, &text)
+            .ok()
+            .map(|manifest| manifest.flag_table()),
+        Format::Toml => text.parse::<toml::Table>().ok().and_then(|table| {
+            let flags = table.get("flags").and_then(toml::Value::as_table);
+            flags.cloned()
+        }),
     };
-    let Some(flags_table) = table.get("flags").and_then(toml::Value::as_table) else {
+    let Some(flags_table) = table.as_ref().filter(|table| !table.is_empty()) else {
         return base;
     };
     let mut flags = base;
@@ -548,7 +530,7 @@ pub fn flag_overrides(start: &Path, base: DynFlags) -> DynFlags {
 }
 
 /// Load the project rooted at `arg`, which may be a project directory or a
-/// `prism.toml` path.
+/// manifest path.
 ///
 /// # Errors
 /// Fails when the manifest cannot be read or is malformed.
@@ -560,7 +542,7 @@ pub fn load_project(arg: &Path) -> Result<Project, Error> {
 /// resolves them.
 ///
 /// A file inside a project (the nearest ancestor directory holding a
-/// `prism.toml`) sees the project's source tree, its path, hash, and git
+/// manifest) sees the project's source tree, its path, hash, and git
 /// dependencies, the Std root `prism.lock` pins, and the project's replacement
 /// prelude if `[package] prelude` names one. A file outside any project sees
 /// its own directory and the built-in prelude.
@@ -592,7 +574,7 @@ impl SearchPath {
 /// dependency cannot be read or does not validate.
 pub fn search_path(file: &Path, flags: &DynFlags) -> Result<SearchPath, Error> {
     let dir = file.parent().unwrap_or_else(|| Path::new("."));
-    let Some(root) = dir.ancestors().find(|d| d.join(MANIFEST).is_file()) else {
+    let Some(root) = dir.ancestors().find(|d| existing_manifest(d).is_some()) else {
         return Ok(SearchPath {
             project: None,
             roots: crate::resolve::default_roots(dir),
@@ -612,6 +594,47 @@ pub fn search_path(file: &Path, flags: &DynFlags) -> Result<SearchPath, Error> {
     })
 }
 
+/// The directory imports of `file` resolve against.
+#[must_use]
+pub fn base_of(file: &Path) -> PathBuf {
+    file.parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .map_or_else(|| PathBuf::from("."), Path::to_path_buf)
+}
+
+/// The search path of a file named on the command line.
+///
+/// The file's own directory comes first, so a module beside it wins as it
+/// always has. A file inside a project then sees what [`search_path`] gives the
+/// project's own modules: its source tree, its dependencies, its Std root, and
+/// its replacement prelude. That makes any file of a package buildable as an
+/// entry, not only the one the manifest names.
+///
+/// The file is in a project only when the nearest manifest above it loads as
+/// one. A manifest that carries nothing but flags, or one that does not load,
+/// leaves the file a standalone program; `prism build` is the command that
+/// reports what is wrong with a manifest.
+#[must_use]
+pub fn file_search_path(file: &Path, flags: &DynFlags) -> SearchPath {
+    let base = base_of(file);
+    let enclosing = std::path::absolute(file)
+        .ok()
+        .and_then(|path| search_path(&path, flags).ok())
+        .filter(|search| search.project.is_some());
+    let Some(search) = enclosing else {
+        return SearchPath {
+            project: None,
+            roots: crate::resolve::default_roots(&base),
+            prelude: None,
+        };
+    };
+    let own = base.canonicalize().ok();
+    let beside = |root: &crate::resolve::Root| matches!(root, crate::resolve::Root::Dir(dir) if own.is_some() && dir.canonicalize().ok() == own);
+    let mut roots = vec![crate::resolve::Root::Dir(base)];
+    roots.extend(search.roots.into_iter().filter(|root| !beside(root)));
+    SearchPath { roots, ..search }
+}
+
 /// The module roots of `project`: its source tree, path dependencies,
 /// store-served dependencies, and the pinned Std root.
 ///
@@ -623,8 +646,8 @@ pub fn project_search_roots(
 ) -> Result<Vec<crate::resolve::Root>, Error> {
     let lock = read_lock(&project.root)?;
     let store_root = crate::store::disk::resolve_store_path(flags.store_path.as_deref());
-    let package_roots =
-        crate::pkg::package_source_roots(&lock, &project.dependencies, &store_root, flags)?;
+    let sites = crate::pkg::vendor::sites(project);
+    let package_roots = crate::pkg::vendor::resolve_roots(&lock, &sites, &store_root, flags)?;
     let std_root = crate::pkg::stdlib_source_root(&lock, &store_root)?;
     Ok(crate::resolve::project_roots_with_packages_and_std(
         &project.src_dir,
@@ -660,8 +683,10 @@ pub struct DependencyLicense {
 /// Read every transitive path dependency's package license.
 ///
 /// The root package is deliberately omitted: this is the dependency audit used
-/// by `prism check --licenses`. Stored git and hash bundles do not yet carry a
-/// package manifest, so the command fails closed rather than hiding one.
+/// by `prism check --licenses`. A hash dependency is audited from the bundle in
+/// the `vendor` directory when that bundle describes its package. Any other
+/// stored dependency carries no license, so the command fails closed rather
+/// than hiding one.
 ///
 /// # Errors
 /// Fails on an invalid manifest, a dependency cycle, or a stored dependency
@@ -674,6 +699,7 @@ pub fn dependency_licenses(arg: &Path) -> Result<Vec<DependencyLicense>, Error> 
     let mut licenses = Vec::new();
     visit_dependency_licenses(&manifest, &root, &mut seen, &mut visiting, &mut licenses)?;
     licenses.sort();
+    licenses.dedup();
     Ok(licenses)
 }
 
@@ -685,11 +711,25 @@ fn visit_dependency_licenses(
     licenses: &mut Vec<DependencyLicense>,
 ) -> Result<(), Error> {
     for dependency in &manifest.dependencies {
-        let DepSource::Path(relative) = &dependency.source else {
-            return Err(Error::ResolveProject(format!(
-                "dependency `{}` has no local manifest for license auditing",
-                dependency.name
-            )));
+        let relative = match &dependency.source {
+            DepSource::Path(relative) => relative,
+            DepSource::Hash(pin) => {
+                let vendor = root.join(crate::pkg::vendor::VENDOR_DIR);
+                let Some(found) =
+                    crate::pkg::vendor::vendored_licenses(&vendor, &dependency.name, pin)?
+                else {
+                    return Err(unaudited(dependency));
+                };
+                licenses.extend(found.into_iter().map(|(name, version, license)| {
+                    DependencyLicense {
+                        name,
+                        version,
+                        license,
+                    }
+                }));
+                continue;
+            }
+            DepSource::Git { .. } => return Err(unaudited(dependency)),
         };
         let manifest_path = project_manifest(&root.join(relative));
         let (dependency_manifest, dependency_root, key) = read_manifest(&manifest_path)
@@ -721,17 +761,32 @@ fn visit_dependency_licenses(
     Ok(())
 }
 
-fn project_manifest(arg: &Path) -> PathBuf {
+fn unaudited(dependency: &Dependency) -> Error {
+    Error::ResolveProject(format!(
+        "dependency `{}` has no local manifest for license auditing",
+        dependency.name
+    ))
+}
+
+/// The manifest `arg` selects.
+///
+/// That is the manifest of the package directory it names, or of the directory
+/// holding the manifest file it names. Naming a `prism.toml` beside a
+/// `prism.pr` still selects the `prism.pr`. Any other file is read as the
+/// manifest it claims to be.
+#[must_use]
+pub fn project_manifest(arg: &Path) -> PathBuf {
     if arg.is_dir() {
-        arg.join(MANIFEST)
-    } else {
-        arg.to_path_buf()
+        return manifest_in(arg);
+    }
+    match (arg.file_name(), arg.parent()) {
+        (Some(name), Some(dir)) if is_manifest_name(name) => manifest_in(dir),
+        _ => arg.to_path_buf(),
     }
 }
 
 fn read_manifest(path: &Path) -> Result<(Manifest, PathBuf, PathBuf), Error> {
-    let text = std::fs::read_to_string(path)?;
-    let manifest = Manifest::parse(&text)?;
+    let manifest = Manifest::load(path)?;
     let root = path
         .parent()
         .map_or_else(|| PathBuf::from("."), Path::to_path_buf);
@@ -743,11 +798,7 @@ fn read_manifest(path: &Path) -> Result<(Manifest, PathBuf, PathBuf), Error> {
 // path), so a dependency edge back into one already on the stack is reported as
 // a cycle instead of recursing until the native stack overflows.
 fn load_project_rec(arg: &Path, visiting: &mut Vec<PathBuf>) -> Result<Project, Error> {
-    let manifest_path = if arg.is_dir() {
-        arg.join(MANIFEST)
-    } else {
-        arg.to_path_buf()
-    };
+    let manifest_path = project_manifest(arg);
     // Canonicalize so `../geo` and `geo` name the same node; fall back to the raw
     // path if the file cannot be canonicalized (the read below reports it).
     let key = manifest_path
@@ -759,8 +810,7 @@ fn load_project_rec(arg: &Path, visiting: &mut Vec<PathBuf>) -> Result<Project, 
             manifest_path.display()
         )));
     }
-    let text = std::fs::read_to_string(&manifest_path)?;
-    let manifest = Manifest::parse(&text)?;
+    let manifest = Manifest::load(&manifest_path)?;
     let root = manifest_path
         .parent()
         .map_or_else(|| PathBuf::from("."), Path::to_path_buf);
@@ -770,6 +820,8 @@ fn load_project_rec(arg: &Path, visiting: &mut Vec<PathBuf>) -> Result<Project, 
     // dependency's own manifest.
     visiting.push(key);
     let mut dep_src_dirs = Vec::new();
+    let mut local_needs = Vec::new();
+    let mut locals: Vec<LocalPackage> = Vec::new();
     for dep in &manifest.dependencies {
         // Only path dependencies extend the module search path; git and hash
         // dependencies resolve through the store from their locked root hash (the
@@ -779,10 +831,25 @@ fn load_project_rec(arg: &Path, visiting: &mut Vec<PathBuf>) -> Result<Project, 
         };
         let dep_proj = load_project_rec(&root.join(rel), visiting)
             .map_err(|e| Error::ResolveProject(format!("dependency `{}`: {e}", dep.name)))?;
-        dep_src_dirs.push(dep_proj.src_dir);
+        local_needs.push(dep_proj.name.clone());
+        dep_src_dirs.push(dep_proj.src_dir.clone());
         for d in dep_proj.dep_src_dirs {
             if !dep_src_dirs.contains(&d) {
                 dep_src_dirs.push(d);
+            }
+        }
+        let direct = LocalPackage {
+            name: dep_proj.name,
+            version: dep_proj.version,
+            license: dep_proj.license,
+            root: dep_proj.root.canonicalize().unwrap_or(dep_proj.root),
+            src_dir: dep_proj.src_dir,
+            local_needs: dep_proj.local_needs,
+            dependencies: dep_proj.dependencies,
+        };
+        for local in dep_proj.locals.into_iter().chain([direct]) {
+            if !locals.iter().any(|known| known.root == local.root) {
+                locals.push(local);
             }
         }
     }
@@ -818,6 +885,8 @@ fn load_project_rec(arg: &Path, visiting: &mut Vec<PathBuf>) -> Result<Project, 
             .collect(),
         dep_src_dirs,
         dependencies: manifest.dependencies,
+        local_needs,
+        locals,
         root,
     })
 }

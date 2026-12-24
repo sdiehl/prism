@@ -1,0 +1,127 @@
+import Test (expect_equal)
+import Toml (..)
+
+fn table(entries : List((String, Toml))) : Result(Toml, TomlError) =
+  Ok(TomlTable(entries))
+
+fn accepted() : List((String, Result(Toml, TomlError))) =
+  [
+      ("", table([])),
+      (
+          "a = 1\nb = 0x1F\nc = 1_000\nd = 0o17\ne = 0b101\nf = -7\n",
+          table([
+              ("a", TomlInt(1)),
+              ("b", TomlInt(31)),
+              ("c", TomlInt(1000)),
+              ("d", TomlInt(15)),
+              ("e", TomlInt(5)),
+              ("f", TomlInt(0 - 7)),
+            ]),
+        ),
+      (
+          "a = 1.5\nb = -2e3\nc = true\n",
+          table([
+              ("a", TomlFloat(1.5)),
+              ("b", TomlFloat(0.0 - 2000.0)),
+              ("c", TomlBool(true)),
+            ]),
+        ),
+      (
+          "a = \"x\\ty\\u00e9\"\nb = 'c:\\d'\nc = \"\"\"\nline\\\n   joined\"\"\"\nd = '''\nraw\n'''\n",
+          table([
+              ("a", TomlStr("x\tyé")),
+              ("b", TomlStr("c:\\d")),
+              ("c", TomlStr("linejoined")),
+              ("d", TomlStr("raw\n")),
+            ]),
+        ),
+      (
+          "a = 1979-05-27T07:32:00Z\nb = 07:32:00\nc = 1979-05-27\n",
+          table([
+              ("a", TomlTime("1979-05-27T07:32:00Z")),
+              ("b", TomlTime("07:32:00")),
+              ("c", TomlTime("1979-05-27")),
+            ]),
+        ),
+      (
+          "a = [1, [2, 3],\n  \"x\", # note\n]\nb = \{ c = 1, d.e = 2 \}\n",
+          table([
+              (
+                  "a",
+                  TomlList([
+                      TomlInt(1),
+                      TomlList([TomlInt(2), TomlInt(3)]),
+                      TomlStr("x"),
+                    ]),
+                ),
+              (
+                  "b",
+                  TomlTable([
+                      ("c", TomlInt(1)),
+                      ("d", TomlTable([("e", TomlInt(2))])),
+                    ]),
+                ),
+            ]),
+        ),
+      (
+          "[a.b]\nc = 1\n[a]\nd = 2\n[[a.e]]\nf = 1\n[[a.e]]\nf = 2\n",
+          table([
+              (
+                  "a",
+                  TomlTable([
+                      ("b", TomlTable([("c", TomlInt(1))])),
+                      ("d", TomlInt(2)),
+                      (
+                          "e",
+                          TomlList([
+                              TomlTable([("f", TomlInt(1))]),
+                              TomlTable([("f", TomlInt(2))]),
+                            ]),
+                        ),
+                    ]),
+                ),
+            ]),
+        ),
+      (
+          "\"a b\".'c' = 1\nx.y = 2\nx.z = 3\n",
+          table([
+              ("a b", TomlTable([("c", TomlInt(1))])),
+              ("x", TomlTable([("y", TomlInt(2)), ("z", TomlInt(3))])),
+            ]),
+        ),
+    ]
+
+fn refused() : List((String, String)) =
+  [
+      ("a = 1\na = 2\n", "2:1: duplicate key `a`"),
+      ("[a]\nb = 1\n[a]\n", "3:2: table `a` is defined twice"),
+      ("a = \{ b = 1 \}\na.c = 2\n", "2:1: key `a` is not a table"),
+      ("a.b = 1\na = 2\n", "2:1: duplicate key `a`"),
+      ("[[a]]\n[a]\n", "2:2: `a` is an array of tables"),
+      ("a = [1, 2\n", "2:1: expected `,` or `]` in an array"),
+      ("a = 01\n", "1:5: invalid number"),
+      ("a = -0x1F\n", "1:5: invalid number"),
+      ("a = 9223372036854775808\n", "1:5: integer out of range"),
+      ("a = \"x\ny\"\n", "1:7: unterminated string"),
+      ("a = \"\\q\"\n", "1:7: invalid escape"),
+      ("a = 1979-13-01\n", "1:5: invalid date or time"),
+      ("a = 1 b = 2\n", "1:7: expected the end of the line"),
+      ("= 1\n", "1:1: expected a key"),
+      ("a = tru\n", "1:5: expected a value"),
+    ]
+
+fn reading(c : (String, Result(Toml, TomlError))) : (String, Result(Toml, TomlError)) =
+  match c of
+    (text, _) => (text, toml_parse(text))
+
+fn refusal(c : (String, String)) : (String, String) =
+  match c of
+    (text, _) =>
+      match toml_parse(text) of
+        Ok(_) => (text, "accepted")
+        Err(e) => (text, toml_error_message(e))
+
+fn main() =
+  expect_equal(accepted(), map(reading, accepted()))
+  expect_equal(refused(), map(refusal, refused()))
+  print(true)

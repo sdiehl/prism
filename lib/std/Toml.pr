@@ -1,0 +1,1063 @@
+-- | A reader for TOML 1.0 documents. `toml_parse` returns the document as one
+-- table, with keys in source order and every error positioned by line and
+-- column. Tables are association lists, so a lookup is linear in the table's
+-- width. That suits configuration files, where a table holds tens of keys.
+--
+-- ```prism
+-- match toml_parse("[package]\nname = \"demo\"\nkeywords = [\"a\", \"b\"]\n") of
+--   Ok(doc) => println(show(toml_at(doc, ["package", "name"])))
+--   Err(e) => println(toml_error_message(e))
+-- ```
+-- ```output
+-- Some(Toml.TomlStr("demo"))
+-- ```
+
+-- The reader works on raw bytes and compares against ASCII codes, digit widths
+-- and radix bounds directly; naming each one would obscure the grammar it is
+-- transcribing.
+-- lint: allow-file(L0108)
+
+import Data.Bytes (
+  Bytes, bytes_concat, bytes_index, bytes_length, bytes_slice, bytes_to_string,
+  string_to_bytes
+)
+import Data.List (map, reverse)
+import Data.String (str_of_char)
+
+-- | One TOML value. A date or time keeps its source spelling, already checked
+-- against the RFC 3339 forms TOML admits. A table lists its keys in source
+-- order and never repeats one.
+pub type Toml
+  = TomlStr(String)
+  | TomlInt(Int)
+  | TomlFloat(Float)
+  | TomlBool(Bool)
+  | TomlTime(String)
+  | TomlList(List(Toml))
+  | TomlTable(List((String, Toml)))
+  deriving (Eq, Show)
+
+-- | A rejected document: the reason, then the 1-based line and column.
+pub type TomlError = TomlError(String, Int, Int) deriving (Eq, Show)
+
+-- | Render an error as `line:column: reason`.
+--
+-- ```prism
+-- match toml_parse("a = 1\na = 2\n") of
+--   Ok(_) => println("accepted")
+--   Err(e) => println(toml_error_message(e))
+-- ```
+-- ```output
+-- 2:1: duplicate key `a`
+-- ```
+pub fn toml_error_message(e : TomlError) : String =
+  match e of
+    TomlError(reason, line, column) => "{line}:{column}: {reason}"
+
+-- | The value bound to `key` in a table, or `None` for a missing key or a value
+-- that is not a table.
+pub fn toml_get(value : Toml, key : String) : Option(Toml) =
+  match value of
+    TomlTable(entries) => find_entry(entries, key)
+    _ => None
+
+-- | Follow `path` through nested tables.
+--
+-- ```prism
+-- match toml_parse("[lints.prism]\nL0203 = \"allow\"\n") of
+--   Ok(doc) => println(show(toml_at(doc, ["lints", "prism", "L0203"])))
+--   Err(e) => println(toml_error_message(e))
+-- ```
+-- ```output
+-- Some(Toml.TomlStr("allow"))
+-- ```
+pub fn toml_at(value : Toml, path : List(String)) : Option(Toml) =
+  match path of
+    [] => Some(value)
+    key :: rest =>
+      match toml_get(value, key) of
+        Some(inner) => toml_at(inner, rest)
+        None => None
+
+fn find_entry(entries : List((String, Toml)), key : String) : Option(Toml) =
+  match entries of
+    [] => None
+    (name, value) :: rest =>
+      if name == key then
+        Some(value)
+      else
+        find_entry(rest, key)
+
+-- The scanner walks raw UTF-8 bytes. Every byte the grammar dispatches on is
+-- ASCII, and a lead or continuation byte is at least 128, so a comparison
+-- against an ASCII code never fires inside multi-byte text.
+type Src = Src(Bytes, Int)
+
+-- A failure before positions are resolved: the reason and its byte offset.
+type Fault = Fault(String, Int)
+
+fn size(s : Src) : Int =
+  match s of
+    Src(_, n) => n
+
+-- The byte at `i`, or -1 past the end, so one comparison covers both.
+fn at(s : Src, i : Int) : Int =
+  match s of
+    Src(b, n) =>
+      if i < n then
+        bytes_index(b, i)
+      else
+        0 - 1
+
+fn cut(s : Src, from : Int, to : Int) : Bytes =
+  match s of
+    Src(b, _) => bytes_slice(b, from, to - from)
+
+-- A slice between ASCII delimiters of a valid string is itself valid UTF-8.
+fn text_of(b : Bytes) : String =
+  match bytes_to_string(b) of
+    Some(text) => text
+    None => ""
+
+fn fail(reason : String, i : Int) : Result(a, Fault) = Err(Fault(reason, i))
+
+fn tab() : Int = 9
+
+fn newline() : Int = 10
+
+fn carriage() : Int = 13
+
+fn space() : Int = 32
+
+fn quote() : Int = 34
+
+fn hash() : Int = 35
+
+fn tick() : Int = 39
+
+fn plus() : Int = 43
+
+fn comma() : Int = 44
+
+fn minus() : Int = 45
+
+fn dot() : Int = 46
+
+fn colon() : Int = 58
+
+fn equals() : Int = 61
+
+fn bracket() : Int = 91
+
+fn backslash() : Int = 92
+
+fn bracket_end() : Int = 93
+
+fn underscore() : Int = 95
+
+fn brace() : Int = 123
+
+fn brace_end() : Int = 125
+
+fn delete() : Int = 127
+
+fn is_digit(c : Int) : Bool = c >= 48 && c <= 57
+
+fn is_letter(c : Int) : Bool = c >= 65 && c <= 90 || c >= 97 && c <= 122
+
+fn is_bare(c : Int) : Bool =
+  is_digit(c) || is_letter(c) || c == underscore() || c == minus()
+
+-- A control byte the grammar forbids in comments and strings. Tab is allowed.
+fn is_control(c : Int) : Bool =
+  c >= 0 && c < space() && not(c == tab()) || c == delete()
+
+fn skip_blank(s : Src, i : Int) : Int =
+  let c = at(s, i)
+  if c == space() || c == tab() then
+    skip_blank(s, i + 1)
+  else
+    i
+
+-- The length of a line ending at `i`: 1, 2 for a carriage return pair, or 0.
+fn line_break(s : Src, i : Int) : Int =
+  let c = at(s, i)
+  if c == newline() then
+    1
+  elif c == carriage() && at(s, i + 1) == newline() then
+    2
+  else
+    0
+
+-- The offset just past a comment's text, stopping before its line ending.
+fn comment(s : Src, i : Int) : Result(Int, Fault) =
+  let c = at(s, i)
+  if c < 0 || line_break(s, i) > 0 then
+    Ok(i)
+  elif is_control(c) then
+    fail("control character in comment", i)
+  else
+    comment(s, i + 1)
+
+-- Finish a line: blanks, an optional comment, then a line ending or the end.
+fn line_end(s : Src, i : Int) : Result(Int, Fault) =
+  let j = skip_blank(s, i)
+  if at(s, j) == hash() then
+    match comment(s, j + 1) of
+      Ok(k) => Ok(k + line_break(s, k))
+      Err(e) => Err(e)
+  elif j >= size(s) then
+    Ok(j)
+  elif line_break(s, j) > 0 then
+    Ok(j + line_break(s, j))
+  else
+    fail("expected the end of the line", j)
+
+-- Blanks, line endings and comments, as allowed between array elements.
+fn skip_filler(s : Src, i : Int) : Result(Int, Fault) =
+  let j = skip_blank(s, i)
+  if at(s, j) == hash() then
+    match comment(s, j + 1) of
+      Ok(k) => skip_filler(s, k)
+      Err(e) => Err(e)
+  elif line_break(s, j) > 0 then
+    skip_filler(s, j + line_break(s, j))
+  else
+    Ok(j)
+
+fn hex_value(c : Int) : Int =
+  if is_digit(c) then
+    c - 48
+  elif c >= 97 && c <= 102 then
+    c - 87
+  elif c >= 65 && c <= 70 then
+    c - 55
+  else
+    0 - 1
+
+-- `count` hex digits at `i` as one number, or -1 when a digit is missing.
+fn hex_run(s : Src, i : Int, count : Int, acc : Int) : Int =
+  if count == 0 then
+    acc
+  else
+    let digit = hex_value(at(s, i))
+    if digit < 0 then
+      0 - 1
+    else
+      hex_run(s, i + 1, count - 1, acc * 16 + digit)
+
+fn is_scalar(code : Int) : Bool =
+  code >= 0 && code <= 1114111 && not(code >= 55296 && code <= 57343)
+
+fn push(acc : Bytes, text : String) : Bytes =
+  bytes_concat(acc, string_to_bytes(text))
+
+-- A string body in progress: the decoded prefix and where the raw run began.
+type Run = Run(Bytes, Int)
+
+fn flush(s : Src, run : Run, to : Int) : Bytes =
+  match run of
+    Run(acc, start) => bytes_concat(acc, cut(s, start, to))
+
+fn restart(acc : Bytes, at_offset : Int) : Run = Run(acc, at_offset)
+
+-- A `\uXXXX` or `\UXXXXXXXX` escape with `digits` hex digits starting at `i`.
+fn unicode_escape(
+  s : Src,
+  i : Int,
+  digits : Int,
+  acc : Bytes
+) : Result(Run, Fault) =
+  let code = hex_run(s, i, digits, 0)
+  if is_scalar(code) then
+    Ok(restart(push(acc, str_of_char(chr(code))), i + digits))
+  else
+    fail("invalid unicode escape", i)
+
+-- One escape, with `i` at the byte after the backslash. The grammar is a flat
+-- table over that byte, and splitting it would scatter one table across names.
+-- lint: allow(L0101)
+fn escape(s : Src, i : Int, acc : Bytes) : Result(Run, Fault) =
+  let c = at(s, i)
+  if c == 98 then
+    Ok(restart(push(acc, str_of_char(chr(8))), i + 1))
+  elif c == 116 then
+    Ok(restart(push(acc, "\t"), i + 1))
+  elif c == 110 then
+    Ok(restart(push(acc, "\n"), i + 1))
+  elif c == 102 then
+    Ok(restart(push(acc, str_of_char(chr(12))), i + 1))
+  elif c == 114 then
+    Ok(restart(push(acc, "\r"), i + 1))
+  elif c == quote() then
+    Ok(restart(push(acc, "\""), i + 1))
+  elif c == backslash() then
+    Ok(restart(push(acc, "\\"), i + 1))
+  elif c == 117 then
+    unicode_escape(s, i + 1, 4, acc)
+  elif c == 85 then
+    unicode_escape(s, i + 1, 8, acc)
+  else
+    fail("invalid escape", i)
+
+-- A single-line string body. `close` is the delimiter and `escapes` says
+-- whether a backslash starts an escape.
+fn one_line(
+  s : Src,
+  close : Int,
+  escapes : Bool,
+  run : Run,
+  i : Int
+) : Result((String, Int), Fault) =
+  let c = at(s, i)
+  if c == close then
+    Ok((text_of(flush(s, run, i)), i + 1))
+  elif c < 0 || line_break(s, i) > 0 then
+    fail("unterminated string", i)
+  elif is_control(c) || c == carriage() then
+    fail("control character in string", i)
+  elif escapes && c == backslash() then
+    match escape(s, i + 1, flush(s, run, i)) of
+      Ok(Run(acc, next)) => one_line(s, close, escapes, Run(acc, next), next)
+      Err(e) => Err(e)
+  else
+    one_line(s, close, escapes, run, i + 1)
+
+fn count_run(s : Src, c : Int, i : Int, seen : Int) : Int =
+  if at(s, i) == c then
+    count_run(s, c, i + 1, seen + 1)
+  else
+    seen
+
+fn skip_space_and_lines(s : Src, i : Int) : Int =
+  let j = skip_blank(s, i)
+  if line_break(s, j) > 0 then
+    skip_space_and_lines(s, j + line_break(s, j))
+  else
+    j
+
+-- A backslash that ends a line trims every blank and line ending after it.
+fn is_line_trim(s : Src, i : Int) : Bool = line_break(s, skip_blank(s, i)) > 0
+
+-- A multi-line string body. A run of three to five delimiters closes it, and
+-- the delimiters before the last three belong to the text. A carriage return
+-- pair reads as one newline, so a value does not depend on the checkout. The
+-- body is one decision per byte class, kept together as the scanner's loop.
+-- lint: allow(L0101)
+fn many_lines(
+  s : Src,
+  close : Int,
+  escapes : Bool,
+  run : Run,
+  i : Int
+) : Result((String, Int), Fault) =
+  let c = at(s, i)
+  if c < 0 then
+    fail("unterminated multi-line string", i)
+  elif c == close then
+    let quotes = count_run(s, close, i, 0)
+    if quotes < 3 then
+      many_lines(s, close, escapes, run, i + quotes)
+    elif quotes <= 5 then
+      Ok((text_of(flush(s, run, i + quotes - 3)), i + quotes))
+    else
+      fail("too many quotes at the end of a multi-line string", i)
+  elif line_break(s, i) == 2 then
+    let next = i + 2
+    many_lines(s, close, escapes, Run(push(flush(s, run, i), "\n"), next), next)
+  elif line_break(s, i) == 1 then
+    many_lines(s, close, escapes, run, i + 1)
+  elif is_control(c) || c == carriage() then
+    fail("control character in string", i)
+  elif escapes && c == backslash() then
+    if is_line_trim(s, i + 1) then
+      let next = skip_space_and_lines(s, i + 1)
+      many_lines(s, close, escapes, Run(flush(s, run, i), next), next)
+    else
+      match escape(s, i + 1, flush(s, run, i)) of
+        Ok(Run(acc, next)) =>
+          many_lines(s, close, escapes, Run(acc, next), next)
+        Err(e) => Err(e)
+  else
+    many_lines(s, close, escapes, run, i + 1)
+
+fn no_bytes(s : Src) : Bytes = cut(s, 0, 0)
+
+-- A string starting at its opening delimiter. `multi` admits the three-quote
+-- forms, which keys never use.
+fn string(s : Src, i : Int, multi : Bool) : Result((String, Int), Fault) =
+  let close = at(s, i)
+  let escapes = close == quote()
+  if (multi && count_run(s, close, i, 0) >= 3 && at(s, i + 2) == close) then
+    let body = i + 3 + line_break(s, i + 3)
+    many_lines(s, close, escapes, Run(no_bytes(s), body), body)
+  else
+    one_line(s, close, escapes, Run(no_bytes(s), i + 1), i + 1)
+
+fn bare_end(s : Src, i : Int) : Int =
+  if is_bare(at(s, i)) then
+    bare_end(s, i + 1)
+  else
+    i
+
+fn key_part(s : Src, i : Int) : Result((String, Int), Fault) =
+  let c = at(s, i)
+  if c == quote() || c == tick() then
+    string(s, i, false)
+  else
+    let j = bare_end(s, i)
+    if j == i then
+      fail("expected a key", i)
+    else
+      Ok((text_of(cut(s, i, j)), j))
+
+-- A dotted key, with blanks allowed around each dot. Parts come back in order:
+-- the scan is a loop over the input, flipped once where the key ends.
+-- lint: allow(L0105)
+fn key_path(
+  s : Src,
+  i : Int,
+  seen : List(String)
+) : Result((List(String), Int), Fault) =
+  match key_part(s, skip_blank(s, i)) of
+    Err(e) => Err(e)
+    Ok((part, j)) =>
+      let k = skip_blank(s, j)
+      if at(s, k) == dot() then
+        key_path(s, k + 1, part :: seen)
+      else
+        Ok((reverse(part :: seen), k))
+
+-- Numbers and times share one token shape: letters, digits and a few signs.
+fn is_token(c : Int) : Bool =
+  is_digit(c)
+    || is_letter(c)
+    || c == plus()
+    || c == minus()
+    || c == underscore()
+    || c == dot()
+    || c == colon()
+
+fn token_end(s : Src, i : Int) : Int =
+  if is_token(at(s, i)) then
+    token_end(s, i + 1)
+  else
+    i
+
+fn digits_at(s : Src, i : Int, count : Int) : Bool =
+  count == 0 || is_digit(at(s, i)) && digits_at(s, i + 1, count - 1)
+
+fn two(s : Src, i : Int) : Int = (at(s, i) - 48) * 10 + at(s, i + 1) - 48
+
+fn digits_end(s : Src, i : Int) : Int =
+  if is_digit(at(s, i)) then
+    digits_end(s, i + 1)
+  else
+    i
+
+-- A date `YYYY-MM-DD` at `i`, returning the offset past it or -1.
+fn date_end(s : Src, i : Int) : Int =
+  let shaped = digits_at(s, i, 4)
+    && at(s, i + 4) == minus()
+    && digits_at(s, i + 5, 2)
+    && at(s, i + 7) == minus()
+    && digits_at(s, i + 8, 2)
+  if (shaped
+      && two(s, i + 5) >= 1
+      && two(s, i + 5) <= 12
+      && two(s, i + 8) >= 1
+      && two(s, i + 8) <= 31) then
+    i + 10
+  else
+    0 - 1
+
+-- A time `HH:MM:SS` with an optional fraction, returning the offset or -1.
+fn time_end(s : Src, i : Int) : Int =
+  let shaped = digits_at(s, i, 2)
+    && at(s, i + 2) == colon()
+    && digits_at(s, i + 3, 2)
+    && at(s, i + 5) == colon()
+    && digits_at(s, i + 6, 2)
+  if (shaped && two(s, i) < 24 && two(s, i + 3) < 60 && two(s, i + 6) <= 60) then
+    if at(s, i + 8) == dot() && is_digit(at(s, i + 9)) then
+      digits_end(s, i + 9)
+    else
+      i + 8
+  else
+    0 - 1
+
+-- An offset `Z` or `+HH:MM` after a time, returning the offset past it. An
+-- absent offset returns `i` unchanged and a malformed one returns -1.
+fn zone_end(s : Src, i : Int) : Int =
+  let c = at(s, i)
+  if c == 90 || c == 122 then
+    i + 1
+  elif c == plus() || c == minus() then
+    if (digits_at(s, i + 1, 2)
+        && at(s, i + 3) == colon()
+        && digits_at(s, i + 4, 2)
+        && two(s, i + 1) < 24
+        && two(s, i + 4) < 60) then
+      i + 6
+    else
+      0 - 1
+  else
+    i
+
+-- The end of a date, time or date-time starting at `i`, or -1 when the text
+-- there is not one. A date and its time are joined by `T`, `t` or one space.
+fn moment_end(s : Src, i : Int) : Int =
+  let day = date_end(s, i)
+  if day < 0 then
+    time_end(s, i)
+  else
+    let joint = at(s, day)
+    let joined = joint == 84
+      || joint == 116
+      || joint == space()
+        && digits_at(s, day + 1, 2)
+        && at(s, day + 3) == colon()
+    if joined then
+      let clock = time_end(s, day + 1)
+      if clock < 0 then
+        0 - 1
+      else
+        zone_end(s, clock)
+    else
+      day
+
+fn looks_like_moment(s : Src, i : Int) : Bool =
+  digits_at(s, i, 4) && at(s, i + 4) == minus()
+    || digits_at(s, i, 2) && at(s, i + 2) == colon()
+
+-- Digits with single underscores between them, from `i` to `end`. `ok` says
+-- which bytes count as digits. Returns the digits with underscores removed.
+fn grouped(
+  s : Src,
+  i : Int,
+  end : Int,
+  ok : (Int) -> Bool,
+  acc : Bytes
+) : Option(Bytes) =
+  if i >= end then
+    Some(acc)
+  elif ok(at(s, i)) then
+    grouped(s, i + 1, end, ok, bytes_concat(acc, cut(s, i, i + 1)))
+  elif (at(s, i) == underscore()
+      && i + 1 < end
+      && ok(at(s, i + 1))
+      && bytes_length(acc) > 0) then
+    grouped(s, i + 1, end, ok, acc)
+  else
+    None
+
+fn int_max() : Int = 9223372036854775807
+
+-- Fold digits into the negated magnitude, which reaches one further than the
+-- positive range, and stop before a step would leave 64 bits. `spare` is 1
+-- when the result stays negative and may use that last value.
+fn fold_digits(
+  digits : Bytes,
+  i : Int,
+  base : Int,
+  spare : Int,
+  acc : Int
+) : Option(Int) =
+  if i >= bytes_length(digits) then
+    Some(acc)
+  else
+    let digit = hex_value(bytes_index(digits, i))
+    let floor = 0 - int_max() / base
+    let fits = acc > floor || acc == floor && digit <= int_max() % base + spare
+    if fits then
+      fold_digits(digits, i + 1, base, spare, acc * base - digit)
+    else
+      None
+
+fn is_hex(c : Int) : Bool = hex_value(c) >= 0
+
+fn is_octal(c : Int) : Bool = c >= 48 && c <= 55
+
+fn is_binary(c : Int) : Bool = c == 48 || c == 49
+
+-- A prefixed integer such as `0xff`, with `i` at the first digit.
+fn radix(
+  s : Src,
+  i : Int,
+  end : Int,
+  base : Int,
+  ok : (Int) -> Bool
+) : Result(Toml, Fault) =
+  match grouped(s, i, end, ok, no_bytes(s)) of
+    Some(digits) =>
+      if bytes_length(digits) == 0 then
+        fail("invalid number", i)
+      else
+        match fold_digits(digits, 0, base, 0, 0) of
+          Some(below) => Ok(TomlInt(0 - below))
+          None => fail("integer out of range", i)
+    None => fail("invalid number", i)
+
+-- The end of a decimal digit group starting at `i`, or -1 when no digit starts
+-- it or an underscore is misplaced.
+fn group_end(s : Src, i : Int, end : Int) : Int =
+  if not(is_digit(at(s, i))) then
+    0 - 1
+  else
+    group_more(s, i + 1, end)
+
+fn group_more(s : Src, i : Int, end : Int) : Int =
+  if i < end && is_digit(at(s, i)) then
+    group_more(s, i + 1, end)
+  elif (i + 1 < end && at(s, i) == underscore() && is_digit(at(s, i + 1))) then
+    group_more(s, i + 1, end)
+  else
+    i
+
+fn strip_underscores(s : Src, i : Int, end : Int, acc : Bytes) : Bytes =
+  if i >= end then
+    acc
+  elif at(s, i) == underscore() then
+    strip_underscores(s, i + 1, end, acc)
+  else
+    strip_underscores(s, i + 1, end, bytes_concat(acc, cut(s, i, i + 1)))
+
+-- The end of an optional exponent at `i`, or -1 when it is malformed.
+fn exponent_end(s : Src, i : Int, end : Int) : Int =
+  let c = at(s, i)
+  if i < end && (c == 101 || c == 69) then
+    let sign = at(s, i + 1)
+    if sign == plus() || sign == minus() then
+      group_end(s, i + 2, end)
+    else
+      group_end(s, i + 1, end)
+  else
+    i
+
+-- The end of an optional fraction at `i`, or -1 when it is malformed.
+fn fraction_end(s : Src, i : Int, end : Int) : Int =
+  if i < end && at(s, i) == dot() then
+    group_end(s, i + 1, end)
+  else
+    i
+
+-- Multiplying keeps the sign of zero, which subtracting from zero loses.
+fn negative_one() : Float = 0.0 - 1.0
+
+fn lexeme(s : Src, i : Int, end : Int) : String =
+  text_of(strip_underscores(s, i, end, no_bytes(s)))
+
+fn special_float(s : Src, i : Int, end : Int, negative : Bool) : Option(Toml) =
+  let word = text_of(cut(s, i, end))
+  if word == "inf" then
+    Some(TomlFloat(if negative then negative_one() / 0.0 else 1.0 / 0.0))
+  elif word == "nan" then
+    Some(TomlFloat(0.0 / 0.0))
+  else
+    None
+
+-- A decimal integer or float. `i` is the token start and `body` is the offset
+-- past an optional sign.
+fn decimal(s : Src, i : Int, body : Int, end : Int) : Result(Toml, Fault) =
+  let whole = group_end(s, body, end)
+  let leading_zero = at(s, body) == 48 && whole > body + 1
+  if whole < 0 || leading_zero then
+    fail("invalid number", i)
+  elif whole == end then
+    let negative = at(s, i) == minus()
+    let digits = strip_underscores(s, body, end, no_bytes(s))
+    match fold_digits(digits, 0, 10, if negative then 1 else 0, 0) of
+      Some(below) => Ok(TomlInt(if negative then below else 0 - below))
+      None => fail("integer out of range", i)
+  else
+    let fraction = fraction_end(s, whole, end)
+    let last =
+      if fraction < 0 then
+        fraction
+      else
+        exponent_end(s, fraction, end)
+    if last == end then
+      let size = parse_float(lexeme(s, body, end))
+      Ok(TomlFloat(if at(s, i) == minus() then size * negative_one() else size))
+    else
+      fail("invalid number", i)
+
+fn number(s : Src, i : Int, end : Int) : Result(Toml, Fault) =
+  let c = at(s, i)
+  let signed = c == plus() || c == minus()
+  let body =
+    if signed then
+      i + 1
+    else
+      i
+  match special_float(s, body, end, c == minus()) of
+    Some(value) => Ok(value)
+    None =>
+      let prefixed = not(signed) && c == 48 && end > i + 2
+      let mark = at(s, i + 1)
+      if prefixed && mark == 120 then
+        radix(s, i + 2, end, 16, is_hex)
+      elif prefixed && mark == 111 then
+        radix(s, i + 2, end, 8, is_octal)
+      elif prefixed && mark == 98 then
+        radix(s, i + 2, end, 2, is_binary)
+      else
+        decimal(s, i, body, end)
+
+-- A number, boolean, date or time: the values that begin with no delimiter.
+fn plain(s : Src, i : Int) : Result((Toml, Int), Fault) =
+  if looks_like_moment(s, i) then
+    let end = moment_end(s, i)
+    if end < 0 || is_token(at(s, end)) then
+      fail("invalid date or time", i)
+    else
+      Ok((TomlTime(text_of(cut(s, i, end))), end))
+  else
+    let end = token_end(s, i)
+    let word = text_of(cut(s, i, end))
+    if end == i then
+      fail("expected a value", i)
+    elif word == "true" then
+      Ok((TomlBool(true), end))
+    elif word == "false" then
+      Ok((TomlBool(false), end))
+    elif is_letter(at(s, i)) && not(word == "inf" || word == "nan") then
+      fail("expected a value", i)
+    else
+      match number(s, i, end) of
+        Ok(value) => Ok((value, end))
+        Err(e) => Err(e)
+
+-- How a table came to exist, which decides what may extend it. A header names
+-- it, a longer header implies it, or a dotted key builds it.
+type Origin = Header | Implied | Dotted deriving (Eq)
+
+-- A document under construction. `Open` tables still accept keys, `Many` is an
+-- array of tables with the newest first, and `Leaf` is a finished value.
+type Node
+  = Leaf(Toml)
+  | Open(Origin, List((String, Node)))
+  | Many(List(List((String, Node))))
+
+-- Rewrite the slot for `key`, appending it when absent so keys stay in order.
+fn alter(
+  entries : List((String, Node)),
+  key : String,
+  change : (Option(Node)) -> Result(Node, String)
+) : Result(List((String, Node)), String) =
+  match entries of
+    [] =>
+      match change(None) of
+        Ok(node) => Ok([(key, node)])
+        Err(e) => Err(e)
+    (name, node) :: rest =>
+      if name == key then
+        match change(Some(node)) of
+          Ok(next) => Ok((name, next) :: rest)
+          Err(e) => Err(e)
+      else
+        match alter(rest, key, change) of
+          Ok(more) => Ok((name, node) :: more)
+          Err(e) => Err(e)
+
+-- Whether a walk of `origin` kind may pass through a table of kind `found`.
+-- A header reaches every open table. A dotted key reaches only tables that
+-- dotted keys built.
+fn may_enter(origin : Origin, found : Origin) : Bool =
+  origin == Implied || found == Dotted
+
+-- Descend one key, creating the table when absent, then continue with `rest`.
+fn enter(
+  slot : Option(Node),
+  key : String,
+  rest : List(String),
+  origin : Origin,
+  change : (List((String, Node))) -> Result(List((String, Node)), String)
+) : Result(Node, String) =
+  match slot of
+    None =>
+      match within([], rest, origin, change) of
+        Ok(entries) => Ok(Open(origin, entries))
+        Err(e) => Err(e)
+    Some(Open(found, entries)) =>
+      if may_enter(origin, found) then
+        match within(entries, rest, origin, change) of
+          Ok(next) => Ok(Open(found, next))
+          Err(e) => Err(e)
+      else
+        Err("dotted key cannot extend table `{key}`")
+    Some(Many(tables)) =>
+      match (origin, tables) of
+        (Implied, newest :: older) =>
+          match within(newest, rest, origin, change) of
+            Ok(next) => Ok(Many(next :: older))
+            Err(e) => Err(e)
+        _ => Err("dotted key cannot extend table `{key}`")
+    Some(Leaf(_)) => Err("key `{key}` is not a table")
+
+-- Apply `change` to the table reached by `path`. `origin` is `Implied` for a
+-- header walk and `Dotted` for the prefix of a dotted key.
+fn within(
+  entries : List((String, Node)),
+  path : List(String),
+  origin : Origin,
+  change : (List((String, Node))) -> Result(List((String, Node)), String)
+) : Result(List((String, Node)), String) =
+  match path of
+    [] => change(entries)
+    key :: rest =>
+      alter(entries, key, \(slot) -> enter(slot, key, rest, origin, change))
+
+fn set_leaf(
+  value : Toml,
+  key : String,
+  slot : Option(Node)
+) : Result(Node, String) =
+  match slot of
+    None => Ok(Leaf(value))
+    Some(_) => Err("duplicate key `{key}`")
+
+fn define_table(key : String, slot : Option(Node)) : Result(Node, String) =
+  match slot of
+    None => Ok(Open(Header, []))
+    Some(Open(Implied, entries)) => Ok(Open(Header, entries))
+    Some(Open(_, _)) => Err("table `{key}` is defined twice")
+    Some(Many(_)) => Err("`{key}` is an array of tables")
+    Some(Leaf(_)) => Err("key `{key}` is already a value")
+
+fn append_table(key : String, slot : Option(Node)) : Result(Node, String) =
+  match slot of
+    None => Ok(Many([[]]))
+    Some(Many(tables)) => Ok(Many([] :: tables))
+    Some(_) => Err("`{key}` is not an array of tables")
+
+-- A key path as its table prefix and final key.
+fn split_last(path : List(String)) : (List(String), String) =
+  match path of
+    [] => ([], "")
+    [last] => ([], last)
+    part :: rest =>
+      match split_last(rest) of
+        (prefix, last) => (part :: prefix, last)
+
+-- Bind `keys = value` inside the table `entries`.
+fn bind(
+  entries : List((String, Node)),
+  keys : List(String),
+  value : Toml
+) : Result(List((String, Node)), String) =
+  match split_last(keys) of
+    (prefix, last) =>
+      within(entries, prefix, Dotted) fn(table)
+        alter(table, last, \(slot) -> set_leaf(value, last, slot))
+
+fn freeze(node : Node) : Toml =
+  match node of
+    Leaf(value) => value
+    Open(_, entries) => TomlTable(freeze_entries(entries))
+    Many(tables) =>
+      TomlList(map(\(t) -> TomlTable(freeze_entries(t)), reverse(tables)))
+
+fn freeze_entries(entries : List((String, Node))) : List((String, Toml)) =
+  match entries of
+    [] => []
+    (name, node) :: rest => (name, freeze(node)) :: freeze_entries(rest)
+
+fn max_depth() : Int = 128
+
+fn is_empty(entries : List((String, Node))) : Bool =
+  match entries of
+    [] => true
+    _ => false
+
+fn value(s : Src, i : Int, depth : Int) : Result((Toml, Int), Fault) =
+  let c = at(s, i)
+  if depth > max_depth() then
+    fail("values nest too deeply", i)
+  elif c == quote() || c == tick() then
+    match string(s, i, true) of
+      Ok((text, j)) => Ok((TomlStr(text), j))
+      Err(e) => Err(e)
+  elif c == bracket() then
+    array(s, i + 1, depth + 1, [])
+  elif c == brace() then
+    inline_table(s, skip_blank(s, i + 1), depth + 1, [])
+  else
+    plain(s, i)
+
+-- Array elements after the opening bracket, newest first in `seen`.
+fn array(
+  s : Src,
+  i : Int,
+  depth : Int,
+  seen : List(Toml)
+) : Result((Toml, Int), Fault) =
+  match skip_filler(s, i) of
+    Err(e) => Err(e)
+    Ok(j) =>
+      if at(s, j) == bracket_end() then
+        Ok((TomlList(reverse(seen)), j + 1))
+      else
+        match value(s, j, depth) of
+          Err(e) => Err(e)
+          Ok((item, k)) => array_next(s, k, depth, item :: seen)
+
+fn array_next(
+  s : Src,
+  i : Int,
+  depth : Int,
+  seen : List(Toml)
+) : Result((Toml, Int), Fault) =
+  match skip_filler(s, i) of
+    Err(e) => Err(e)
+    Ok(j) =>
+      if at(s, j) == comma() then
+        array(s, j + 1, depth, seen)
+      elif at(s, j) == bracket_end() then
+        Ok((TomlList(reverse(seen)), j + 1))
+      else
+        fail("expected `,` or `]` in an array", j)
+
+-- One `key = value` pair starting at `i`.
+fn pair(
+  s : Src,
+  i : Int,
+  depth : Int
+) : Result(((List(String), Toml), Int), Fault) =
+  match key_path(s, i, []) of
+    Err(e) => Err(e)
+    Ok((keys, j)) =>
+      if not(at(s, j) == equals()) then
+        fail("expected `=` after a key", j)
+      else
+        match value(s, skip_blank(s, j + 1), depth) of
+          Err(e) => Err(e)
+          Ok((bound, k)) => Ok(((keys, bound), k))
+
+-- An inline table after its opening brace, on one line with no trailing comma.
+fn inline_table(
+  s : Src,
+  i : Int,
+  depth : Int,
+  entries : List((String, Node))
+) : Result((Toml, Int), Fault) =
+  if at(s, i) == brace_end() && is_empty(entries) then
+    Ok((TomlTable([]), i + 1))
+  else
+    match pair(s, i, depth) of
+      Err(e) => Err(e)
+      Ok(((keys, bound), j)) =>
+        match bind(entries, keys, bound) of
+          Err(reason) => fail(reason, i)
+          Ok(next) =>
+            let k = skip_blank(s, j)
+            if at(s, k) == comma() then
+              inline_table(s, skip_blank(s, k + 1), depth, next)
+            elif at(s, k) == brace_end() then
+              Ok((TomlTable(freeze_entries(next)), k + 1))
+            else
+              fail("expected `,` or `\}` in an inline table", k)
+
+-- A table header after its opening bracket. `repeated` marks the `[[name]]`
+-- form. Returns the new root and the path later keys bind under.
+fn header(
+  s : Src,
+  i : Int,
+  repeated : Bool,
+  root : List((String, Node))
+) : Result(((List((String, Node)), List(String)), Int), Fault) =
+  match key_path(s, i, []) of
+    Err(e) => Err(e)
+    Ok((keys, j)) =>
+      let closed = at(s, j) == bracket_end()
+        && (not(repeated) || at(s, j + 1) == bracket_end())
+      if not(closed) then
+        fail("expected `]` to close a table header", j)
+      else
+        match split_last(keys) of
+          (prefix, last) =>
+            let define =
+              if repeated then
+                \(slot) -> append_table(last, slot)
+              else
+                \(slot) -> define_table(last, slot)
+            match (within(
+                  root,
+                  prefix,
+                  Implied,
+                  \(table) -> alter(table, last, define),
+                )) of
+              Err(reason) => fail(reason, i)
+              Ok(next) =>
+                let after =
+                  if repeated then
+                    j + 2
+                  else
+                    j + 1
+                match line_end(s, after) of
+                  Err(e) => Err(e)
+                  Ok(k) => Ok(((next, keys), k))
+
+-- The document loop: one header, pair, comment or blank line per step.
+fn document(
+  s : Src,
+  i : Int,
+  root : List((String, Node)),
+  current : List(String)
+) : Result(Toml, Fault) =
+  let j = skip_blank(s, i)
+  let c = at(s, j)
+  if c < 0 then
+    Ok(TomlTable(freeze_entries(root)))
+  elif c == hash() || line_break(s, j) > 0 then
+    match line_end(s, j) of
+      Ok(k) => document(s, k, root, current)
+      Err(e) => Err(e)
+  elif c == bracket() then
+    let repeated = at(s, j + 1) == bracket()
+    match header(s, if repeated then j + 2 else j + 1, repeated, root) of
+      Ok(((next, path), k)) => document(s, k, next, path)
+      Err(e) => Err(e)
+  else
+    match pair(s, j, 0) of
+      Err(e) => Err(e)
+      Ok(((keys, bound), k)) =>
+        match (within(root, current, Implied, \(table) -> bind(table, keys, bound))) of
+          Err(reason) => fail(reason, j)
+          Ok(next) =>
+            match line_end(s, k) of
+              Ok(after) => document(s, after, next, current)
+              Err(e) => Err(e)
+
+-- The 1-based line and column of byte `i`. The column counts code points, so a
+-- continuation byte moves the walk without moving the column.
+fn locate(s : Src, j : Int, i : Int, line : Int, column : Int) : (Int, Int) =
+  if j >= i || j >= size(s) then
+    (line, column)
+  else
+    let c = at(s, j)
+    if c == newline() then
+      locate(s, j + 1, i, line + 1, 1)
+    elif c >= 128 && c < 192 then
+      locate(s, j + 1, i, line, column)
+    else
+      locate(s, j + 1, i, line, column + 1)
+
+-- | Parse a TOML document into its root table.
+--
+-- ```prism
+-- match toml_parse("title = \"x\"\n[[bin]]\nname = \"a\"\n[[bin]]\nname = \"b\"\n") of
+--   Ok(doc) => println(show(doc))
+--   Err(e) => println(toml_error_message(e))
+-- ```
+-- ```output
+-- Toml.TomlTable([("title", Toml.TomlStr("x")), ("bin", Toml.TomlList([Toml.TomlTable([("name", Toml.TomlStr("a"))]), Toml.TomlTable([("name", Toml.TomlStr("b"))])]))])
+-- ```
+pub fn toml_parse(text : String) : Result(Toml, TomlError) =
+  let b = string_to_bytes(text)
+  let s = Src(b, bytes_length(b))
+  match document(s, 0, [], []) of
+    Ok(doc) => Ok(doc)
+    Err(Fault(reason, i)) =>
+      match locate(s, 0, i, 1, 1) of
+        (line, column) => Err(TomlError(reason, line, column))

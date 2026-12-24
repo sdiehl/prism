@@ -170,7 +170,7 @@ pub(crate) fn collect_prism_sources(dir: &Path, out: &mut Vec<PathBuf>) -> Resul
             // examples: its modules import each other (and dependencies), so
             // compiling them file-by-file fails resolution by construction.
             // Projects run through the project pipeline; the sweep skips them.
-            if path.join(crate::project::MANIFEST).is_file() {
+            if crate::project::existing_manifest(&path).is_some() {
                 continue;
             }
             collect_prism_sources(&path, out)?;

@@ -303,3 +303,43 @@ fn path_last_dot(n : String, i : Int) : Int =
 
 -- | Equality of paths is equality of their lexical forms.
 pub fn path_eq(p : Path, q : Path) : Bool = path_str(p) == path_str(q)
+
+-- | The order of two paths, as `-1`, `0`, or `1`: a relative path sorts before
+-- an absolute one, and otherwise the first differing component decides, with a
+-- path sorting before every path it is a prefix of. Components compare by
+-- their bytes, so the order is the same on every host and in every locale, and
+-- a directory's contents sort together, straight after the directory.
+--
+-- ```prism
+-- path_cmp(relative(["src", "a.pr"]), relative(["src-old", "a.pr"]))
+-- ```
+-- ```output
+-- -1
+-- ```
+pub fn path_cmp(p : Path, q : Path) : Int =
+  match (p, q) of
+    (Path(false, _), Path(true, _)) => -1
+    (Path(true, _), Path(false, _)) => 1
+    (Path(_, cs), Path(_, ds)) => path_cmp_names(cs, ds)
+
+fn path_cmp_names(cs : List(String), ds : List(String)) : Int =
+  match (cs, ds) of
+    ([], []) => 0
+    ([], _) => -1
+    (_, []) => 1
+    (c :: cs2, d :: ds2) =>
+      let order = str_cmp(c, d)
+      if order == 0 then
+        path_cmp_names(cs2, ds2)
+      else
+        order
+
+instance eqPath : Eq(Path)
+  fn eq(p, q) = path_cmp(p, q) == 0
+
+instance ordPath : Ord(Path)
+  fn cmp(p, q) = path_cmp(p, q)
+
+-- A path shows as the host would spell it, the form `path` reads back.
+instance showPath : Show(Path)
+  fn show(p) = path_str(p)

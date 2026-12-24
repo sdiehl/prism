@@ -1,0 +1,32 @@
+-- | Intern immutable nodes by their complete structural keys. Use child
+-- identities in a parent's key. Equal hashes alone never imply equality.
+import Data.Map (map_empty, map_insert, map_lookup)
+import Data.PagedArray (
+  PagedArray, paged_empty, paged_push, paged_get, paged_length
+)
+
+-- | Dense IDs are local to a single monotonically extended arena.
+opaque type Arena(k) = Arena(Map(k, Int), PagedArray(k))
+
+-- | An empty canonical node table.
+pub fn arena_empty() : Arena(k) = Arena(map_empty, paged_empty())
+
+-- | Reuse an existing ID or allocate a new one in first-seen order.
+pub fn hash_cons(arena : Arena(k), key : k) : (Arena(k), Int) given Ord(k) =
+  match arena of
+    Arena(ids, keys) =>
+      match map_lookup(key, ids) of
+        Some(i) => (arena, i)
+        None =>
+          let i = paged_length(keys)
+          (Arena(map_insert(key, i, ids), paged_push(keys, key)), i)
+
+-- | Recover a node from a valid ID.
+pub fn arena_node(borrow arena : Arena(k), id : Int) : Option(k) =
+  match arena of
+    Arena(_, keys) => paged_get(keys, id)
+
+-- | Count distinct nodes.
+pub fn arena_size(borrow arena) =
+  match arena of
+    Arena(_, keys) => paged_length(keys)

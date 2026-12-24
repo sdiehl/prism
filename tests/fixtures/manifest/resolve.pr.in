@@ -1,0 +1,11 @@
+import Project.Resolve (..)
+
+fn judged(world : World) : String =
+  match resolve(world) of
+    Ok(order) => "ok {{str_join(",", order)}}"
+    Err(refusal) => "no {{refusal_message(refusal)}}"
+
+fn main() =
+  println(lines_of(map(judged, [
+      {worlds}
+    ])))

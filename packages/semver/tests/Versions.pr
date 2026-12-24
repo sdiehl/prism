@@ -1,0 +1,96 @@
+import SemVer (..)
+import Test (expect, expect_text, expect_equal)
+import Data.Foldable (all)
+import Data.Result (is_err)
+
+fn before(a, b) =
+  match (parse_version(a), parse_version(b)) of
+    (Ok(x), Ok(y)) => precedence(x, y) < 0 && precedence(y, x) > 0
+    _ => false
+
+fn ascending(xs) =
+  match xs of
+    a :: b :: rest => before(a, b) && ascending(b :: rest)
+    _ => true
+
+test fn spec_precedence_in_both_directions() =
+  expect(
+      ascending([
+          "1.0.0-alpha",
+          "1.0.0-alpha.1",
+          "1.0.0-alpha.beta",
+          "1.0.0-beta",
+          "1.0.0-beta.2",
+          "1.0.0-beta.11",
+          "1.0.0-rc.1",
+          "1.0.0",
+          "2.0.0",
+          "2.1.0",
+          "2.1.1",
+        ]),
+      "unexpected order",
+    )
+
+test fn components_and_round_trip() =
+  let text = "1.0.1-alpha-2.01a+001.x-y"
+  match parse_version(text) of
+    Err(e) => expect(false, show(e))
+    Ok(v) =>
+      expect_equal(1, major(v))
+      expect_equal(0, minor(v))
+      expect_equal(1, patch(v))
+      expect_equal(["alpha-2", "01a"], prerelease(v))
+      expect_equal(["001", "x-y"], build_metadata(v))
+      expect_text(text, version_text(v))
+
+test fn metadata_does_not_change_precedence() =
+  match (parse_version("0.0.0-rc+abc"), parse_version("0.0.0-rc+def")) of
+    (Ok(x), Ok(y)) => expect_equal(0, precedence(x, y))
+    _ => expect(false, "build metadata refused")
+
+test fn numeric_and_ascii_order() =
+  expect(before("1.0.0-Z", "1.0.0-a"), "case sensitive")
+  expect(before("1.0.0-9", "1.0.0-10"), "prerelease number")
+  expect(before("1.9.0", "1.10.0"), "minor number")
+  expect(
+      before("1.0.0-99999999999999999999", "1.0.0-100000000000000000000"),
+      "long prerelease",
+    )
+  expect(
+      before("99999999999999999999.0.0", "100000000000000000000.0.0"),
+      "long major",
+    )
+
+test fn invalid_versions() =
+  let bad = [
+      "",
+      "1",
+      "1.2",
+      "1.2.3.4",
+      "01.0.0",
+      "0.01.0",
+      "1.2.03",
+      "1..0",
+      "v1.2.3",
+      " 1.2.3",
+      "1.2.3\n",
+      "-1.2.3",
+      "1.2.3-",
+      "1.2.3+",
+      "1.2.3-0.01",
+      "1.2.3-.a",
+      "1.2.3+x..y",
+      "1.2.3-a.",
+      "1.2.3-a+z+",
+      "1.2.3-a_b",
+      "1.2.3-λ",
+      "1.2.3+🍎",
+    ]
+  expect(all(\(s) -> is_err(parse_version(s)), bad), "accepted invalid version")
+
+test fn hyphens_are_valid_identifiers() =
+  match parse_version("0.0.0--+-") of
+    Ok(v) =>
+      expect_equal(["-"], prerelease(v))
+      expect_equal(["-"], build_metadata(v))
+    Err(e) => expect(false, show(e))

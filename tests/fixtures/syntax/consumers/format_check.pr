@@ -1,0 +1,39 @@
+-- The differential gate for the library formatter. arg(0) is a Prism source
+-- file. The first output line is the unparser's verdict; everything after it
+-- is `Syntax.Format.format` applied to the file, which the Rust side compares
+-- byte for byte with the compiler's own formatter.
+--
+-- The unparser has no source text to consult, so it is held to the two
+-- properties that make its output usable: printing the tree it parses back to
+-- changes nothing, and the formatter accepts the text as already canonical.
+import Syntax.Format (format, unparse)
+import Syntax.Parse (..)
+
+fn settled(text : String) : Bool =
+  match parse_source(text) of
+    Err(_) => false
+    Ok(items) => unparse(items) == text
+
+fn accepted(text : String) : Bool =
+  match format(text) of
+    Err(_) => false
+    Ok(again) => again == text
+
+fn unparse_verdict(text : String) : String =
+  match parse_source(text) of
+    Err(_) => "unparse: source does not parse"
+    Ok(items) =>
+      let printed = unparse(items)
+      if not(settled(printed)) then
+        "unparse: not a fixed point"
+      elif not(accepted(printed)) then
+        "unparse: not canonical"
+      else
+        "unparse: ok"
+
+fn main() =
+  let text = read_file(arg(0))
+  println(unparse_verdict(text))
+  match format(text) of
+    Ok(s) => print(s)
+    Err(_) => println("format: source does not parse")

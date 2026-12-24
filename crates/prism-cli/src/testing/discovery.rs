@@ -11,17 +11,15 @@
 use std::collections::BTreeMap;
 use std::path::{Component, Path, PathBuf};
 
-use crate::cli::{base_of, glob_pr, read};
+use crate::cli::{glob_pr, read};
 use crate::core::fbip::borrow_sigs;
 use crate::core::{fip_annots, hash_program, hash_root, Digest};
 use crate::driver::{frontend, hash_meta, BuildMode};
 use crate::error::Error;
 use crate::names::{bare_name, private};
-use crate::project::{load_project, Project};
+use crate::project::{file_search_path, load_project, Project};
 use crate::resolve::Root;
-use crate::{
-    default_roots, project_roots, with_custom_prelude, with_prelude, CompilerSession, Config,
-};
+use crate::{project_roots, with_custom_prelude, with_prelude, CompilerSession, Config};
 
 use super::check::{self, TestSignature};
 
@@ -129,11 +127,11 @@ pub(crate) fn discover_project(dir: &Path, cfg: &Config) -> Result<TestPlan, Err
 pub(crate) fn discover_file(file: &Path, cfg: &Config) -> Result<TestPlan, Error> {
     let cfg = &test_config(cfg);
     let source = read(file)?;
-    let full = with_prelude(&source);
-    let roots = default_roots(&base_of(file));
+    let search = file_search_path(file, cfg.flags());
+    let full = search.with_prelude(&source);
     let module = module_stem(file);
     let mut targets = Vec::new();
-    discover_unit(&full, &roots, &module, file, cfg, &mut targets)?;
+    discover_unit(&full, &search.roots, &module, file, cfg, &mut targets)?;
     finish(targets)
 }
 

@@ -11,13 +11,14 @@
 -- SCC. Opt-in: not in Base.
 
 import Data.Map (
-  map_empty, map_lookup, map_insert, map_keys, map_member, map_map_values
+  map_empty, map_lookup, map_insert, map_keys, map_member, map_map_values,
+  map_lookup_default, map_from_list
 )
 import Data.Set (
   set_empty, set_insert, set_member, set_delete, set_to_list, set_union,
-  set_from_list
+  set_from_list, set_intersection, set_subset
 )
-import Data.List (append, reverse, foldl)
+import Data.List (append, reverse, foldl, filter, map_accum)
 
 -- | The empty graph.
 pub let graph_empty : Map(k, List(k)) = map_empty
@@ -403,3 +404,115 @@ fn relax_low(
   match map_lookup(v, meta) of
     Some((iv, lv)) => map_insert(v, (iv, min(lv, n)), meta)
     None => meta
+
+-- | Strong components containing a cycle, including singleton self-loops.
+pub fn graph_cycles(g : Map(k, List(k))) : List(List(k)) given Ord(k) =
+  filter(\(xs) -> is_cycle(g, xs), graph_scc(g))
+
+fn is_cycle(g : Map(k, List(k)), xs : List(k)) : Bool given Ord(k) =
+  match xs of
+    [] => false
+    [x] => set_member(x, set_from_list(graph_successors(g, x)))
+    _ => true
+
+fn component_ids(
+  parts : List(List(k)),
+  i : Int,
+  ids : Map(k, Int)
+) : Map(k, Int) given Ord(k) =
+  match parts of
+    [] => ids
+    part :: rest =>
+      component_ids(
+          rest,
+          i + 1,
+          foldl(\(m, x) -> map_insert(x, i, m), ids, part),
+        )
+
+fn link_components(
+  g : Map(k, List(k)),
+  ids : Map(k, Int),
+  dag : Map(Int, List(Int)),
+  x : k
+) : Map(Int, List(Int)) given Ord(k) =
+  let src = map_lookup_default(x, -1, ids)
+  foldl(
+      \(out, y) -> component_edge(out, src, map_lookup_default(y, -1, ids)),
+      graph_add_node(dag, src),
+      graph_successors(g, x),
+    )
+
+fn component_edge(g, i, j) =
+  if i == j then
+    g
+  else
+    graph_add_edge(g, i, j)
+
+-- | Node-to-component IDs and the acyclic component graph. IDs follow
+-- graph_scc order from zero. Isolated components remain present.
+pub fn graph_condensation(g : Map(k, List(k))) : (Map(k, Int), Map(Int, List(Int))) given Ord(k) =
+  let ids = component_ids(graph_scc(g), 0, map_empty)
+  (
+      ids,
+      foldl(
+          \(dag, x) -> link_components(g, ids, dag, x),
+          graph_empty,
+          graph_nodes(g),
+        ),
+    )
+
+fn dom_step(
+  preds : Map(k, List(k)),
+  old : Map(k, Map(k, Unit)),
+  root : k,
+  x : k,
+  prior : Map(k, Unit)
+) : (Bool, Map(k, Unit)) given Ord(k) =
+  if cmp(x, root) == 0 then
+    (false, prior)
+  else
+    let common = foldl(
+        \(s, p) -> set_intersection(s, map_lookup_default(p, prior, old)),
+        prior,
+        graph_successors(preds, x),
+      )
+    let next = set_insert(x, common)
+    (not(set_subset(prior, next)), next)
+
+fn dom_loop(
+  preds : Map(k, List(k)),
+  root : k,
+  current : Map(k, Map(k, Unit))
+) : Map(k, Map(k, Unit)) given Ord(k) =
+  let (changed, pairs) = map_accum(
+      \(changed, x) -> dom_pair(changed, x, dom_step(preds, current, root, x, map_lookup_default(x, set_empty, current))),
+      false,
+      map_keys(current),
+    )
+  if changed then
+    dom_loop(preds, root, map_from_list(pairs))
+  else
+    current
+
+fn dom_pair(changed, x, result) = (changed || fst(result), (x, snd(result)))
+
+-- | Dominators including each node itself, restricted to reachable nodes.
+pub fn graph_dominators(
+  g : Map(k, List(k)),
+  root : k
+) : Map(k, Map(k, Unit)) given Ord(k) =
+  let nodes = graph_reachable(g, root)
+  let all = set_from_list(nodes)
+  let initial = foldl(\(m, x) -> map_insert(x, all, m), map_empty, nodes)
+  dom_loop(
+      graph_reverse(g),
+      root,
+      map_insert(root, set_insert(root, set_empty), initial),
+    )
+
+-- | Dominators in reverse, restricted to nodes reaching the designated exit.
+pub fn graph_postdominators(
+  g : Map(k, List(k)),
+  exit : k
+) : Map(k, Map(k, Unit)) given Ord(k) =
+  graph_dominators(graph_reverse(g), exit)

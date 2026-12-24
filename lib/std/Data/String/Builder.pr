@@ -1,0 +1,102 @@
+-- | Accumulate fragments in reverse order and flatten once on demand.
+import Data.List (reverse, foldl)
+import Data.String (str_of_char)
+
+-- | A persistent sequence of text fragments.
+opaque type TextBuilder = Chunks(List(String))
+
+-- | Start an empty document.
+pub let text_empty : TextBuilder = Chunks([])
+
+-- | Append a fragment without copying the prefix.
+pub fn text_append(b : TextBuilder, s : String) : TextBuilder =
+  match b of
+    Chunks(xs) => Chunks(Cons(s, xs))
+
+-- | Append a Unicode character.
+pub fn text_char(b, c) = text_append(b, str_of_char(c))
+
+-- | Append a decimal integer.
+pub fn text_int(b, n : Int) = text_append(b, show(n))
+
+-- | Append a line terminated by LF.
+pub fn text_line(b, s) = text_append(text_append(b, s), "\n")
+
+-- | Append fragments with a separator only between them.
+pub fn text_join(b, sep, xs) =
+  match xs of
+    [] => b
+    x :: rest =>
+      foldl(
+          \(acc, y) -> text_append(text_append(acc, sep), y),
+          text_append(b, x),
+          rest,
+        )
+
+-- | Copy the fragments in order, in linear time in the output and fragment count.
+pub fn text_finish(borrow b : TextBuilder) : String =
+  match b of
+    Chunks(xs) => concat_all(reverse(xs))
+
+-- | A stream of text fragments. The caller chooses a buffer or a sink.
+pub effect TextOutput
+  write(String) : Unit
+
+-- | Collect fragments in constant time per write and flatten once. Keeping
+-- a mutable buffer in the handler can force a copy on every resumption.
+pub fn build_string(action : () -> Unit ! {TextOutput | _}) : String =
+  var out := text_empty
+  handle action() with
+    write(s) resume k =>
+      out := text_append(out, s)
+      k(())
+    return _ => text_finish(out)
+
+-- | Forward fragments immediately in order. The sink owns any IO effects.
+pub fn stream_string(
+  sink : (String) -> Unit ! {| e},
+  action : () -> Unit ! {TextOutput | e}
+) : Unit ! { | e} =
+  handle action() with
+    write(s) resume k =>
+      sink(s)
+      k(())
+    return _ => ()
+
+-- | Emit decimal text.
+pub fn write_int(n : Int) = write(show(n))
+
+-- | Emit a float using the standard spelling.
+pub fn write_float(x : Float) = write(show(x))
+
+-- | Emit a character.
+pub fn write_char(c : Char) = write(str_of_char(c))
+
+-- | Emit one line including its LF terminator.
+pub fn write_line(s) =
+  write(s)
+  write("\n")
+
+-- | Emit each line including a final LF for the last element.
+pub fn write_lines(xs) =
+  match xs of
+    [] => ()
+    x :: rest =>
+      write_line(x)
+      write_lines(rest)
+
+fn write_rest(sep, xs) =
+  match xs of
+    [] => ()
+    x :: rest =>
+      write(sep)
+      write(x)
+      write_rest(sep, rest)
+
+-- | Emit the separator between adjacent fragments.
+pub fn write_join(sep, xs) =
+  match xs of
+    [] => ()
+    x :: rest =>
+      write(x)
+      write_rest(sep, rest)

@@ -1,0 +1,76 @@
+import Control.Unify (..)
+import Test (expect, expect_equal)
+
+type Ty
+  = TInt
+  | TBool
+  | Arrow(Ty, Ty)
+  | TVar(Int)
+  deriving (Eq, Show, Plate)
+
+fn meta_id(t) =
+  match t of
+    TVar(i) => Some(i)
+    _ => None
+
+fn build(t, cs) =
+  match (t, cs) of
+    (Arrow(_, _), [a, b]) => Arrow(a, b)
+    _ => t
+
+fn compatible(a, b) =
+  match (a, b) of
+    (Arrow(_, _), Arrow(_, _)) => true
+    _ => a == b
+
+fn initial() : Solver(Ty) =
+  solver(
+      Terms {
+        meta = meta_id,
+        variable = TVar,
+        parts = children,
+        build = build,
+        compatible = compatible
+      },
+    )
+
+fn main() =
+  let (s, a) = fresh_meta(initial(), 0)
+  let (t, b) = fresh_meta(s, 1)
+  match unify(t, "occurs", a, Arrow(b, a)) of
+    Err(c) => expect_equal(("occurs", Occurs(0)), (c.origin, c.reason))
+    Ok(_) => expect(false, "recursive type")
+  match unify(t, "call", Arrow(a, TInt), Arrow(TBool, TBool)) of
+    Err(c) =>
+      expect_equal(("call", Mismatch, a), (c.origin, c.reason, zonk(t, a)))
+    Ok(_) => expect(false, "partial commit")
+  let (u, r) = rigid_meta(t, 1)
+  match unify(u, "escape", a, Arrow(b, r)) of
+    Err(c) => expect_equal(Escapes(2), c.reason)
+    Ok(_) => expect(false, "rigid variable escaped")
+  match unify(u, "rigid", r, TInt) of
+    Err(c) => expect_equal(Rigid(2), c.reason)
+    Ok(_) => expect(false, "solved rigid")
+  match unify(t, "stale", TVar(99), a) of
+    Err(c) => expect_equal(UnknownMeta(99), c.reason)
+    Ok(_) => expect(false, "unknown variable")
+  match unify(t, "indirect", a, Arrow(b, b)) of
+    Err(_) => expect(false, "bind arrow")
+    Ok(partial) =>
+      match unify(partial, "cycle", b, a) of
+        Err(c) => expect_equal(Occurs(1), c.reason)
+        Ok(_) => expect(false, "indirect cycle")
+  let scheme = generalize(t, 0, Arrow(b, b))
+  let (v, x) = instantiate(t, 1, scheme)
+  let (_, y) = instantiate(v, 1, scheme)
+  expect_equal(Arrow(TVar(2), TVar(2)), x)
+  expect_equal(Arrow(TVar(3), TVar(3)), y)
+  match unify(t, "alias", b, a) of
+    Err(_) => expect(false, "union")
+    Ok(merged) =>
+      let (_, same) = instantiate(merged, 1, generalize(merged, 0, b))
+      expect_equal(a, same)
+      match unify(merged, "result", a, TInt) of
+        Err(_) => expect(false, "bind")
+        Ok(done) => expect_equal(Arrow(TInt, TInt), zonk(done, Arrow(a, b)))
+  print(true)

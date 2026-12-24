@@ -88,7 +88,7 @@ Decode a `prism-syntax-tokens-v1` document from its exact bytes. A wrong or miss
 
 ### `canonical_json`
 
-```prism,sig,h-5e2aed6fd488798c5b5d56c43f975285986f35bc6afc6e8ccbde13d74e379315
+```prism,sig,h-b55b8172611072d8d8d0f362a5cee9ecacaa833b6b1dd6f065a2e715dfce2fa4
 canonical_json : (Json.Json) -> String
 ```
 
@@ -96,7 +96,7 @@ Render a JSON value in the export layout the encoders here use, for tools that d
 
 ### `encode_tokens`
 
-```prism,sig,h-77172542e69646c0de6ad49f3497cbb4778b9549bea0c7813c2dfa9e078f1a7f
+```prism,sig,h-618087e0b8780a1fa12fe4fb593ad211a94901375d5a545499d719632348fa87
 encode_tokens : (Syntax.Codec.TokensDoc) -> String
 ```
 
@@ -120,7 +120,7 @@ The schema tag before constructors, effect operations, and class methods carried
 
 ### `encode_surface`
 
-```prism,sig,h-952481eac66bf2a531f5d154a6458af49480528e090a48ead4489cbcd53ea9be
+```prism,sig,h-87e2fbd36ab81eb5418e6c2dd645f1a7e049225b0fac3fdf8b8e9fafc205b00f
 encode_surface : (Syntax.Codec.SurfaceDoc) -> String
 ```
 
@@ -144,7 +144,7 @@ Decode a `prism-syntax-diagnostics-v1` document. Total: every malformed input la
 
 ### `encode_diagnostics`
 
-```prism,sig,h-c0c583e4d39b306a69692b3cfadd7c9683d3e81566f5c7ff4241bacaa16e1cdc
+```prism,sig,h-c2a8c79555f7552b84b736b3ee68f21268b36ba89168c57df90dd9981101f599
 encode_diagnostics : (Syntax.Diagnostic.DiagnosticsDoc) -> String
 ```
 
@@ -168,7 +168,7 @@ Decode resolved syntax. Upgrade v1 with an empty binding table. Total: every mal
 
 ### `encode_resolved`
 
-```prism,sig,h-1b49104e9be23ffb742a05bdecb9b87d67106344d73fe3148dd05a8d9b21dba8
+```prism,sig,h-ee4bd260e0ae07773f195513bab08f7436e16350f4caa508ea76229e6607d3aa
 encode_resolved : (Syntax.Resolved.ResolvedDoc) -> String
 ```
 

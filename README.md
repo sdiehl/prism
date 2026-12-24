@@ -54,14 +54,14 @@ docker run ghcr.io/sdiehl/prism --version
 
 # Debian / Ubuntu (LLVM repository, then package)
 curl -fsSL https://apt.llvm.org/llvm.sh | sudo bash -s 22
-curl -fLO https://github.com/sdiehl/prism/releases/download/v0.35.0/prism_0.35.0_amd64.deb && sudo apt install ./prism_0.35.0_amd64.deb
+curl -fLO https://github.com/sdiehl/prism/releases/download/v0.36.0/prism_0.36.0_amd64.deb && sudo apt install ./prism_0.36.0_amd64.deb
 
 # Fedora / RHEL
-sudo dnf install https://github.com/sdiehl/prism/releases/download/v0.35.0/prism-0.35.0-1.x86_64.rpm
+sudo dnf install https://github.com/sdiehl/prism/releases/download/v0.36.0/prism-0.36.0-1.x86_64.rpm
 
 # Arch (prebuilt package or local PKGBUILD)
-sudo pacman -U https://github.com/sdiehl/prism/releases/download/v0.35.0/prism-0.35.0-1-x86_64.pkg.tar.zst
-curl -fLO https://github.com/sdiehl/prism/releases/download/v0.35.0/PKGBUILD && makepkg -si
+sudo pacman -U https://github.com/sdiehl/prism/releases/download/v0.36.0/prism-0.36.0-1-x86_64.pkg.tar.zst
+curl -fLO https://github.com/sdiehl/prism/releases/download/v0.36.0/PKGBUILD && makepkg -si
 ```
 
 ### From Source
@@ -90,7 +90,7 @@ prism program.pr                     # compile to a native binary named `program
 prism program.pr -o out              # ...with a custom output path
 prism program.pr -O2                 # ...at optimization level 2
 prism run program.pr                 # interpret instead of compiling
-prism build                          # compile the enclosing project (needs a prism.toml), into target/
+prism build                          # compile the enclosing project (needs a prism.pr or prism.toml), into target/
 prism build --watch --verbose        # rebuild on edits, show unit/Merkle impact and timing
 prism clean                          # remove the project's target/ directory
 prism check                          # type check the enclosing project

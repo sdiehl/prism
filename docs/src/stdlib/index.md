@@ -5,36 +5,47 @@ Prism's standard library is ordinary Prism source, not compiler built-ins. A sma
 ## Merkle root
 
 - **Scheme**: `prism-core-hash-v2`
-- **Hash**: `566bdfefa90ca18ce4b0cdc4833f6ca70ef78fd1a8bc69f17026d6f5039b19d2`
-- **Compiler version**: Prism v0.35.0
+- **Hash**: `f0779631bf61bd65c6af006122614b1f3ea7c1c576382be6f96c42587e231c04`
+- **Compiler version**: Prism v0.36.0
 
 ## Modules
 
 - [Base](./base.md) - Base, the always-on surface: wired-in types, the type-class tower, core combinators, and the effect/loop machinery.
+- [Control.Checkpoint](./control-checkpoint.md)
 - [Control.Fresh](./control-fresh.md) - The `Fresh` effect: a deterministic monotonic name supply (gensym).
 - [Control.Layer](./control-layer.md) - The children-and-rebuild interface a generic traversal runs on, and the collecting queries that ride it.
+- [Control.Query](./control-query.md)
 - [Control.Reader](./control-reader.md) - The canonical `Reader(r)` effect: a read-only ambient environment.
 - [Control.Recursion](./control-recursion.md) - Type-changing folds and unfolds over ordinary recursive datatypes.
 - [Control.Rewrite](./control-rewrite.md) - Strategy combinators: a pass as a composition of small local rules instead of a hand-written recursive match.
+- [Control.Scope](./control-scope.md)
 - [Control.Solve](./control-solve.md) - The `Solve` effect: a metavariable solver as an effect.
 - [Control.State](./control-state.md) - The canonical `State(s)` effect: a threaded piece of mutable-looking state, interpreted through a private cell scoped to the run.
+- [Control.Unify](./control-unify.md)
 - [Control.Validate](./control-validate.md) - Validation as an algebraic effect.
 - [Control.Writer](./control-writer.md) - The canonical `Writer(w)` effect: accumulate output on the side.
 - [Data.Bifunctor](./data-bifunctor.md) - Functors of two arguments: map both payloads of a two-parameter type at once.
 - [Data.Bind](./data-bind.md) - Binders, the two nameless coordinate systems, and the canonical rendering that makes alpha-equivalent terms identical.
 - [Data.BitSet](./data-bitset.md) - Packed sets of dense IDs in a fixed range. Each word stores 64 IDs. Membership takes constant time. Updates copy the backing array when shared. Use IntSet for sparse or negative keys.
+- [Data.Blake3](./data-blake3.md)
 - [Data.Bytes](./data-bytes.md) - Byte strings: the `String`/`Bytes` boundary, and the hex and base64 codecs.
+- [Data.Bytes.Builder](./data-bytes-builder.md)
 - [Data.Char](./data-char.md) - ASCII character classification.
 - [Data.Checked](./data-checked.md) - Safe arithmetic families over the machine-integer lanes.
 - [Data.Contravariant](./data-contravariant.md) - Consumers of values: functors that map over their input, not their output.
+- [Data.Dataflow](./data-dataflow.md)
 - [Data.Deque](./data-deque.md) - A persistent double-ended queue. Each end is a list with its nearest item first. Rebalance when one end has more than twice the other plus one. Push and pop are amortized constant time along a single history.
 - [Data.Diff](./data-diff.md) - First-divergence reporting for two lists.
+- [Data.Doc](./data-doc.md)
+- [Data.Environment](./data-environment.md)
 - [Data.Fixpoint](./data-fixpoint.md) - Least fixed points over a join-semilattice, solved by worklist.
 - [Data.FlatArray](./data-flatarray.md) - Flat, unboxed-element arrays: one typed surface over the raw-word buffers.
 - [Data.Foldable](./data-foldable.md) - Generic operations over any `Foldable` container.
 - [Data.Frozen](./data-frozen.md) - Frozen arrays: the immutable array representation.
 - [Data.Graph](./data-graph.md) - Directed graphs over an ordered node type, with the deterministic algorithms the compiler relies on internally, mirrored into Prism.
 - [Data.Grid](./data-grid.md) - Dense row-major grids. The shape fixes the two dimensions at compile time. A grid stores only the cells, with no shape or stride lists.
+- [Data.HashCons](./data-hashcons.md)
+- [Data.Index](./data-index.md)
 - [Data.IntMap](./data-intmap.md) - Persistent integer-keyed map: a big-endian patricia trie over 64-bit keys.
 - [Data.IntSet](./data-intset.md) - Sets of 64-bit integers, reusing the patricia trie.
 - [Data.Intern](./data-intern.md) - A deterministic first-seen interner: names to dense integer ids.
@@ -45,7 +56,9 @@ Prism's standard library is ordinary Prism source, not compiler built-ins. A sma
 - [Data.Maybe](./data-maybe.md) - Operations over `Option`.
 - [Data.Monad](./data-monad.md) - Generic operations derived from the `Applicative` and `Monad` classes.
 - [Data.Monoid](./data-monoid.md) - Semigroups and monoids: associative combination, with and without an identity.
+- [Data.MultiMap](./data-multimap.md)
 - [Data.Name](./data-name.md) - Deterministic nominal identities with phantom namespace brands.
+- [Data.NameSupply](./data-namesupply.md)
 - [Data.Optic](./data-optic.md) - Lenses: a getter and a setter carried together as one first-class value.
 - [Data.Ordered](./data-ordered.md) - Explicit ordering witnesses: the branded, statically coherent path to ordered maps.
 - [Data.PagedArray](./data-pagedarray.md) - A persistent vector for dense, consecutive IDs. Each write copies at most one 32-entry page per level. Retained versions share the other pages. Prefer Array for a single owner and IntMap for sparse keys.
@@ -55,13 +68,23 @@ Prism's standard library is ordinary Prism source, not compiler built-ins. A sma
 - [Data.Scope](./data-scope.md) - Lexical scope resolution over branded names: a spelling-to-binder stack.
 - [Data.Set](./data-set.md) - Ordered sets, reusing the balanced-tree map.
 - [Data.SmallMap](./data-smallmap.md) - A persistent association list for short environments. Keys need only equality. Lookup and updates take linear time and share untouched tails.
+- [Data.SourceMap](./data-sourcemap.md)
+- [Data.SpanMap](./data-spanmap.md)
 - [Data.StaticTensor](./data-statictensor.md) - Dense matrices indexed by named dimensions. Make the operands from rectangular vector literals. The shared axis `k` must have the same extent on both sides, even when the dimensions are still polymorphic.
 - [Data.String](./data-string.md) - String operations, byte-oriented and ASCII-accurate.
+- [Data.String.Builder](./data-string-builder.md)
+- [Data.Substitution](./data-substitution.md)
 - [Data.Tensor](./data-tensor.md) - Dense multi-dimensional tensors over a flat `FloatBuf`.
+- [Data.Traversal](./data-traversal.md)
 - [Data.UnionFind](./data-unionfind.md) - A persistent union-find (disjoint-set) over an ordered key type.
 - [Data.UnionFind.Payload](./data-unionfind-payload.md) - A persistent union-find whose canonical roots carry a descriptor payload.
 - [Data.Validation](./data-validation.md) - `Validation`, the error-accumulating sibling of `Result`.
 - [Data.Vec](./data-vec.md) - Fixed-length vectors indexed by a `Nat` dimension.
+- [Data.Worklist](./data-worklist.md)
+- [Project.Edit](./project-edit.md) - Edits to the dependencies of a `prism.pr`, made on its text. A manifest is a program, so an edit touches the one expression it must and leaves every other byte alone. `set_dependency` adds a dependency to the `dependencies` list of `config()`, or replaces the entry of the same name.
+- [Project.Resolve](./project-resolve.md) - Offline resolution of a build's packages. A `World` is every package found by following a project's pins without a network. `resolve` decides whether that world can be built and in what order. It reads no file, so the same world always gets the same answer.
+- [Project.Toml](./project-toml.md) - Read a `prism.toml` manifest into the `Project` schema. Dependencies, lints and flags come back sorted by name, since a TOML table has no order worth keeping. A reason names the table and key at fault.
+- [Project.Vendor](./project-vendor.md) - Read what `prism pkg vendor` leaves in a project: the source bundle of a pinned package, and the lock that records the project's pins. Nothing here reads a file or hashes one. A caller checks the bundle text against its pin before trusting what it decodes to.
 - [Syntax.Analysis](./syntax-analysis.md) - Analysis walks over the surface syntax tree.
 - [Syntax.Ast](./syntax-ast.md) - The typed surface syntax that the `prism-surface-syntax-v2` artifact decodes into.
 - [Syntax.Codec](./syntax-codec.md) - Codecs for the versioned syntax artifacts.
@@ -69,6 +92,15 @@ Prism's standard library is ordinary Prism source, not compiler built-ins. A sma
 - [Syntax.Diagnostic](./syntax-diagnostic.md) - The typed vocabulary of the `prism-syntax-diagnostics-v1` artifact.
 - [Syntax.Edit](./syntax-edit.md) - Span-addressed source edits that refuse rather than corrupt.
 - [Syntax.Flow](./syntax-flow.md) - Call-graph flow over a resolved document: occurrence analysis and liveness as one fixpoint.
+- [Syntax.Format](./syntax-format.md) - The source formatter.
+- [Syntax.Format.Context](./syntax-format-context.md) - What every printer reads: the source text and the comments and blank lines the lexer set aside, indexed so a range query costs a binary search.
+- [Syntax.Format.Decl](./syntax-format-decl.md) - The declaration printers: imports, types, effects, classes, instances, stable types and functions.
+- [Syntax.Format.Doc](./syntax-format-doc.md) - The layout engine under the formatter.
+- [Syntax.Format.Expr](./syntax-format-expr.md) - The expression printers.
+- [Syntax.Format.Ops](./syntax-format-ops.md) - Operator precedence and the parenthesization rules that follow from it.
+- [Syntax.Format.Pat](./syntax-format-pat.md) - Patterns. A pattern lays out through the document engine, so a long constructor or record pattern breaks one item per line like any other delimited list.
+- [Syntax.Format.Text](./syntax-format-text.md) - Widths, indentation and literal spellings shared by the formatter.
+- [Syntax.Format.Type](./syntax-format-type.md) - Types, effect rows and kinds in their surface spelling.
 - [Syntax.Identity](./syntax-identity.md) - The identities a Prism source file carries, and the two of them a published artifact is enough to compute.
 - [Syntax.Layout](./syntax-layout.md) - The Prism-language reimplementation of the compiler's layout pass: the offside rule that splices the virtual block delimiters.
 - [Syntax.Lex](./syntax-lex.md) - A Prism-language reimplementation of the compiler's raw token layer: exact UTF-8 tokenization, literal payload decoding, and interpolation splitting.
@@ -99,17 +131,22 @@ Prism's standard library is ordinary Prism source, not compiler built-ins. A sma
 - [Cli](./cli.md) - CLI: an applicative command-line parser as a first-class value.
 - [Concurrent](./concurrent.md) - Cooperative async/await concurrency as a single handler, polymorphic in the effects the fibers perform.
 - [Config](./config.md) - Pure configuration layers. Build one Field per record member, merge corresponding fields, then validate the whole record with config_zip. Merge retains competing values. Only finalization can report a conflict. Use one canonical Wire codec per field and one pure predicate per rule ID. Origins are stable labels, never priorities.
+- [Filesystem](./filesystem.md) - Filesystem: directories, metadata, and atomic replacement, as an effect.
+- [Glob](./glob.md) - Glob: wildcard patterns over lexical paths, with no filesystem in sight.
 - [Incr](./incr.md) - Incremental computation as a handler over a content-addressed dependency graph.
 - [Json](./json.md) - JSON: a dynamic value tree, a total parser, a canonical encoder, and a typed layer.
 - [Math](./math.md) - Named mathematical constants, matching Rust's `f64::consts` surface.
 - [Net](./net.md) - Net: TCP stream sockets, as an ordinary algebraic effect.
 - [Path](./path.md) - Path: lexical file paths, with no filesystem in sight.
 - [Proc](./proc.md) - Proc: child processes, as an ordinary algebraic effect.
+- [Project](./project.md) - The typed schema of a project manifest. A package describes itself in `prism.pr` with a nullary `config()` that returns a `Project`. The value is plain data: it serializes, has a stable wire shape and prints as JSON.
 - [Quickcheck](./quickcheck.md) - Property testing: run a boolean property over many generated inputs and report the first counterexample, deterministically.
 - [Replay](./replay.md) - Record/replay handlers for the capability effects.
 - [Sequence](./sequence.md) - The one lazy iteration protocol: pull-based sequences with natural names.
 - [Shell](./shell.md) - Shell: a small vocabulary for script-shaped programs, over `Proc` and `Path`.
 - [Teleport](./teleport.md) - The checked mobility boundary: freezing a portable, single-use computation into an envelope, and placing that envelope wherever the installed transport puts it.
+- [Temp](./temp.md) - Temp: scoped temporary directories and atomic replacement of a file.
 - [Test](./test.md) - Test assertions and per-type value generators for property testing.
 - [Time](./time.md) - Time: instants, wall-clock timestamps, durations, and RFC 3339.
+- [Toml](./toml.md) - A reader for TOML 1.0 documents. `toml_parse` returns the document as one table, with keys in source order and every error positioned by line and column. Tables are association lists, so a lookup is linear in the table's width. That suits configuration files, where a table holds tens of keys.
 - [Wire](./wire.md) - The opt-in serialization layer.

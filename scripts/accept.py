@@ -52,7 +52,17 @@ REFUSED_ENV = ("PRISM_GATE_CACHE", "PRISM_SHARD_TOTAL", "PRISM_SENTINEL_CORPUS")
 # matching clang when the ambient one is a different LLVM.
 KEPT_ENV = ("PRISM_CC",)
 
-PACKAGES = ("tzdb", "typst", "spectra", "tc", "refract")
+PACKAGES = (
+    "tzdb",
+    "typst",
+    "spectra",
+    "tc",
+    "refract",
+    "semver",
+    "terminal",
+    "diagnostic",
+    "llvm",
+)
 
 
 def base_env() -> dict[str, str]:

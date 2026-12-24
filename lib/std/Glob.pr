@@ -1,0 +1,265 @@
+-- | Glob: wildcard patterns over lexical paths, with no filesystem in sight.
+--
+-- A `Glob` is a pattern compiled once with `glob` and matched against a `Path`
+-- with `glob_matches`. Matching is pure: it looks at the components of the path
+-- and nothing else, so the same pattern gives the same answer on every host and
+-- in a test that never touches a disk. Finding the files a pattern names is the
+-- job of a capability; `Filesystem.discover` is the one that does it.
+--
+-- A pattern is split into segments on `/`, and each segment is matched against
+-- one component of the path:
+--
+-- - `*` matches any run of characters within a component, including none.
+-- - `?` matches exactly one character.
+-- - `[abc]` matches one character from the set, `[a-z]` one from the range, and
+--   `[!abc]` or `[^abc]` one that is not in it. A `]` written first is a member.
+-- - `\` makes the next character literal.
+-- - A segment that is exactly `**` matches any number of components, including
+--   none. Anywhere else two stars mean what one does.
+--
+-- The whole path must match, from its first component to its last. A pattern
+-- that starts with `/` matches only absolute paths and any other pattern only
+-- relative ones, so `src/*.pr` does not match `lib/src/a.pr`; write
+-- `**/src/*.pr` for that. A name that starts with a dot is an ordinary name:
+-- `*` matches `.git`. Empty segments and `.` segments are dropped, as `Path`
+-- drops them.
+--
+-- ```prism
+-- import Path (path)
+--
+-- match (glob("src/**/*.pr"), path("src/Syntax/Parse.pr")) of
+--   (Ok(g), Ok(p)) => glob_matches(g, p)
+--   _ => false
+-- ```
+-- ```output
+-- true
+-- ```
+
+import Path (Path, components, is_absolute)
+import Data.String (chars)
+
+-- | Why a string is not a pattern: it is empty, a `[` is never closed, a `\`
+-- ends the pattern, or a range runs backwards.
+pub type GlobError
+  = EmptyPattern
+  | UnclosedClass
+  | TrailingEscape
+  | ReversedRange
+  deriving (Eq, Show)
+
+type Atom
+  = One(Char)
+  | AnyOne
+  | AnyRun
+  | Among(Bool, List((Char, Char)))
+  deriving (Eq, Show)
+
+type Segment = Deep | Name(List(Atom)) deriving (Eq, Show)
+
+-- | A compiled pattern: whether it is rooted, and its segments in order.
+opaque type Glob = Glob(Bool, List(Segment)) deriving (Eq, Show)
+
+let glob_dot : String = "."
+
+let glob_deep : String = "**"
+
+-- | Compile a pattern.
+--
+-- ```prism
+-- glob("src/[")
+-- ```
+-- ```output
+-- Err(Glob.UnclosedClass)
+-- ```
+pub fn glob(source : String) : Result(Glob, GlobError) =
+  match chars(source) of
+    [] => Err(EmptyPattern)
+    '/' :: rest => glob_rooted(true, glob_segments(glob_pieces(rest)))
+    cs => glob_rooted(false, glob_segments(glob_pieces(cs)))
+
+fn glob_rooted(
+  rooted : Bool,
+  segments : Result(List(Segment), GlobError)
+) : Result(Glob, GlobError) =
+  match segments of
+    Ok(ss) => Ok(Glob(rooted, ss))
+    Err(e) => Err(e)
+
+-- | Does `p` match `g`, from its first component to its last?
+--
+-- ```prism
+-- import Path (path)
+--
+-- match (glob("*.md"), path("docs/README.md")) of
+--   (Ok(g), Ok(p)) => glob_matches(g, p)
+--   _ => true
+-- ```
+-- ```output
+-- false
+-- ```
+pub fn glob_matches(g : Glob, p : Path) : Bool =
+  match g of
+    Glob(rooted, segments) =>
+      rooted == is_absolute(p) && glob_walk(segments, components(p), None)
+
+-- | Does `p` match at least one of `gs`?
+pub fn glob_matches_any(gs : List(Glob), p : Path) : Bool =
+  match gs of
+    [] => false
+    g :: rest => glob_matches(g, p) || glob_matches_any(rest, p)
+
+-- The text of the first segment, and what follows its `/` when there is one.
+-- A `\` keeps the character after it with it, so an escaped character is never
+-- read as a separator.
+fn glob_piece(cs : List(Char)) : (List(Char), Option(List(Char))) =
+  match cs of
+    [] => (Nil, None)
+    '/' :: rest => (Nil, Some(rest))
+    '\\' :: c :: rest =>
+      match glob_piece(rest) of
+        (piece, more) => (Cons('\\', Cons(c, piece)), more)
+    c :: rest =>
+      match glob_piece(rest) of
+        (piece, more) => (Cons(c, piece), more)
+
+fn glob_pieces(cs : List(Char)) : List(List(Char)) =
+  match glob_piece(cs) of
+    (piece, None) => [piece]
+    (piece, Some(rest)) => Cons(piece, glob_pieces(rest))
+
+fn glob_segments(pieces : List(List(Char))) : Result(List(Segment), GlobError) =
+  match pieces of
+    [] => Ok(Nil)
+    piece :: rest =>
+      if glob_is(piece, glob_dot) || glob_is(piece, "") then
+        glob_segments(rest)
+      elif glob_is(piece, glob_deep) then
+        glob_before(Deep, glob_segments(rest))
+      else
+        match glob_atoms(piece) of
+          Ok(atoms) => glob_before(Name(atoms), glob_segments(rest))
+          Err(e) => Err(e)
+
+fn glob_before(
+  x : a,
+  rest : Result(List(a), GlobError)
+) : Result(List(a), GlobError) =
+  match rest of
+    Ok(xs) => Ok(Cons(x, xs))
+    Err(e) => Err(e)
+
+fn glob_is(piece : List(Char), s : String) : Bool = piece == chars(s)
+
+fn glob_atoms(cs : List(Char)) : Result(List(Atom), GlobError) =
+  match cs of
+    [] => Ok(Nil)
+    ['\\'] => Err(TrailingEscape)
+    '\\' :: c :: rest => glob_before(One(c), glob_atoms(rest))
+    '*' :: rest => glob_before(AnyRun, glob_atoms(glob_skip_stars(rest)))
+    '?' :: rest => glob_before(AnyOne, glob_atoms(rest))
+    '[' :: '!' :: rest => glob_class(true, rest)
+    '[' :: '^' :: rest => glob_class(true, rest)
+    '[' :: rest => glob_class(false, rest)
+    c :: rest => glob_before(One(c), glob_atoms(rest))
+
+fn glob_skip_stars(cs : List(Char)) : List(Char) =
+  match cs of
+    '*' :: rest => glob_skip_stars(rest)
+    _ => cs
+
+-- A `]` in first position is a member of the class, not its end.
+fn glob_class(negated : Bool, cs : List(Char)) : Result(List(Atom), GlobError) =
+  match cs of
+    ']' :: rest => glob_members(negated, rest, [(']', ']')])
+    _ => glob_members(negated, cs, Nil)
+
+-- The ranges of a class, then the atoms after its `]`. Membership does not
+-- depend on the order the ranges are kept in.
+fn glob_members(
+  negated : Bool,
+  cs : List(Char),
+  ranges : List((Char, Char))
+) : Result(List(Atom), GlobError) =
+  match cs of
+    [] => Err(UnclosedClass)
+    ']' :: rest => glob_before(Among(negated, ranges), glob_atoms(rest))
+    ['\\'] => Err(UnclosedClass)
+    '\\' :: c :: rest => glob_members(negated, rest, Cons((c, c), ranges))
+    lo :: '-' :: ']' :: rest =>
+      glob_before(
+          Among(negated, Cons(('-', '-'), Cons((lo, lo), ranges))),
+          glob_atoms(rest),
+        )
+    lo :: '-' :: hi :: rest =>
+      if ord(hi) < ord(lo) then
+        Err(ReversedRange)
+      else
+        glob_members(negated, rest, Cons((lo, hi), ranges))
+    c :: rest => glob_members(negated, rest, Cons((c, c), ranges))
+
+-- One retry point is enough for a run of wildcards: the latest `**` is the
+-- only one whose extent is still open, since every earlier one was fixed by a
+-- match that came after it. So the walk is linear in pattern times path, not
+-- exponential in the number of wildcards.
+fn glob_walk(
+  segments : List(Segment),
+  names : List(String),
+  retry : Option((List(Segment), List(String)))
+) : Bool =
+  match segments of
+    Deep :: rest => glob_walk(rest, names, Some((rest, names)))
+    Name(atoms) :: rest =>
+      match names of
+        n :: more =>
+          if glob_name(atoms, chars(n), None) then
+            glob_walk(rest, more, retry)
+          else
+            glob_walk_retry(retry)
+        [] => false
+    [] =>
+      match names of
+        [] => true
+        _ => glob_walk_retry(retry)
+
+fn glob_walk_retry(retry : Option((List(Segment), List(String)))) : Bool =
+  match retry of
+    Some((segments, _ :: more)) =>
+      glob_walk(segments, more, Some((segments, more)))
+    _ => false
+
+fn glob_name(
+  atoms : List(Atom),
+  cs : List(Char),
+  retry : Option((List(Atom), List(Char)))
+) : Bool =
+  match atoms of
+    AnyRun :: rest => glob_name(rest, cs, Some((rest, cs)))
+    atom :: rest =>
+      match cs of
+        c :: more =>
+          if glob_accepts(atom, c) then
+            glob_name(rest, more, retry)
+          else
+            glob_name_retry(retry)
+        [] => false
+    [] =>
+      match cs of
+        [] => true
+        _ => glob_name_retry(retry)
+
+fn glob_name_retry(retry : Option((List(Atom), List(Char)))) : Bool =
+  match retry of
+    Some((atoms, _ :: more)) => glob_name(atoms, more, Some((atoms, more)))
+    _ => false
+
+fn glob_accepts(atom : Atom, c : Char) : Bool =
+  match atom of
+    One(d) => c == d
+    AnyOne => true
+    AnyRun => true
+    Among(negated, ranges) => not(glob_in(ranges, ord(c)) == negated)
+
+fn glob_in(ranges : List((Char, Char)), c : Int) : Bool =
+  match ranges of
+    [] => false
+    (lo, hi) :: rest => ord(lo) <= c && c <= ord(hi) || glob_in(rest, c)

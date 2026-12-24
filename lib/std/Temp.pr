@@ -1,0 +1,188 @@
+-- | Temp: scoped temporary directories and atomic replacement of a file.
+--
+-- Two brackets over the `Fs` capability of `Filesystem`.
+--
+-- `with_temp_dir` lends its body a directory nobody else has and removes it,
+-- and everything in it, when the body is done. Done means returned, and it also
+-- means abandoned: a handler that never resumes, a failure that unwinds, a
+-- cancelled task. The directory does not outlive the scope on any of those.
+--
+-- `replace_file` is how a build writes an output. The new contents are made
+-- beside the target, under a name no other build has, and moved over it in one
+-- step once they are complete. So at every moment the target is the whole old
+-- file or the whole new one:
+--
+-- - a producer that fails leaves the old file exactly as it was, and its error
+--   is the answer;
+-- - a scope that is abandoned halfway leaves the old file exactly as it was;
+-- - two builds replacing one target at once each stage in their own directory,
+--   and the target ends as one of the two outputs, never a mixture.
+--
+-- ```prism
+-- import Path (Path, relative, path_str)
+-- import Filesystem (Fs, with_fake_fs, write_text)
+--
+-- fn link(staged : Path) : Result(Unit, String) ! {Fs} =
+--   let _partial = write_text(staged, "half an executable")
+--   Err("link failed")
+--
+-- fn main() : Unit ! {IO} =
+--   let out = relative(["bin", "app"])
+--   match (with_fake_fs([(out, "old build")], \() -> replace_file(out, link))) of
+--     (answer, files) =>
+--       println(show(answer))
+--       println(show(map(\((p, s)) -> "{path_str(p)}={s}", files)))
+-- ```
+-- ```output
+-- Err(Temp.NotReplaced("link failed"))
+-- ["bin/app=old build"]
+-- ```
+--
+-- Staging happens in a hidden directory next to the target, named for it, so
+-- the final move never crosses a filesystem. The one way to leave such a
+-- directory behind is to kill the process outright, which runs no cleanup; the
+-- target is still whole, and the leftover is a dot-directory a later
+-- `remove_all` can take.
+
+import Path (Path, path, join, relative, parent, file_name)
+import Filesystem (
+  Fs, FsError, Refused, fresh_dir, remove_all, move_over, write_at
+)
+
+-- | Why `replace_file` left the target as it was. `NotReplaced` carries the
+-- producer's own error. `ReplaceFailed` is the filesystem refusing to stage or
+-- to install the new file.
+pub type ReplaceError(x)
+  = NotReplaced(x)
+  | ReplaceFailed(FsError)
+  deriving (Eq, Show)
+
+let temp_fallback_root : String = "/tmp"
+
+let temp_root_variable : String = "TMPDIR"
+
+-- | The host's directory for temporary files: `TMPDIR` when it names one,
+-- otherwise `/tmp`.
+pub fn temp_root() : Path ! {Env} =
+  match path(getenv(temp_root_variable)) of
+    Ok(p) =>
+      match file_name(p) of
+        Some(_) => p
+        None => temp_default_root()
+    Err(_) => temp_default_root()
+
+fn temp_default_root() : Path =
+  match path(temp_fallback_root) of
+    Ok(p) => p
+    Err(_) => relative(Nil)
+
+-- | Run `body` with a new, empty directory inside `dir` whose name starts with
+-- `prefix`, then remove the directory and all it holds. The removal happens
+-- however the body ends. `Err` means the directory could not be created, and
+-- then the body never ran.
+--
+-- ```prism
+-- import Path (Path, relative, join, path_str)
+-- import Filesystem (Fs, FsError, with_fake_fs, write_text)
+--
+-- fn scratch(tmp : Path) : Result(Unit, FsError) ! {Fs} =
+--   write_text(join(tmp, relative(["part.o"])), "partial")
+--
+-- fn main() : Unit ! {IO} =
+--   let work = relative(["work"])
+--   let seed = [(join(work, relative(["keep.txt"])), "kept")]
+--   match (with_fake_fs(seed, \() -> with_temp_dir(work, "scratch", scratch))) of
+--     (answer, files) =>
+--       println(show(answer))
+--       println(show(map(\((p, _)) -> path_str(p), files)))
+-- ```
+-- ```output
+-- Ok(Ok(()))
+-- ["work/keep.txt"]
+-- ```
+pub fn with_temp_dir(
+  dir : Path,
+  prefix : String,
+  body : (Path) -> a ! {Fs | e}
+) : Result(a, FsError) ! {Fs | e} =
+  match fresh_dir(dir, prefix) of
+    Err(x) => Err(x)
+    Ok(tmp) =>
+      handle body(tmp) with
+        return r => Ok(r)
+        finally => temp_discard(tmp)
+
+-- | `with_temp_dir` under the host's temporary root.
+pub fn with_scratch_dir(
+  prefix : String,
+  body : (Path) -> a ! {Fs, Env | e}
+) : Result(a, FsError) ! {Fs, Env | e} =
+  with_temp_dir(temp_root(), prefix, body)
+
+-- Cleanup has nobody to report to: the scope's own answer is already decided.
+fn temp_discard(tmp : Path) : Unit ! {Fs} =
+  match remove_all(tmp) of
+    _ => ()
+
+-- | Replace `target` with a file that `produce` writes. The producer is handed
+-- a path to write at, which is not the target. If it answers `Ok`, what it
+-- wrote is moved over the target in one step and its answer is returned. If it
+-- answers `Err`, or the scope is abandoned, the target is untouched. The
+-- directory that will hold the target must exist.
+--
+-- ```prism
+-- import Path (Path, relative, path_str)
+-- import Filesystem (Fs, FsError, with_fake_fs, write_text)
+--
+-- fn link(staged : Path) : Result(Unit, FsError) ! {Fs} =
+--   write_text(staged, "new build")
+--
+-- fn main() : Unit ! {IO} =
+--   let out = relative(["bin", "app"])
+--   match (with_fake_fs([(out, "old build")], \() -> replace_file(out, link))) of
+--     (answer, files) =>
+--       println(show(answer))
+--       println(show(map(\((p, s)) -> "{path_str(p)}={s}", files)))
+-- ```
+-- ```output
+-- Ok(())
+-- ["bin/app=new build"]
+-- ```
+pub fn replace_file(
+  target : Path,
+  produce : (Path) -> Result(a, x) ! {Fs | e}
+) : Result(a, ReplaceError(x)) ! {Fs | e} =
+  match (parent(target), file_name(target)) of
+    (Some(dir), Some(name)) =>
+      match (with_temp_dir(
+            dir,
+            ".{name}",
+            \(stage) -> temp_install(join(stage, relative([name])), target, produce),
+          )) of
+        Ok(r) => r
+        Err(refusal) => Err(ReplaceFailed(refusal))
+    _ => Err(ReplaceFailed(Refused(target, "not the path of a file")))
+
+fn temp_install(
+  staged : Path,
+  target : Path,
+  produce : (Path) -> Result(a, x) ! {Fs | e}
+) : Result(a, ReplaceError(x)) ! {Fs | e} =
+  match produce(staged) of
+    Err(declined) => Err(NotReplaced(declined))
+    Ok(made) =>
+      match move_over(staged, target) of
+        Ok(_) => Ok(made)
+        Err(refusal) => Err(ReplaceFailed(refusal))
+
+-- | Create or overwrite `target` with `bytes` so that no reader ever sees part
+-- of them: `replace_file` with a producer that writes `bytes`.
+pub fn write_atomic(target : Path, bytes : Buf) : Result(Unit, FsError) ! {Fs} =
+  match replace_file(target, \(staged) -> write_at(staged, bytes)) of
+    Ok(_) => Ok(())
+    Err(NotReplaced(refusal)) => Err(refusal)
+    Err(ReplaceFailed(refusal)) => Err(refusal)
+
+-- | `write_atomic` for text.
+pub fn write_text_atomic(target : Path, s : String) : Result(Unit, FsError) ! {Fs} =
+  write_atomic(target, buf_of_string(s))

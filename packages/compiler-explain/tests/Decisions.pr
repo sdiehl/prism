@@ -1,0 +1,39 @@
+import Compiler.Explain (
+  explain, Live, TooLarge, NoEvidence, Reference, SelfHosted
+)
+import Json (JObj, JStr, JInt, JArr)
+import Test (expect_equal, fail_with)
+
+fn node(key, v) = JObj([(key, v)])
+
+fn var_ref(x) = node("Var", JStr(x))
+
+fn sequence(a, name, b) = node("Bind", JArr([a, JStr(name), b]))
+
+fn check_case(backend, xs, body) =
+  let pat = node("Ctor", JArr([JStr("Box"), JArr(xs)]))
+  let tree = node("Case", JArr([var_ref("x"), JArr([JArr([pat, body])])]))
+  let r = explain(backend, "f", "fixture", tree, "unit")
+  match r.sites of
+    [s] => s.outcome
+    _ => fail_with("expected one site")
+
+fn product() = node("Ctor", JArr([JStr("Tiny"), JInt(0), JArr([JInt(1)])]))
+
+test fn smaller_products_fit_both_backends() =
+  let fields = [JStr("a"), JStr("b")]
+  expect_equal(NoEvidence, check_case(SelfHosted, fields, product()))
+  expect_equal(NoEvidence, check_case(Reference, fields, product()))
+  expect_equal(TooLarge, check_case(Reference, [], product()))
+
+test fn later_use_is_lexical() =
+  let body = sequence(product(), "y", var_ref("x"))
+  expect_equal(Live, check_case(Reference, [JStr("a")], body))
+  expect_equal(NoEvidence, check_case(Reference, [JStr("x")], body))
+  let shadow = sequence(product(), "x", var_ref("x"))
+  expect_equal(NoEvidence, check_case(Reference, [JStr("a")], shadow))
+
+test fn nested_binder_masks_use() =
+  let tail = sequence(JInt(0), "x", var_ref("x"))
+  let body = sequence(product(), "temp", tail)
+  expect_equal(NoEvidence, check_case(Reference, [JStr("a")], body))

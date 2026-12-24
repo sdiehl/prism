@@ -1,0 +1,142 @@
+-- | Structured compiler reports with plain, terminal and JSON renderers.
+-- Labels carry validated half-open byte spans in their own source files.
+import Data.SourceMap (
+  SourceSpan, span_source, source_path, line_column, source_line, span_start,
+  span_end
+)
+import Data.Pretty (text, pretty, join_docs, hardline)
+import Data.String (str_slice, split, str_join)
+import Data.List (map, reverse, range)
+import Terminal (Mode, Plain, Ansi, paint, Bold, Foreground, Red, Cyan, Yellow)
+import Json (JStr, JInt, JArr, JObj, encode)
+
+type Detail
+  = Label(Bool, SourceSpan, String)
+  | Note(String)
+  | Help(String)
+  | Edit(SourceSpan, String)
+
+-- | A diagnostic with an ordered list of details.
+opaque type Report = Report(String, String, String, List(Detail))
+
+-- | Start an error with a stable code.
+pub fn report_error(code, message) = Report("error", code, message, [])
+
+-- | Start a warning with a stable code.
+pub fn report_warning(code, message) = Report("warning", code, message, [])
+
+fn add_detail(detail, report) =
+  match report of
+    Report(level, code, msg, ds) => Report(level, code, msg, Cons(detail, ds))
+
+-- | Mark the source of the problem.
+pub fn primary(span, msg, report) = add_detail(Label(true, span, msg), report)
+
+-- | Mark related evidence, possibly in another file.
+pub fn secondary(span, msg, report) = add_detail(Label(false, span, msg), report)
+
+-- | Add contextual information.
+pub fn note(msg, report) = add_detail(Note(msg), report)
+
+-- | Suggest a next step.
+pub fn help(msg, report) = add_detail(Help(msg), report)
+
+-- | Suggest replacing a byte range. A zero-width span is an insertion.
+pub fn suggest(span, replacement, report) =
+  add_detail(Edit(span, replacement), report)
+
+-- Tabs occupy four columns. Count one column per other Unicode scalar.
+fn expand(s) = str_join("    ", split(ord('\t'), s))
+
+fn address(span) =
+  let file = span_source(span)
+  let (line, col) = line_column(file, span_start(span))
+  "{source_path(file)}:{line}:{col}"
+
+fn repeat_text(s, n) = concat_all(map(\(_) -> s, range(0, n)))
+
+fn label_text(mode, main, span, msg : String) =
+  let file = span_source(span)
+  let (line, col) = line_column(file, span_start(span))
+  let body =
+    match source_line(file, line) of
+      None => ""
+      Some(s) => s
+  let start = min(col - 1, byte_len(body))
+  let end = min(byte_len(body), start + span_end(span) - span_start(span))
+  let pad = repeat_text(" ", str_len(expand(str_slice(body, 0, start))))
+  let width = max(1, str_len(expand(str_slice(body, start, end))))
+  let marker =
+    if main then
+      "^"
+    else
+      "-"
+  let style =
+    if main then
+      Red
+    else
+      Cyan
+  let mark = paint(mode, [Foreground(style)], repeat_text(marker, width))
+  let gutter = repeat_text(" ", str_len(show(line)))
+  let more =
+    if span_end(span) - span_start(span) > end - start then
+      " …"
+    else
+      ""
+  "  --> {address(span)}\n{line} | {expand(body)}\n{gutter} | {pad}{mark} {msg}{more}"
+
+fn detail_text(mode, d) =
+  match d of
+    Label(main, span, msg) => label_text(mode, main, span, msg)
+    Note(msg) => "note: {msg}"
+    Help(msg) => "help: {msg}"
+    Edit(span, replacement) => "suggestion at {address(span)}: {replacement}"
+
+-- | Print the first line of each label with a continuation mark when
+-- the range spans multiple lines. Locations use one-based byte columns.
+pub fn render_report(mode : Mode, report : Report) : String =
+  match report of
+    Report(level, code, msg, ds) =>
+      let color =
+        if level == "error" then
+          Red
+        else
+          Yellow
+      let heading = paint(mode, [Bold, Foreground(color)], "{level}[{code}]")
+      let details = map(\(d) -> text(detail_text(mode, d)), reverse(ds))
+      pretty(join_docs(hardline(), Cons(text("{heading}: {msg}"), details)))
+
+-- | Plain output suitable for redirected streams.
+pub fn plain_report(report) = render_report(Plain, report)
+
+-- | Terminal output with ANSI color.
+pub fn color_report(report) = render_report(Ansi, report)
+
+fn located(kind, span, field, value) =
+  JObj([
+      ("kind", JStr(kind)),
+      ("file", JStr(source_path(span_source(span)))),
+      ("start", JInt(span_start(span))),
+      ("end", JInt(span_end(span))),
+      (field, JStr(value)),
+    ])
+
+fn detail_json(d) =
+  match d of
+    Label(main, span, msg) =>
+      located(if main then "primary" else "secondary", span, "message", msg)
+    Note(msg) => JObj([("kind", JStr("note")), ("message", JStr(msg))])
+    Help(msg) => JObj([("kind", JStr("help")), ("message", JStr(msg))])
+    Edit(span, replacement) => located("edit", span, "replacement", replacement)
+
+-- | Encode the same ordered details, retaining exact byte ranges.
+pub fn json_report(report) =
+  match report of
+    Report(level, code, msg, ds) =>
+      encode(JObj([
+          ("schema", JStr("prism-diagnostic-v1")),
+          ("severity", JStr(level)),
+          ("code", JStr(code)),
+          ("message", JStr(msg)),
+          ("details", JArr(map(detail_json, reverse(ds)))),
+        ]))

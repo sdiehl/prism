@@ -1,0 +1,12 @@
+import Project (..)
+
+fn config() : Project =
+  { project("prism-in-prism", "0.1.0")
+  | authors = ["Stephen Diehl <stephen.m.diehl@gmail.com>"]
+  , maintainers = ["stephen.m.diehl@gmail.com"]
+  , license = "MIT"
+  , description = Some("A Prism compiler written in Prism.")
+  , entry = "src/Main.pr"
+  , dependencies = [path_dependency("llvm", "../prism/packages/llvm")]
+  , lints = [lint_allow("L0203")]
+  }

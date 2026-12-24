@@ -1,0 +1,123 @@
+import Data.Bytes (bytes_empty, bytes_push, bytes_slice, hex_encode)
+import Data.Index (..)
+import Data.Environment (..)
+import Data.Worklist (..)
+import Data.String.Builder (..)
+import Data.Bytes.Builder (..)
+import Test (expect, expect_equal, expect_text)
+import Data.Name (fresh_binder, name_id, bound_name)
+import Control.Fresh (run_fresh)
+import Data.String (str_of_char, str_join)
+
+fn first_collision_keeps_both_origins() =
+  match index_by(fst, [("a", 1), ("b", 2), ("a", 3), ("a", 4)]) of
+    Err(Duplicate(k, first, next)) =>
+      expect_equal(("a", ("a", 1), ("a", 3)), (k, first, next))
+    Ok(_) => expect(false, "unexpected result")
+
+fn stable_groups_and_merges() =
+  let groups = group_by(fst, [("b", 1), ("a", 2), ("b", 3)])
+  expect_equal([("b", 1), ("b", 3)], map_lookup_default("b", [], groups))
+  let m = map_from_list_with(\(x, y) -> x - y, [(1, 10), (1, 3), (1, 2)])
+  expect_equal(5, map_lookup_default(1, 0, m))
+  let removed = map_alter(1, \(_) -> None, m)
+  expect_equal(0, map_lookup_default(1, 0, removed))
+  expect_equal(5, map_lookup_default(1, 0, m))
+  expect_equal(
+      7,
+      map_lookup_default(1, 0, map_alter(1, \(_) -> Some(7), removed)),
+    )
+
+fn exact_lengths() =
+  expect_equal(Some([(1, "a"), (2, "b")]), zip_exact([1, 2], ["a", "b"]))
+  expect_equal(None, zip_exact([1], ["a", "b"]))
+  expect_equal(None, zip_exact([1, 2], ["a"]))
+  let empty = range(0, 0)
+  expect_equal(Some([]), zip_exact(empty, empty))
+  match index_by(\(x) -> x, empty) of
+    Ok(m) => expect_equal(0, map_size(m))
+    Err(_) => expect(false, "unexpected result")
+
+fn collection_order() =
+  let xs = [1, 2, 3, 4]
+  expect_equal(
+      [2, 4],
+      filter_map(\(x) -> if x % 2 == 0 then Some(x) else None, xs),
+    )
+  expect_equal(
+      ([1, 3], [2, 4]),
+      partition_map(\(x) -> if x % 2 == 0 then Ok(x) else Err(x), xs),
+    )
+  expect_equal((10, [0, 1, 3, 6]), map_accum(\(s, x) -> (s + x, s), 0, xs))
+
+fn set_relations() =
+  let a = set_from_list([1, 2])
+  let b = set_from_list([3])
+  expect_equal(true, set_disjoint(a, b))
+  let both = set_unions([b, a, b])
+  expect_equal(true, set_subset(a, both))
+  expect_equal(false, set_disjoint(both, b))
+  expect_equal(false, set_subset(both, a))
+
+fn requeue_after_pop() =
+  let q = work_extend(work_empty(), [2, 1, 2])
+  match work_pop(q) of
+    None => expect(false, "unexpected result")
+    Some((x, rest)) =>
+      expect_equal(2, x)
+      expect_equal([1, 2], drain(work_push(rest, 2)))
+      expect_equal([2, 1], drain(q))
+
+fn drain(q : Worklist(Int)) =
+  match work_pop(q) of
+    None => []
+    Some((x, rest)) => Cons(x, drain(rest))
+
+type Local = ValueSpace
+
+fn lookup(env : Environment(Local, String)) =
+  match env_lookup(env, "x") of
+    None => (-1, "")
+    Some((b, v)) => (name_id(bound_name(b)), v)
+
+fn nested() =
+  let a = fresh_binder("x")
+  let b = fresh_binder("x")
+  let outer = env_bind(env_empty, a, "outer")
+  let inner = env_extend(outer, [(a, "first"), (b, "last")])
+  (lookup(inner), lookup(outer))
+
+fn lexical_snapshot() =
+  expect_equal(((1, "last"), (0, "outer")), run_fresh(nested))
+
+fn fragment_boundaries() =
+  let prefix = text_char(text_empty, 'λ')
+  let zero = str_of_char(chr(0))
+  expect_text("", str_join(",", []))
+  expect_text("λ", str_join(",", ["λ"]))
+  expect_text("λ{zero}{zero}β", str_join(zero, ["λ", "", "β"]))
+  expect_text("λβ", str_join("", ["λ", "β"]))
+  let b = text_int(text_join(prefix, zero, ["a", "b"]), -2)
+  expect_text("λa{zero}b-2\n", text_finish(text_line(b, "")))
+  expect_text("λ", text_finish(text_join(prefix, ",", [])))
+  expect_text("", text_finish(text_empty))
+
+fn binary_slices() =
+  let prefix = byte_text(byte_empty(), "λ")
+  let payload = bytes_push(bytes_push(bytes_push(bytes_empty, 1), 255), 0)
+  let b = byte_append(prefix, bytes_slice(payload, 1, 2))
+  expect_text("cebbff00", hex_encode(byte_finish(b)))
+  expect_text("cebb", hex_encode(byte_finish(prefix)))
+  expect_text("", hex_encode(byte_finish(byte_empty())))
+
+fn main() =
+  first_collision_keeps_both_origins()
+  stable_groups_and_merges()
+  exact_lengths()
+  collection_order()
+  set_relations()
+  requeue_after_pop()
+  lexical_snapshot()
+  fragment_boundaries()
+  binary_slices()
+  print(true)

@@ -1,0 +1,65 @@
+-- | Static interval index over half-open byte ranges in a single file.
+-- Balanced by start offset. Subtree end bounds prune unrelated ranges.
+import Data.List (sort_by, filter)
+import Data.Foldable (length)
+
+-- | An interval and its payload.
+pub type Interval(a) = Interval { lo: Int, hi: Int, value: a } deriving (Eq, Show)
+
+-- | An immutable interval tree.
+opaque type SpanMap(a) = VoidSpan | Branch(Int, SpanMap(a), Interval(a), SpanMap(a))
+
+let tree_halves = 2
+
+fn upper(tree) =
+  match tree of
+    VoidSpan => 0
+    Branch(n, _, _, _) => n
+
+fn balance_spans(
+  xs : List(Interval(a)),
+  n : Int
+) : (SpanMap(a), List(Interval(a))) =
+  if n <= 0 then
+    (VoidSpan, xs)
+  else
+    let half = n / tree_halves
+    let (left, rest) = balance_spans(xs, half)
+    match rest of
+      [] => (left, [])
+      x :: more =>
+        let (right, tail) = balance_spans(more, n - half - 1)
+        (
+            Branch(max(x.hi, max(upper(left), upper(right))), left, x, right),
+            tail,
+          )
+
+-- | Build in O(n log n). Ignore empty, reversed and negative ranges.
+pub fn span_map(xs : List(Interval(a))) : SpanMap(a) =
+  let sorted = sort_by(
+      \(a : Interval(a), b : Interval(a)) -> a.lo - b.lo,
+      filter(\(x : Interval(a)) -> x.lo >= 0 && x.lo < x.hi, xs),
+    )
+  fst(balance_spans(sorted, length(sorted)))
+
+fn overlaps(tree, lo, hi, out) =
+  match tree of
+    VoidSpan => out
+    Branch(stop, left, x, right) =>
+      if stop <= lo then
+        out
+      elif x.lo >= hi then
+        overlaps(left, lo, hi, out)
+      else
+        let rest = overlaps(right, lo, hi, out)
+        overlaps(left, lo, hi, if lo < x.hi then Cons(x, rest) else rest)
+
+-- | Intersections ordered by start, with input order breaking ties.
+pub fn span_overlaps(tree : SpanMap(a), lo : Int, hi : Int) : List(Interval(a)) =
+  if lo >= hi then
+    []
+  else
+    overlaps(tree, lo, hi, [])
+
+-- | Intervals containing a byte.
+pub fn spans_at(tree, offset) = span_overlaps(tree, offset, offset + 1)

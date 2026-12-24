@@ -537,3 +537,59 @@ list_ap([\(x) -> x + 1, \(x) -> x * 2], [10, 20])
 ```output
 [11, 21, 20, 40]
 ```
+
+### `filter_map`
+
+```prism,sig,h-4c47ab45c0ca931eb495964872194cf4b04dc73f7d00ad9e7f75a0ff48de6066
+filter_map : forall e0 a b. ((a) -> Option(b) ! {e0}, List(a)) -> List(b) ! {e0}
+```
+
+Collect successful projections in input order.
+
+### `partition_map`
+
+```prism,sig,h-60b012fea2703cb37f671eed3cf943bb90ba2692846d4ccaf588cdea7f963e65
+partition_map : forall e0 a b c. ((a) -> Result(b, c) ! {e0}, List(a)) -> (List(c), List(b)) ! {e0}
+```
+
+Separate errors on the left and successes on the right, preserving order.
+
+### `zip_exact`
+
+```prism,sig,h-51559494ee1f897cb94735393863647a51c0c7b7947c65e056f9887d9637b919
+zip_exact : forall a b. (List(a), List(b)) -> Option(List((a, b)))
+```
+
+Refuse a length mismatch in either direction.
+
+### `map_accum`
+
+```prism,sig,h-79d1ada89d26db5f4532589fd568c476147480c3717893d9ca3b70b5ec8e3797
+map_accum : forall e0 a b c. ((a, b) -> (a, c) ! {e0}, a, List(b)) -> (a, List(c)) ! {e0}
+```
+
+Thread state left to right and return final state and mapped values.
+
+### `fold_until`
+
+```prism,sig,h-ff337400f9a5bedb19e9993b3b4939018c4192391c7983e1aba49e7b78b7f865
+fold_until : forall e0 a b. ((a, b) -> Result(a, a) ! {e0}, a, List(b)) -> a ! {e0}
+```
+
+Fold left until a step returns Err(final), skipping the remaining input.
+
+### `sort_by`
+
+```prism,sig,h-f9e30bd7be4f8e27c14e741ea8a7bd3233e46bfed5c26349ea1705679a5f7c80
+sort_by : forall e0 a. ((a, a) -> Int ! {e0}, List(a)) -> List(a) ! {e0}
+```
+
+Stable merge sort using a negative, zero or positive comparison.
+
+### `dedup_by`
+
+```prism,sig,h-5a3a3bf4b2daec3247bcf3315fa496489f48dd4b8e8acb6f833ec0fd2a57307e
+dedup_by : forall e0 a. ((a, a) -> Bool ! {e0}, List(a)) -> List(a) ! {e0}
+```
+
+Keep the first of each adjacent run of equivalent elements. Sort first when equal elements are not already grouped.

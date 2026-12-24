@@ -1,0 +1,102 @@
+-- | Pure terminal styling. Choose a mode for each destination, then render
+-- text with no environment reads or writes inside the renderer.
+import Data.List (map)
+import Data.String (str_join, str_of_char)
+
+-- | Explicit choices override automatic detection.
+pub type ColorPolicy = Auto | Always | Never deriving (Eq, Show)
+
+-- | Plain emits the original text. Ansi adds SGR escapes.
+pub type Mode = Plain | Ansi deriving (Eq, Show)
+
+-- | The eight portable ANSI colors.
+pub type Color
+  = Black
+  | Red
+  | Green
+  | Yellow
+  | Blue
+  | Magenta
+  | Cyan
+  | White
+  deriving (Eq, Show)
+
+-- | Attributes and colors can be combined in one escape sequence.
+pub type Style
+  = Bold
+  | Dim
+  | Italic
+  | Underline
+  | Reverse
+  | Foreground(Color)
+  | Background(Color)
+  | Bright(Color)
+  | BrightBackground(Color)
+  deriving (Eq, Show)
+
+-- | Resolve color for one stream. Pass false for an unknown destination.
+-- A nonempty NO_COLOR or TERM=dumb disables automatic styling.
+pub fn color_mode(
+  policy : ColorPolicy,
+  tty : Bool,
+  term : String,
+  no_color : String
+) : Mode =
+  match policy of
+    Always => Ansi
+    Never => Plain
+    Auto =>
+      if tty && term /= "dumb" && no_color == "" then
+        Ansi
+      else
+        Plain
+
+let escape_code = 27
+
+fn color_digit(color : Color) : String =
+  match color of
+    Black => "0"
+    Red => "1"
+    Green => "2"
+    Yellow => "3"
+    Blue => "4"
+    Magenta => "5"
+    Cyan => "6"
+    White => "7"
+
+fn attribute(style : Style) : String =
+  match style of
+    Bold => "1"
+    Dim => "2"
+    Italic => "3"
+    Underline => "4"
+    Reverse => "7"
+    Foreground(c) => "3{color_digit(c)}"
+    Background(c) => "4{color_digit(c)}"
+    Bright(c) => "9{color_digit(c)}"
+    BrightBackground(c) => "10{color_digit(c)}"
+
+-- | Style one text fragment, resetting attributes after it. Empty fragments,
+-- empty style lists and plain output add no control bytes.
+--
+-- ```prism
+-- paint(color_mode(Auto, false, "xterm", ""), [Bold], "ready")
+-- ```
+-- ```output
+-- ready
+-- ```
+pub fn paint(mode : Mode, styles : List(Style), text : String) : String =
+  match (mode, styles) of
+    (Ansi, _ :: _) =>
+      if text == "" then
+        ""
+      else
+        let esc = str_of_char(chr(escape_code))
+        let codes = str_join(";", map(attribute, styles))
+        "{esc}[{codes}m{text}{esc}[0m"
+    _ => text
+
+-- | Join independently styled fragments. Keep the input text unstyled so
+-- the same message can be rendered for a terminal and a file.
+pub fn render_spans(mode : Mode, spans : List((List(Style), String))) : String =
+  concat_all(map(\(span) -> paint(mode, fst(span), snd(span)), spans))

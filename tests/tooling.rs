@@ -31,12 +31,18 @@ mod stable_lock;
 mod cert;
 #[path = "package/certificates.rs"]
 mod certificates;
+#[path = "package/manifest.rs"]
+mod manifest;
 #[path = "package/pkg.rs"]
 mod pkg;
 #[path = "package/pkg_transport.rs"]
 mod pkg_transport;
 #[path = "package/receipt.rs"]
 mod receipt;
+#[path = "package/resolve.rs"]
+mod resolve;
+#[path = "package/vendor.rs"]
+mod vendor;
 
 #[path = "store_pkg/store_coherence.rs"]
 mod store_coherence;

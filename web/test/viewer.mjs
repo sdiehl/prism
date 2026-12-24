@@ -520,10 +520,16 @@ check(
   JSON.stringify(hovers.slice(0, 4)),
 );
 check("and so are names in the body", hovers.filter(([n]) => n === "f").length >= 2);
+// Interning is a ratio, not a size: the table grows with the library, and what
+// must hold is that a type shared by many names is stored once.
+const typeSpans = index.defs.reduce(
+  (count, d) => count + decodeSpans(d.types, index.typeTable).length,
+  0,
+);
 check(
   "the types are interned, not repeated",
-  index.typeTable.length > 0 && index.typeTable.length < 3500,
-  `${index.typeTable.length} distinct`,
+  index.typeTable.length > 0 && index.typeTable.length * 8 < typeSpans,
+  `${index.typeTable.length} distinct for ${typeSpans} spans`,
 );
 const painted2 = viewer.body(typed);
 check("a local is hoverable but not a link", painted2.includes('class="ref ref--local"'));

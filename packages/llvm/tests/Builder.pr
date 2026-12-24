@@ -35,6 +35,18 @@ test fn escape_bytes_and_numeric_names() =
       render_value(RealBits(F64, 9223372036854775808u64)),
     )
 
+fn double_text(s, n) =
+  if n == 0 then
+    s
+  else
+    double_text(concat(s, s), n - 1)
+
+test fn long_identifier_and_late_escape() =
+  let name = double_text("A0._-$", 10)
+  expect_text("ptr @{name}", render_value(Global(name)))
+  expect_text("ptr @\"{name}\\CE\\BB\"", render_value(Global("{name}λ")))
+  expect_text("double 0x00000000000000AF", render_value(RealBits(F64, 175u64)))
+
 fn extra_return() =
   ret(Zero(i32))
   ret(Zero(i32))
@@ -46,6 +58,16 @@ fn late_instruction() =
 fn late_phi() =
   let x = add(Zero(i32), Zero(i32))
   ret(build(Phi(i32, [(x, "entry")])))
+
+fn duplicate_entry() =
+  jump("entry")
+  start_block("entry")
+  invalid_ir("resumed after duplicate label")
+
+test fn first_block_error_stops_construction() =
+  match define("bad", i32, [], duplicate_entry) of
+    Err(msg) => expect_text("duplicate block entry", msg)
+    Ok(_) => expect(false, "duplicate entry block accepted")
 
 test fn invalid_blocks_are_rejected() =
   expect(is_err(define("f", i32, [], \() -> ())), "missing return")

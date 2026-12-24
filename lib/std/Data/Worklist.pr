@@ -1,0 +1,31 @@
+-- | A persistent FIFO queue with at most one pending entry per key.
+import Data.Deque (Deque, deque_empty, deque_push_back, deque_pop_front)
+import Data.Set (set_empty, set_insert, set_member, set_delete)
+import Data.List (foldl)
+
+-- | Pending items in discovery order and their membership index.
+opaque type Worklist(k) = Pending(Deque(k), Map(k, Unit))
+
+-- | Start with no work.
+pub fn work_empty() : Worklist(k) = Pending(deque_empty(), set_empty)
+
+-- | Ignore a repeated key while it is pending.
+pub fn work_push(q : Worklist(k), key : k) : Worklist(k) given Ord(k) =
+  match q of
+    Pending(queue, seen) =>
+      if set_member(key, seen) then
+        q
+      else
+        Pending(deque_push_back(queue, key), set_insert(key, seen))
+
+-- | Schedule in input order.
+pub fn work_extend(q : Worklist(k), keys : List(k)) : Worklist(k) given Ord(k) =
+  foldl(work_push, q, keys)
+
+-- | Pop the oldest key and allow it to be scheduled again.
+pub fn work_pop(q : Worklist(k)) : Option((k, Worklist(k))) given Ord(k) =
+  match q of
+    Pending(queue, seen) =>
+      match deque_pop_front(queue) of
+        None => None
+        Some((key, rest)) => Some((key, Pending(rest, set_delete(key, seen))))

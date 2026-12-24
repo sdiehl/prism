@@ -1,0 +1,205 @@
+-- | Depth-first walks for recursive types deriving Plate. The prelude's
+-- "children" returns the immediate children in field order. Each walk
+-- visits siblings left to right and stores pending parents explicitly.
+import Control.Layer (lay_plate_rebuild)
+import Control.Rewrite (Rewrite, RwFix, rw_repeat)
+import Data.List (foldl, reverse)
+
+type Cursor(s, a, b) = Down(s, a) | Up(b)
+
+type Parent(s, a, b) = Parent(s, a, Int, List(b), List(a))
+
+-- A unary node already has its entire child list in order.
+fn finish_children(previous, last) =
+  match previous of
+    [] => [last]
+    _ => reverse(Cons(last, previous))
+
+fn walk(
+  scope : (s, a, Int) -> s,
+  visit : (s, a, List(b)) -> b ! {| e},
+  cursor : Cursor(s, a, b),
+  stack : List(Parent(s, a, b))
+) : b ! { | e} given Plate(a) =
+  match cursor of
+    Down(env, x) =>
+      match children(x) of
+        [] => walk(scope, visit, Up(visit(env, x, [])), stack)
+        kid :: rest =>
+          let parent = Parent(env, x, 1, [], rest)
+          walk(scope, visit, Down(scope(env, x, 0), kid), Cons(parent, stack))
+    Up(value) =>
+      match stack of
+        [] => value
+        Parent(env, x, _, done, []) :: outer =>
+          let result = visit(env, x, finish_children(done, value))
+          walk(scope, visit, Up(result), outer)
+        Parent(env, x, i, done, kid :: rest) :: outer =>
+          let parent = Parent(env, x, i + 1, Cons(value, done), rest)
+          walk(scope, visit, Down(scope(env, x, i), kid), Cons(parent, outer))
+
+-- | Compute each child's environment from the parent environment, parent
+-- node and zero-based child index. Scope extension is pure. Run the
+-- effectful visitor with the parent environment and child results in order.
+pub fn walk_scoped(
+  scope : (s, a, Int) -> s,
+  visit : (s, a, List(b)) -> b ! {| e},
+  initial : s,
+  root : a
+) : b ! { | e} given Plate(a) =
+  walk(scope, visit, Down(initial, root), [])
+
+-- | Fold a node and its ordered child results into a single result.
+pub fn fold_tree(
+  visit : (a, List(b)) -> b ! {| e},
+  root : a
+) : b ! { | e} given Plate(a) =
+  walk_scoped(
+      \(env, _, _) -> env,
+      \(_, x, results) -> visit(x, results),
+      (),
+      root,
+    )
+
+-- A transformation retains the original node and siblings, while a fold
+-- retains an environment and results of a potentially different type.
+type Frame(a) = Frame(a, List(a), List(a))
+
+fn transform_go(
+  visit : (a) -> a ! {| e},
+  first : Bool,
+  pos : Cursor(Unit, a, a),
+  stack : List(Frame(a))
+) : a ! { | e} given Plate(a) =
+  match pos of
+    Down(_, node) =>
+      let x =
+        if first then
+          visit(node)
+        else
+          node
+      match children(x) of
+        [] =>
+          transform_go(visit, first, Up(if first then x else visit(x)), stack)
+        kid :: rest =>
+          transform_go(
+              visit,
+              first,
+              Down((), kid),
+              Cons(Frame(x, [], rest), stack),
+            )
+    Up(value) =>
+      match stack of
+        [] => value
+        Frame(parent, left, []) :: outer =>
+          let x = lay_plate_rebuild(parent, finish_children(left, value))
+          transform_go(visit, first, Up(if first then x else visit(x)), outer)
+        Frame(parent, left, kid :: rest) :: outer =>
+          transform_go(
+              visit,
+              first,
+              Down((), kid),
+              Cons(Frame(parent, Cons(value, left), rest), outer),
+            )
+
+-- | Visit each node after transforming its children.
+pub fn bottom_up(visit : (a) -> a ! {| e}, root : a) : a ! { | e} given Plate(a) =
+  transform_go(visit, false, Down((), root), [])
+
+-- | Visit each node before descending into its replacement.
+pub fn top_down(visit : (a) -> a ! {| e}, root : a) : a ! { | e} given Plate(a) =
+  transform_go(visit, true, Down((), root), [])
+
+-- | Pure bottom-up transformation.
+pub fn transform(f : (a) -> a, root : a) : a given Plate(a) = bottom_up(f, root)
+
+-- | Effectful bottom-up transformation with the visitor's effect row.
+pub fn transform_m(f : (a) -> a ! {| e}, root : a) : a ! { | e} given Plate(a) =
+  bottom_up(f, root)
+
+fn gather(
+  project : (a) -> Option(b) ! {| e},
+  now : List(a),
+  later : List(List(a)),
+  out : List(b)
+) : List(b) ! { | e} given Plate(a) =
+  match now of
+    [] =>
+      match later of
+        [] => out
+        more :: rest => gather(project, more, rest, out)
+    x :: rest =>
+      let acc =
+        match project(x) of
+          None => out
+          Some(y) => Cons(y, out)
+      match children(x) of
+        [] => gather(project, rest, later, acc)
+        kids => gather(project, kids, Cons(rest, later), acc)
+
+-- | Project and retain successful results in preorder, including the root.
+pub fn collect_map(
+  project : (a) -> Option(b) ! {| e},
+  root : a
+) : List(b) ! { | e} given Plate(a) =
+  reverse(gather(project, [root], [], []))
+
+-- | Keep nodes satisfying the predicate in preorder.
+pub fn collect(
+  keep : (a) -> Bool ! {| e},
+  root : a
+) : List(a) ! { | e} given Plate(a) =
+  collect_map(\(x) -> if keep(x) then Some(x) else None, root)
+
+-- | All nodes in preorder, including the root.
+pub fn universe(root : a) : List(a) given Plate(a) =
+  collect_map(\(x) -> Some(x), root)
+
+fn restore(child : a, frame : Frame(a)) : a given Plate(a) =
+  match frame of
+    Frame(x, left, right) =>
+      let cs = foldl(\(rest, y) -> Cons(y, rest), Cons(child, right), left)
+      lay_plate_rebuild(x, cs)
+
+fn search(
+  rule : Rewrite(a, e),
+  x : a,
+  path : List(Frame(a)),
+  entering : Bool
+) : Option(a) ! { | e} given Plate(a) =
+  if entering then
+    match rule(x) of
+      Some(y) => Some(foldl(\(child, frame) -> restore(child, frame), y, path))
+      None =>
+        match children(x) of
+          [] => search(rule, x, path, false)
+          kid :: rest => search(rule, kid, Cons(Frame(x, [], rest), path), true)
+  else
+    match path of
+      [] => None
+      Frame(parent, _, []) :: rest => search(rule, parent, rest, false)
+      Frame(parent, left, next :: right) :: rest =>
+        search(
+            rule,
+            next,
+            Cons(Frame(parent, Cons(x, left), right), rest),
+            true,
+          )
+
+-- | Apply the first successful rule in preorder. Rebuild only the path to
+-- the match. Return None when every node declined.
+pub fn rewrite_once(
+  rule : Rewrite(a, e),
+  root : a
+) : Option(a) ! { | e} given Plate(a) =
+  search(rule, root, [], true)
+
+-- | Repeat preorder rewrites up to the given fuel. As in rw_repeat, a
+-- final probe distinguishes convergence from exhaustion. A rule must
+-- return None for no change. The probe's effects are observable.
+pub fn rewrite_fixpoint(
+  rule : Rewrite(a, e),
+  fuel : Int,
+  root : a
+) : RwFix(a) ! { | e} given Plate(a) =
+  rw_repeat(\(x) -> rewrite_once(rule, x), fuel, root)

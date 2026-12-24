@@ -5,7 +5,33 @@ use crate::cli::type_query::{default_search_limit, default_synth_depth, default_
 use crate::cli::{self, CmdResult, ExampleStdin};
 use crate::core::opt::OptimizationPlan;
 use crate::error::Error;
-use clap::{Parser, Subcommand};
+use clap::{Args, Parser, Subcommand};
+
+#[derive(Args, Debug)]
+struct AllocationArgs {
+    function: String,
+    /// Source file or project, defaulting to the enclosing project
+    file: Option<PathBuf>,
+    /// Join per-site counts from a matching allocation profile
+    #[arg(long)]
+    profile: Option<PathBuf>,
+    /// Emit a versioned decision document
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Args, Debug)]
+struct ComparisonArgs {
+    function: String,
+    /// Current allocation profile
+    profile: PathBuf,
+    /// Baseline allocation profile
+    #[arg(long)]
+    against: PathBuf,
+    /// Emit a versioned comparison document
+    #[arg(long)]
+    json: bool,
+}
 
 const DEFAULT_EXAMPLES_DIR: &str = "examples";
 
@@ -172,7 +198,7 @@ enum Cmd {
     },
     /// Compile the enclosing project to a native binary
     Build {
-        /// Where to start the search for the project's `prism.toml`
+        /// Where to start the search for the project's manifest
         #[arg(default_value = ".")]
         path: PathBuf,
         /// Output path for the compiled binary
@@ -187,7 +213,7 @@ enum Cmd {
     },
     /// Remove the build-artifact directory (`target/`)
     Clean {
-        /// Where to start the search for the project's `prism.toml`
+        /// Where to start the search for the project's manifest
         #[arg(default_value = ".")]
         path: PathBuf,
     },
@@ -266,6 +292,10 @@ enum Cmd {
         #[arg(long)]
         require_agreement: bool,
     },
+    /// Explain constructor reuse for one surviving function, without running the program
+    WhyAlloc(AllocationArgs),
+    /// Compare whole-workload timings and per-site decisions in two allocation profiles
+    WhySlower(ComparisonArgs),
     /// Print one pipeline phase artifact
     ///
     /// PHASE is one of: tokens, ast, syntax-tokens, surface-syntax, syntax-diagnostics,
@@ -280,7 +310,7 @@ enum Cmd {
     ///
     /// With no revisions, diff the enclosing project's Git HEAD against the
     /// working tree. Two source revisions (a `.pr` file, directory, or
-    /// `prism.toml`) diff by Core hash; two `.plineage` sidecars by logical key.
+    /// `prism.pr` or `prism.toml`) diff by Core hash; two `.plineage` sidecars by logical key.
     Diff {
         /// The old revision, or a `.plineage` sidecar (requires NEW)
         #[arg(requires = "new")]
@@ -324,7 +354,7 @@ enum Cmd {
     },
     /// Generate Markdown API docs from doc comments
     Docs {
-        /// Project directory, `prism.toml`, or `.pr` file to document
+        /// Project directory, manifest, or `.pr` file to document
         #[arg(default_value = ".")]
         path: PathBuf,
         /// Output directory (default: `<project>/target/docs`)
@@ -353,7 +383,7 @@ enum Cmd {
     },
     /// Write the code index a program viewer reads
     Index {
-        /// Project directory, `prism.toml`, or `.pr` file to index
+        /// Project directory, manifest, or `.pr` file to index
         #[arg(default_value = ".")]
         path: PathBuf,
         /// Compare two committed index artifacts instead of writing one: which
@@ -607,7 +637,7 @@ enum PkgCmd {
     },
     /// Sign and log a name -> root pointer at a tag
     Publish {
-        /// The project directory, `prism.toml`, or `.pr` file to publish
+        /// The project directory, manifest, or `.pr` file to publish
         file: PathBuf,
         /// The git tag this release is cut at (an opaque label, never a range)
         #[arg(long)]
@@ -618,6 +648,13 @@ enum PkgCmd {
         /// Canonical package identity signed into the index (default: published name)
         #[arg(long)]
         origin: Option<String>,
+    },
+    /// Bundle a dependency into `vendor/` and pin it, so it builds offline
+    Vendor {
+        /// The dependency name
+        name: String,
+        /// The package directory to bundle (default: the dependency's own path)
+        dir: Option<PathBuf>,
     },
     /// Re-verify published roots against the store
     Audit {
@@ -632,7 +669,7 @@ enum PkgCmd {
     },
     /// Materialize a namespace to a canonical `.pr` file
     Export {
-        /// The project directory, `prism.toml`, or `.pr` file to export
+        /// The project directory, manifest, or `.pr` file to export
         file: PathBuf,
         /// Output directory for the `.pr` projection and its manifest
         #[arg(short, long)]
@@ -660,7 +697,7 @@ enum PkgCmd {
     },
     /// Regenerate the package's usage summary and write `usage-summary.md`
     AcceptUsage {
-        /// The package project directory, `prism.toml`, or `.pr` file
+        /// The package project directory, manifest, or `.pr` file
         #[arg(default_value = ".")]
         path: PathBuf,
     },
@@ -1061,7 +1098,7 @@ fn dispatch(cmd: Cmd, cfg: &crate::Config) -> CmdResult {
                 (None, None) => Err((
                     Error::ResolveCommand(
                         "`prism run` requires FILE, `--examples`, or an enclosing project \
-                     (`prism.toml`)"
+                     (`prism.pr` or `prism.toml`)"
                             .into(),
                     ),
                     String::new(),
@@ -1146,14 +1183,14 @@ fn dispatch(cmd: Cmd, cfg: &crate::Config) -> CmdResult {
             watch,
         } => {
             // `build` is the project verb: locate the nearest enclosing
-            // `prism.toml` and compile it. A single file compiles via
+            // manifest and compile it. A single file compiles via
             // `prism <file.pr>`. Canonicalize first so the default `.` has real
             // parent components to walk up through.
             let start = path.canonicalize().unwrap_or(path);
             let manifest = crate::project::find_manifest(&start).ok_or_else(|| {
                 (
                     Error::ResolveCommand(
-                        "no prism.toml found: `prism build` compiles a project; \
+                        "no prism.pr or prism.toml found: `prism build` compiles a project; \
                          compile a single file with `prism <file.pr>`"
                             .into(),
                     ),
@@ -1213,6 +1250,14 @@ fn dispatch(cmd: Cmd, cfg: &crate::Config) -> CmdResult {
             solvers,
             require_agreement,
         } => cli::verify_cmd(&file, &solver, &solvers, require_agreement, cfg),
+        Cmd::WhyAlloc(a) => cli::why_alloc::run(
+            &a.function,
+            a.file.as_deref(),
+            a.profile.as_deref(),
+            a.json,
+            cfg,
+        ),
+        Cmd::WhySlower(a) => cli::why_alloc::compare(&a.function, &a.profile, &a.against, a.json),
         Cmd::Dump { phase, file } => cli::dump_cmd(&phase, &file, cfg),
         Cmd::Diff { old, new, json } => {
             cli::lineage::diff_cmd(old.as_deref(), new.as_deref(), json, cfg)
@@ -1342,6 +1387,7 @@ fn dispatch_pkg(pkg: PkgCmd, cfg: &crate::Config) -> CmdResult {
         PkgCmd::Init => cli::pkg::init(),
         PkgCmd::Add { target } => cli::pkg::add(&target, cfg),
         PkgCmd::Why { target } => cli::pkg::why(&target, cfg),
+        PkgCmd::Vendor { name, dir } => cli::pkg::vendor(&name, dir.as_deref(), cfg),
         PkgCmd::Export { file, out } => cli::pkg::export(&file, out, cfg),
         PkgCmd::Publish {
             file,

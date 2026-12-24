@@ -329,7 +329,7 @@ Skeletons concatenate with no separator, so a digit run sitting beside a neighbo
 
 ### `bind_nameless`
 
-```prism,sig,h-cd3c257812321ebad8459fb748e28ad580192101ad7efc228cf4ee38ce17ff6e
+```prism,sig,h-2e27e94315fee30fb7e2c433b3cd9cff8b1c42dfe2961037a22f163055fbe57f
 bind_nameless : ((String) -> String, Data.Bind.Nameless) -> String
 ```
 
@@ -347,7 +347,7 @@ bind_nameless(\(x) -> x, NScope(["a"], NSeq([NTok("lam"), NRef("a")])))
 
 ### `bind_nameless_show`
 
-```prism,sig,h-c34a15e7ff5292ec016bfb8cd426495f6530aee90a4da3feda135b174499f5e2
+```prism,sig,h-1e47e709640ccd88a40efa887852aa1f9e1555cdb958cf38d6ede7cc03a038c5
 bind_nameless_show : (Data.Bind.Nameless) -> String
 ```
 
@@ -365,7 +365,7 @@ f4:freeb0;
 
 ### `bind_alpha_eq`
 
-```prism,sig,h-ae4eb48f2e2edb0c3c4f402fd5589530c18fe90ab4cf1854d204d10d92e0da70
+```prism,sig,h-79fc42c85f78d852170b10d27dc12c14c16fcf56b029a42c952ec432dbdc8820
 bind_alpha_eq : (Data.Bind.Nameless, Data.Bind.Nameless) -> Bool
 ```
 

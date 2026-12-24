@@ -1,0 +1,3 @@
+import Geo (area)
+
+fn main() = println(show(area(3, 4)))

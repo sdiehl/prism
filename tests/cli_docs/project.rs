@@ -391,6 +391,56 @@ fn check_explicit_file_checks_that_file_without_project() {
     let _ = fs::remove_dir_all(&dir);
 }
 
+// A file that is not the manifest's entry still builds as one: it imports what
+// the package around it imports, from wherever in the package it sits.
+#[test]
+fn check_explicit_file_sees_the_enclosing_project() {
+    let dir = env::temp_dir().join(format!("prism_check_second_entry_{}", process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(dir.join("src")).unwrap();
+    fs::create_dir_all(dir.join("tools")).unwrap();
+    let geometry = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/projects/geometry");
+    fs::write(
+        dir.join("prism.toml"),
+        format!(
+            r#"[package]
+name = "twoentries"
+version = "0.0.0"
+authors = ["Test Author <test@example.com>"]
+maintainers = ["test@example.com"]
+license = "MIT"
+
+[bin]
+entry = "src/main.pr"
+
+[dependencies]
+geometry = {{ path = "{geometry}" }}
+"#
+        ),
+    )
+    .unwrap();
+    fs::write(
+        dir.join("src").join("main.pr"),
+        include_str!("../fixtures/programs/shared/unit_main.pr"),
+    )
+    .unwrap();
+    let second = dir.join("tools").join("area.pr");
+    fs::write(&second, include_str!("../projects/withdep/src/main.pr")).unwrap();
+
+    let out = prism().arg("check").arg(&second).output().unwrap();
+    assert_success(&out);
+
+    // Without the manifest the same file is a standalone program again.
+    fs::remove_file(dir.join("prism.toml")).unwrap();
+    let out = prism().arg("check").arg(&second).output().unwrap();
+    assert!(
+        !out.status.success(),
+        "the dependency should be gone: {out:?}"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn diff_without_paths_semantically_compares_project_head_to_worktree() {
     if !have_git() {

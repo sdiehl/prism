@@ -484,7 +484,13 @@ fn run_front_located(
     request: FrontRequest,
 ) -> Result<Front, Error> {
     let opts = request.policy();
-    let Some(session) = cfg.session().filter(|_| !cfg.flags().testing_proposal()) else {
+    // Discovery visits each root once and each test has its own synthetic entry.
+    // Retaining every whole-program front pins all their dependency closures.
+    // Keep the session for module reuse, but let each test front die with its caller.
+    let Some(session) = cfg
+        .session()
+        .filter(|_| cfg.mode() != BuildMode::Test && !cfg.flags().testing_proposal())
+    else {
         return run_front_uncached(src, roots, cfg, opts);
     };
     let loaded = if cfg.timing().is_none() {
@@ -985,6 +991,19 @@ mod typed_pass_route_tests {
     use crate::core::OptLevel;
     use crate::lineage::QueryKind;
     use crate::CompilerSession;
+
+    #[test]
+    fn test_roots_do_not_accumulate_in_the_session() {
+        let session = CompilerSession::new();
+        let mut cfg = Config::default().with_session(session.clone());
+        cfg.set_mode(BuildMode::Test);
+        for value in [1, 2, 1] {
+            let source = format!("fn main() : Int = {value}\n");
+            run_front(&source, &[], &cfg, FrontRequest::Full).expect("test front");
+        }
+        assert_eq!(session.stats().writes, 0);
+        assert_eq!(session.stats().hits, 0);
+    }
 
     #[test]
     fn front_retains_the_verified_full_typed_pre_result_across_session_clones() {

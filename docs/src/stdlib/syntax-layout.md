@@ -12,7 +12,7 @@ The pipeline mirrors the compiler exactly: `lex_raw` (Syntax.Lex) yields the dec
 
 ### `layout_tokens`
 
-```prism,sig,h-faf0d92c5fbfa9c1e1902d9735fd99cb43b93a51c7a36650c080a6a756175eda
+```prism,sig,h-c7359302016f34d394626339d1c233b43889d5cda1fc8ad716a98ab700435c36
 layout_tokens : (String, List(Syntax.Token.Token)) -> List(Syntax.Token.Token)
 ```
 
@@ -20,7 +20,7 @@ Apply layout to the raw tokens of the same source text.
 
 ### `layout`
 
-```prism,sig,h-09b995284412253127c05e0e624fab5260de74ca34234912c328b12fe5f572a0
+```prism,sig,h-2e4eddd711479cf2e267439d2348c984371fea1f35f398ae8d9bd0806b8cfaca
 layout : (String) -> Result(List(Syntax.Token.Token), Syntax.Lex.LexError)
 ```
 

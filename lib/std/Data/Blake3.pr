@@ -1,0 +1,43 @@
+-- | BLAKE3 content digests using the same unkeyed, 32-byte hash as the
+-- runtime. Hash the exact bytes of an artifact, without type tags.
+import Data.Bytes (Bytes, bytes_hash, hex_decode, hex_encode, bytes_length)
+
+-- | A canonical lowercase hexadecimal BLAKE3 digest.
+opaque type Digest = Digest(String) deriving (Eq, Show)
+
+let hex_digits_per_byte = 2
+
+let digest_size = 32
+
+-- | Hash UTF-8 text, including embedded NULs.
+pub fn hash_text(s : String) : Digest = Digest(blake3(s))
+
+-- | Hash a binary payload.
+pub fn hash_bytes(bs : Bytes) : Digest = Digest(bytes_hash(bs))
+
+-- | The canonical spelling used by the content store.
+pub fn digest_hex(d : Digest) : String =
+  match d of
+    Digest(s) => s
+
+-- | Validate and normalize an external hexadecimal digest.
+pub fn parse_digest(s : String) : Option(Digest) =
+  if str_len(s) == digest_size * hex_digits_per_byte then
+    match hex_decode(s) of
+      None => None
+      Some(bs) => Some(Digest(hex_encode(bs)))
+  else
+    None
+
+-- | Check the exact digest length before accepting binary input.
+pub fn digest_from_bytes(bs : Bytes) : Option(Digest) =
+  if bytes_length(bs) == digest_size then
+    Some(Digest(hex_encode(bs)))
+  else
+    None
+
+-- | The raw bytes of a validated digest.
+pub fn digest_bytes(d : Digest) : Bytes ! {Fail} =
+  match hex_decode(digest_hex(d)) of
+    Some(bs) => bs
+    None => fail()

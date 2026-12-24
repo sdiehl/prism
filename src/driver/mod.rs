@@ -75,9 +75,9 @@ mod tests;
 mod timing;
 mod verify;
 pub use artifact::{ArtifactBackend, ArtifactField, ArtifactIdentity, ArtifactRow};
-#[cfg(feature = "native")]
-pub use build::explain_downstream_queries;
 pub use build::rc_balanced;
+#[cfg(feature = "native")]
+pub use build::{allocation_subject, explain_downstream_queries};
 #[cfg(feature = "native")]
 pub use build::{
     build, build_at, build_on, build_on_report, emit_ir, verify_backend_recomposition_on,

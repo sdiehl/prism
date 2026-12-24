@@ -14,11 +14,11 @@ In the bounds below, `n` and `m` are byte lengths and `c` is a codepoint count. 
 
 ### `str_join`
 
-```prism,sig,h-fb10cd03b21d411ba62ce07e35945588e63654c353198b8563f3b18f5d125bb2
+```prism,sig,h-ccca632e6533736ef159ce09b34b2e90ae149ae7266187acdb9861ff88e05bde
 str_join : (String, List(String)) -> String
 ```
 
-Join a list of strings, placing `sep` between adjacent elements. Time complexity: O(kN) in the worst case for `k` strings and `N` output bytes, because the immutable suffix is copied repeatedly.
+Join a list of strings, placing `sep` between adjacent elements. Time complexity: O(k + N) for `k` strings and `N` output bytes.
 
 ```prism,mod=Data.String
 str_join(", ", ["a", "b", "c"])
@@ -78,11 +78,11 @@ pad_right("42", 5)
 
 ### `lines_of`
 
-```prism,sig,h-7bf13cb8a7e1a660bd25da54a009a27dde48f532975c8321a58f48af9b3ed380
+```prism,sig,h-b45851286a5791297d2168a32b378b2380fe21bea42064f0ac63cb05d3db788f
 lines_of : (List(String)) -> String
 ```
 
-Join a list of strings with newlines between them. Time complexity: the same O(kN) worst-case bound as `str_join`.
+Join a list of strings with newlines between them. Time complexity: the same O(k + N) bound as `str_join`.
 
 ```prism,mod=Data.String
 lines_of(["one", "two"])

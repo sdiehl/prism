@@ -251,3 +251,67 @@ map_values(map_map_values(\(v) -> v + 1, map_from_list([(1, 10), (2, 20)])))
 ```output
 [11, 21]
 ```
+
+### `map_alter`
+
+```prism,sig,h-b1860795bda0c5626c8baeb5e9e656f49c9cd414c538b6d692c72aa3814fd418
+map_alter : forall a b c. (b, (Option(c)) -> Option(c), Map(b, c, a)) -> Map(b, c, a) given Ord(b)
+```
+
+Update, insert or remove a binding. The callback sees the previous entry.
+
+### `map_lookup_default`
+
+```prism,sig,h-22fa8397ee0e03384e11d4729c106f7e15f5023c9d70c80034bc7edf76faaff5
+map_lookup_default : forall a b c. (b, c, Map(b, c, a)) -> c given Ord(b)
+```
+
+Return the fallback only for absent keys.
+
+### `map_insert_with`
+
+```prism,sig,h-cd233218eb425f0a73aa3fe6d03c106c6a8e8844ae96d8e10c3246b6d90ea20a
+map_insert_with : forall a b c. ((b, b) -> b, c, b, Map(c, b, a)) -> Map(c, b, a) given Ord(c)
+```
+
+Combine the existing value on the left with the incoming value on the right.
+
+### `map_from_list_with`
+
+```prism,sig,h-47311fa648eab98f964c92336015b7d6fb6da5a820ac93b7f2c6a55270a24d6a
+map_from_list_with : forall a b c. ((b, b) -> b, List((c, b))) -> Map(c, b, a) given Ord(c)
+```
+
+Merge repeated keys from left to right in input order.
+
+### `map_adjust`
+
+```prism,sig,h-0c41d0bbb9407b140a4c1c1d233be72dd302cb1c110abac1f9b3b4f524b475e5
+map_adjust : forall a b c. (b, (c) -> c, Map(b, c, a)) -> Map(b, c, a) given Ord(b)
+```
+
+Transform an existing binding. Leave a missing key absent.
+
+### `map_union_with`
+
+```prism,sig,h-03d3262e56a890a97c4fc7e54213665e947dc6cf286cf165a9eeca207f1a59ce
+map_union_with : forall a b c d. ((c, c) -> c, Map(d, c, a), Map(d, c, b)) -> Map(d, c, a) given Ord(d)
+```
+
+Merge maps, passing the left value before the right value on conflicts.
+
+### `map_difference`
+
+```prism,sig,h-809a876507c83b886b0584e92adb1065e0f078f225bac4cadeb0ff48085a6223
+map_difference : forall a b c d e. (Map(c, d, a), Map(c, e, b)) -> Map(c, d, a) given Ord(c)
+```
+
+Remove all keys present in the right map, regardless of their values.
+
+### `map_traverse`
+
+```prism,sig,h-5e4f4994f6459fd568f4ca1056d5cebe911c0ff1e5bd0d91010f81c976f2eec1
+map_traverse : forall e0 a b c d e. ((c, d) -> e ! {e0}, Map(c, d, a)) -> Map(c, e, b) ! {e0}
+```
+
+Visit bindings in ascending key order, preserving the tree shape.

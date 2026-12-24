@@ -1,0 +1,104 @@
+-- | Simultaneous capture-avoiding substitution for named syntax.
+-- Expose variable occurrences, single binders and ordinary child lists.
+-- Encode a multi-binder as nested binders. A replacement is inserted once.
+import Data.Map (
+  map_empty, map_insert, map_lookup_default, map_delete, map_values, map_keys
+)
+import Data.Set (
+  set_delete, set_union, set_member, set_insert, set_from_list, set_unions
+)
+import Data.List (map)
+
+-- | A binding scopes over its body only.
+pub type BindingView(a)
+  = UseName(String)
+  | BindName(String, a)
+  | Subterms(List(a))
+  deriving (Eq, Show)
+
+-- | The client owns the syntax, including any annotations to preserve
+-- when rebuilding a binder or an ordinary node.
+pub type BindingSyntax(a) = BindingSyntax {
+  inspect: (a) -> BindingView(a),
+  variable: (String) -> a,
+  binder: (a, String, a) -> a,
+  rebuild_node: (a, List(a)) -> a
+}
+
+fn names_of(
+  syntax : BindingSyntax(a),
+  x : a,
+  bound : Bool
+) : Map(String, Unit) =
+  match (syntax.inspect)(x) of
+    UseName(k) => set_from_list([k])
+    BindName(k, body) =>
+      let names = names_of(syntax, body, bound)
+      if bound then
+        set_insert(k, names)
+      else
+        set_delete(k, names)
+    Subterms(kids) =>
+      set_unions(map(\(child) -> names_of(syntax, child, bound), kids))
+
+-- | Names not bound in the given term.
+pub fn free_names(syntax, x) = names_of(syntax, x, false)
+
+fn unused(taken, base : String, i : Int) =
+  let k = "{base}{i}"
+  if set_member(k, taken) then
+    unused(taken, base, i + 1)
+  else
+    k
+
+fn replace_names(
+  syntax : BindingSyntax(a),
+  replacements : Map(String, a),
+  taken : Map(String, Unit),
+  x : a
+) : a =
+  match (syntax.inspect)(x) of
+    UseName(k) => map_lookup_default(k, x, replacements)
+    Subterms(kids) =>
+      (syntax.rebuild_node)(
+          x,
+          map(\(c) -> replace_names(syntax, replacements, taken, c), kids),
+        )
+    BindName(k, body) =>
+      let active = map_delete(k, replacements)
+      let capture =
+        set_unions(map(\(v) -> free_names(syntax, v), map_values(active)))
+      if set_member(k, capture) then
+        let fresh = unused(taken, k, 1)
+        let next = map_insert(k, (syntax.variable)(fresh), active)
+        (syntax.binder)(
+            x,
+            fresh,
+            replace_names(syntax, next, set_insert(fresh, taken), body),
+          )
+      else
+        (syntax.binder)(x, k, replace_names(syntax, active, taken, body))
+
+-- | Substitute simultaneously. Alpha-renaming avoids the input names,
+-- replacement names and substitution domain.
+pub fn substitute(
+  syntax : BindingSyntax(a),
+  replacements : Map(String, a),
+  x : a
+) : a =
+  let names = map(\(v) -> names_of(syntax, v, true), map_values(replacements))
+  let taken =
+    set_union(names_of(syntax, x, true), set_from_list(map_keys(replacements)))
+  replace_names(syntax, replacements, set_union(taken, set_unions(names)), x)
+
+-- | Rename free occurrences only, avoiding capture at intervening binders.
+pub fn rename_free(
+  syntax : BindingSyntax(a),
+  old : String,
+  new : String,
+  x : a
+) : a =
+  if old == new then
+    x
+  else
+    substitute(syntax, map_insert(old, (syntax.variable)(new), map_empty), x)

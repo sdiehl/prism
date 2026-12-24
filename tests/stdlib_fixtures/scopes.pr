@@ -1,0 +1,99 @@
+import Control.Scope (..)
+import Control.Fresh (run_fresh, Fresh)
+import Control.Reader (Reader)
+import Data.NameSupply (..)
+import Data.Environment (Environment, env_empty)
+import Data.Name (Binder)
+import Data.String.Builder (..)
+import Control.State (State, run_state, put)
+import Control.Checkpoint (..)
+import Control.Writer (exec_writer, tell)
+import Test (expect_text, expect_equal)
+import Control.Query (queries, query)
+import Incr as I
+
+type Namespace = Local
+
+fn read_x() : Int ! {Reader(Environment(Namespace, Int))} =
+  match lookup_binding("x") of
+    None => 0
+    Some((_, x)) => x
+
+effect Choice
+  choose() : Bool
+
+fn choose_read() =
+  if choose() then
+    with_binding("x", 3, read_x)
+  else
+    read_x()
+
+fn resumed() =
+  handle with_binding("x", 2, choose_read) with
+    choose() resume k => append(k(true), k(false))
+    return n => [n]
+
+effect Abort
+  never stop() : Unit
+
+fn after_abort() =
+  handle with_binding("x", 8, \() -> stop()) with
+    never stop() => read_x()
+    return _ => 0
+
+fn scoped() =
+  let outer = after_abort()
+  let results = resumed()
+  let inner =
+    with_recursive([("y", 4), ("x", 5)], \(bs) -> (length(bs), read_x()))
+  ((outer, results), inner, read_x())
+
+fn names() =
+  let (a, s) = supply_binder(name_supply(["x", "x1"]), "x")
+  let (b, _) = supply_binder(s, "x")
+  (spelling(a), spelling(b))
+
+fn spelling(b : Binder(Namespace)) = b.hint
+
+fn emit() =
+  write_join(",", ["a", "b"])
+  write_char('λ')
+  write_int(17)
+  write_lines(["", "end"])
+
+fn staged() : Result(Int, String) ! {State(Int)} =
+  put(9)
+  Err("decline")
+
+fn attempt() =
+  let initial = checkpoint()
+  let result = speculate(staged)
+  let current = checkpoint()
+  rollback(initial)
+  (result, current)
+
+fn demands() =
+  let x = I.input(2)
+  let table = queries(\(k) -> I.get(x) + k)
+  let (t, a) = query(table, 3)
+  let (u, b) = query(t, 3)
+  I.set(x, 4)
+  let (_, c) = query(u, 3)
+  (a, b, c)
+
+fn main() =
+  expect_equal(("x2", "x3"), run_fresh(names))
+  expect_equal(
+      ((1, [3, 2]), (2, 5), 1),
+      run_fresh(
+          \() -> run_scope(env_empty, \() -> with_binding("x", 1, scoped)),
+        ),
+    )
+  expect_text("a,bλ17\nend\n", build_string(emit))
+  expect_text(
+      build_string(emit),
+      concat_all(exec_writer(\() -> stream_string(\(s) -> tell(s), emit))),
+    )
+  expect_equal(((Err("decline"), 1), 1), run_state(1, attempt))
+  expect_equal((5, 5, 7), I.run_incr(demands))
+  print(true)

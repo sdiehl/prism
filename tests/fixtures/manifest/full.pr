@@ -1,0 +1,33 @@
+import Project (..)
+
+fn config() : Project =
+  { project("demo", "1.2.3")
+  | authors = ["A. Developer <dev@example.com>", "B. Developer <b@example.com>"]
+  , maintainers = ["dev@example.com"]
+  , license = "Apache-2.0"
+  , description = Some("A small demo.")
+  , homepage = Some("https://example.com/demo")
+  , issues = Some("https://example.com/demo/issues")
+  , online_doc = Some("https://docs.example.com/demo")
+  , repo = Some("git+https://example.com/demo.git")
+  , changes_files = ["CHANGES.md"]
+  , license_files = ["LICENSE"]
+  , readme_files = ["README.md", "GUIDE.md"]
+  , entry = "lib/Main.pr"
+  , source_dir = "lib"
+  , prelude = Some("lib/Prelude.pr")
+  , dependencies = [
+        path_dependency("zeta", "../zeta"),
+        git_dependency("alpha", "https://example.com/alpha.git", "v1.0.0"),
+        pinned_dependency(
+            "kernel",
+            "prism-core-hash-v2:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+          ),
+      ]
+  , lints = [lint_allow("L0203"), lint_deny("L0108"), lint_warn("L0101")]
+  , flags = [
+        flag_switch("verify-opt", true),
+        flag_count("query-threads", 2),
+        flag_choice("opt-level", "1"),
+      ]
+  }

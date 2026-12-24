@@ -176,6 +176,31 @@ unknown
 
 > **Try it:** Add `Ultraviolet(Int)` to `Reading`. Let the compiler show every match that became incomplete, then decide separately what `describe` and `visible_name` should do with it.
 
+## Simplify a tree from the leaves up
+
+A compiler can replace a sum of constants with a single number. Derive `Plate` to tell Prism which fields contain child expressions. Then write a rule for just one node.
+
+```prism
+import Data.Traversal (transform)
+
+type Expr = Number(Int) | Add(Expr, Expr) | Name(String) deriving (Plate, Show)
+
+fn simplify(expr) =
+  match expr of
+    Add(Number(x), Number(y)) => Number(x + y)
+    _ => expr
+
+fn main() =
+  let sum = Add(Number(2), Add(Number(3), Number(4)))
+  println(show(transform(simplify, Add(Name("x"), sum))))
+```
+
+```output
+Add(Name("x"), Number(9))
+```
+
+[`transform`](../stdlib/data-traversal.md) visits the children first. The inner sum becomes `7`, so the next rule sees `2 + 7`. The outer addition stays in place because the value of `x` is unknown.
+
 ## Try two samples at once
 
 Imagine turning up the volume on two audio samples. A `FlatArray(Float)` stores samples side by side. `fa_fload(samples, 0)` reads the first two into a single value. `simd_fsplat(2.0)` supplies the same gain to both lanes, so one multiplication doubles both samples.

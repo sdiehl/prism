@@ -1,0 +1,48 @@
+-- | Index declarations without losing their source order.
+--
+-- ```prism
+-- fn main() =
+--   match index_by(fst, [("x", 1), ("y", 2), ("x", 3)]) of
+--     Ok(_) => println("unique")
+--     Err(Duplicate(key, first, next)) => println("{key} at {snd(first)} and {snd(next)}")
+-- ```
+-- ```output
+-- x at 1 and 3
+-- ```
+import Data.Map (..)
+import Data.List (foldl, reverse)
+
+-- | The conflicting key, its first declaration and the first conflicting one.
+pub type Duplicate(k, v) = Duplicate(k, v, v) deriving (Eq, Show)
+
+fn build_index(
+  key : (v) -> k,
+  xs : List(v),
+  acc : Map(k, v)
+) : Result(Map(k, v), Duplicate(k, v)) given Ord(k) =
+  match xs of
+    [] => Ok(acc)
+    x :: rest =>
+      let k = key(x)
+      match map_lookup(k, acc) of
+        Some(first) => Err(Duplicate(k, first, x))
+        None => build_index(key, rest, map_insert(k, x, acc))
+
+-- | Index in input order and stop at the first duplicate. O(n log n).
+pub fn index_by(
+  key : (v) -> k,
+  xs : List(v)
+) : Result(Map(k, v), Duplicate(k, v)) given Ord(k) =
+  build_index(key, xs, map_empty)
+
+fn prepend_group(
+  m : Map(k, List(v)),
+  key : k,
+  x : v
+) : Map(k, List(v)) given Ord(k) =
+  map_insert(key, Cons(x, map_lookup_default(key, [], m)), m)
+
+-- | Group by ordered key. Each group preserves the original input order.
+pub fn group_by(key : (v) -> k, xs : List(v)) : Map(k, List(v)) given Ord(k) =
+  let groups = foldl(\(m, x) -> prepend_group(m, key(x), x), map_empty, xs)
+  map_map_values(reverse, groups)

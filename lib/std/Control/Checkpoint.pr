@@ -1,0 +1,19 @@
+-- | Speculation over persistent state. Only State is transactional.
+-- Other effects such as IO remain observable even if a branch declines.
+import Control.State (State, get, put, run_state)
+
+-- | Save a persistent snapshot.
+pub fn checkpoint() : s ! {State(s)} = get()
+
+-- | Restore a saved snapshot.
+pub fn rollback(saved : s) : Unit ! {State(s)} = put(saved)
+
+-- | Commit only successful results. A nested handler isolates updates
+-- even when an abort escapes the speculative branch.
+pub fn speculate(branch : () -> Result(a, b) ! {State(s) | _}) : Result(a, b) ! {State(s) | _} =
+  let (result, next) = run_state(get(), branch)
+  match result of
+    Err(_) => result
+    Ok(_) =>
+      put(next)
+      result

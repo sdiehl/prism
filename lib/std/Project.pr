@@ -1,0 +1,376 @@
+-- | The typed schema of a project manifest. A package describes itself in
+-- `prism.pr` with a nullary `config()` that returns a `Project`. The value is
+-- plain data: it serializes, has a stable wire shape and prints as JSON.
+--
+-- ```prism
+-- import Project (..)
+--
+-- fn config() = {
+--   project("demo", "0.1.0")
+--   | authors = ["A. Developer <dev@example.com>"]
+--   , maintainers = ["dev@example.com"]
+--   , license = "MIT"
+--   , dependencies = [path_dependency("llvm", "../llvm")]
+--   , lints = [lint_allow("L0203")]
+-- }
+--
+-- fn main() =
+--   println(show(project_problems(config())))
+-- ```
+-- ```output
+-- []
+-- ```
+
+import Data.Foldable (any, elem)
+import Data.List (append, concat_map, flatten, map)
+import Data.String (starts_with, trim)
+import Json (FromJson, ToJson)
+import Json as J
+import Wire (Serialize, Stable)
+
+-- | Where a dependency's code comes from. A local path is relative to the
+-- depending package. A Git release is named by an opaque tag with no ordering.
+-- A pin is a content hash written `prism-core-hash-v2:<hex>` and needs nothing resolved.
+pub type Source
+  = Local { path: String }
+  | Git { url: String, tag: String }
+  | Pinned { pin: String }
+  deriving (Eq, Show, Serialize, Stable, ToJson, FromJson)
+
+-- | One dependency: the name its modules are imported under and its source.
+pub type Dependency = Dependency {
+  name: String,
+  source: Source
+} deriving (Eq, Show, Serialize, Stable, ToJson, FromJson)
+
+-- | How a lint rule is treated in this package.
+pub type Level
+  = Allow
+  | Warn
+  | Deny
+  deriving (Eq, Show, Serialize, Stable, ToJson, FromJson)
+
+-- | A lint rule code such as `L0203` and the level it is held to.
+pub type Lint = Lint {
+  rule: String,
+  level: Level
+} deriving (Eq, Show, Serialize, Stable, ToJson, FromJson)
+
+-- | The value of a compiler flag: on or off, a count, or a named choice.
+pub type Setting
+  = Switch(Bool)
+  | Count(Int)
+  | Choice(String)
+  deriving (Eq, Show, Serialize, Stable, ToJson, FromJson)
+
+-- | A compiler flag by its command line spelling, such as `query-threads`.
+pub type Flag = Flag {
+  flag: String,
+  setting: Setting
+} deriving (Eq, Show, Serialize, Stable, ToJson, FromJson)
+
+-- | A project manifest. `schema` is the version of this record's layout, which
+-- `project` fills in. Paths are relative to the package directory and use
+-- forward slashes.
+pub type Project = Project {
+  schema: Int,
+  name: String,
+  version: String,
+  authors: List(String),
+  maintainers: List(String),
+  license: String,
+  description: Option(String),
+  homepage: Option(String),
+  issues: Option(String),
+  online_doc: Option(String),
+  repo: Option(String),
+  changes_files: List(String),
+  license_files: List(String),
+  readme_files: List(String),
+  entry: String,
+  source_dir: String,
+  prelude: Option(String),
+  dependencies: List(Dependency),
+  lints: List(Lint),
+  flags: List(Flag)
+} deriving (Eq, Show, Serialize, Stable, ToJson, FromJson)
+
+-- | The layout version `project` writes and this module validates.
+pub fn project_schema() : Int = 1
+
+-- | A project with the conventional layout: modules under `src` and the entry
+-- point at `src/main.pr`. Set the remaining fields with a record update.
+-- `authors`, `maintainers` and `license` are required and start empty.
+pub fn project(name : String, version : String) : Project =
+  Project {
+    schema = project_schema(),
+    name = name,
+    version = version,
+    authors = [],
+    maintainers = [],
+    license = "",
+    description = None,
+    homepage = None,
+    issues = None,
+    online_doc = None,
+    repo = None,
+    changes_files = [],
+    license_files = [],
+    readme_files = [],
+    entry = "src/main.pr",
+    source_dir = "src",
+    prelude = None,
+    dependencies = [],
+    lints = [],
+    flags = []
+  }
+
+-- | A dependency on another package at a path relative to this one.
+pub fn path_dependency(name : String, path : String) : Dependency =
+  Dependency {
+    name = name,
+    source = Local { path = path }
+  }
+
+-- | A dependency on a Git release, named by its URL and an opaque tag.
+pub fn git_dependency(name : String, url : String, tag : String) : Dependency =
+  Dependency {
+    name = name,
+    source = Git { url = url, tag = tag }
+  }
+
+-- | A dependency fixed to a content hash written `prism-core-hash-v2:<hex>`.
+pub fn pinned_dependency(name : String, pin : String) : Dependency =
+  Dependency {
+    name = name,
+    source = Pinned { pin = pin }
+  }
+
+-- | Silence a lint rule in this package.
+pub fn lint_allow(rule : String) : Lint = Lint { rule = rule, level = Allow }
+
+-- | Report a lint rule without failing.
+pub fn lint_warn(rule : String) : Lint = Lint { rule = rule, level = Warn }
+
+-- | Fail on a lint rule.
+pub fn lint_deny(rule : String) : Lint = Lint { rule = rule, level = Deny }
+
+-- | Turn a boolean compiler flag on or off.
+pub fn flag_switch(name : String, on : Bool) : Flag =
+  Flag { flag = name, setting = Switch(on) }
+
+-- | Set a numeric compiler flag.
+pub fn flag_count(name : String, n : Int) : Flag =
+  Flag { flag = name, setting = Count(n) }
+
+-- | Set a compiler flag that takes one of several named values.
+pub fn flag_choice(name : String, choice : String) : Flag =
+  Flag { flag = name, setting = Choice(choice) }
+
+-- | The SPDX license identifiers a manifest may name. One identifier, never an
+-- expression, so a license audit stays finite.
+pub fn project_licenses() : List(String) =
+  [
+      "MIT",
+      "MIT-0",
+      "Apache-2.0",
+      "Apache-2.0 WITH LLVM-exception",
+      "BSD-2-Clause",
+      "BSD-3-Clause",
+      "GPL-2.0-only",
+      "GPL-2.0-or-later",
+      "GPL-3.0-only",
+      "GPL-3.0-or-later",
+      "LGPL-2.1-only",
+      "LGPL-2.1-or-later",
+      "LGPL-3.0-only",
+      "LGPL-3.0-or-later",
+      "AGPL-3.0-only",
+      "AGPL-3.0-or-later",
+      "MPL-2.0",
+      "EPL-2.0",
+      "CDDL-1.0",
+      "ISC",
+      "Zlib",
+      "BSL-1.0",
+      "CC0-1.0",
+      "Unlicense",
+    ]
+
+-- | The scheme a content pin is written under.
+pub fn pin_scheme() : String = "prism-core-hash-v2"
+
+-- The ASCII ranges `0-9`, `a-f` and `A-F`.
+-- lint: allow(L0108)
+fn is_hex_digit(c : Int) : Bool =
+  c >= 48 && c <= 57 || c >= 97 && c <= 102 || c >= 65 && c <= 70
+
+fn all_hex(s : String, i : Int, n : Int) : Bool =
+  i >= n || is_hex_digit(byte_at(s, i)) && all_hex(s, i + 1, n)
+
+-- | The hex digest of a pin written `prism-core-hash-v2:<hex>`, or `None` for any other
+-- text. A dependency string that is not a pin is a path.
+--
+-- ```prism
+-- println(show(pin_digest("prism-core-hash-v2:00ff")))
+-- println(show(pin_digest("../llvm")))
+-- ```
+-- ```output
+-- Some("00ff")
+-- None
+-- ```
+pub fn pin_digest(pin : String) : Option(String) =
+  let prefix = "{pin_scheme()}:"
+  let start = byte_len(prefix)
+  let n = byte_len(pin)
+  if (n > start && starts_with(prefix, pin) && all_hex(pin, start, n)) then
+    Some(substring(pin, start, n - start))
+  else
+    None
+
+fn blank(s : String) : Bool = trim(s) == ""
+
+fn when(broken : Bool, problem : String) : List(String) =
+  if broken then
+    [problem]
+  else
+    []
+
+fn required(field : String, value : String) : List(String) =
+  when(blank(value), "{field} must be a non-empty string")
+
+fn present(field : String, value : Option(String)) : List(String) =
+  match value of
+    Some(text) => required(field, text)
+    None => []
+
+fn people(field : String, values : List(String)) : List(String) =
+  let empty =
+    match values of
+      [] => true
+      _ => false
+  when(
+      empty || any(blank, values),
+      "{field} must be a non-empty array of strings",
+    )
+
+fn files(field : String, values : List(String)) : List(String) =
+  when(any(blank, values), "{field} must be an array of non-empty strings")
+
+fn license_problems(license : String) : List(String) =
+  if blank(license) then
+    ["license must be a non-empty string"]
+  else
+    when(
+        not(elem(license, project_licenses())),
+        "license: unsupported SPDX license identifier `{license}`",
+      )
+
+fn source_problems(name : String, source : Source) : List(String) =
+  match source of
+    Local { path = path } =>
+      when(blank(path), "dependency `{name}` needs a non-empty `path`")
+    Git { url = url, tag = tag } =>
+      append(
+          when(blank(url), "git dependency `{name}` needs a non-empty `url`"),
+          when(blank(tag), "git dependency `{name}` needs a `version` tag"),
+        )
+    Pinned { pin = pin } =>
+      match pin_digest(pin) of
+        Some(_) => []
+        None =>
+          ["dependency `{name}` pin must be written `{pin_scheme()}:<hex>`"]
+
+-- The names in `names` that appear again later, each reported once per repeat.
+fn repeats(kind : String, names : List(String)) : List(String) =
+  match names of
+    [] => []
+    name :: rest =>
+      append(
+          when(elem(name, rest), "duplicate {kind} `{name}`"),
+          repeats(kind, rest),
+        )
+
+fn dependency_problems(dep : Dependency) : List(String) =
+  match dep of
+    Dependency { name = name, source = source } =>
+      append(
+          when(blank(name), "a dependency needs a non-empty name"),
+          source_problems(name, source),
+        )
+
+fn dependency_name(dep : Dependency) : String =
+  match dep of
+    Dependency { name = name, source = source } => name
+
+fn lint_rule(lint : Lint) : String =
+  match lint of
+    Lint { rule = rule, level = level } => rule
+
+fn flag_name(entry : Flag) : String =
+  match entry of
+    Flag { flag = flag, setting = setting } => flag
+
+-- | Everything wrong with a project value, in field order. An empty list means
+-- the value is a usable manifest. A driver reports the first problem.
+--
+-- ```prism
+-- println(show(project_problems(project("demo", ""))))
+-- ```
+-- ```output
+-- ["version must be a non-empty string", "authors must be a non-empty array of strings", "maintainers must be a non-empty array of strings", "license must be a non-empty string"]
+-- ```
+pub fn project_problems(p : Project) : List(String) =
+  flatten([
+      when(
+          not(p.schema == project_schema()),
+          "unsupported project schema version {p.schema}, expected {project_schema()}",
+        ),
+      required("name", p.name),
+      required("version", p.version),
+      people("authors", p.authors),
+      people("maintainers", p.maintainers),
+      license_problems(p.license),
+      present("description", p.description),
+      present("homepage", p.homepage),
+      present("issues", p.issues),
+      present("online_doc", p.online_doc),
+      present("repo", p.repo),
+      files("changes_files", p.changes_files),
+      files("license_files", p.license_files),
+      files("readme_files", p.readme_files),
+      required("entry", p.entry),
+      required("source_dir", p.source_dir),
+      present("prelude", p.prelude),
+      concat_map(dependency_problems, p.dependencies),
+      repeats("dependency", map(dependency_name, p.dependencies)),
+      repeats("lint rule", map(lint_rule, p.lints)),
+      repeats("flag", map(flag_name, p.flags)),
+    ])
+
+-- | The project when it has no problems, otherwise its first problem.
+pub fn project_checked(p : Project) : Result(Project, String) =
+  match project_problems(p) of
+    [] => Ok(p)
+    problem :: _ => Err(problem)
+
+-- | Read a project from the JSON document its `ToJson` instance writes, then
+-- check it. This is how a driver reads what evaluating `config()` printed.
+--
+-- ```prism
+-- # import Json (to_json_string)
+-- let demo = { project("demo", "0.1.0") | dependencies = [path_dependency("geo", "../geo")] }
+-- println(show(project_of_json(to_json_string(demo))))
+-- println(show(project_of_json("[]")))
+-- ```
+-- ```output
+-- Err("authors must be a non-empty array of strings")
+-- Err("manifest document does not describe a project")
+-- ```
+pub fn project_of_json(text : String) : Result(Project, String) =
+  match J.decode(text) of
+    Err(e) => Err("manifest document: {J.json_error_message(e)}")
+    Ok(tree) =>
+      match optional(\() -> from_json(tree)) of
+        None => Err("manifest document does not describe a project")
+        Some(p) => project_checked(p)

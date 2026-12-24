@@ -2193,7 +2193,7 @@ The package manager is deliberately a synthesis, not a clone. It takes the fast 
 
 The Prism-specific move is the unit of identity. A package is not a tarball, a registry row, a checkout, or a semver range; it is the compiler's content-addressed Core/source bundle and the complete dependency closure reachable from that bundle, folded to one Merkle root. Names, tags, manifests, and indexes are mutable ways to find the root. The root is the package.
 
-Distribution is therefore the content-addressed store carried across a network. A package's `prism.toml` carries its required name, version, authors, maintainers, and validated SPDX license identifier, plus optional descriptions, project URLs, and changelog, license, and readme file lists. This is catalog metadata, not build identity: the content hash remains authoritative. `prism check --licenses` reduces the transitive path-dependency graph to a sorted `package version - license` audit.
+Distribution is therefore the content-addressed store carried across a network. A package's manifest carries its required name, version, authors, maintainers, and validated SPDX license identifier, plus optional descriptions, project URLs, and changelog, license, and readme file lists. This is catalog metadata, not build identity: the content hash remains authoritative. `prism check --licenses` reduces the transitive dependency graph to a sorted `package version - license` audit, reading a vendored dependency's rows from its bundles.
 
 A project declares its dependencies in a `[dependencies]` table in the same manifest, in one of three forms: a `path` to a local directory, a `git` URL paired with an opaque tag, or a bare content-hash pin naming an exact definition graph. The three are the same `DepSource` the resolver consumes, differing only in how a name is turned into a root hash. Edits to the table go through a format-preserving manifest writer that rewrites only the dependency lines and leaves every comment, blank line, and untouched byte exactly where the author put it, so `prism pkg add` does not reformat a hand-maintained manifest.
 
@@ -2208,6 +2208,10 @@ http = { git = "github.com/prism-lang/http", version = "2.0" }
 ```
 
 `path` is a local Prism project, with the bare string accepted as its shorthand unless it carries the `prism-core-hash-v2:` prefix. Path dependencies are editable source roots, not accountable artifacts: they are for local development and enter the compiler as explicit module search roots. The hash string is the fully explicit pin: no name lookup, no network resolution, and no version label. The `git` form is the human release surface; `version` is an opaque tag, not a range, and the signed package index maps the full package identity `(git URL, display name, tag)` to the exact source-bundle identity that enters the lockfile: origin, package name, artifact kind, hash scheme, and root.
+
+A hash pin names a source bundle. A package bundle is a short text header followed by its module table: the hash scheme, the package's name, version and license, the standard library root it was made against, and one `dep` line for each pin it needs. `prism pkg vendor` writes bundles into a project's `vendor` directory as `<digest>.bundle`, and the resolver reads the `vendor` directory of the project and of each path dependency before the package store, rehashing the bytes wherever they came from. A bare module table with no header is still read; it names no package and answers to whatever name a manifest gives it.
+
+The packages found by following the pins form a world that one pure function judges. It refuses, in this order, a cycle, a package wanted at two pins, a pin with nothing behind it, a bundle that holds another package, and a bundle made against another standard library. An accepted world comes back with every package after the ones it needs, which is the order its roots enter the module search path. The standard library carries the same judgment as `Project.Resolve` over `Data.Graph`, and a differential test holds the two to the same verdict in the same words.
 
 Resolution is a Merkle-closure walk, not a version solver. Given a set of root hashes, `resolve_closure` reads each definition's stored frame and follows its dependency edges until the closure is complete, fetching any object it does not already hold. Every fetch crosses a `Transport` seam that re-hashes the received bytes and rejects a mismatch, so a definition is trusted because its content hashes to its address and for no other reason; a `DiskTransport` serves a local store and a `GitTransport` clones, pulls, and pushes a store held in a git repository by shelling to the system `git`.
 
@@ -2343,7 +2347,7 @@ The everyday commands: build, run, check, format, inspect, index, document, comp
 | ------------------------------------ | ------------------------------------------------------------------- |
 | `prism`                              | Start the interactive shell.                                        |
 | `prism PROGRAM`                      | Compile a source file to a native binary.                           |
-| `prism <dir>` / `prism <prism.toml>` | Compile a project.                                                  |
+| `prism <dir>` / `prism <manifest>`   | Compile a project.                                                  |
 | `prism build [path]`                 | Compile the enclosing project.                                      |
 | `prism run [PROGRAM]`                | Run a source file or the enclosing project.                         |
 | `prism check [PROGRAM]`              | Type-check a source file or the enclosing project.                  |
@@ -2364,7 +2368,7 @@ The everyday commands: build, run, check, format, inspect, index, document, comp
 | `prism clean [path]`                 | Remove a project's build artifacts.                                 |
 | `prism repl`                         | Start the interactive shell.                                        |
 
-`prism lint` uses the nearest `prism.toml` for each source file. For example,
+`prism lint` uses the nearest manifest for each source file: the `lints` of a `prism.pr`, or in a `prism.toml`,
 
 ```toml
 [lints.prism]
@@ -2502,7 +2506,7 @@ Optimizer, effect-lowering, query, and compiler-diagnostic controls are global b
 | `-h`, `--help`                   | binary, all commands     |                                | Print help.                                                                                                                                                                                                                                                                                                   |
 | `-V`, `--version`                | binary                   |                                | Print the version.                                                                                                                                                                                                                                                                                            |
 
-The same compiler controls can be set in a project's `[flags]` table with kebab-case names. Built-in defaults are overlaid by `prism.toml`, then `PRISM_*` environment variables, then explicit CLI flags; unknown manifest keys and invalid values are rejected.
+The same compiler controls can be set in a project's `[flags]` table with kebab-case names. Built-in defaults are overlaid by the manifest (the `flags` of a `prism.pr`), then `PRISM_*` environment variables, then explicit CLI flags; unknown manifest keys and invalid values are rejected.
 
 ### 27.3 Dump Phases {#dump-phases}
 

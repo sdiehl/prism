@@ -1,0 +1,16 @@
+[package]
+name = "prism-in-prism"
+version = "0.1.0"
+authors = ["Stephen Diehl <stephen.m.diehl@gmail.com>"]
+maintainers = ["stephen.m.diehl@gmail.com"]
+license = "MIT"
+description = "A Prism compiler written in Prism."
+
+[bin]
+entry = "src/Main.pr"
+
+[lints.prism]
+L0203 = "allow"
+
+[dependencies]
+llvm = { path = "../prism/packages/llvm" }

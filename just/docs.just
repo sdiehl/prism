@@ -85,6 +85,18 @@ docs-packages:
     ./target/release/prism docs packages/refract --out docs/src/packages/refract
     ./target/release/prism docs packages/refract --out packages/refract/docs
     ./target/release/prism docs packages/refract --test
+    ./target/release/prism docs packages/semver --out docs/src/packages/semver
+    ./target/release/prism docs packages/semver --out packages/semver/docs
+    ./target/release/prism docs packages/semver --test
+    ./target/release/prism docs packages/terminal --out docs/src/packages/terminal
+    ./target/release/prism docs packages/terminal --out packages/terminal/docs
+    ./target/release/prism docs packages/terminal --test
+    ./target/release/prism docs packages/diagnostic --out docs/src/packages/diagnostic
+    ./target/release/prism docs packages/diagnostic --out packages/diagnostic/docs
+    ./target/release/prism docs packages/diagnostic --test
+    ./target/release/prism docs packages/llvm --out docs/src/packages/llvm
+    ./target/release/prism docs packages/llvm --out packages/llvm/docs
+    ./target/release/prism docs packages/llvm --test
 
 # Regenerate the compaction scoreboard; pass `--check` to verify it.
 [group('generated artifacts')]

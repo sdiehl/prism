@@ -1,0 +1,136 @@
+import Filesystem (..)
+import Temp (..)
+import Glob (Glob, glob)
+import Path (Path, path_str, relative, join)
+import Test (expect_equal)
+
+effect Stop
+  stop() : Unit
+
+let out : Path = relative(["bin", "app"])
+
+fn listing(files : List((Path, String))) : List(String) =
+  map(\((p, s)) -> "{path_str(p)}={s}", files)
+
+fn outcome(r : Result(Unit, FsError)) : String =
+  match r of
+    Ok(_) => "replaced"
+    Err(e) => explain(e)
+
+fn ends(r : (a, List((Path, String)))) : (a, List(String)) =
+  match r of
+    (answer, files) => (answer, listing(files))
+
+fn half_then_fail(staged : Path) : Result(Int, String) ! {Fs} =
+  let _written = write_text(staged, "half")
+  Err("ld: undefined symbol _main")
+
+fn half_then_stop(staged : Path) : Result(Unit, String) ! {Fs, Stop} =
+  let _written = write_text(staged, "half")
+  stop()
+  Ok(())
+
+fn scribble(tmp : Path) : Unit ! {Fs, Stop} =
+  let _written = write_text(join(tmp, relative(["part.o"])), "partial")
+  stop()
+
+-- A producer that fails after writing half an output: the previous file
+-- stands, the error is the producer's, and no staging is left.
+fn failed_link() =
+  let (answer, files) =
+    with_fake_fs([(out, "old")], \() -> replace_file(out, half_then_fail))
+  (answer, listing(files))
+
+-- A scope abandoned by a handler that never resumes: the same guarantees.
+fn cancelled_replace() : String ! {Fs} =
+  handle replace_file(out, half_then_stop) with
+    stop() resume k => "abandoned"
+    return r => "finished"
+
+fn cancelled_scope() : String ! {Fs} =
+  handle with_temp_dir(relative(["bin"]), "scratch", scribble) with
+    stop() resume k => "abandoned"
+    return r => "finished"
+
+fn names_seen(tmp : Path) : List(String) ! {Fs} =
+  let _written = write_text(join(tmp, relative(["a"])), "")
+  match (with_temp_dir(relative(["bin"]), "scratch", \(inner) -> path_str(inner))) of
+    Ok(inner) => [path_str(tmp), inner]
+    Err(_) => []
+
+-- Two scopes open at once never share a directory.
+fn nested_scopes() =
+  with_fake_fs([(out, "old")]) fn
+    with_temp_dir(relative(["bin"]), "scratch", names_seen)
+
+fn tree() : List((Path, String)) =
+  [
+      (relative(["src", "z.pr"]), ""),
+      (relative(["src", "Syntax", "Parse.pr"]), ""),
+      (relative(["src", "A.pr"]), ""),
+      (relative(["src", "a.pr"]), ""),
+      (relative(["src", "notes.md"]), ""),
+      (relative(["target", "debug", "Old.pr"]), ""),
+      (relative(["README.md"]), ""),
+    ]
+
+fn found(r : Result(List(Path), FsError)) : List(String) =
+  match r of
+    Ok(ps) => map(path_str, ps)
+    Err(e) => [explain(e)]
+
+fn sources() : List(String) ! {Fs} =
+  match (glob("**/*.pr"), glob("target")) of
+    (Ok(wanted), Ok(skipped)) =>
+      found(discover(relative([]), [wanted], [skipped]))
+    _ => []
+
+fn main() =
+  expect_equal(
+      (Err(NotReplaced("ld: undefined symbol _main")), ["bin/app=old"]),
+      failed_link(),
+    )
+  expect_equal(
+      ("abandoned", ["bin/app=old"]),
+      ends(with_fake_fs([(out, "old")], cancelled_replace)),
+    )
+  expect_equal(
+      ("abandoned", ["bin/app=old"]),
+      ends(with_fake_fs([(out, "old")], cancelled_scope)),
+    )
+  expect_equal(
+      (Ok(["bin/scratch.00000000", "bin/scratch.00000001"]), [(out, "old")]),
+      nested_scopes(),
+    )
+  expect_equal(
+      ("replaced", ["bin/app=new"]),
+      ends(
+          with_fake_fs(
+              [(out, "old")],
+              \() -> outcome(write_text_atomic(out, "new")),
+            ),
+        ),
+    )
+  expect_equal(
+      ("bin: no such file or directory", []),
+      ends(with_fake_fs(Nil, \() -> outcome(write_text_atomic(out, "new")))),
+    )
+  -- Order is by name bytes at each level, so upper case sorts before lower
+  -- and a directory's files sit where the directory's name falls.
+  expect_equal(
+      ["src/A.pr", "src/Syntax/Parse.pr", "src/a.pr", "src/z.pr"],
+      fst(with_fake_fs(tree(), sources)),
+    )
+  expect_equal(
+      [
+          "README.md",
+          "src/A.pr",
+          "src/Syntax/Parse.pr",
+          "src/a.pr",
+          "src/notes.md",
+          "src/z.pr",
+          "target/debug/Old.pr",
+        ],
+      fst(with_fake_fs(tree(), \() -> found(walk(relative([]))))),
+    )
+  print(true)

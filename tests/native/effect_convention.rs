@@ -248,10 +248,11 @@ fn direct_rewrite_callbacks_keep_the_enclosing_row() {
 #[test]
 fn recursive_mappers_preserve_writer_order() {
     require_cc();
-    let path =
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/stdlib_fixtures/recursion_laws.pr");
-    for opt in [OptLevel::O0, OptLevel::O1, OptLevel::O2] {
-        check_state_tiers(&path, opt, BackendOpt::O0);
+    let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/stdlib_fixtures");
+    for fixture in ["recursion_laws.pr", "traversal.pr", "scopes.pr"] {
+        for opt in [OptLevel::O0, OptLevel::O1, OptLevel::O2] {
+            check_state_tiers(&fixtures.join(fixture), opt, BackendOpt::O0);
+        }
     }
 }
 

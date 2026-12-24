@@ -1,0 +1,498 @@
+-- | The source formatter.
+--
+-- `format` parses a source file and prints it back in the canonical layout,
+-- keeping its comments and blank-line paragraphs. `unparse` prints a syntax
+-- tree that has no source text behind it: a tree built or rewritten by a
+-- program comes out in the same layout a formatted file has.
+
+import Data.List (filter, map, reverse)
+import Data.String (..)
+import Syntax.Ast (..)
+import Syntax.Format.Context (
+  Cx, Layout, make_cx, verbatim, has_comments, leading_trivia, trailing_trivia
+)
+import Syntax.Format.Decl (
+  fmt_import, fmt_effect, fmt_class, fmt_data, fmt_fn, fmt_instance,
+  fmt_pattern_decl, fmt_stable
+)
+import Syntax.Format.Expr (fmt_expr)
+import Syntax.Format.Pat (fmt_pat_inline)
+import Syntax.Format.Text (byte_lf, is_blank_byte, escape_str)
+import Syntax.Format.Type (fmt_labels, fmt_ty, fmt_ty_params)
+import Syntax.Lex (..)
+import Syntax.Parse (..)
+import Syntax.Source (..)
+
+let dash : Int = 45
+
+-- One printed item: its source extent, whether it is an import, its text.
+type Piece = Piece { lo: Int, hi: Int, is_import: Bool, text: String }
+
+-- Items ------------------------------------------------------------------------
+
+fn marked(vis : Option(String), dep : Option(String), s : String) : String =
+  let shown =
+    match vis of
+      Some(word) => "{word} {s}"
+      None => s
+  match dep of
+    Some(msg) => "deprecated \"{escape_str(msg)}\"\n{shown}"
+    None => shown
+
+fn trim_end(s : String, n : Int) : String =
+  if n > 0 && is_blank_byte(byte_at(s, n - 1)) then
+    trim_end(s, n - 1)
+  else
+    str_slice(s, 0, n)
+
+-- A declaration with comments inside it is kept as written.
+fn declaration(cx : Cx, span : Span, formatted : String) : String =
+  if has_comments(cx, span.lo, span.hi) then
+    let raw = verbatim(cx, span.lo, span.hi)
+    trim_end(raw, byte_len(raw))
+  else
+    formatted
+
+fn piece(span : Span, text : String) : Piece =
+  Piece { lo = span.lo, hi = span.hi, is_import = false, text = text }
+
+fn data_head(nt : Bool, name : String, params : String) : String =
+  if nt then
+    "newtype {name}{params}"
+  else
+    "type {name}{params}"
+
+fn fmt_item(cx : Cx, it : Item) : Piece =
+  match it of
+    IImport {
+      path = _,
+      mod_alias = _,
+      names = _,
+      glob = _,
+      reexport = reexport,
+      span = span,
+    } =>
+      let line = declaration(cx, span, fmt_import(it))
+      let text =
+        if reexport then
+          "pub {line}"
+        else
+          line
+      Piece { lo = span.lo, hi = span.hi, is_import = true, text = text }
+    IData {
+      nt = nt,
+      name = name,
+      params = params,
+      param_kinds = param_kinds,
+      ctors = ctors,
+      derivs = derivs,
+      span = span,
+      vis = vis,
+      dep = dep,
+    } =>
+      let head = data_head(nt, name, fmt_ty_params(params, param_kinds))
+      piece(
+          span,
+          marked(
+              vis,
+              dep,
+              declaration(cx, span, fmt_data(head, ctors, derivs)),
+            ),
+        )
+    IEffect {
+      name = name,
+      params = params,
+      ops = ops,
+      span = span,
+      vis = vis,
+      dep = dep,
+    } =>
+      piece(
+          span,
+          marked(
+              vis,
+              dep,
+              declaration(cx, span, fmt_effect(name, params, ops)),
+            ),
+        )
+    IError {
+      name = name,
+      arg_types = arg_types,
+      span = span,
+      vis = vis,
+      dep = dep,
+    } =>
+      let line =
+        match arg_types of
+          [] => "error {name}"
+          _ => "error {name}({str_join(", ", map(fmt_ty, arg_types))})"
+      piece(span, marked(vis, dep, line))
+    IEffAlias {
+      name = name,
+      labels = labels,
+      span = span,
+      vis = vis,
+      dep = dep,
+    } =>
+      piece(span, marked(vis, dep, "alias {name} = \{{fmt_labels(labels)}\}"))
+    ISynonym {
+      name = name,
+      params = params,
+      ty = ty,
+      span = span,
+      vis = vis,
+      dep = dep,
+    } =>
+      let shown =
+        match params of
+          [] => ""
+          _ => "({str_join(", ", params)})"
+      piece(span, marked(vis, dep, "alias {name}{shown} = {fmt_ty(ty)}"))
+    IClass {
+      name = name,
+      param = param,
+      supers = supers,
+      methods = methods,
+      span = span,
+      vis = vis,
+      dep = dep,
+    } =>
+      let text = declaration(cx, span, fmt_class(name, param, supers, methods))
+      piece(span, marked(vis, dep, text))
+    IInstance {
+      name = _,
+      cls = _,
+      head = _,
+      context = _,
+      decls = _,
+      span = span,
+    } =>
+      piece(span, fmt_instance(cx, it))
+    ICanonical { cls = cls, head = head, name = name, span = span } =>
+      piece(span, "canonical {cls}({fmt_ty(head)}) = {name}")
+    IPattern {
+      name = _,
+      params = _,
+      forty = _,
+      viewfn = _,
+      makefn = _,
+      span = span,
+      vis = vis,
+      dep = dep,
+    } =>
+      piece(span, marked(vis, dep, fmt_pattern_decl(cx, it)))
+    IStable {
+      name = _,
+      rungs = _,
+      converters = _,
+      migrations = _,
+      span = span,
+      vis = vis,
+      dep = dep,
+    } =>
+      piece(span, marked(vis, dep, fmt_stable(cx, it)))
+    IDecl { decl = decl, declkind = declkind, vis = vis, dep = dep } =>
+      let body = fmt_fn(cx, decl, declkind == "const", Layout)
+      let text =
+        if declkind == "logic-fn" then
+          "logic {body}"
+        else
+          body
+      piece(decl.span, marked(vis, dep, text))
+
+-- Assembly ---------------------------------------------------------------------
+
+fn nonempty_lines(seg : String) : String =
+  str_join(
+      "",
+      map(\(l) -> "{l}\n", filter(\(l) -> l /= "", split(byte_lf, seg))),
+    )
+
+-- The trivia ahead of an item: consecutive imports close up, and every other
+-- pair of items is separated by a blank line.
+fn gap(lead : String, first : Bool, both_imports : Bool) : String =
+  if first then
+    lead
+  elif both_imports then
+    nonempty_lines(lead)
+  elif starts_with("\n", lead) then
+    lead
+  else
+    concat("\n", lead)
+
+fn assemble_go(
+  cx : Cx,
+  pieces : List(Piece),
+  prev_end : Int,
+  prev_import : Bool,
+  acc : List(String)
+) : List(String) =
+  match pieces of
+    [] => Cons(trailing_trivia(cx, prev_end), acc)
+    p :: rest =>
+      let first =
+        match acc of
+          [] => true
+          _ => false
+      let lead = leading_trivia(cx, prev_end, p.lo, not(first))
+      let chunk = "{gap(lead, first, prev_import && p.is_import)}{p.text}\n"
+      assemble_go(cx, rest, p.hi, p.is_import, Cons(chunk, acc))
+
+fn assemble(cx : Cx, pieces : List(Piece)) : String =
+  str_join("", reverse(assemble_go(cx, pieces, 0, false, [])))
+
+-- Import hoisting --------------------------------------------------------------
+
+fn line_start(src : String, at : Int) : Int =
+  if at > 0 && byte_at(src, at - 1) /= byte_lf then
+    line_start(src, at - 1)
+  else
+    at
+
+fn line_end(src : String, at : Int) : Int =
+  if at >= byte_len(src) then
+    byte_len(src)
+  elif byte_at(src, at) == byte_lf then
+    at + 1
+  else
+    line_end(src, at + 1)
+
+fn is_comment_line(src : String, lo : Int, hi : Int) : Bool =
+  lo + 1 < hi && byte_at(src, lo) == dash && byte_at(src, lo + 1) == dash
+
+fn climb_comments(src : String, lo : Int) : Int =
+  if lo == 0 then
+    0
+  else
+    let prev = line_start(src, lo - 1)
+    if is_comment_line(src, prev, lo) then
+      climb_comments(src, prev)
+    else
+      lo
+
+-- Where an item starts once the comment lines directly above it are counted.
+fn attached_start(src : String, at : Int) : Int =
+  climb_comments(src, line_start(src, at))
+
+fn item_extent(it : Item) : (Int, Int, Bool) =
+  match it of
+    IImport {
+      path = _,
+      mod_alias = _,
+      names = _,
+      glob = _,
+      reexport = _,
+      span = span,
+    } =>
+      (span.lo, span.hi, true)
+    IData {
+      nt = _,
+      name = _,
+      params = _,
+      param_kinds = _,
+      ctors = _,
+      derivs = _,
+      span = span,
+      vis = _,
+      dep = _,
+    } =>
+      (span.lo, span.hi, false)
+    IEffect { name = _, params = _, ops = _, span = span, vis = _, dep = _ } =>
+      (span.lo, span.hi, false)
+    IError { name = _, arg_types = _, span = span, vis = _, dep = _ } =>
+      (span.lo, span.hi, false)
+    IEffAlias { name = _, labels = _, span = span, vis = _, dep = _ } =>
+      (span.lo, span.hi, false)
+    ISynonym { name = _, params = _, ty = _, span = span, vis = _, dep = _ } =>
+      (span.lo, span.hi, false)
+    IClass {
+      name = _,
+      param = _,
+      supers = _,
+      methods = _,
+      span = span,
+      vis = _,
+      dep = _,
+    } =>
+      (span.lo, span.hi, false)
+    IInstance {
+      name = _,
+      cls = _,
+      head = _,
+      context = _,
+      decls = _,
+      span = span,
+    } =>
+      (span.lo, span.hi, false)
+    ICanonical { cls = _, head = _, name = _, span = span } =>
+      (span.lo, span.hi, false)
+    IPattern {
+      name = _,
+      params = _,
+      forty = _,
+      viewfn = _,
+      makefn = _,
+      span = span,
+      vis = _,
+      dep = _,
+    } =>
+      (span.lo, span.hi, false)
+    IStable {
+      name = _,
+      rungs = _,
+      converters = _,
+      migrations = _,
+      span = span,
+      vis = _,
+      dep = _,
+    } =>
+      (span.lo, span.hi, false)
+    IDecl { decl = decl, declkind = _, vis = _, dep = _ } =>
+      (decl.span.lo, decl.span.hi, false)
+
+fn first_decl(extents : List((Int, Int, Bool))) : Option(Int) =
+  match extents of
+    [] => None
+    (lo, _, is_import) :: rest =>
+      if is_import then
+        first_decl(rest)
+      else
+        Some(lo)
+
+-- The end of the last import line above the first declaration.
+fn lead_end(
+  src : String,
+  extents : List((Int, Int, Bool)),
+  decl : Int,
+  best : Int
+) : Int =
+  match extents of
+    [] => best
+    (lo, hi, is_import) :: rest =>
+      if is_import && lo < decl then
+        let stop = line_end(src, hi)
+        if stop > best then
+          lead_end(src, rest, decl, stop)
+        else
+          lead_end(src, rest, decl, best)
+      else
+        lead_end(src, rest, decl, best)
+
+fn late_imports(
+  src : String,
+  extents : List((Int, Int, Bool)),
+  decl : Int
+) : List((Int, Int)) =
+  match extents of
+    [] => []
+    (lo, hi, is_import) :: rest =>
+      if is_import && lo > decl then
+        Cons(
+            (attached_start(src, lo), line_end(src, hi)),
+            late_imports(src, rest, decl),
+          )
+      else
+        late_imports(src, rest, decl)
+
+fn with_newline(s : String) : String =
+  if ends_with("\n", s) then
+    s
+  else
+    concat(s, "\n")
+
+-- Split the source from `cursor` on into the moved import lines and the rest.
+fn carve(
+  src : String,
+  late : List((Int, Int)),
+  cursor : Int,
+  moved : String,
+  rest : String
+) : (String, String) =
+  match late of
+    [] => (moved, concat(rest, str_slice(src, cursor, byte_len(src))))
+    (lo, hi) :: more =>
+      let kept = concat(rest, str_slice(src, cursor, lo))
+      carve(
+          src,
+          more,
+          hi,
+          with_newline(concat(moved, str_slice(src, lo, hi))),
+          kept,
+        )
+
+-- The source with every import below the first declaration moved up to join
+-- the leading imports, or `None` when there is none to move.
+fn hoisted_imports(src : String, items : List(Item)) : Option(String) =
+  let extents = map(item_extent, items)
+  match first_decl(extents) of
+    None => None
+    Some(decl) =>
+      match late_imports(src, extents, decl) of
+        [] => None
+        late =>
+          let lead = lead_end(src, extents, decl, 0 - 1)
+          let at =
+            if lead < 0 then
+              attached_start(src, decl)
+            else
+              lead
+          let sep =
+            if lead < 0 then
+              "\n"
+            else
+              ""
+          match carve(src, late, at, "", "") of
+            (moved, rest) => Some("{str_slice(src, 0, at)}{moved}{sep}{rest}")
+
+-- Entry ------------------------------------------------------------------------
+
+fn source_cx(text : String) : Cx =
+  match lex_raw(text) of
+    Ok(raw) => make_cx(text, raw.trivia)
+    Err(_) => make_cx(text, [])
+
+fn print_items(text : String, items : List(Item)) : String =
+  let cx = source_cx(text)
+  assemble(cx, map(\(it) -> fmt_item(cx, it), items))
+
+-- | Format a source file. Formatting is idempotent, keeps every comment, and
+-- moves imports written below the first declaration up to the leading ones.
+pub fn format(text : String) : Result(String, ParseFailure) =
+  match parse_source(text) of
+    Err(e) => Err(e)
+    Ok(items) =>
+      match hoisted_imports(text, items) of
+        None => Ok(print_items(text, items))
+        Some(moved) =>
+          match parse_source(moved) of
+            Err(e) => Err(e)
+            Ok(again) => Ok(print_items(moved, again))
+
+-- Unparsing --------------------------------------------------------------------
+
+-- A context with no source text and no comments behind it.
+fn bare_cx() : Cx = make_cx("", [])
+
+-- | Print a list of items as a source file: each item in the canonical layout,
+-- consecutive imports on adjacent lines, a blank line between every other pair.
+-- Literals print from their values, so `parse_source(unparse(items))` gives
+-- back the same tree up to spans, and the text is already formatted:
+-- `format(unparse(items))` returns it unchanged.
+pub fn unparse(items : List(Item)) : String =
+  let cx = bare_cx()
+  let raw = assemble(cx, map(\(it) -> fmt_item(cx, it), items))
+  match format(raw) of
+    Ok(text) => text
+    Err(_) => raw
+
+-- | Print one item, with no trailing newline.
+pub fn unparse_item(it : Item) : String = fmt_item(bare_cx(), it).text
+
+-- | Print one expression, starting at column zero.
+pub fn unparse_expr(e : Sp(Expr)) : String = fmt_expr(bare_cx(), e, 0, Layout)
+
+-- | Print one type.
+pub fn unparse_ty(t : Ty) : String = fmt_ty(t)
+
+-- | Print one pattern on a single line.
+pub fn unparse_pat(p : Sp(Pat)) : String = fmt_pat_inline(p)

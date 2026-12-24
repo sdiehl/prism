@@ -1,0 +1,11 @@
+type Shape = Large(Int, Int) | Small(Int)
+
+fn shrink(x) =
+  match x of
+    Large(a, _) => Small(a)
+    Small(a) => Small(a)
+
+fn main() =
+  let kept = 5
+  let dropped = 6
+  print(shrink(Large(kept, dropped)))

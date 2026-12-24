@@ -231,7 +231,7 @@ Ok(Json.JFloat(1000))
 
 ### `encode`
 
-```prism,sig,h-4f5eafffbb7364027090e47c30fef78026a0240851529a11744bb6e718fc5a40
+```prism,sig,h-6db13c6194419cc64f79b3e4b808100ba0313c76c675167b55ffa4d783c0e367
 encode : (Json.Json) -> String
 ```
 
@@ -263,7 +263,7 @@ Json.JInt(2)
 
 ### `to_json_string`
 
-```prism,sig,h-73662517c67c451de32ef396f7e762dcac255261c48f66d79d3c35b47901cd61
+```prism,sig,h-e7ed7ea049836c2ae6b498115398f59365421305191164ed7e0ecd4392e4e0ee
 to_json_string : forall a. (a) -> String given Json.ToJson(a)
 ```
 

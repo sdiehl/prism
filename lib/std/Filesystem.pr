@@ -1,0 +1,800 @@
+-- | Filesystem: directories, metadata, and atomic replacement, as an effect.
+--
+-- The capability is `Fs`. Its operations are the ones a build needs and the
+-- prelude's read-only `FileSystem` does not have: what is at a path, what a
+-- directory holds, creating and removing trees, moving one file over another in
+-- a single step, and reserving a directory nobody else has. Every operation
+-- answers a value: a path that is missing, a directory where a file was
+-- expected, or a host that refused are an `FsError` a program can branch on,
+-- never an abort.
+--
+-- `run_fs` is the handler over the host and `with_fake_fs` the one over a tree
+-- held in memory, which is what makes code written against `Fs` testable
+-- without a disk:
+--
+-- ```prism
+-- import Path (relative)
+--
+-- fn names() : List(String) ! {Fs} =
+--   match list_dir(relative(["src"])) of
+--     Ok(entries) => map(\(e) -> e.name, entries)
+--     Err(_) => []
+--
+-- fn main() : Unit ! {IO} =
+--   let seed =
+--     [(relative(["src", "b.pr"]), "b"), (relative(["src", "a.pr"]), "a")]
+--   println(show(fst(with_fake_fs(seed, names))))
+-- ```
+-- ```output
+-- ["a.pr", "b.pr"]
+-- ```
+--
+-- Three rules hold under every handler:
+--
+-- - Order is fixed. `list_dir` answers names sorted by their bytes, and `walk`
+--   and `discover` answer paths in `path_cmp` order, whatever order the host
+--   keeps its directories in and whatever the locale is. Two runs over the same
+--   tree see the same list.
+-- - `move_over` is one step. The target holds the old file or the whole new
+--   one, never a part of either, and a reader that has the old one open keeps
+--   reading it. That holds when both paths are on one filesystem, which a
+--   sibling of the target always is; `Temp.replace_file` arranges exactly that.
+-- - `fresh_dir` never answers a directory that existed before the call, so two
+--   programs asking at once get two directories.
+--
+-- Symbolic links are reported and not followed: `inspect` and `list_dir` call
+-- one a `Link`, and `walk` and `discover` step over it, so no walk can loop or
+-- leave the tree it was given.
+--
+-- The host handler has no filesystem primitives of its own beyond reading and
+-- writing a file. It asks the platform's standard tools through `Proc`, with
+-- every path passed as an argument and never spliced into a script, so a name
+-- cannot be read as shell syntax. A name the host spells in bytes that are not
+-- UTF-8 cannot be a `Path`, and a directory holding one answers `NotUtf8`.
+
+import Path (
+  Path, path, path_str, join, relative, parent, file_name, components,
+  is_absolute
+)
+import Proc (..)
+import Shell (describe, lines)
+import Glob (Glob, glob_matches_any)
+import Data.List (map, reverse, sort_by, filter)
+import Data.Map (map_empty, map_insert, map_lookup, map_to_list, map_from_list)
+import Data.String (trim, str_repeat)
+
+-- | What is at a path. `Special` is anything that is not a regular file, a
+-- directory, or a symbolic link: a socket, a device, a named pipe.
+pub type Kind
+  = File
+  | Directory
+  | Link
+  | Special
+  deriving (Eq, Show)
+
+-- | What `inspect` learns: the kind, and for a `File` its size in bytes. The
+-- size of anything else is 0.
+pub type Info = Info { kind: Kind, size: Int } deriving (Eq, Show)
+
+-- | One name in a directory and what it is.
+pub type Entry = Entry { name: String, kind: Kind } deriving (Eq, Show)
+
+-- | Why an operation did not happen. `Missing` names the path that is not
+-- there, which may be a parent of the one asked about. `NotUtf8` is a name or,
+-- from `read_text`, contents that are not UTF-8. `Refused` is everything else
+-- the host said no to, with one line of why.
+pub type FsError
+  = Missing(Path)
+  | NotDirectory(Path)
+  | IsDirectory(Path)
+  | NotUtf8(Path)
+  | Refused(Path, String)
+  deriving (Eq, Show)
+
+-- | The filesystem capability.
+--
+-- - `inspect(p)` is what is at `p`, or `None` when nothing is.
+-- - `list_dir(p)` is the entries of the directory `p`, sorted by name.
+-- - `read_at(p)` is the bytes of the file `p`.
+-- - `write_at(p, bytes)` creates or overwrites the file `p` in place. A reader
+--   can see it half written; use `Temp.write_atomic` when that matters.
+-- - `make_dir(p)` creates the directory `p` and every missing parent. A
+--   directory already there is not an error.
+-- - `remove_all(p)` removes `p` and everything under it. Nothing there is not
+--   an error. The root and the current directory are refused.
+-- - `move_over(from, to)` renames `from` to `to`, replacing a file at `to` in
+--   one step. A directory at `to` is refused, never moved into.
+-- - `fresh_dir(parent, prefix)` creates a new, empty directory inside `parent`
+--   whose name starts with `prefix`, and answers its path.
+pub effect Fs
+  inspect(Path) : Option(Info)
+  list_dir(Path) : Result(List(Entry), FsError)
+  read_at(Path) : Result(Buf, FsError)
+  write_at(Path, Buf) : Result(Unit, FsError)
+  make_dir(Path) : Result(Unit, FsError)
+  remove_all(Path) : Result(Unit, FsError)
+  move_over(Path, Path) : Result(Unit, FsError)
+  fresh_dir(Path, String) : Result(Path, FsError)
+
+let fs_shell : String = "/bin/sh"
+
+let fs_script_name : String = "prism-fs"
+
+-- Exit codes the scripts below use to name a failure. They sit above the
+-- codes the standard tools exit with, so a tool's own failure is never read as
+-- one of them.
+let fs_exit_missing : Int = 71
+
+let fs_exit_not_directory : Int = 72
+
+let fs_exit_is_directory : Int = 73
+
+let fs_exit_unreadable : Int = 74
+
+-- A status that is not an exit code at all: a signal, a deadline, a spawn
+-- failure.
+let fs_no_exit : Int = -1
+
+let fs_nul : Int = 0
+
+let fs_kind_file : Int = ord('f')
+
+let fs_kind_directory : Int = ord('d')
+
+let fs_kind_link : Int = ord('l')
+
+let fs_kind_special : Int = ord('o')
+
+let fs_parent_name : String = ".."
+
+let fs_fake_serial_width : Int = 8
+
+let fs_inspect_script : String =
+  "if [ -h \"$1\" ]; then printf l; elif [ -d \"$1\" ]; then printf d; elif [ -f \"$1\" ]; then printf f; wc -c < \"$1\"; elif [ -e \"$1\" ]; then printf o; else exit 71; fi"
+
+let fs_list_script : String =
+  "if [ ! -d \"$1\" ]; then if [ -e \"$1\" ] || [ -h \"$1\" ]; then exit 72; fi; exit 71; fi; cd \"$1\" || exit 1; for f in * .[!.]* ..?*; do if [ -h \"./$f\" ]; then printf 'l%s\\0' \"$f\"; elif [ -d \"./$f\" ]; then printf 'd%s\\0' \"$f\"; elif [ -f \"./$f\" ]; then printf 'f%s\\0' \"$f\"; elif [ -e \"./$f\" ]; then printf 'o%s\\0' \"$f\"; fi; done"
+
+let fs_readable_script : String =
+  "if [ -d \"$1\" ]; then exit 73; fi; if [ ! -e \"$1\" ]; then exit 71; fi; if [ ! -r \"$1\" ]; then exit 74; fi"
+
+let fs_make_script : String =
+  "if [ -e \"$1\" ] && [ ! -d \"$1\" ]; then exit 72; fi; exec mkdir -p \"$1\""
+
+let fs_remove_script : String = "exec rm -rf \"$1\""
+
+let fs_move_script : String =
+  "if [ ! -e \"$1\" ] && [ ! -h \"$1\" ]; then exit 71; fi; if [ -d \"$2\" ]; then exit 73; fi; exec mv -f \"$1\" \"$2\""
+
+let fs_fresh_script : String =
+  "if [ ! -d \"$1\" ]; then if [ -e \"$1\" ] || [ -h \"$1\" ]; then exit 72; fi; exit 71; fi; exec mktemp -d \"$1/$2.XXXXXXXX\""
+
+-- | Run `action` against the host's filesystem.
+--
+-- ```prism,no_run
+-- import Path (relative)
+-- import Proc (run_proc)
+--
+-- fn main() : Unit ! {IO} =
+--   match (run_proc(\() -> run_fs(\() -> make_dir(relative(["target", "debug"]))))) of
+--     Ok(_) => println("made")
+--     Err(e) => println(explain(e))
+-- ```
+pub fn run_fs(action : () -> a ! {Fs, Proc, IO | e}) : a =
+  handle action() with
+    inspect(p) resume k => k(fs_host_inspect(p))
+    list_dir(p) resume k => k(fs_host_list(p))
+    read_at(p) resume k => k(fs_host_read(p))
+    write_at(p, bytes) resume k => k(fs_host_write(p, bytes))
+    make_dir(p) resume k => k(fs_host_unit(p, fs_make_script, [p]))
+    remove_all(p) resume k => k(fs_host_remove(p))
+    move_over(from, to) resume k => k(fs_host_move(from, to))
+    fresh_dir(dir, prefix) resume k => k(fs_host_fresh(dir, prefix))
+    return r => r
+
+-- | Run `action` against the host with `Proc` handled too: `run_fs` under
+-- `run_proc`, for a program whose only use of processes is the filesystem.
+pub fn run_filesystem(action : () -> a ! {Fs, Proc, IO | e}) : a =
+  run_proc(\() -> run_fs(action))
+
+-- | Run `action` against a tree held in memory, seeded with the text files in
+-- `seed` and the directories that hold them. The answer is the action's result
+-- and the files the tree ends with, in `path_cmp` order. Nothing touches the
+-- host, and `fresh_dir` numbers its directories from zero, so a run is the
+-- same every time.
+--
+-- ```prism
+-- import Path (relative, path_str)
+--
+-- fn build() : Result(Unit, FsError) ! {Fs} =
+--   let _made = make_dir(relative(["out"]))
+--   write_text(relative(["out", "log.txt"]), "built")
+--
+-- fn main() : Unit ! {IO} =
+--   match with_fake_fs(Nil, build) of
+--     (_, files) => println(show(map(\((p, s)) -> "{path_str(p)}={s}", files)))
+-- ```
+-- ```output
+-- ["out/log.txt=built"]
+-- ```
+pub fn with_fake_fs(
+  seed : List((Path, String)),
+  action : () -> a ! {Fs | e}
+) : (a, List((Path, String))) =
+  var disk := fs_fake_seed(seed, FakeDisk { nodes = map_empty, issued = 0 })
+  let r =
+    handle action() with
+      inspect(p) resume k => k(fs_fake_inspect(disk, p))
+      list_dir(p) resume k => k(fs_fake_list(disk, p))
+      read_at(p) resume k => k(fs_fake_read(disk, p))
+      write_at(p, bytes) resume k =>
+        match fs_fake_write(disk, p, bytes) of
+          Ok(next) =>
+            disk := next
+            k(Ok(()))
+          Err(e) => k(Err(e))
+      make_dir(p) resume k =>
+        match fs_fake_make(disk, p) of
+          Ok(next) =>
+            disk := next
+            k(Ok(()))
+          Err(e) => k(Err(e))
+      remove_all(p) resume k =>
+        match fs_fake_remove(disk, p) of
+          Ok(next) =>
+            disk := next
+            k(Ok(()))
+          Err(e) => k(Err(e))
+      move_over(from, to) resume k =>
+        match fs_fake_move(disk, from, to) of
+          Ok(next) =>
+            disk := next
+            k(Ok(()))
+          Err(e) => k(Err(e))
+      fresh_dir(dir, prefix) resume k =>
+        match fs_fake_fresh(disk, dir, prefix) of
+          Ok((next, made)) =>
+            disk := next
+            k(Ok(made))
+          Err(e) => k(Err(e))
+      return r => r
+  (r, fs_fake_files(map_to_list(disk.nodes)))
+
+-- | Is anything at `p`?
+pub fn exists_at(p : Path) : Bool ! {Fs} =
+  match inspect(p) of
+    Some(_) => true
+    None => false
+
+-- | Is `p` a regular file?
+pub fn is_file_at(p : Path) : Bool ! {Fs} = fs_kind_is(inspect(p), File)
+
+-- | Is `p` a directory?
+pub fn is_dir_at(p : Path) : Bool ! {Fs} = fs_kind_is(inspect(p), Directory)
+
+-- | The contents of the file `p` as text, or `NotUtf8` when they are not.
+pub fn read_text(p : Path) : Result(String, FsError) ! {Fs} =
+  match read_at(p) of
+    Err(e) => Err(e)
+    Ok(bytes) =>
+      match text(bytes) of
+        Some(s) => Ok(s)
+        None => Err(NotUtf8(p))
+
+-- | Create or overwrite the file `p` with `s`, in place.
+pub fn write_text(p : Path, s : String) : Result(Unit, FsError) ! {Fs} =
+  write_at(p, buf_of_string(s))
+
+-- | Every regular file under `top`, as paths relative to `top`, in `path_cmp`
+-- order. Directories are entered, links and special files are stepped over.
+--
+-- ```prism
+-- import Path (relative, path_str)
+--
+-- fn main() : Unit ! {IO} =
+--   let seed = [
+--       (relative(["src", "b", "c.pr"]), ""),
+--       (relative(["src", "a.pr"]), ""),
+--       (relative(["src", "b.pr"]), ""),
+--     ]
+--   match with_fake_fs(seed, \() -> walk(relative(["src"]))) of
+--     (Ok(ps), _) => println(show(map(path_str, ps)))
+--     _ => println("failed")
+-- ```
+-- ```output
+-- ["a.pr", "b/c.pr", "b.pr"]
+-- ```
+pub fn walk(top : Path) : Result(List(Path), FsError) ! {Fs} =
+  fs_search(Search { top = top, include = Nil, exclude = Nil, every = true })
+
+-- | The regular files under `top` whose path relative to `top` matches one of
+-- `include` and none of `exclude`, as paths relative to `top`, in `path_cmp`
+-- order. A directory matching `exclude` is not entered at all, so excluding
+-- `target` costs nothing however large `target` is.
+--
+-- ```prism
+-- import Path (Path, relative, path_str)
+-- import Glob (glob)
+--
+-- fn sources() : Result(List(Path), FsError) ! {Fs} =
+--   match (glob("**/*.pr"), glob("target")) of
+--     (Ok(wanted), Ok(skipped)) => discover(relative([]), [wanted], [skipped])
+--     _ => Ok(Nil)
+--
+-- fn main() : Unit ! {IO} =
+--   let seed = [
+--       (relative(["src", "Main.pr"]), ""),
+--       (relative(["target", "Old.pr"]), ""),
+--       (relative(["README.md"]), ""),
+--     ]
+--   match with_fake_fs(seed, sources) of
+--     (Ok(ps), _) => println(show(map(path_str, ps)))
+--     _ => println("failed")
+-- ```
+-- ```output
+-- ["src/Main.pr"]
+-- ```
+pub fn discover(
+  top : Path,
+  include : List(Glob),
+  exclude : List(Glob)
+) : Result(List(Path), FsError) ! {Fs} =
+  fs_search(
+      Search { top = top, include = include, exclude = exclude, every = false },
+    )
+
+-- | `e` as one line for a person.
+pub fn explain(e : FsError) : String =
+  match e of
+    Missing(p) => "{path_str(p)}: no such file or directory"
+    NotDirectory(p) => "{path_str(p)}: not a directory"
+    IsDirectory(p) => "{path_str(p)}: is a directory"
+    NotUtf8(p) => "{path_str(p)}: not UTF-8"
+    Refused(p, why) => "{path_str(p)}: {why}"
+
+type Search = Search {
+  top: Path,
+  include: List(Glob),
+  exclude: List(Glob),
+  every: Bool
+}
+
+fn fs_search(s : Search) : Result(List(Path), FsError) ! {Fs} =
+  match fs_search_dir(s, relative(Nil), Nil) of
+    Ok(found) => Ok(reverse(found))
+    Err(e) => Err(e)
+
+fn fs_search_dir(
+  s : Search,
+  here : Path,
+  found : List(Path)
+) : Result(List(Path), FsError) ! {Fs} =
+  match list_dir(join(s.top, here)) of
+    Ok(entries) => fs_search_entries(s, here, entries, found)
+    Err(e) => Err(e)
+
+fn fs_search_entries(
+  s : Search,
+  here : Path,
+  entries : List(Entry),
+  found : List(Path)
+) : Result(List(Path), FsError) ! {Fs} =
+  match entries of
+    [] => Ok(found)
+    e :: rest =>
+      let p = join(here, relative([e.name]))
+      if glob_matches_any(s.exclude, p) then
+        fs_search_entries(s, here, rest, found)
+      else
+        match e.kind of
+          Directory =>
+            match fs_search_dir(s, p, found) of
+              Ok(deeper) => fs_search_entries(s, here, rest, deeper)
+              Err(x) => Err(x)
+          File =>
+            if s.every || glob_matches_any(s.include, p) then
+              fs_search_entries(s, here, rest, Cons(p, found))
+            else
+              fs_search_entries(s, here, rest, found)
+          _ => fs_search_entries(s, here, rest, found)
+
+fn fs_kind_is(found : Option(Info), kind : Kind) : Bool =
+  match found of
+    Some(i) => i.kind == kind
+    None => false
+
+-- A relative path is spelled from `./`, so no path handed to a tool starts
+-- with `-` and none can be read as an option.
+fn fs_host_path(p : Path) : String =
+  if is_absolute(p) then
+    path_str(p)
+  else
+    "./{path_str(p)}"
+
+-- One script, run to completion: its exit code (or `fs_no_exit`), what it
+-- wrote, and one line of why it failed.
+fn fs_host(script : String, paths : List(Path)) : (Int, Buf, String) ! {Proc} =
+  let c = command(
+      fs_shell,
+      Cons("-c", Cons(script, Cons(fs_script_name, map(fs_host_path, paths)))),
+    )
+  let o = collect(
+      { c | env_edits = [SetVar("LC_ALL", "C")], stdout_policy = Capture(max_capture) },
+    )
+  match o.status of
+    Exited(code) => (code, o.out, fs_host_why(o))
+    _ => (fs_no_exit, o.out, fs_host_why(o))
+
+fn fs_host_why(o : Outcome) : String =
+  match text(o.err) of
+    Some(s) =>
+      match lines(s) of
+        line :: _ => line
+        [] => describe(o.status)
+    None => describe(o.status)
+
+fn fs_host_error(p : Path, code : Int, why : String) : FsError =
+  if code == fs_exit_missing then
+    Missing(p)
+  elif code == fs_exit_not_directory then
+    NotDirectory(p)
+  elif code == fs_exit_is_directory then
+    IsDirectory(p)
+  elif code == fs_exit_unreadable then
+    Refused(p, "permission denied")
+  else
+    Refused(p, why)
+
+fn fs_host_unit(
+  p : Path,
+  script : String,
+  paths : List(Path)
+) : Result(Unit, FsError) ! {Proc} =
+  match fs_host(script, paths) of
+    (0, _, _) => Ok(())
+    (code, _, why) => Err(fs_host_error(p, code, why))
+
+fn fs_host_inspect(p : Path) : Option(Info) ! {Proc} =
+  match fs_host(fs_inspect_script, [p]) of
+    (0, out, _) => fs_parse_info(out)
+    _ => None
+
+fn fs_parse_info(out : Buf) : Option(Info) =
+  if buf_len(out) == 0 then
+    None
+  else
+    match fs_kind_of(buf_get(out, 0)) of
+      Some(File) =>
+        match text(buf_slice(out, 1, buf_len(out) - 1)) of
+          Some(digits) =>
+            match parse_int(trim(digits)) of
+              Some(n) => Some(Info { kind = File, size = n })
+              None => None
+          None => None
+      Some(kind) => Some(Info { kind = kind, size = 0 })
+      None => None
+
+fn fs_kind_of(tag : Int) : Option(Kind) =
+  if tag == fs_kind_file then
+    Some(File)
+  elif tag == fs_kind_directory then
+    Some(Directory)
+  elif tag == fs_kind_link then
+    Some(Link)
+  elif tag == fs_kind_special then
+    Some(Special)
+  else
+    None
+
+fn fs_host_list(p : Path) : Result(List(Entry), FsError) ! {Proc} =
+  match fs_host(fs_list_script, [p]) of
+    (0, out, _) =>
+      match fs_parse_entries(out, buf_len(out) - 1, buf_len(out), Nil) of
+        Some(entries) =>
+          Ok(sort_by(\(a, b) -> str_cmp(a.name, b.name), entries))
+        None => Err(NotUtf8(p))
+    (code, _, why) => Err(fs_host_error(p, code, why))
+
+-- Records are a kind byte and a name, each ended by a NUL. Scanned from the
+-- end, so the list comes out in the order it was written.
+fn fs_parse_entries(
+  out : Buf,
+  i : Int,
+  hi : Int,
+  acc : List(Entry)
+) : Option(List(Entry)) =
+  if i < 0 then
+    Some(acc)
+  elif buf_get(out, i) == fs_nul then
+    fs_parse_entries(out, i - 1, i, acc)
+  elif i == 0 || buf_get(out, i - 1) == fs_nul then
+    match fs_parse_entry(buf_slice(out, i, hi - i)) of
+      Some(e) => fs_parse_entries(out, i - 1, i, Cons(e, acc))
+      None => None
+  else
+    fs_parse_entries(out, i - 1, hi, acc)
+
+fn fs_parse_entry(record : Buf) : Option(Entry) =
+  match ((
+        fs_kind_of(buf_get(record, 0)),
+        text(buf_slice(record, 1, buf_len(record) - 1)),
+      )) of
+    (Some(kind), Some(name)) => Some(Entry { name = name, kind = kind })
+    _ => None
+
+fn fs_host_read(p : Path) : Result(Buf, FsError) ! {Proc, IO} =
+  match fs_host(fs_readable_script, [p]) of
+    (0, _, _) => Ok(prim_read_bytes(fs_host_path(p)))
+    (code, _, why) => Err(fs_host_error(p, code, why))
+
+fn fs_host_write(p : Path, bytes : Buf) : Result(Unit, FsError) ! {Proc, IO} =
+  match prim_write_bytes(fs_host_path(p), bytes) of
+    Ok(_) => Ok(())
+    Err(why) => Err(fs_host_write_error(p, why))
+
+-- The host says only that the write failed. A missing parent is the common
+-- reason and worth naming, so it is looked for once the write has failed.
+fn fs_host_write_error(p : Path, why : String) : FsError ! {Proc} =
+  match parent(p) of
+    Some(dir) =>
+      match fs_host_inspect(dir) of
+        None => Missing(dir)
+        Some(i) =>
+          if i.kind == Directory || i.kind == Link then
+            fs_host_write_target(p, why)
+          else
+            NotDirectory(dir)
+    None => Refused(p, why)
+
+fn fs_host_write_target(p : Path, why : String) : FsError ! {Proc} =
+  if fs_kind_is(fs_host_inspect(p), Directory) then
+    IsDirectory(p)
+  else
+    Refused(p, why)
+
+fn fs_host_remove(p : Path) : Result(Unit, FsError) ! {Proc} =
+  if fs_removable(p) then
+    fs_host_unit(p, fs_remove_script, [p])
+  else
+    Err(Refused(p, "refusing to remove this directory"))
+
+-- A path with no components is the root or the current directory, and one
+-- ending in `..` names a directory above where it seems to.
+fn fs_removable(p : Path) : Bool =
+  match file_name(p) of
+    Some(_) => true
+    None => false
+
+fn fs_host_move(from : Path, to : Path) : Result(Unit, FsError) ! {Proc} =
+  match fs_host(fs_move_script, [from, to]) of
+    (0, _, _) => Ok(())
+    (code, _, why) =>
+      if code == fs_exit_is_directory then
+        Err(IsDirectory(to))
+      else
+        Err(fs_host_error(from, code, why))
+
+fn fs_host_fresh(dir : Path, prefix : String) : Result(Path, FsError) ! {Proc} =
+  if not(fs_prefix_ok(prefix)) then
+    Err(Refused(dir, "a directory prefix must be a single name"))
+  else
+    let c = command(fs_shell, [
+        "-c",
+        fs_fresh_script,
+        fs_script_name,
+        fs_host_path(dir),
+        prefix,
+      ])
+    let o = collect({ c | env_edits = [SetVar("LC_ALL", "C")] })
+    match (o.status, text(o.out)) of
+      (Exited(0), Some(made)) => fs_fresh_path(dir, trim(made))
+      (Exited(code), _) => Err(fs_host_error(dir, code, fs_host_why(o)))
+      _ => Err(Refused(dir, fs_host_why(o)))
+
+fn fs_fresh_path(dir : Path, made : String) : Result(Path, FsError) =
+  match path(made) of
+    Ok(p) =>
+      match file_name(p) of
+        Some(name) => Ok(join(dir, relative([name])))
+        None => Err(Refused(dir, "the host named no directory"))
+    Err(_) => Err(Refused(dir, "the host named no directory"))
+
+fn fs_prefix_ok(prefix : String) : Bool =
+  components(relative([prefix])) == [prefix] && not(prefix == fs_parent_name)
+
+type FakeNode = FakeFile(Buf) | FakeDir
+
+type FakeDisk = FakeDisk { nodes: Map(Path, FakeNode), issued: Int }
+
+fn fs_fake_seed(seed : List((Path, String)), disk : FakeDisk) : FakeDisk =
+  match seed of
+    [] => disk
+    (p, s) :: rest =>
+      let holder =
+        match parent(p) of
+          Some(dir) => fs_fake_dirs(disk, dir)
+          None => disk
+      fs_fake_seed(
+          rest,
+          { holder | nodes = map_insert(p, FakeFile(buf_of_string(s)), holder.nodes) },
+        )
+
+-- Every directory from the top down to `dir`, created unconditionally: a seed
+-- describes a tree, so nothing in it can already be a file.
+fn fs_fake_dirs(disk : FakeDisk, dir : Path) : FakeDisk =
+  match fs_fake_make(disk, dir) of
+    Ok(next) => next
+    Err(_) => disk
+
+fn fs_fake_node(disk : FakeDisk, p : Path) : Option(FakeNode) =
+  if fs_removable(p) then
+    map_lookup(p, disk.nodes)
+  elif components(p) == Nil then
+    Some(FakeDir)
+  else
+    None
+
+fn fs_fake_inspect(disk : FakeDisk, p : Path) : Option(Info) =
+  match fs_fake_node(disk, p) of
+    Some(FakeFile(bytes)) => Some(Info { kind = File, size = buf_len(bytes) })
+    Some(FakeDir) => Some(Info { kind = Directory, size = 0 })
+    None => None
+
+-- The directory `p`, or why it is not one.
+fn fs_fake_dir(disk : FakeDisk, p : Path) : Result(Unit, FsError) =
+  match fs_fake_node(disk, p) of
+    Some(FakeDir) => Ok(())
+    Some(FakeFile(_)) => Err(NotDirectory(p))
+    None => Err(Missing(p))
+
+fn fs_fake_list(disk : FakeDisk, p : Path) : Result(List(Entry), FsError) =
+  match fs_fake_dir(disk, p) of
+    Ok(_) => Ok(fs_fake_children(map_to_list(disk.nodes), p))
+    Err(e) => Err(e)
+
+fn fs_fake_children(nodes : List((Path, FakeNode)), dir : Path) : List(Entry) =
+  match nodes of
+    [] => Nil
+    (p, node) :: rest =>
+      match (parent(p), file_name(p)) of
+        (Some(holder), Some(name)) =>
+          if holder == dir then
+            Cons(
+                Entry { name = name, kind = fs_fake_kind(node) },
+                fs_fake_children(rest, dir),
+              )
+          else
+            fs_fake_children(rest, dir)
+        _ => fs_fake_children(rest, dir)
+
+fn fs_fake_kind(node : FakeNode) : Kind =
+  match node of
+    FakeFile(_) => File
+    FakeDir => Directory
+
+fn fs_fake_read(disk : FakeDisk, p : Path) : Result(Buf, FsError) =
+  match fs_fake_node(disk, p) of
+    Some(FakeFile(bytes)) => Ok(bytes)
+    Some(FakeDir) => Err(IsDirectory(p))
+    None => Err(Missing(p))
+
+fn fs_fake_write(
+  disk : FakeDisk,
+  p : Path,
+  bytes : Buf
+) : Result(FakeDisk, FsError) =
+  match parent(p) of
+    None => Err(IsDirectory(p))
+    Some(dir) =>
+      match (fs_fake_dir(disk, dir), fs_fake_node(disk, p)) of
+        (Err(e), _) => Err(e)
+        (_, Some(FakeDir)) => Err(IsDirectory(p))
+        _ => Ok({ disk | nodes = map_insert(p, FakeFile(bytes), disk.nodes) })
+
+fn fs_fake_make(disk : FakeDisk, p : Path) : Result(FakeDisk, FsError) =
+  match fs_fake_node(disk, p) of
+    Some(FakeDir) => Ok(disk)
+    Some(FakeFile(_)) => Err(NotDirectory(p))
+    None =>
+      match parent(p) of
+        None => Err(Refused(p, "not a directory that can be created"))
+        Some(dir) =>
+          match fs_fake_make(disk, dir) of
+            Ok(next) =>
+              Ok({ next | nodes = map_insert(p, FakeDir, next.nodes) })
+            Err(e) => Err(e)
+
+fn fs_fake_remove(disk : FakeDisk, p : Path) : Result(FakeDisk, FsError) =
+  if fs_removable(p) then
+    Ok(
+        { disk | nodes = map_from_list(filter(\((q, _)) -> not(fs_within(p, q)), map_to_list(disk.nodes))) },
+      )
+  else
+    Err(Refused(p, "refusing to remove this directory"))
+
+-- Is `q` the path `p` or something under it?
+fn fs_within(p : Path, q : Path) : Bool =
+  is_absolute(p) == is_absolute(q) && fs_prefix(components(p), components(q))
+
+fn fs_prefix(xs : List(String), ys : List(String)) : Bool =
+  match (xs, ys) of
+    ([], _) => true
+    (_, []) => false
+    (x :: xs2, y :: ys2) => x == y && fs_prefix(xs2, ys2)
+
+fn fs_fake_move(
+  disk : FakeDisk,
+  from : Path,
+  to : Path
+) : Result(FakeDisk, FsError) =
+  match (fs_fake_node(disk, from), fs_fake_node(disk, to), parent(to)) of
+    (None, _, _) => Err(Missing(from))
+    (_, Some(FakeDir), _) => Err(IsDirectory(to))
+    (_, _, None) => Err(IsDirectory(to))
+    (Some(_), _, Some(dir)) =>
+      match fs_fake_dir(disk, dir) of
+        Err(e) => Err(e)
+        Ok(_) =>
+          Ok(
+              { disk | nodes = map_from_list(fs_fake_rekey(map_to_list(disk.nodes), from, to)) },
+            )
+
+-- Every node under `from` takes the same place under `to`, and whatever was at
+-- `to` is gone.
+fn fs_fake_rekey(
+  nodes : List((Path, FakeNode)),
+  from : Path,
+  to : Path
+) : List((Path, FakeNode)) =
+  match nodes of
+    [] => Nil
+    (p, node) :: rest =>
+      if fs_within(from, p) then
+        Cons(
+            (
+                join(to, relative(fs_drop(components(from), components(p)))),
+                node,
+              ),
+            fs_fake_rekey(rest, from, to),
+          )
+      elif fs_within(to, p) then
+        fs_fake_rekey(rest, from, to)
+      else
+        Cons((p, node), fs_fake_rekey(rest, from, to))
+
+fn fs_drop(xs : List(String), ys : List(String)) : List(String) =
+  match (xs, ys) of
+    (_ :: xs2, _ :: ys2) => fs_drop(xs2, ys2)
+    _ => ys
+
+fn fs_fake_fresh(
+  disk : FakeDisk,
+  dir : Path,
+  prefix : String
+) : Result((FakeDisk, Path), FsError) =
+  if not(fs_prefix_ok(prefix)) then
+    Err(Refused(dir, "a directory prefix must be a single name"))
+  else
+    match fs_fake_dir(disk, dir) of
+      Err(e) => Err(e)
+      Ok(_) =>
+        let digits = show(disk.issued)
+        let serial = concat(
+            str_repeat("0", fs_fake_serial_width - str_len(digits)),
+            digits,
+          )
+        let made = join(dir, relative(["{prefix}.{serial}"]))
+        Ok((
+            FakeDisk {
+              nodes = map_insert(made, FakeDir, disk.nodes),
+              issued = disk.issued + 1
+            },
+            made,
+          ))
+
+fn fs_fake_files(nodes : List((Path, FakeNode))) : List((Path, String)) =
+  match nodes of
+    [] => Nil
+    (p, FakeFile(bytes)) :: rest =>
+      Cons((p, string_of_buf(bytes)), fs_fake_files(rest))
+    _ :: rest => fs_fake_files(rest)

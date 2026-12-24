@@ -1,0 +1,91 @@
+import Data.Traversal (..)
+import Data.Substitution (..)
+import Control.Writer (run_writer, tell)
+import Test (expect_equal)
+
+type Term
+  = Lit(Int)
+  | Var(String)
+  | Lam(String, Term)
+  | Add(Term, Term)
+  deriving (Eq, Show, Plate, Traverse)
+
+fn number(x) =
+  match x of
+    Lit(n) => Some(n)
+    _ => None
+
+fn visit(x) =
+  tell(x)
+  x
+
+fn fold_add(x) =
+  match x of
+    Add(Lit(i), Lit(j)) => Lit(i + j)
+    _ => x
+
+fn rewrite(x) =
+  match x of
+    Lit(0) => Some(Lit(1))
+    _ => None
+
+fn scope(env, x, _) =
+  match x of
+    Lam(k, _) => set_insert(k, env)
+    _ => env
+
+fn free(env, x, results) =
+  match x of
+    Var(k) =>
+      if set_member(k, env) then
+        []
+      else
+        [k]
+    _ => flatten(results)
+
+fn inspect_term(x) =
+  match x of
+    Var(n) => UseName(n)
+    Lam(n, body) => BindName(n, body)
+    _ => Subterms(children(x))
+
+fn rebuild_term(x, kids) =
+  match kids of
+    [a, b] => Add(a, b)
+    _ => x
+
+fn main() =
+  let tree = Add(Add(Lit(0), Lit(2)), Lit(0))
+  let order = [Lit(0), Lit(2), Add(Lit(0), Lit(2)), Lit(0), tree]
+  expect_equal((5, order), run_writer(\() -> fold_tree(count_node, tree)))
+  expect_equal(order, snd(run_writer(\() -> transform_m(visit, tree))))
+  expect_equal(universe(tree), snd(run_writer(\() -> top_down(visit, tree))))
+  expect_equal([0, 2, 0], collect_map(number, tree))
+  expect_equal([Lit(0), Lit(0)], collect(\(x) -> x == Lit(0), tree))
+  expect_equal(Lit(2), transform(fold_add, tree))
+  expect_equal(5, fold_tree(\(_, ns) -> 1 + sum(ns), tree))
+  expect_equal(
+      Some(Add(Add(Lit(1), Lit(2)), Lit(0))),
+      rewrite_once(rewrite, tree),
+    )
+  expect_equal(None, rewrite_once(rewrite, Lit(1)))
+  let result = rewrite_fixpoint(rewrite, 2, tree)
+  expect_equal((2, true), (result.steps, result.converged))
+  let looped = rewrite_fixpoint(\(x) -> Some(x), 3, tree)
+  expect_equal((3, false), (looped.steps, looped.converged))
+  let expr = Add(Lam("x", Add(Var("x"), Var("y"))), Var("x"))
+  expect_equal(["y", "x"], walk_scoped(scope, free, set_empty, expr))
+  let syntax = BindingSyntax {
+    inspect = inspect_term,
+    variable = Var,
+    binder = \(_, n, b) -> Lam(n, b),
+    rebuild_node = rebuild_term
+  }
+  let renamed = rename_free(syntax, "y", "x", expr)
+  expect_equal(Add(Lam("x1", Add(Var("x1"), Var("x"))), Var("x")), renamed)
+  expect_equal(["x"], set_to_list(free_names(syntax, renamed)))
+  print(true)
+
+fn count_node(x, ns : List(Int)) =
+  tell(x)
+  1 + sum(ns)

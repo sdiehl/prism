@@ -78,15 +78,21 @@ type Close3 = CPop | CSep | CNone
 -- sit on one long line is exactly where that bites, and that is the shape a
 -- deeply nested type, pattern, or expression has.
 fn ly_gap(text : String, a : Int, b : Int, keep : Int) : (Int, Int) =
-  var i := a
-  var lines := 0
-  var start := keep
-  while i < b do
-    if byte_at(text, i) == ly_lf() then
-      lines += 1
-      start := i + 1
-    i += 1
-  (lines, start)
+  ly_scan_gap(text, a, b, 0, keep)
+
+fn ly_scan_gap(
+  text : String,
+  i : Int,
+  hi : Int,
+  lines : Int,
+  start : Int
+) : (Int, Int) =
+  if i >= hi then
+    (lines, start)
+  elif byte_at(text, i) == ly_lf() then
+    ly_scan_gap(text, i + 1, hi, lines + 1, i + 1)
+  else
+    ly_scan_gap(text, i + 1, hi, lines, start)
 
 -- The line `prev_off` sits on: zero before any entry has been seen, which is
 -- the line byte zero sits on.
