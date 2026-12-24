@@ -46,7 +46,7 @@ Introduce one fresh binding.
 
 ### `with_recursive`
 
-```prism,sig,h-f2efbad7f4df2c53df9eb25bf68f732e5ec346bc2e04c278e9c94e152a66c6b5
+```prism,sig,h-dc56c2f0c9f8b51a00e565018b5a25d3a1d424c2ac6baff6f1837d484f9435a5
 with_recursive : forall e0 a b c. (List((String, a)), (List(Data.Name.Binder(b))) -> c ! {Control.Fresh.Fresh, Control.Reader.Reader(Data.Environment.Environment(b, a)), e0}) -> c ! {Control.Fresh.Fresh, Control.Reader.Reader(Data.Environment.Environment(b, a)), e0}
 ```
 

@@ -199,7 +199,7 @@ fn main() =
 Add(Name("x"), Number(9))
 ```
 
-[`transform`](../stdlib/data-traversal.md#transform) visits the children first. The inner sum becomes `7`, so the next rule sees `2 + 7`. The outer addition stays in place because the value of `x` is unknown.
+[`transform`](../stdlib/data-traversal.md) visits the children first. The inner sum becomes `7`, so the next rule sees `2 + 7`. The outer addition stays in place because the value of `x` is unknown.
 
 ## Try two samples at once
 

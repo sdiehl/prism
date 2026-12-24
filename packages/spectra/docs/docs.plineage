@@ -125,7 +125,7 @@
       }
     },
     {
-      "id": "prism-core-hash-v2:c448aa39e46fe9543566a7b7b4244f4ff44e144792aa543a8e4cbf724a814229",
+      "id": "prism-core-hash-v2:f0779631bf61bd65c6af006122614b1f3ea7c1c576382be6f96c42587e231c04",
       "kind": "stdlib-root",
       "payload": {
         "role": "stdlib",
@@ -133,7 +133,7 @@
         "origin": null,
         "artifact_kind": "embedded-stdlib",
         "scheme": "prism-core-hash-v2",
-        "root": "c448aa39e46fe9543566a7b7b4244f4ff44e144792aa543a8e4cbf724a814229"
+        "root": "f0779631bf61bd65c6af006122614b1f3ea7c1c576382be6f96c42587e231c04"
       }
     },
     {
@@ -207,10 +207,19 @@
       }
     },
     {
-      "id": "sha256:ec5a64cb992ba98327a64d5f4f45a4e9dfc3225eb5d997fb2accd5648bc43ce9",
+      "id": "sha256:ecea9dd1ee9741a2fd3c9b4a6a707147c553edc4ddc87d7098ab6cc212f52291",
+      "kind": "doctest",
+      "payload": {
+        "location": "Example (module)",
+        "output_scheme": "sha256",
+        "output_digest": "f9dd6797427e742d9008e98bc84eb67935cfb0dd0bddc1a00d00f596505c780f"
+      }
+    },
+    {
+      "id": "sha256:f9ead3df28418a2a0b78e12dfb1624ec5fc143ed3d4dedfc833e5e496cf5a105",
       "kind": "compiler-identity",
       "payload": {
-        "fingerprint": "compiler=0.36.0;hash-scheme=prism-core-hash-v2;target=aarch64-apple-darwin;backend=docs;source-root=prism-core-hash-v2:50fde7e26f09005008c2215e5fe182639cf111b03e09e33538c0def8a94af785;stdlib-root=prism-core-hash-v2:c448aa39e46fe9543566a7b7b4244f4ff44e144792aa543a8e4cbf724a814229;opt=O1;passes=level-default;disabled=none;backend-opt=2;scheduler=cooperative;erasures=true;fuse=false;borrow-infer=true;rt-checks=false;native-kont-frames=false;",
+        "fingerprint": "compiler=0.36.0;hash-scheme=prism-core-hash-v2;target=aarch64-apple-darwin;backend=docs;source-root=prism-core-hash-v2:50fde7e26f09005008c2215e5fe182639cf111b03e09e33538c0def8a94af785;stdlib-root=prism-core-hash-v2:f0779631bf61bd65c6af006122614b1f3ea7c1c576382be6f96c42587e231c04;opt=O1;passes=level-default;disabled=none;backend-opt=2;scheduler=cooperative;erasures=true;fuse=false;borrow-infer=true;rt-checks=false;native-kont-frames=false;",
         "rows": [
           {
             "key": "compiler",
@@ -234,7 +243,7 @@
           },
           {
             "key": "stdlib-root",
-            "value": "prism-core-hash-v2:c448aa39e46fe9543566a7b7b4244f4ff44e144792aa543a8e4cbf724a814229"
+            "value": "prism-core-hash-v2:f0779631bf61bd65c6af006122614b1f3ea7c1c576382be6f96c42587e231c04"
           },
           {
             "key": "opt",
@@ -277,15 +286,6 @@
             "value": "false"
           }
         ]
-      }
-    },
-    {
-      "id": "sha256:ecea9dd1ee9741a2fd3c9b4a6a707147c553edc4ddc87d7098ab6cc212f52291",
-      "kind": "doctest",
-      "payload": {
-        "location": "Example (module)",
-        "output_scheme": "sha256",
-        "output_digest": "f9dd6797427e742d9008e98bc84eb67935cfb0dd0bddc1a00d00f596505c780f"
       }
     }
   ],
@@ -347,7 +347,7 @@
     },
     {
       "from": "sha256:74a1cd777e5655c768c539280cb1b06cdcad6c1b175d1102099623f66ceff337",
-      "to": "prism-core-hash-v2:c448aa39e46fe9543566a7b7b4244f4ff44e144792aa543a8e4cbf724a814229",
+      "to": "prism-core-hash-v2:f0779631bf61bd65c6af006122614b1f3ea7c1c576382be6f96c42587e231c04",
       "kind": "input"
     },
     {
@@ -387,13 +387,13 @@
     },
     {
       "from": "sha256:74a1cd777e5655c768c539280cb1b06cdcad6c1b175d1102099623f66ceff337",
-      "to": "sha256:ec5a64cb992ba98327a64d5f4f45a4e9dfc3225eb5d997fb2accd5648bc43ce9",
-      "kind": "identified-by"
+      "to": "sha256:ecea9dd1ee9741a2fd3c9b4a6a707147c553edc4ddc87d7098ab6cc212f52291",
+      "kind": "produced"
     },
     {
       "from": "sha256:74a1cd777e5655c768c539280cb1b06cdcad6c1b175d1102099623f66ceff337",
-      "to": "sha256:ecea9dd1ee9741a2fd3c9b4a6a707147c553edc4ddc87d7098ab6cc212f52291",
-      "kind": "produced"
+      "to": "sha256:f9ead3df28418a2a0b78e12dfb1624ec5fc143ed3d4dedfc833e5e496cf5a105",
+      "kind": "identified-by"
     }
   ]
 }

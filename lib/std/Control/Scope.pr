@@ -36,10 +36,18 @@ pub fn with_binding(
 ) : a ! {Fresh, Reader(Environment(s, v)) | _} =
   with_bindings([(fresh_binder(name), value)], body)
 
+-- One fresh binder per entry, in order.
+fn fresh_bindings(entries : List((String, v))) : List((Binder(s), v)) ! {Fresh} =
+  match entries of
+    [] => Nil
+    entry :: rest =>
+      let binder = fresh_binder(fst(entry))
+      Cons((binder, snd(entry)), fresh_bindings(rest))
+
 -- | Allocate all identities before running any of the mutually recursive bodies.
 pub fn with_recursive(
   entries : List((String, v)),
   body : (List(Binder(s))) -> a ! {Reader(Environment(s, v)) | _}
 ) : a ! {Fresh, Reader(Environment(s, v)) | _} =
-  let pairs = map(\(p) -> (fresh_binder(fst(p)), snd(p)), entries)
+  let pairs = fresh_bindings(entries)
   with_bindings(pairs, \() -> body(map(fst, pairs)))

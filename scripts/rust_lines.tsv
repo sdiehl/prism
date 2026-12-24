@@ -3,12 +3,12 @@
 # Run just budget to check or just budget-ratchet to adopt reductions.
 # Review increases and new rows explicitly in this file.
 # subtree	lines
-crates/prism-cli	24730
+crates/prism-cli	24737
 crates/prism-cli/src/args	1447
 crates/prism-cli/src/cli	11794
 crates/prism-cli/src/lib	18
-crates/prism-cli/src/pkg	5485
-crates/prism-cli/src/project	1647
+crates/prism-cli/src/pkg	5489
+crates/prism-cli/src/project	1655
 crates/prism-cli/src/repl	1802
 crates/prism-cli/src/testing	2544
 crates/prism-common	1772
@@ -42,5 +42,5 @@ src/types	20
 src/verify	6799
 src/wasm	847
 src/wired	228
-tests	52926
+tests	52956
 tools/prismup	542
