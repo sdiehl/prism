@@ -1,6 +1,6 @@
 -- prism-example: attempts=2
 --
-import Replay (..)
+import Replay (durable)
 
 -- Durable record/replay with output suppressed on resume. A workflow reads a
 -- config then draws randoms, PRINTING a line per step. `durable(log, action)`

@@ -104,4 +104,4 @@ pub type TcInputDoc = TcInputDoc {
 } deriving (Eq, Show)
 
 -- | The schema tag every checker-input document carries.
-pub fn tc_input_schema() : String = "prism-tc-input-v1"
+pub fn tc_input_schema() : String @ bounded_stack = "prism-tc-input-v1"

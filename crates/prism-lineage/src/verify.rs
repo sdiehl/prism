@@ -537,7 +537,7 @@ mod tests {
             }),
         };
         let graph = graph::finalize(Variant::Run, vec![trace], vec![]);
-        let err = resolve_replay_file(&graph, Path::new("out/run.plineage"), Path::new("out"))
+        let err = resolve_replay_file(&graph, Path::new("out/run.prl"), Path::new("out"))
             .expect_err("a relation-free sidecar must not be guessed at");
         assert!(
             err.to_string().contains("records no replay-file relation"),

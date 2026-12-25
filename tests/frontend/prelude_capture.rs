@@ -89,3 +89,21 @@ fn strict_mode_fails_with_declaration_code() {
 fn strict_mode_accepts_a_program_that_captures_nothing() {
     check(NO_CAPTURE, WarnDupes::Strict).expect("no capture, so strict mode has nothing to reject");
 }
+
+#[test]
+fn locals_win_over_opened_names_and_only_shadow_warnings_can_be_silenced() {
+    let src = with_prelude(include_str!("../fixtures/programs/decl_order/local_map.pr"));
+    let roots = default_roots(Path::new("."));
+    let mut cfg = Config::default();
+    for enabled in [true, false] {
+        cfg.update_flags(|flags| flags.warn_shadowing = enabled);
+        let checked = check_validated_on_in(&src, &roots, &cfg).expect("local map is an Int");
+        let warnings = &checked.reports.warnings;
+        let shadows = warnings
+            .iter()
+            .filter(|w| w.msg.contains("Data.List.map"))
+            .count();
+        assert_eq!(shadows, if enabled { 2 } else { 0 }, "{warnings:?}");
+        assert!(warnings.iter().any(|w| w.msg.contains("unused binding")));
+    }
+}

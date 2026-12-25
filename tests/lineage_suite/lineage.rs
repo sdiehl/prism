@@ -39,7 +39,7 @@ fn build(project: &Path) -> Value {
         .output()
         .expect("runs prism build");
     assert_success(&output);
-    let text = fs::read_to_string(project.join("target").join("lineage.plineage")).unwrap();
+    let text = fs::read_to_string(project.join("target").join("lineage.prl")).unwrap();
     serde_json::from_str(&text).unwrap()
 }
 

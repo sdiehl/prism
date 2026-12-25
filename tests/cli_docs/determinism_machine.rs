@@ -219,7 +219,7 @@ fn world_export_mirrors_the_lineage_graph_vocabulary() {
     // The timeline export rides the one lineage graph, never a web-only dialect.
     // The page has an Export button and the emitter mirrors graph.rs's node/edge
     // spellings verbatim; the Rust decoder rejects any drift, and the committed
-    // `tests/fixtures/world.plineage` plus the `world_lineage` CLI cases are the
+    // `tests/fixtures/world.prl` plus the `world_lineage` CLI cases are the
     // shape contract that a browser-emitted graph parses under the same decoder.
     let page = read(Path::new(WEB).join("prism-world.html"));
     let script = read(Path::new(WEB_SRC).join("prism-world.ts"));
@@ -238,7 +238,7 @@ fn world_export_mirrors_the_lineage_graph_vocabulary() {
         "world-state",
         "world-fork",
         "identified-by",
-        "plineage",
+        "prl",
     ] {
         assert_contains(&script, needle, "prism-world.ts");
     }

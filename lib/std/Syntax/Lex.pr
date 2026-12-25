@@ -49,7 +49,7 @@ pub type LexError
   deriving (Eq, Show)
 
 -- | The byte offset where a lexing failure stuck.
-pub fn lex_offset(e : LexError) : Int =
+pub fn lex_offset(e : LexError) : Int @ {bounded_stack, noalloc} =
   match e of
     LxInvalid(o) => o
     LxEmptyHole(o) => o
@@ -59,7 +59,7 @@ pub fn lex_offset(e : LexError) : Int =
 
 -- | The stable, append-only diagnostic code a lexing failure carries, matching
 -- the compiler's `LexError::code` (E7000 through E7004).
-pub fn lex_code(e : LexError) : String =
+pub fn lex_code(e : LexError) : String @ bounded_stack =
   match e of
     LxInvalid(_) => "E7000"
     LxEmptyHole(_) => "E7001"
@@ -84,34 +84,35 @@ type LxStep = LxComment(Int) | LxTok(TokenKind, Int) | LxErr(LexError)
 
 -- The sentinel returned by `lx_at` past end of input: outside the 0..255 byte
 -- range so every byte comparison against it is false.
-fn lx_eof() : Int = 256
+fn lx_eof() : Int @ {bounded_stack, noalloc} = 256
 
 -- Byte at `i`, or the end sentinel when `i` is at or past the end.
-fn lx_at(text : String, i : Int) : Int =
+fn lx_at(text : String, i : Int) : Int @ bounded_stack =
   if i < byte_len(text) then
     byte_at(text, i)
   else
     lx_eof()
 
 -- The single byte of a one-byte ASCII string, for naming punctuation.
-fn lx_b(s : String) : Int = byte_at(s, 0)
+fn lx_b(s : String) : Int @ bounded_stack = byte_at(s, 0)
 
 -- Whitespace bytes logos skips between tokens: space, tab, form feed, CR, LF.
 -- Form feed (12) matters here because logos skips it but `Data.Char.is_space`
 -- omits it.
-fn lx_ws(c : Int) : Bool = c == 32 || c == 9 || c == 12 || c == 13 || c == 10
+fn lx_ws(c : Int) : Bool @ {bounded_stack, noalloc} =
+  c == 32 || c == 9 || c == 12 || c == 13 || c == 10
 
 -- A word-continuation byte: [A-Za-z0-9_].
 fn lx_word(c : Int) : Bool = is_alnum(c) || c == lx_b("_")
 
 -- A segment-start byte for a qualified path component: [A-Za-z_].
-fn lx_seg_start(c : Int) : Bool = is_alpha(c) || c == lx_b("_")
+fn lx_seg_start(c : Int) : Bool @ bounded_stack = is_alpha(c) || c == lx_b("_")
 
 -- A digit-or-separator byte inside a number run: [0-9_].
 fn lx_digit_us(c : Int) : Bool = is_digit(c) || c == lx_b("_")
 
 -- Skip a run of whitespace from `i`, returning the first non-whitespace offset.
-fn lx_skip_ws(text : String, i : Int, n : Int) : Int =
+fn lx_skip_ws(text : String, i : Int, n : Int) : Int @ bounded_stack =
   if i < n && lx_ws(byte_at(text, i)) then
     lx_skip_ws(text, i + 1, n)
   else
@@ -132,7 +133,7 @@ fn lx_scan_digits(text : String, i : Int, n : Int) : Int =
     i
 
 -- Find the first newline in [i, n), returning n if there is none.
-fn lx_find_lf(text : String, i : Int, n : Int) : Int =
+fn lx_find_lf(text : String, i : Int, n : Int) : Int @ bounded_stack =
   if i < n && byte_at(text, i) /= 10 then
     lx_find_lf(text, i + 1, n)
   else
@@ -166,7 +167,7 @@ fn lx_scan_qual(text : String, j : Int, n : Int) : Int =
     j
 
 -- The byte length of the UTF-8 codepoint led by byte `b`.
-fn lx_cp_len(b : Int) : Int =
+fn lx_cp_len(b : Int) : Int @ {bounded_stack, noalloc} =
   if b < 128 then
     1
   elif b >= 240 then
@@ -179,7 +180,7 @@ fn lx_cp_len(b : Int) : Int =
     1
 
 -- Skip one UTF-8 codepoint starting at `p`, returning the offset past it.
-fn lx_skip_cp(text : String, p : Int, n : Int) : Int =
+fn lx_skip_cp(text : String, p : Int, n : Int) : Int @ bounded_stack =
   let b = lx_at(text, p)
   if b == lx_eof() then
     p
@@ -226,7 +227,7 @@ fn lx_tabs() : LxTabs =
 -- Every byte the classifier can hand to a lookup is a real byte of the input
 -- (`byte_at` only returns -1 past the end, and no classifier branch is reached
 -- there), so an index this wide is always in bounds.
-fn lx_byte_span() : Int = 256
+fn lx_byte_span() : Int @ {bounded_stack, noalloc} = 256
 
 -- A spelling table indexed by its entries' first byte. Buckets are derived from
 -- the table rather than written out beside it, so the table above stays the one
@@ -240,7 +241,7 @@ fn lx_by_first(tbl : List(String)) : Array(List(String)) =
 fn lx_by_first_go(
   xs : List(String),
   acc : Array(List(String))
-) : Array(List(String)) =
+) : Array(List(String)) @ bounded_stack =
   match xs of
     [] => acc
     s :: rest =>
@@ -324,7 +325,7 @@ fn lx_lower_keywords() : List(String) =
     ]
 
 -- The uppercase-led type keywords, matching the compiler's fixed-token set.
-fn lx_upper_keywords() : List(String) =
+fn lx_upper_keywords() : List(String) @ bounded_stack =
   ["Int", "Bool", "Unit", "Float", "Char", "String", "I64", "U64"]
 
 -- The operator and punctuation spellings, longest first so maximal munch tries
@@ -444,17 +445,66 @@ fn lx_bad_sep_go(text : String, k : Int, lo : Int, hi : Int) : Option(Int) =
   else
     lx_bad_sep_go(text, k + 1, lo, hi)
 
+-- Non-decimal runs are integers only. Keep the original span for
+-- diagnostics but give downstream parsers the usual decimal payload.
+fn lx_radix(text : String, i : Int) : Int @ bounded_stack =
+  if byte_at(text, i) /= lx_b("0") then
+    10
+  elif lx_at(text, i + 1) == lx_b("x") then
+    16
+  elif lx_at(text, i + 1) == lx_b("b") then
+    2
+  else
+    10
+
+fn lx_digit(c : Int, base : Int) : Int @ bounded_stack =
+  let d =
+    if is_digit(c) then
+      c - lx_b("0")
+    elif c >= lx_b("a") && c <= lx_b("f") then
+      c - lx_b("a") + 10
+    elif c >= lx_b("A") && c <= lx_b("F") then
+      c - lx_b("A") + 10
+    else
+      base
+  if d < base then
+    d
+  else
+    -1
+
+fn lx_based(text : String, start : Int, j : Int, base : Int) : LxStep =
+  let c = lx_at(text, j)
+  if lx_digit(c, base) >= 0 then
+    lx_based(text, start, j + 1, base)
+  elif c == lx_b("_") then
+    if j == start + 2 || lx_digit(lx_at(text, j + 1), base) < 0 then
+      LxErr(LxNumberSep(j))
+    else
+      lx_based(text, start, j + 1, base)
+  elif j == start + 2 then
+    LxErr(LxInvalid(start))
+  else
+    let result = lx_int_suffix(text, j)
+    match result of
+      LxTok(_, end) if lx_digit_us(lx_at(text, end)) || is_alpha(lx_at(text, end)) =>
+        LxErr(LxInvalid(start))
+      _ => result
+
 -- Classify a number: a float when a `.[0-9_]+` fraction or a bare exponent
 -- follows the integer part, otherwise an integer. A separator out of place is a
 -- hard error at its offset, validated over the whole run once the extent is
 -- known.
 fn lx_number(text : String, i : Int, n : Int) : LxStep =
-  match lx_number_raw(text, i, n) of
-    LxTok(k, end) =>
-      match lx_bad_sep(text, i, end) of
-        Some(off) => LxErr(LxNumberSep(off))
-        None => LxTok(k, end)
-    other => other
+  let base = lx_radix(text, i)
+  if base /= 10 then
+    lx_based(text, i, i + 2, base)
+  else
+    match lx_number_raw(text, i, n) of
+      LxTok(k, end) =>
+        match lx_bad_sep(text, i, end) of
+          Some(off) => LxErr(LxNumberSep(off))
+          None => LxTok(k, end)
+      other => other
 
 fn lx_number_raw(text : String, i : Int, n : Int) : LxStep =
   let j = lx_scan_digits(text, i, n)
@@ -487,7 +537,12 @@ fn lx_char(text : String, i : Int, n : Int) : LxStep =
 
 -- Copy the raw bytes of [p, e) onto `buf`, byte for byte. Since token spans and
 -- codepoint boundaries always agree, the copied run is well-formed UTF-8.
-fn lx_push_bytes(text : String, p : Int, e : Int, buf : Buf) : Buf =
+fn lx_push_bytes(
+  text : String,
+  p : Int,
+  e : Int,
+  buf : Buf
+) : Buf @ bounded_stack =
   if p >= e then
     buf
   else
@@ -495,32 +550,32 @@ fn lx_push_bytes(text : String, p : Int, e : Int, buf : Buf) : Buf =
 
 -- Push the single UTF-8 codepoint at `p` onto `buf`, advancing past all its
 -- bytes.
-fn lx_push_cp(text : String, p : Int, buf : Buf) : Buf =
+fn lx_push_cp(text : String, p : Int, buf : Buf) : Buf @ bounded_stack =
   lx_push_bytes(text, p, p + lx_cp_len(byte_at(text, p)), buf)
 
 -- The byte-exact slice text[lo, hi) as a string. Byte-based rather than
 -- codepoint-based so the offsets match the compiler's byte spans directly.
-fn lx_slice(text : String, lo : Int, hi : Int) : String =
+fn lx_slice(text : String, lo : Int, hi : Int) : String @ bounded_stack =
   string_of_buf(lx_push_bytes(text, lo, hi, buf_empty()))
 
 -- A space or a tab: the two bytes a line's indentation is made of. A newline is
 -- not one, since it is the separator the lines are counted from.
-fn lx_hspace(c : Int) : Bool = c == 32 || c == 9
+fn lx_hspace(c : Int) : Bool @ {bounded_stack, noalloc} = c == 32 || c == 9
 
 -- Whether the raw-string delimiter `"""` stands at `p`.
-fn lx_quote3(text : String, p : Int, n : Int) : Bool =
+fn lx_quote3(text : String, p : Int, n : Int) : Bool @ bounded_stack =
   p + 3 <= n
     && byte_at(text, p) == lx_b("\"")
     && byte_at(text, p + 1) == lx_b("\"")
     && byte_at(text, p + 2) == lx_b("\"")
 
 -- Whether a raw multiline string opens at `i`, with `r"""`.
-fn lx_raw_opens(text : String, i : Int, n : Int) : Bool =
+fn lx_raw_opens(text : String, i : Int, n : Int) : Bool @ bounded_stack =
   i + 4 <= n && byte_at(text, i) == lx_b("r") && lx_quote3(text, i + 1, n)
 
 -- The offset of the delimiter closing a raw literal, the first `"""` at or
 -- after `p`. A raw body has no escape, so nothing inside it can be skipped.
-fn lx_raw_end(text : String, p : Int, n : Int) : Option(Int) =
+fn lx_raw_end(text : String, p : Int, n : Int) : Option(Int) @ bounded_stack =
   if p + 3 > n then
     None
   elif lx_quote3(text, p, n) then
@@ -529,14 +584,14 @@ fn lx_raw_end(text : String, p : Int, n : Int) : Option(Int) =
     lx_raw_end(text, p + 1, n)
 
 -- The first offset in [p, e) holding neither a space nor a tab.
-fn lx_skip_h(text : String, p : Int, e : Int) : Int =
+fn lx_skip_h(text : String, p : Int, e : Int) : Int @ bounded_stack =
   if p < e && lx_hspace(byte_at(text, p)) then
     lx_skip_h(text, p + 1, e)
   else
     p
 
 -- The end of [p, e) with its trailing run of spaces and tabs dropped.
-fn lx_trim_h(text : String, p : Int, e : Int) : Int =
+fn lx_trim_h(text : String, p : Int, e : Int) : Int @ bounded_stack =
   if e > p && lx_hspace(byte_at(text, e - 1)) then
     lx_trim_h(text, p, e - 1)
   else
@@ -546,7 +601,7 @@ fn lx_trim_h(text : String, p : Int, e : Int) : Int =
 -- which belongs to the delimiter rather than to the text. A run of spaces or
 -- tabs may stand between the two; a body with no newline there starts at its
 -- first byte and keeps it.
-fn lx_raw_from(text : String, lo : Int, hi : Int) : Int =
+fn lx_raw_from(text : String, lo : Int, hi : Int) : Int @ bounded_stack =
   let p = lx_skip_h(text, lo, hi)
   if p < hi && byte_at(text, p) == 10 then
     p + 1
@@ -554,7 +609,7 @@ fn lx_raw_from(text : String, lo : Int, hi : Int) : Int =
     lo
 
 -- Where a raw body ends, by the same rule read backwards.
-fn lx_raw_upto(text : String, lo : Int, hi : Int) : Int =
+fn lx_raw_upto(text : String, lo : Int, hi : Int) : Int @ bounded_stack =
   let e = lx_trim_h(text, lo, hi)
   if e > lo && byte_at(text, e - 1) == 10 then
     e - 1
@@ -562,7 +617,7 @@ fn lx_raw_upto(text : String, lo : Int, hi : Int) : Int =
     hi
 
 -- The end of the line starting at `p`, which is the next newline or `e`.
-fn lx_line_end(text : String, p : Int, e : Int) : Int =
+fn lx_line_end(text : String, p : Int, e : Int) : Int @ bounded_stack =
   if p < e && byte_at(text, p) /= 10 then
     lx_line_end(text, p + 1, e)
   else
@@ -570,7 +625,7 @@ fn lx_line_end(text : String, p : Int, e : Int) : Int =
 
 -- Whether [p, q) holds nothing but whitespace, so it contributes no margin of
 -- its own and comes back from the dedent empty.
-fn lx_blank(text : String, p : Int, q : Int) : Bool =
+fn lx_blank(text : String, p : Int, q : Int) : Bool @ bounded_stack =
   if p >= q then
     true
   elif lx_ws(byte_at(text, p)) then
@@ -581,7 +636,13 @@ fn lx_blank(text : String, p : Int, q : Int) : Bool =
 -- How many leading bytes the indents at `a` and `b` share, so a body mixing
 -- spaces and tabs is stripped only as far as the two agree rather than by a
 -- count that would cut one line's tab off against another's space.
-fn lx_common(text : String, a : Int, b : Int, k : Int, lim : Int) : Int =
+fn lx_common(
+  text : String,
+  a : Int,
+  b : Int,
+  k : Int,
+  lim : Int
+) : Int @ bounded_stack =
   if k < lim && byte_at(text, a + k) == byte_at(text, b + k) then
     lx_common(text, a, b, k + 1, lim)
   else
@@ -594,7 +655,7 @@ fn lx_margin(
   p : Int,
   e : Int,
   m : Option((Int, Int))
-) : Option((Int, Int)) =
+) : Option((Int, Int)) @ bounded_stack =
   let q = lx_line_end(text, p, e)
   let m2 =
     if lx_blank(text, p, q) then
@@ -621,7 +682,7 @@ fn lx_raw_lines(
   ml : Int,
   first : Bool,
   buf : Buf
-) : Buf =
+) : Buf @ bounded_stack =
   let q = lx_line_end(text, p, e)
   let sep =
     if first then
@@ -642,7 +703,7 @@ fn lx_raw_lines(
 -- less the newline each delimiter sits against and the indentation the block
 -- shares with the code around it. No escape is decoded and no brace opens a
 -- hole, so what the author typed is what the string holds.
-fn lx_raw_cook(text : String, lo : Int, hi : Int) : String =
+fn lx_raw_cook(text : String, lo : Int, hi : Int) : String @ bounded_stack =
   let from = lx_raw_from(text, lo, hi)
   let upto = lx_raw_upto(text, from, hi)
   let ml =
@@ -679,13 +740,13 @@ fn lx_esc_byte(e : Int) : Option(Int) =
 -- The head of an `Int` stack, or 0 for the empty stack (the scanners keep the
 -- stack non-empty for the whole scan, so this only degrades on malformed
 -- re-entry).
-fn lx_head0(xs : List(Int)) : Int =
+fn lx_head0(xs : List(Int)) : Int @ {bounded_stack, noalloc} =
   match xs of
     [] => 0
     h :: _ => h
 
 -- The tail of an `Int` stack.
-fn lx_tail(xs : List(Int)) : List(Int) =
+fn lx_tail(xs : List(Int)) : List(Int) @ bounded_stack =
   match xs of
     [] => Nil
     _ :: t => t
@@ -693,7 +754,7 @@ fn lx_tail(xs : List(Int)) : List(Int) =
 -- Whether the stack is exactly the singleton [0]: the closing condition for a
 -- hole scan (the hole's own brace depth returned to zero, no nested string
 -- frames open).
-fn lx_zero_one(xs : List(Int)) : Bool =
+fn lx_zero_one(xs : List(Int)) : Bool @ {bounded_stack, noalloc} =
   match xs of
     [] => false
     h :: t =>
@@ -731,7 +792,7 @@ fn lx_unterminated(
 -- The offset just past the char literal opened at `p` inside a hole, or `n` when
 -- it never closes. Its quotes and braces are text, so both hole scans step over
 -- it whole.
-fn lx_char_end(text : String, p : Int, n : Int) : Int =
+fn lx_char_end(text : String, p : Int, n : Int) : Int @ bounded_stack =
   if p >= n then
     n
   else
@@ -909,7 +970,7 @@ fn lx_cook_go(
 
 -- Whether text[lo, hi) is empty or entirely whitespace: an interpolation hole
 -- with no expression is an error.
-fn lx_blank_range(text : String, lo : Int, hi : Int) : Bool =
+fn lx_blank_range(text : String, lo : Int, hi : Int) : Bool @ bounded_stack =
   if lo >= hi then
     true
   elif lx_ws(byte_at(text, lo)) then
@@ -949,7 +1010,7 @@ fn lx_classify(text : String, i : Int, n : Int, tb : LxTabs) : LxStep =
 
 -- Whether the gap [lo, hi) holds a blank line: two or more newlines. Bounded by
 -- an early exit at the second newline.
-fn lx_has_blank(text : String, lo : Int, hi : Int) : Bool =
+fn lx_has_blank(text : String, lo : Int, hi : Int) : Bool @ bounded_stack =
   let first = lx_find_lf(text, lo, hi)
   first < hi && lx_find_lf(text, first + 1, hi) < hi
 
@@ -959,7 +1020,7 @@ fn lx_add_blank(
   text : String,
   cursor : Int,
   lo : Int
-) : List(Trivia) =
+) : List(Trivia) @ bounded_stack =
   if lx_has_blank(text, cursor, lo) then
     Cons(TBlank(Span { lo = cursor, hi = lo }), trivs)
   else
@@ -968,7 +1029,12 @@ fn lx_add_blank(
 -- Push the non-separator bytes of text[lo, hi) onto `buf`, dropping the `_`
 -- digit separators so a numeric run parses. Suffix bytes (`i64`/`u64`) hold no
 -- separators, so this leaves them intact.
-fn lx_push_nonus(text : String, p : Int, hi : Int, buf : Buf) : Buf =
+fn lx_push_nonus(
+  text : String,
+  p : Int,
+  hi : Int,
+  buf : Buf
+) : Buf @ bounded_stack =
   if p >= hi then
     buf
   else
@@ -978,15 +1044,37 @@ fn lx_push_nonus(text : String, p : Int, hi : Int, buf : Buf) : Buf =
     else
       lx_push_nonus(text, p + 1, hi, buf_push(buf, b))
 
--- The decoded value of an integer literal: its digits with separators removed,
--- keeping any `i64`/`u64` suffix, matching the compiler's `IntLit` rendering.
-fn lx_int_value(text : String, lo : Int, hi : Int) : String =
-  string_of_buf(lx_push_nonus(text, lo, hi, buf_empty()))
+fn lx_based_value(
+  text : String,
+  i : Int,
+  hi : Int,
+  base : Int,
+  acc : Int
+) : String @ bounded_stack =
+  if i == hi then
+    show_int(acc)
+  else
+    let c = byte_at(text, i)
+    if c == lx_b("_") then
+      lx_based_value(text, i + 1, hi, base, acc)
+    elif c == lx_b("i") then
+      "{show_int(acc)}i64"
+    elif c == lx_b("u") then
+      "{show_int(acc)}u64"
+    else
+      lx_based_value(text, i + 1, hi, base, acc * base + lx_digit(c, base))
+
+fn lx_int_value(text : String, lo : Int, hi : Int) : String @ bounded_stack =
+  let base = lx_radix(text, lo)
+  if base == 10 then
+    string_of_buf(lx_push_nonus(text, lo, hi, buf_empty()))
+  else
+    lx_based_value(text, lo + 2, hi, base, 0)
 
 -- The decoded value of a float literal: separators stripped, then normalized
 -- through the runtime's own parse and show so the byte spelling is canonical.
 -- The differential gate compares floats numerically, not by spelling.
-fn lx_float_value(text : String, lo : Int, hi : Int) : String =
+fn lx_float_value(text : String, lo : Int, hi : Int) : String @ bounded_stack =
   show_float(
       parse_float(string_of_buf(lx_push_nonus(text, lo, hi, buf_empty()))),
     )

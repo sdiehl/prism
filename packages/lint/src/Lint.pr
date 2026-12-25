@@ -3,7 +3,8 @@
 --
 -- The Rust front end parses each target, hands the surface artifacts and the
 -- known-name list in as arguments, and renders whatever this module prints;
--- the package never touches a file and never parses Prism itself. One line
+-- the package reads only what the driver staged for it and never parses Prism
+-- itself. One line
 -- per record, tab-separated: a `LINT` header, registered `RULE` codes, then per document a
 -- `SUPPRESSED` count so the gate can keep score of allow pragmas and one
 -- `FINDING` per finding in source order. `DERIVE` candidates need a
@@ -33,6 +34,11 @@ let lint_head : Int = 2
 
 -- The stride of one document/path pair in the argument list.
 let lint_pair : Int = 2
+
+-- The interpreter receives each document's text directly. A native process
+-- receives paths behind this leading flag, because a surface document can
+-- exceed the operating system argument limit.
+let lint_artifact_files : String = "--artifact-files"
 
 fn known_list(text : String) : List(String) =
   filter(\(name) -> not(name == ""), split(lint_lf, text))
@@ -78,16 +84,25 @@ fn lint_one(
       println("SUPPRESSED\t{path}\t{report.suppressed}")
       print_findings(path, doc.source.text, report.findings)
 
-fn lint_docs(known : List(String), i : Int, n : Int) : Unit ! {IO, Env} =
-  if i >= n then
+-- The text of the document argument at `at`, which is the text itself or the
+-- name of the file holding it.
+fn lint_document(staged : Bool, at : Int) : String ! {Env, FileSystem} =
+  if staged then
+    read_file(arg(at))
+  else
+    arg(at)
+
+fn lint_docs(
+  known : List(String),
+  staged : Bool,
+  at : Int,
+  left : Int
+) : Unit ! {IO, Env, FileSystem} =
+  if left <= 0 then
     ()
   else
-    lint_one(
-        known,
-        arg(lint_head + i * lint_pair),
-        arg(lint_head + i * lint_pair + 1),
-      )
-    lint_docs(known, i + 1, n)
+    lint_one(known, lint_document(staged, at), arg(at + 1))
+    lint_docs(known, staged, at + lint_pair, left - 1)
 
 fn print_codes(codes : List(String)) : Unit ! {IO} =
   match codes of
@@ -97,8 +112,14 @@ fn print_codes(codes : List(String)) : Unit ! {IO} =
       print_codes(rest)
 
 fn main() =
-  let known = known_list(arg(0))
-  let n = nat_of(arg(1))
+  let staged = arg(0) == lint_artifact_files
+  let base =
+    if staged then
+      1
+    else
+      0
+  let known = known_list(arg(base))
+  let n = nat_of(arg(base + 1))
   println("LINT\t{lint_protocol}")
   print_codes(fd_codes())
-  lint_docs(known, 0, n)
+  lint_docs(known, staged, base + lint_head, n)

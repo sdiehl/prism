@@ -1,0 +1,73 @@
+-- | First-order anti-unification over normalized syntax. A repeated mismatch
+-- receives one parameter. Operator holes preserve their operand subtrees.
+import Fingerprint (Tree, frame)
+import Data.List (map_accum, zip, reverse)
+import Data.Foldable (length)
+import Data.Map (map_empty, map_lookup, map_insert, map_size)
+
+-- | A common subtree, an expression parameter, or a common constructor.
+pub type Template
+  = Shared(Tree)
+  | Hole(Int)
+  | Form(String, String, Option(Int), List(Template))
+  deriving (Eq, Show)
+
+-- | One ordered substitution pair and its kind.
+pub type Difference = Difference {
+  left: Tree,
+  right: Tree,
+  operator: Bool
+} deriving (Eq, Show)
+
+-- | The template is structural. Captures and effects still need human review.
+pub type General = General {
+  body: Template,
+  gaps: List(Difference),
+  common: Int
+} deriving (Eq, Show)
+
+type State = State {
+  ids: Map(String, Int),
+  gaps: List(Difference),
+  common: Int
+}
+
+fn gap(s : State, a : Tree, b : Tree, op : Bool) =
+  let key =
+    if op then
+      frame(["op", a.atom, b.atom])
+    else
+      frame(["tree", a.alpha, b.alpha])
+  match map_lookup(key, s.ids) of
+    Some(i) => (s, i)
+    None =>
+      let i = map_size(s.ids)
+      let d = Difference { left = a, right = b, operator = op }
+      ({ s | ids = map_insert(key, i, s.ids), gaps = Cons(d, s.gaps) }, i)
+
+let no_slot : Option(Int) = None
+
+fn merge_node(s : State, pair : (Tree, Tree)) : (State, Template) =
+  let (a, b) = pair
+  if a.alpha == b.alpha then
+    ({ s | common = s.common + a.size }, Shared(a))
+  elif (a.tag == b.tag
+      && (a.atom == b.atom || a.tag == "op")
+      && length(a.kids) == length(b.kids)) then
+    let (next, slot) =
+      if a.atom == b.atom then
+        ({ s | common = s.common + 1 }, no_slot)
+      else
+        let (after, i) = gap(s, a, b, true)
+        (after, Some(i))
+    let (out, kids) = map_accum(merge_node, next, zip(a.kids, b.kids))
+    (out, Form(a.tag, if a.atom == b.atom then a.atom else "", slot, kids))
+  else
+    let (out, i) = gap(s, a, b, false)
+    (out, Hole(i))
+
+-- | Generalize unequal subtrees and share repeated parameter pairs.
+pub fn generalize(a : Tree, b : Tree) : General =
+  let initial = State { ids = map_empty, gaps = [], common = 0 }
+  let (s, body) = merge_node(initial, (a, b))
+  General { body = body, gaps = reverse(s.gaps), common = s.common }

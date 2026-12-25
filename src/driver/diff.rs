@@ -10,7 +10,7 @@ use std::collections::BTreeSet;
 use std::fmt::Write as _;
 
 use crate::core::fbip::borrow_sigs;
-use crate::core::{fip_annots, hash_program, DepGraph, Digest};
+use crate::core::{fip_keywords, hash_program, DepGraph, Digest};
 use crate::error::Error;
 use crate::parse::parse;
 use crate::resolve::Root;
@@ -34,7 +34,7 @@ struct Revision {
 
 fn program_hashes(src: &str, roots: &[Root]) -> Result<Revision, Error> {
     let (program, checked, core) = elaborated(src, roots)?;
-    let meta = hash_meta(&checked, &borrow_sigs(&program), &fip_annots(&program));
+    let meta = hash_meta(&checked, &borrow_sigs(&program), &fip_keywords(&program));
     let deep = hash_program(&core, &meta);
     let shallow = crate::core::shallow_hashes(&core, &meta);
     let graph = DepGraph::of(&core);

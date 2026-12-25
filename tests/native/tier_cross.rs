@@ -749,3 +749,23 @@ fn callback_scopes_and_match_instantiations_agree_across_tiers() {
         }
     }
 }
+
+#[test]
+fn forced_cells_preserve_handler_and_callback_answers() {
+    require_cc();
+    let roots = default_roots(Path::new("."));
+    // The corpus grid disables erasure on the cells route. Exercise the
+    // combination a diagnostic build gets with erasure still enabled.
+    for file in ["default_or", "for_break", "stable_ladder", "wire_laws"] {
+        let case = PathBuf::from(format!("tests/cases/run/{file}.pr"));
+        let full = source(&case);
+        let expected = reference(&full).unwrap();
+        for (label, opt) in crate::LEVELS {
+            let mut cfg = crate::configured(opt, true);
+            cfg.update_flags(|flags| flags.effect_route = EffectRoute::Cells);
+            let run = tier_run(&case, &full, &roots, label, &cfg).unwrap();
+            assert_eq!(run.trace, expected, "{file} {label}");
+            assert!(run.leak_clean, "{file} {label}: {}", run.leak_report);
+        }
+    }
+}

@@ -80,13 +80,13 @@ let default_max_size : Int = 20
 -- The SplitMix64 output for counter state `s`: advance the counter by gamma,
 -- then avalanche it. The state is just the incrementing counter, so `sm_next`
 -- is the raw advance and `sm_out` mixes the advanced value.
-fn sm_out(s : U64) : U64 =
+fn sm_out(s : U64) : U64 @ bounded_stack =
   let z0 = s + splitmix_gamma
   let z1 = u64_xor(z0, u64_shr(z0, shift_a)) * splitmix_mix1
   let z2 = u64_xor(z1, u64_shr(z1, shift_b)) * splitmix_mix2
   u64_xor(z2, u64_shr(z2, shift_c))
 
-fn sm_next(s : U64) : U64 = s + splitmix_gamma
+fn sm_next(s : U64) : U64 @ bounded_stack = s + splitmix_gamma
 
 -- | Run `action` with the `Random` effect served by a seeded SplitMix64 stream,
 -- so the result is a pure function of `seed`. This is the REPLAYABLE handler the
@@ -209,7 +209,7 @@ pub fn gen_resize(n : Int, g : Gen(a)) : Gen(a) = Gen(\(_size) -> gen_run(g, n))
 -- back to `first` past the end (unreachable, since callers draw `i` in range).
 -- Taking the collection as head-plus-tail makes non-emptiness a type guarantee,
 -- so there is no `Fail` and the generator row stays `{Random}`.
-fn nth_nonempty(first : a, rest : List(a), i : Int) : a =
+fn nth_nonempty(first : a, rest : List(a), i : Int) : a @ bounded_stack =
   if i <= 0 then
     first
   else
@@ -410,7 +410,7 @@ pub type Outcome(a) = Passed(Int) | Failed(a, Int, U64, Int) deriving (Eq, Show)
 
 -- The per-case seed: a well-mixed function of the base seed and the case index,
 -- so each case is independent and any single one reproduces on its own.
-fn seed_for(base : U64, i : Int) : U64 =
+fn seed_for(base : U64, i : Int) : U64 @ bounded_stack =
   sm_out(base + to_u64(i) * splitmix_gamma)
 
 fn draw_case(cfg : Config, gen : Gen(a), i : Int) =
@@ -464,7 +464,7 @@ pub fn quickcheck(gen : Gen(a), prop : (a) -> Bool) : Outcome(a) =
 -- ```output
 -- true
 -- ```
-pub fn passed(o : Outcome(a)) : Bool =
+pub fn passed(o : Outcome(a)) : Bool @ {bounded_stack, noalloc} =
   match o of
     Passed(_) => true
     Failed(_, _, _, _) => false
@@ -523,26 +523,26 @@ pub type PropertyResult(a)
   deriving (Eq, Show)
 
 -- | Use this shrinker when a type has no smaller example.
-pub fn no_shrink(_value : a) : List(a) = []
+pub fn no_shrink(_value : a) : List(a) @ bounded_stack = []
 
 let shrink_divisor : Int = 2
 
 -- Subtract decreasing deltas. Never negate the input, even at Int minimum.
-fn smaller(n : Int, delta : Int) : List(Int) =
+fn smaller(n : Int, delta : Int) : List(Int) @ bounded_stack =
   if delta == 0 then
     []
   else
     n - delta :: smaller(n, delta / shrink_divisor)
 
 -- | Try zero first, then increasing magnitudes towards the original.
-pub fn shrink_int(n : Int) : List(Int) =
+pub fn shrink_int(n : Int) : List(Int) @ bounded_stack =
   if n == 0 then
     []
   else
     0 :: smaller(n, n / shrink_divisor)
 
 -- | Try false before true.
-pub fn shrink_bool(b : Bool) : List(Bool) =
+pub fn shrink_bool(b : Bool) : List(Bool) @ bounded_stack =
   if b then
     [false]
   else

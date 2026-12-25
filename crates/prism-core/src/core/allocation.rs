@@ -6,30 +6,33 @@
 use super::{CoreOp, IoOp};
 use crate::types::{scalar_plan, ScalarPlan, Type};
 
-pub(crate) const fn primitive_is_free(op: CoreOp) -> bool {
-    matches!(
-        op,
-        CoreOp::Eq
-            | CoreOp::Ne
-            | CoreOp::Lt
-            | CoreOp::Le
-            | CoreOp::Gt
-            | CoreOp::Ge
-            | CoreOp::Eqf
-            | CoreOp::Nef
-            | CoreOp::Ltf
-            | CoreOp::Lef
-            | CoreOp::Gtf
-            | CoreOp::Gef
-    )
+/// Primitives the allocation certificate admits with no witness. A native
+/// measurement walks this list, so a new entry needs a loop in its fixture.
+pub const ALLOCATION_FREE_PRIMITIVES: &[CoreOp] = &[
+    CoreOp::Eq,
+    CoreOp::Ne,
+    CoreOp::Lt,
+    CoreOp::Le,
+    CoreOp::Gt,
+    CoreOp::Ge,
+    CoreOp::Eqf,
+    CoreOp::Nef,
+    CoreOp::Ltf,
+    CoreOp::Lef,
+    CoreOp::Gtf,
+    CoreOp::Gef,
+];
+
+/// I/O operations admitted the same way, and measured the same way. The
+/// generic integer printer is absent: it materializes a string for bignums.
+pub const ALLOCATION_FREE_IO: &[IoOp] = &[IoOp::PrintF, IoOp::PrintS, IoOp::PrintNl, IoOp::Srand];
+
+pub(crate) fn primitive_is_free(op: CoreOp) -> bool {
+    ALLOCATION_FREE_PRIMITIVES.contains(&op)
 }
 
-// The generic integer printer materializes a string for bignums.
-pub(crate) const fn io_is_free(op: IoOp) -> bool {
-    matches!(
-        op,
-        IoOp::PrintF | IoOp::PrintS | IoOp::PrintNl | IoOp::Srand
-    )
+pub(crate) fn io_is_free(op: IoOp) -> bool {
+    ALLOCATION_FREE_IO.contains(&op)
 }
 
 pub(crate) fn literal_allocates(ty: Option<Type>) -> bool {

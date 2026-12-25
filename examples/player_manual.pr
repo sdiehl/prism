@@ -22,7 +22,7 @@
 --   restored slots: 2
 --   restored inspiration: 0
 
-import Wire (..)
+import Wire (Serialize, Stable, loss_names)
 
 type Calling = Sorcerer | Wizard | Bard deriving (Eq, Show, Serialize, Stable)
 

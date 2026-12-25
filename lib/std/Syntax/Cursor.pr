@@ -55,7 +55,7 @@ pub fn span_join(a : Span, b : Span) : Span =
 -- ```output
 -- (12, 12)
 -- ```
-pub fn span_at(pos : Int) : Span = Span { lo = pos, hi = pos }
+pub fn span_at(pos : Int) : Span @ bounded_stack = Span { lo = pos, hi = pos }
 
 -- | The smallest span covering every span in the list, or None for the empty
 -- list. Joining has no identity over spans (the empty span at offset zero is a
@@ -108,7 +108,7 @@ pub fn cursor_of(ts : List(Token), stop : Int) : Cursor =
   }
 
 -- | The number of tokens the cursor reads over.
-pub fn cursor_count(c : Cursor) : Int = array_len(c.toks)
+pub fn cursor_count(c : Cursor) : Int @ bounded_stack = array_len(c.toks)
 
 -- | Whether every token has been consumed.
 pub fn cursor_at_end(c : Cursor) : Bool = c.pos >= cursor_count(c)
@@ -168,7 +168,7 @@ pub fn cursor_since(saved : Cursor, c : Cursor) : Span =
 
 -- | The name the end of the token stream is expected under. Not a token, so not
 -- a token kind, but an expectation like any other.
-pub fn end_of_input() : String = "end of input"
+pub fn end_of_input() : String @ bounded_stack = "end of input"
 
 fn has_name(xs : List(String), name : String) : Bool =
   match xs of
@@ -248,7 +248,7 @@ pub fn cursor_expect_end(c : Cursor) : Reply(Unit) =
 -- ```output
 -- ident
 -- ```
-pub fn cursor_restore(saved : Cursor, c : Cursor) : Cursor =
+pub fn cursor_restore(saved : Cursor, c : Cursor) : Cursor @ bounded_stack =
   Cursor { ..saved, far = c.far, wanted = c.wanted }
 
 -- | The names recorded at the furthest position reached, in the order they were
@@ -261,7 +261,8 @@ pub fn cursor_restore(saved : Cursor, c : Cursor) : Cursor =
 -- ```output
 -- ident, int
 -- ```
-pub fn cursor_expected(c : Cursor) : List(String) = c.wanted
+pub fn cursor_expected(c : Cursor) : List(String) @ {bounded_stack, noalloc} =
+  c.wanted
 
 -- Insert one name into a sorted, deduplicated list.
 fn ins_name(n : String, acc : List(String)) : List(String) =
@@ -315,11 +316,11 @@ pub fn cursor_message(c : Cursor) : String =
 
 -- | The compiler's general parse-fault code, the one home for the string on
 -- this side of the seam.
-pub fn parse_syntax_code() : String = "E7100"
+pub fn parse_syntax_code() : String @ bounded_stack = "E7100"
 
 -- | The compiler's exhausted-stream code: the token stream itself ended while
 -- the parser wanted more.
-pub fn parse_eof_code() : String = "E7101"
+pub fn parse_eof_code() : String @ bounded_stack = "E7101"
 
 -- | The stable code an unmet expectation carries: the parser's end-of-input
 -- code when the furthest position reached is past the last token, and its
@@ -372,19 +373,19 @@ pub type Prefix = Prefix { op: String, level: Int } deriving (Eq, Show)
 -- of the same level from being pulled into the right operand; a right
 -- associative operator's left power sits there instead, which lets it be. A
 -- non-associative operator is left-shaped here and refuses the repeat outright.
-pub fn infix_left_bp(i : Infix) : Int =
+pub fn infix_left_bp(i : Infix) : Int @ bounded_stack =
   match i.assoc of
     ARight => i.level * 2 + 1
     _ => i.level * 2
 
 -- | The power an infix operator's right operand is parsed at.
-pub fn infix_right_bp(i : Infix) : Int =
+pub fn infix_right_bp(i : Infix) : Int @ bounded_stack =
   match i.assoc of
     ARight => i.level * 2
     _ => i.level * 2 + 1
 
 -- | The power a prefix operator's operand is parsed at.
-pub fn prefix_bp(p : Prefix) : Int = p.level * 2
+pub fn prefix_bp(p : Prefix) : Int @ bounded_stack = p.level * 2
 
 -- | The entry for an operator spelling in an infix table, or None when the
 -- spelling is not an infix operator.
@@ -533,4 +534,5 @@ pub fn expr_infix_table() : List(Infix) =
 -- | The prefix table of Prism's own expression grammar: unary minus, sitting
 -- between multiplication and exponentiation. `-x * y` is `(-x) * y` and, by the
 -- mathematical convention, `-x ^ y` is `-(x ^ y)`.
-pub fn expr_prefix_table() : List(Prefix) = [Prefix { op = "-", level = 11 }]
+pub fn expr_prefix_table() : List(Prefix) @ bounded_stack =
+  [Prefix { op = "-", level = 11 }]

@@ -34,7 +34,7 @@ type FnSpec = FnSpec {
   claims: DeclClaims
 }
 
-fn vis_value(v : PVis) : Option(String) =
+fn vis_value(v : PVis) : Option(String) @ bounded_stack =
   match v of
     VPrivate => None
     VPublic => Some("pub")
@@ -188,7 +188,10 @@ fn parse_deprecated(c : Cursor, depth : Int) : Parsed(Item) =
           )
       Some(tagged) => PTook(tagged, c4)
 
-fn attach_deprecation(item : Item, msg : String) : Option(Item) =
+fn attach_deprecation(
+  item : Item,
+  msg : String
+) : Option(Item) @ bounded_stack =
   match item of
     IImport { .. } => None
     IInstance { .. } => None
@@ -466,7 +469,7 @@ fn plain_params(kinds : List(Kind)) : Bool =
     KType :: rest => plain_params(rest)
     _ => false
 
-fn newtype_shape(ctors : List(Ctor)) : Bool =
+fn newtype_shape(ctors : List(Ctor)) : Bool @ {bounded_stack, noalloc} =
   match ctors of
     [c] =>
       match c.shape of
@@ -969,7 +972,7 @@ fn parse_where_bindings(
       )
 
 -- The longest declaration-modifier phrase before `fn`: `test assume total`.
-fn fn_mod_max_words() : Int = 3
+fn fn_mod_max_words() : Int @ {bounded_stack, noalloc} = 3
 
 fn parse_fn_mods(c : Cursor) : Parsed((Bool, Option(String), Option(String), Bool)) =
   let (words, c1, remaining) = take_fn_mod_words(c, fn_mod_max_words(), Nil)
@@ -1039,7 +1042,7 @@ fn note_fn_mod_follow(
   let c5 = cursor_note(c4, TFixed("fbip"))
   cursor_note(c5, TFixed("fn"))
 
-fn classify_fn_mod_words(words : List(String)) : Option((Bool, Option(String))) =
+fn classify_fn_mod_words(words : List(String)) : Option((Bool, Option(String))) @ bounded_stack =
   match words of
     [] => Some((false, None))
     [a] =>

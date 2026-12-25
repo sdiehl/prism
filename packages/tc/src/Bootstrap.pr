@@ -1454,20 +1454,9 @@ fn unsupported_decl(
           Some(_) =>
             Some(("decreases", decl.span, "termination measures are not T1"))
           None =>
-            if unsupported_modifier(decl) then
-              Some(("modifier", decl.span, "resource modifiers are not T1"))
-            else
-              match signature_refusal(decl, row_data) of
-                Some((kind, reason)) => Some((kind, decl.span, reason))
-                None => None
-
-fn unsupported_modifier(decl : Decl) : Bool =
-  if decl.is_replayable || decl.is_bounded_stack || decl.is_linear then
-    true
-  else
-    match decl.fip_word of
-      Some(_) => true
-      None => false
+            match signature_refusal(decl, row_data) of
+              Some((kind, reason)) => Some((kind, decl.span, reason))
+              None => None
 
 -- Two checker failures report the shadow's own horizon rather than a
 -- disagreement: a name and a constructor the shadow's environment does not

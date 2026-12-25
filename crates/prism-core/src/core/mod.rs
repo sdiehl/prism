@@ -23,6 +23,7 @@ pub mod traverse;
 pub mod typed;
 pub mod work;
 
+pub use allocation::{ALLOCATION_FREE_IO, ALLOCATION_FREE_PRIMITIVES};
 pub use cbpv::{
     reachable_fns, reachable_from, CheckedHandler, Comp, Core, CoreFn, CoreOp, CorePat,
     ElaboratedCore, HandleOp, IoOp, LoweredCore, NegLane, Value,
@@ -32,7 +33,7 @@ pub use effect_check::residual_effects;
 pub use effects::{EffectStrategy, OpGrades};
 pub use fbip::{
     balanced, bounded_stack_annots, callable_requirements, check_alloc, check_bounded_stack,
-    check_callable_flow, check_linear, fip_annots, linear_annots, replayable_annots,
+    check_callable_flow, check_linear, fip_annots, fip_keywords, linear_annots, replayable_annots,
     CallableRequirements, ClaimError, ClaimErrorKind, ClaimOrigin, Fips,
 };
 pub use graph::DepGraph;

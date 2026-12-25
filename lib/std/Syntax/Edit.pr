@@ -39,17 +39,18 @@ pub type EditError
   deriving (Eq, Show)
 
 -- | An insertion at one offset.
-pub fn ed_insert_at(offset : Int, text : String) : Edit =
+pub fn ed_insert_at(offset : Int, text : String) : Edit @ bounded_stack =
   Edit {
     span = Span { lo = offset, hi = offset },
     text = text
   }
 
 -- | A deletion of one span.
-pub fn ed_delete(span : Span) : Edit = Edit { span = span, text = "" }
+pub fn ed_delete(span : Span) : Edit @ bounded_stack =
+  Edit { span = span, text = "" }
 
 -- | A replacement of one span.
-pub fn ed_replace(span : Span, text : String) : Edit =
+pub fn ed_replace(span : Span, text : String) : Edit @ bounded_stack =
   Edit { span = span, text = text }
 
 -- | The current text under a span, or `None` when the span does not address
@@ -133,7 +134,10 @@ fn ed_splice(
             concat(concat(acc, str_slice(text, at, e.span.lo)), e.text),
           )
 
-fn ed_prev_span(prev : Option(Span), here : Span) : Span =
+fn ed_prev_span(
+  prev : Option(Span),
+  here : Span
+) : Span @ {bounded_stack, noalloc} =
   match prev of
     Some(s) => s
     None => here

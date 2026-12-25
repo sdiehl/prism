@@ -10,13 +10,13 @@ let hex_digits_per_byte = 2
 let digest_size = 32
 
 -- | Hash UTF-8 text, including embedded NULs.
-pub fn hash_text(s : String) : Digest = Digest(blake3(s))
+pub fn hash_text(s : String) : Digest @ bounded_stack = Digest(blake3(s))
 
 -- | Hash a binary payload.
 pub fn hash_bytes(bs : Bytes) : Digest = Digest(bytes_hash(bs))
 
 -- | The canonical spelling used by the content store.
-pub fn digest_hex(d : Digest) : String =
+pub fn digest_hex(d : Digest) : String @ {bounded_stack, noalloc} =
   match d of
     Digest(s) => s
 

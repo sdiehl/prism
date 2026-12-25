@@ -33,7 +33,7 @@ import Data.List (..)
 opaque type Vec(a, n : Nat) = MkVec(List(a))
 
 -- | The empty vector, length `0`. Time complexity: O(1).
-pub fn vempty() : Vec(a, 0) = MkVec([])
+pub fn vempty() : Vec(a, 0) @ bounded_stack = MkVec([])
 
 -- | The one-element vector, length `1`.
 -- Time complexity: O(1).
@@ -44,7 +44,7 @@ pub fn vempty() : Vec(a, 0) = MkVec([])
 -- ```output
 -- [42]
 -- ```
-pub fn vsingle(x : a) : Vec(a, 1) = MkVec([x])
+pub fn vsingle(x : a) : Vec(a, 1) @ bounded_stack = MkVec([x])
 
 -- | The underlying list, forgetting the static length.
 -- Time complexity: O(1); the list spine is shared.
@@ -55,7 +55,7 @@ pub fn vsingle(x : a) : Vec(a, 1) = MkVec([x])
 -- ```output
 -- [7]
 -- ```
-pub fn vto_list(v : Vec(a, n)) : List(a) =
+pub fn vto_list(v : Vec(a, n)) : List(a) @ {bounded_stack, noalloc} =
   match v of
     MkVec(xs) => xs
 

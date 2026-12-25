@@ -30,7 +30,7 @@ import Syntax.Resolved (..)
 import Syntax.TcInput (..)
 
 -- | The schema tag of the token-stream artifact.
-pub fn tokens_schema() : String = "prism-syntax-tokens-v1"
+pub fn tokens_schema() : String @ bounded_stack = "prism-syntax-tokens-v1"
 
 -- | A structured decode refusal: the path of the offending value inside the
 -- document and the reason it was rejected.
@@ -74,22 +74,31 @@ fn need(
     Some(v) => Ok(v)
     None => Err(CodecError { path = path, reason = "missing field `{key}`" })
 
-fn as_obj(j : Json, path : String) : Result(List((String, Json)), CodecError) =
+fn as_obj(
+  j : Json,
+  path : String
+) : Result(List((String, Json)), CodecError) @ bounded_stack =
   match j of
     JObj(fields) => Ok(fields)
     _ => Err(CodecError { path = path, reason = "expected an object" })
 
-fn as_arr(j : Json, path : String) : Result(List(Json), CodecError) =
+fn as_arr(
+  j : Json,
+  path : String
+) : Result(List(Json), CodecError) @ bounded_stack =
   match j of
     JArr(items) => Ok(items)
     _ => Err(CodecError { path = path, reason = "expected an array" })
 
-fn as_str(j : Json, path : String) : Result(String, CodecError) =
+fn as_str(
+  j : Json,
+  path : String
+) : Result(String, CodecError) @ bounded_stack =
   match j of
     JStr(s) => Ok(s)
     _ => Err(CodecError { path = path, reason = "expected a string" })
 
-fn as_int(j : Json, path : String) : Result(Int, CodecError) =
+fn as_int(j : Json, path : String) : Result(Int, CodecError) @ bounded_stack =
   match j of
     JInt(n) => Ok(n)
     _ => Err(CodecError { path = path, reason = "expected an integer" })
@@ -191,7 +200,8 @@ fn hex2(c : Int) : String = "{hex_digit(c / 16)}{hex_digit(c % 16)}"
 -- character instead would re-walk the whole document at every position, which
 -- is the quadratic that makes encoding a large value cost more than producing
 -- it.
-fn needs_escape(c : Int) : Bool = c == 34 || c == 92 || c < 32
+fn needs_escape(c : Int) : Bool @ {bounded_stack, noalloc} =
+  c == 34 || c == 92 || c < 32
 
 fn jesc(s : String) : String = string_of_buf(jesc_go(s, 0, 0, buf_empty()))
 
@@ -248,7 +258,7 @@ fn render_field(kv : (String, Json), ind : Int) : String =
 -- that derive a document from an artifact instead of re-encoding a decoded one.
 pub fn canonical_json(j : Json) : String = render(j, 0)
 
-fn span_json(s : Span) : Json = JArr([JInt(s.lo), JInt(s.hi)])
+fn span_json(s : Span) : Json @ bounded_stack = JArr([JInt(s.lo), JInt(s.hi)])
 
 fn token_json(t : Token) : Json =
   let base = [("kind", JStr(kind_name(t.kind))), ("span", span_json(t.span))]
@@ -282,12 +292,12 @@ pub fn encode_tokens(d : TokensDoc) : String =
     )
 
 -- | The schema tag of the surface-syntax artifact.
-pub fn surface_schema() : String = "prism-surface-syntax-v2"
+pub fn surface_schema() : String @ bounded_stack = "prism-surface-syntax-v2"
 
 -- | The schema tag before constructors, effect operations, and class methods
 -- carried the span of their name. A document under it still decodes, upgraded:
 -- see `decode_surface`.
-pub fn surface_schema_v1() : String = "prism-surface-syntax-v1"
+pub fn surface_schema_v1() : String @ bounded_stack = "prism-surface-syntax-v1"
 
 -- | A decoded `prism-surface-syntax-v2` document: the envelope identity, the
 -- embedded source, and the ordered item list of the parsed file.
@@ -309,266 +319,270 @@ pub type SurfaceDoc = SurfaceDoc {
 -- pattern), so each name carries its family.
 -- -------------------------------------------------------------------------
 
-fn tag_kind_type() : String = "type"
+fn tag_kind_type() : String @ bounded_stack = "type"
 
-fn tag_shape() : String = "shape"
+fn tag_shape() : String @ bounded_stack = "shape"
 
-fn tag_kind_row() : String = "row"
+fn tag_kind_row() : String @ bounded_stack = "row"
 
-fn tag_kind_nat() : String = "nat"
+fn tag_kind_nat() : String @ bounded_stack = "nat"
 
-fn tag_ty_int() : String = "int"
+fn tag_ty_int() : String @ bounded_stack = "int"
 
-fn tag_ty_i64() : String = "i64"
+fn tag_ty_i64() : String @ bounded_stack = "i64"
 
-fn tag_ty_u64() : String = "u64"
+fn tag_ty_u64() : String @ bounded_stack = "u64"
 
-fn tag_ty_bool() : String = "bool"
+fn tag_ty_bool() : String @ bounded_stack = "bool"
 
-fn tag_ty_unit() : String = "unit"
+fn tag_ty_unit() : String @ bounded_stack = "unit"
 
-fn tag_ty_float() : String = "float"
+fn tag_ty_float() : String @ bounded_stack = "float"
 
-fn tag_ty_char() : String = "char"
+fn tag_ty_char() : String @ bounded_stack = "char"
 
-fn tag_ty_str() : String = "str"
+fn tag_ty_str() : String @ bounded_stack = "str"
 
-fn tag_ty_var() : String = "var"
+fn tag_ty_var() : String @ bounded_stack = "var"
 
-fn tag_ty_app() : String = "app"
+fn tag_ty_app() : String @ bounded_stack = "app"
 
-fn tag_ty_state() : String = "state"
+fn tag_ty_state() : String @ bounded_stack = "state"
 
-fn tag_ty_forall() : String = "forall"
+fn tag_ty_forall() : String @ bounded_stack = "forall"
 
-fn tag_ty_fun() : String = "fun"
+fn tag_ty_fun() : String @ bounded_stack = "fun"
 
-fn tag_ty_con() : String = "con"
+fn tag_ty_con() : String @ bounded_stack = "con"
 
-fn tag_ty_tuple() : String = "tuple"
+fn tag_ty_tuple() : String @ bounded_stack = "tuple"
 
-fn tag_ty_unboxed_tuple() : String = "unboxed-tuple"
+fn tag_ty_unboxed_tuple() : String @ bounded_stack = "unboxed-tuple"
 
-fn tag_ty_unboxed_record() : String = "unboxed-record"
+fn tag_ty_unboxed_record() : String @ bounded_stack = "unboxed-record"
 
-fn tag_ty_row() : String = "row"
+fn tag_ty_row() : String @ bounded_stack = "row"
 
-fn tag_ty_nat() : String = "nat"
+fn tag_ty_nat() : String @ bounded_stack = "nat"
 
-fn tag_ty_usage() : String = "usage"
+fn tag_ty_usage() : String @ bounded_stack = "usage"
 
-fn tag_suffix_i64() : String = "i64"
+fn tag_suffix_i64() : String @ bounded_stack = "i64"
 
-fn tag_suffix_u64() : String = "u64"
+fn tag_suffix_u64() : String @ bounded_stack = "u64"
 
-fn tag_expr_int() : String = "int"
+fn tag_expr_int() : String @ bounded_stack = "int"
 
-fn tag_expr_float() : String = "float"
+fn tag_expr_float() : String @ bounded_stack = "float"
 
-fn tag_expr_char() : String = "char"
+fn tag_expr_char() : String @ bounded_stack = "char"
 
-fn tag_expr_bool() : String = "bool"
+fn tag_expr_bool() : String @ bounded_stack = "bool"
 
-fn tag_expr_unit() : String = "unit"
+fn tag_expr_unit() : String @ bounded_stack = "unit"
 
-fn tag_expr_str() : String = "str"
+fn tag_expr_str() : String @ bounded_stack = "str"
 
-fn tag_expr_var() : String = "var"
+fn tag_expr_var() : String @ bounded_stack = "var"
 
-fn tag_expr_hole() : String = "hole"
+fn tag_expr_hole() : String @ bounded_stack = "hole"
 
-fn tag_expr_bin() : String = "bin"
+fn tag_expr_bin() : String @ bounded_stack = "bin"
 
-fn tag_expr_neg() : String = "neg"
+fn tag_expr_neg() : String @ bounded_stack = "neg"
 
-fn tag_expr_if() : String = "if"
+fn tag_expr_if() : String @ bounded_stack = "if"
 
-fn tag_expr_let() : String = "let"
+fn tag_expr_let() : String @ bounded_stack = "let"
 
-fn tag_expr_lam() : String = "lam"
+fn tag_expr_lam() : String @ bounded_stack = "lam"
 
-fn tag_expr_call() : String = "call"
+fn tag_expr_call() : String @ bounded_stack = "call"
 
-fn tag_expr_pipe() : String = "pipe"
+fn tag_expr_pipe() : String @ bounded_stack = "pipe"
 
-fn tag_expr_match() : String = "match"
+fn tag_expr_match() : String @ bounded_stack = "match"
 
-fn tag_expr_list() : String = "list"
+fn tag_expr_list() : String @ bounded_stack = "list"
 
-fn tag_expr_tuple() : String = "tuple"
+fn tag_expr_tuple() : String @ bounded_stack = "tuple"
 
-fn tag_expr_field() : String = "field"
+fn tag_expr_field() : String @ bounded_stack = "field"
 
-fn tag_expr_unboxed_tuple() : String = "unboxed-tuple"
+fn tag_expr_unboxed_tuple() : String @ bounded_stack = "unboxed-tuple"
 
-fn tag_expr_unboxed_record() : String = "unboxed-record"
+fn tag_expr_unboxed_record() : String @ bounded_stack = "unboxed-record"
 
-fn tag_expr_unboxed_field() : String = "unboxed-field"
+fn tag_expr_unboxed_field() : String @ bounded_stack = "unboxed-field"
 
-fn tag_expr_record() : String = "record"
+fn tag_expr_record() : String @ bounded_stack = "record"
 
-fn tag_expr_record_update() : String = "record-update"
+fn tag_expr_record_update() : String @ bounded_stack = "record-update"
 
-fn tag_expr_path_update() : String = "path-update"
+fn tag_expr_path_update() : String @ bounded_stack = "path-update"
 
 fn tag_expr_handle() : String = "handle"
 
-fn tag_expr_mask() : String = "mask"
+fn tag_expr_mask() : String @ bounded_stack = "mask"
 
-fn tag_expr_inst() : String = "inst"
+fn tag_expr_inst() : String @ bounded_stack = "inst"
 
-fn tag_expr_index() : String = "index"
+fn tag_expr_index() : String @ bounded_stack = "index"
 
-fn tag_expr_index_set() : String = "index-set"
+fn tag_expr_index_set() : String @ bounded_stack = "index-set"
 
-fn tag_expr_ann() : String = "ann"
+fn tag_expr_ann() : String @ bounded_stack = "ann"
 
-fn tag_expr_marker() : String = "marker"
+fn tag_expr_marker() : String @ bounded_stack = "marker"
 
 fn tag_expr_named_handle() : String = "named-handle"
 
-fn tag_expr_var_decl() : String = "var-decl"
+fn tag_expr_var_decl() : String @ bounded_stack = "var-decl"
 
-fn tag_expr_assign() : String = "assign"
+fn tag_expr_assign() : String @ bounded_stack = "assign"
 
-fn tag_expr_index_assign() : String = "index-assign"
+fn tag_expr_index_assign() : String @ bounded_stack = "index-assign"
 
-fn tag_expr_throw() : String = "throw"
+fn tag_expr_throw() : String @ bounded_stack = "throw"
 
-fn tag_expr_try_catch() : String = "try-catch"
+fn tag_expr_try_catch() : String @ bounded_stack = "try-catch"
 
-fn tag_expr_for() : String = "for"
+fn tag_expr_for() : String @ bounded_stack = "for"
 
-fn tag_expr_while() : String = "while"
+fn tag_expr_while() : String @ bounded_stack = "while"
 
-fn tag_expr_loop() : String = "loop"
+fn tag_expr_loop() : String @ bounded_stack = "loop"
 
-fn tag_expr_break() : String = "break"
+fn tag_expr_break() : String @ bounded_stack = "break"
 
-fn tag_expr_continue() : String = "continue"
+fn tag_expr_continue() : String @ bounded_stack = "continue"
 
-fn tag_expr_return() : String = "return"
+fn tag_expr_return() : String @ bounded_stack = "return"
 
-fn tag_expr_comprehension() : String = "comprehension"
+fn tag_expr_comprehension() : String @ bounded_stack = "comprehension"
 
-fn tag_expr_default() : String = "default"
+fn tag_expr_default() : String @ bounded_stack = "default"
 
-fn tag_expr_cons() : String = "cons"
+fn tag_expr_cons() : String @ bounded_stack = "cons"
 
-fn tag_expr_path_join() : String = "path_join"
+fn tag_expr_path_join() : String @ bounded_stack = "path_join"
 
-fn tag_expr_transact() : String = "transact"
+fn tag_expr_transact() : String @ bounded_stack = "transact"
 
-fn tag_expr_probe() : String = "probe"
+fn tag_expr_probe() : String @ bounded_stack = "probe"
 
-fn tag_expr_reflect() : String = "reflect"
+fn tag_expr_reflect() : String @ bounded_stack = "reflect"
 
-fn tag_expr_opt_chain() : String = "opt-chain"
+fn tag_expr_opt_chain() : String @ bounded_stack = "opt-chain"
 
-fn tag_expr_range() : String = "range"
+fn tag_expr_range() : String @ bounded_stack = "range"
 
-fn tag_expr_compose() : String = "compose"
+fn tag_expr_compose() : String @ bounded_stack = "compose"
 
-fn tag_expr_read_path() : String = "read-path"
+fn tag_expr_read_path() : String @ bounded_stack = "read-path"
 
-fn tag_harm_return() : String = "return"
+fn tag_harm_return() : String @ bounded_stack = "return"
 
-fn tag_harm_op() : String = "op"
+fn tag_harm_op() : String @ bounded_stack = "op"
 
-fn tag_harm_once() : String = "once"
+fn tag_harm_once() : String @ bounded_stack = "once"
 
-fn tag_harm_val() : String = "val"
+fn tag_harm_val() : String @ bounded_stack = "val"
 
-fn tag_harm_never() : String = "never"
+fn tag_harm_never() : String @ bounded_stack = "never"
 
-fn tag_harm_finally() : String = "finally"
+fn tag_harm_finally() : String @ bounded_stack = "finally"
 
-fn tag_qual_guard() : String = "guard"
+fn tag_qual_guard() : String @ bounded_stack = "guard"
 
-fn tag_qual_bind() : String = "bind"
+fn tag_qual_bind() : String @ bounded_stack = "bind"
 
-fn tag_pstep_field() : String = "field"
+fn tag_pstep_field() : String @ bounded_stack = "field"
 
-fn tag_pstep_each() : String = "each"
+fn tag_pstep_each() : String @ bounded_stack = "each"
 
-fn tag_pstep_case() : String = "case"
+fn tag_pstep_case() : String @ bounded_stack = "case"
 
-fn tag_pstep_index() : String = "index"
+fn tag_pstep_index() : String @ bounded_stack = "index"
 
-fn tag_pstep_where() : String = "where"
+fn tag_pstep_where() : String @ bounded_stack = "where"
 
-fn tag_pop_set() : String = "set"
+fn tag_pop_set() : String @ bounded_stack = "set"
 
-fn tag_pop_modify() : String = "modify"
+fn tag_pop_modify() : String @ bounded_stack = "modify"
 
-fn tag_pat_wild() : String = "wild"
+fn tag_pat_wild() : String @ bounded_stack = "wild"
 
-fn tag_pat_var() : String = "var"
+fn tag_pat_var() : String @ bounded_stack = "var"
 
-fn tag_pat_int() : String = "int"
+fn tag_pat_int() : String @ bounded_stack = "int"
 
-fn tag_pat_float() : String = "float"
+fn tag_pat_float() : String @ bounded_stack = "float"
 
-fn tag_pat_char() : String = "char"
+fn tag_pat_char() : String @ bounded_stack = "char"
 
-fn tag_pat_bool() : String = "bool"
+fn tag_pat_bool() : String @ bounded_stack = "bool"
 
-fn tag_pat_ctor() : String = "ctor"
+fn tag_pat_ctor() : String @ bounded_stack = "ctor"
 
-fn tag_pat_tuple() : String = "tuple"
+fn tag_pat_tuple() : String @ bounded_stack = "tuple"
 
-fn tag_pat_record() : String = "record"
+fn tag_pat_record() : String @ bounded_stack = "record"
 
-fn tag_pat_or() : String = "or"
+fn tag_pat_or() : String @ bounded_stack = "or"
 
-fn tag_item_import() : String = "import"
+fn tag_item_import() : String @ bounded_stack = "import"
 
-fn tag_item_data() : String = "data"
+fn tag_item_data() : String @ bounded_stack = "data"
 
-fn tag_item_newtype() : String = "newtype"
+fn tag_item_newtype() : String @ bounded_stack = "newtype"
 
-fn tag_item_effect() : String = "effect"
+fn tag_item_effect() : String @ bounded_stack = "effect"
 
-fn tag_item_error() : String = "error"
+fn tag_item_error() : String @ bounded_stack = "error"
 
-fn tag_item_effect_alias() : String = "effect-alias"
+fn tag_item_effect_alias() : String @ bounded_stack = "effect-alias"
 
-fn tag_item_type_synonym() : String = "type-synonym"
+fn tag_item_type_synonym() : String @ bounded_stack = "type-synonym"
 
-fn tag_item_class() : String = "class"
+fn tag_item_class() : String @ bounded_stack = "class"
 
-fn tag_item_instance() : String = "instance"
+fn tag_item_instance() : String @ bounded_stack = "instance"
 
-fn tag_item_canonical() : String = "canonical"
+fn tag_item_canonical() : String @ bounded_stack = "canonical"
 
-fn tag_item_pattern() : String = "pattern"
+fn tag_item_pattern() : String @ bounded_stack = "pattern"
 
-fn tag_item_stable() : String = "stable"
+fn tag_item_stable() : String @ bounded_stack = "stable"
 
-fn tag_item_fn() : String = "fn"
+fn tag_item_fn() : String @ bounded_stack = "fn"
 
-fn tag_item_const() : String = "const"
+fn tag_item_const() : String @ bounded_stack = "const"
 
-fn tag_item_logic_fn() : String = "logic-fn"
+fn tag_item_logic_fn() : String @ bounded_stack = "logic-fn"
 
-fn tag_migration_auto() : String = "auto"
+fn tag_migration_auto() : String @ bounded_stack = "auto"
 
-fn tag_phase_lex() : String = "lex"
+fn tag_phase_lex() : String @ bounded_stack = "lex"
 
-fn tag_phase_parse() : String = "parse"
+fn tag_phase_parse() : String @ bounded_stack = "parse"
 
 -- -------------------------------------------------------------------------
 -- Encode helpers
 -- -------------------------------------------------------------------------
 
 -- The `kind` tag fragment every node starts with.
-fn kf(k : String) : (String, Json) = ("kind", JStr(k))
+fn kf(k : String) : (String, Json) @ bounded_stack = ("kind", JStr(k))
 
 -- An always-present array field.
-fn arrf(key : String, xs : List(Json)) : (String, Json) = (key, JArr(xs))
+fn arrf(key : String, xs : List(Json)) : (String, Json) @ bounded_stack =
+  (key, JArr(xs))
 
 -- A list field omitted when empty (mirrors the exporter's `put_list`).
-fn omit_list(key : String, xs : List(Json)) : List((String, Json)) =
+fn omit_list(
+  key : String,
+  xs : List(Json)
+) : List((String, Json)) @ bounded_stack =
   match xs of
     [] => []
     _ => [(key, JArr(xs))]
@@ -580,14 +594,17 @@ fn omit_strs(key : String, xs : List(String)) : List((String, Json)) =
     _ => [(key, JArr(map(JStr, xs)))]
 
 -- A boolean flag field omitted when false (mirrors `put_flag`).
-fn flag_field(key : String, b : Bool) : List((String, Json)) =
+fn flag_field(key : String, b : Bool) : List((String, Json)) @ bounded_stack =
   if b then
     [(key, JBool(true))]
   else
     []
 
 -- An optional string field.
-fn opt_str_field(key : String, o : Option(String)) : List((String, Json)) =
+fn opt_str_field(
+  key : String,
+  o : Option(String)
+) : List((String, Json)) @ bounded_stack =
   match o of
     None => []
     Some(s) => [(key, JStr(s))]
@@ -602,12 +619,13 @@ fn opt_field(
     None => []
     Some(x) => [(key, f(x))]
 
-fn vis_frag(v : Option(String)) : List((String, Json)) = opt_str_field("vis", v)
+fn vis_frag(v : Option(String)) : List((String, Json)) @ bounded_stack =
+  opt_str_field("vis", v)
 
-fn dep_frag(v : Option(String)) : List((String, Json)) =
+fn dep_frag(v : Option(String)) : List((String, Json)) @ bounded_stack =
   opt_str_field("deprecated", v)
 
-fn field_key(kv : (String, Json)) : String =
+fn field_key(kv : (String, Json)) : String @ {bounded_stack, noalloc} =
   match kv of
     (k, _v) => k
 
@@ -1383,7 +1401,7 @@ pub fn encode_surface(d : SurfaceDoc) : String =
 -- Decode helpers
 -- -------------------------------------------------------------------------
 
-fn as_bool(j : Json, path : String) : Result(Bool, CodecError) =
+fn as_bool(j : Json, path : String) : Result(Bool, CodecError) @ bounded_stack =
   match j of
     JBool(b) => Ok(b)
     _ => Err(CodecError { path = path, reason = "expected a boolean" })
@@ -2492,7 +2510,7 @@ pub fn run_decode(action : () -> a ! {Decode | r}) : Result(a, CodecError) =
 -- | Bail out of the current decode by lifting a `Result`'s `Err`, returning the
 -- `Ok` value directly. The bridge from the `Result`-returning primitives to the
 -- effectful style.
-fn ok_or_bail(r : Result(a, CodecError)) : a ! {Decode} =
+fn ok_or_bail(r : Result(a, CodecError)) : a @ bounded_stack ! {Decode} =
   match r of
     Ok(value) => value
     Err(err) => fail_decode(err)
@@ -2905,7 +2923,7 @@ fn rfunction_json(f : RFunction) : Json =
 
 -- The exporter writes both keys on every parameter, so `borrow` is emitted
 -- unconditionally here rather than omitted when false.
-fn rparam_json(p : RParam) : Json =
+fn rparam_json(p : RParam) : Json @ bounded_stack =
   JObj([("name", JStr(p.name)), ("borrow", JBool(p.is_borrow))])
 
 -- | Encode a resolved-syntax document back to the exact artifact bytes the

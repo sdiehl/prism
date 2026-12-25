@@ -275,7 +275,7 @@ pub fn split_address(address : String) : Result((String, Int), NetError) =
 
 -- Close a bracket's socket. A close that fails has nothing left to release, and
 -- a cleanup answers `Unit`, so its refusal is dropped here.
-fn release(h : Int) : Unit ! {Net} =
+fn release(h : Int) : Unit @ bounded_stack ! {Net} =
   match net_close(h) of
     Ok(u) => u
     Err(_) => ()
@@ -364,7 +364,7 @@ pub fn send_some(
   s : Stream,
   bs : Bytes,
   off : Int
-) : Result(Int, NetError) ! {Net | e} =
+) : Result(Int, NetError) @ bounded_stack ! {Net | e} =
   match s of
     Stream(h) => net_send(h, bs, off)
 
@@ -393,19 +393,19 @@ fn net_send_all_go(
 
 -- | The address this end of `s` is bound to, in the spelling the brackets take:
 -- "host:port", with an IPv6 host in brackets as "[::1]:8080".
-pub fn local_address(s : Stream) : Result(String, NetError) ! {Net | e} =
+pub fn local_address(s : Stream) : Result(String, NetError) @ bounded_stack ! {Net | e} =
   match s of
     Stream(h) => net_local_addr(h)
 
 -- | The address of the peer `s` is connected to, in the same spelling.
-pub fn peer_address(s : Stream) : Result(String, NetError) ! {Net | e} =
+pub fn peer_address(s : Stream) : Result(String, NetError) @ bounded_stack ! {Net | e} =
   match s of
     Stream(h) => net_peer_addr(h)
 
 -- | The address `l` is bound to. This is how a listener opened on port `0` finds
 -- out which port it was given, which is what a test binds when it must not
 -- collide with whatever else is running on the machine.
-pub fn listener_address(l : Listener) : Result(String, NetError) ! {Net | e} =
+pub fn listener_address(l : Listener) : Result(String, NetError) @ bounded_stack ! {Net | e} =
   match l of
     Listener(h) => net_local_addr(h)
 

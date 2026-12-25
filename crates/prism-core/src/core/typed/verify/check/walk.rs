@@ -1442,13 +1442,43 @@ impl<P: TypedCorePhase> Checker<'_, P> {
                     });
                     return;
                 };
-                let Some(operation) = this.instantiate_operation(&declared, arm.instantiation())
-                else {
-                    return;
-                };
-                this.check_handler_arm(stk, arm, &operation, comp.sig())
-                    .await;
-                instantiated_arms.insert(arm.name(), operation.effect.clone());
+                // An arm can bind the operation's own type parameters rigidly.
+                // Effect arguments and the answer row remain in the outer scope.
+                let locals: Vec<_> = declared
+                    .quantifiers
+                    .iter()
+                    .zip(arm.instantiation())
+                    .skip(declared.effect.args.len())
+                    .filter_map(|(q, arg)| match (q, arg) {
+                        (CoreQuantifier::Type(a), CoreInstantiation::Type(Type::Var(b)))
+                            if a == b
+                                && !this.allowed_types.contains(a)
+                                && !this.allowed_rows.contains(a) =>
+                        {
+                            Some(q.clone())
+                        }
+                        _ => None,
+                    })
+                    .collect();
+                if !locals.is_empty() {
+                    this.check_row(arm.body().sig().effects());
+                    for arg in arm.instantiation().iter().take(declared.effect.args.len()) {
+                        if let CoreInstantiation::Type(ty) = arg {
+                            this.check_source_type(ty);
+                        }
+                    }
+                }
+                this.scoped_quantifiers(&locals, async |this| {
+                    let Some(operation) =
+                        this.instantiate_operation(&declared, arm.instantiation())
+                    else {
+                        return;
+                    };
+                    this.check_handler_arm(stk, arm, &operation, comp.sig())
+                        .await;
+                    instantiated_arms.insert(arm.name(), operation.effect.clone());
+                })
+                .await;
             })
             .await;
             if let Some(union) = self.union_rows(

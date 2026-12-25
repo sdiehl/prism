@@ -20,7 +20,7 @@ An immutable array of `a`.
 
 ### `fz_freeze`
 
-```prism,sig,h-b3038c3ae846a33c2ed8f16a4f862d4132a1bd6850a3c82533178598956a4cc6
+```prism,sig,h-565d4641d34eeeb1babb03975e83c545ebd2fca465de60ecffd89aaef5d60086
 fz_freeze : forall a. (Array(a)) -> Data.Frozen.Frozen(a)
 ```
 
@@ -52,7 +52,7 @@ fz_get(fz_of_list([5, 6, 7]), 2)
 
 ### `fz_thaw`
 
-```prism,sig,h-1e295448c9bcd09bc2d513124789f376b760bdc9bbccbc7d00aa426ebe722c29
+```prism,sig,h-98ccc5e63b609f068eb765f5b34dbd0113884954a520d3afabf964caf8ece122
 fz_thaw : forall a. (Data.Frozen.Frozen(a)) -> Array(a)
 ```
 

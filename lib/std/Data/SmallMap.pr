@@ -5,7 +5,7 @@
 opaque newtype SmallMap(k, v) = Small(List((k, v)))
 
 -- | An empty map.
-pub fn small_empty() : SmallMap(k, v) = Small([])
+pub fn small_empty() : SmallMap(k, v) @ bounded_stack = Small([])
 
 -- | Look up the value associated with a key.
 --
@@ -57,6 +57,6 @@ pub fn small_insert(
     Small(entries) => Small((key, value) :: entries)
 
 -- | List entries in most-recently-inserted order.
-pub fn small_to_list(m : SmallMap(k, v)) : List((k, v)) =
+pub fn small_to_list(m : SmallMap(k, v)) : List((k, v)) @ {bounded_stack, noalloc} =
   match m of
     Small(entries) => entries

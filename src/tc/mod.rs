@@ -90,6 +90,19 @@ pub(super) fn require_pure_konst(d: &Decl<Core>, effs: &Effects) -> Result<(), T
     Ok(())
 }
 
+// The two rows a printing function can have. Printing performs `IO`, or
+// `Output` once a replay driver is in the program, so a function meant for both
+// declares the pair and either half may go unperformed in a given program.
+const PRINT_ROUTES: [&str; 2] = [names::IO_EFFECT, names::OUTPUT_EFFECT];
+
+// Whether an unperformed `eff` is the other half of a declared print row.
+fn covers_print_routing(eff: Sym, performed: &BTreeMap<Sym, usize>) -> bool {
+    PRINT_ROUTES.contains(&eff.as_str())
+        && PRINT_ROUTES
+            .iter()
+            .any(|route| *route != eff.as_str() && performed.contains_key(&Sym::from(*route)))
+}
+
 // The post-inference checks for a function: enforce `borrow`-implies-pure and
 // check the declared effect annotation against the inferred (principal) row.
 // Returns the `DeclInfo` to record. Shared by the singleton and mutually
@@ -159,22 +172,35 @@ fn finalize_fn(
         // An open tail can supply missing occurrences through a callback.
         // Only a closed body proves the annotation excessive.
         if witness.closed {
+            // A caret needs a span that indexes the entry source. An imported
+            // declaration's span belongs to its own file, so it renders plain.
+            let module = names::module_of(&d.name);
+            let imported = !module.is_empty();
+            let subject = if imported {
+                format!("`{}` of module `{module}`", names::bare_name(&d.name))
+            } else {
+                format!("`{}`", d.name)
+            };
             for (eff, declared_count) in &declared_counts {
                 let performed = inferred_counts.get(eff).copied().unwrap_or_default();
                 let msg = if performed == 0 {
-                    format!(
-                        "in `{}`: effect `{eff}` declared in the annotation but never performed",
-                        d.name
-                    )
+                    if covers_print_routing(*eff, &inferred_counts) {
+                        continue;
+                    }
+                    format!("in {subject}: effect `{eff}` declared in the annotation but never performed")
                 } else if performed < *declared_count {
-                    format!("in `{}`: effect `{eff}` declared {declared_count} times but the body demands only {performed}", d.name)
+                    format!("in {subject}: effect `{eff}` declared {declared_count} times but the body demands only {performed}")
                 } else {
                     continue;
                 };
                 warnings.push(Warning {
-                    span: d.span,
+                    span: if imported { Span::default() } else { d.span },
                     msg,
-                    origin: WarningOrigin::Decl(Sym::from(&d.name)),
+                    origin: if imported {
+                        WarningOrigin::Imported
+                    } else {
+                        WarningOrigin::Decl(Sym::from(&d.name))
+                    },
                 });
             }
         }

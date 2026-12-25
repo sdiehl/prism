@@ -9,7 +9,8 @@
 --
 -- Prints:
 --   15
---   1
+--   7
+--   99
 --   10
 --   285
 
@@ -56,10 +57,12 @@ fn main() : Unit ! {IO} =
   let s = array_set(s, 1, false)
   let s = sift(s, 2, n)
   println(count_from(s, 2, n, 0))
-  -- A shared array copies on update: the original is untouched.
+  -- A shared array copies on update: the original still reads 7 and only the
+  -- copy reads 99. An in-place write through the alias would print 99 twice.
   let base = array_new(3, 7)
   let bumped = array_set(base, 0, 99)
-  println(array_get(base, 0) - array_get(base, 0) + array_get(bumped, 0) - 98)
+  println(array_get(base, 0))
+  println(array_get(bumped, 0))
   -- Grow from empty by pushing, doubling capacity as needed.
   let g = grow(array_empty(), 0, 10)
   println(array_len(g))

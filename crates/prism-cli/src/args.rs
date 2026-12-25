@@ -1,6 +1,7 @@
 use std::path::{Path, PathBuf};
 use std::process::{self, ExitCode};
 
+use crate::cli::lint::Executor;
 use crate::cli::type_query::{default_search_limit, default_synth_depth, default_synth_limit};
 use crate::cli::{self, CmdResult, ExampleStdin};
 use crate::core::opt::OptimizationPlan;
@@ -127,6 +128,12 @@ struct Cli {
     /// Print detailed diagnostics; watch builds include impact and timing
     #[arg(long, global = true)]
     verbose: bool,
+    /// Fail a compile that reports any warning
+    #[arg(long, global = true)]
+    deny_warnings: bool,
+    /// Silence warnings for bindings that hide other names in scope
+    #[arg(long, global = true)]
+    no_warn_shadowing: bool,
     /// Disable the persistent compiler artifact cache
     #[arg(long, global = true)]
     no_compiler_cache: bool,
@@ -310,12 +317,12 @@ enum Cmd {
     ///
     /// With no revisions, diff the enclosing project's Git HEAD against the
     /// working tree. Two source revisions (a `.pr` file, directory, or
-    /// `prism.pr` or `prism.toml`) diff by Core hash; two `.plineage` sidecars by logical key.
+    /// `prism.pr` or `prism.toml`) diff by Core hash; two `.prl` sidecars by logical key.
     Diff {
-        /// The old revision, or a `.plineage` sidecar (requires NEW)
+        /// The old revision, or a `.prl` sidecar (requires NEW)
         #[arg(requires = "new")]
         old: Option<PathBuf>,
-        /// The new revision, or a `.plineage` sidecar (requires OLD)
+        /// The new revision, or a `.prl` sidecar (requires OLD)
         #[arg(requires = "old")]
         new: Option<PathBuf>,
         /// Print the sidecar diff as JSON (lineage sidecars only)
@@ -351,6 +358,12 @@ enum Cmd {
         /// Report findings without failing the exit code
         #[arg(long)]
         advisory: bool,
+        /// Always run the rules in the reference interpreter
+        #[arg(long, conflicts_with = "native")]
+        interpret: bool,
+        /// Always compile the rules and run them natively
+        #[arg(long)]
+        native: bool,
     },
     /// Generate Markdown API docs from doc comments
     Docs {
@@ -426,7 +439,7 @@ enum Cmd {
     Lineage(LineageCmd),
     /// Explain an artifact from its lineage sidecar, without reading source
     WhyOutput {
-        /// The built artifact or its `.plineage` sidecar
+        /// The built artifact or its `.prl` sidecar
         artifact: PathBuf,
         /// The output to explain: a path or the literal `stdout`; defaults to the
         /// sidecar's primary output
@@ -585,9 +598,9 @@ enum LineageCmd {
         /// A `.pr` file or project; omitted uses the enclosing project
         file: Option<PathBuf>,
     },
-    /// Render a build or run `.plineage` sidecar
+    /// Render a build or run `.prl` sidecar
     Show {
-        /// The built artifact or its `.plineage` sidecar
+        /// The built artifact or its `.prl` sidecar
         file: PathBuf,
         /// Print the raw JSON sidecar
         #[arg(long)]
@@ -595,7 +608,7 @@ enum LineageCmd {
     },
     /// Explain why an output exists by walking a sidecar backward
     Why {
-        /// The run or build `.plineage` sidecar
+        /// The run or build `.prl` sidecar
         sidecar: PathBuf,
         /// The output to explain: a path, or the literal `stdout`
         output: String,
@@ -605,7 +618,7 @@ enum LineageCmd {
     },
     /// Verify a sidecar: rehash the recorded artifacts, or replay to re-check
     Verify {
-        /// The build or run `.plineage` sidecar
+        /// The build or run `.prl` sidecar
         sidecar: PathBuf,
         /// Replay the run's sibling trace and compare the trace, stdout, and
         /// input-file digests, verifying by replay rather than trusting the sidecar
@@ -620,7 +633,7 @@ enum LineageCmd {
     CheckCert {
         /// The certificate file minted by `verify --certify`
         cert: PathBuf,
-        /// The `.plineage` sidecar the certificate vouches for
+        /// The `.prl` sidecar the certificate vouches for
         sidecar: PathBuf,
     },
 }
@@ -918,6 +931,12 @@ pub fn main() -> ExitCode {
     }
     if cli.verbose {
         cfg.update_flags(|flags| flags.verbose = true);
+    }
+    if cli.no_warn_shadowing {
+        cfg.update_flags(|flags| flags.warn_shadowing = false);
+    }
+    if cli.deny_warnings {
+        cfg.update_flags(|flags| flags.deny_warnings = true);
     }
     if cli.no_compiler_cache {
         cfg.update_flags(|flags| flags.compiler_cache = false);
@@ -1276,7 +1295,9 @@ fn dispatch(cmd: Cmd, cfg: &crate::Config) -> CmdResult {
             paths,
             json,
             advisory,
-        } => cli::lint::lint_cmd(&paths, json, advisory, cfg),
+            interpret,
+            native,
+        } => cli::lint::lint_cmd(&paths, json, advisory, Executor::of(interpret, native), cfg),
         Cmd::Docs {
             path,
             out,

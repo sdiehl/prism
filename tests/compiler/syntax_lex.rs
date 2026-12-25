@@ -12,7 +12,10 @@
 // expressions re-lexed at their absolute source offsets, and each segment and
 // hole token must match the compiler's raw stream.
 
-use crate::fixtures::{fixture_dir, syntax_verdict, SYNTAX_DIR};
+use std::fs;
+
+use crate::fixtures::{fixture_dir, run_harness, syntax_verdict, SYNTAX_DIR};
+use crate::scratch::TempDir;
 use prism::DumpPhase;
 
 use super::fixture_stems;
@@ -81,4 +84,34 @@ fn lex_covers_every_stem() {
         found, expected,
         "syntax-tokens fixtures and the differential-gate stem lists have drifted apart"
     );
+}
+
+#[test]
+fn radix_literals_agree_on_payload_and_failure_span() {
+    let dir = TempDir::new("lexer", "bases");
+    let artifact = dir.join("tokens.json");
+    let fixtures = fixture_dir(SYNTAX_DIR);
+    for (literal, valid) in [
+        (
+            "[0xFf, 0b11_00, -0xABCi64, 0xFFFF_FFFF_FFFF_FFFFu64, 0x10000000000000000]",
+            true,
+        ),
+        ("0b", false),
+        ("0xg", false),
+        ("0b102", false),
+        ("0b102_0", false),
+        ("0x_1", false),
+        ("0b1__0", false),
+        ("0xA_i64", false),
+    ] {
+        let (phase, consumer) = if valid {
+            (DumpPhase::SyntaxTokens, HARNESS)
+        } else {
+            (DumpPhase::SyntaxDiagnostics, "consumers/diag_check.pr")
+        };
+        let document = prism::dump(phase, &format!("fn value() = {literal}\n")).unwrap();
+        fs::write(&artifact, document).unwrap();
+        let verdict = run_harness(&fixtures.join(consumer), &artifact);
+        assert!(verdict.starts_with("ok "), "{literal}: {verdict}");
+    }
 }

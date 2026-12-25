@@ -760,21 +760,22 @@ fn parse_unboxed_atom(c : Cursor, depth : Int) : Parsed(Sp(Expr)) =
 -- The optic literal's reserved binders and the constructor it expands to. A lens
 -- names a whole structure and the one part it focuses; neither binder is
 -- spellable in source, so no name an author writes can collide with them.
-fn path_word() : String = "path"
+fn path_word() : String @ bounded_stack = "path"
 
-fn path_whole() : String = "whole@"
+fn path_whole() : String @ bounded_stack = "whole@"
 
-fn path_part() : String = "part@"
+fn path_part() : String @ bounded_stack = "part@"
 
-fn path_lens() : String = "lens"
+fn path_lens() : String @ bounded_stack = "lens"
 
 -- The binder a compound path write reads its focus through.
-fn path_focus() : String = "focus@"
+fn path_focus() : String @ bounded_stack = "focus@"
 
 -- Refused when the sigil is followed by some other word. The `#` has already
 -- committed the expression to this form, so a different word is a misspelling
 -- rather than a new construct.
-fn path_expected_msg() : String = "expected `path` after `#` here"
+fn path_expected_msg() : String @ bounded_stack =
+  "expected `path` after `#` here"
 
 -- Refused when a step focuses more than one place. The literal denotes a lens,
 -- which names exactly one focus, so admitting a fan-out step would change what
@@ -784,7 +785,7 @@ fn path_fields_only_msg() : String =
 
 -- Refused when an anchored literal names a type and then stops: the anchor only
 -- says what the whole is, so without a field there is nothing to focus.
-fn path_anchor_msg() : String =
+fn path_anchor_msg() : String @ bounded_stack =
   "an anchored path literal needs at least one field after the type: `#path Type.field`"
 
 -- `#path a.b.c` denotes a lens over one field chain. The sigil leads because no
@@ -860,7 +861,7 @@ fn finish_path_literal(
       else
         PTook(path_lens_expr(all, None, span), c)
 
-fn path_param(name : String, ty : Option(Ty)) : Param =
+fn path_param(name : String, ty : Option(Ty)) : Param @ bounded_stack =
   Param {
     name = name,
     pat = None,
@@ -870,7 +871,11 @@ fn path_param(name : String, ty : Option(Ty)) : Param =
   }
 
 -- Read the chain out of the whole, one field at a time.
-fn path_read(fields : List(String), acc : Sp(Expr), span : Span) : Sp(Expr) =
+fn path_read(
+  fields : List(String),
+  acc : Sp(Expr),
+  span : Span
+) : Sp(Expr) @ bounded_stack =
   match fields of
     [] => acc
     field :: rest =>
@@ -1346,10 +1351,10 @@ fn build_compound(
           PTook(authored(EIndexAssign(recv, key, rhs), span.lo, span.hi), c)
         _ => PFault(refuse(lhs.span, compound_lhs_msg()))
 
-fn assign_lhs_msg() : String =
+fn assign_lhs_msg() : String @ bounded_stack =
   "the left side of `:=` must be a variable, an index `a[i]`, or a field path rooted at a variable (`x.a[i].b`)"
 
-fn compound_lhs_msg() : String =
+fn compound_lhs_msg() : String @ bounded_stack =
   "the left side of a compound assignment must be a variable, an index `a[i]`, or a field path rooted at a variable (`x.a[i].b`)"
 
 -- A statement compound reads its focus first and sets it, the shape `a[i] += e`
@@ -1362,7 +1367,7 @@ fn compound_read_back(
   op : String,
   value : Sp(Expr),
   span : Span
-) : Sp(Expr) =
+) : Sp(Expr) @ bounded_stack =
   let read = synthesized(lhs.node, span.lo, span.hi)
   synthesized(EBin(op, read, value), span.lo, span.hi)
 
@@ -1414,7 +1419,7 @@ fn lvalue_path(e : Expr) : Option(LPath) =
 -- Whether a flattened lvalue needs the path route: any field step does. A chain
 -- of index steps alone keeps the older assign forms, so programs written before
 -- the path route existed desugar exactly as they did.
-fn has_field_step(steps : List(PathStep)) : Bool =
+fn has_field_step(steps : List(PathStep)) : Bool @ {bounded_stack, noalloc} =
   match steps of
     [] => false
     step :: rest =>
@@ -1449,9 +1454,9 @@ fn state_lvalue(e : Expr) : Option(List(PathStep)) =
     _ => None
 
 -- The ambient-state operations a `get()`-rooted statement stands for.
-fn state_get() : String = "get"
+fn state_get() : String @ bounded_stack = "get"
 
-fn state_put() : String = "put"
+fn state_put() : String @ bounded_stack = "put"
 
 -- `x.a[i].b OP rhs` is the brace update it abbreviates, `x := { x | a[i].b OP
 -- rhs }`. The brace node is synthesized, which is what the formatter matches on
@@ -1462,7 +1467,7 @@ fn path_assign(
   steps : List(PathStep),
   op : PathOp,
   span : Span
-) : Sp(Expr) =
+) : Sp(Expr) @ bounded_stack =
   let update = synthesized(
       EPathUpdate(authored(EVar(root), span.lo, span.hi), [
           PathUpdate { path = steps, op = op },
@@ -2208,7 +2213,7 @@ fn build_try_stmt(
   scrutinee : Sp(Expr),
   rest : Sp(Expr),
   lo : Int
-) : Sp(Expr) =
+) : Sp(Expr) @ bounded_stack =
   let span = scrutinee.span
   let ok_value =
     match binder of
@@ -2265,7 +2270,7 @@ fn build_let_else_stmt(
   fallback : Sp(Expr),
   rest : Sp(Expr),
   lo : Int
-) : Sp(Expr) =
+) : Sp(Expr) @ bounded_stack =
   let wild = authored(PWild, fallback.span.lo, fallback.span.hi)
   let arms = [
       Arm { pat = pat, guard = None, body = rest },

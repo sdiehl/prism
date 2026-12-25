@@ -8,10 +8,10 @@ import Data.List (reverse, foldl)
 opaque type Deque(a) = DQ(Int, List(a), Int, List(a))
 
 -- | An empty queue.
-pub fn deque_empty() : Deque(a) = DQ(0, [], 0, [])
+pub fn deque_empty() : Deque(a) @ bounded_stack = DQ(0, [], 0, [])
 
 -- | Number of elements in constant time.
-pub fn deque_length(borrow q : Deque(a)) : Int =
+pub fn deque_length(borrow q : Deque(a)) : Int @ bounded_stack =
   match q of
     DQ(n, _, m, _) => n + m
 

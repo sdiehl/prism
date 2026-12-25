@@ -6,7 +6,7 @@ import Control.State (State, get, put, run_state)
 pub fn checkpoint() : s ! {State(s)} = get()
 
 -- | Restore a saved snapshot.
-pub fn rollback(saved : s) : Unit ! {State(s)} = put(saved)
+pub fn rollback(saved : s) : Unit @ bounded_stack ! {State(s)} = put(saved)
 
 -- | Commit only successful results. A nested handler isolates updates
 -- even when an abort escapes the speculative branch.

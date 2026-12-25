@@ -1,0 +1,48 @@
+-- | The first structural mismatch in left-to-right preorder.
+import Data.List (reverse)
+
+-- | Zero-based child indices and the nodes present at the first mismatch.
+pub type TreeChange(a) = TreeChange {
+  path: List(Int),
+  left: Option(a),
+  right: Option(a)
+} deriving (Eq, Show)
+
+type Frame(a) = Frame(List(Int), Int, List(a), List(a))
+
+fn compare_frames(kids, same, pending) =
+  match pending of
+    [] => None
+    Frame(_, _, [], []) :: tail => compare_frames(kids, same, tail)
+    Frame(path, i, xs, ys) :: tail =>
+      let here = Cons(i, path)
+      match (xs, ys) of
+        (x :: xx, y :: yy) =>
+          if same(x, y) then
+            let siblings = Frame(path, i + 1, xx, yy)
+            compare_frames(
+                kids,
+                same,
+                Cons(Frame(here, 0, kids(x), kids(y)), Cons(siblings, tail)),
+              )
+          else
+            Some(TreeChange { path = here, left = Some(x), right = Some(y) })
+        (x :: _, []) =>
+          Some(TreeChange { path = here, left = Some(x), right = None })
+        ([], y :: _) =>
+          Some(TreeChange { path = here, left = None, right = Some(y) })
+        _ => None
+
+-- | Compare node labels separately from children. The root path is empty.
+pub fn first_tree_diff(
+  kids : (a) -> List(a),
+  same : (a, a) -> Bool,
+  x : a,
+  y : a
+) : Option(TreeChange(a)) =
+  if same(x, y) then
+    match compare_frames(kids, same, [Frame([], 0, kids(x), kids(y))]) of
+      None => None
+      Some(d) => Some({ d | path = reverse(d.path) })
+  else
+    Some(TreeChange { path = [], left = Some(x), right = Some(y) })

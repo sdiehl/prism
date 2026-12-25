@@ -45,7 +45,7 @@ type Frame = Frame(Int, Mode, Doc)
 pub let unbounded_width : Int = 1000000000
 
 -- | A piece of text, measured in Unicode scalar values.
-pub fn ltext(s : String) : Doc = LText(s, str_len(s))
+pub fn ltext(s : String) : Doc @ bounded_stack = LText(s, str_len(s))
 
 -- | `parts` with `sep` between each neighbouring pair.
 pub fn punctuate(sep : Doc, parts : List(Doc)) : List(Doc) =
@@ -91,7 +91,7 @@ fn delimited(
 
 fn spaces(n : Int) : String = str_repeat(" ", n)
 
-fn at_least_zero(n : Int) : Int =
+fn at_least_zero(n : Int) : Int @ {bounded_stack, noalloc} =
   if n < 0 then
     0
   else

@@ -111,7 +111,11 @@ pub let bind_empty : BindEnv(a) = BindEnv { slots = Nil }
 -- ```output
 -- (Some(2), Some(1))
 -- ```
-pub fn bind_push(env : BindEnv(a), name : String, payload : a) : BindEnv(a) =
+pub fn bind_push(
+  env : BindEnv(a),
+  name : String,
+  payload : a
+) : BindEnv(a) @ bounded_stack =
   BindEnv { slots = Cons((name, payload), env.slots) }
 
 -- | Push several binders at once, leftmost outermost, the way a multi-parameter
@@ -123,7 +127,10 @@ pub fn bind_push(env : BindEnv(a), name : String, payload : a) : BindEnv(a) =
 -- ```output
 -- Some(x)
 -- ```
-pub fn bind_push_all(env : BindEnv(a), entries : List((String, a))) : BindEnv(a) =
+pub fn bind_push_all(
+  env : BindEnv(a),
+  entries : List((String, a))
+) : BindEnv(a) @ bounded_stack =
   match entries of
     [] => env
     e :: rest => bind_push_all(bind_push(env, fst(e), snd(e)), rest)
@@ -262,7 +269,7 @@ pub type Nameless
 -- ```output
 -- 3:add
 -- ```
-pub fn bind_token(s : String) : String =
+pub fn bind_token(s : String) : String @ bounded_stack =
   concat(show_int(byte_len(s)), concat(":", s))
 
 -- | The character closing every run of digits a rendering writes.

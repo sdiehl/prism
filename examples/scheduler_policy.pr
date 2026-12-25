@@ -19,7 +19,7 @@
 --   lifo: 1
 --   lifo sum 3
 
-import Concurrent (..)
+import Concurrent (Async, yield, scope, run_async, run_lifo)
 
 effect Trace
   note(Int) : Unit

@@ -1,0 +1,1 @@
+["prism-regression-1","run","stdout Proc.Exited(0) / Proc.Exited(0)","type Boxed = Boxed { values: Array(Int) }\nfn next() : Int ! {IO} =\n  println(\"next\")\n  0\nfn main() : Unit ! {Fail, IO} =\n  var a : Boxed := Boxed { values = array_of_list([10, 20]) }\n  (a.values)[next()] += 3"]

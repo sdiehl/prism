@@ -1,0 +1,73 @@
+import Test.Bench (
+  Timing, Shift, Steady, Faster, Slower, bench, paired, timing, shift,
+  show_nanos, report, timing_json
+)
+import Concurrent (Clock, run_clock, sleep)
+import Json (encode)
+import Test (expect_equal)
+
+let quick : Int = 100
+
+let slow : Int = 150
+
+let rounds : Int = 4
+
+-- Rounds with one stray slow run: the median and the spread ignore it, the
+-- range keeps it.
+fn noisy() : Option(Timing) =
+  Some(Timing { rounds = 5, least = 10, median = 30, spread = 10, most = 900 })
+
+fn timed() : (Option(Timing), (List(Int), List(Int))) ! {Clock} =
+  (
+      bench(rounds, \() -> sleep(quick)),
+      paired(rounds, \() -> sleep(quick), \() -> sleep(slow)),
+    )
+
+fn steady() : Option(Timing) =
+  Some(
+      Timing {
+        rounds = rounds,
+        least = quick,
+        median = quick,
+        spread = 0,
+        most = quick
+      },
+    )
+
+fn shifts(base : Timing, fresh : Timing, near : Timing) : List(Shift) =
+  [
+      shift(5, base, fresh),
+      shift(5, fresh, base),
+      shift(5, base, near),
+      shift(60, base, fresh),
+    ]
+
+fn main() =
+  expect_equal(noisy(), timing([40, 10, 30, 20, 900]))
+  expect_equal(None, timing([]))
+  expect_equal(
+      (steady(), ([quick, quick, quick, quick], [slow, slow, slow, slow])),
+      run_clock(timed),
+    )
+  match ((timing([100, 102, 98]), timing([150, 149, 153]), timing([103, 97, 101]))) of
+    (Some(base), Some(fresh), Some(near)) =>
+      expect_equal(
+          [Slower(50), Faster(33), Steady, Steady],
+          shifts(base, fresh, near),
+        )
+      expect_equal(
+          "lower: 150 ns +/- 1 ns (149 ns to 153 ns, 3 rounds)",
+          report("lower", fresh),
+        )
+      expect_equal(
+          r"""{"least":149,"median":150,"most":153,"rounds":3,"spread":1}""",
+          encode(timing_json(fresh)),
+        )
+    _ => expect_equal(true, false)
+  expect_equal(["850 ns", "12.5 us", "3.4 ms", "2.0 s"], map(show_nanos, [
+      850,
+      12500,
+      3400000,
+      2050000000,
+    ]))
+  print(true)

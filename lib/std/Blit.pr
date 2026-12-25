@@ -44,7 +44,7 @@ fn blit_string(
   len : Int,
   dst : String,
   dst_off : Int
-) : String =
+) : String @ bounded_stack =
   concat(
       substring(dst, 0, dst_off),
       concat(
@@ -70,7 +70,7 @@ fn blit_array_go(
   dst : Array(a),
   dst_off : Int,
   i : Int
-) : Array(a) =
+) : Array(a) @ bounded_stack =
   if i >= len then
     dst
   else

@@ -41,7 +41,8 @@ pub use prism_lineage::verify;
 
 #[cfg(feature = "native")]
 pub use build::{
-    read_lineage, sidecar_of, sidecar_path_for, write_sidecar, BuildLineage, BuildLineageInput,
+    discover_sidecar, has_sidecar_extension, read_lineage, sidecar_of, sidecar_path_for,
+    write_sidecar, BuildLineage, BuildLineageInput,
 };
 #[cfg(feature = "native")]
 pub use cert::{check_cert, mint_lineage_cert, mint_replay_cert};

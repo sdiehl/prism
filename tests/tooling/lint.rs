@@ -14,6 +14,8 @@ use indoc::indoc;
 use crate::support::prism;
 
 const FIXTURE: &str = "tests/fixtures/lint/codepoint_scan.pr";
+const FIXTURE_DIR: &str = "tests/fixtures/lint";
+const SCAN_CODE: &str = "L0109";
 const CODE_KEY: &str = "code";
 const MESSAGE_KEY: &str = "message";
 const FINDINGS_KEY: &str = "findings";
@@ -120,6 +122,45 @@ fn lint_findings_are_fmt_invariant() {
         "reformatting must not change which rules fire or what they report"
     );
 
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// The compiled rule package is an accelerator: over the same targets it must
+/// print the report the reference interpreter prints, byte for byte.
+#[test]
+fn native_rules_agree_with_the_interpreter() {
+    let dir = temp_dir("executors");
+    for (name, src) in CORPUS {
+        fs::write(dir.join(name), src).unwrap();
+    }
+    for fixture in fs::read_dir(FIXTURE_DIR).unwrap() {
+        let fixture = fixture.unwrap().path();
+        fs::copy(&fixture, dir.join(fixture.file_name().unwrap())).unwrap();
+    }
+    let run = |executor: &str, format: &[&str]| {
+        let out = prism()
+            .arg("lint")
+            .arg(executor)
+            .args(format)
+            .arg(&dir)
+            .output()
+            .unwrap();
+        (
+            out.status.code(),
+            String::from_utf8(out.stdout).expect("lint stdout is utf-8"),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+        )
+    };
+    for format in [&[][..], &["--json"][..]] {
+        let (status, interpreted, _) = run("--interpret", format);
+        let (native_status, native, stderr) = run("--native", format);
+        assert!(
+            interpreted.contains(SCAN_CODE),
+            "the corpus must produce findings to compare:\n{interpreted}"
+        );
+        assert_eq!(native, interpreted, "{stderr}");
+        assert_eq!(native_status, status, "{stderr}");
+    }
     let _ = fs::remove_dir_all(&dir);
 }
 

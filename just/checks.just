@@ -114,7 +114,7 @@ fmt-examples: build-release
 # Strictly validate the package world.
 [group('quality')]
 package-world: build-release
-    ./target/release/prism pkg check-world packages --strict
+    ./target/release/prism pkg check-world packages --strict --strict-usage
 
 # Judge the stdlib and packages against the house style rules, then report the
 # examples advisory-only (their count, never a failure).

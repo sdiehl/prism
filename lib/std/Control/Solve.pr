@@ -131,7 +131,7 @@ pub fn eval_solve(combine : (d, d) -> d, action : () -> a ! {Solve(d) | _}) : a 
 
 -- | The canonical root of `x`'s class; a key that was never minted is its
 -- own root.
-pub fn sv_root(x : Int) : Int ! {Solve(d)} =
+pub fn sv_root(x : Int) : Int @ bounded_stack ! {Solve(d)} =
   match sv_find(x) of
     None => x
     Some((r, _d)) => r
@@ -144,10 +144,11 @@ pub fn sv_root(x : Int) : Int ! {Solve(d)} =
 -- ```output
 -- Some(solved)
 -- ```
-pub fn sv_solution(x : Int) : Option(d) ! {Solve(d)} =
+pub fn sv_solution(x : Int) : Option(d) @ bounded_stack ! {Solve(d)} =
   match sv_find(x) of
     None => None
     Some((_r, d)) => Some(d)
 
 -- | True when `x` and `y` belong to the same class.
-pub fn sv_equiv(x : Int, y : Int) : Bool ! {Solve(d)} = sv_root(x) == sv_root(y)
+pub fn sv_equiv(x : Int, y : Int) : Bool @ bounded_stack ! {Solve(d)} =
+  sv_root(x) == sv_root(y)

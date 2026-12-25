@@ -80,7 +80,7 @@ pub fn glob(source : String) : Result(Glob, GlobError) =
 fn glob_rooted(
   rooted : Bool,
   segments : Result(List(Segment), GlobError)
-) : Result(Glob, GlobError) =
+) : Result(Glob, GlobError) @ bounded_stack =
   match segments of
     Ok(ss) => Ok(Glob(rooted, ss))
     Err(e) => Err(e)
@@ -143,7 +143,7 @@ fn glob_segments(pieces : List(List(Char))) : Result(List(Segment), GlobError) =
 fn glob_before(
   x : a,
   rest : Result(List(a), GlobError)
-) : Result(List(a), GlobError) =
+) : Result(List(a), GlobError) @ bounded_stack =
   match rest of
     Ok(xs) => Ok(Cons(x, xs))
     Err(e) => Err(e)

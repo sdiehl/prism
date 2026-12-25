@@ -229,6 +229,22 @@ pub fn build_on_report(
     build_on_report_transactional(src, roots, out, &cfg)
 }
 
+/// Materialize a cached native build of these inputs without compiling.
+///
+/// Returns `false` when the artifact cache is off or holds no build an earlier
+/// [`build_on`] left for them, so a caller can decide whether compiling is worth
+/// its cost.
+///
+/// # Errors
+/// Fails when the store cannot be opened or the cached artifact is corrupt.
+#[cfg(feature = "native")]
+pub fn build_cached(src: &str, roots: &[Root], out: &Path, cfg: &Config) -> Result<bool, Error> {
+    let Some(cache) = NativeArtifactCache::for_build(src, roots, cfg)? else {
+        return Ok(false);
+    };
+    Ok(cache.materialize(out)?.is_some())
+}
+
 #[cfg(feature = "native")]
 fn build_on_report_transactional(
     src: &str,

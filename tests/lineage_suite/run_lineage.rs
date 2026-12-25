@@ -22,7 +22,7 @@ const PROGRAM: &str = include_str!("../fixtures/programs/run_lineage/program.pr"
 const ENV_VAR: &str = "PRISM_RUN_USER";
 
 // Record a run of PROGRAM in `dir` with the given file contents, env value, and
-// program arguments, returning the parsed `.plineage` sidecar.
+// program arguments, returning the parsed `.prl` sidecar.
 fn record(dir: &Path, contents: &str, user: &str, args: &[&str]) -> Value {
     fs::write(dir.join("pipe.pr"), PROGRAM).unwrap();
     fs::write(dir.join("input.json"), contents).unwrap();
@@ -34,14 +34,14 @@ fn record(dir: &Path, contents: &str, user: &str, args: &[&str]) -> Value {
         .arg("--record")
         .arg("run.replay")
         .arg("--lineage")
-        .arg("run.plineage")
+        .arg("run.prl")
         .arg("--");
     for arg in args {
         cmd.arg(arg);
     }
     let output = cmd.output().expect("runs prism run --record --lineage");
     assert_success(&output);
-    let text = fs::read_to_string(dir.join("run.plineage")).unwrap();
+    let text = fs::read_to_string(dir.join("run.prl")).unwrap();
     serde_json::from_str(&text).unwrap()
 }
 
@@ -69,7 +69,7 @@ fn recorded_run_writes_replay_and_lineage_with_all_observation_nodes() {
     let graph = record(tmp.path(), "{\"t\": 5}", "alice", &["a", "b"]);
 
     assert!(tmp.join("run.replay").exists(), "wrote the replay trace");
-    assert!(tmp.join("run.plineage").exists(), "wrote the sidecar");
+    assert!(tmp.join("run.prl").exists(), "wrote the sidecar");
     assert_eq!(graph["format"].as_str(), Some("prism-lineage-graph-v1"));
     assert_eq!(graph["variant"].as_str(), Some("run"));
 
@@ -101,8 +101,8 @@ fn record_and_lineage_are_byte_identical_for_identical_runs() {
     // The sidecar names files by path, so identical relative runs match byte for
     // byte across two directories.
     assert_eq!(
-        fs::read_to_string(a.join("run.plineage")).unwrap(),
-        fs::read_to_string(b.join("run.plineage")).unwrap(),
+        fs::read_to_string(a.join("run.prl")).unwrap(),
+        fs::read_to_string(b.join("run.prl")).unwrap(),
         "identical runs must produce byte-identical sidecars"
     );
 }
@@ -172,7 +172,7 @@ fn verify_accepts_a_fresh_run_and_names_a_tampered_input() {
         .current_dir(tmp.path())
         .arg("lineage")
         .arg("verify")
-        .arg("run.plineage")
+        .arg("run.prl")
         .output()
         .expect("runs prism lineage verify");
     assert!(
@@ -186,7 +186,7 @@ fn verify_accepts_a_fresh_run_and_names_a_tampered_input() {
         .current_dir(tmp.path())
         .arg("lineage")
         .arg("verify")
-        .arg("run.plineage")
+        .arg("run.prl")
         .output()
         .unwrap();
     assert!(!tampered.status.success(), "a tampered input must fail");
@@ -199,7 +199,7 @@ fn verify_accepts_a_fresh_run_and_names_a_tampered_input() {
         .current_dir(tmp.path())
         .arg("lineage")
         .arg("show")
-        .arg("run.plineage")
+        .arg("run.prl")
         .output()
         .unwrap();
     assert!(render.status.success(), "render must still succeed");
@@ -215,7 +215,7 @@ fn a_missing_input_is_a_distinct_verification_error_but_render_still_works() {
         .current_dir(tmp.path())
         .arg("lineage")
         .arg("verify")
-        .arg("run.plineage")
+        .arg("run.prl")
         .output()
         .unwrap();
     assert!(!verify.status.success(), "a missing input must fail verify");
@@ -226,7 +226,7 @@ fn a_missing_input_is_a_distinct_verification_error_but_render_still_works() {
         .current_dir(tmp.path())
         .arg("lineage")
         .arg("show")
-        .arg("run.plineage")
+        .arg("run.prl")
         .output()
         .unwrap();
     assert!(
@@ -246,7 +246,7 @@ fn why_output_explains_stdout_from_the_sidecar() {
         .current_dir(tmp.path())
         .arg("lineage")
         .arg("why")
-        .arg("run.plineage")
+        .arg("run.prl")
         .arg("stdout")
         .output()
         .expect("runs prism lineage why");
@@ -278,7 +278,7 @@ fn why_output_works_after_source_files_move() {
         .current_dir(tmp.path())
         .arg("lineage")
         .arg("why")
-        .arg("run.plineage")
+        .arg("run.prl")
         .arg("input.json")
         .output()
         .expect("runs prism lineage why");
@@ -299,7 +299,7 @@ fn why_output_unknown_selector_lists_the_available_outputs() {
         .current_dir(tmp.path())
         .arg("lineage")
         .arg("why")
-        .arg("run.plineage")
+        .arg("run.prl")
         .arg("no-such-output")
         .output()
         .expect("runs prism lineage why");
@@ -321,7 +321,7 @@ fn why_output_top_level_defaults_to_the_primary_output() {
     let default = prism()
         .current_dir(tmp.path())
         .arg("why-output")
-        .arg("run.plineage")
+        .arg("run.prl")
         .output()
         .expect("runs prism why-output");
     assert!(
@@ -347,7 +347,7 @@ fn why_output_top_level_defaults_to_the_primary_output() {
     let explicit = prism()
         .current_dir(tmp.path())
         .arg("why-output")
-        .arg("run.plineage")
+        .arg("run.prl")
         .arg("stdout")
         .output()
         .expect("runs prism why-output stdout");
@@ -358,7 +358,7 @@ fn why_output_top_level_defaults_to_the_primary_output() {
     );
 }
 
-// The `.plineage` arm of `prism diff` acceptance: changing one input file names
+// The `.prl` arm of `prism diff` acceptance: changing one input file names
 // exactly that input as
 // moved along with every downstream digest (trace, stdout), everything else
 // preserved, and it exits nonzero so it can gate CI.
@@ -371,8 +371,8 @@ fn diff_names_the_changed_input_and_downstream_outputs() {
 
     let out = prism()
         .arg("diff")
-        .arg(a.join("run.plineage"))
-        .arg(b.join("run.plineage"))
+        .arg(a.join("run.prl"))
+        .arg(b.join("run.prl"))
         .output()
         .expect("runs prism diff");
     assert!(
@@ -405,8 +405,8 @@ fn diff_of_identical_runs_is_clean_and_exits_zero() {
 
     let out = prism()
         .arg("diff")
-        .arg(a.join("run.plineage"))
-        .arg(b.join("run.plineage"))
+        .arg(a.join("run.prl"))
+        .arg(b.join("run.prl"))
         .output()
         .expect("runs prism diff");
     assert!(out.status.success(), "identical runs diff clean, exit zero");
@@ -424,7 +424,7 @@ fn verify_lineage_replays_and_rehashes_then_names_a_tampered_input() {
         .current_dir(tmp.path())
         .arg("lineage")
         .arg("verify")
-        .arg("run.plineage")
+        .arg("run.prl")
         .arg("--replay")
         .output()
         .expect("runs prism lineage verify --replay");
@@ -443,7 +443,7 @@ fn verify_lineage_replays_and_rehashes_then_names_a_tampered_input() {
         .current_dir(tmp.path())
         .arg("lineage")
         .arg("verify")
-        .arg("run.plineage")
+        .arg("run.prl")
         .arg("--replay")
         .output()
         .unwrap();
@@ -461,7 +461,7 @@ fn verify_lineage_replays_and_rehashes_then_names_a_tampered_input() {
 const WRITE_PROGRAM: &str = include_str!("../fixtures/programs/run_lineage/write_program.pr");
 
 // Record a run of an arbitrary program in `dir`, writing the named input files
-// first, and return the parsed `.plineage` sidecar.
+// first, and return the parsed `.prl` sidecar.
 fn record_program(dir: &Path, program: &str, inputs: &[(&str, &str)], args: &[&str]) -> Value {
     fs::write(dir.join("prog.pr"), program).unwrap();
     for (name, contents) in inputs {
@@ -474,14 +474,14 @@ fn record_program(dir: &Path, program: &str, inputs: &[(&str, &str)], args: &[&s
         .arg("--record")
         .arg("run.replay")
         .arg("--lineage")
-        .arg("run.plineage")
+        .arg("run.prl")
         .arg("--");
     for arg in args {
         cmd.arg(arg);
     }
     let output = cmd.output().expect("runs prism run --record --lineage");
     assert_success(&output);
-    serde_json::from_str(&fs::read_to_string(dir.join("run.plineage")).unwrap()).unwrap()
+    serde_json::from_str(&fs::read_to_string(dir.join("run.prl")).unwrap()).unwrap()
 }
 
 // The graph explains a file the run wrote: it gains a file-write node, `lineage why`
@@ -502,7 +502,7 @@ fn graph_explains_a_written_file_and_diff_moves_it() {
         .current_dir(a.path())
         .arg("lineage")
         .arg("why")
-        .arg("run.plineage")
+        .arg("run.prl")
         .arg("out.txt")
         .output()
         .expect("runs prism lineage why");
@@ -523,8 +523,8 @@ fn graph_explains_a_written_file_and_diff_moves_it() {
 
     let diff = prism()
         .arg("diff")
-        .arg(a.join("run.plineage"))
-        .arg(b.join("run.plineage"))
+        .arg(a.join("run.prl"))
+        .arg(b.join("run.prl"))
         .output()
         .expect("runs prism diff");
     assert!(
@@ -552,7 +552,7 @@ fn why_output_and_diff_json_are_deterministic() {
             .current_dir(dir)
             .arg("lineage")
             .arg("why")
-            .arg("run.plineage")
+            .arg("run.prl")
             .arg("stdout")
             .arg("--json")
             .output()
@@ -568,8 +568,8 @@ fn why_output_and_diff_json_are_deterministic() {
     // `diff` takes its two positional sidecars first; `--json` follows.
     let diff = prism()
         .arg("diff")
-        .arg(a.join("run.plineage"))
-        .arg(b.join("run.plineage"))
+        .arg(a.join("run.prl"))
+        .arg(b.join("run.prl"))
         .arg("--json")
         .output()
         .expect("runs prism diff --json");
@@ -588,7 +588,7 @@ fn verify_lineage_checks_the_replay_digest_from_the_graph() {
             .current_dir(dir)
             .arg("lineage")
             .arg("verify")
-            .arg("run.plineage")
+            .arg("run.prl")
             .arg("--replay")
             .output()
             .expect("runs prism lineage verify --replay")
@@ -855,4 +855,34 @@ fn replay_serves_store_reads_without_repeating_puts() {
         bridge::get(&root, "slot").unwrap().as_deref(),
         Some("changed")
     );
+}
+
+#[test]
+fn legacy_sidecars_verify_and_diff_but_discovery_prefers_current() {
+    let tmp = TempDir::new("run-lineage", "extensions");
+    record(tmp.path(), "{}", "alice", &[]);
+    let current = tmp.join("run.prl");
+    let legacy = tmp.join("run.plineage");
+    let artifact = tmp.join("run");
+    fs::rename(&current, &legacy).unwrap();
+    assert_eq!(prism::lineage::sidecar_of(&artifact), legacy);
+    assert_success(
+        &prism()
+            .current_dir(tmp.path())
+            .args(["lineage", "verify", "run.plineage"])
+            .output()
+            .unwrap(),
+    );
+    fs::copy(&legacy, &current).unwrap();
+    assert_success(
+        &prism()
+            .current_dir(tmp.path())
+            .args(["diff", "run.plineage", "run.prl"])
+            .output()
+            .unwrap(),
+    );
+    fs::write(&current, "invalid").unwrap();
+    assert_eq!(prism::lineage::sidecar_of(&artifact), current);
+    assert!(prism::lineage::read_lineage(&artifact).is_err());
+    assert!(prism::lineage::read_lineage(&legacy).is_ok());
 }

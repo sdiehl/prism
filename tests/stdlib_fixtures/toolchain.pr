@@ -1,0 +1,133 @@
+import Toolchain (
+  Tool, Unresolved, Missing, BadSetting, locate, resolve, locate_root, describe,
+  tools_json, version_of
+)
+import Proc (Proc, Command, Outcome, Exited, with_fake_proc)
+import Shell (search_path)
+import Path (Path, path, path_str)
+import Json (encode)
+import Test (expect_equal)
+
+let failed : Int = 1
+
+let dirs : List(Path) =
+  search_path("/usr/local/bin::relative:/usr/bin:/opt/llvm/bin")
+
+let present : List(String) =
+  [
+      "/usr/bin/clang",
+      "/opt/llvm/bin/clang",
+      "/opt/llvm/bin/clang-22",
+      "/usr/bin/mute",
+      "/home/prism/runtime/prism_rt.h",
+    ]
+
+-- A host holding exactly the files in `present`.
+fn with_files(action) =
+  handle action() with
+    fs_file_exists(p) resume k => k(any(\(f) -> f == p, present))
+    fs_read_file(_) resume k => k("")
+    fs_read_bytes(_) resume k => k(buf_empty())
+    return r => r
+
+-- Every compiler answers with its own path; `mute` fails without a word.
+fn host(c : Command) : Outcome =
+  if c.program == "/usr/bin/mute" then
+    Outcome {
+      status = Exited(failed),
+      out = buf_empty(),
+      err = buf_of_string("no")
+    }
+  else
+    Outcome {
+      status = Exited(0),
+      out = buf_of_string("{c.program} version 22.1.0\nTarget: arm64\n"),
+      err = buf_empty()
+    }
+
+fn at(r : Result(Path, Unresolved)) : String =
+  match r of
+    Ok(p) => path_str(p)
+    Err(e) => describe(e)
+
+fn named(r : Result(Tool, Unresolved)) : String =
+  match r of
+    Ok(t) => "{t.name} {path_str(t.location)} [{t.version}]"
+    Err(e) => describe(e)
+
+fn settled() : List(String) ! {FileSystem} =
+  [
+      at(locate("compiler", "", ["clang-22", "clang"], dirs)),
+      at(locate("compiler", "", ["clang"], dirs)),
+      at(locate("compiler", "clang-22", ["clang"], dirs)),
+      at(locate("compiler", "/opt/llvm/bin/clang", ["clang-22"], dirs)),
+      at(locate("compiler", "/opt/gone/clang", ["clang"], dirs)),
+      at(locate("compiler", "gcc", ["clang"], dirs)),
+      at(locate("linker", "", ["mold", "lld"], dirs)),
+    ]
+
+fn roots() : List(String) ! {FileSystem} =
+  let unwrap = \(s) -> match path(s) of { Ok(p) => [p], Err(_) => [] }
+  let tried =
+    append(unwrap("/home/other/runtime"), unwrap("/home/prism/runtime"))
+  [
+      named(locate_root("runtime", "", "prism_rt.h", tried)),
+      named(locate_root("runtime", "/home/prism/runtime", "prism_rt.h", [])),
+      named(locate_root("runtime", "/home/other/runtime", "prism_rt.h", tried)),
+      named(
+          locate_root(
+              "runtime",
+              "",
+              "prism_rt.h",
+              unwrap("/home/other/runtime"),
+            ),
+        ),
+    ]
+
+fn chosen() : List(String) ! {FileSystem, Proc} =
+  [
+      named(resolve("compiler", "", ["clang-22", "clang"], dirs)),
+      named(resolve("probe", "mute", [], dirs)),
+      named(resolve("linker", "", ["lld"], dirs)),
+    ]
+
+fn recorded() : String ! {FileSystem, Proc} =
+  match resolve("compiler", "", ["clang"], dirs) of
+    Ok(t) => encode(tools_json([t]))
+    Err(e) => describe(e)
+
+fn main() =
+  expect_equal(
+      [
+          "/opt/llvm/bin/clang-22",
+          "/usr/bin/clang",
+          "/opt/llvm/bin/clang-22",
+          "/opt/llvm/bin/clang",
+          "the compiler setting names nothing usable: /opt/gone/clang",
+          "the compiler setting names nothing usable: gcc",
+          "no linker found: tried mold, lld",
+        ],
+      with_files(settled),
+    )
+  expect_equal(
+      [
+          "runtime /home/prism/runtime []",
+          "runtime /home/prism/runtime []",
+          "the runtime setting names nothing usable: /home/other/runtime",
+          "no runtime found: tried /home/other/runtime",
+        ],
+      with_files(roots),
+    )
+  expect_equal(
+      [
+          "compiler /opt/llvm/bin/clang-22 [/opt/llvm/bin/clang-22 version 22.1.0]",
+          "probe /usr/bin/mute []",
+          "no linker found: tried lld",
+        ],
+      with_fake_proc(host, \() -> with_files(chosen)),
+    )
+  expect_equal(
+      "\{\"schema_version\":1,\"tools\":[\{\"location\":\"/usr/bin/clang\",\"name\":\"compiler\",\"version\":\"/usr/bin/clang version 22.1.0\"\}]\}",
+      with_fake_proc(host, \() -> with_files(recorded)),
+    )
+  print(true)

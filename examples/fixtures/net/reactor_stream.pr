@@ -1,9 +1,8 @@
 -- Both readers park on index zero. The first consumes one byte and the
 -- second must get a fresh observation before reading the end of stream.
 import Net (
-  Chunk, Connect, End, Listener, Net, Sources, listener_address, receive_at,
-  run_net, run_reactor, send_all, with_sources, with_tcp_accept,
-  with_tcp_listener
+  Chunk, Connect, End, Listener, Sources, listener_address, receive_at, run_net,
+  run_reactor, send_all, with_sources, with_tcp_accept, with_tcp_listener
 )
 import Concurrent (await, await_ready, fork)
 import Data.Bytes (string_to_bytes)

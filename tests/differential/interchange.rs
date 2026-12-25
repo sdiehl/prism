@@ -4,7 +4,7 @@ use std::path::Path;
 
 use prism::core::typed::VerifyEnv;
 use prism::core::{
-    elaborate_typed, fbip::borrow_sigs, fip_annots, hash_program, typed::interchange,
+    elaborate_typed, fbip::borrow_sigs, fip_keywords, hash_program, typed::interchange,
 };
 use prism::driver::{frontend, hash_meta};
 use prism::syntax::desugar::desugar;
@@ -23,7 +23,7 @@ fn typed_interchange_parity_corpus() {
         let context = |error: &str| format!("{}: {error}", path.display());
         let (program, checked, _) =
             frontend(&src, &roots, &Config::default()).map_err(|e| context(&e.to_string()))?;
-        let meta = hash_meta(&checked, &borrow_sigs(&program), &fip_annots(&program));
+        let meta = hash_meta(&checked, &borrow_sigs(&program), &fip_keywords(&program));
         // Compare the compatibility tree from the same pre-optimization boundary.
         let (original, typed, env) = elaborate_typed(&program, &checked).unwrap().into_parts();
         let bytes = interchange::encode(&typed, &program).map_err(context)?;

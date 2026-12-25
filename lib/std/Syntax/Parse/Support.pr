@@ -24,7 +24,7 @@ import Data.String (contains, index_of, starts_with)
 pub type Parsed(a) = PTook(a, Cursor) | PStuck(Cursor) | PFault(Diagnostic)
 
 -- | Lift a cursor reply into a parse outcome.
-pub fn from_reply(r : Reply(a)) : Parsed(a) =
+pub fn from_reply(r : Reply(a)) : Parsed(a) @ bounded_stack =
   match r of
     Took(x, c) => PTook(x, c)
     Stuck(c) => PStuck(c)
@@ -44,7 +44,7 @@ pub fn parsed_fault(p : Parsed(a)) : Option(Diagnostic) =
 -- without inspecting it. Applied to a success it stops at the cursor reached,
 -- which is what a caller that has already bound the value never asks for; it
 -- is the `else` half of a pattern binding whose `PTook` half took the value.
-pub fn parsed_refused(p : Parsed(a)) : Parsed(b) =
+pub fn parsed_refused(p : Parsed(a)) : Parsed(b) @ bounded_stack =
   match p of
     PTook(_, c) => PStuck(c)
     PStuck(c) => PStuck(c)
@@ -66,7 +66,7 @@ pub fn parsed_refused(p : Parsed(a)) : Parsed(b) =
 -- ```output
 -- E7100
 -- ```
-pub fn refuse(s : Span, msg : String) : Diagnostic =
+pub fn refuse(s : Span, msg : String) : Diagnostic @ bounded_stack =
   Diagnostic {
     code = parse_syntax_code(),
     phase = DPParse,
@@ -80,7 +80,7 @@ pub fn refuse(s : Span, msg : String) : Diagnostic =
 -- authored program meets it, small enough that a generated hostile input is
 -- refused with a diagnostic instead of exhausting the stack; the supported
 -- bound is pinned by test, one point below and one beyond.
-pub fn depth_budget() : Int = 2048
+pub fn depth_budget() : Int @ {bounded_stack, noalloc} = 2048
 
 -- | Spend one level of the budget, or refuse structurally: a nesting depth
 -- past the budget is a diagnostic at the current token, never an abort.
@@ -114,7 +114,7 @@ pub fn descend(depth : Int, c : Cursor) : Parsed(Int) =
 -- -------------------------------------------------------------------------
 
 -- | The decoded text a token carries, empty for a fixed token.
-pub fn token_text(t : Token) : String =
+pub fn token_text(t : Token) : String @ bounded_stack =
   match t.value of
     None => ""
     Some(v) => v
@@ -168,7 +168,7 @@ fn trim_exp_zeros(s : String) : String =
     s
 
 -- | Canonical decimal spelling of an already-validated integer token.
-pub fn surface_int(s : String) : String =
+pub fn surface_int(s : String) : String @ bounded_stack =
   match parse_int(s) of
     Some(n) => show_int(n)
     None => s

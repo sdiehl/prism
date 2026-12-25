@@ -14,11 +14,11 @@ pub fn bitset_empty(limit : Int) : BitSet =
   Bits(n, array_new((n + width - 1) / width, 0u64))
 
 -- | Exclusive upper bound.
-pub fn bitset_limit(borrow bits : BitSet) : Int =
+pub fn bitset_limit(borrow bits : BitSet) : Int @ {bounded_stack, noalloc} =
   match bits of
     Bits(n, _) => n
 
-fn bit_mask(i : Int) : U64 = u64_shl(1u64, to_u64(i % width))
+fn bit_mask(i : Int) : U64 @ bounded_stack = u64_shl(1u64, to_u64(i % width))
 
 -- | Out-of-range IDs are absent.
 --

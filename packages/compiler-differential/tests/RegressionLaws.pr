@@ -1,0 +1,83 @@
+import Test (fail_with)
+import Test.Mutation (mutate)
+import Test.Differential (Agree, Different, Inconclusive)
+import Test.Metamorphic (check_law)
+import Test.Corpus (insert_case, load_cases)
+import Test.Regression (
+  Fixture, pack_case, unpack_case, regression, Fixed, Reproduced, Changed,
+  Blocked
+)
+import Path (relative)
+import Filesystem (with_fake_fs)
+import Data.List (nth)
+
+let mutation_budget = 5
+
+let first_difference = 3
+
+let changed_value = 2
+
+let skipped_count = 2
+
+let proposals = [0, 1, 1, changed_value, first_difference]
+
+fn expect_true(b, s) =
+  if b then
+    ()
+  else
+    fail_with(s)
+
+fn disk_laws(text) =
+  let dir = relative(["cases"])
+  let id = blake3(text)
+  expect_true(insert_case(dir, text) == Ok((id, true)), "insert")
+  expect_true(insert_case(dir, text) == Ok((id, false)), "duplicate")
+  expect_true(load_cases(dir) == Ok([(id, text)]), "roundtrip")
+
+fn proposal(_, i) = nth(i, proposals)
+
+-- | Check corpus integrity, mutation accounting and metamorphic verdicts.
+test fn regression_laws() =
+  let f =
+    Fixture { relation = "check", reason = "fault", source = "héllo\n\"ok\"" }
+  let text = pack_case(f)
+  expect_true(unpack_case(text) == Ok(f), "wire")
+  expect_true(unpack_case("[]") /= Ok(f), "invalid wire")
+  expect_true(regression(f, \(_, _) -> Agree) == Fixed, "fixed")
+  expect_true(
+      regression(f, \(_, _) -> Different("fault")) == Reproduced,
+      "same",
+    )
+  expect_true(
+      regression(f, \(_, _) -> Different("other")) == Changed("other"),
+      "changed",
+    )
+  expect_true(
+      regression(f, \(_, _) -> Inconclusive("timeout")) == Blocked("timeout"),
+      "timeout",
+    )
+  with_fake_fs([], \() -> disk_laws(text))
+  let result = mutate(
+      0,
+      mutation_budget,
+      \(x) -> show(x),
+      proposal,
+      \(x) -> if x == 1 then Inconclusive("invalid") else Different("fault"),
+    )
+  expect_true(
+      result.witness == Some((first_difference, changed_value, "fault"))
+        && result.skipped == skipped_count
+        && result.blocked == 1,
+      "mutation",
+    )
+  let same = \(a, b) -> if a == b then Agree else Different("value")
+  expect_true(
+      check_law("square", changed_value, \(x) -> Some(-x), \(x) -> x * x, same)
+        == Agree,
+      "law",
+    )
+  expect_true(
+      check_law("bad", changed_value, \(x) -> Some(-x), \(x) -> x, same)
+        == Different("bad value"),
+      "counterexample",
+    )

@@ -15,6 +15,7 @@ pub effect Build
   fresh_id() : Int
   start_block(String) : Unit
   append_inst(Instruction) : Unit
+  assign_value(Expr, Ty) : Value
   finish(Terminator) : Unit
   never invalid_ir(String) : a
 
@@ -68,6 +69,20 @@ fn complete(s : FunctionState, name, link, sig : Signature, attrs) =
   else
     failed("undefined branch destination in {name}")
 
+-- Reserve an SSA name and append its definition in a single resumption.
+-- Both instruction forms pass through the same block and phi checks.
+fn record(s : FunctionState, inst, next, value, resume_step) =
+  let phi = is_phi(inst)
+  if s.closed then
+    (s, failed("instruction after terminator in {s.label}"))
+  elif s.ordinary && phi then
+    (s, failed("late phi in {s.label}"))
+  else
+    (
+        { s | next = next, ordinary = not(phi), insts = inst :: s.insts },
+        resume_step(value),
+      )
+
 -- | Build a definition with explicit linkage, convention and attributes.
 pub fn define_with(
   name : String,
@@ -105,14 +120,11 @@ pub fn define_with(
             let next = { s | labels = set_insert(dest, s.labels), label = dest, closed = false, ordinary = false }
             (next, k(()))
       append_inst(inst) resume k =>
+        More(\(s : FunctionState) -> record(s, inst, s.next, (), k))
+      assign_value(e, t) resume k =>
         More() fn(s : FunctionState)
-          let phi = is_phi(inst)
-          if s.closed then
-            (s, failed("instruction after terminator in {s.label}"))
-          elif s.ordinary && phi then
-            (s, failed("late phi in {s.label}"))
-          else
-            ({ s | ordinary = not(phi), insts = inst :: s.insts }, k(()))
+          let id = "v{s.next}"
+          record(s, Assign(id, e), s.next + 1, Local(t, id), k)
       finish(term) resume k =>
         More() fn(s : FunctionState)
           if s.closed then
@@ -293,9 +305,7 @@ pub fn build(e : Expr) : Value ! {Build} =
   let t = result_type(e)
   if t == Void then
     invalid_ir("void instruction cannot produce a value")
-  let name = "v{fresh_id()}"
-  append_inst(Assign(name, e))
-  Local(t, name)
+  assign_value(e, t)
 
 -- | Add two integer operands.
 pub fn add(x : Value, y : Value) : Value ! {Build} = build(Binary(Add, x, y))

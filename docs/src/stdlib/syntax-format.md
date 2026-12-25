@@ -10,7 +10,7 @@ The source formatter.
 
 ### `format`
 
-```prism,sig,h-9123b0f095ff63de127d658f3fb0bf8bf29020b5594ee09f148617359b5854da
+```prism,sig,h-55c12fe1274b870cb5349012e08d974408a3fe4f61a88359a685e13ba1700054
 format : (String) -> Result(String, Syntax.Parse.ParseFailure)
 ```
 
@@ -18,7 +18,7 @@ Format a source file. Formatting is idempotent, keeps every comment, and moves i
 
 ### `unparse`
 
-```prism,sig,h-53f9c15843ab36143c1078a11b14e20a8a6225c4568128eeb3c533f17a0bc243
+```prism,sig,h-183bd92f6e2d025ec5bd5c17c22ecb6bbb62f9fcfaa7ec484c6bc69b41291330
 unparse : (List(Syntax.Ast.Item)) -> String
 ```
 

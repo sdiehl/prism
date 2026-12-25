@@ -3,7 +3,7 @@
 //! A `prism build` (and `check-world`) records the facts it already knows into a
 //! [`BuildLineage`], then [`BuildLineage::to_graph`] lifts them into the shared
 //! [`LineageGraph`]. This module also owns the sidecar's on-disk siting (a
-//! `.plineage` beside the artifact) and the reader that decodes it.
+//! `.prl` beside the artifact) and the reader that decodes it.
 
 use std::fs;
 use std::io;
@@ -19,8 +19,8 @@ use crate::Config;
 
 use super::graph::{
     self, CompilerPayload, CompilerRow, DiagnosticPayload, Edge, EdgeKind, LineageArtifact,
-    LineageCache, LineageGraph, LineageRoot, Node, NodeKind, RootRole, Variant, LINEAGE_EXTENSION,
-    LINEAGE_FORMAT, LINEAGE_GRAPH_FORMAT,
+    LineageCache, LineageGraph, LineageRoot, Node, NodeKind, RootRole, Variant,
+    LEGACY_LINEAGE_EXTENSION, LINEAGE_EXTENSION, LINEAGE_FORMAT, LINEAGE_GRAPH_FORMAT,
 };
 use super::BuildRequest;
 
@@ -290,14 +290,35 @@ pub fn sidecar_path_for(artifact: &Path) -> PathBuf {
     artifact.with_file_name(sidecar)
 }
 
-/// Resolve the sidecar path for `file`: `file` itself if it is a `.plineage`, its
-/// sibling sidecar otherwise.
+/// Both spellings identify explicit paths, including for mixed-version diffs.
+#[must_use]
+pub fn has_sidecar_extension(file: &Path) -> bool {
+    matches!(
+        file.extension().and_then(|ext| ext.to_str()),
+        Some(LINEAGE_EXTENSION | LEGACY_LINEAGE_EXTENSION)
+    )
+}
+
+/// Discover a sidecar by its canonical name. Only absence permits fallback.
+/// A broken symlink or unreadable current graph must not expose stale data.
+#[must_use]
+pub fn discover_sidecar(current: PathBuf) -> PathBuf {
+    if fs::symlink_metadata(&current).is_err_and(|e| e.kind() == io::ErrorKind::NotFound) {
+        let legacy = current.with_extension(LEGACY_LINEAGE_EXTENSION);
+        if legacy.exists() {
+            return legacy;
+        }
+    }
+    current
+}
+
+/// Honor an explicit sidecar path or discover the artifact's sibling.
 #[must_use]
 pub fn sidecar_of(file: &Path) -> PathBuf {
-    if file.extension().and_then(|ext| ext.to_str()) == Some(LINEAGE_EXTENSION) {
+    if has_sidecar_extension(file) {
         file.to_path_buf()
     } else {
-        sidecar_path_for(file)
+        discover_sidecar(sidecar_path_for(file))
     }
 }
 
@@ -312,7 +333,7 @@ pub fn write_sidecar(artifact: &Path, lineage: &BuildLineage) -> Result<PathBuf,
 }
 
 /// Read and decode a lineage sidecar into the typed graph. If `file` is not itself
-/// a `.plineage`, its sibling sidecar is read.
+/// a `.prl`, its sibling sidecar is read.
 ///
 /// # Errors
 /// Fails on filesystem or decode errors, or on any format other than the

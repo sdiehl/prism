@@ -1,0 +1,24 @@
+-- | First changed instruction in each pair of function bodies. The
+-- matrix driver groups the printed IR by function and basic block.
+import Data.TreeDiff (first_tree_diff)
+import Json (JArr, JInt, JStr, JNull, decode, encode, json_children)
+import Data.List (map)
+
+let invalid_input = 2
+
+fn same(a, b) =
+  match (a, b) of
+    (JArr(_), JArr(_)) => true
+    (JStr(x), JStr(y)) => x == y
+    _ => false
+
+fn compare(pair) =
+  let JArr([left, right]) = pair else exit(invalid_input)
+  match first_tree_diff(json_children, same, left, right) of
+    None => JNull
+    Some(d) => JArr(map(JInt, d.path))
+
+fn main() =
+  let [file] = args() else exit(invalid_input)
+  let Ok(JArr(pairs)) = decode(read_file(file)) else exit(invalid_input)
+  println(encode(JArr(map(compare, pairs))))

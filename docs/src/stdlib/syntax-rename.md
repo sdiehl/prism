@@ -84,7 +84,7 @@ How many times a name is referenced.
 
 ### `rn_is_ident`
 
-```prism,sig,h-ad9f87e33b1cfd78070a10c629009c53369df46790966e4b667a945cc57130f5
+```prism,sig,h-e3084105ed8eb151b318fff4ef04f7abfbaddf68470b00ef91d72ef639daa032
 rn_is_ident : (String) -> Bool
 ```
 
@@ -92,7 +92,7 @@ Whether a string is a single identifier, decided by the real lexer rather than a
 
 ### `rn_mentions`
 
-```prism,sig,h-9efe68f713b171896540d22d3b3ce4a82b482cd006d06c10673d29f71a8bc3b8
+```prism,sig,h-c198ceb219eb20eba655f784b03625e85cd31760fa853b630c73be63627db6b7
 rn_mentions : (String, String) -> Result(List(Syntax.Source.Span), Syntax.Lex.LexError)
 ```
 
@@ -100,7 +100,7 @@ The span of every identifier token spelling `name`, anywhere in the text. This i
 
 ### `rn_plan_binding`
 
-```prism,sig,h-744e9e917380edef2fe606186466fdfcdd760d3cf9829fa415d5e693c0152f31
+```prism,sig,h-d2d50f74adb77b7538816d40439cac608f01ae4555184ddba872319deb9af7ba
 rn_plan_binding : (Syntax.Resolved.ResolvedDoc, Int, String) -> Result(List(Syntax.Edit.Edit), Syntax.Rename.RenameRefusal)
 ```
 
@@ -108,7 +108,7 @@ Rename one lexical binding. A fresh destination avoids capture even inside a nes
 
 ### `rn_plan`
 
-```prism,sig,h-8810c2068f4fc8b0a37ffd40fa6ab95a4ddb49eb356f63c6ed52deeff8c1c1a4
+```prism,sig,h-2ed51bb0da7e4bbcec01c15f05a743cac00fa74698cfa06526e96a81faec23ce
 rn_plan : (Syntax.Resolved.ResolvedDoc, String, String) -> Result(List(Syntax.Edit.Edit), Syntax.Rename.RenameRefusal)
 ```
 
@@ -118,7 +118,7 @@ The checks run in a fixed order, so the refusal a caller sees is always the firs
 
 ### `rn_rename`
 
-```prism,sig,h-656b527032d0211cf89fdd61d6e1e896612944a982f8e58a0b3aaa07c9adf70e
+```prism,sig,h-2142766acb03990b6b005b26c30898d9885d39c8f70d38edb5d420b4aef60146
 rn_rename : (Syntax.Resolved.ResolvedDoc, String, String) -> Result(String, Syntax.Rename.RenameError)
 ```
 

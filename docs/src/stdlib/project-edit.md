@@ -86,7 +86,7 @@ git_dependency("json", "https://example.com/json.git", "v2")
 
 ### `set_dependency`
 
-```prism,sig,h-c37493a4ac890e278325635dfdf464cfd8e2ca60388f247da40a768cf4a00ff0
+```prism,sig,h-821fea728e3b4807468acf12240f22edcd5408281032f2d9bf1b1535089b2def
 set_dependency : (String, Project.Dependency) -> Result(String, Project.Edit.Unedited)
 ```
 

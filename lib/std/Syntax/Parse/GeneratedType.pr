@@ -30,11 +30,11 @@ pub type GeneratedTypeReceipt
 -- The TypeDone constructor keeps the private Type parser seam source-compatible.
 pub type GeneratedChild(a) = TypeDone(a, GeneratedTypeReceipt)
 
-fn generated_child_value(item : GeneratedChild(a)) : a =
+fn generated_child_value(item : GeneratedChild(a)) : a @ {bounded_stack, noalloc} =
   match item of
     TypeDone(value, _) => value
 
-fn generated_child_receipt(item : GeneratedChild(a)) : GeneratedTypeReceipt =
+fn generated_child_receipt(item : GeneratedChild(a)) : GeneratedTypeReceipt @ {bounded_stack, noalloc} =
   match item of
     TypeDone(_, receipt) => receipt
 
@@ -197,7 +197,7 @@ fn generated_type_before_item(
   _phase : GeneratedSeparatedPhase,
   _c : Cursor,
   _close : String
-) : GeneratedSeparatedDecision =
+) : GeneratedSeparatedDecision @ bounded_stack =
   GSEnter
 
 fn generated_type_separated_follow(
@@ -208,10 +208,16 @@ fn generated_type_separated_follow(
 ) : Cursor =
   generated_type_note_list_follow(c, receipt, close)
 
-fn generated_plain(value : Ty, c : Cursor) : Parsed(GeneratedChild(Ty)) =
+fn generated_plain(
+  value : Ty,
+  c : Cursor
+) : Parsed(GeneratedChild(Ty)) @ bounded_stack =
   PTook(TypeDone(value, TRPlain), c)
 
-fn generated_named(value : Ty, c : Cursor) : Parsed(GeneratedChild(Ty)) =
+fn generated_named(
+  value : Ty,
+  c : Cursor
+) : Parsed(GeneratedChild(Ty)) @ bounded_stack =
   PTook(TypeDone(value, TRNamed), c)
 
 fn generated_atype_miss(c : Cursor) : Parsed(GeneratedChild(Ty)) =
@@ -233,7 +239,7 @@ fn generated_atype_miss(c : Cursor) : Parsed(GeneratedChild(Ty)) =
     ]))
 
 -- | Whether this completed state remains live on a Type FOLLOW token.
-pub fn generated_type_receipt_always_live(receipt : GeneratedTypeReceipt) : Bool =
+pub fn generated_type_receipt_always_live(receipt : GeneratedTypeReceipt) : Bool @ {bounded_stack, noalloc} =
   match receipt of
     TRNat => true
     TRDimIdent => true
@@ -636,12 +642,13 @@ fn generated_parse_arrow_nested(
 ) : Parsed(GeneratedChild(Ty)) =
   generated_spend(c, depth, generated_parse_arrow_done)
 
-fn generated_domain_types(t : Ty) : List(Ty) =
+fn generated_domain_types(t : Ty) : List(Ty) @ bounded_stack =
   match t of
     TyTuple(ts) => ts
     _ => [t]
 
-fn generated_empty_row() : Row = Row { labels = Nil, tail = None }
+fn generated_empty_row() : Row @ bounded_stack =
+  Row { labels = Nil, tail = None }
 
 fn generated_parse_usage_type_done(
   c : Cursor,

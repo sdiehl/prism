@@ -87,7 +87,7 @@ let widest_length : Int = 18
 
 -- The offset of the first `stop` byte at or after `at`, or the length of the
 -- text when there is none.
-fn seek(text : String, stop : Int, at : Int) : Int =
+fn seek(text : String, stop : Int, at : Int) : Int @ bounded_stack =
   if at >= byte_len(text) || byte_at(text, at) == stop then
     at
   else
@@ -95,11 +95,12 @@ fn seek(text : String, stop : Int, at : Int) : Int =
 
 -- The ASCII ranges `0-9` and `a-f`.
 -- lint: allow(L0108)
-fn is_lower_hex(c : Int) : Bool = c >= 48 && c <= 57 || c >= 97 && c <= 102
+fn is_lower_hex(c : Int) : Bool @ {bounded_stack, noalloc} =
+  c >= 48 && c <= 57 || c >= 97 && c <= 102
 
 -- The ASCII range `0-9`.
 -- lint: allow(L0108)
-fn is_digit(c : Int) : Bool = c >= 48 && c <= 57
+fn is_digit(c : Int) : Bool @ {bounded_stack, noalloc} = c >= 48 && c <= 57
 
 -- The ASCII ranges `0-9`, `A-Z` and `a-z`, and the underscore.
 -- lint: allow(L0108)
@@ -207,7 +208,7 @@ fn size(text : String, at : Int, stop : Int) : Result((Int, Int), String) =
       None => Err("malformed length field")
 
 -- Whether a slice may start or end at `at` without splitting a character.
-fn boundary(text : String, at : Int) : Bool =
+fn boundary(text : String, at : Int) : Bool @ bounded_stack =
   at >= byte_len(text)
     || byte_at(text, at) < ascii_end
     || byte_at(text, at) >= lead_start

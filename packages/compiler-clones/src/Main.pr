@@ -1,0 +1,77 @@
+import Candidates (sites, rank_findings, Site)
+import Report (render)
+import Data.List (filter, append, map)
+import Data.String (ends_with)
+import Data.Foldable (length)
+import Data.SourceMap (source_file)
+import Filesystem (run_filesystem, walk, read_text, is_file_at, explain)
+import Path (path, path_str, Path, join)
+import Syntax.Parse (parse_source)
+
+let invalid_input = 2
+
+let minimum_nodes = 12
+
+let report_limit = 30
+
+fn fail_scan(msg : String) =
+  eprintln(msg)
+  exit(invalid_input)
+
+fn scan_file(p : Path, minimum : Int) =
+  let file = path_str(p)
+  match run_filesystem(\() -> read_text(p)) of
+    Err(e) => fail_scan(explain(e))
+    Ok(text) =>
+      match parse_source(text) of
+        Err(e) => fail_scan("{file} {show(e)}")
+        Ok(items) => sites(file, source_file(file, text), items, minimum)
+
+fn collect_files(
+  paths : List(Path),
+  minimum : Int,
+  acc : List(Site)
+) : List(Site) ! {IO} =
+  match paths of
+    [] => acc
+    p :: rest =>
+      collect_files(rest, minimum, append(scan_file(p, minimum), acc))
+
+fn scan(file, minimum, limit) =
+  let root =
+    match path(file) of
+      Err(_) => fail_scan("bad path")
+      Ok(p) => p
+  let paths =
+    if run_filesystem(\() -> is_file_at(root)) then
+      [root]
+    else
+      match run_filesystem(\() -> walk(root)) of
+        Err(e) => fail_scan(explain(e))
+        Ok(xs) =>
+          map(
+              \(p) -> join(root, p),
+              filter(\(p) -> ends_with(".pr", path_str(p)), xs),
+            )
+  if length(paths) == 0 then
+    fail_scan("no Prism sources")
+  let xs = collect_files(paths, minimum, [])
+  eprintln("{length(paths)} files, {length(xs)} candidates")
+  let findings = rank_findings(xs, limit)
+  display(findings)
+
+fn display(xs) =
+  match xs of
+    [] => ()
+    f :: rest =>
+      println(render(f))
+      display(rest)
+
+fn main() =
+  match args() of
+    [file] => scan(file, minimum_nodes, report_limit)
+    [file, n, k] =>
+      match (parse_int(n), parse_int(k)) of
+        (Some(m), Some(limit)) if m > 0 && limit > 0 => scan(file, m, limit)
+        _ => fail_scan("expected positive minimum size and report limit")
+    _ => fail_scan("usage: compiler-clones FILE_OR_DIR [MIN_NODES LIMIT]")

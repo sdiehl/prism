@@ -71,13 +71,13 @@ struct Answer {
     errs: Vec<Vec<u8>>,
 }
 
-struct Reader<'a> {
-    bytes: &'a [u8],
-    at: usize,
+pub(super) struct Reader<'a> {
+    pub(super) bytes: &'a [u8],
+    pub(super) at: usize,
 }
 
 impl Reader<'_> {
-    fn uv(&mut self) -> Option<u64> {
+    pub(super) fn uv(&mut self) -> Option<u64> {
         let mut value: u64 = 0;
         for shift in (0..64).step_by(7) {
             let byte = *self.bytes.get(self.at)?;
@@ -90,7 +90,7 @@ impl Reader<'_> {
         None
     }
 
-    fn bytes(&mut self) -> Option<Vec<u8>> {
+    pub(super) fn bytes(&mut self) -> Option<Vec<u8>> {
         let n = usize::try_from(self.uv()?).ok()?;
         let end = self.at.checked_add(n)?;
         let out = self.bytes.get(self.at..end)?.to_vec();
@@ -205,7 +205,7 @@ pub(super) fn program_of(req: &[u8], pipeline: bool) -> String {
     })
 }
 
-fn put_uv(buf: &mut Vec<u8>, mut n: u64) {
+pub(super) fn put_uv(buf: &mut Vec<u8>, mut n: u64) {
     while n >= 0x80 {
         buf.push(u8::try_from(n & 0x7f).unwrap_or(0) | 0x80);
         n >>= 7;
@@ -226,7 +226,7 @@ fn put_status(buf: &mut Vec<u8>, status: Status) {
     put_uv(buf, u64::try_from(n).unwrap_or(0));
 }
 
-fn put_bytes(buf: &mut Vec<u8>, bytes: &[u8]) {
+pub(super) fn put_bytes(buf: &mut Vec<u8>, bytes: &[u8]) {
     put_uv(buf, bytes.len() as u64);
     buf.extend_from_slice(bytes);
 }

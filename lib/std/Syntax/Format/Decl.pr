@@ -30,7 +30,7 @@ let reexport_cols : Int = 4
 
 fn commas(parts : List(String)) : String = str_join(", ", parts)
 
-fn fits_line(s : String) : Bool = text_width(s) <= line_width
+fn fits_line(s : String) : Bool @ bounded_stack = text_width(s) <= line_width
 
 -- Imports ---------------------------------------------------------------------
 
@@ -354,7 +354,7 @@ fn fmt_contract(cx : Cx, d : Decl, mode : Mode) : String =
     None =>
       "{head}\n  =\n{body_below(cx, d, mode, nested_level)}{fmt_wheres(cx, d.wheres)}"
 
-fn has_contract(d : Decl) : Bool =
+fn has_contract(d : Decl) : Bool @ bounded_stack =
   match (d.reqs, d.enss, d.measure) of
     ([], [], None) => false
     _ => true

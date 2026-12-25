@@ -1,0 +1,50 @@
+-- | Child hashes have a fixed width. Length-prefix the variable parts.
+import Data.List (map, foldl)
+import Data.String (str_join)
+import Syntax.Source (Span)
+
+-- | Each node retains a lexical label, a spelling-sensitive key and a skeleton.
+pub type Tree = Tree {
+  tag: String,
+  atom: String,
+  site: Span,
+  kids: List(Tree),
+  size: Int,
+  exact: String,
+  alpha: String,
+  shape: String
+} deriving (Eq, Show)
+
+-- | Unambiguous encoding for an ordered tuple of labels.
+pub fn frame(xs : List(String)) : String =
+  str_join("", map(\(s) -> "{byte_len(s)}:{s}", xs))
+
+-- | Spelling differences can disappear only in the alpha and skeleton keys.
+pub fn branch(
+  tag : String,
+  atom : String,
+  spelling : String,
+  site : Span,
+  kids : List(Tree)
+) : Tree =
+  let head = frame([tag, atom])
+  let exact = blake3(frame([
+      head,
+      spelling,
+      str_join("", map(\(t : Tree) -> t.exact, kids)),
+    ]))
+  let alpha =
+    blake3(frame([head, str_join("", map(\(t : Tree) -> t.alpha, kids))]))
+  let shape =
+    blake3(frame([tag, str_join("", map(\(t : Tree) -> t.shape, kids))]))
+  let size = foldl(\(n, t : Tree) -> n + t.size, 1, kids)
+  Tree {
+    tag = tag,
+    atom = atom,
+    site = site,
+    kids = kids,
+    size = size,
+    exact = exact,
+    alpha = alpha,
+    shape = shape
+  }

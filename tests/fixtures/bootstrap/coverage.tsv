@@ -1,5 +1,6 @@
 tests/fixtures/bootstrap/classes.pr	10	56	33	10
 tests/fixtures/bootstrap/bindings.pr	4	30	12	0
+tests/fixtures/bootstrap/claims.pr	9	43	23	0
 lib/std/Data/Char.pr	8	66	26	0
 lib/std/Data/Maybe.pr	13	83	53	0
 lib/std/Data/Monoid.pr	19	116	71	10

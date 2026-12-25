@@ -19,7 +19,9 @@
 --   w2 squared 4
 --   sum of squares: 30
 
-import Concurrent (..)
+import Concurrent (
+  Chan, Async, send, yield, recv, channel, fork, scope, run_async
+)
 
 effect Log
   log(String) : Unit

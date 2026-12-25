@@ -16,7 +16,7 @@ import Syntax.Ast (..)
 
 -- | An authored node covering `[lo, hi)`: written by the user, spanned by its
 -- own tokens.
-pub fn authored(node : a, lo : Int, hi : Int) : Sp(a) =
+pub fn authored(node : a, lo : Int, hi : Int) : Sp(a) @ bounded_stack =
   Sp {
     node = node,
     span = Span { lo = lo, hi = hi },
@@ -25,7 +25,7 @@ pub fn authored(node : a, lo : Int, hi : Int) : Sp(a) =
 
 -- | A synthesized node covering `[lo, hi)`: invented by the parser while
 -- desugaring an authored form, spanning the source it stands for.
-pub fn synthesized(node : a, lo : Int, hi : Int) : Sp(a) =
+pub fn synthesized(node : a, lo : Int, hi : Int) : Sp(a) @ bounded_stack =
   Sp {
     node = node,
     span = Span { lo = lo, hi = hi },
@@ -34,7 +34,7 @@ pub fn synthesized(node : a, lo : Int, hi : Int) : Sp(a) =
 
 -- | A zero-width node at `at`: a piece that corresponds to no source text of
 -- its own, carrying the position it conceptually occupies.
-pub fn zero_width(node : a, at : Int) : Sp(a) =
+pub fn zero_width(node : a, at : Int) : Sp(a) @ bounded_stack =
   Sp {
     node = node,
     span = Span { lo = at, hi = at },
@@ -43,7 +43,7 @@ pub fn zero_width(node : a, at : Int) : Sp(a) =
 
 -- | Rewrap a node with a delimiter's extent: parentheses and brackets widen
 -- the span of the node they enclose while the node itself is unchanged.
-pub fn widened(x : Sp(a), lo : Int, hi : Int) : Sp(a) =
+pub fn widened(x : Sp(a), lo : Int, hi : Int) : Sp(a) @ bounded_stack =
   Sp {
     node = x.node,
     span = Span { lo = lo, hi = hi },
@@ -52,5 +52,5 @@ pub fn widened(x : Sp(a), lo : Int, hi : Int) : Sp(a) =
 
 -- | The span an infix application covers: from its left operand's start to
 -- its right operand's end.
-pub fn operands_span(l : Sp(a), r : Sp(b)) : Span =
+pub fn operands_span(l : Sp(a), r : Sp(b)) : Span @ bounded_stack =
   Span { lo = l.span.lo, hi = r.span.hi }

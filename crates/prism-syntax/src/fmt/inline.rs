@@ -486,7 +486,7 @@ impl Fmt<'_> {
                 }
                 let s = self.fmt_expr_inline_child(stk, s, mode).await?;
                 let arm_strs: Option<Vec<_>> = worklist::collect_some(arms.iter(), async |a| {
-                    let p = fmt_pat_inline(&a.pat);
+                    let p = fmt_pat_inline(self, &a.pat);
                     let g = match &a.guard {
                         Some(g) => format!(
                             " {} {}",

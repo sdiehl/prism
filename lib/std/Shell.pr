@@ -41,7 +41,8 @@ let shell_path_separator : Int = ord(':')
 pub let platform_shell : String = "/bin/sh"
 
 -- | `c` run in directory `p`.
-pub fn in_dir(c : Command, p : Path) : Command = { c | directory = Some(p) }
+pub fn in_dir(c : Command, p : Path) : Command @ bounded_stack =
+  { c | directory = Some(p) }
 
 -- | `c` with variable `k` set to `v`, after the edits it already has.
 pub fn set_env(c : Command, k : String, v : String) : Command =
@@ -52,17 +53,19 @@ pub fn unset_env(c : Command, k : String) : Command =
   { c | env_edits = shell_snoc(c.env_edits, UnsetVar(k)) }
 
 -- | `c` with an environment holding only the variables it sets.
-pub fn clean_env(c : Command) : Command = { c | base_env = Clean }
+pub fn clean_env(c : Command) : Command @ bounded_stack = { c | base_env = Clean }
 
 -- | `c` with `s` as its standard input.
-pub fn feed_text(c : Command, s : String) : Command =
+pub fn feed_text(c : Command, s : String) : Command @ bounded_stack =
   { c | input = Feed(buf_of_string(s)) }
 
 -- | `c` killed if it is still running after `ms` milliseconds.
-pub fn within(c : Command, ms : Int) : Command = { c | deadline_ms = Some(ms) }
+pub fn within(c : Command, ms : Int) : Command @ bounded_stack =
+  { c | deadline_ms = Some(ms) }
 
 -- | `c` with its error stream discarded.
-pub fn quiet(c : Command) : Command = { c | stderr_policy = Discard }
+pub fn quiet(c : Command) : Command @ bounded_stack =
+  { c | stderr_policy = Discard }
 
 -- | A command that runs `script` through `platform_shell`, as `sh -c script`.
 --
@@ -79,7 +82,7 @@ pub fn quiet(c : Command) : Command = { c | stderr_policy = Discard }
 -- 3. It is not `command(program, arguments)`. The program the shell runs is
 --    found on the child's `PATH`, after the child's environment edits, and
 --    its arguments are words the shell split, not the list a caller wrote.
-pub fn unsafe_shell(script : String) : Command =
+pub fn unsafe_shell(script : String) : Command @ bounded_stack =
   command(platform_shell, ["-c", script])
 
 -- | The output of `c`, when it exits with code 0.
@@ -254,7 +257,7 @@ fn shell_first_line(err : Buf) : String =
         [] => ""
     None => ""
 
-fn shell_reason(e : ProcError) : String =
+fn shell_reason(e : ProcError) : String @ bounded_stack =
   match e of
     NotFound => "not found"
     PermissionDenied => "permission denied"

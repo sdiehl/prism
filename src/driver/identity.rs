@@ -26,8 +26,8 @@ use crate::core::fbip::borrow_sigs;
 #[cfg(feature = "native")]
 use crate::core::hash_root;
 use crate::core::{
-    class_digests, fip_annots, hash_program, instance_digest, konst_fns, shape_digests, Digest,
-    ElaboratedCore, Hashes, HASH_SCHEME,
+    class_digests, fip_annots, fip_keywords, hash_program, instance_digest, konst_fns,
+    shape_digests, Digest, ElaboratedCore, Hashes, HASH_SCHEME,
 };
 #[cfg(feature = "native")]
 use crate::driver::ArtifactBackend;
@@ -282,7 +282,7 @@ fn layers_of_augmented(
 ) -> NamespaceLayers {
     let defs = hash_program(
         core,
-        &hash_meta(checked, &borrow_sigs(program), &fip_annots(program)),
+        &hash_meta(checked, &borrow_sigs(program), &fip_keywords(program)),
     );
     let shapes = shape_digests(&program.types, &program.effects);
     let classes = class_digests(&program.classes);
@@ -495,7 +495,7 @@ pub(super) fn native_kont_table_for_with_rows(
     let (program, checked, core) = elaborated(src, roots)?;
     let hashes = hash_program(
         &core,
-        &hash_meta(&checked, &borrow_sigs(&program), &fip_annots(&program)),
+        &hash_meta(&checked, &borrow_sigs(&program), &fip_keywords(&program)),
     );
     native_kont_table_of(&hashes, roots, cfg, identity_rows)
 }
@@ -892,7 +892,7 @@ pub fn public_surface(
         .map_err(|violations| stage_validation_error("elaborated", &violations))?;
     let defs = hash_program(
         &core,
-        &hash_meta(&checked, &borrow_sigs(&program), &fip_annots(&program)),
+        &hash_meta(&checked, &borrow_sigs(&program), &fip_keywords(&program)),
     );
     let shapes = shape_digests(&program.types, &program.effects);
     let mut surface: BTreeMap<String, Digest> = BTreeMap::new();

@@ -94,7 +94,7 @@ fn diff_from(
 -- ```output
 -- (1, 3)
 -- ```
-pub fn diff_index(d : Divergence(a)) : Int =
+pub fn diff_index(d : Divergence(a)) : Int @ {bounded_stack, noalloc} =
   match d of
     DiffAt(i, _l, _r) => i
     DiffLeftEnd(i, _r) => i

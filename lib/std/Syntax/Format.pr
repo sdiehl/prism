@@ -53,7 +53,7 @@ fn declaration(cx : Cx, span : Span, formatted : String) : String =
   else
     formatted
 
-fn piece(span : Span, text : String) : Piece =
+fn piece(span : Span, text : String) : Piece @ bounded_stack =
   Piece { lo = span.lo, hi = span.hi, is_import = false, text = text }
 
 fn data_head(nt : Bool, name : String, params : String) : String =
@@ -257,7 +257,7 @@ fn line_end(src : String, at : Int) : Int =
   else
     line_end(src, at + 1)
 
-fn is_comment_line(src : String, lo : Int, hi : Int) : Bool =
+fn is_comment_line(src : String, lo : Int, hi : Int) : Bool @ bounded_stack =
   lo + 1 < hi && byte_at(src, lo) == dash && byte_at(src, lo + 1) == dash
 
 fn climb_comments(src : String, lo : Int) : Int =
@@ -274,7 +274,7 @@ fn climb_comments(src : String, lo : Int) : Int =
 fn attached_start(src : String, at : Int) : Int =
   climb_comments(src, line_start(src, at))
 
-fn item_extent(it : Item) : (Int, Int, Bool) =
+fn item_extent(it : Item) : (Int, Int, Bool) @ bounded_stack =
   match it of
     IImport {
       path = _,

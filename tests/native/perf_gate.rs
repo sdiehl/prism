@@ -1364,6 +1364,9 @@ fn promoted_loop_allocates_no_cells() {
     }
 }
 
+const TRMC_GALLERY_DEPTH: &str = "descend(50_000)";
+const TRMC_STRESS_DEPTH: &str = "descend(400_000)";
+
 // Build `full` and run it under a constrained native stack (`stack_kb`). Returns
 // Ok only if it exits successfully; a constant-stack program passes a tight
 // limit, an O(n)-stack one (a loop reified into the free monad, whose resumption
@@ -1429,6 +1432,24 @@ fn loops_run_in_constant_stack() {
         }
     }
     assert!(fails.is_empty(), "{}", fails.join("\n"));
+}
+
+// Tail recursion modulo constructor at scale. `descend` recurses inside `Cons`
+// and `total` inside `+`, so neither is a tail call as written; the first must
+// lower to a hole-passing loop and the second to an accumulator loop. The
+// gallery example keeps the depth small enough for the browser worker, so the
+// stress depth lives here: the same source, eight times deeper, under a stack
+// that a per-call frame would exhaust.
+#[test]
+fn constructor_context_recursion_runs_in_constant_stack() {
+    require_cc();
+    let example = include_str!("../../examples/trmc.pr");
+    let deep = example.replace(TRMC_GALLERY_DEPTH, TRMC_STRESS_DEPTH);
+    assert_ne!(
+        deep, example,
+        "the gallery depth moved; update the stress rewrite"
+    );
+    runs_in_bounded_stack(&prism::with_prelude(&deep), "constructor recursion", 2048).unwrap();
 }
 
 // Imperative loops using `break`/`continue`/early `return`. Their loop control

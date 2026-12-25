@@ -1,0 +1,6 @@
+fn local(map : Int) = map + 1
+
+fn main() =
+  let map = 40
+  let unused = 0
+  println(local(map))

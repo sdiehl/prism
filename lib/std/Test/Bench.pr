@@ -1,0 +1,202 @@
+-- | Timing code under the `Clock` capability.
+--
+-- `sample` runs an action a number of rounds and keeps each round's
+-- nanoseconds; `timing` reduces the rounds to the figures worth reading: the
+-- median, and the median distance from it, which a stray slow round barely
+-- moves. `paired` times two actions in alternation, trading who goes first each
+-- round, so that a machine warming up or slowing down costs both sides alike.
+-- `shift` then says whether one timing left another by more than the noise in
+-- the pair and a tolerance the caller names.
+--
+-- The clock is a capability, so the handler decides what time is. Under
+-- `Concurrent.run_clock` time is the sum of the `sleep`s and a benchmark is a
+-- pure function; under `Time.run_clock_real` it is the machine's.
+import Concurrent (Clock)
+import Time (
+  mono_clock, elapsed, dur_nanos, nanos_per_micro, nanos_per_milli,
+  nanos_per_sec
+)
+import Data.List (map, nth, last, tabulate, sort_by)
+import Data.Foldable (length)
+import Data.Maybe (unwrap_or)
+import Json (Json, JInt, JObj)
+
+-- | What a list of rounds comes to, in nanoseconds. `spread` is the median
+-- absolute deviation.
+pub type Timing = Timing {
+  rounds: Int,
+  least: Int,
+  median: Int,
+  spread: Int,
+  most: Int
+} deriving (Eq, Show)
+
+-- | How a fresh timing stands to a base one, in whole percent of the base
+-- median.
+pub type Shift = Steady | Faster(Int) | Slower(Int) deriving (Eq, Show)
+
+let percent : Int = 100
+
+let tenths : Int = 10
+
+-- The two sides of a comparison, and the two middles of an even count.
+let pair : Int = 2
+
+-- | Nanoseconds one run of `action` took.
+pub fn time_once(action : () -> a ! {Clock | e}) : Int ! {Clock | e} =
+  let start = mono_clock()
+  action()
+  dur_nanos(elapsed(start, mono_clock()))
+
+-- | Nanoseconds for each of `rounds` runs, in the order they ran.
+pub fn sample(
+  rounds : Int,
+  action : () -> a ! {Clock | e}
+) : List(Int) ! {Clock | e} =
+  tabulate(rounds, \(_) -> time_once(action))
+
+fn duel(round, base, fresh) =
+  if round % pair == 0 then
+    let b = time_once(base)
+    (b, time_once(fresh))
+  else
+    let f = time_once(fresh)
+    (time_once(base), f)
+
+-- | Time `base` and `fresh` for `rounds` rounds each, alternating which goes
+-- first. Answers the base rounds and the fresh rounds.
+pub fn paired(
+  rounds : Int,
+  base : () -> a ! {Clock | e},
+  fresh : () -> b ! {Clock | e}
+) : (List(Int), List(Int)) ! {Clock | e} =
+  let pairs = tabulate(rounds, \(round) -> duel(round, base, fresh))
+  (map(fst, pairs), map(snd, pairs))
+
+fn middle(sorted : List(Int), n : Int) : Int =
+  let upper = unwrap_or(0, nth(n / pair, sorted))
+  if n % pair == 1 then
+    upper
+  else
+    (unwrap_or(0, nth(n / pair - 1, sorted)) + upper) / pair
+
+fn median_of(xs : List(Int)) : Int =
+  middle(sort_by(\(a, b) -> a - b, xs), length(xs))
+
+fn distance(a : Int, b : Int) : Int =
+  if a < b then
+    b - a
+  else
+    a - b
+
+-- | The figures for a list of rounds, or `None` for no rounds at all.
+--
+-- ```prism
+-- timing([40, 10, 30, 20, 900])
+-- ```
+-- ```output
+-- Some(Test.Bench.Timing(5, 10, 30, 10, 900))
+-- ```
+pub fn timing(nanos : List(Int)) : Option(Timing) =
+  match sort_by(\(a, b) -> a - b, nanos) of
+    [] => None
+    least :: rest =>
+      let n = length(nanos)
+      let median = middle(Cons(least, rest), n)
+      Some(
+          Timing {
+            rounds = n,
+            least = least,
+            median = median,
+            spread = median_of(map(\(x) -> distance(x, median), nanos)),
+            most = unwrap_or(least, last(rest))
+          },
+        )
+
+-- | `sample` reduced by `timing`.
+--
+-- ```prism
+-- import Concurrent (run_clock, sleep)
+--
+-- fn main() : Unit ! {IO} = println(show(run_clock(\() -> bench(3, \() -> sleep(250)))))
+-- ```
+-- ```output
+-- Some(Test.Bench.Timing { rounds = 3, least = 250, median = 250, spread = 0, most = 250 })
+-- ```
+pub fn bench(
+  rounds : Int,
+  action : () -> a ! {Clock | e}
+) : Option(Timing) ! {Clock | e} =
+  timing(sample(rounds, action))
+
+-- | Where `fresh` stands to `base`. The medians must differ by more than the
+-- two spreads together, and by more than `tolerance` percent of the base
+-- median, before the answer is anything but `Steady`.
+--
+-- ```prism
+-- match (timing([100, 102, 98]), timing([150, 149, 153])) of
+--   (Some(base), Some(fresh)) => show(shift(5, base, fresh))
+--   _ => "no rounds"
+-- ```
+-- ```output
+-- Test.Bench.Slower(50)
+-- ```
+pub fn shift(tolerance : Int, base : Timing, fresh : Timing) : Shift =
+  let moved = distance(base.median, fresh.median)
+  let part = moved * percent / max(1, base.median)
+  if moved <= base.spread + fresh.spread || part <= tolerance then
+    Steady
+  elif fresh.median < base.median then
+    Faster(part)
+  else
+    Slower(part)
+
+fn scaled(n : Int, unit : Int, name : String) : String =
+  let whole = n / unit
+  let frac = n % unit * tenths / unit
+  concat_all([show_int(whole), ".", show_int(frac), " ", name])
+
+-- | Nanoseconds in the largest unit that leaves a whole part, to one decimal.
+--
+-- ```prism
+-- map(show_nanos, [850, 12500, 3400000, 2050000000])
+-- ```
+-- ```output
+-- [850 ns, 12.5 us, 3.4 ms, 2.0 s]
+-- ```
+pub fn show_nanos(n : Int) : String =
+  if n < nanos_per_micro() then
+    concat(show_int(n), " ns")
+  elif n < nanos_per_milli() then
+    scaled(n, nanos_per_micro(), "us")
+  elif n < nanos_per_sec() then
+    scaled(n, nanos_per_milli(), "ms")
+  else
+    scaled(n, nanos_per_sec(), "s")
+
+-- | One line for a named timing: the median, the spread, and the range.
+pub fn report(name : String, t : Timing) : String =
+  concat_all([
+      name,
+      ": ",
+      show_nanos(t.median),
+      " +/- ",
+      show_nanos(t.spread),
+      " (",
+      show_nanos(t.least),
+      " to ",
+      show_nanos(t.most),
+      ", ",
+      show_int(t.rounds),
+      " rounds)",
+    ])
+
+-- | A timing as a JSON object, every figure in nanoseconds.
+pub fn timing_json(t : Timing) : Json =
+  JObj([
+      ("rounds", JInt(t.rounds)),
+      ("least", JInt(t.least)),
+      ("median", JInt(t.median)),
+      ("spread", JInt(t.spread)),
+      ("most", JInt(t.most)),
+    ])

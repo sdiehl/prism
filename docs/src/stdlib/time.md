@@ -42,7 +42,7 @@ A wall-clock reading: nanoseconds since the Unix epoch, in UTC.
 
 ### `nanos_per_sec`
 
-```prism,sig,h-3b488e22a2098d77b86a3bd745064b4d9325ae50ec892dc984700ee7202acbe7
+```prism,sig,h-ca046e9adc29d576f62cbfddf075bb7612b93a1dd48d370565e9ad35c4c7fb12
 nanos_per_sec : () -> Int
 ```
 
@@ -58,7 +58,7 @@ nanos_per_sec()
 
 ### `nanos_per_milli`
 
-```prism,sig,h-b12df11095630eda150331a53461b43838ba1ab91e243a6a66e4adc03440eb3b
+```prism,sig,h-1c15b66d20ddebe65b1b6f39d787e002e13a0c2c1d40335856b912524ce470ad
 nanos_per_milli : () -> Int
 ```
 
@@ -66,7 +66,7 @@ Nanoseconds in one millisecond.
 
 ### `nanos_per_micro`
 
-```prism,sig,h-6fcb36ac46b35d7cc822547ed95a0ca6980070bbe1869ed3b34062c20edb27ce
+```prism,sig,h-cb91037f61b9144f23877a26d7e35f47e059446eafeceafef6c24bb8341a210c
 nanos_per_micro : () -> Int
 ```
 
@@ -74,7 +74,7 @@ Nanoseconds in one microsecond.
 
 ### `dur_nanos`
 
-```prism,sig,h-3911871ce53bfe7f09ce1ba52dd4e41248564240b4030dd1171c29882a4657ee
+```prism,sig,h-05d3ae93b47cd19f55bff748ed8745c251442af511b9d04951817b4da3c6fc16
 dur_nanos : (Time.Duration) -> Int
 ```
 
@@ -90,7 +90,7 @@ dur_nanos(seconds(2))
 
 ### `nanos`
 
-```prism,sig,h-b0f17f89b5480113400f757fa116490d2e621d5d24b9ac358f90689e67e24012
+```prism,sig,h-986586db14b0892b3d0e4bdfe81dbb0f370f8a656055c7a22a19526d498f9a68
 nanos : (Int) -> Time.Duration
 ```
 
@@ -98,7 +98,7 @@ A duration of `n` nanoseconds.
 
 ### `micros`
 
-```prism,sig,h-f8f5f341f523edebd493b9cd8587d929fc3c64f3dc233338a4d03baee2469313
+```prism,sig,h-2a5409398ec4c12dea1978dd88122ac25828c90588b6230fd72919355c5d759e
 micros : (Int) -> Time.Duration
 ```
 
@@ -114,7 +114,7 @@ dur_nanos(micros(3))
 
 ### `millis`
 
-```prism,sig,h-c73acc419a9e7e874d7723bd284c2d679328952d3af4fff147672429f21a14b1
+```prism,sig,h-82e211382037ad76eac4b2fa925b411bb6515e79606f2cbda9bce35bfc100746
 millis : (Int) -> Time.Duration
 ```
 
@@ -122,7 +122,7 @@ A duration of `n` milliseconds.
 
 ### `seconds`
 
-```prism,sig,h-743aa5ae31cf7fb636a28122383e6a58ede4f391b4d0289aacb5ee702bd1215d
+```prism,sig,h-20931cd91a86f56646d5432c73d7b7609779f221ad6aeab9477677dfdc38a68c
 seconds : (Int) -> Time.Duration
 ```
 
@@ -138,7 +138,7 @@ dur_nanos(seconds(1))
 
 ### `minutes`
 
-```prism,sig,h-6631c44480ac3b09dd1cf2b5c30a6fd484861c01536712b5721ca4a703d5e37b
+```prism,sig,h-6627d604f09021e53b1c861619836f2354a457c5b3c42d867121200aba81151e
 minutes : (Int) -> Time.Duration
 ```
 
@@ -154,7 +154,7 @@ dur_as_secs(minutes(2))
 
 ### `hours`
 
-```prism,sig,h-4b996c4b73df0099b13fa8bc4846718c294a6e9d7899b33e443edd92d542f7d4
+```prism,sig,h-55f53b280ffdbde5228d242208f34aaecb8049e905a1ae97443363c8e7a65043
 hours : (Int) -> Time.Duration
 ```
 
@@ -170,7 +170,7 @@ dur_as_secs(hours(1))
 
 ### `dur_as_secs`
 
-```prism,sig,h-4e90700bee33e784032e4d1ef9da7013c047f7981ae16e382a9077207bfbc03d
+```prism,sig,h-c5b67a118aae57685568de27312830f2f6591b5bf5c6f0283665a9c1b5f60886
 dur_as_secs : (Time.Duration) -> Int
 ```
 
@@ -186,7 +186,7 @@ dur_as_secs(dur_add(seconds(90), millis(500)))
 
 ### `dur_as_millis`
 
-```prism,sig,h-3f81d99f034f07f85f159b82a30d4d0605b652e53a0e4b84ccfd8859bfcc0631
+```prism,sig,h-5e3c05d90d8a4cbd3c796b843e198bd79665e8b5e2e6af60e67833afd5997a8a
 dur_as_millis : (Time.Duration) -> Int
 ```
 
@@ -202,7 +202,7 @@ dur_as_millis(seconds(2))
 
 ### `dur_add`
 
-```prism,sig,h-bc6811ed6becb042d7b478c8918aeba1a2406f42a17d7314a7a6026457c70047
+```prism,sig,h-65b723fc2784ce701d06def0113901e63afb50704652494296a69dd05d9cde9d
 dur_add : (Time.Duration, Time.Duration) -> Time.Duration
 ```
 
@@ -218,7 +218,7 @@ dur_nanos(dur_add(seconds(1), millis(500)))
 
 ### `dur_sub`
 
-```prism,sig,h-92b0108cb6dad378fe64aac9beb8d61d7eaaf009903f7dbd78232d57a26037d6
+```prism,sig,h-b09e62d9e5566449ab4ce33e9be2682d33df4a47e9c1fccf9ceac0889b90a1e6
 dur_sub : (Time.Duration, Time.Duration) -> Time.Duration
 ```
 
@@ -234,7 +234,7 @@ dur_nanos(dur_sub(seconds(2), millis(500)))
 
 ### `dur_scale`
 
-```prism,sig,h-a5e6435608f39d9a1351a8f083a028d782bef2370838666fa85277f3df681b93
+```prism,sig,h-ef057bb5564086b75e96e73884860938f1a25b4bbe95dd91b36b2e1ccd36faa4
 dur_scale : (Time.Duration, Int) -> Time.Duration
 ```
 
@@ -250,7 +250,7 @@ dur_nanos(dur_scale(seconds(1), 3))
 
 ### `dur_negate`
 
-```prism,sig,h-dbc88bc4debf7f3c8dc7544f077ada4479081adb44bb8bd479df91692f65d3f9
+```prism,sig,h-398a75512db2774fae9c8a62e870f75e3cb9bfa4420f524e9778a71dc452a681
 dur_negate : (Time.Duration) -> Time.Duration
 ```
 
@@ -266,7 +266,7 @@ dur_nanos(dur_negate(seconds(1)))
 
 ### `dur_cmp`
 
-```prism,sig,h-22f4d94a52f333975125faec0187f4abc6d9ec959ecd2f08c64d5fa52af3cbc6
+```prism,sig,h-c9d40b2f28b20153a4d298d957d8c5ab2cf76e55a70b06f703e589c3bc7fe4ae
 dur_cmp : (Time.Duration, Time.Duration) -> Int
 ```
 
@@ -282,7 +282,7 @@ dur_cmp(seconds(1), seconds(2))
 
 ### `dur_eq`
 
-```prism,sig,h-ff5d0f8da63a8e1d9ab07f950bfea0b1d885cea92acfdf96d04096bc584edd2b
+```prism,sig,h-3e3f5bbbbb774a27e75115bf57ec30d457bd3a9a0980b2d71d7c3b4e62898692
 dur_eq : (Time.Duration, Time.Duration) -> Bool
 ```
 
@@ -298,7 +298,7 @@ true
 
 ### `instant_nanos`
 
-```prism,sig,h-0bf9bad00639e32f83327bedebe939754323d3972dbf0dad21cfa64478d27e96
+```prism,sig,h-f08c0e579d797f604677c0a7ef2f9b09ff2dd149ede7e2906cee63968f496a4c
 instant_nanos : (Time.Instant) -> Int
 ```
 
@@ -314,7 +314,7 @@ instant_nanos(Instant(500))
 
 ### `elapsed`
 
-```prism,sig,h-b397db7b08567f28eba5fbb2943a9932b1bd6f923c6462fc1711055a9710d80a
+```prism,sig,h-05862eed4b8b90434dc3c4b5cf8d161d460c17fe5956fa83d943b42ac381466c
 elapsed : (Time.Instant, Time.Instant) -> Time.Duration
 ```
 
@@ -330,7 +330,7 @@ dur_nanos(elapsed(Instant(100), Instant(450)))
 
 ### `instant_add`
 
-```prism,sig,h-8701a24cef65cc9adc37785e917ce4598489ee88c7c1af47b602927ef9b32d9e
+```prism,sig,h-6e04b0871d6f518e4474ae769a37d5f4adc10cbdedc5cbeb1eb76c385d576430
 instant_add : (Time.Instant, Time.Duration) -> Time.Instant
 ```
 
@@ -346,7 +346,7 @@ instant_nanos(instant_add(Instant(100), micros(1)))
 
 ### `wall_nanos`
 
-```prism,sig,h-08e04a88ed1e56eed609d5fea9aa4a87905376ad4c3e542c09835128a678acc2
+```prism,sig,h-1024cd6691e51689ff70a70cea2b3419649b942eee3ec1a93e79e530e5f7ec5f
 wall_nanos : (Time.Wall) -> Int
 ```
 
@@ -362,7 +362,7 @@ wall_nanos(wall_of_nanos(1500000000))
 
 ### `wall_of_nanos`
 
-```prism,sig,h-23e527c42a2b93b243f3b404d12e20d579a460f2fcf6d439fa61833d04007ffc
+```prism,sig,h-2443f513217fb86eb2bc3065c6b2a7aad3b259f6ada584ee0becb0bd05bf1456
 wall_of_nanos : (Int) -> Time.Wall
 ```
 
@@ -370,7 +370,7 @@ A wall reading from nanoseconds since the Unix epoch.
 
 ### `wall_unix_secs`
 
-```prism,sig,h-bed24e72b2feebf696e9553f1ce5386c16feaf5e20db36b3d3464b5e8a99fefd
+```prism,sig,h-37069c24ee38dffb82a7e0ab8c219afab68ad65d5fd9dd8b2ed37213e7049171
 wall_unix_secs : (Time.Wall) -> Int
 ```
 
@@ -386,7 +386,7 @@ wall_unix_secs(wall_of_nanos(1500000000))
 
 ### `wall_add`
 
-```prism,sig,h-139b4c75cf915f1de7731c04fb10b856781df0eaf8c442956fffa306241eea54
+```prism,sig,h-0e01c24f8347d550ee1e356d4fa6dd821887fa7ea205201964fc3442bcb6c419
 wall_add : (Time.Wall, Time.Duration) -> Time.Wall
 ```
 
@@ -402,7 +402,7 @@ wall_nanos(wall_add(wall_of_nanos(0), seconds(1)))
 
 ### `wall_diff`
 
-```prism,sig,h-be85ecd4f4d406d243cbe8f55b3aa6c473da96054ce9ccf944d8298147c68459
+```prism,sig,h-690f258f0798dfd22071b4d76864ad7d3d165973e79fe873fc2e903869ad3f88
 wall_diff : (Time.Wall, Time.Wall) -> Time.Duration
 ```
 
@@ -418,7 +418,7 @@ dur_nanos(wall_diff(wall_of_nanos(0), wall_of_nanos(500)))
 
 ### `wall_cmp`
 
-```prism,sig,h-e929ae65d7fa37689498035570d37e1e444c485690fbc82c85012c5dd6f5323a
+```prism,sig,h-c0cc8beafe46114aba71d48ddb2345f2f4cf99e649c4c987b634e91a7cc9c66e
 wall_cmp : (Time.Wall, Time.Wall) -> Int
 ```
 
@@ -470,7 +470,7 @@ run_clock_real(\() -> wall_unix_secs(wall_clock()))
 
 ### `format_rfc3339`
 
-```prism,sig,h-60479e41fb45f4df1eb2cabb70efdd86592c064b83bbff4c0acc5619279f1892
+```prism,sig,h-58cfce132bd8a7642ad872a1a3563e383a0e0c37f83ef728a5db2c848cbca839
 format_rfc3339 : (Time.Wall) -> String
 ```
 
@@ -486,7 +486,7 @@ format_rfc3339(wall_of_nanos(0))
 
 ### `parse_rfc3339`
 
-```prism,sig,h-ae4d0256064cabf3dcd5d098abd882e1be08b62f05ed983b282e98576d0f8d81
+```prism,sig,h-f0b6cb72472fcfcd0fb9fffcf9a259d9c6863a17a7715ff9fd470d7e24bd8009
 parse_rfc3339 : (String) -> Option(Time.Wall)
 ```
 

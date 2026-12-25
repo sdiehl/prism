@@ -49,7 +49,7 @@ pub type Conflict(t, p) = Conflict {
 } deriving (Eq, Show)
 
 -- | Begin with no variables.
-pub fn solver(terms : Terms(t)) : Solver(t) =
+pub fn solver(terms : Terms(t)) : Solver(t) @ bounded_stack =
   Solver { terms = terms, forest = ufp_empty, next = 0 }
 
 fn allocate(s : Solver(t), level : Int, rigid : Bool) : (Solver(t), t) =

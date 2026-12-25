@@ -1874,7 +1874,8 @@ mod tests {
                 | "prim_kont_encode"
                 | "prim_kont_resume"
                 | "prim_proc_collect"
-                | "prim_proc_pipeline" => &["IO"],
+                | "prim_proc_pipeline"
+                | "prim_fs_call" => &["IO"],
                 "error" | "fatal" => &["Exn"],
                 _ => &[],
             };

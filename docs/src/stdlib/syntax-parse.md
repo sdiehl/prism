@@ -23,7 +23,7 @@ A source-level parse failure, preserving whether lexing or parsing refused the i
 
 ### `parse_program_tokens`
 
-```prism,sig,h-dd64e6bb94614c9fbbf03b13f86d2d5481cb5bcc2c1b8af55879ef8f6f53b689
+```prism,sig,h-ea2905d674b060d3e0aa61ad1ed224ccb1cf609311d87549e295ffe3187f4307
 parse_program_tokens : (List(Syntax.Token.Token), Int) -> Result(List(Syntax.Ast.Item), Syntax.Diagnostic.Diagnostic)
 ```
 
@@ -31,7 +31,7 @@ Parse an already-laid-out whole-program token stream.
 
 ### `parse_source`
 
-```prism,sig,h-e516a0d9815507d9b3c6105d96f85e42b72b4d851f58f3076115d894533de9ea
+```prism,sig,h-985d9bc9b443cb47bcf983ebaef8f1486143d39bf9621237e276c2ecb2e864bd
 parse_source : (String) -> Result(List(Syntax.Ast.Item), Syntax.Parse.ParseFailure)
 ```
 
@@ -39,7 +39,7 @@ Lex, lay out, and parse one complete Prism source file.
 
 ### `parse_source_budgeted`
 
-```prism,sig,h-85f4a15efd265a8aed83be640b7179f164a841a807d1b3896c49dc2ccf7c6430
+```prism,sig,h-af60091a9f133c88f85f00bbadf05abb5804a1635cee5dbf80c16b9fb488ab90
 parse_source_budgeted : (Int, String) -> Result(List(Syntax.Ast.Item), Syntax.Parse.ParseFailure)
 ```
 
@@ -47,7 +47,7 @@ parse_source_budgeted : (Int, String) -> Result(List(Syntax.Ast.Item), Syntax.Pa
 
 ### `parse_expr_tokens`
 
-```prism,sig,h-e9dabcb5af4001d5927587af718cf7872c841f87239f730b58ef6006100465cf
+```prism,sig,h-370685a019c8d4ea5abdbb2fc7670199e278853e21620e863f29823b6192c713
 parse_expr_tokens : (List(Syntax.Token.Token), Int) -> Result(Syntax.Ast.Sp(Syntax.Ast.Expr), Syntax.Diagnostic.Diagnostic)
 ```
 
@@ -55,7 +55,7 @@ Parse one expression from a token cursor and require complete consumption.
 
 ### `parse_expr_source`
 
-```prism,sig,h-e4e043d1261a29474d73c151d2cd22e5fa4dba4a2d32fb3b2b87ac5475bff38b
+```prism,sig,h-5fcdba32e696886b9859dd66e3213c57349fe3d2e6d8df0ec204f78d04cca87b
 parse_expr_source : (String) -> Result(Syntax.Ast.Sp(Syntax.Ast.Expr), Syntax.Parse.ParseFailure)
 ```
 

@@ -558,7 +558,15 @@ impl Eraser<'_> {
                         return result;
                     }
                 }
-                let m2 = stk.descend(|stk| self.erase_step(stk, m, env)).await;
+                // A stream loop resumes its producer with the Unit answer
+                // of the continue handler. Only a loop driver understands
+                // disposition integers. Leave this handler to normal effect
+                // lowering so break can still escape to the outer handler.
+                let m2 = if match_continue(m).is_some() {
+                    stk.descend(|stk| self.descend_step(stk, m, env)).await
+                } else {
+                    stk.descend(|stk| self.erase_step(stk, m, env)).await
+                };
                 let m_changed = m2.sig() != m.sig();
                 let x2 = if m_changed {
                     TypedBinder::new(x.name(), m2.sig().result().clone())

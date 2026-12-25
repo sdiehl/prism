@@ -11,13 +11,13 @@
 -- ```output
 -- true
 -- ```
-pub fn is_ok(r) =
+pub fn is_ok(r : Result(a, e)) : Bool @ {bounded_stack, noalloc} =
   match r of
     Ok(_x) => true
     Err(_e) => false
 
 -- | True when the result is `Err`.
-pub fn is_err(r) =
+pub fn is_err(r : Result(a, e)) : Bool @ {bounded_stack, noalloc} =
   match r of
     Ok(_x) => false
     Err(_e) => true
@@ -64,7 +64,7 @@ pub fn and_then_result(f, r) =
 -- ```output
 -- 0
 -- ```
-pub fn result_or(d, r) =
+pub fn result_or(d : a, r : Result(a, e)) : a @ {bounded_stack, noalloc} =
   match r of
     Ok(x) => x
     Err(_e) => d
@@ -77,7 +77,7 @@ pub fn result_or(d, r) =
 -- ```output
 -- Err(missing)
 -- ```
-pub fn ok_of_option(err, o) =
+pub fn ok_of_option(err : e, o : Option(a)) : Result(a, e) @ bounded_stack =
   match o of
     None => Err(err)
     Some(x) => Ok(x)
@@ -90,7 +90,7 @@ pub fn ok_of_option(err, o) =
 -- ```output
 -- Some(5)
 -- ```
-pub fn option_of_result(r) =
+pub fn option_of_result(r : Result(a, e)) : Option(a) @ bounded_stack =
   match r of
     Ok(x) => Some(x)
     Err(_e) => None

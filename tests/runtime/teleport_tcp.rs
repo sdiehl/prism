@@ -80,7 +80,7 @@ impl Kid {
 
     fn launch(command: &mut Command) -> Self {
         let mut child = command
-            .stdin(Stdio::null())
+            .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
@@ -131,6 +131,7 @@ impl Kid {
     }
 
     fn finish(mut self) -> Done {
+        drop(self.child.stdin.take());
         let deadline = Instant::now() + BOUND;
         let status = loop {
             match self.child.try_wait().expect("wait on prism run") {
@@ -196,6 +197,20 @@ fn address_of(kid: &mut Kid) -> String {
     line["address ".len()..].to_string()
 }
 
+/// Start the listener only after the sender can connect. Compiling the
+/// sender while accept is pending can consume the socket deadline under load.
+fn exchange(mut sender: Kid, listen: impl FnOnce() -> Kid) -> (Done, Done) {
+    sender.await_line("ready for address");
+    let mut receiver = listen();
+    let address = address_of(&mut receiver);
+    writeln!(
+        sender.child.stdin.take().expect("sender input"),
+        "{address}"
+    )
+    .expect("send listener address");
+    (sender.finish(), receiver.finish())
+}
+
 fn whole_run() -> String {
     let done = Kid::spawn(&fixture(), &["whole"]).finish();
     assert!(done.ok, "the uninterrupted run failed: {}", done.stderr);
@@ -209,12 +224,11 @@ fn split_run(extra: &[&str]) {
     let program = fixture();
     let mut receiving = vec!["receive"];
     receiving.extend_from_slice(extra);
-    let mut receiver = Kid::spawn(&program, &receiving);
-    let address = address_of(&mut receiver);
-    let mut sending = vec!["send", address.as_str()];
+    let mut sending = vec!["send", "-"];
     sending.extend_from_slice(extra);
-    let sent = Kid::spawn(&program, &sending).finish();
-    let landed = receiver.finish();
+    let (sent, landed) = exchange(Kid::spawn(&program, &sending), || {
+        Kid::spawn(&program, &receiving)
+    });
 
     assert!(sent.ok, "sender failed: {}", sent.stderr);
     assert!(landed.ok, "receiver failed: {}", landed.stderr);
@@ -278,10 +292,9 @@ fn replay_both_halves_without_a_peer() {
     let dir = TempDir::new("teleport-tcp", "replay");
     let rx = dir.join("receiver.replay");
     let tx = dir.join("sender.replay");
-    let mut listener = Kid::recording(&program, &["receive"], &rx);
-    let address = address_of(&mut listener);
-    let sender = Kid::recording(&program, &["send", &address], &tx).finish();
-    let receiver = listener.finish();
+    let (sender, receiver) = exchange(Kid::recording(&program, &["send", "-"], &tx), || {
+        Kid::recording(&program, &["receive"], &rx)
+    });
     assert!(
         sender.ok && receiver.ok,
         "{} {}",
@@ -320,10 +333,9 @@ fn an_envelope_from_other_code_is_refused_rather_than_landed() {
     let other = dir.join("teleport_tcp.pr");
     std::fs::write(&other, variant).expect("write the variant");
 
-    let mut receiver = Kid::spawn(&fixture(), &["receive"]);
-    let address = address_of(&mut receiver);
-    let sent = Kid::spawn(&other, &["send", address.as_str()]).finish();
-    let landed = receiver.finish();
+    let (sent, landed) = exchange(Kid::spawn(&other, &["send", "-"]), || {
+        Kid::spawn(&fixture(), &["receive"])
+    });
 
     // Delivery succeeded: the envelope crossed the socket and was refused after
     // it arrived, which is the only place code identity can be checked.

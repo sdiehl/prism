@@ -55,7 +55,7 @@ instance contravariantComparison : Contravariant(Comparison)
 
 ### `mk_predicate`
 
-```prism,sig,h-691291febfc27a35602405e6135353c9a4492cf2b8a0a63d0f05e51a11565116
+```prism,sig,h-c252ec0cb48ef55b93a67cfafacd9e97953fa9091e2d5e26af746eae7b4e1b8f
 mk_predicate : forall a. ((a) -> Bool) -> Data.Contravariant.Predicate(a)
 ```
 
@@ -80,7 +80,7 @@ let evens = contramap(\(s) -> str_len(s), mk_predicate(\(n) -> n % 2 == 0))
 
 ### `mk_comparison`
 
-```prism,sig,h-50910ecd3cb6d110e21573b420fac6e433a04115d56b5b9d7bcc14ff86bcfc98
+```prism,sig,h-e71ca414dad2e44af846beb80d67fb46002beef30376980502d46b1072a0b3f8
 mk_comparison : forall a. ((a, a) -> Int) -> Data.Contravariant.Comparison(a)
 ```
 

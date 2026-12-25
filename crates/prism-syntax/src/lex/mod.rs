@@ -1,3 +1,4 @@
+pub(crate) use token::integer_base;
 mod token;
 
 pub mod highlight;

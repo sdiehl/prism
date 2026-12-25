@@ -39,7 +39,7 @@ fn closed_tail(p : Sp(Pat)) : Option(List(Sp(Pat))) =
   else
     closed_list(p)
 
-fn bare(p : Sp(Pat)) : Bool =
+fn bare(p : Sp(Pat)) : Bool @ {bounded_stack, noalloc} =
   match node_of(p) of
     POr(_) => false
     _ => true
@@ -77,14 +77,14 @@ fn or_items(alts : List(Sp(Pat)), first : Bool) : List(Doc) =
       else
         Cons(ltext(" | "), Cons(pat_doc(a), or_items(rest, false)))
 
-fn suffix_text(s : Suffix) : String =
+fn suffix_text(s : Suffix) : String @ bounded_stack =
   match s of
     SufNone => ""
     SufI64 => "i64"
     SufU64 => "u64"
 
 -- A lone tuple element keeps its comma.
-fn tuple_docs(items : List(Doc)) : List(Doc) =
+fn tuple_docs(items : List(Doc)) : List(Doc) @ bounded_stack =
   match items of
     [only] => [LCat([only, ltext(",")])]
     _ => items

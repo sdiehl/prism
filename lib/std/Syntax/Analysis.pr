@@ -49,7 +49,7 @@ fn an_var_use(n : Sp(Expr)) : List((String, Span)) =
 pub fn an_var_names(e : Sp(Expr)) : List(String) =
   an_dedup(map(an_use_name, an_var_uses(e)), Nil)
 
-fn an_use_name(u : (String, Span)) : String =
+fn an_use_name(u : (String, Span)) : String @ {bounded_stack, noalloc} =
   match u of
     (name, _) => name
 
@@ -62,7 +62,7 @@ pub fn an_calls(e : Sp(Expr)) : List(Sp(Expr)) = filter(an_is_call, an_nodes(e))
 
 -- | Whether a node is an application. The predicate `an_calls` filters on, made
 -- public so a rewrite can scope a rule to call sites without restating it.
-pub fn an_is_call(n : Sp(Expr)) : Bool =
+pub fn an_is_call(n : Sp(Expr)) : Bool @ {bounded_stack, noalloc} =
   match node_of(n) of
     ECall(_, _) => true
     _ => false
@@ -73,7 +73,7 @@ pub fn an_is_call(n : Sp(Expr)) : Bool =
 pub fn an_call_targets(e : Sp(Expr)) : List(String) =
   concat_map(an_call_target, an_nodes(e))
 
-fn an_call_target(n : Sp(Expr)) : List(String) =
+fn an_call_target(n : Sp(Expr)) : List(String) @ bounded_stack =
   match node_of(n) of
     ECall(f, _) =>
       match node_of(f) of
@@ -115,7 +115,7 @@ pub type ExprCensus = ExprCensus {
 pub fn an_census(e : Sp(Expr)) : ExprCensus =
   lay_summarize(expr_layer(), an_measure, an_add, an_zero(), e)
 
-fn an_zero() : ExprCensus =
+fn an_zero() : ExprCensus @ bounded_stack =
   ExprCensus {
     nodes = 0,
     vars = 0,
@@ -124,7 +124,12 @@ fn an_zero() : ExprCensus =
     holes = 0
   }
 
-fn an_one(vars : Int, calls : Int, binds : Int, holes : Int) : ExprCensus =
+fn an_one(
+  vars : Int,
+  calls : Int,
+  binds : Int,
+  holes : Int
+) : ExprCensus @ bounded_stack =
   ExprCensus {
     nodes = 1,
     vars = vars,
@@ -146,7 +151,7 @@ fn an_measure(n : Sp(Expr)) : ExprCensus =
     EComp(_, _, _, _) => an_one(0, 0, 1, 0)
     _ => an_one(0, 0, 0, 0)
 
-fn an_add(a : ExprCensus, b : ExprCensus) : ExprCensus =
+fn an_add(a : ExprCensus, b : ExprCensus) : ExprCensus @ bounded_stack =
   ExprCensus {
     nodes = a.nodes + b.nodes,
     vars = a.vars + b.vars,

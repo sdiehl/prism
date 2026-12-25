@@ -101,7 +101,7 @@ pub fn rn_mentions(text : String, name : String) : Result(List(Span), LexError) 
     Ok(raw) =>
       Ok(map(token_span, filter(\(t) -> rn_names(t, name), raw.tokens)))
 
-fn token_span(t : Token) : Span = t.span
+fn token_span(t : Token) : Span @ {bounded_stack, noalloc} = t.span
 
 fn rn_names(t : Token, name : String) : Bool =
   match t.value of
@@ -191,7 +191,7 @@ fn rn_plan_complete(
         Some(s) => Err(RnBinderInDocument(from, s))
         None => Ok(map(\(u) -> ed_replace(u.span, to), uses))
 
-fn use_span(u : RnUse) : Span = u.span
+fn use_span(u : RnUse) : Span @ {bounded_stack, noalloc} = u.span
 
 -- The first mention that is not one of the recorded reference spans.
 fn rn_stray(refs : List(Span), mentions : List(Span)) : Option(Span) =

@@ -233,7 +233,7 @@ mod depth_tests {
             );
             assert_eq!(ty, ty.clone());
             assert_eq!(fmt_ty(&ty).matches("Box(").count(), DEPTH);
-            assert_eq!(fmt_pat_inline(&pat).matches("Box(").count(), DEPTH);
+            assert_eq!(fmt_pat_inline(&fmt, &pat).matches("Box(").count(), DEPTH);
         });
     }
 }

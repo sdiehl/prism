@@ -189,7 +189,7 @@ pub fn check_world_cmd(
             .parent()
             .map_or_else(|| PathBuf::from("."), Path::to_path_buf);
         let (full, roots, name, _) = resolve_input(&manifest, cfg)?;
-        crate::check_on(&full, &roots).map_err(|e| (e, full.clone(), name.clone()))?;
+        crate::check_on_in(&full, &roots, cfg).map_err(|e| (e, full.clone(), name.clone()))?;
         let lineage = BuildLineage::collect(BuildLineageInput {
             request: BuildRequest {
                 kind: RequestKind::CheckWorld,
@@ -214,7 +214,7 @@ pub fn check_world_cmd(
         let gates = PackageGates {
             check: GateStatus::Passed,
             example: example_gate(&package_dir, cfg),
-            doctests: doctest_gate(&manifest),
+            doctests: doctest_gate(&manifest, cfg),
             replay: replay_gate(&package_dir, cfg),
             docs: docs_gate(&package_dir),
             usage: usage.status,
@@ -300,8 +300,9 @@ fn example_gate(package_dir: &Path, cfg: &crate::Config) -> GateStatus {
 
 // The doctest gate: run the doctests in the package's doc comments through the docs
 // machinery. A package with no doctests is not-run.
-fn doctest_gate(manifest: &Path) -> GateStatus {
-    let Ok((modules, roots, base, _, title, description)) = resolve_docs_input(manifest) else {
+fn doctest_gate(manifest: &Path, cfg: &crate::Config) -> GateStatus {
+    let Ok((modules, roots, base, _, title, description)) = resolve_docs_input(manifest, cfg)
+    else {
         return GateStatus::NotRun;
     };
     let Ok(generated) =
@@ -345,7 +346,8 @@ fn replay_gate(package_dir: &Path, cfg: &crate::Config) -> GateStatus {
 // stable across unrelated stdlib and compiler churn.
 fn docs_gate(package_dir: &Path) -> GateStatus {
     let docs_dir = package_dir.join(PACKAGE_DOCS_DIR);
-    let manifest_path = crate::lineage::docs_manifest_path(&docs_dir);
+    let manifest_path =
+        crate::lineage::discover_sidecar(crate::lineage::docs_manifest_path(&docs_dir));
     if !manifest_path.is_file() {
         return GateStatus::NotRun;
     }
@@ -437,13 +439,15 @@ fn first_diff_line(committed: &str, regenerated: &str) -> String {
     }
 }
 
-// The `.plineage` run sidecars directly under `dir`, sorted for determinism.
+// The `.prl` run sidecars directly under `dir`, sorted for determinism.
 fn lineage_sidecars_in(dir: &Path) -> Vec<PathBuf> {
     let mut out = Vec::new();
     if let Ok(entries) = fs::read_dir(dir) {
         for entry in entries.flatten() {
             let p = entry.path();
-            if p.extension().and_then(OsStr::to_str) == Some(LINEAGE_EXTENSION) {
+            if crate::lineage::has_sidecar_extension(&p)
+                && crate::lineage::discover_sidecar(p.with_extension(LINEAGE_EXTENSION)) == p
+            {
                 out.push(p);
             }
         }

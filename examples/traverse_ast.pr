@@ -1,0 +1,86 @@
+-- One derived traversal, two passes over a recursive AST. `deriving (Traverse)`
+-- gives `traverse_children(x, visit)`: it rebuilds a node from its immediate
+-- children, running `visit` on each in order and threading whatever effects
+-- `visit` performs. A pass states only the constructors it cares about and
+-- hands every other node to the derived walk, so adding a constructor to `Expr`
+-- touches no existing pass.
+--
+-- The row alias `Pass` names what an optimization may do: count its rewrites
+-- and refuse an unbound variable. `inline` performs one of the two, `fold`
+-- the other, and `optimize` runs both under the alias.
+--
+-- Prints:
+--   let x = 2 + 3 in x * (x + 0)  =>  25  (4 folds)
+--   let x = 4 in let x = x * 2 in -x  =>  -8  (2 folds)
+--   (a + 0) * 1  =>  unbound variable a
+
+import Control.State (State, get, put, run_state)
+import Syntax.Format.Text (paren_if)
+
+type Expr
+  = Num(Int)
+  | Var(String)
+  | Add(Expr, Expr)
+  | Mul(Expr, Expr)
+  | Neg(Expr)
+  | Let(String, Expr, Expr)
+  deriving (Traverse)
+
+error Unbound(String)
+
+alias Pass = {State(Int), Unbound}
+
+fn lookup(env : List((String, Expr)), x : String) : Expr ! {Unbound} =
+  match env of
+    [] => throw Unbound(x)
+    (y, value) :: rest =>
+      if x == y then
+        value
+      else
+        lookup(rest, x)
+
+-- Replace every variable by its definition. Only the two binding forms need a
+-- case: a `let` extends the environment and disappears.
+fn inline(env : List((String, Expr)), e : Expr) : Expr ! {Unbound} =
+  match e of
+    Var(x) => lookup(env, x)
+    Let(x, value, body) => inline(Cons((x, inline(env, value)), env), body)
+    other => traverse_children(other, \(child) -> inline(env, child))
+
+fn folded(e : Expr) : Expr ! {State(Int)} =
+  put(get() + 1)
+  e
+
+-- Constant folding, bottom up: fold the children first, then this node.
+fn fold(e : Expr) : Expr ! {State(Int)} =
+  match traverse_children(e, fold) of
+    Add(Num(a), Num(b)) => folded(Num(a + b))
+    Mul(Num(a), Num(b)) => folded(Num(a * b))
+    Neg(Num(a)) => folded(Num(-a))
+    other => other
+
+fn optimize(e : Expr) : Expr ! {Pass} = fold(inline([], e))
+
+fn render(e : Expr) : String = render_at(0, e)
+
+fn render_at(level : Int, e : Expr) : String =
+  match e of
+    Num(n) => show(n)
+    Var(x) => x
+    Add(a, b) => paren_if(level > 1, "{render_at(1, a)} + {render_at(2, b)}")
+    Mul(a, b) => paren_if(level > 2, "{render_at(2, a)} * {render_at(3, b)}")
+    Neg(a) => "-{render_at(3, a)}"
+    Let(x, value, body) =>
+      paren_if(level > 0, "let {x} = {render(value)} in {render(body)}")
+
+fn report(e : Expr) : Unit ! {IO} =
+  try
+    let (out, folds) = run_state(0, \() -> optimize(e))
+    println("{render(e)}  =>  {render(out)}  ({folds} folds)")
+  catch
+    Unbound(x) => println("{render(e)}  =>  unbound variable {x}")
+
+fn main() : Unit ! {IO} =
+  report(Let("x", Add(Num(2), Num(3)), Mul(Var("x"), Add(Var("x"), Num(0)))))
+  report(Let("x", Num(4), Let("x", Mul(Var("x"), Num(2)), Neg(Var("x")))))
+  report(Mul(Add(Var("a"), Num(0)), Num(1)))

@@ -58,7 +58,7 @@ The fold over it is the whole point: a term's own traversal decides which tokens
 
 ### `bind_index`
 
-```prism,sig,h-6c6b1768193932f7dffe79f44f99f846ebd948787ef88757464e4bc8d1bb5e58
+```prism,sig,h-4b402f6c67eaaa61afd65e5398da245cd2f32bf476d03e8766db9442a4aae5a4
 bind_index : (Int) -> Data.Bind.Index
 ```
 
@@ -74,7 +74,7 @@ bind_index_int(bind_index(2))
 
 ### `bind_level`
 
-```prism,sig,h-8614b9acf258c41f53c2803eaf14f4eefe33e43ded774c694a25b3b59bbaaf66
+```prism,sig,h-893004f94c73ce6ff1cd928ebd011652cee971bc14d66a87697522da13af9383
 bind_level : (Int) -> Data.Bind.Level
 ```
 
@@ -90,7 +90,7 @@ bind_level_int(bind_level(2))
 
 ### `bind_index_int`
 
-```prism,sig,h-36d23b226ae0a7b12269f38bb4d9437a9f99955f9fa3cf2b09837ed038d21eff
+```prism,sig,h-1bd0d115f0f6c988179d90ea5f78202894c30a58b8b571f9bf30905d21eccc61
 bind_index_int : (Data.Bind.Index) -> Int
 ```
 
@@ -98,7 +98,7 @@ The raw distance carried by an `Index`. One of the two ways out.
 
 ### `bind_level_int`
 
-```prism,sig,h-e3d3a2b3404fffa41ec7fbdec19de54ceea119929c982e7d1c390fc66ac54541
+```prism,sig,h-9b357b720681bafabbf1a95d328ee9b38e208350f4a8333410c7dbf5b6de8324
 bind_level_int : (Data.Bind.Level) -> Int
 ```
 
@@ -106,7 +106,7 @@ The raw distance carried by a `Level`. One of the two ways out.
 
 ### `bind_index_at`
 
-```prism,sig,h-2175d818449c4a23d0af33b8dcd9cf78ca67ffc52a0da64c5b3b98787ef22ae4
+```prism,sig,h-70b871fcd6ee95a4c7690e888323aaf99e48bf9095abfd39138a0270a5db705d
 bind_index_at : (Int, Data.Bind.Level) -> Data.Bind.Index
 ```
 
@@ -124,7 +124,7 @@ bind_index_int(bind_index_at(3, bind_level(0)))
 
 ### `bind_level_at`
 
-```prism,sig,h-27ac2326df53c110cc8d168484a7def677d4925ac8aa547b9a48cbdfbd547f58
+```prism,sig,h-7526319bdb451da6a33b76b5a72fe966fec835010bdd9b7f85d492b0614a5ff7
 bind_level_at : (Int, Data.Bind.Index) -> Data.Bind.Level
 ```
 
@@ -247,7 +247,7 @@ match bind_index_of(bind_push_names(bind_empty, ["x", "y"]), "y") of
 
 ### `bind_level_of`
 
-```prism,sig,h-e86cb2125baa15b52368047dfb53f3f6d2796252334e8eb7bbb3a4b65ba68534
+```prism,sig,h-623a5c46b1b5d5ad90b28b67d4379a3c916259dd9735b48ad5b9528ba541f490
 bind_level_of : forall a. (Data.Bind.BindEnv(a), String) -> Option(Data.Bind.Level)
 ```
 
@@ -255,7 +255,7 @@ The level of the innermost binder named `name`, or `None` when the name is free 
 
 ### `bind_slot_at`
 
-```prism,sig,h-c53186c8c9cd212bc42da2268d1bcd729f8a97a4a5f02e21a7994c7d858b8bd6
+```prism,sig,h-e66782924add1e6b670c22dd0cd39a27416eaa72da66493ff9f8bebf1dc422f7
 bind_slot_at : forall a. (Data.Bind.BindEnv(a), Data.Bind.Index) -> Option((String, a))
 ```
 
@@ -263,7 +263,7 @@ The binder an index points at, name and payload, or `None` when the index escape
 
 ### `bind_at`
 
-```prism,sig,h-e7433ce311b81870cb1c085553f1c4cbc5d31e76077ea1707b884bfddc8445a5
+```prism,sig,h-b43771797e850beedef7f6116e896a7a5a97e371befb55c98780cef4adb88588
 bind_at : forall a. (Data.Bind.BindEnv(a), Data.Bind.Index) -> Option(a)
 ```
 
@@ -271,7 +271,7 @@ The payload an index points at.
 
 ### `bind_name_at`
 
-```prism,sig,h-86fff7a58c25c4d9b422337ac42bd7e5cb8cc1c150047427b0e6cd4b9a94aa42
+```prism,sig,h-d71f80e679c1a8be811aafeab546fd164b40d7627d85e1bd3cc7a10a528a36e5
 bind_name_at : forall a. (Data.Bind.BindEnv(a), Data.Bind.Index) -> Option(String)
 ```
 
@@ -279,7 +279,7 @@ The name an index points at, which is what an error message wants back.
 
 ### `bind_at_level`
 
-```prism,sig,h-c42a942c74f7986e4e78b916dbf06ed65dcb1c8faf8d28dd035af52ac7c96714
+```prism,sig,h-0c68fadbc43f28f9b26ec4b17db4c1c339b90b119021ef414716eb18aba49c59
 bind_at_level : forall a. (Data.Bind.BindEnv(a), Data.Bind.Level) -> Option(a)
 ```
 
@@ -295,7 +295,7 @@ Some(10)
 
 ### `bind_name_at_level`
 
-```prism,sig,h-3bcbac8a2820f7a982e26ee5ed11783583d20671993abebea31bc023a1145817
+```prism,sig,h-59fbcd90246b18328d6aac5c23641f0a4e5ac1ca08085e81c9489d714b83736e
 bind_name_at_level : forall a. (Data.Bind.BindEnv(a), Data.Bind.Level) -> Option(String)
 ```
 
@@ -329,7 +329,7 @@ Skeletons concatenate with no separator, so a digit run sitting beside a neighbo
 
 ### `bind_nameless`
 
-```prism,sig,h-2e27e94315fee30fb7e2c433b3cd9cff8b1c42dfe2961037a22f163055fbe57f
+```prism,sig,h-313a791e903a9968bee06d217fc973654c2c162a6e6345b3aa50af832f5b47e5
 bind_nameless : ((String) -> String, Data.Bind.Nameless) -> String
 ```
 
@@ -347,7 +347,7 @@ bind_nameless(\(x) -> x, NScope(["a"], NSeq([NTok("lam"), NRef("a")])))
 
 ### `bind_nameless_show`
 
-```prism,sig,h-1e47e709640ccd88a40efa887852aa1f9e1555cdb958cf38d6ede7cc03a038c5
+```prism,sig,h-ab062a9b2160bdbafcd4e12c61be9415e10fd04c235b46d0d83e27a5fd67064f
 bind_nameless_show : (Data.Bind.Nameless) -> String
 ```
 
@@ -365,7 +365,7 @@ f4:freeb0;
 
 ### `bind_alpha_eq`
 
-```prism,sig,h-79fc42c85f78d852170b10d27dc12c14c16fcf56b029a42c952ec432dbdc8820
+```prism,sig,h-946490e1aa340874c206773577af7c6d9bcd4e43c016d803e8eb66703ee0b782
 bind_alpha_eq : (Data.Bind.Nameless, Data.Bind.Nameless) -> Bool
 ```
 

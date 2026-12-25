@@ -8,7 +8,7 @@
 -- across alternatives: the search state IS a regex, and matching is a fold.
 --
 -- nullable(r) decides emptiness; deriv(c, r) is the calculus rule for each
--- constructor; matches(re, s) folds deriv over the codepoints of s.
+-- constructor; matches(re, s) folds deriv over the characters of s.
 --
 -- Expected output:
 --   true
@@ -20,7 +20,7 @@
 type Re
   = Eps
   | Nul
-  | Chr(Int)
+  | Chr(Char)
   | Seq(Re, Re)
   | Alt(Re, Re)
   | Star(Re)
@@ -36,8 +36,8 @@ fn nullable(r) : Bool =
     Alt(a, b) => or(nullable(a), nullable(b))
     Star(_) => true
 
--- The Brzozowski derivative of r with respect to codepoint c.
-fn deriv(c, r) : Re =
+-- The Brzozowski derivative of r with respect to the character c.
+fn deriv(c : Char, r : Re) : Re =
   match r of
     Eps => Nul
     Nul => Nul
@@ -54,19 +54,14 @@ fn deriv(c, r) : Re =
     Alt(a, b) => Alt(deriv(c, a), deriv(c, b))
     Star(a) => Seq(deriv(c, a), Star(a))
 
--- Fold deriv over s's codepoints, then test for empty-string membership.
-fn matches(re, s) : Bool =
-  var r := re
-  var i := 0
-  while i < str_len(s) do
-    r := deriv(char_at(s, i), r)
-    i += 1
-  nullable(r)
+-- Fold deriv over s's characters, then test for empty-string membership.
+fn matches(re : Re, s : String) : Bool =
+  nullable(foldl(\(r, c) -> deriv(c, r), re, chars(s)))
 
 fn main() : Unit ! {IO} =
   -- (a|b)* c
-  let ab = Star(Alt(Chr(ord('a')), Chr(ord('b'))))
-  let re = Seq(ab, Chr(ord('c')))
+  let ab = Star(Alt(Chr('a'), Chr('b')))
+  let re = Seq(ab, Chr('c'))
   println(matches(re, "c"))
   println(matches(re, "aac"))
   println(matches(re, "abbc"))

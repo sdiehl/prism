@@ -103,11 +103,11 @@ fn four_verb_loop_over_the_tiles_pipeline() {
     let p = dir.path();
 
     // 1. record.
-    record(p, "run.replay", "old.plineage");
+    record(p, "run.replay", "old.prl");
 
     // 2. `lineage why summary.json`: the write explains itself from the sidecar,
     // naming the config and the tiles it read.
-    let why = prism(p, &["lineage", "why", "old.plineage", "summary.json"]);
+    let why = prism(p, &["lineage", "why", "old.prl", "summary.json"]);
     assert!(
         why.status.success(),
         "why failed: {}",
@@ -129,7 +129,7 @@ fn four_verb_loop_over_the_tiles_pipeline() {
 
     // 3. `lineage verify --replay`: a fresh run reproduces its trace, stdout, and
     // file digests.
-    let verify = prism(p, &["lineage", "verify", "old.plineage", "--replay"]);
+    let verify = prism(p, &["lineage", "verify", "old.prl", "--replay"]);
     assert!(
         verify.status.success(),
         "verify --replay failed: {}",
@@ -151,12 +151,12 @@ fn four_verb_loop_over_the_tiles_pipeline() {
             "--record",
             "run.replay",
             "--lineage",
-            "new.plineage",
+            "new.prl",
         ],
     );
     assert!(out.status.success(), "re-record failed");
 
-    let diff = prism(p, &["diff", "old.plineage", "new.plineage"]);
+    let diff = prism(p, &["diff", "old.prl", "new.prl"]);
     assert!(
         !diff.status.success(),
         "a moved node must make diff exit nonzero so it can gate CI"
@@ -184,10 +184,10 @@ fn four_verb_loop_over_the_tiles_pipeline() {
 
     // Restoring the tile makes the run reproduce the original lineage byte for byte.
     fs::write(p.join("tiles/north.gray"), NORTH_ORIGINAL).unwrap();
-    record(p, "run.replay", "restored.plineage");
+    record(p, "run.replay", "restored.prl");
     assert_eq!(
-        fs::read_to_string(p.join("old.plineage")).unwrap(),
-        fs::read_to_string(p.join("restored.plineage")).unwrap(),
+        fs::read_to_string(p.join("old.prl")).unwrap(),
+        fs::read_to_string(p.join("restored.prl")).unwrap(),
         "restoring the tile restores the sidecar exactly"
     );
 }

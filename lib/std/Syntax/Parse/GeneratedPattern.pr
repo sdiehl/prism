@@ -25,11 +25,11 @@ pub type GeneratedFieldReceipt = GFShorthand | GFExplicit(GeneratedPatternReceip
 
 type GeneratedFieldDone = FieldDone(PatField, GeneratedFieldReceipt)
 
-fn pattern_value(done : GeneratedPatternDone) : Sp(Pat) =
+fn pattern_value(done : GeneratedPatternDone) : Sp(Pat) @ {bounded_stack, noalloc} =
   match done of
     PatternDone(value, _) => value
 
-fn pattern_receipt(done : GeneratedPatternDone) : GeneratedPatternReceipt =
+fn pattern_receipt(done : GeneratedPatternDone) : GeneratedPatternReceipt @ {bounded_stack, noalloc} =
   match done of
     PatternDone(_, receipt) => receipt
 

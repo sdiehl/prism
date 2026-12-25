@@ -164,7 +164,7 @@ intmap_size(intmap_from_list([(1i64, "a"), (2i64, "b")]))
 
 ### `intmap_is_empty`
 
-```prism,sig,h-61ce6657004e26e470fbc7fc1bd8ec092ae10415f5fbb307212a54c4f8ce961b
+```prism,sig,h-f3188a6fc0882a6e9bed82554d22317d138cbca8e8ee3dfef70abd0f4e3175ee
 intmap_is_empty : forall a. (Data.IntMap.IntMap(a)) -> Bool
 ```
 

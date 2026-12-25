@@ -1,0 +1,57 @@
+-- | A derivation points only to existing premises. Each id is local to one trace.
+import Data.Map (map_empty, map_member, map_lookup, map_insert, map_size)
+import Data.Foldable (all)
+import Data.List (append, reverse)
+import Data.Set (set_empty, set_member, set_insert)
+
+-- | A fact with ordered references to earlier facts.
+pub type Reason(a) = Reason { fact: a, premises: List(Int) } deriving (Eq, Show)
+
+opaque type Trace(a) = Trace(Map(Int, Reason(a)))
+
+-- | Begin an empty derivation.
+pub fn empty_trace() : Trace(a) @ bounded_stack = Trace(map_empty)
+
+-- | Reuse the new trace to refer to the returned id.
+pub fn explain_by(
+  t : Trace(a),
+  fact : a,
+  premises : List(Int)
+) : Option((Int, Trace(a))) =
+  match t of
+    Trace(m) =>
+      if all(\(i) -> map_member(i, m), premises) then
+        let id = map_size(m)
+        Some((
+            id,
+            Trace(
+                map_insert(id, Reason { fact = fact, premises = premises }, m),
+              ),
+          ))
+      else
+        None
+
+fn visit(m : Map(Int, Reason(a)), pending, seen, acc) =
+  match pending of
+    [] => Some(acc)
+    id :: rest =>
+      if set_member(id, seen) then
+        visit(m, rest, seen, acc)
+      else
+        match map_lookup(id, m) of
+          None => None
+          Some(r) =>
+            visit(
+                m,
+                append(r.premises, rest),
+                set_insert(id, seen),
+                Cons((id, r), acc),
+              )
+
+-- | Return the requested reason and its premises once each, in discovery order.
+pub fn explanation(t : Trace(a), id : Int) : Option(List((Int, Reason(a)))) =
+  match t of
+    Trace(m) =>
+      match visit(m, [id], set_empty, []) of
+        None => None
+        Some(rs) => Some(reverse(rs))

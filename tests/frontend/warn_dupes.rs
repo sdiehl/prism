@@ -69,6 +69,19 @@ fn reimplementing_a_stdlib_function_names_it() {
     );
 }
 
+// A parameterless definition returning the literal a library constant also
+// returns. The two share a value, with no behavior a call would replace.
+const CONSTANT: &str = include_str!("../fixtures/programs/unformatted/warn_dupes/constant.pr");
+
+#[test]
+fn a_constant_is_not_a_reimplementation() {
+    let msgs = check(CONSTANT, WarnDupes::Off, WarnDupes::Warn).expect("program type checks");
+    assert!(
+        !msgs.iter().any(|m| m.contains("reimplements")),
+        "a literal body must not be flagged, got {msgs:?}"
+    );
+}
+
 #[test]
 fn stdlib_reimplementation_is_flagged_by_default() {
     // The stdlib-dupe warning ships on: the shipped-default config flags it with no

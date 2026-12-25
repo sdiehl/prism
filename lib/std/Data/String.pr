@@ -250,7 +250,7 @@ pub fn slice_bytes(s, lo, hi, buf) =
 -- ```output
 -- bar
 -- ```
-pub fn str_slice(s : String, lo : Int, hi : Int) : String =
+pub fn str_slice(s : String, lo : Int, hi : Int) : String @ bounded_stack =
   prim_str_slice(s, lo, hi)
 
 -- | Strip leading and trailing ASCII whitespace.
@@ -268,7 +268,7 @@ pub fn trim(s : String) : String =
 -- String is valid UTF-8. Advance only from a leading byte and decode
 -- non-ASCII scalars through the same primitive as indexed character access.
 -- lint: allow(L0108)
-fn scalar_width(b : Int) : Int =
+fn scalar_width(b : Int) : Int @ {bounded_stack, noalloc} =
   if b < 128 then
     1
   elif b < 224 then

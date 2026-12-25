@@ -92,21 +92,21 @@ pub fn expr_children(e : Sp(Expr)) : List(Sp(Expr)) =
 
 -- | The `Expr` children carried by one match arm: the guard when present,
 -- then the body.
-fn arm_children(a : Arm) : List(Sp(Expr)) =
+fn arm_children(a : Arm) : List(Sp(Expr)) @ bounded_stack =
   match a.guard of
     Some(g) => [g, a.body]
     None => [a.body]
 
-fn named_value(f : NamedExpr) : Sp(Expr) = f.value
+fn named_value(f : NamedExpr) : Sp(Expr) @ {bounded_stack, noalloc} = f.value
 
-fn update_value(u : PathUpdate) : Sp(Expr) =
+fn update_value(u : PathUpdate) : Sp(Expr) @ {bounded_stack, noalloc} =
   match u.op of
     POSet(v) => v
     POModify(v) => v
 
 -- | The `Expr` children of one optic path step: the index or filter it
 -- carries, if any.
-fn step_children(s : PathStep) : List(Sp(Expr)) =
+fn step_children(s : PathStep) : List(Sp(Expr)) @ bounded_stack =
   match s of
     PSField(_) => []
     PSEach => []
@@ -120,12 +120,12 @@ fn update_children(u : PathUpdate) : List(Sp(Expr)) =
   append(concat_map(step_children, u.path), [update_value(u)])
 
 -- | The default expression of one parameter, if it has one.
-fn param_default(p : Param) : List(Sp(Expr)) =
+fn param_default(p : Param) : List(Sp(Expr)) @ bounded_stack =
   match p.dflt of
     Some(d) => [d]
     None => []
 
-fn handler_body(h : HandlerArm) : Sp(Expr) =
+fn handler_body(h : HandlerArm) : Sp(Expr) @ {bounded_stack, noalloc} =
   match h of
     HReturn(_, body) => body
     HOp(_, _, _, body) => body
@@ -134,9 +134,9 @@ fn handler_body(h : HandlerArm) : Sp(Expr) =
     HNever(_, _, body) => body
     HFinally(body) => body
 
-fn catch_body(c : CatchArm) : Sp(Expr) = c.body
+fn catch_body(c : CatchArm) : Sp(Expr) @ {bounded_stack, noalloc} = c.body
 
-fn qual_children(q : Qual) : List(Sp(Expr)) =
+fn qual_children(q : Qual) : List(Sp(Expr)) @ bounded_stack =
   match q of
     QGuard(g) => [g]
     QBind(_, src) => [src]
@@ -160,7 +160,7 @@ pub fn expr_rebuild(e : Sp(Expr), cs : List(Sp(Expr))) : Sp(Expr) =
 pub fn expr_layer() : Layer(Sp(Expr)) =
   Layer { kids = expr_children, rebuild = expr_rebuild }
 
-fn wk_leaf(e : Expr, cs : List(Sp(Expr))) : Option(Expr) =
+fn wk_leaf(e : Expr, cs : List(Sp(Expr))) : Option(Expr) @ bounded_stack =
   match cs of
     [] => Some(e)
     _ => None
@@ -452,7 +452,7 @@ fn wk_handlers(
             Some(tl) => Some(Cons(wk_handler(h, b), tl))
         _ => None
 
-fn wk_handler(h : HandlerArm, b : Sp(Expr)) : HandlerArm =
+fn wk_handler(h : HandlerArm, b : Sp(Expr)) : HandlerArm @ bounded_stack =
   match h of
     HReturn(n, _) => HReturn(n, b)
     HOp(n, ps, k, _) => HOp(n, ps, k, b)
@@ -497,7 +497,7 @@ fn wk_quals(quals : List(Qual), cs : List(Sp(Expr))) : Option(List(Qual)) =
             Some(tl) => Some(Cons(wk_qual(q, v), tl))
         _ => None
 
-fn wk_qual(q : Qual, v : Sp(Expr)) : Qual =
+fn wk_qual(q : Qual, v : Sp(Expr)) : Qual @ bounded_stack =
   match q of
     QGuard(_) => QGuard(v)
     QBind(n, _) => QBind(n, v)
@@ -522,7 +522,7 @@ fn wk_steps(
                 Some(tl) => Some(Cons(wk_step(s, v), tl))
             _ => None
 
-fn wk_step(s : PathStep, v : Sp(Expr)) : PathStep =
+fn wk_step(s : PathStep, v : Sp(Expr)) : PathStep @ bounded_stack =
   match s of
     PSIndex(_) => PSIndex(v)
     PSWhere(_) => PSWhere(v)
@@ -552,7 +552,7 @@ fn wk_updates(
                     )
             _ => None
 
-fn wk_op(o : PathOp, v : Sp(Expr)) : PathOp =
+fn wk_op(o : PathOp, v : Sp(Expr)) : PathOp @ bounded_stack =
   match o of
     POSet(_) => POSet(v)
     POModify(_) => POModify(v)
@@ -574,11 +574,12 @@ fn wk_params(ps : List(Param), cs : List(Sp(Expr))) : Option(List(Param)) =
             None => None
             Some(tl) => Some(Cons(p, tl))
 
-fn wk_param(p : Param, v : Sp(Expr)) : Param = Param { ..p, dflt = Some(v) }
+fn wk_param(p : Param, v : Sp(Expr)) : Param @ bounded_stack =
+  Param { ..p, dflt = Some(v) }
 
 -- | The base case every carrier rebuild shares: the child list must be spent
 -- exactly, so a longer one is a shape mismatch and not a silent truncation.
-fn wk_end(cs : List(Sp(Expr)), done : b) : Option(b) =
+fn wk_end(cs : List(Sp(Expr)), done : b) : Option(b) @ bounded_stack =
   match cs of
     [] => Some(done)
     _ => None

@@ -831,44 +831,52 @@ fn self_parse_accepts_committed_sources() {
     assert!(leak_free(&stderr), "self-parse harness leaked:\n{stderr}");
 }
 
-// The System F example exercises the typechecker core end to end: its seven
-// witness lines are a pinned interpreter fixture, and its silent assertions
-// (substitution capture, alpha equivalence, occurs rejection, meta union then
-// solve) print only on violation, so any extra output here is a regression.
+// The System F example is a bidirectional checker over the solver effect: its
+// eleven report lines are a pinned interpreter fixture, and its silent
+// baselines (capture-avoiding instantiation, alpha equivalence, predicative
+// implicit instantiation, annotation checking, scope rejection) print only on
+// violation, so any extra output here is a regression.
+const SYSTEMF_SHARED_REPORT: &str = indoc! {"
+    id                 : forall a. a -> a
+    id[Int] 42         : Int
+    id true            : Bool
+    higher rank        : (forall a. a -> a) -> Int
+    rank-2 argument    : Int
+    shadowing          : forall a. a -> (forall a'. a' -> a')
+    impredicative      : forall a. a -> a
+"};
+
 #[test]
 fn systemf_witnesses_pinned() {
     let full = source(Path::new("examples/systemf.pr"));
+    let rejected = indoc! {"
+        infinite type      : error: occurs check: ?1 occurs in ?1 -> ?2
+        escaping variable  : error: type variable a would escape its scope
+        bad application    : error: application expects a function, got Int
+        bad branches       : error: cannot unify Bool with Int
+    "};
     assert_eq!(
         interpreted(&full),
-        indoc! {"
-            id                 : forall a. a -> a
-            id[Int] 42         : Int
-            implicit id true   : Bool
-            higher rank        : (forall a. a -> a) -> Bool
-            union-find         : (forall a. a) -> Int
-            bad application    : error: application expects a function, got Int
-            bad branches       : error: cannot unify Int with Bool
-        "}
+        format!("{SYSTEMF_SHARED_REPORT}{rejected}")
     );
 }
 
-// The DK companion uses the same surface and resolved trees as systemf.pr but
-// replaces union-find unification with ordered existential contexts and the
-// bidirectional checking/subtyping judgments. Its silent baselines pin scope,
-// occurs, annotation, alpha-equivalence, and capture behavior.
+// The ordered-context companion runs the same programs through existential
+// contexts and subtyping. It must accept exactly what the solver-based checker
+// accepts, at the same types, and reject the rest for its own stated reasons:
+// scope is enforced by the context order instead of a separate escape check.
 #[test]
 fn systemf_dk_witnesses_pinned() {
     let full = source(Path::new("examples/systemf_dk.pr"));
+    let rejected = indoc! {"
+        infinite type      : error: occurs check: ?2 occurs in ?2 -> ?3
+        escaping variable  : error: scope escape while solving ?0 := a
+        bad application    : error: application expects a function, got Int
+        bad branches       : error: no subtype rule for Bool <: Int
+    "};
     assert_eq!(
         interpreted(&full),
-        indoc! {"
-            id                 : forall a. a -> a
-            id[Int] 42         : Int
-            higher rank        : (forall a. a -> a) -> Bool
-            impredicative      : forall a. a -> a
-            bad application    : error: application expects a function, got Int
-            bad argument       : error: no subtype rule for Int <: Bool
-        "}
+        format!("{SYSTEMF_SHARED_REPORT}{rejected}")
     );
 }
 

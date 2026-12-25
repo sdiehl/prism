@@ -18,7 +18,7 @@ import Data.String (..)
 pub type Span = Span { lo: Int, hi: Int } deriving (Eq, Show)
 
 -- | The number of bytes a span covers.
-pub fn span_len(s : Span) : Int = s.hi - s.lo
+pub fn span_len(s : Span) : Int @ bounded_stack = s.hi - s.lo
 
 -- | Whether a span is well formed: non-negative start, start at or before end.
 --
@@ -44,7 +44,7 @@ pub type SourceFile = SourceFile {
 
 -- The newline byte, the only line terminator `line_col` counts. It cannot occur
 -- inside a multi-byte character, so counting lines by byte is exact.
-fn src_newline() : Int = 10
+fn src_newline() : Int @ {bounded_stack, noalloc} = 10
 
 -- | The one-based line and column of a byte offset, as a projection over the
 -- text. Offsets past the end clamp to the final position.

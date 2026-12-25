@@ -289,7 +289,7 @@ impl Fmt<'_> {
             let head = format!(
                 "{}{}{} {}",
                 INDENT.repeat(indent + 1),
-                fmt_pat(&a.pat, indent + 1),
+                fmt_pat(self, &a.pat, indent + 1),
                 self.fmt_guard_step(stk, a, indent + 1).await,
                 kw::FAT_ARROW
             );
@@ -323,7 +323,7 @@ impl Fmt<'_> {
             let trail = if is_last { "" } else { "," };
             let p = format!(
                 "{}{}",
-                fmt_pat(&a.pat, indent + 1),
+                fmt_pat(self, &a.pat, indent + 1),
                 self.fmt_guard_step(stk, a, indent + 1).await
             );
             let b_inline = self.fmt_expr_inline_child(stk, &a.body, mode).await;

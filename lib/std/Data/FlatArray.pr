@@ -65,16 +65,17 @@ instance flatI64 : FlatElem(I64)
 -- ```output
 -- 3
 -- ```
-pub fn fa_len(borrow xs : FlatArray(a)) : Int =
+pub fn fa_len(borrow xs : FlatArray(a)) : Int @ bounded_stack =
   match xs of
     FloatArr(b) => tbuf_len(b)
     IntArr(b) => ibuf_len(b)
 
 -- Two consecutive elements fill one 128-bit vector. Check the start against
 -- the last complete pair before passing it to the raw buffer primitive.
-fn pair_width() : Int = 2
+fn pair_width() : Int @ {bounded_stack, noalloc} = 2
 
-fn pair_fits(n : Int, i : Int) : Bool = i >= 0 && i <= n - pair_width()
+fn pair_fits(n : Int, i : Int) : Bool @ bounded_stack =
+  i >= 0 && i <= n - pair_width()
 
 -- | Read a `F64x2` in increasing index order starting at element `i`.
 -- An odd start is allowed. Fail if either element is out of bounds.

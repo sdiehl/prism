@@ -32,7 +32,8 @@ import Syntax.Source (..)
 -- ```output
 -- 9f86d0
 -- ```
-pub fn source_identity(f : SourceFile) : String = f.digest
+pub fn source_identity(f : SourceFile) : String @ {bounded_stack, noalloc} =
+  f.digest
 
 -- | The surface identity of a decoded surface document: the canonical rendering
 -- of its schema tag and item tree with every span erased.

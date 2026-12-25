@@ -32,6 +32,7 @@ struct Local {
 }
 
 struct Lints {
+    warn_shadowing: bool,
     scope: Vec<Local>,
     warnings: Vec<Warning>,
     user_start: usize,
@@ -46,12 +47,34 @@ struct Lints {
 /// prelude); bindings before it are the prelude's and are not reported.
 #[must_use]
 pub fn lint_bindings(prog: &Program, user_start: usize) -> Vec<Warning> {
+    lint_bindings_with_shadowing(prog, user_start, true)
+}
+
+pub(crate) fn lint_bindings_with_shadowing(
+    prog: &Program,
+    user_start: usize,
+    warn_shadowing: bool,
+) -> Vec<Warning> {
     let mut l = Lints {
+        warn_shadowing,
         scope: Vec::new(),
         warnings: Vec::new(),
         user_start,
         deprecated: prog.deprecated.clone(),
     };
+    if warn_shadowing {
+        for binding in prog.bindings.get("").into_iter().flatten() {
+            if let Some(global) = &binding.shadowed_global {
+                if binding.span.start >= user_start {
+                    l.warnings.push(Warning {
+                        span: binding.span,
+                        msg: format!("`{}` shadows global `{global}`", binding.name),
+                        origin: WarningOrigin::Surface,
+                    });
+                }
+            }
+        }
+    }
     for d in &prog.fns {
         if d.span.start >= user_start {
             l.decl(d);
@@ -109,7 +132,8 @@ impl Lints {
     // is a true shadow). A rebind whose RHS consumes the shadowed binding
     // (`let s = f(s)`) passes `check_shadow = false`, since that is intentional.
     fn bind(&mut self, name: &str, span: Span, check_shadow: bool) {
-        if check_shadow
+        if self.warn_shadowing
+            && check_shadow
             && !name.starts_with('_')
             && self.in_user(span)
             && self.scope.iter().any(|b| b.name == name)

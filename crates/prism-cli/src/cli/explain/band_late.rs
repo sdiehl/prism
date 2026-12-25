@@ -139,12 +139,12 @@ pub(super) const ENTRIES: &[Explanation] = &[
     Explanation {
         code: "E7203",
         title: "lineage sidecar error",
-        prose: "A lineage verb could not read or verify a `.plineage` sidecar. Either the file is \
+        prose: "A lineage verb could not read or verify a `.prl` sidecar. Either the file is \
                 not a well-formed sidecar, or it names artifacts that no longer hash to their \
                 recorded digests, or the verb was given arguments it does not accept. A sidecar \
                 is the provenance record for one build or run, so a malformed one is refused \
                 rather than partially trusted.",
-        example: "-- `prism lineage show bogus.plineage` on a file that is not a sidecar:\n--   \
+        example: "-- `prism lineage show bogus.prl` on a file that is not a sidecar:\n--   \
                   Module Error[E7203]: expected ident at line 1 column 2",
         fix: "Point the verb at the sidecar the build actually wrote, or rebuild to regenerate \
               it.",

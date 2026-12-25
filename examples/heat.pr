@@ -1,7 +1,7 @@
 -- Steady state on a square plate. Hold the top edge at one and the
 -- other edges at zero. The two buffers exchange roles after each sweep.
-import Data.Grid (..)
-import Arena (..)
+import Data.Grid (Tensor, grid, cells)
+import Arena (with_arena)
 
 alias Plate = Tensor(Float, {y: 13, x: 13})
 

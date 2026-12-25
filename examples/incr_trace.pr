@@ -15,10 +15,11 @@
 
 import Data.Map (..)
 import Data.List (..)
-import Incr (..)
+import Incr (run_incr_durable_replay, input, memo, get)
 
 fn snap_path() = "target/incr_trace.snap"
 
+-- | Print the score banner from memos whose output is recorded and replayed on a warm run.
 pub fn report() =
   run_incr_durable_replay(snap_path(), "incr-trace-v1") fn
     let scores =
@@ -36,4 +37,5 @@ pub fn report() =
 
 fn banner_line(banner : String, count : Int) = "{banner} ({count} memos)"
 
+-- | Run the report.
 pub fn main() = report()

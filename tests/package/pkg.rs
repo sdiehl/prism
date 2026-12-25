@@ -1116,7 +1116,7 @@ fn docs_manifest_round_trips_and_rejects_stale_and_drifted_inputs() {
     // Generation writes the manifest beside the pages, and it verifies clean.
     let gen = run_docs(&[project.as_os_str(), "--out".as_ref(), out.as_ref()]);
     assert_success(&gen);
-    assert!(out.join("docs.plineage").is_file(), "manifest is written");
+    assert!(out.join("docs.prl").is_file(), "manifest is written");
     let index = fs::read_to_string(out.join("index.md")).unwrap();
     assert!(
         index.starts_with(
@@ -1128,13 +1128,22 @@ fn docs_manifest_round_trips_and_rejects_stale_and_drifted_inputs() {
         !index.contains("API documentation generated from the project's source"),
         "package-specific copy must replace the generic docs blurb:\n{index}"
     );
-    let ok = run_docs(&[
-        project.as_os_str(),
-        "--out".as_ref(),
-        out.as_ref(),
-        "--verify-manifest".as_ref(),
-    ]);
-    assert_success(&ok);
+    let verify = || {
+        run_docs(&[
+            project.as_os_str(),
+            "--out".as_ref(),
+            out.as_ref(),
+            "--verify-manifest".as_ref(),
+        ])
+    };
+    assert_success(&verify());
+    let current = out.join("docs.prl");
+    let legacy = out.join("docs.plineage");
+    fs::rename(&current, &legacy).unwrap();
+    assert_success(&verify());
+    fs::copy(&legacy, &current).unwrap();
+    fs::write(&legacy, "stale").unwrap();
+    assert_success(&verify());
 
     // A tampered page fails verification, naming the changed page by digest.
     let page = out.join("tzdb.md");

@@ -296,7 +296,7 @@ impl Fmt<'_> {
             Expr::Match(s, arms) if cur.synth && arms.len() == 1 => (
                 self.fmt_let_line_step(
                     stk,
-                    &fmt_pat_inline(&arms[0].pat),
+                    &fmt_pat_inline(self, &arms[0].pat),
                     s,
                     indent,
                     cur.span.start,
@@ -311,7 +311,7 @@ impl Fmt<'_> {
                 (
                     self.fmt_let_else_line_step(
                         stk,
-                        &fmt_pat_inline(&arms[0].pat),
+                        &fmt_pat_inline(self, &arms[0].pat),
                         s,
                         &arms[1].body,
                         indent,
@@ -336,7 +336,7 @@ impl Fmt<'_> {
                         format!(
                             "{ind}{} {} = {v}{}",
                             kw::LET,
-                            fmt_pat_inline(p),
+                            fmt_pat_inline(self, p),
                             kw::QUESTION
                         )
                     },

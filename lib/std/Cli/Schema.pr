@@ -1,0 +1,102 @@
+-- | Machine-readable views of a command line.
+--
+-- `Cli` describes a command once and renders it for people. This module renders
+-- the same description for programs: the command tree as a JSON document that a
+-- wrapper, a documentation generator or an editor can read, and a parse stop as
+-- a record with a stable code instead of prose. Both carry `schema_version`, so
+-- a reader can refuse a shape it does not know.
+import Cli (
+  Command, Body, Plain, OptSpec, ArgSpec, Stop, Help, Usage, subcommands,
+  option_specs, argument_specs, reason, error_code, exit_ok, exit_usage
+)
+import Json (Json, JBool, JInt, JStr, JArr, JObj)
+import Data.List (map, append)
+
+-- | The version of the documents this module writes. It changes when a field is
+-- removed or changes meaning, never when one is added.
+pub let schema_version : Int = 1
+
+fn strings(xs) = JArr(map(\(x) -> JStr(x), xs))
+
+fn option_json(s : OptSpec) =
+  JObj([
+      ("long", JStr(s.long)),
+      ("short", JStr(s.short)),
+      ("value", JStr(if s.takes_value then s.meta else "")),
+      ("help", JStr(s.help)),
+      ("choices", strings(s.choices)),
+    ])
+
+fn argument_json(s : ArgSpec) =
+  JObj([
+      ("name", JStr(s.meta)),
+      ("help", JStr(s.help)),
+      ("required", JBool(s.required)),
+    ])
+
+fn leaf_fields(body : Body(a)) =
+  match body of
+    Plain(p) =>
+      [
+          ("options", JArr(map(option_json, option_specs(p)))),
+          ("arguments", JArr(map(argument_json, argument_specs(p)))),
+        ]
+    _ => [("options", JArr(Nil)), ("arguments", JArr(Nil))]
+
+-- | One command and everything under it: its name and summary, the options and
+-- arguments of a leaf, and the commands of a tree, recursively.
+pub fn command_json(cmd : Command(a)) : Json =
+  let kids = JArr(map(command_json, subcommands(cmd)))
+  let head =
+    [("name", JStr(cmd.name)), ("about", JStr(cmd.about)), ("commands", kids)]
+  JObj(append(head, leaf_fields(cmd.body)))
+
+-- | The versioned description of a whole command line.
+--
+-- ```prism
+-- # import Cli (Command, Plain, switch)
+-- # import Json (encode)
+-- # let gc = Command { name = "gc", about = "drop unreachable objects", body = Plain(switch("dry-run", "n", "report only")) }
+-- encode(command_schema(gc))
+-- ```
+-- ```output
+-- {"command":{"about":"drop unreachable objects","arguments":[],"commands":[],"name":"gc","options":[{"choices":[],"help":"report only","long":"dry-run","short":"n","value":""}]},"version":1}
+-- ```
+pub fn command_schema(cmd : Command(a)) : Json =
+  JObj([("version", JInt(schema_version)), ("command", command_json(cmd))])
+
+-- | Why parsing stopped, as a record: a help request with its text, or a usage
+-- error with its stable code, message, suggestions and usage line. `status` is
+-- the exit status the stop calls for.
+--
+-- ```prism
+-- # import Cli (Command, Plain, Tree, switch, parse_argv)
+-- # import Json (encode)
+-- # let gc = Command { name = "gc", about = "drop unreachable objects", body = Plain(switch("dry-run", "n", "report only")) }
+-- # let cmd = Command { name = "store", about = "inspect the store", body = Tree([gc]) }
+-- match parse_argv(cmd, ["gx"]) of
+--   Err(stop) => encode(stop_json(stop))
+--   Ok(_) => "parsed"
+-- ```
+-- ```output
+-- {"code":"unknown-command","hints":["gc"],"kind":"usage","message":"unknown command 'gx'","status":2,"usage":"Usage: store <command> [args]","version":1}
+-- ```
+pub fn stop_json(stop : Stop) : Json =
+  match stop of
+    Help(text) =>
+      JObj([
+          ("version", JInt(schema_version)),
+          ("kind", JStr("help")),
+          ("status", JInt(exit_ok)),
+          ("text", JStr(text)),
+        ])
+    Usage(err, hints, usage) =>
+      JObj([
+          ("version", JInt(schema_version)),
+          ("kind", JStr("usage")),
+          ("status", JInt(exit_usage)),
+          ("code", JStr(error_code(err))),
+          ("message", JStr(reason(err))),
+          ("hints", strings(hints)),
+          ("usage", JStr(usage)),
+        ])

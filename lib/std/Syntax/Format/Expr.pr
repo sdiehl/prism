@@ -98,7 +98,7 @@ fn is_var(e : Sp(Expr), name : String) : Bool =
     EVar(v) => v == name
     _ => false
 
-fn suffix_word(s : Suffix) : String =
+fn suffix_word(s : Suffix) : String @ bounded_stack =
   match s of
     SufNone => ""
     SufI64 => "i64"
@@ -114,20 +114,20 @@ fn trim_start(s : String) : String = str_slice(s, skip_blank(s, 0), byte_len(s))
 
 -- Break predicates ------------------------------------------------------------
 
-fn is_record_lit(e : Sp(Expr)) : Bool =
+fn is_record_lit(e : Sp(Expr)) : Bool @ {bounded_stack, noalloc} =
   match node_of(e) of
     ERecord(_, _) => true
     ERecordUpdate(_, _, _) => true
     EPathUpdate(_, _) => true
     _ => false
 
-fn is_nested_control(e : Sp(Expr)) : Bool =
+fn is_nested_control(e : Sp(Expr)) : Bool @ {bounded_stack, noalloc} =
   match node_of(e) of
     EHandle(_, _, _) => true
     ETryCatch(_, _) => true
     _ => false
 
-fn step_traverses(s : PathStep) : Bool =
+fn step_traverses(s : PathStep) : Bool @ {bounded_stack, noalloc} =
   match s of
     PSField(_) => false
     _ => true
@@ -148,7 +148,7 @@ fn wants_break(e : Sp(Expr)) : Bool =
         || any(\(a) -> expr_any(is_nested_control, a.body), arms)
     _ => false
 
-fn is_block_form(e : Expr) : Bool =
+fn is_block_form(e : Expr) : Bool @ {bounded_stack, noalloc} =
   match e of
     EMatch(_, _) => true
     EIf(_, _, _) => true
@@ -162,7 +162,7 @@ fn is_block_form(e : Expr) : Bool =
 pub fn forces_break(e : Sp(Expr)) : Bool =
   wants_break(e) || is_block_form(node_of(e)) && not(is_synth(e))
 
-fn is_block_body(e : Expr) : Bool =
+fn is_block_body(e : Expr) : Bool @ {bounded_stack, noalloc} =
   match e of
     ELet(_, _, _) => true
     EHandle(_, _, _) => true
@@ -215,7 +215,7 @@ fn is_with_call(args : List(Sp(Expr))) : Bool =
 fn dot_parts(
   f : Sp(Expr),
   args : List(Sp(Expr))
-) : Option((String, Sp(Expr), List(Sp(Expr)))) =
+) : Option((String, Sp(Expr), List(Sp(Expr)))) @ bounded_stack =
   match node_of(f) of
     EVar(name) =>
       if is_synth(f) then
@@ -237,7 +237,7 @@ fn getter_fields(body : Sp(Expr), acc : List(String)) : Option(List(String)) =
     _ => None
 
 -- The type a path literal is anchored at: empty for none.
-fn param_anchor(p : Param) : Option(String) =
+fn param_anchor(p : Param) : Option(String) @ bounded_stack =
   match p.ty of
     None => Some("")
     Some(t) =>
@@ -248,7 +248,7 @@ fn param_anchor(p : Param) : Option(String) =
             _ => None
         _ => None
 
-fn step_field(s : PathStep) : Option(String) =
+fn step_field(s : PathStep) : Option(String) @ bounded_stack =
   match s of
     PSField(f) => Some(f)
     _ => None
@@ -361,7 +361,7 @@ fn call_shape(f : Sp(Expr), args : List(Sp(Expr))) : Shape =
                 EInst(inner, names) => SInst(inner, names, args)
                 _ => SPlain(f, args)
 
-fn loose_operand(e : Expr) : Bool =
+fn loose_operand(e : Expr) : Bool @ {bounded_stack, noalloc} =
   match e of
     EBin(_, _, _) => true
     ENeg(_) => true
@@ -373,7 +373,7 @@ fn loose_operand(e : Expr) : Bool =
 
 fn dot_recv_parens(e : Expr) : Bool = low_prec_operand(e) || loose_operand(e)
 
-fn is_field(e : Expr) : Bool =
+fn is_field(e : Expr) : Bool @ {bounded_stack, noalloc} =
   match e of
     EField(_, _) => true
     _ => false
@@ -382,7 +382,7 @@ fn callee_parens(e : Expr) : Bool = dot_recv_parens(e) || is_field(e)
 
 -- Compound assignment ---------------------------------------------------------
 
-fn compound_op(op : String) : Bool =
+fn compound_op(op : String) : Bool @ bounded_stack =
   op == "+" || op == "-" || op == "*" || op == "%"
 
 fn as_compound(
@@ -405,12 +405,12 @@ fn names_var(e : Expr, x : String) : Bool =
     EVar(n) => n == x
     _ => false
 
-fn is_index(e : Expr) : Bool =
+fn is_index(e : Expr) : Bool @ {bounded_stack, noalloc} =
   match e of
     EIndex(_, _) => true
     _ => false
 
-fn is_place(e : Expr) : Bool =
+fn is_place(e : Expr) : Bool @ {bounded_stack, noalloc} =
   match e of
     EField(_, _) => true
     EIndex(_, _) => true
@@ -472,7 +472,7 @@ fn path_op_surface(op : PathOp) : (String, Sp(Expr)) =
 
 -- One line --------------------------------------------------------------------
 
-fn child_mode(paren : Bool, mode : Mode) : Mode =
+fn child_mode(paren : Bool, mode : Mode) : Mode @ bounded_stack =
   if paren then
     Flat
   else
@@ -1049,7 +1049,7 @@ pub fn inline(cx : Cx, e : Sp(Expr), mode : Mode) : Option(String) =
 
 -- Broken across lines by the layout engine ------------------------------------
 
-fn paren_doc(parens : Bool, d : Doc) : Doc =
+fn paren_doc(parens : Bool, d : Doc) : Doc @ bounded_stack =
   if parens then
     LCat([ltext("("), d, ltext(")")])
   else
@@ -1094,7 +1094,7 @@ fn operand_doc(cx : Cx, e : Sp(Expr), base : Int, paren : Bool) : Option(Doc) =
 fn seq_items(cx : Cx, elems : List(Sp(Expr)), base : Int) : Option(List(Doc)) =
   each_some(\(x) -> expr_doc(cx, x, base + item_nest), elems)
 
-fn tuple_docs(items : List(Doc)) : List(Doc) =
+fn tuple_docs(items : List(Doc)) : List(Doc) @ bounded_stack =
   match items of
     [one] => [one, LAlt(ltext(","), LNil)]
     _ => items
@@ -1205,7 +1205,10 @@ fn bin_tail(
           with more <- need(bin_tail(cx, rest, base))
           Some(Cons(LNest(op_nest, LCat([LLine, ltext("{op} "), od])), more))
 
-fn first_op(pairs : List((String, Sp(Expr))), fallback : String) : String =
+fn first_op(
+  pairs : List((String, Sp(Expr))),
+  fallback : String
+) : String @ {bounded_stack, noalloc} =
   match pairs of
     pair :: _ =>
       match pair of
@@ -1466,7 +1469,7 @@ fn fmt_let_else_line(
 
 type Step = Step { rendered: String, prev: Int, next: Sp(Expr) }
 
-fn arm_body(arm : HandlerArm) : Sp(Expr) =
+fn arm_body(arm : HandlerArm) : Sp(Expr) @ {bounded_stack, noalloc} =
   match arm of
     HReturn(_, b) => b
     HOp(_, _, _, b) => b
@@ -1484,7 +1487,7 @@ fn arm_head(arm : HandlerArm, pad : String) : String =
     HNever(name, params, _) => "{pad}never {name}({commas(params)}) =>"
     HVal(x, _) => "{pad}val {x} ="
 
-fn is_finally(arm : HandlerArm) : Bool =
+fn is_finally(arm : HandlerArm) : Bool @ {bounded_stack, noalloc} =
   match arm of
     HFinally(_) => true
     _ => false
@@ -1533,7 +1536,7 @@ fn last_arm_end(body : Sp(Expr), arms : List(HandlerArm)) : Int =
     Some((_, a)) => end_of(arm_body(a))
     None => start_of(body)
 
-fn first_binder(p : Sp(Pat)) : Option(Sp(Pat)) =
+fn first_binder(p : Sp(Pat)) : Option(Sp(Pat)) @ bounded_stack =
   match node_of(p) of
     PCtor(_, subs) =>
       match subs of
@@ -1544,7 +1547,7 @@ fn first_binder(p : Sp(Pat)) : Option(Sp(Pat)) =
         [] => None
     _ => None
 
-fn is_wild(p : Sp(Pat)) : Bool =
+fn is_wild(p : Sp(Pat)) : Bool @ {bounded_stack, noalloc} =
   match node_of(p) of
     PWild => true
     _ => false
@@ -1802,11 +1805,11 @@ fn handler_arm_lines(
           handler_arm_lines(cx, rest, indent, end_of(body)),
         )
 
-fn arm_text(p : (Bool, String)) : String =
+fn arm_text(p : (Bool, String)) : String @ {bounded_stack, noalloc} =
   match p of
     (_, s) => s
 
-fn arm_is_finally(p : (Bool, String)) : Bool =
+fn arm_is_finally(p : (Bool, String)) : Bool @ {bounded_stack, noalloc} =
   match p of
     (b, _) => b
 

@@ -15,12 +15,12 @@
 //! behavior is never a reimplementation, so compiling the standard library itself
 //! produces no stdlib findings without any special-casing.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use marginalia::Span;
 
 use crate::core::fbip::borrow_sigs;
-use crate::core::{fip_annots, hash_program, Core, Digest, Hashes};
+use crate::core::{fip_keywords, hash_program, Comp, Core, CoreFn, Digest, Hashes, Value};
 use crate::error::{ErrKind, Error, SourceMap};
 use crate::names;
 use crate::sym::Sym;
@@ -141,7 +141,7 @@ pub(super) fn findings(
 
     let hashes = hash_program(
         core,
-        &hash_meta(checked, &borrow_sigs(program), &fip_annots(program)),
+        &hash_meta(checked, &borrow_sigs(program), &fip_keywords(program)),
     );
 
     // Reverse index of stdlib behavior hashes to the lexically first name that
@@ -165,6 +165,17 @@ pub(super) fn findings(
         }
     }
 
+    // A reimplementation is behavior a call could replace. A body that is one
+    // literal shares a value with the library, not behavior, and the entry
+    // point is where a program or a documentation example uses the library,
+    // so neither is told to call it.
+    let unshared: BTreeSet<Sym> = core
+        .fns
+        .iter()
+        .filter(|f| f.name.as_str() == names::ENTRY_POINT || is_constant(f))
+        .map(|f| f.name)
+        .collect();
+
     let mut out = Vec::new();
     let mut groups: BTreeMap<&str, Vec<(Sym, Span)>> = BTreeMap::new();
     for (sym, span) in &user {
@@ -179,7 +190,7 @@ pub(super) fn findings(
         // Matching a *different* stdlib name is a reimplementation; that message
         // supersedes the plain clone-group one for this definition. `stdlib_by_hash`
         // is empty unless `want.stdlib`, so this branch is skipped when off.
-        if !is_stdlib_itself {
+        if !is_stdlib_itself && !unshared.contains(sym) {
             if let Some(stdlib) = stdlib_by_hash.get(digest.as_str()) {
                 out.push(Finding::Stdlib {
                     anchor: *sym,
@@ -217,6 +228,23 @@ pub(super) fn findings(
     }
     out.sort_by_key(Finding::span_start);
     out
+}
+
+// A parameterless definition whose whole body is one literal.
+const fn is_constant(f: &CoreFn) -> bool {
+    f.params.is_empty()
+        && matches!(
+            &f.body,
+            Comp::Return(
+                Value::Int(_)
+                    | Value::I64(_)
+                    | Value::U64(_)
+                    | Value::Float(_)
+                    | Value::Bool(_)
+                    | Value::Unit
+                    | Value::Str(_)
+            )
+        )
 }
 
 impl Finding {

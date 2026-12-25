@@ -9,7 +9,7 @@
 --   recv 1
 --   total 6
 
-import Concurrent (..)
+import Concurrent (Chan, Async, send, yield, recv, channel, fork, run_async)
 
 fn producer(c : Chan, n : Int) : Int ! {Async(Int)} =
   if n == 0 then

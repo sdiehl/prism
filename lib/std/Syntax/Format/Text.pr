@@ -22,17 +22,17 @@ let byte_space : Int = 32
 let separator_width : Int = 2
 
 -- | Whether `b` is a space, a tab or a line ending.
-pub fn is_blank_byte(b : Int) : Bool =
+pub fn is_blank_byte(b : Int) : Bool @ {bounded_stack, noalloc} =
   b == byte_space || b == byte_lf || b == byte_tab || b == byte_cr
 
 -- | Display width of `s`, counted in Unicode scalar values.
-pub fn text_width(s : String) : Int = str_len(s)
+pub fn text_width(s : String) : Int @ bounded_stack = str_len(s)
 
 -- | The whitespace that opens a line at indentation level `n`.
 pub fn ind(n : Int) : String = str_repeat("  ", n)
 
 -- | The column indentation level `n` starts at.
-pub fn indent_col(n : Int) : Int = n * indent_unit
+pub fn indent_col(n : Int) : Int @ bounded_stack = n * indent_unit
 
 fn all_within(ls : List(String)) : Bool =
   match ls of
@@ -70,7 +70,7 @@ fn push_text(buf, s : String, i : Int) =
     push_text(buf_push(buf, byte_at(s, i)), s, i + 1)
 
 -- The escape for a control byte, or the empty string when `b` is not one.
-fn control_escape(b : Int) : String =
+fn control_escape(b : Int) : String @ bounded_stack =
   if b == byte_lf then
     "\\n"
   elif b == byte_tab then

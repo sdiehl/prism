@@ -16,10 +16,11 @@
 
 import Data.Map (..)
 import Data.List (..)
-import Incr (..)
+import Incr (run_incr_durable, input, memo, get)
 
 fn snap_path() = "target/incr_warm.snap"
 
+-- | Compute the one-line score summary, reusing the memo snapshot when one exists.
 pub fn summary() =
   run_incr_durable(snap_path(), "incr-warm-v1") fn
     let scores =
@@ -29,4 +30,5 @@ pub fn summary() =
     let avg = memo(\() -> get(total) / get(count))
     "total={get(total)}  count={get(count)}  avg={get(avg)}"
 
+-- | Print the summary line.
 pub fn main() = println(summary())

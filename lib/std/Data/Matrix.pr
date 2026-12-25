@@ -17,10 +17,10 @@ pub fn from_buffer(h : Int, w : Int, data : FloatBuf) : Matrix =
   Mat { data = data, height = h, width = w }
 
 -- | Number of rows.
-pub fn rows(borrow m : Matrix) : Int = m.height
+pub fn rows(borrow m : Matrix) : Int @ {bounded_stack, noalloc} = m.height
 
 -- | Number of columns.
-pub fn cols(borrow m : Matrix) : Int = m.width
+pub fn cols(borrow m : Matrix) : Int @ {bounded_stack, noalloc} = m.width
 
 fn inside(m : Matrix, i : Int, j : Int) =
   i >= 0 && i < m.height && j >= 0 && j < m.width

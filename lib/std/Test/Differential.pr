@@ -1,0 +1,23 @@
+-- | Compare two implementations on exactly the same input.
+pub type Verdict
+  = Agree
+  | Different(String)
+  | Inconclusive(String)
+  deriving (Eq, Show)
+
+-- | Evaluate left before right, including effects.
+pub fn compare_case(
+  input : a,
+  left : (a) -> b ! {| e},
+  right : (a) -> b ! {| e},
+  judge : (b, b) -> Verdict
+) : Verdict ! { | e} =
+  let x = left(input)
+  let y = right(input)
+  judge(x, y)
+
+-- | Preserve the failure class. Infrastructure errors never count as witnesses.
+pub fn preserves(want : String, got : Verdict) : Bool =
+  match got of
+    Different(reason) => reason == want
+    _ => false

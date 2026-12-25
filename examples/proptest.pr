@@ -8,7 +8,7 @@
 --   flip twice is identity: OK
 --   depth never negative: OK
 
-import Test (..)
+import Test (Arbitrary, arb_gen)
 import Quickcheck (..)
 
 fn report(name : String, o : Outcome(a)) =
@@ -21,10 +21,10 @@ fn report(name : String, o : Outcome(a)) =
 
 type Tree = Leaf | Node(Tree, Int, Tree) deriving (Eq, Show, Arbitrary)
 
-fn flip(t : Tree) : Tree =
+fn mirror(t : Tree) : Tree =
   match t of
     Leaf => Leaf
-    Node(l, x, r) => Node(flip(r), x, flip(l))
+    Node(l, x, r) => Node(mirror(r), x, mirror(l))
 
 fn depth(t : Tree) : Int =
   match t of
@@ -34,6 +34,6 @@ fn depth(t : Tree) : Int =
 fn main() =
   report(
       "flip twice is identity",
-      quickcheck(arb_gen(), \(t) -> flip(flip(t)) == t),
+      quickcheck(arb_gen(), \(t) -> mirror(mirror(t)) == t),
     )
   report("depth never negative", quickcheck(arb_gen(), \(t) -> depth(t) >= 0))

@@ -376,7 +376,7 @@ jobs:
           # the log while the corpus is brought under the rules.
           - name: Package world and lint
             run: |
-              ./target/release/prism pkg check-world packages --strict
+              ./target/release/prism pkg check-world packages --strict --strict-usage
               ./target/release/prism lint lib/std packages
           # The committed Standard Library Reference is generated from the stdlib
           # sources; fail if it drifts, and run the doctests in its `-- |` comments.
@@ -392,7 +392,7 @@ jobs:
           - name: Stdlib docs and book
             run: |
               ./target/release/prism docs --stdlib --check --out docs/src/stdlib
-              ./target/release/prism docs --stdlib --test
+              PRISM_DENY_WARNINGS=1 ./target/release/prism docs --stdlib --test
               cargo install mdbook mdbook-tabs
               PRISM_MDBOOK_STRICT=1 mdbook build docs
           # The committed generated artifacts whose currency no ordinary test
@@ -709,24 +709,6 @@ jobs:
             --profile wasm-release --no-default-features --features wasm
           wasm-bindgen target/wasm32-unknown-unknown/wasm-release/prism.wasm \
             --target web --out-dir web/pkg --out-name prism
-
-      # The whole Prism compiler, gzipped, must still fit on a 3.5" floppy disk.
-      # A real binary-size ratchet wearing a joke: if this ever fails, Prism has
-      # outgrown the floppy era entirely. It has grown past the 1.44 MB HD disk,
-      # so the ratchet moves up to the 2.88 MB ED floppy, the largest 3.5" format
-      # ever made. When this one fails too, there is no bigger floppy to reach for.
-      # Advisory: an overrun is reported as a warning and does not fail the job.
-      - name: Fits on a floppy disk
-        continue-on-error: true
-        run: |
-          FLOPPY=2949120  # bytes on a 3.5" ED floppy (2.88 "MB" = 2880 * 1024)
-          GZ=$(gzip -9 -c web/pkg/prism_bg.wasm | wc -c | tr -d ' ')
-          echo "gzipped wasm: $GZ B / floppy: $FLOPPY B"
-          if [ "$GZ" -gt "$FLOPPY" ]; then
-            echo "::warning::Prism no longer fits on a floppy: gzipped wasm is $GZ B, a floppy holds $FLOPPY B ($((GZ - FLOPPY)) B over)."
-            exit 1
-          fi
-          echo "Fits with $((FLOPPY - GZ)) B to spare. Eject safely."
 
       - uses: pnpm/action-setup@v6
         with:

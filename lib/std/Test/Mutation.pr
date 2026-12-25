@@ -1,0 +1,71 @@
+-- | Explore one change at a time, in the order supplied by the caller.
+import Test.Differential (Verdict, Different, Inconclusive, Agree)
+import Data.Set (set_empty, set_insert, set_member)
+
+-- | A counterexample includes its original proposal index for replay.
+pub type Mutation(a) = Mutation {
+  attempts: Int,
+  tested: Int,
+  skipped: Int,
+  blocked: Int,
+  witness: Option((Int, a, String))
+} deriving (Eq, Show)
+
+-- | Run at most budget proposals, ignoring duplicates and the original input.
+pub fn mutate(
+  input : a,
+  budget : Int,
+  key : (a) -> String,
+  propose : (a, Int) -> Option(a),
+  trial : (a) -> Verdict ! {| e}
+) : Mutation(a) ! { | e} =
+  let initial =
+    Mutation {
+      attempts = 0,
+      tested = 0,
+      skipped = 0,
+      blocked = 0,
+      witness = None
+    }
+  let start = set_insert(key(input), set_empty)
+  let p =
+    Search {
+      input = input,
+      budget = budget,
+      key = key,
+      propose = propose,
+      trial = trial
+    }
+  explore(p, initial, start)
+
+type Search(a, e : Row) = Search {
+  input: a,
+  budget: Int,
+  key: (a) -> String,
+  propose: (a, Int) -> Option(a),
+  trial: (a) -> Verdict ! {| e}
+}
+
+fn explore(
+  p : Search(a, e),
+  r : Mutation(a),
+  seen : Map(String, Unit)
+) : Mutation(a) ! { | e} =
+  if r.attempts >= p.budget then
+    r
+  else
+    match (p.propose)(p.input, r.attempts) of
+      None => r
+      Some(x) =>
+        let id = (p.key)(x)
+        let next = { r | attempts = r.attempts + 1 }
+        if set_member(id, seen) then
+          explore(p, { next | skipped = r.skipped + 1 }, seen)
+        else
+          let tried = { next | tested = r.tested + 1 }
+          let visited = set_insert(id, seen)
+          match (p.trial)(x) of
+            Agree => explore(p, tried, visited)
+            Inconclusive(_) =>
+              explore(p, { tried | blocked = r.blocked + 1 }, visited)
+            Different(s) => { tried | witness = Some((r.attempts, x, s)) }

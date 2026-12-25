@@ -1,0 +1,48 @@
+import Fingerprint (Tree)
+import Candidates (Site, Finding)
+import AntiUnify (Difference)
+import Data.List (map, map_accum)
+import Data.SourceMap (SourceMap, span_of, source_excerpt)
+import Data.String (str_join, contains)
+
+let snippet_limit = 80
+
+fn position(s : Site) = "{s.file}:{s.line}:{s.col} {s.owner}"
+
+fn value(source : SourceMap, t : Tree, op : Bool) =
+  if op then
+    t.atom
+  elif t.tag == "parameter" || t.tag == "arm" then
+    t.tag
+  elif t.site.hi - t.site.lo > snippet_limit then
+    "{t.tag}[{t.size}]"
+  else
+    match span_of(source, t.site.lo, t.site.hi) of
+      None => t.tag
+      Some(span) =>
+        let s = source_excerpt(span)
+        if s == "" || contains("\n", s) then
+          "{t.tag}[{t.size}]"
+        else
+          s
+
+fn change(a : Site, b : Site, i : Int, d : Difference) =
+  let x = value(a.source, d.left, d.operator)
+  let y = value(b.source, d.right, d.operator)
+  let text =
+    if x == y then
+      "{x} (different context)"
+    else
+      "{x} → {y}"
+  (i + 1, "p{i}: {text}")
+
+-- | Report source substitutions rather than internal scope distances.
+pub fn render(f : Finding) : String =
+  let locations = str_join("\n  ", map(position, f.places))
+  let more =
+    match (f.places, f.gaps) of
+      ([a, b], _ :: _) =>
+        let (_, labels) = map_accum(\(i, d) -> change(a, b, i, d), 1, f.gaps)
+        "\n  {str_join("; ", labels)}"
+      _ => ""
+  "{f.kind} score={f.score} shared={f.shared}\n  {locations}{more}"

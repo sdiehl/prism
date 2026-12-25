@@ -360,13 +360,13 @@ fn world_timeline_round_trips_through_the_decoder() {
     assert_eq!(back.variant, Variant::World);
 }
 
-// The committed `tests/fixtures/world.plineage` is the shape contract the browser
+// The committed `tests/fixtures/world.prl` is the shape contract the browser
 // emitter must match: it decodes under this crate's serde types and drives the CLI
 // world-lineage tests. It is generated from `two_branch_world` (the one canonical
 // shape both producers target); re-bless with `PRISM_BLESS_WORLD_FIXTURE=1`.
 const WORLD_FIXTURE: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
-    "/../../tests/fixtures/world.plineage"
+    "/../../tests/fixtures/world.prl"
 );
 
 #[test]
@@ -376,7 +376,7 @@ fn world_fixture_matches_the_builder() {
         std::fs::write(WORLD_FIXTURE, format!("{expected}\n")).unwrap();
     }
     let committed = std::fs::read_to_string(WORLD_FIXTURE)
-        .expect("tests/fixtures/world.plineage exists (bless with PRISM_BLESS_WORLD_FIXTURE=1)");
+        .expect("tests/fixtures/world.prl exists (bless with PRISM_BLESS_WORLD_FIXTURE=1)");
     assert_eq!(
         committed.trim_end(),
         expected,

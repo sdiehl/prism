@@ -35,10 +35,10 @@ pub type DiagnosticsDoc = DiagnosticsDoc {
 }
 
 -- | The schema tag this vocabulary decodes.
-pub fn diagnostics_schema() : String = "prism-syntax-diagnostics-v1"
+pub fn diagnostics_schema() : String @ bounded_stack = "prism-syntax-diagnostics-v1"
 
 -- | Whether the document accepted its source (no diagnostics).
-pub fn doc_accepted(d : DiagnosticsDoc) : Bool =
+pub fn doc_accepted(d : DiagnosticsDoc) : Bool @ {bounded_stack, noalloc} =
   match d.diagnostics of
     [] => true
     _ :: _ => false

@@ -27,7 +27,7 @@
 --   B woke at t=7
 --   total 10
 
-import Concurrent (..)
+import Concurrent (Clock, Async, sleep, now, fork, await, run_clock, run_async)
 
 fn worker(name : String, d : Int) : Int ! {Clock, IO} =
   sleep(d)

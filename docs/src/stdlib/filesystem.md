@@ -32,7 +32,7 @@ Three rules hold under every handler:
 
 Symbolic links are reported and not followed: `inspect` and `list_dir` call one a `Link`, and `walk` and `discover` step over it, so no walk can loop or leave the tree it was given.
 
-The host handler has no filesystem primitives of its own beyond reading and writing a file. It asks the platform's standard tools through `Proc`, with every path passed as an argument and never spliced into a script, so a name cannot be read as shell syntax. A name the host spells in bytes that are not UTF-8 cannot be a `Path`, and a directory holding one answers `NotUtf8`.
+The host handler performs each operation in one call to the runtime, which uses the platform's own system calls and runs no other program. A path crosses as bytes, so no name can be read as anything but a name. A name the host spells in bytes that are not UTF-8 cannot be a `Path`, and a directory holding one answers `NotUtf8`. `move_over` is one rename: a move to another filesystem is refused, never done as a copy.
 
 ## Types
 
@@ -103,7 +103,7 @@ The filesystem capability.
 
 ### `run_fs`
 
-```prism,sig,h-f2651134884e5dab7cd96e4b35e277e875372a0c16cd73a175b4ac9b87085364
+```prism,sig,h-ce13f055d22ef4c727f6b1534c21316bfc7bf5b1834452135da74438b0734d19
 run_fs : forall e0 a. (() -> a ! {Filesystem.Fs, IO, Proc.Proc, e0}) -> a ! {IO, Proc.Proc, e0}
 ```
 
@@ -121,7 +121,7 @@ fn main() : Unit ! {IO} =
 
 ### `run_filesystem`
 
-```prism,sig,h-58ddfe7cef9583ef2357dfe889da1df7d8c5c208eb4d4aa88f62b7c470d3b38f
+```prism,sig,h-f7c589b06af036f32c2d5cc3fbe83717d7a74bc77bd0ae9a87fb6b3b5fce9274
 run_filesystem : forall e0 a. (() -> a ! {Filesystem.Fs, IO, Proc.Proc, e0}) -> a ! {IO, e0}
 ```
 

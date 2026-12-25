@@ -26,6 +26,9 @@
 -- to a network it does not trust is a receiver that will run what that network
 -- sends it.
 --
+-- With `send -`, wait for the address on stdin. The sender can finish
+-- compiling before the receiver starts its timed accept.
+--
 -- The `slow` argument caps every read and every write at a single byte. That is
 -- not a different protocol, only a smaller bound on the same loops, which is how
 -- the partial-read and partial-write paths get exercised on a loopback socket
@@ -59,12 +62,12 @@ let whole_chunk : Int = 65536
 let byte_at_a_time : Int = 1
 
 -- The computation, and the only thing either process prints to standard output.
-fn tick(i : Int, last : Int) : Unit ! {IO} =
-  if i > last then
+fn tick(i : Int, limit : Int) : Unit ! {IO} =
+  if i > limit then
     ()
   else
     println("step {i}")
-    tick(i + 1, last)
+    tick(i + 1, limit)
 
 -- | The uninterrupted run, for the comparison the two-process run has to meet.
 fn whole() : Unit ! {IO} = tick(1, last_step)
@@ -224,8 +227,8 @@ fn sender(address : String, chunk : Int) : Unit ! {IO} =
   let placed = run_net(\() -> to_tcp(address, chunk, scene))
   eprintln("place {show(placed)}")
 
-fn chunk_of(rest : List(String)) : Int =
-  match rest of
+fn chunk_of(options : List(String)) : Int =
+  match options of
     [] => whole_chunk
     flag :: _ =>
       if flag == "slow" then
@@ -234,19 +237,22 @@ fn chunk_of(rest : List(String)) : Int =
         whole_chunk
 
 fn usage() : Unit ! {IO} =
-  eprintln("usage: whole | receive [slow] | send ADDRESS [slow]")
+  eprintln("usage: whole | receive [slow] | send ADDRESS|- [slow]")
 
-fn dispatch(argv : List(String)) : Unit ! {IO} =
+fn dispatch(argv : List(String)) : Unit ! {IO, Console} =
   match argv of
     [] => usage()
-    role :: rest =>
+    role :: options =>
       if role == "whole" then
         whole()
       elif role == "receive" then
-        receiver(chunk_of(rest))
+        receiver(chunk_of(options))
       elif role == "send" then
-        match rest of
+        match options of
           [] => usage()
+          address :: more if address == "-" =>
+            eprintln("ready for address")
+            sender(read_line(), chunk_of(more))
           address :: more => sender(address, chunk_of(more))
       else
         usage()

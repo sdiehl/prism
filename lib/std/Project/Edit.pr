@@ -95,13 +95,13 @@ fn spelled(qual : String, dep : Dependency) : String =
       "{qual}git_dependency({name}, {quoted(url)}, {quoted(tag)})"
     Pinned { pin = pin } => "{qual}pinned_dependency({name}, {quoted(pin)})"
 
-fn builder(dep : Dependency) : String =
+fn builder(dep : Dependency) : String @ bounded_stack =
   match dep.source of
     Local { path = _ } => "path_dependency"
     Git { url = _, tag = _ } => "git_dependency"
     Pinned { pin = _ } => "pinned_dependency"
 
-fn builders() : List(String) =
+fn builders() : List(String) @ bounded_stack =
   ["path_dependency", "git_dependency", "pinned_dependency"]
 
 -- How this file spells a name from `Project`: bare under a glob or a listed
@@ -153,12 +153,12 @@ fn field_named(name : String, fields : List(NamedExpr)) : Option(Sp(Expr)) =
       else
         field_named(name, rest)
 
-fn literal(e : Sp(Expr)) : Option(String) =
+fn literal(e : Sp(Expr)) : Option(String) @ bounded_stack =
   match e.node of
     EStr(s) => Some(s)
     _ => None
 
-fn callee(e : Sp(Expr)) : Option(String) =
+fn callee(e : Sp(Expr)) : Option(String) @ bounded_stack =
   match e.node of
     EVar(n) => Some(n)
     EField(_, n) => Some(n)
@@ -182,9 +182,10 @@ fn entry_name(e : Sp(Expr)) : Option(String) =
         None => None
     _ => None
 
-fn slice(text : String, s : Span) : String = str_slice(text, s.lo, s.hi)
+fn slice(text : String, s : Span) : String @ bounded_stack =
+  str_slice(text, s.lo, s.hi)
 
-fn gap_between(text : String, a : Span, b : Span) : String =
+fn gap_between(text : String, a : Span, b : Span) : String @ bounded_stack =
   str_slice(text, a.hi, b.lo)
 
 -- The span of the element naming `name`. An element that is not a plain
@@ -302,17 +303,17 @@ fn into_fields(
       Ok(ed_insert_at(last.value.span.hi, "{sep}dependencies = [{entry}]"))
     (None, []) => Err(NotLiteral("`config()` sets no field of its `Project`"))
 
-fn computed() : Unedited =
+fn computed() : Unedited @ bounded_stack =
   NotLiteral("the `dependencies` of `config()` are not a list written in place")
 
 -- An update names the field it assigns outright. One that reaches deeper or
 -- modifies keeps its value under no name, since only its position matters.
-fn leading(up : PathUpdate) : String =
+fn leading(up : PathUpdate) : String @ bounded_stack =
   match up.path of
     PSField(n) :: _ => n
     _ => ""
 
-fn outright(up : PathUpdate) : Bool =
+fn outright(up : PathUpdate) : Bool @ bounded_stack =
   match (up.path, up.op) of
     ([PSField(_)], POSet(_)) => true
     _ => false

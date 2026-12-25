@@ -81,7 +81,8 @@ pub fn fresh_binder(hint : String) : Binder(space) ! {Fresh} =
   Binder { name = Name(fresh()), hint = hint }
 
 -- | A reference to a binder: the branded name the checker compares.
-pub fn bound_name(borrow b : Binder(space)) : Name(space) = b.name
+pub fn bound_name(borrow b : Binder(space)) : Name(space) @ {bounded_stack, noalloc} =
+  b.name
 
 -- | Render a binder as its hint plus its identity, deterministic and unique
 -- by construction. A prettier printer may use the hint alone where no sibling

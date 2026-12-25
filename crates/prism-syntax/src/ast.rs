@@ -123,6 +123,8 @@ pub struct NameSites {
 /// One source binding and its uses, indexed by lexical identity within a module.
 #[derive(Clone, Debug)]
 pub struct Binding {
+    /// The unique global displaced by this binder in the entry module, if any.
+    pub shadowed_global: Option<String>,
     pub name: String,
     pub span: Span,
     pub uses: Vec<Span>,

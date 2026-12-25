@@ -9,7 +9,7 @@ opaque type TextBuilder = Chunks(List(String))
 pub let text_empty : TextBuilder = Chunks([])
 
 -- | Append a fragment without copying the prefix.
-pub fn text_append(b : TextBuilder, s : String) : TextBuilder =
+pub fn text_append(b : TextBuilder, s : String) : TextBuilder @ bounded_stack =
   match b of
     Chunks(xs) => Chunks(Cons(s, xs))
 

@@ -13,13 +13,13 @@ use std::path::{Component, Path, PathBuf};
 
 use crate::cli::{glob_pr, read};
 use crate::core::fbip::borrow_sigs;
-use crate::core::{fip_annots, hash_program, hash_root, Digest};
+use crate::core::{fip_keywords, hash_program, hash_root, Digest};
 use crate::driver::{frontend, hash_meta, BuildMode};
 use crate::error::Error;
 use crate::names::{bare_name, private};
-use crate::project::{file_search_path, load_project, Project};
+use crate::project::{file_search_path, load_project, project_search_roots, Project};
 use crate::resolve::Root;
-use crate::{project_roots, with_custom_prelude, with_prelude, CompilerSession, Config};
+use crate::{with_custom_prelude, with_prelude, CompilerSession, Config};
 
 use super::check::{self, TestSignature};
 
@@ -88,7 +88,7 @@ impl TestPlan {
 pub(crate) fn discover_project(dir: &Path, cfg: &Config) -> Result<TestPlan, Error> {
     let cfg = &test_config(cfg);
     let project = load_project(dir)?;
-    let roots = project_roots(&project.src_dir, &project.dep_src_dirs);
+    let roots = project_search_roots(&project, cfg.flags())?;
     let tests_dir = project.root.join("tests");
     let mut targets = Vec::new();
 
@@ -160,7 +160,7 @@ fn discover_unit(
     }
     let hashes = hash_program(
         &core,
-        &hash_meta(&checked, &borrow_sigs(&program), &fip_annots(&program)),
+        &hash_meta(&checked, &borrow_sigs(&program), &fip_keywords(&program)),
     );
     let digests: BTreeMap<String, Digest> = hashes
         .into_iter()

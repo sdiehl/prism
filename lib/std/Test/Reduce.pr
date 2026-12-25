@@ -1,0 +1,114 @@
+-- | Deterministic, bounded reduction. A proposal is generated only when needed.
+import Data.List (reverse, append, take, drop)
+import Data.Set (set_empty, set_insert, set_member)
+import Test.Differential (Verdict, Inconclusive, preserves)
+
+-- | The best candidate found and the work needed to reach it.
+pub type Reduction(a) = Reduction {
+  value: a,
+  path: List(Int),
+  attempts: Int,
+  probes: Int,
+  unknown: Int,
+  exhausted: Bool
+} deriving (Eq, Show)
+
+let subdivision = 2
+
+fn chunk_count(n, width) = (n + width - 1) / width
+
+fn proposals(n, width) =
+  if width <= 0 then
+    0
+  else
+    chunk_count(n, width) + proposals(n, width / subdivision)
+
+-- | Index at which another proposal family can follow contiguous deletions.
+pub fn deletion_count(n : Int) : Int = proposals(n, n)
+
+fn deletion(xs, n, width, i) =
+  if width <= 0 || i < 0 then
+    None
+  else
+    let count = chunk_count(n, width)
+    if i < count then
+      let start = i * width
+      Some(append(take(start, xs), drop(start + width, xs)))
+    else
+      deletion(xs, n, width / subdivision, i - count)
+
+-- | Delete the indexed chunk, starting with the whole list and halving the
+-- width down to single elements. Pass the length of the list as n.
+pub fn delete_chunk(xs : List(a), n : Int, i : Int) : Option(List(a)) =
+  deletion(xs, n, n, i)
+
+-- | Unique key, decreasing measure and ordered proposals for a case.
+pub type Strategy(a) = Strategy {
+  key: (a) -> String,
+  size: (a) -> Int,
+  child: (a, Int) -> Option(a)
+}
+
+type Plan(a, e : Row) = Plan {
+  reason: String,
+  budget: Int,
+  strategy: Strategy(a),
+  trial: (a) -> Verdict ! {| e}
+}
+
+fn search(
+  plan : Plan(a, e),
+  r : Reduction(a),
+  seen : Map(String, Unit),
+  i : Int
+) : Reduction(a) ! { | e} =
+  if r.attempts >= plan.budget then
+    { r | exhausted = true }
+  else
+    match (plan.strategy.child)(r.value, i) of
+      None => r
+      Some(x) =>
+        let step = { r | attempts = r.attempts + 1 }
+        let id = (plan.strategy.key)(x)
+        if ((plan.strategy.size)(x) >= (plan.strategy.size)(r.value)
+            || set_member(id, seen)) then
+          search(plan, step, seen, i + 1)
+        else
+          let next = set_insert(id, seen)
+          let outcome = (plan.trial)(x)
+          let tried = { step | probes = r.probes + 1 }
+          if preserves(plan.reason, outcome) then
+            search(plan, { tried | value = x, path = Cons(i, r.path) }, next, 0)
+          else
+            match outcome of
+              Inconclusive(_) =>
+                search(plan, { tried | unknown = r.unknown + 1 }, next, i + 1)
+              _ => search(plan, tried, next, i + 1)
+
+-- | Start from a confirmed failure. Restart at the first child on every success.
+-- The budget counts even duplicates and non-improving proposals.
+pub fn reduce_case_by(
+  start : a,
+  reason : String,
+  budget : Int,
+  strategy : Strategy(a),
+  trial : (a) -> Verdict ! {| e}
+) : Reduction(a) ! { | e} =
+  let initial =
+    Reduction {
+      value = start,
+      path = [],
+      attempts = 0,
+      probes = 0,
+      unknown = 0,
+      exhausted = false
+    }
+  let plan = Plan {
+    reason = reason,
+    budget = budget,
+    strategy = strategy,
+    trial = trial
+  }
+  let result =
+    search(plan, initial, set_insert((strategy.key)(start), set_empty), 0)
+  { result | path = reverse(result.path) }

@@ -115,7 +115,7 @@ fn build_project(
     as_library: bool,
     cfg: &Config,
 ) -> Result<(Index, PathBuf), CmdError> {
-    let (modules, roots, base, _, title, _) = resolve_docs_input(path)?;
+    let (modules, roots, base, _, title, _) = resolve_docs_input(path, cfg)?;
     // Documentation combines several packages in one namespace. Indexing a
     // project's binary entry at the compiler root would make its declarations
     // bare (`render`) while another package imports them qualified

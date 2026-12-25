@@ -26,7 +26,7 @@ pub fn right(rows : Vec(Vec(Float, p), n)) : Tensor(Float, {k: n, j: p}) ! {Fail
   Matrix(dense(rows))
 
 -- | Forget the static axes and share storage with a dynamic tensor.
-pub fn dynamic(t : Tensor(Float, s)) : Data.Tensor.Tensor =
+pub fn dynamic(t : Tensor(Float, s)) : Data.Tensor.Tensor @ {bounded_stack, noalloc} =
   match t of
     Matrix(x) => x
 

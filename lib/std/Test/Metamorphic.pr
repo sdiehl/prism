@@ -1,0 +1,19 @@
+-- | A transformation can decline inputs outside its semantic domain.
+import Test.Differential (Verdict, Different, Inconclusive)
+
+-- | Compare both inputs with the same observer. Never count a skipped law as a pass.
+pub fn check_law(
+  name : String,
+  input : a,
+  transform : (a) -> Option(a),
+  observe : (a) -> b ! {| e},
+  judge : (b, b) -> Verdict
+) : Verdict ! { | e} =
+  match transform(input) of
+    None => Inconclusive("inapplicable {name}")
+    Some(next) =>
+      let original = observe(input)
+      let changed = observe(next)
+      match judge(original, changed) of
+        Different(s) => Different("{name} {s}")
+        other => other

@@ -52,7 +52,7 @@ type Canonical = MkCanonical
 -- ```output
 -- 42
 -- ```
-fn id(x) = x
+fn id(x : a) : a @ {bounded_stack, noalloc} = x
 
 -- | The constant function: returns `x`, ignoring `y`.
 --
@@ -62,7 +62,7 @@ fn id(x) = x
 -- ```output
 -- 1
 -- ```
-fn const(x, _y) = x
+fn const(x : a, _y : b) : a @ {bounded_stack, noalloc} = x
 
 -- | Function composition: `compose(f, g, x)` is `f(g(x))`.
 --
@@ -92,17 +92,17 @@ fn flip(f, x, y) = f(y, x)
 -- ```output
 -- false
 -- ```
-fn not(b) =
+fn not(b : Bool) : Bool @ {bounded_stack, noalloc} =
   if b then
     false
   else
     true
 
 -- | Boolean conjunction (the function form of `&&`).
-fn and(a, b) = a && b
+fn and(a : Bool, b : Bool) : Bool @ {bounded_stack, noalloc} = a && b
 
 -- | Boolean disjunction (the function form of `||`).
-fn or(a, b) = a || b
+fn or(a : Bool, b : Bool) : Bool @ {bounded_stack, noalloc} = a || b
 
 -- | Exclusive or.
 --
@@ -112,7 +112,7 @@ fn or(a, b) = a || b
 -- ```output
 -- true
 -- ```
-fn xor(a, b) =
+fn xor(a : Bool, b : Bool) : Bool @ {bounded_stack, noalloc} =
   if a then
     not(b)
   else
@@ -343,7 +343,7 @@ fn between(lo, hi, x) = lo <= x && x <= hi
 -- ```output
 -- 1
 -- ```
-fn fst(p) =
+fn fst(p : (a, b)) : a @ {bounded_stack, noalloc} =
   match p of
     (x, _) => x
 
@@ -355,7 +355,7 @@ fn fst(p) =
 -- ```output
 -- 2
 -- ```
-fn snd(p) =
+fn snd(p : (a, b)) : b @ {bounded_stack, noalloc} =
   match p of
     (_, y) => y
 
@@ -367,7 +367,7 @@ fn snd(p) =
 -- ```output
 -- (2, 1)
 -- ```
-fn swap(p) =
+fn swap(p : (a, b)) : (b, a) @ bounded_stack =
   match p of
     (x, y) => (y, x)
 
@@ -983,7 +983,8 @@ fn bucket_of(k : String, n : Int) : Int = int_of_u64(str_hash(k) % to_u64(n))
 -- ```output
 -- 0
 -- ```
-fn hm_new() : HashMap(v) = HM { buckets = array_new(8, Nil), size = 0 }
+fn hm_new() : HashMap(v) @ bounded_stack =
+  HM { buckets = array_new(8, Nil), size = 0 }
 
 -- | Helper: look up `k` in an association-list bucket (matches pairs directly so
 -- it keeps working in a program that defines its own `fst`/`snd`).
@@ -1112,7 +1113,7 @@ fn hm_keys(hm : HashMap(v)) : List(String) = pair_keys(hm_to_list(hm))
 -- ```output
 -- 2
 -- ```
-fn hm_size(hm : HashMap(v)) : Int = hm.size
+fn hm_size(hm : HashMap(v)) : Int @ {bounded_stack, noalloc} = hm.size
 
 -- | Helper for `hm_insert`: re-insert every pair into a fresh table.
 fn hm_reinsert(hm, pairs) =
@@ -1623,7 +1624,7 @@ fn escape_body(s : String, i : Int, n : Int) : String =
     concat(escape_at(char_at(s, i), s, i), escape_body(s, i + 1, n))
 
 -- Codepoints: 34 = `"`, 92 = `\`, 10 = newline, 9 = tab, 13 = carriage return.
-fn escape_at(c : Int, s : String, i : Int) : String =
+fn escape_at(c : Int, s : String, i : Int) : String @ bounded_stack =
   if c == 34 then
     "\\\""
   elif c == 92 then

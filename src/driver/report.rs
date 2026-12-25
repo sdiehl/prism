@@ -22,7 +22,7 @@ use crate::core::fbip::borrow_sigs;
 #[cfg(feature = "native")]
 use crate::core::typed::effect_lower::FinishedLowering;
 #[cfg(feature = "native")]
-use crate::core::{fip_annots, hash_program};
+use crate::core::{fip_keywords, hash_program};
 #[cfg(feature = "native")]
 use prism_native::emit_llvm_with_native_kont_table;
 
@@ -153,7 +153,7 @@ pub fn report_on(src: &str, roots: &[Root], cfg: &Config) -> String {
             // a reference-count decision and never part of the program's hash.
             let hashes = hash_program(
                 &core,
-                &hash_meta(&checked, &borrow_sigs(&program), &fip_annots(&program)),
+                &hash_meta(&checked, &borrow_sigs(&program), &fip_keywords(&program)),
             );
             match native_kont_table_of(&hashes, roots, cfg, NativeKontIdentityRows::Portable)
                 .and_then(|native_kont_table| {

@@ -764,7 +764,7 @@ pub type DeclClaims = DeclClaims {
 } deriving (Eq, Show)
 
 -- | A declaration that claims nothing.
-pub fn no_claims() : DeclClaims =
+pub fn no_claims() : DeclClaims @ bounded_stack =
   DeclClaims { no_alloc = false, bounded_stack = false, linear = false }
 
 -- | Lift a root usage row made only of declaration claims (`@ noalloc`,
@@ -820,7 +820,7 @@ fn cap_cursor(c : Cursor, stop : Int) : Cursor =
     wanted = c.wanted
   }
 
-fn full_cursor(base : Cursor, parsed : Cursor) : Cursor =
+fn full_cursor(base : Cursor, parsed : Cursor) : Cursor @ bounded_stack =
   Cursor { ..base, pos = parsed.pos }
 
 -- lint: allow(L0101)

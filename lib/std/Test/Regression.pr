@@ -1,0 +1,45 @@
+-- | Durable counterexamples. A fixed case must agree on subsequent runs.
+import Json (JArr, JStr, encode, decode)
+import Test.Differential (Verdict, Agree, Different, Inconclusive)
+
+-- | Store the minimized input and the relation that originally failed.
+pub type Fixture = Fixture {
+  relation: String,
+  reason: String,
+  source: String
+} deriving (Eq, Show)
+
+-- | Distinguish a changed failure from a repair and an unavailable oracle.
+pub type Finding
+  = Fixed
+  | Reproduced
+  | Changed(String)
+  | Blocked(String)
+  deriving (Eq, Show)
+
+let schema = "prism-regression-1"
+
+-- | Canonical wire representation for hashing and persistence.
+pub fn pack_case(f : Fixture) : String =
+  encode(JArr([JStr(schema), JStr(f.relation), JStr(f.reason), JStr(f.source)]))
+
+-- | Reject malformed and future schemas before invoking a compiler.
+pub fn unpack_case(s : String) : Result(Fixture, String) =
+  match decode(s) of
+    Ok(JArr([JStr(tag), JStr(mode), JStr(reason), JStr(src)])) if tag == schema && mode /= "" && reason /= "" =>
+      Ok(Fixture { relation = mode, reason = reason, source = src })
+    _ => Err("invalid regression fixture")
+
+-- | Re-run the named relation using the caller's current tools.
+pub fn regression(
+  f : Fixture,
+  trial : (String, String) -> Verdict ! {| e}
+) : Finding ! { | e} =
+  match trial(f.relation, f.source) of
+    Agree => Fixed
+    Different(s) =>
+      if s == f.reason then
+        Reproduced
+      else
+        Changed(s)
+    Inconclusive(s) => Blocked(s)

@@ -1,0 +1,29 @@
+-- | A deterministic campaign stops at the first mismatch or inconclusive case.
+import Quickcheck (Gen, gen_at)
+import Test.Differential (Verdict, Agree)
+
+-- | A completed trial count or the first sample that did not agree.
+pub type Campaign(a)
+  = Complete(Int)
+  | Stopped(U64, Int, a, Verdict)
+  deriving (Eq, Show)
+
+fn generate_loop(g, seed, limits, done, trial) =
+  let (size, count) = limits
+  if done >= count then
+    Complete(done)
+  else
+    let sample = gen_at(g, seed, size)
+    match trial(sample) of
+      Agree => generate_loop(g, seed + 1u64, limits, done + 1, trial)
+      other => Stopped(seed, size, sample, other)
+
+-- | Each failure records its own seed and size for direct gen_at replay.
+pub fn campaign(
+  g : Gen(a),
+  seed : U64,
+  size : Int,
+  count : Int,
+  trial : (a) -> Verdict ! {| e}
+) : Campaign(a) ! { | e} =
+  generate_loop(g, seed, (size, count), 0, trial)

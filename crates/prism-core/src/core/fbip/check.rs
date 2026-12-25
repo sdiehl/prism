@@ -261,6 +261,21 @@ pub fn fip_annots(prog: &Program<CorePhase>) -> Fips {
         .collect()
 }
 
+/// The `fip`/`fbip` keyword of each function that declares one.
+///
+/// This is the discipline a definition's content hash commits to. A row
+/// claim such as `@ noalloc` is a certificate about the body, checked on every
+/// compile and recorded in the module interface, so it never moves the hash:
+/// a function is the same definition with or without its certificate.
+#[must_use]
+pub fn fip_keywords(prog: &Program<CorePhase>) -> Fips {
+    prog.fns
+        .iter()
+        .filter(|d| d.fip != Fip::No)
+        .map(|d| (d.name.clone().into(), d.fip))
+        .collect()
+}
+
 /// The set of functions claiming standalone `@ bounded_stack`.
 ///
 /// Each must run, with its whole certified direct call tree, in bounded

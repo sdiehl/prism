@@ -1,0 +1,52 @@
+import Syntax.Ast (..)
+import Syntax.Format.Pat (fmt_pat_inline)
+import Syntax.Format.Type (fmt_ty)
+import Data.List (map, concat_map)
+import Fingerprint (frame)
+import Names (LexicalScope, global)
+
+-- | The label keeps pattern structure. Names are bound in left-to-right order.
+pub type Binders = Binders {
+  label: String,
+  names: List(String)
+} deriving (Eq, Show)
+
+fn group(label : String, bs : List(Binders)) =
+  Binders {
+    label = frame(Cons(label, map(\(b) -> b.label, bs))),
+    names = concat_map(\(b) -> b.names, bs)
+  }
+
+-- | Or-patterns keep their spelling, since they share bindings across alternatives.
+pub fn pattern_info(env : LexicalScope, p : Sp(Pat)) : Binders =
+  match p.node of
+    PVar(n) => Binders { label = "bind", names = [n] }
+    PCtor(n, ps) =>
+      group("ctor {global(env, n)}", map(\(x) -> pattern_info(env, x), ps))
+    PTuple(ps) => group("tuple", map(\(x) -> pattern_info(env, x), ps))
+    PRecord(n, fields, more) =>
+      let info = \(f : PatField) -> group(f.name, [pattern_info(env, f.pat)])
+      group("record {more} {global(env, n)}", map(info, fields))
+    POr(first :: _) =>
+      let b = pattern_info(env, first)
+      Binders {
+        label = frame(["or", env.origin, fmt_pat_inline(p)]),
+        names = b.names
+      }
+    _ => Binders { label = "literal {fmt_pat_inline(p)}", names = [] }
+
+-- | Include calling convention, pattern, default presence and annotation.
+pub fn parameter(env : LexicalScope, p : Param) : Binders =
+  let ty =
+    match p.ty of
+      None => ""
+      Some(t) => fmt_ty(t)
+  let b =
+    match p.pat of
+      None => Binders { label = "param", names = [p.name] }
+      Some(pat) => pattern_info(env, pat)
+  let defaulted =
+    match p.dflt of
+      Some(_) => true
+      None => false
+  { b | label = frame([ty, show(p.is_borrow), show(defaulted), b.label]) }

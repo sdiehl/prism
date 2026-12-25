@@ -139,6 +139,8 @@ mod contracts;
 mod effect_op_collision;
 #[path = "frontend/effect_op_polymorphism.rs"]
 mod effect_op_polymorphism;
+#[path = "frontend/effect_tightness.rs"]
+mod effect_tightness;
 #[path = "frontend/env_knobs.rs"]
 mod env_knobs;
 #[path = "frontend/error_codes.rs"]

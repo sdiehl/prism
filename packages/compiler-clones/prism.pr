@@ -1,0 +1,16 @@
+import Project (..)
+
+fn config() : Project =
+  { project("compiler-clones", "0.1.0")
+  | authors = ["Stephen Diehl <stephen.m.diehl@gmail.com>"]
+  , maintainers = ["Stephen Diehl <stephen.m.diehl@gmail.com>"]
+  , license = "MIT"
+  , description = Some("Structural clone detection for Prism source trees.")
+  , changes_files = ["../../CHANGELOG.md"]
+  , license_files = ["../../LICENSE"]
+  , readme_files = ["README.md"]
+  , homepage = Some("https://github.com/sdiehl/prism")
+  , issues = Some("https://github.com/sdiehl/prism/issues")
+  , repo = Some("git+https://github.com/sdiehl/prism.git")
+  , entry = "src/Main.pr"
+  }

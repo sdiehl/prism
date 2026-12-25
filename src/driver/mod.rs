@@ -15,7 +15,7 @@ use crate::core::typed::{
     reuse as reuse_typed, source_ownership, EffectPlan, TypedLowering,
 };
 use crate::core::{
-    balanced, fip_annots, hash_program, hash_root, pp_core_pretty, reachable_fns,
+    balanced, fip_keywords, hash_program, hash_root, pp_core_pretty, reachable_fns,
     typed_verification_error, verify_typed_core, Comp, Core, DepGraph, Digest, EffectStrategy,
     ElaboratedCore, Hashes, LoweredCore, OpGrades, TypedCore, TypedCoreFn, TypedEffectLowered,
     TypedElaborated, TypedReuseLowered, VerifyEnv,
@@ -24,7 +24,7 @@ use crate::error::{render_warning, Error, SourceMap, TypeError};
 use crate::flags::CheckedPass;
 use crate::names::ENTRY_POINT;
 use crate::parse::{parse, ParseResult};
-use crate::resolve::{default_roots, imported_paths, lint_bindings, resolve, Root};
+use crate::resolve::{default_roots, imported_paths, lint_bindings_with_shadowing, resolve, Root};
 use crate::store::coherence::{self, CoherenceError};
 use crate::store::commit_program;
 use crate::store::disk::{self as store, CommitStats, DefMeta};
@@ -80,8 +80,8 @@ pub use build::rc_balanced;
 pub use build::{allocation_subject, explain_downstream_queries};
 #[cfg(feature = "native")]
 pub use build::{
-    build, build_at, build_on, build_on_report, emit_ir, verify_backend_recomposition_on,
-    NativeBuildReport,
+    build, build_at, build_cached, build_on, build_on_report, emit_ir,
+    verify_backend_recomposition_on, NativeBuildReport,
 };
 #[cfg(feature = "mlir")]
 pub use build::{build_mlir, build_mlir_at, build_mlir_on};
@@ -394,9 +394,9 @@ pub fn check_validated_on_in(src: &str, roots: &[Root], cfg: &Config) -> Result<
 
 // Unused-binding and shadowed-name lints over the resolved surface program,
 // scoped to the user's own source (the prepended prelude is excluded by offset).
-fn lint_surface(src: &str, prog: &Program) -> Vec<Warning> {
+fn lint_surface(src: &str, prog: &Program, warn_shadowing: bool) -> Vec<Warning> {
     let user_start = SourceMap::new(src).prelude_len();
-    lint_bindings(prog, user_start)
+    lint_bindings_with_shadowing(prog, user_start, warn_shadowing)
 }
 
 // Surface non-fatal checker diagnostics (orphan/overlapping instances, unused or
@@ -459,7 +459,7 @@ fn store_commit(
     core: &ElaboratedCore,
     cfg: &Config,
 ) -> Result<CommitStats, Error> {
-    let hash_metas = hash_meta(checked, &borrow_sigs(program), &fip_annots(program));
+    let hash_metas = hash_meta(checked, &borrow_sigs(program), &fip_keywords(program));
     let hashes = hash_program(core, &hash_metas);
     let graph = DepGraph::of(core);
     let metas: BTreeMap<Sym, DefMeta> = checked
@@ -522,7 +522,7 @@ fn store_commit(
 pub fn store_def_inputs(src: &str) -> Result<(Core, Hashes, BTreeMap<Sym, String>), Error> {
     let roots = default_roots(Path::new("."));
     let (program, checked, core) = elaborated(src, &roots)?;
-    let metas = hash_meta(&checked, &borrow_sigs(&program), &fip_annots(&program));
+    let metas = hash_meta(&checked, &borrow_sigs(&program), &fip_keywords(&program));
     let hashes = hash_program(&core, &metas);
     Ok((core.into_core(), hashes, metas))
 }
@@ -900,11 +900,11 @@ fn native_front_with_identity(
             &hash_meta(
                 &identity_checked,
                 &borrow_sigs(&identity_program),
-                &fip_annots(&identity_program),
+                &fip_keywords(&identity_program),
             ),
         )
     } else {
-        let metas = hash_meta(&checked, &declared, &fip_annots(&program));
+        let metas = hash_meta(&checked, &declared, &fip_keywords(&program));
         hash_program(&identity_core, &metas)
     };
     Ok(NativeFront {
@@ -1110,9 +1110,11 @@ fn strip_prelude(core: Core, prelude: &HashSet<Sym>) -> Core {
 }
 // Out-of-Core elaboration inputs the content hash must commit to, keyed by
 // canonical symbol: the generalized type, the principal effect row, the
-// fip/fbip annotation, and the borrow mask. The last two affect
-// codegen (the mask drives `insert_rc`, fip pins the loop lowering), so a change
-// to either must change the hash even when the Core body is byte-identical.
+// `fip`/`fbip` keyword, and the borrow mask. The mask drives `insert_rc`, so a
+// change to it must change the hash even when the Core body is byte-identical.
+// Callers pass `fip_keywords`, never the row claims: a certificate such as
+// `@ noalloc` leaves the definition what it was, so a claimed function still
+// hashes equal to the same function written without the claim.
 #[must_use]
 pub fn hash_meta(checked: &Checked, sigs: &Sigs, fips: &Fips) -> BTreeMap<Sym, String> {
     checked
@@ -1154,7 +1156,7 @@ pub(crate) fn core_root_digest(
     checked: &Checked,
     core: &Core,
 ) -> String {
-    let meta = hash_meta(checked, &borrow_sigs(program), &fip_annots(program));
+    let meta = hash_meta(checked, &borrow_sigs(program), &fip_keywords(program));
     let entries: BTreeMap<String, Digest> = hash_program(core, &meta)
         .into_iter()
         .map(|(sym, hash)| (sym.as_str().to_string(), hash))

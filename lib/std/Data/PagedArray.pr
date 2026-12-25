@@ -7,7 +7,7 @@ opaque type PagedArray(a) = Page(Array(a)) | Branch(Int, Int, Array(PagedArray(a
 
 let page_width = 32
 
-fn capacity(tree : PagedArray(a)) : Int =
+fn capacity(tree : PagedArray(a)) : Int @ bounded_stack =
   match tree of
     Page(_) => page_width
     Branch(_, stride, _) => stride * page_width
@@ -45,10 +45,10 @@ fn write_page(tree : PagedArray(a), id : Int, value : a) : PagedArray(a) =
           Branch(size, stride, array_set(pages, i, child))
 
 -- | Create an empty vector.
-pub fn paged_empty() : PagedArray(a) = Page(array_empty())
+pub fn paged_empty() : PagedArray(a) @ bounded_stack = Page(array_empty())
 
 -- | Number of elements in constant time.
-pub fn paged_length(borrow xs : PagedArray(a)) : Int =
+pub fn paged_length(borrow xs : PagedArray(a)) : Int @ bounded_stack =
   match xs of
     Page(items) => array_len(items)
     Branch(n, _, _) => n

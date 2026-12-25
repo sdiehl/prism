@@ -1096,7 +1096,7 @@ dependencies = [
 
 [[package]]
 name = "prism"
-version = "0.36.0"
+version = "0.37.0"
 dependencies = [
  "blake3",
  "criterion",
@@ -1118,7 +1118,7 @@ dependencies = [
 
 [[package]]
 name = "prism-cli"
-version = "0.36.0"
+version = "0.37.0"
 dependencies = [
  "anstyle",
  "blake3",
@@ -1138,7 +1138,7 @@ dependencies = [
 
 [[package]]
 name = "prism-common"
-version = "0.36.0"
+version = "0.37.0"
 dependencies = [
  "reblessive",
  "serde",
@@ -1148,7 +1148,7 @@ dependencies = [
 
 [[package]]
 name = "prism-compiler"
-version = "0.36.0"
+version = "0.37.0"
 dependencies = [
  "blake3",
  "imbl",
@@ -1173,7 +1173,7 @@ dependencies = [
 
 [[package]]
 name = "prism-core"
-version = "0.36.0"
+version = "0.37.0"
 dependencies = [
  "blake3",
  "imbl",
@@ -1189,7 +1189,7 @@ dependencies = [
 
 [[package]]
 name = "prism-lineage"
-version = "0.36.0"
+version = "0.37.0"
 dependencies = [
  "blake3",
  "prism-common",
@@ -1202,7 +1202,7 @@ dependencies = [
 
 [[package]]
 name = "prism-native"
-version = "0.36.0"
+version = "0.37.0"
 dependencies = [
  "blake3",
  "cc",
@@ -1216,7 +1216,7 @@ dependencies = [
 
 [[package]]
 name = "prism-store"
-version = "0.36.0"
+version = "0.37.0"
 dependencies = [
  "blake3",
  "prism-common",
@@ -1227,7 +1227,7 @@ dependencies = [
 
 [[package]]
 name = "prism-syntax"
-version = "0.36.0"
+version = "0.37.0"
 dependencies = [
  "ariadne",
  "lalrpop",

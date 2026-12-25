@@ -176,7 +176,7 @@ pub class Stable(a)
 -- ```output
 -- 0
 -- ```
-pub fn bytes_of_buf(b : Buf) : Bytes = Bytes(b, 0, buf_len(b))
+pub fn bytes_of_buf(b : Buf) : Bytes @ bounded_stack = Bytes(b, 0, buf_len(b))
 
 -- | Recover the buffer of a body's remaining bytes, compacting away a narrowed
 -- window with a single slice.
@@ -288,7 +288,7 @@ pub fn wire_is_empty(bs : Bytes) : Bool = wire_len(bs) == 0
 -- ```output
 -- 3
 -- ```
-pub fn wire_len(bs : Bytes) : Int =
+pub fn wire_len(bs : Bytes) : Int @ bounded_stack =
   match bs of
     Bytes(_, off, end) => end - off
 
@@ -413,7 +413,7 @@ pub fn wire_get_tag(bs : Bytes) : (Int, Bytes) = get_uvarint(bs)
 
 -- Zigzag a signed integer to a non-negative one so small negatives stay small
 -- under LEB128: `0, -1, 1, -2, 2 -> 0, 1, 2, 3, 4`.
-fn zigzag(x : Int) : Int =
+fn zigzag(x : Int) : Int @ bounded_stack =
   if x >= 0 then
     zigzag_scale * x
   else
@@ -490,7 +490,7 @@ instance serializeChar : Serialize(Char)
 -- per byte: the builder takes a whole run at a time and the length is known up
 -- front, so the buffer is sized once. A `String` is always valid UTF-8, so
 -- reconstructing it with `string_of_buf` on decode is lossless on both backends.
-fn string_body(s : String) : Bytes =
+fn string_body(s : String) : Bytes @ bounded_stack =
   bytes_of_buf(buf_append_str(buf_empty(), s))
 
 -- Read exactly `n` bytes out of a body, failing if it runs out first. The bytes
@@ -930,10 +930,10 @@ pub let no_loss : Loss = Loss(Nil)
 -- ```output
 -- [port, tls]
 -- ```
-pub fn dropped(names : List(String)) : Loss = Loss(names)
+pub fn dropped(names : List(String)) : Loss @ bounded_stack = Loss(names)
 
 -- | The field names inside a `Loss`.
-pub fn loss_names(l : Loss) : List(String) =
+pub fn loss_names(l : Loss) : List(String) @ {bounded_stack, noalloc} =
   match l of
     Loss(ns) => ns
 

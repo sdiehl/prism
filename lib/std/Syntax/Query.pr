@@ -41,13 +41,13 @@ pub type QueryReport = QueryReport {
 } deriving (Eq, Show)
 
 -- The value a token carries, or the empty string for a value-free kind.
-fn q_val(t : Token) : String =
+fn q_val(t : Token) : String @ bounded_stack =
   match t.value of
     Some(s) => s
     None => ""
 
 -- Whether a kind carries an identifier-like name (ident, uid, or qualified).
-fn q_is_name(k : TokenKind) : Bool =
+fn q_is_name(k : TokenKind) : Bool @ {bounded_stack, noalloc} =
   match k of
     TIdent => true
     TUid => true
@@ -55,7 +55,7 @@ fn q_is_name(k : TokenKind) : Bool =
     _ => false
 
 -- The comment spans of a trivia stream, in order.
-fn q_comments(ts : List(Trivia)) : List(Span) =
+fn q_comments(ts : List(Trivia)) : List(Span) @ bounded_stack =
   match ts of
     [] => Nil
     t :: rest =>
@@ -130,7 +130,7 @@ fn q_drop_pub(item : List(Token)) : List(Token) =
         item
 
 -- The first identifier-like name in a token list, or the empty string.
-fn q_first_name(ts : List(Token)) : String =
+fn q_first_name(ts : List(Token)) : String @ bounded_stack =
   match ts of
     [] => ""
     t :: rest =>

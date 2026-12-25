@@ -383,6 +383,12 @@ pub struct DynFlags {
     /// `PRISM_VERBOSE` / `--verbose` (default off) enables detailed watch
     /// reports, including cache decisions and rebuild timing.
     pub verbose: bool,
+    /// `PRISM_DENY_WARNINGS` / `--deny-warnings` (default off): fail a compile
+    /// that reports any warning. The warnings still print; the compile then
+    /// ends in an error that counts them. A diagnostics-only knob.
+    pub deny_warnings: bool,
+    /// Warn on local or imported names hidden by a new binder.
+    pub warn_shadowing: bool,
     /// `PRISM_MDBOOK_STRICT` (default off): make the mdbook preprocessor fail the
     /// build when a doc code block that should type-check does not, instead of
     /// only warning on stderr.
@@ -533,6 +539,8 @@ impl Default for DynFlags {
             time_compile: false,
             quiet: false,
             verbose: false,
+            deny_warnings: false,
+            warn_shadowing: true,
             mdbook_strict: false,
             opt_level: OptLevel::default(),
             backend_opt: BackendOpt::default(),
@@ -621,6 +629,8 @@ impl DynFlags {
             time_compile: env_bool("PRISM_TIME_COMPILE", base.time_compile),
             quiet: base.quiet || env_present("PRISM_QUIET"),
             verbose: base.verbose || env_present("PRISM_VERBOSE"),
+            warn_shadowing: env_bool("PRISM_WARN_SHADOWING", base.warn_shadowing),
+            deny_warnings: base.deny_warnings || env_present("PRISM_DENY_WARNINGS"),
             mdbook_strict: base.mdbook_strict || env_present("PRISM_MDBOOK_STRICT"),
             opt_level: env::var("PRISM_OPT_LEVEL")
                 .ok()
@@ -714,6 +724,8 @@ impl DynFlags {
             "time-compile" => self.time_compile = toml_bool(key, val)?,
             "quiet" => self.quiet = toml_bool(key, val)?,
             "verbose" => self.verbose = toml_bool(key, val)?,
+            "warn-shadowing" => self.warn_shadowing = toml_bool(key, val)?,
+            "deny-warnings" => self.deny_warnings = toml_bool(key, val)?,
             "no-specialize" => self.no_specialize = toml_bool(key, val)?,
             "no-ho-spec" => self.no_ho_spec = toml_bool(key, val)?,
             "no-exact-size" => self.no_exact_size = toml_bool(key, val)?,

@@ -13,6 +13,7 @@ effect Build
   fresh_id() : Int
   start_block(String) : Unit
   append_inst(Instruction) : Unit
+  assign_value(Expr, Ty) : Value
   finish(Terminator) : Unit
   never invalid_ir(String) : a
 ```

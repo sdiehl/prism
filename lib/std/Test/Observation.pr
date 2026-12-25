@@ -1,0 +1,50 @@
+-- | Bounded process observations. Compare raw bytes, including NULs.
+import Proc (Proc, Command, Outcome, Exited, Signaled, Capture, collect)
+import Test.Differential (Verdict, Agree, Different, Inconclusive)
+
+-- | Both streams have independent byte limits.
+pub fn observe(c : Command, ms : Int, limit : Int) : Outcome ! {Proc} =
+  collect(
+      { c | deadline_ms = Some(ms), stdout_policy = Capture(limit), stderr_policy = Capture(limit) },
+    )
+
+-- | Return the first unequal byte offset, including a shorter common prefix.
+pub fn first_byte(x : Buf, y : Buf) : Option(Int) = scan_byte(x, y, 0)
+
+fn scan_byte(x : Buf, y : Buf, i : Int) : Option(Int) =
+  if i >= buf_len(x) || i >= buf_len(y) then
+    if buf_len(x) == buf_len(y) then
+      None
+    else
+      Some(i)
+  elif buf_get(x, i) /= buf_get(y, i) then
+    Some(i)
+  else
+    scan_byte(x, y, i + 1)
+
+-- | Resource and host failures cannot confirm a mismatch or agreement.
+pub fn completed(o : Outcome) : Bool @ {bounded_stack, noalloc} =
+  match o.status of
+    Exited(_) | Signaled(_) => true
+    _ => false
+
+fn crashed(o : Outcome) =
+  match o.status of
+    Signaled(_) => true
+    _ => false
+
+-- | Include exit status in the failure class to distinguish unrelated faults.
+pub fn compare_output(x : Outcome, y : Outcome) : Verdict =
+  let status = "{show(x.status)} / {show(y.status)}"
+  if not(completed(x) && completed(y)) then
+    Inconclusive(status)
+  elif x.status /= y.status then
+    Different("exit {status}")
+  elif crashed(x) then
+    Inconclusive(status)
+  elif not(buf_eq(x.out, y.out)) then
+    Different("stdout {status}")
+  elif not(buf_eq(x.err, y.err)) then
+    Different("stderr {status}")
+  else
+    Agree
