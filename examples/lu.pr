@@ -2,7 +2,10 @@
 -- so row 1 moves to the top. Read A in the printed row order to get L * U.
 -- Try replacing the last row with the first to see a singular pivot.
 
-import Data.Matrix (..)
+import Data.Matrix (
+  Matrix, rows, cols, zeros, identity_perm, swap_rows, swap_rows_upto,
+  swap_perm, subtract_scaled_row
+)
 
 error Singular(Int)
 

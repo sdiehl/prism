@@ -1,0 +1,65 @@
+-- | A directory of immutable UTF-8 blobs addressed by BLAKE3.
+import Filesystem (
+  Fs, File, Entry, list_dir, make_dir, read_text, inspect, explain
+)
+import Path (Path, relative, join)
+import Temp (write_text_atomic)
+import Data.String (ends_with)
+import Data.List (reverse)
+
+let suffix = ".case"
+
+fn store_at(file, text) =
+  match inspect(file) of
+    None =>
+      match write_text_atomic(file, text) of
+        Ok(_) => Ok(true)
+        Err(e) => Err(explain(e))
+    Some(info) =>
+      if info.kind /= File then
+        Err("expected a regular corpus file")
+      else
+        match read_text(file) of
+          Ok(old) if old == text => Ok(false)
+          Ok(_) => Err("corrupt corpus entry")
+          Err(e) => Err(explain(e))
+
+-- | Repeated inserts return the same key and false. Refuse damaged entries.
+pub fn insert_case(
+  dir : Path,
+  text : String
+) : Result((String, Bool), String) ! {Fs} =
+  let id = blake3(text)
+  match make_dir(dir) of
+    Err(e) => Err(explain(e))
+    Ok(_) =>
+      match store_at(join(dir, relative(["{id}{suffix}"])), text) of
+        Ok(fresh) => Ok((id, fresh))
+        Err(e) => Err(e)
+
+fn load_entries(dir, entries : List(Entry), acc) =
+  match entries of
+    [] => Ok(acc)
+    e :: rest =>
+      if not(ends_with(suffix, e.name)) then
+        load_entries(dir, rest, acc)
+      elif e.kind /= File then
+        Err("expected a regular file {e.name}")
+      else
+        match read_text(join(dir, relative([e.name]))) of
+          Err(err) => Err(explain(err))
+          Ok(text) =>
+            let id = blake3(text)
+            if "{id}{suffix}" /= e.name then
+              Err("bad digest {e.name}")
+            else
+              load_entries(dir, rest, Cons((id, text), acc))
+
+-- | Validate all entries before returning them in deterministic digest order.
+pub fn load_cases(dir : Path) : Result(List((String, String)), String) ! {Fs} =
+  match list_dir(dir) of
+    Err(e) => Err(explain(e))
+    Ok(entries) =>
+      match load_entries(dir, entries, []) of
+        Err(e) => Err(e)
+        Ok(xs) => Ok(reverse(xs))

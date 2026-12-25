@@ -124,30 +124,30 @@ Injectable TypeArg entry used by the isolated behavior fixture. Like every publi
 
 ### `generated_parse_type`
 
-```prism,sig,h-cfa884d27b9db9793156903aa1730ffdd45c16593bf65f8066e8d793b44d663d
+```prism,sig,h-6b2d4df4c4105ab7957311a713ade6f70166099723ca7969f12e0d69ae049345
 generated_parse_type : (Syntax.Cursor.Cursor, Int) -> Syntax.Parse.Support.Parsed(Syntax.Parse.GeneratedType.GeneratedChild(Syntax.Ast.Ty))
 ```
 
 ### `generated_parse_type_head`
 
-```prism,sig,h-636e1d858c12ebb0a85584fefa5fc07e414501505a3b3251d7282555d047327a
+```prism,sig,h-762a5170406a449b16ec93a0d8dc74c5fd25f7a95ef2438c3d0260354378cc21
 generated_parse_type_head : (Syntax.Cursor.Cursor, Int) -> Syntax.Parse.Support.Parsed(Syntax.Parse.GeneratedType.GeneratedChild(Syntax.Ast.Ty))
 ```
 
 ### `generated_parse_type_arg`
 
-```prism,sig,h-aafc13033e946cc679a8b11ff14a7a7da7c0f7e9867cef1096de0498159ae100
+```prism,sig,h-eb926fe5d330db583de08151e0ddd147ee615ca9e8cecd83e2d742462e2de3d8
 generated_parse_type_arg : (Syntax.Cursor.Cursor, Int) -> Syntax.Parse.Support.Parsed(Syntax.Parse.GeneratedType.GeneratedChild(Syntax.Ast.Ty))
 ```
 
 ### `generated_parse_effect_row`
 
-```prism,sig,h-b1d41a58c6b6c3bc23b592feb11e39043a4803b58eacd7d44796277be501e487
+```prism,sig,h-dc7031588936e799cd473ec269126dfc7fe3455261c834d967dab066889bbd73
 generated_parse_effect_row : (Syntax.Cursor.Cursor, Int) -> Syntax.Parse.Support.Parsed(Syntax.Ast.Row)
 ```
 
 ### `generated_parse_eff_label`
 
-```prism,sig,h-c7fbed186430375a81157b04b5830884d6ff9d4407037d6f2f2584ebdf943d2a
+```prism,sig,h-218ddf83c978a09dcefc10713ac2eb9a638b493e280dcec67e1766fab2575a83
 generated_parse_eff_label : (Syntax.Cursor.Cursor, Int) -> Syntax.Parse.Support.Parsed(Syntax.Ast.EffLabel)
 ```

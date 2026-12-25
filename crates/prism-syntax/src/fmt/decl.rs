@@ -468,7 +468,7 @@ impl Fmt<'_> {
         let head = p
             .pat
             .as_ref()
-            .map_or_else(|| p.name.clone(), fmt_pat_inline);
+            .map_or_else(|| p.name.clone(), |pat| fmt_pat_inline(self, pat));
         let base = p.ty.as_ref().map_or_else(
             || format!("{pre}{head}"),
             |t| format!("{pre}{head} : {}", fmt_ty(t)),

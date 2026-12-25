@@ -1,6 +1,8 @@
--- Fixed-width bitwise and shift builtins on the I64/U64 lanes. Values use
--- boxed machine words. i64_shr is arithmetic (sign-filling), u64_shr logical
--- (zero-filling). Shift counts are taken modulo 64.
+-- Fixed-width bitwise and shift builtins on the I64/U64 lanes. A literal with
+-- the suffix `i64` or `u64` is a 64-bit machine word: arithmetic on it wraps
+-- instead of promoting to a bignum, and it prints like any other integer.
+-- i64_shr is arithmetic (sign-filling), u64_shr logical (zero-filling). Shift
+-- counts are taken modulo 64.
 --
 -- Prints:
 --   8
@@ -8,31 +10,31 @@
 --   -16
 --   240
 --   1
+--   0
 --   1285471668107568959
 
 -- A xorshift64 step. Each machine-word result may allocate a box.
 fn xorshift(h : U64) : U64 =
-  let a = u64_xor(h, u64_shl(h, to_u64(13)))
-  let b = u64_xor(a, u64_shr(a, to_u64(7)))
-  u64_xor(b, u64_shl(b, to_u64(17)))
+  let a = u64_xor(h, u64_shl(h, 13u64))
+  let b = u64_xor(a, u64_shr(a, 7u64))
+  u64_xor(b, u64_shl(b, 17u64))
 
 -- Fold a list of byte values into a 64-bit hash, mixing after each.
-fn hash_ints(xs : List(Int)) : U64 =
+fn hash_bytes(xs : List(U64)) : U64 =
   match xs of
-    [] => to_u64(1469598103934665603)
-    b :: rest => xorshift(u64_xor(hash_ints(rest), to_u64(b)))
+    [] => 1_469_598_103_934_665_603u64
+    b :: rest => xorshift(u64_xor(hash_bytes(rest), b))
 
 fn main() : Unit ! {IO} =
-  let a = to_i64(12)
-  let b = to_i64(10)
-  println(int_of_i64(i64_and(a, b)))
   -- 1100 & 1010 = 1000
-  println(int_of_i64(i64_or(a, b)))
+  println(i64_and(0b1100i64, 0b1010i64))
   -- 1100 | 1010 = 1110
-  println(int_of_i64(i64_shr(to_i64(-256), to_i64(4))))
-  -- arithmetic: -16
-  println(int_of_u64(u64_shl(to_u64(15), to_u64(4))))
-  -- 240
-  println(int_of_u64(u64_shr(to_u64(256), to_u64(8))))
-  -- 1
-  println(int_of_u64(hash_ints([104, 101, 108, 108, 111])))
+  println(i64_or(0b1100i64, 0b1010i64))
+  -- Arithmetic shift keeps the sign: -256 >> 4 = -16.
+  println(i64_shr(-256i64, 4i64))
+  println(u64_shl(0x0Fu64, 4u64))
+  println(u64_shr(256u64, 8u64))
+  -- The largest unsigned word wraps to zero.
+  println(0xFFFF_FFFF_FFFF_FFFFu64 + 1u64)
+  -- "hello" as bytes.
+  println(hash_bytes([104u64, 101u64, 108u64, 108u64, 111u64]))

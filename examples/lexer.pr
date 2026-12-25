@@ -3,8 +3,8 @@
 -- hard-coded arithmetic expression and produces a list of token strings,
 -- skipping whitespace. Runs of digits and runs of letters are grouped into a
 -- single token; every other character (operators and parens) is its own token.
--- Tokens are sliced out of the input with `substring`, which is safe here
--- because the input is pure ASCII (byte index == codepoint index).
+-- Every index is a byte offset: classification reads one byte and `str_slice`
+-- cuts a token out by its byte range, so the scan never counts codepoints.
 --
 -- Prints:
 --   9
@@ -35,14 +35,14 @@ fn lex(input : String) : List(String) =
       i += 1
     elif is_digit(c) then
       let j = scan(input, i, \(b) -> is_digit(b))
-      acc := Cons(substring(input, i, j - i), acc)
+      acc := Cons(str_slice(input, i, j), acc)
       i := j
     elif is_alpha(c) then
       let j = scan(input, i, \(b) -> is_alpha(b))
-      acc := Cons(substring(input, i, j - i), acc)
+      acc := Cons(str_slice(input, i, j), acc)
       i := j
     else
-      acc := Cons(substring(input, i, 1), acc)
+      acc := Cons(str_slice(input, i, i + 1), acc)
       i += 1
   reverse(acc)
 

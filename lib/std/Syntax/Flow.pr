@@ -37,7 +37,7 @@ import Syntax.Source (..)
 pub fn fl_defined(doc : ResolvedDoc) : Map(String, Unit) =
   set_from_list(map(fl_fn_name, doc.functions))
 
-fn fl_fn_name(f : RFunction) : String = f.name
+fn fl_fn_name(f : RFunction) : String @ {bounded_stack, noalloc} = f.name
 
 -- | Every identifier one function's body references, in source order, sliced
 -- from the embedded source. A reference the source cannot address is dropped,

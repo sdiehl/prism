@@ -107,6 +107,10 @@ pub enum CapOp {
     // A pipeline of child processes, wired, drained, and reaped in one step;
     // its frame holds every stage's status, on the same terms as `ProcCollect`.
     ProcCollectPipeline,
+    // One filesystem operation answered whole (what is at a path, a directory's
+    // names, a file's bytes, or a change to the tree), framed and graded on the
+    // same terms as `ProcCollect`.
+    FsCall,
 }
 
 impl CapOp {
@@ -149,6 +153,7 @@ impl CapOp {
             Self::NetPeerAddr => "Net.peer_addr",
             Self::ProcCollect => "Proc.collect",
             Self::ProcCollectPipeline => "Proc.collect_pipeline",
+            Self::FsCall => "Fs.call",
         }
     }
 }
@@ -188,6 +193,7 @@ pub const OP_NET_POLL: CapOp = CapOp::NetPoll;
 pub const OP_NET_PEER_ADDR: CapOp = CapOp::NetPeerAddr;
 pub const OP_PROC_COLLECT: CapOp = CapOp::ProcCollect;
 pub const OP_PROC_COLLECT_PIPELINE: CapOp = CapOp::ProcCollectPipeline;
+pub const OP_FS_CALL: CapOp = CapOp::FsCall;
 
 /// Every capability op, in canonical order: the one home the op families are
 /// enumerated from (the `--at-op` selector set and the reserved-prefix check).
@@ -227,6 +233,7 @@ pub const ALL_CAP_OPS: &[CapOp] = &[
     OP_NET_PEER_ADDR,
     OP_PROC_COLLECT,
     OP_PROC_COLLECT_PIPELINE,
+    OP_FS_CALL,
 ];
 
 /// The canonical `&'static` label of `s` when it names a capability op, else

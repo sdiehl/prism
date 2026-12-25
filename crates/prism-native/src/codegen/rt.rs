@@ -64,6 +64,8 @@ const PRISM_NET_H: &str = "prism_net.h";
 const PRISM_NET_C: &str = "prism_net.c";
 const PRISM_PROC_H: &str = "prism_proc.h";
 const PRISM_PROC_C: &str = "prism_proc.c";
+const PRISM_FS_H: &str = "prism_fs.h";
+const PRISM_FS_C: &str = "prism_fs.c";
 const PRISM_MOBILITY_H: &str = "prism_mobility.h";
 const PRISM_MOBILITY_C: &str = "prism_mobility.c";
 
@@ -97,6 +99,7 @@ const NATIVE_RUNTIME_MODULES: &[RuntimeModule] = &[
     RuntimeModule::Io,
     RuntimeModule::Net,
     RuntimeModule::Proc,
+    RuntimeModule::Fs,
     RuntimeModule::Mobility,
 ];
 
@@ -127,6 +130,7 @@ enum RuntimeModule {
     Io,
     Net,
     Proc,
+    Fs,
     Mobility,
 }
 
@@ -165,6 +169,7 @@ impl RuntimeModule {
             Self::Io => &[PRISM_IO_H, PRISM_IO_C],
             Self::Net => &[PRISM_NET_H, PRISM_NET_C],
             Self::Proc => &[PRISM_PROC_H, PRISM_PROC_C],
+            Self::Fs => &[PRISM_FS_H, PRISM_FS_C],
             Self::Mobility => &[PRISM_MOBILITY_H, PRISM_MOBILITY_C],
         }
     }

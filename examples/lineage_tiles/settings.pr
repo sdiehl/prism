@@ -1,8 +1,8 @@
 -- Generate the JSON input for pipeline.pr from two independently owned layers.
 import Config (..)
 import Json (to_json_string, ToJson)
-import Wire (..)
-import Test (..)
+import Wire (Serialize)
+import Test (Arbitrary, expect, arb_gen)
 import Quickcheck (..)
 
 type TileSettings = TileSettings {

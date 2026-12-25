@@ -1,0 +1,228 @@
+import Data.Foldable (length)
+-- | Preserve payloads and child order, including non-expression binders.
+import Syntax.Ast (..)
+import Syntax.Walk (expr_children)
+import Syntax.Format.Type (fmt_ty)
+import Data.List (map, append, concat_map)
+import Fingerprint (Tree, branch, frame)
+import Names (LexicalScope, bind_names, global, reference)
+import Patterns (pattern_info, parameter)
+
+fn suffix(s : Suffix) =
+  match s of
+    SufNone => ""
+    SufI64 => "i64"
+    SufU64 => "u64"
+
+fn labels(fs : List(NamedExpr)) = frame(map(\(f) -> f.name, fs))
+
+fn step(p : PathStep) =
+  match p of
+    PSField(n) => "field {n}"
+    PSEach => "each"
+    PSCase(n) => "case {n}"
+    PSIndex(_) => "index"
+    PSWhere(_) => "where"
+
+fn update_key(u : PathUpdate) =
+  let op =
+    match u.op of
+      POSet(_) => "set"
+      POModify(_) => "modify"
+  frame(Cons(op, map(step, u.path)))
+
+fn ordinary(env : LexicalScope, e : Sp(Expr), tag, atom) : Tree =
+  branch(
+      tag,
+      atom,
+      "",
+      e.span,
+      map(\(x) -> normalize(env, x), expr_children(e)),
+    )
+
+fn clause(
+  env : LexicalScope,
+  tag : String,
+  ns : List(String),
+  body : Sp(Expr)
+) : Tree =
+  branch(tag, show(length(ns)), frame(ns), body.span, [
+      normalize(bind_names(env, ns), body),
+    ])
+
+fn handler_clause(env : LexicalScope, a : HandlerArm) : Tree =
+  match a of
+    HReturn(n, x) => clause(env, "return arm", [n], x)
+    HOp(op, ns, k, x) => clause(env, "op {global(env, op)}", append(ns, [k]), x)
+    HOnce(op, ns, x) => clause(env, "once {global(env, op)}", ns, x)
+    HVal(op, x) => clause(env, "val {global(env, op)}", [], x)
+    HNever(op, ns, x) => clause(env, "never {global(env, op)}", ns, x)
+    HFinally(x) => clause(env, "finally", [], x)
+
+fn alternative(env : LexicalScope, a : Arm) : Tree =
+  let b = pattern_info(env, a.pat)
+  let nested = bind_names(env, b.names)
+  let body = normalize(nested, a.body)
+  let kids =
+    match a.guard of
+      None => [body]
+      Some(g) => [normalize(nested, g), body]
+  branch("arm", b.label, frame(b.names), a.pat.span, kids)
+
+fn qualifiers(
+  env : LexicalScope,
+  qs : List(Qual),
+  out : Sp(Expr)
+) : List(Tree) =
+  match qs of
+    [] => [normalize(env, out)]
+    QGuard(x) :: rest =>
+      Cons(
+          branch("guard", "", "", x.span, [normalize(env, x)]),
+          qualifiers(env, rest, out),
+        )
+    QBind(n, x) :: rest =>
+      Cons(
+          branch("generator", "", n, x.span, [normalize(env, x)]),
+          qualifiers(bind_names(env, [n]), rest, out),
+        )
+
+fn parameters(
+  env : LexicalScope,
+  ps : List(Param),
+  body : Sp(Expr),
+  names : List(String)
+) : List(Tree) =
+  match ps of
+    [] => [normalize(bind_names(env, names), body)]
+    p :: rest =>
+      let b = parameter(env, p)
+      let defaults =
+        match p.dflt of
+          None => []
+          Some(d) => [normalize(env, d)]
+      Cons(
+          branch("parameter", b.label, frame(b.names), body.span, defaults),
+          parameters(bind_names(env, b.names), rest, body, names),
+        )
+
+fn binding(env : LexicalScope, tag, n, pair, site) : Tree =
+  let (x, body) = pair
+  branch(tag, "", n, site, [
+      normalize(env, x),
+      normalize(bind_names(env, [n]), body),
+    ])
+
+fn handled(env, label, x, arms, site) : Tree =
+  let (tag, name) = label
+  branch(
+      tag,
+      name,
+      "",
+      site,
+      Cons(normalize(env, x), map(\(a) -> handler_clause(env, a), arms)),
+    )
+
+fn iteration(env, tag, n, parts, site) : Tree =
+  let (src, qs, body) = parts
+  branch(
+      tag,
+      "",
+      n,
+      site,
+      Cons(normalize(env, src), qualifiers(bind_names(env, [n]), qs, body)),
+    )
+
+fn catches(env, x, arms, site) : Tree =
+  let capture = \(a : CatchArm) -> clause(env, "catch {global(env, a.name)}", a.binders, a.body)
+  branch("try", "", "", site, Cons(normalize(env, x), map(capture, arms)))
+
+-- | Normalize the right-hand side before extending a lexical scope.
+pub fn normalize(env : LexicalScope, e : Sp(Expr)) : Tree =
+  let plain = \(tag, atom) -> ordinary(env, e, tag, atom)
+  match e.node of
+    EVar(n) =>
+      let (k, v) = reference(env, n)
+      branch(k, v, n, e.span, [])
+    EAssign(n, x) =>
+      let (k, v) = reference(env, n)
+      branch("assign {k}", v, n, e.span, [normalize(env, x)])
+    ELet(n, x, body) => binding(env, "let", n, (x, body), e.span)
+    EVarDecl(n, x, body) => binding(env, "var", n, (x, body), e.span)
+    ELam(ps, body) =>
+      branch("lambda", "", "", e.span, parameters(env, ps, body, []))
+    EMatch(x, arms) =>
+      branch(
+          "match",
+          "",
+          "",
+          e.span,
+          Cons(normalize(env, x), map(\(a) -> alternative(env, a), arms)),
+        )
+    EHandle(x, arms, flag) =>
+      handled(env, ("handle", show(flag)), x, arms, e.span)
+    ENamedHandle(n, x, arms) =>
+      handled(env, ("named handler", global(env, n)), x, arms, e.span)
+    ETryCatch(x, arms) => catches(env, x, arms, e.span)
+    EFor(n, src, qs, body) => iteration(env, "for", n, (src, qs, body), e.span)
+    EComp(out, n, src, qs) => iteration(env, "comp", n, (src, qs, out), e.span)
+    EInt(n, s) => plain("int{suffix(s)}", n)
+    EFloat(n) => plain("float", n)
+    EChar(c) => plain("char", c)
+    EBool(b) => plain("bool", show(b))
+    EUnit => plain("unit", "")
+    EStr(s) => plain("str", s)
+    EHole(h) => plain("hole", h)
+    EBin(op, _, _) => plain("op", op)
+    ENeg(_) => plain("neg", "")
+    EIf(_, _, _) => plain("if", "")
+    ECall(_, _) => plain("call", "")
+    EPipe(_, _) => plain("pipe", "")
+    EList(_) => plain("list", "")
+    ETuple(_) => plain("tuple", "")
+    EField(_, f) => plain("field", f)
+    EUnboxedTuple(_) => plain("flat tuple", "")
+    EUnboxedRecord(fs) => plain("flat record", labels(fs))
+    EUnboxedField(_, f) => plain("flat field", f)
+    ERecord(n, fs) => plain("record", frame([global(env, n), labels(fs)]))
+    ERecordUpdate(_, n, fs) =>
+      plain("update", frame([global(env, n), labels(fs)]))
+    EPathUpdate(_, ups) => plain("path update", frame(map(update_key, ups)))
+    EMask(n, _) => plain("mask", global(env, n))
+    EInst(_, ns) => plain("instantiate", frame(ns))
+    EIndex(_, _) => plain("index", "")
+    EIndexSet(_, _, _) => plain("index set", "")
+    EAnn(_, t) => plain("annotation", fmt_ty(t))
+    EMarker(n) => plain("marker", n)
+    EIndexAssign(_, _, _) => plain("index assign", "")
+    EThrow(n, _) => plain("throw", global(env, n))
+    EWhile(_, _) => plain("while", "")
+    ELoop(_) => plain("loop", "")
+    EBreak => plain("break", "")
+    EContinue => plain("continue", "")
+    EReturn(_) => plain("return", "")
+    EDefault(_, _) => plain("default", "")
+    ECons(_, _) => plain("cons", "")
+    EPathJoin(_, _) => plain("path join", "")
+    ETransact(_, _) => plain("transact", "")
+    EProbe(n, _) => plain("probe", n)
+    EReflect(n, v) => plain("reflect", frame([n, v]))
+    EOptChain(_, n) => plain("optional", n)
+    ERange(_, _) => plain("range", "")
+    ECompose(op, _, _) => plain("compose", op)
+    EReadPath(_, ps) => plain("path", frame(map(step, ps)))
+
+-- | Compare implementations, excluding the declaration name and result signature.
+pub fn implementation(env : LexicalScope, d : Decl) : Tree =
+  let names = map(\(w : NamedExpr) -> w.name, d.wheres)
+  let param_names = concat_map(\(p) -> parameter(env, p).names, d.params)
+  let local_env = bind_names(bind_names(env, param_names), names)
+  let bodies = parameters(env, d.params, d.body, names)
+  let defs = map(\(w : NamedExpr) -> normalize(local_env, w.value), d.wheres)
+  branch(
+      "function",
+      show(length(names)),
+      frame(names),
+      d.span,
+      append(bodies, defs),
+    )

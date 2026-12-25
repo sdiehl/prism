@@ -16,7 +16,7 @@
 -- ```output
 -- true
 -- ```
-pub fn is_digit(c : Int) : Bool = c >= 48 && c <= 57
+pub fn is_digit(c : Int) : Bool @ {bounded_stack, noalloc} = c >= 48 && c <= 57
 
 -- | True for an ASCII upper-case letter (`A`-`Z`).
 --
@@ -26,10 +26,10 @@ pub fn is_digit(c : Int) : Bool = c >= 48 && c <= 57
 -- ```output
 -- true
 -- ```
-pub fn is_upper(c : Int) : Bool = c >= 65 && c <= 90
+pub fn is_upper(c : Int) : Bool @ {bounded_stack, noalloc} = c >= 65 && c <= 90
 
 -- | True for an ASCII lower-case letter (`a`-`z`).
-pub fn is_lower(c : Int) : Bool = c >= 97 && c <= 122
+pub fn is_lower(c : Int) : Bool @ {bounded_stack, noalloc} = c >= 97 && c <= 122
 
 -- | True for an ASCII letter.
 --
@@ -39,7 +39,8 @@ pub fn is_lower(c : Int) : Bool = c >= 97 && c <= 122
 -- ```output
 -- true
 -- ```
-pub fn is_alpha(c : Int) : Bool = is_upper(c) || is_lower(c)
+pub fn is_alpha(c : Int) : Bool @ {bounded_stack, noalloc} =
+  is_upper(c) || is_lower(c)
 
 -- | True for an ASCII letter or digit.
 pub fn is_alnum(c : Int) : Bool = is_alpha(c) || is_digit(c)
@@ -52,7 +53,8 @@ pub fn is_alnum(c : Int) : Bool = is_alpha(c) || is_digit(c)
 -- ```output
 -- true
 -- ```
-pub fn is_space(c : Int) : Bool = c == 32 || c == 9 || c == 10 || c == 13
+pub fn is_space(c : Int) : Bool @ {bounded_stack, noalloc} =
+  c == 32 || c == 9 || c == 10 || c == 13
 
 -- | Lower-case an ASCII letter; any other codepoint is returned unchanged.
 --
@@ -62,7 +64,7 @@ pub fn is_space(c : Int) : Bool = c == 32 || c == 9 || c == 10 || c == 13
 -- ```output
 -- 97
 -- ```
-pub fn to_lower_c(c : Int) : Int =
+pub fn to_lower_c(c : Int) : Int @ bounded_stack =
   if is_upper(c) then
     c + 32
   else
@@ -76,7 +78,7 @@ pub fn to_lower_c(c : Int) : Int =
 -- ```output
 -- 65
 -- ```
-pub fn to_upper_c(c : Int) : Int =
+pub fn to_upper_c(c : Int) : Int @ bounded_stack =
   if is_lower(c) then
     c - 32
   else

@@ -1,0 +1,71 @@
+import Test.Snapshot (
+  Verdict, Unchanged, Missing, Changed, Written, Refused, Verify, Accept,
+  snapshot, first_change, holds, report
+)
+import Data.Diff (DiffAt, DiffLeftEnd, DiffRightEnd)
+import Path (Path, relative, path_str)
+import Filesystem (Fs, with_fake_fs)
+import Test (expect_equal)
+
+let before : String = "usage\n  build\n  test"
+
+let after : String = "usage\n  build\n  check\n  test"
+
+fn help() : Path = relative(["snapshots", "help.txt"])
+
+fn fresh() : Path = relative(["snapshots", "deep", "new.txt"])
+
+-- Lines that agree before the two help texts part.
+let agreed : Int = 2
+
+-- A gate, a reseat, and a second gate over one tree: the first reports, the
+-- reseat writes only what moved, and the second finds nothing to say.
+fn session() : List(Verdict) ! {Fs} =
+  [
+      snapshot(Verify, help(), after),
+      snapshot(Verify, fresh(), "x"),
+      snapshot(Accept, fresh(), "x"),
+      snapshot(Accept, fresh(), "x"),
+      snapshot(Accept, help(), after),
+      snapshot(Verify, help(), after),
+      snapshot(Verify, help(), "usage\n  build"),
+      snapshot(Verify, relative(["snapshots"]), "x"),
+    ]
+
+fn wanted() : List(Verdict) =
+  [
+      Changed(DiffAt(agreed, "  test", "  check")),
+      Missing,
+      Written,
+      Unchanged,
+      Written,
+      Unchanged,
+      Changed(DiffRightEnd(agreed, "  check")),
+      Refused("snapshots: is a directory"),
+    ]
+
+fn listing(files : List((Path, String))) : List((String, String)) =
+  map(\((p, s)) -> (path_str(p), s), files)
+
+let change_report : String =
+  "snapshot snapshots/help.txt changed at line 3\n-   test\n+   check"
+
+fn main() =
+  match with_fake_fs([(help(), before)], session) of
+    (verdicts, files) =>
+      expect_equal(wanted(), verdicts)
+      expect_equal(
+          [("snapshots/deep/new.txt", "x"), ("snapshots/help.txt", after)],
+          listing(files),
+        )
+      expect_equal(
+          [false, false, true, true, true, true, false, false],
+          map(holds, verdicts),
+        )
+  expect_equal(None, first_change(before, before))
+  expect_equal(Some(DiffLeftEnd(agreed, "")), first_change("a\nb", "a\nb\n"))
+  expect_equal(
+      change_report,
+      report(help(), Changed(DiffAt(agreed, "  test", "  check"))),
+    )
+  print(true)

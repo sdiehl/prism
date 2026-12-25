@@ -75,6 +75,57 @@ fn globs_discovery_and_scoped_storage_hold_in_memory() {
     }
 }
 
+// A command tree three levels deep: what each argument vector parses to, the
+// help and the usage error at every level with their exit statuses, the nearest
+// name offered for a mistyped command or flag, what completion proposes at each
+// cursor, and the JSON form of a command and of a refusal. A flat group and the
+// same commands written as a tree render identical text.
+#[test]
+fn nested_commands_parse_complete_and_describe_themselves() {
+    assert_eq!(out(include_str!("../stdlib_fixtures/cli.pr")), "true\n");
+}
+
+// Golden files over a tree held in memory: a gate reports the first line that
+// moved or a missing file and writes nothing, a reseat writes only what moved
+// and creates the directories above it, and a directory where a file belongs
+// is refused with the filesystem's reason.
+#[test]
+fn snapshots_gate_then_reseat_only_what_moved() {
+    assert_eq!(
+        out(include_str!("../stdlib_fixtures/snapshot.pr")),
+        "true\n"
+    );
+}
+
+// Leak checks against a host that answers by program name: a command is asked
+// for its balance through one environment edit that keeps the others, the last
+// report on standard error is the one read, and a program that says nothing is
+// neither a pass nor a leak.
+#[test]
+fn leak_balances_are_read_from_audited_runs() {
+    assert_eq!(out(include_str!("../stdlib_fixtures/leak.pr")), "true\n");
+}
+
+// Timing on a virtual clock, where a round costs exactly what it sleeps: the
+// median and spread shrug off one stray slow round, paired rounds come back in
+// step, and a shift is reported only past both the noise and the tolerance.
+#[test]
+fn timings_summarise_rounds_and_report_real_shifts() {
+    assert_eq!(out(include_str!("../stdlib_fixtures/bench.pr")), "true\n");
+}
+
+// Tool discovery against a host with a fixed set of files: a setting beats the
+// candidate names, an absolute setting that is not there is refused instead of
+// falling back, a directory is known by the file it must hold, and the chosen
+// paths and versions are written out as one document.
+#[test]
+fn tools_and_roots_settle_once_and_are_recorded() {
+    assert_eq!(
+        out(include_str!("../stdlib_fixtures/toolchain.pr")),
+        "true\n"
+    );
+}
+
 // The TOML reader over every value form and table header the format has, and
 // each refusal with the position a reader would point at.
 #[test]

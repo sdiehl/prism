@@ -15,7 +15,8 @@ pub fn run_scope(
   run_reader(env, body)
 
 -- | Capture the current scope.
-pub fn snapshot() : Environment(s, v) ! {Reader(Environment(s, v))} = ask()
+pub fn snapshot() : Environment(s, v) @ bounded_stack ! {Reader(Environment(s, v))} =
+  ask()
 
 -- | Resolve an identifier to a branded binder and its payload.
 pub fn lookup_binding(name : String) : Option((Binder(s), v)) ! {Reader(Environment(s, v))} =

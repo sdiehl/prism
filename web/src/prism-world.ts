@@ -665,7 +665,7 @@ const EDGE_IDENTIFIED_BY = "identified-by";
 // graph.rs's MINTED_ID_SCHEME so a browser-minted fork id equals the one the
 // compiler would mint (and thus passes `lineage verify`).
 const FORK_ID_SCHEME = "sha256";
-const LINEAGE_EXTENSION = "plineage";
+const LINEAGE_EXTENSION = "prl";
 const DIMS = `${W}x${H}`;
 
 interface WorldNode {
@@ -791,7 +791,7 @@ async function buildLineageGraph(): Promise<{
   };
 }
 
-// Build the graph and download it as `world.plineage`, the shared sidecar format
+// Build the graph and download it as `world.prl`, the shared sidecar format
 // `prism lineage show/why/verify` reads.
 async function exportLineage(): Promise<void> {
   if (branches.length === 0) return;

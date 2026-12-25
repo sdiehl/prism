@@ -12,7 +12,7 @@ The public functions start at the declaration keyword and return a complete `Ite
 
 ### `parse_pattern_decl`
 
-```prism,sig,h-2817914f4428f9e09ffd1dbddb4935848f7f1a109e5b56806895ffd394d8a112
+```prism,sig,h-c07bf474726adcba891d99d6839c7f6db8c596aa8d8f5f5f2153a861d1b08956
 parse_pattern_decl : (Syntax.Cursor.Cursor, Int, Option(String)) -> Syntax.Parse.Support.Parsed(Syntax.Ast.Item)
 ```
 
@@ -22,7 +22,7 @@ The clause assembler enforces the surface contract at parse time: one one-argume
 
 ### `parse_stable_decl`
 
-```prism,sig,h-e74016f8958d9900bb70b2cf4027775a93bf2d52cac6e8d0900006e488629897
+```prism,sig,h-dba48edfd90c37341d63e69b02cd1281a96f8b4cccdf000a62d5a7b33eef44ef
 parse_stable_decl : (Syntax.Cursor.Cursor, Int, Option(String)) -> Syntax.Parse.Support.Parsed(Syntax.Ast.Item)
 ```
 

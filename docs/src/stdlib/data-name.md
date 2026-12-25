@@ -62,7 +62,7 @@ instance ordBinder : Ord(Binder(space))
 
 ### `showBinder`
 
-```prism,def,h-e46797249e95f933ff1658519abebb83c67bd5218a4ba992c5e1a3ff4e0c982c
+```prism,def,h-f71ad5e69bd16c91f577ba607c1c74f12cdea14c7c537d6e350d082fa751936b
 instance showBinder : Show(Binder(space))
 ```
 
@@ -70,7 +70,7 @@ instance showBinder : Show(Binder(space))
 
 ### `name_id`
 
-```prism,sig,h-95dd2ba9cd2741c97515c7983a474953e3dfb71905b64ba1fbce12cc2546f600
+```prism,sig,h-5861d474979e7108ee26c511b915022596bd4845744ca6535944c19cc898eece
 name_id : forall a. (Data.Name.Name(a)) -> Int
 ```
 
@@ -103,7 +103,7 @@ A reference to a binder: the branded name the checker compares.
 
 ### `render_binder`
 
-```prism,sig,h-0ed53d886b2d3cdc62a6d5fb4c1a35b84e3e95b370cf30f4a1dbd07385e74328
+```prism,sig,h-1a80202f4ac875dfb2d2846254c52981d85e419a11535cfbdd664aec200b2778
 render_binder : forall a. (Data.Name.Binder(a)) -> String
 ```
 

@@ -120,7 +120,7 @@ pub fn with_scratch_dir(
   with_temp_dir(temp_root(), prefix, body)
 
 -- Cleanup has nobody to report to: the scope's own answer is already decided.
-fn temp_discard(tmp : Path) : Unit ! {Fs} =
+fn temp_discard(tmp : Path) : Unit @ bounded_stack ! {Fs} =
   match remove_all(tmp) of
     _ => ()
 

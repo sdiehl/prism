@@ -76,7 +76,7 @@ fn state_hash(w, h, g) = blake3("{state_tag(w, h)}{bits(g)}")
 
 -- Decode a seed bitstring ("010110...") into a grid array; the browser generates
 -- a pattern from a seed and hands it across, so the seed is data too.
-fn bit_of(s, i) = char_at(s, i) - 48
+fn bit_of(s, i) = byte_at(s, i) - 48
 
 fn grid_of(s) = array_of_list(map(\(i) -> bit_of(s, i), range(0, byte_len(s))))
 

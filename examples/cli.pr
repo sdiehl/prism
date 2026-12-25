@@ -21,7 +21,10 @@
 -- error per malformed invocation (missing positional, bad integer, unknown
 -- flag, unknown command), each naming the offending token and printing usage.
 
-import Cli (..)
+import Cli (
+  Command, Group, SubCmd, Parsed, ShowHelp, BadUsage, build3, arg_str, opt_int,
+  opt_str, map_p, arg_int, switch, run_argv
+)
 
 -- The one result type. Each subcommand constructs a distinct variant, and every
 -- field is required at the type level: the parser fills them or fails.

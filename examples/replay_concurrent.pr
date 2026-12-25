@@ -11,7 +11,7 @@
 -- reproduces the recorded run):
 --   recorded run reproduced: true
 
-import Concurrent (..)
+import Concurrent (Async, yield, scope, run_async)
 import Replay (record, replay)
 
 fn worker(_name : String) : Int ! {Async(Int), Random} =

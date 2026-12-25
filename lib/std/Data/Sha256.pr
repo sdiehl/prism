@@ -1,0 +1,363 @@
+-- | SHA-256 digests. `sha256` is written in Prism and runs wherever Prism does.
+-- It is slow on large inputs, so `sha256_file` asks a system tool first and
+-- falls back to it. For content addressing inside a program, prefer
+-- `Data.Blake3`, which the runtime computes.
+
+-- The shift and rotation amounts are the standard's own, and a name for each
+-- would say nothing its use does not.
+-- lint: allow-file(L0108)
+import Data.Bytes (
+  Bytes, bytes_empty, bytes_index, bytes_length, bytes_push, bytes_slice,
+  hex_decode, hex_encode, read_bytes, string_to_bytes
+)
+import Path (Path, path_str)
+import Proc (Proc, exec, check, text)
+
+type ShaState = ShaState(U64, U64, U64, U64, U64, U64, U64, U64)
+
+let sha_word_mask = 4294967295u64
+
+let sha_word_bits = 32u64
+
+let sha_block_bytes = 64
+
+let sha_rounds_per_block = 64
+
+let sha_message_words = 16
+
+let sha_length_offset = 56
+
+let sha_length_bytes = 8
+
+let sha_word_bytes = 4
+
+let sha_pad_marker = 128
+
+let sha_byte_base = 256
+
+let sha_bits_per_byte = 8
+
+let sha_hex_digits = 64
+
+-- The first 32 bits of the fractional parts of the cube roots of the first 64
+-- primes.
+let sha_round_constants : Array(U64) =
+  array_of_list([
+      1116352408u64,
+      1899447441u64,
+      3049323471u64,
+      3921009573u64,
+      961987163u64,
+      1508970993u64,
+      2453635748u64,
+      2870763221u64,
+      3624381080u64,
+      310598401u64,
+      607225278u64,
+      1426881987u64,
+      1925078388u64,
+      2162078206u64,
+      2614888103u64,
+      3248222580u64,
+      3835390401u64,
+      4022224774u64,
+      264347078u64,
+      604807628u64,
+      770255983u64,
+      1249150122u64,
+      1555081692u64,
+      1996064986u64,
+      2554220882u64,
+      2821834349u64,
+      2952996808u64,
+      3210313671u64,
+      3336571891u64,
+      3584528711u64,
+      113926993u64,
+      338241895u64,
+      666307205u64,
+      773529912u64,
+      1294757372u64,
+      1396182291u64,
+      1695183700u64,
+      1986661051u64,
+      2177026350u64,
+      2456956037u64,
+      2730485921u64,
+      2820302411u64,
+      3259730800u64,
+      3345764771u64,
+      3516065817u64,
+      3600352804u64,
+      4094571909u64,
+      275423344u64,
+      430227734u64,
+      506948616u64,
+      659060556u64,
+      883997877u64,
+      958139571u64,
+      1322822218u64,
+      1537002063u64,
+      1747873779u64,
+      1955562222u64,
+      2024104815u64,
+      2227730452u64,
+      2361852424u64,
+      2428436474u64,
+      2756734187u64,
+      3204031479u64,
+      3329325298u64,
+    ])
+
+-- The first 32 bits of the fractional parts of the square roots of the first
+-- 8 primes.
+let sha_initial : ShaState =
+  ShaState(
+      1779033703u64,
+      3144134277u64,
+      1013904242u64,
+      2773480762u64,
+      1359893119u64,
+      2600822924u64,
+      528734635u64,
+      1541459225u64,
+    )
+
+-- | The 32-byte SHA-256 digest of `bs`.
+-- Time complexity: O(n), with a large constant: about five seconds per
+-- mebibyte.
+--
+-- ```prism
+-- import Data.Bytes (hex_encode, string_to_bytes)
+--
+-- hex_encode(sha256(string_to_bytes("abc")))
+-- ```
+-- ```output
+-- ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad
+-- ```
+pub fn sha256(bs : Bytes) : Bytes =
+  let n = bytes_length(bs)
+  let whole = n - n % sha_block_bytes
+  let st = sha_blocks(bs, sha_initial, 0, whole)
+  let tail = bytes_push(bytes_slice(bs, whole, n - whole), sha_pad_marker)
+  let last =
+    sha_big_endian(sha_zero_fill(tail), n * sha_bits_per_byte, sha_length_bytes)
+  sha_output(sha_blocks(last, st, 0, bytes_length(last)))
+
+-- | The digest of `bs` as 64 lowercase hexadecimal digits.
+--
+-- ```prism
+-- import Data.Bytes (bytes_empty)
+--
+-- sha256_hex(bytes_empty)
+-- ```
+-- ```output
+-- e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+-- ```
+pub fn sha256_hex(bs : Bytes) : String = hex_encode(sha256(bs))
+
+-- | The hexadecimal digest of the UTF-8 bytes of `s`.
+--
+-- ```prism
+-- sha256_text("abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq")
+-- ```
+-- ```output
+-- 248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1
+-- ```
+pub fn sha256_text(s : String) : String = sha256_hex(string_to_bytes(s))
+
+-- | The hexadecimal digest of the file at `p`, computed by `sha256sum` or
+-- `shasum` when the host has one. `None` when neither is installed, the file
+-- cannot be read, or the tool prints something that is not a digest.
+--
+-- ```prism
+-- import Path (relative)
+-- import Proc (Command, Outcome, Exited, with_fake_proc)
+--
+-- fn tool(_c : Command) : Outcome =
+--   Outcome {
+--     status = Exited(0),
+--     out = buf_of_string("E3B0C44298FC1C149AFBF4C8996FB92427AE41E4649B934CA495991B7852B855  empty\n"),
+--     err = buf_empty()
+--   }
+--
+-- fn main() : Unit ! {IO} =
+--   println(show(with_fake_proc(tool, \() -> sha256_system(relative(["empty"])))))
+-- ```
+-- ```output
+-- Some("e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855")
+-- ```
+pub fn sha256_system(p : Path) : Option(String) ! {Proc} =
+  match sha_tool_digest("sha256sum", ["--", path_str(p)]) of
+    Some(d) => Some(d)
+    None => sha_tool_digest("shasum", ["-a", "256", "--", path_str(p)])
+
+-- | The hexadecimal digest of the file at `p`: the system tool's answer when
+-- there is one, and `sha256` over the file's bytes otherwise.
+--
+-- ```prism,no_run
+-- import Path (relative)
+-- import Proc (run_proc)
+--
+-- run_proc(\() -> sha256_file(relative(["release.tar.gz"])))
+-- ```
+pub fn sha256_file(p : Path) : String ! {Proc, FileSystem} =
+  match sha256_system(p) of
+    Some(d) => d
+    None => sha256_hex(read_bytes(path_str(p)))
+
+fn sha_tool_digest(
+  tool : String,
+  arguments : List(String)
+) : Option(String) ! {Proc} =
+  match check(exec(tool, arguments)) of
+    Err(_) => None
+    Ok(out) =>
+      match text(out) of
+        None => None
+        Some(s) => sha_parse_digest(s)
+
+-- Both tools print the digest, then the file name.
+fn sha_parse_digest(line : String) : Option(String) =
+  if str_len(line) < sha_hex_digits then
+    None
+  else
+    match hex_decode(substring(line, 0, sha_hex_digits)) of
+      None => None
+      Some(bs) => Some(hex_encode(bs))
+
+fn sha_rotate(x : U64, n : U64) : U64 @ bounded_stack =
+  u64_and(u64_or(u64_shr(x, n), u64_shl(x, sha_word_bits - n)), sha_word_mask)
+
+fn sha_add(a : U64, b : U64) : U64 @ bounded_stack =
+  u64_and(a + b, sha_word_mask)
+
+fn sha_xor3(a : U64, b : U64, c : U64) : U64 @ bounded_stack =
+  u64_xor(a, u64_xor(b, c))
+
+fn sha_read_word(bs : Bytes, at : Int) : U64 =
+  to_u64(
+      ((bytes_index(bs, at) * sha_byte_base + bytes_index(bs, at + 1))
+        * sha_byte_base
+        + bytes_index(bs, at + 2))
+        * sha_byte_base
+        + bytes_index(bs, at + 3),
+    )
+
+fn sha_schedule(w : Array(U64), bs : Bytes, base : Int, i : Int) : Array(U64) =
+  if i == sha_rounds_per_block then
+    w
+  elif i < sha_message_words then
+    sha_schedule(
+        array_set(w, i, sha_read_word(bs, base + sha_word_bytes * i)),
+        bs,
+        base,
+        i + 1,
+      )
+  else
+    let a = array_get(w, i - 15)
+    let b = array_get(w, i - 2)
+    let s0 =
+      sha_xor3(sha_rotate(a, 7u64), sha_rotate(a, 18u64), u64_shr(a, 3u64))
+    let s1 =
+      sha_xor3(sha_rotate(b, 17u64), sha_rotate(b, 19u64), u64_shr(b, 10u64))
+    let x = sha_add(
+        sha_add(array_get(w, i - 16), s0),
+        sha_add(array_get(w, i - 7), s1),
+      )
+    sha_schedule(array_set(w, i, x), bs, base, i + 1)
+
+fn sha_compress(w : Array(U64), st : ShaState, i : Int) : ShaState =
+  if i == sha_rounds_per_block then
+    st
+  else
+    match st of
+      ShaState(a, b, c, d, e, f, g, h) =>
+        let s1 = sha_xor3(
+            sha_rotate(e, 6u64),
+            sha_rotate(e, 11u64),
+            sha_rotate(e, 25u64),
+          )
+        let ch = u64_xor(u64_and(e, f), u64_and(u64_xor(e, sha_word_mask), g))
+        let t1 = sha_add(
+            sha_add(
+                sha_add(h, s1),
+                sha_add(ch, array_get(sha_round_constants, i)),
+              ),
+            array_get(w, i),
+          )
+        let s0 = sha_xor3(
+            sha_rotate(a, 2u64),
+            sha_rotate(a, 13u64),
+            sha_rotate(a, 22u64),
+          )
+        let mj = sha_xor3(u64_and(a, b), u64_and(a, c), u64_and(b, c))
+        sha_compress(
+            w,
+            ShaState(
+                sha_add(t1, sha_add(s0, mj)),
+                a,
+                b,
+                c,
+                sha_add(d, t1),
+                e,
+                f,
+                g,
+              ),
+            i + 1,
+          )
+
+fn sha_combine(x : ShaState, y : ShaState) : ShaState =
+  match x of
+    ShaState(a, b, c, d, e, f, g, h) =>
+      match y of
+        ShaState(a2, b2, c2, d2, e2, f2, g2, h2) =>
+          ShaState(
+              sha_add(a, a2),
+              sha_add(b, b2),
+              sha_add(c, c2),
+              sha_add(d, d2),
+              sha_add(e, e2),
+              sha_add(f, f2),
+              sha_add(g, g2),
+              sha_add(h, h2),
+            )
+
+fn sha_blocks(bs : Bytes, st : ShaState, base : Int, n : Int) : ShaState =
+  if base >= n then
+    st
+  else
+    let w = sha_schedule(array_new(sha_rounds_per_block, 0u64), bs, base, 0)
+    sha_blocks(
+        bs,
+        sha_combine(st, sha_compress(w, st, 0)),
+        base + sha_block_bytes,
+        n,
+      )
+
+fn sha_zero_fill(bs : Bytes) : Bytes =
+  if bytes_length(bs) % sha_block_bytes == sha_length_offset then
+    bs
+  else
+    sha_zero_fill(bytes_push(bs, 0))
+
+fn sha_big_endian(bs : Bytes, x : Int, k : Int) : Bytes =
+  if k == 0 then
+    bs
+  else
+    sha_big_endian(
+        bytes_push(bs, x / sha_byte_base ^ (k - 1) % sha_byte_base),
+        x,
+        k - 1,
+      )
+
+fn sha_output(st : ShaState) : Bytes =
+  match st of
+    ShaState(a, b, c, d, e, f, g, h) =>
+      sha_words([a, b, c, d, e, f, g, h], bytes_empty)
+
+fn sha_words(ws : List(U64), acc : Bytes) : Bytes =
+  match ws of
+    [] => acc
+    w :: rest =>
+      sha_words(rest, sha_big_endian(acc, int_of_u64(w), sha_word_bytes))

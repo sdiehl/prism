@@ -55,7 +55,7 @@ fn validate_usage_facts(
               )
           None => validate_usage_facts(rest, insert_usage_fact(fact, accepted))
 
-fn known_usage_fact(fact : String) : Bool =
+fn known_usage_fact(fact : String) : Bool @ bounded_stack =
   fact == "aliased"
     || fact == "bounded_stack"
     || fact == "linear"
@@ -67,7 +67,7 @@ fn known_usage_fact(fact : String) : Bool =
     || fact == "portable"
     || fact == "unique"
 
-fn usage_axis(fact : String) : String =
+fn usage_axis(fact : String) : String @ bounded_stack =
   if fact == "portable" then
     "mobility"
   elif fact == "local" || fact == "noescape" then
@@ -81,7 +81,7 @@ fn usage_axis(fact : String) : String =
   else
     "fip"
 
-fn usage_axis_exclusive(fact : String) : Bool =
+fn usage_axis_exclusive(fact : String) : Bool @ bounded_stack =
   fact /= "linear" && fact /= "bounded_stack"
 
 fn conflicting_usage_fact(

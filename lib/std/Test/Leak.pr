@@ -1,0 +1,75 @@
+-- | Leak checks on native Prism programs.
+--
+-- A program built by Prism counts its live heap cells. Asked through one
+-- environment variable, it writes the final count to standard error as it
+-- exits, and a program that released everything it allocated writes zero.
+-- `audited` asks a command for that line, `balance` reads it back out of an
+-- outcome, and `observe_balance` does both around one bounded run.
+--
+-- A program that is not a Prism program, or one killed before it could exit,
+-- never writes the line. That is `Unreported`, which is neither a pass nor a
+-- leak and is kept apart from both.
+import Proc (Proc, Command, Outcome, SetVar, text)
+import Test.Observation (observe)
+import Data.List (append, filter_map, last)
+import Data.String (split, starts_with, ends_with, str_slice)
+
+-- | What a run said about its heap: nothing left, this many cells left, or no
+-- word at all.
+pub type Balance = Clean | Leaked(Int) | Unreported deriving (Eq, Show)
+
+-- | The variable a native program checks before reporting its balance.
+pub let leak_variable : String = "PRISM_CHECK_LEAKS"
+
+let report_head : String = "prism: "
+
+let report_tail : String = " cells leaked"
+
+let line_feed : Int = 10
+
+-- | `c` with the balance report switched on. Every other setting is kept.
+pub fn audited(c : Command) : Command =
+  { c | env_edits = append(c.env_edits, [SetVar(leak_variable, "1")]) }
+
+fn reported(line : String) : Option(Int) =
+  if starts_with(report_head, line) && ends_with(report_tail, line) then
+    parse_int(
+        str_slice(
+            line,
+            str_len(report_head),
+            str_len(line) - str_len(report_tail),
+          ),
+      )
+  else
+    None
+
+-- | The balance in the text of a standard error stream. The last report wins,
+-- since the runtime writes it as the process ends.
+--
+-- ```prism
+-- map(balance_of, ["prism: 0 cells leaked\n", "warning\nprism: 3 cells leaked\n", "done\n"])
+-- ```
+-- ```output
+-- [Test.Leak.Clean, Test.Leak.Leaked(3), Test.Leak.Unreported]
+-- ```
+pub fn balance_of(err : String) : Balance =
+  match last(filter_map(reported, split(line_feed, err))) of
+    None => Unreported
+    Some(0) => Clean
+    Some(n) => Leaked(n)
+
+-- | The balance a finished run reported.
+pub fn balance(o : Outcome) : Balance =
+  match text(o.err) of
+    None => Unreported
+    Some(err) => balance_of(err)
+
+-- | Run `c` audited, under a deadline of `ms` milliseconds and `limit` bytes
+-- kept from each stream, and answer the outcome beside its balance.
+pub fn observe_balance(
+  c : Command,
+  ms : Int,
+  limit : Int
+) : (Outcome, Balance) ! {Proc} =
+  let o = observe(audited(c), ms, limit)
+  (o, balance(o))

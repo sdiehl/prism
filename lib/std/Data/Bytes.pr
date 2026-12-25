@@ -101,7 +101,7 @@ let b64_alphabet : String =
 -- ```output
 -- 5
 -- ```
-pub fn bytes_length(bs : Bytes) : Int = wire_len(bs)
+pub fn bytes_length(bs : Bytes) : Int @ bounded_stack = wire_len(bs)
 
 -- | The byte at index `i` (0-based). Out of range traps, like array indexing.
 -- Time complexity: O(1).
@@ -197,7 +197,8 @@ pub fn bytes_hash(bs : Bytes) : String = buf_hash(bytes_buf(bs))
 -- ```output
 -- 4869
 -- ```
-pub fn string_to_bytes(s : String) : Bytes = bytes_of_buf(buf_of_string(s))
+pub fn string_to_bytes(s : String) : Bytes @ bounded_stack =
+  bytes_of_buf(buf_of_string(s))
 
 -- | Validate the bytes as UTF-8 and, when well-formed, recover the `String`;
 -- `None` on any ill-formed sequence. The single deterministic conversion seam back
@@ -218,7 +219,7 @@ pub fn bytes_to_string(bs : Bytes) : Option(String) =
     None
 
 -- The ASCII code of the hex digit for a nibble `0..15`.
-fn hex_digit(n : Int) : Int =
+fn hex_digit(n : Int) : Int @ bounded_stack =
   if n < 10 then
     ascii_0 + n
   else
@@ -226,7 +227,7 @@ fn hex_digit(n : Int) : Int =
 
 -- The value `0..15` of a hex-digit code point, or `-1` if it is not one (upper and
 -- lower case both accepted on decode).
-fn hex_value(c : Int) : Int =
+fn hex_value(c : Int) : Int @ bounded_stack =
   if c >= ascii_0 && c <= ascii_9 then
     c - ascii_0
   elif c >= ascii_lower_a && c <= ascii_lower_f then
@@ -292,7 +293,7 @@ fn hex_decode_go(acc : Buf, s : String, i : Int, n : Int) : Option(Bytes) =
       hex_decode_go(buf_push(acc, hi * hex_lo_mask + lo), s, i + 2, n)
 
 -- The nth character of the base64 alphabet, as an ASCII code point.
-fn b64_char(n : Int) : Int = byte_at(b64_alphabet, n)
+fn b64_char(n : Int) : Int @ bounded_stack = byte_at(b64_alphabet, n)
 
 -- | Standard base64 encoding with `=` padding.
 -- Time complexity: O(n).
@@ -356,7 +357,7 @@ fn base64_encode_go(acc : Buf, bs : Bytes, i : Int, n : Int) : Buf =
       )
 
 -- The value `0..63` of a base64 code point, or `-1` if it is not in the alphabet.
-fn b64_value(c : Int) : Int =
+fn b64_value(c : Int) : Int @ bounded_stack =
   if c >= ascii_upper_a && c <= 90 then
     c - ascii_upper_a
   elif c >= ascii_lower_a && c <= 122 then

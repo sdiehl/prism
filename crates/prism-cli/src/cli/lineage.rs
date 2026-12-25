@@ -1,6 +1,6 @@
 //! Lineage inspection: render a sidecar, explain an output, verify one, and the
 //! `prism diff` dispatch between Git project revisions, source revisions, and
-//! `.plineage` sidecars.
+//! `.prl` sidecars.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
@@ -15,8 +15,7 @@ use crate::cli::{is_project, read, resolve_input, CmdResult};
 use crate::driver::{ModuleCheckReport, SOURCE_EXT};
 use crate::error::Error;
 use crate::lineage::{
-    FactLedger, FactOutcome, FactScope, QueryFact, QueryKind, Variant, LINEAGE_EXTENSION,
-    LINEAGE_GRAPH_FORMAT,
+    FactLedger, FactOutcome, FactScope, QueryFact, QueryKind, Variant, LINEAGE_GRAPH_FORMAT,
 };
 use crate::parse::parse;
 use crate::store::cert::CertStatus;
@@ -41,7 +40,7 @@ pub fn diff_cmd(old: Option<&Path>, new: Option<&Path>, json: bool, cfg: &Config
 }
 
 // `prism diff OLD NEW`: one verb over two revisions or two lineage sidecars. Two
-// `.plineage` sidecars diff by logical key (absorbing the old `lineage --diff`);
+// `.prl` sidecars diff by logical key (absorbing the old `lineage --diff`);
 // two source revisions diff by Core hash. Mixing the two is a pointed error.
 fn explicit_diff_cmd(old: &Path, new: &Path, json: bool, cfg: &Config) -> CmdResult {
     match (is_lineage_sidecar(old), is_lineage_sidecar(new)) {
@@ -73,7 +72,7 @@ fn explicit_diff_cmd(old: &Path, new: &Path, json: bool, cfg: &Config) -> CmdRes
         }
         _ => Err((
             Error::ResolveLineage(
-                "`prism diff` compares two source revisions or two `.plineage` sidecars; \
+                "`prism diff` compares two source revisions or two `.prl` sidecars; \
                  one argument is a lineage sidecar and the other is not"
                     .into(),
             ),
@@ -494,12 +493,12 @@ fn git_output<'a>(root: &Path, args: impl IntoIterator<Item = &'a str>) -> Resul
     }
 }
 
-// A path is a lineage sidecar if it carries the `.plineage` extension or its own
+// A path is a lineage sidecar if it carries the `.prl` extension or its own
 // bytes declare a lineage format field. The format peek reads the path itself, not
 // the sibling sidecar `read_lineage` would resolve, so a `.pr` source with a stray
-// `.plineage` neighbor still diffs as source.
+// `.prl` neighbor still diffs as source.
 pub fn is_lineage_sidecar(path: &Path) -> bool {
-    if path.extension().and_then(OsStr::to_str) == Some(LINEAGE_EXTENSION) {
+    if lineage_model::has_sidecar_extension(path) {
         return true;
     }
     fs::read_to_string(path)
@@ -840,7 +839,7 @@ pub fn why_output_cmd(sidecar: &Path, output: &str, json: bool) -> CmdResult {
     Ok(())
 }
 
-// `lineage why <state-hash> world.plineage`: walk a world state back through its
+// `lineage why <state-hash> world.prl`: walk a world state back through its
 // predecessors, the law it stepped under, and any fork points crossed. Pure graph
 // work over self-certifying ids, so it explains an exported timeline offline.
 fn why_world_cmd(
@@ -866,7 +865,7 @@ fn why_world_cmd(
     Ok(())
 }
 
-// The `.plineage` arm of `prism diff`: align two sidecars by logical key. Exits
+// The `.prl` arm of `prism diff`: align two sidecars by logical key. Exits
 // nonzero when anything moved, was added, or was removed, so it can gate CI; a
 // clean diff exits zero. Either way it prints a one-line verdict first.
 fn lineage_diff_cmd(old: &Path, new: &Path, json: bool) -> CmdResult {

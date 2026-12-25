@@ -114,14 +114,14 @@ pub type Trivia
   deriving (Eq, Show)
 
 -- | The wire name of a trivia event.
-pub fn trivia_name(t : Trivia) : String =
+pub fn trivia_name(t : Trivia) : String @ bounded_stack =
   match t of
     TComment(_) => "comment"
     TBlockComment(_) => "block-comment"
     TBlank(_) => "blank"
 
 -- | The span a trivia event covers.
-pub fn trivia_span(t : Trivia) : Span =
+pub fn trivia_span(t : Trivia) : Span @ {bounded_stack, noalloc} =
   match t of
     TComment(s) => s
     TBlockComment(s) => s

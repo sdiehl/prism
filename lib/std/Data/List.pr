@@ -13,7 +13,7 @@
 import Data.Foldable (..)
 
 -- | The one-element list `Cons(x, Nil)`. Time complexity: O(1).
-pub fn singleton(x) = Cons(x, Nil)
+pub fn singleton(x : a) : List(a) @ bounded_stack = Cons(x, Nil)
 
 -- | True for the empty list. Time complexity: O(1).
 pub fn is_nil(borrow xs) : Bool @ noalloc =
@@ -30,14 +30,14 @@ pub fn is_nil(borrow xs) : Bool @ noalloc =
 -- ```output
 -- Some(1)
 -- ```
-pub fn head(borrow xs) =
+pub fn head(borrow xs : List(a)) : Option(a) @ bounded_stack =
   match xs of
     [] => None
     x :: _ => Some(x)
 
 -- | Everything after the first element (`Nil` for the empty list).
 -- Time complexity: O(1).
-pub fn tail(borrow xs) =
+pub fn tail(borrow xs : List(a)) : List(a) @ bounded_stack =
   match xs of
     [] => Nil
     _ :: rest => rest
@@ -51,7 +51,7 @@ pub fn tail(borrow xs) =
 -- ```output
 -- Some(3)
 -- ```
-pub fn last(borrow xs) =
+pub fn last(borrow xs : List(a)) : Option(a) @ bounded_stack =
   match xs of
     [] => None
     [x] => Some(x)
@@ -66,7 +66,7 @@ pub fn last(borrow xs) =
 -- ```output
 -- Some(20)
 -- ```
-pub fn nth(n, borrow xs) =
+pub fn nth(n : Int, borrow xs : List(a)) : Option(a) =
   if n == 0 then
     head(xs)
   else
@@ -83,7 +83,7 @@ pub fn nth(n, borrow xs) =
 -- ```output
 -- [1, 2]
 -- ```
-pub fn take(n, xs) =
+pub fn take(n : Int, xs : List(a)) : List(a) =
   if n == 0 then
     Nil
   else
@@ -100,7 +100,7 @@ pub fn take(n, xs) =
 -- ```output
 -- [3, 4]
 -- ```
-pub fn drop(n, xs) =
+pub fn drop(n : Int, xs : List(a)) : List(a) =
   if n == 0 then
     xs
   else
@@ -227,7 +227,7 @@ pub fn foldl(f, z, xs) =
 -- ```output
 -- [1, 2, 3, 4]
 -- ```
-pub fn append(xs, ys) =
+pub fn append(xs : List(a), ys : List(a)) : List(a) =
   match xs of
     [] => ys
     x :: rest => Cons(x, append(rest, ys))
@@ -392,7 +392,7 @@ pub fn minimum(borrow xs) =
 -- ```output
 -- [0, 0, 0]
 -- ```
-pub fn replicate(n, x) =
+pub fn replicate(n : Int, x : a) : List(a) @ bounded_stack =
   if n <= 0 then
     Nil
   else
@@ -407,7 +407,7 @@ pub fn replicate(n, x) =
 -- ```output
 -- [0, 1, 2, 3, 4]
 -- ```
-pub fn range(lo, hi) =
+pub fn range(lo : Int, hi : Int) : List(Int) =
   if lo >= hi then
     Nil
   else
@@ -451,7 +451,7 @@ pub fn insert_sorted(x, xs) =
 
 -- | The first element as `Some`, or `None` (an `Option` view of the head).
 -- Time complexity: O(1).
-pub fn list_to_option(borrow xs) =
+pub fn list_to_option(borrow xs : List(a)) : Option(a) @ bounded_stack =
   match xs of
     [] => None
     x :: _ => Some(x)

@@ -38,11 +38,11 @@ pub alias Rewrite(a, e) = (a) -> Option(a) ! {| e}
 -- | The rewrite that accepts every node and changes nothing: the unit of
 -- `rw_then` and the right-hand side of `rw_try`. Never declines, always
 -- terminates.
-pub fn rw_id(x : a) : Option(a) = Some(x)
+pub fn rw_id(x : a) : Option(a) @ bounded_stack = Some(x)
 
 -- | The rewrite that declines everywhere: the unit of `rw_or_else`. Always
 -- declines, always terminates.
-pub fn rw_fail(_x : a) : Option(a) = None
+pub fn rw_fail(_x : a) : Option(a) @ bounded_stack = None
 
 -- | Run `s1`, then `s2` on its result. Declines if either declines, so a
 -- sequence is all-or-nothing and `s2` never sees a node `s1` refused.

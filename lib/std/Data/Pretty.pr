@@ -112,7 +112,7 @@ pub fn at_precedence(context, precedence, d) =
 
 -- | Wrap a document in zero-width annotation boundaries. Plain render
 -- ignores them. Nested annotations close in reverse opening order.
-pub fn annotate(tag : String, d : Doc) : Doc =
+pub fn annotate(tag : String, d : Doc) : Doc @ bounded_stack =
   DCat(Mark(tag, true), DCat(d, Mark(tag, false)))
 
 -- | Render markers after line breaking. The callback receives a tag

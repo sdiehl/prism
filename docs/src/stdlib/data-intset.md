@@ -120,7 +120,7 @@ intset_size(intset_from_list([1i64, 2i64, 2i64, 3i64]))
 
 ### `intset_is_empty`
 
-```prism,sig,h-4fe2eb2639f63a88b8889da5ea9fcd54cde856b0a5cbe4a24515929035ad31e7
+```prism,sig,h-254c6eca6cb5fb6d28c7eb950fa910cbe52da321985551127bf93d61a8f71a8d
 intset_is_empty : (Data.IntSet.IntSet) -> Bool
 ```
 

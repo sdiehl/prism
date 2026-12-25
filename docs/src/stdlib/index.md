@@ -5,12 +5,13 @@ Prism's standard library is ordinary Prism source, not compiler built-ins. A sma
 ## Merkle root
 
 - **Scheme**: `prism-core-hash-v2`
-- **Hash**: `f0779631bf61bd65c6af006122614b1f3ea7c1c576382be6f96c42587e231c04`
-- **Compiler version**: Prism v0.36.0
+- **Hash**: `9a8c02f9b9a063c9ac1d86d960e3b515d1dc9d4b27267611f1d26b05182d939d`
+- **Compiler version**: Prism v0.37.0
 
 ## Modules
 
 - [Base](./base.md) - Base, the always-on surface: wired-in types, the type-class tower, core combinators, and the effect/loop machinery.
+- [Cli.Schema](./cli-schema.md)
 - [Control.Checkpoint](./control-checkpoint.md)
 - [Control.Fresh](./control-fresh.md) - The `Fresh` effect: a deterministic monotonic name supply (gensym).
 - [Control.Layer](./control-layer.md) - The children-and-rebuild interface a generic traversal runs on, and the collecting queries that ride it.
@@ -64,9 +65,11 @@ Prism's standard library is ordinary Prism source, not compiler built-ins. A sma
 - [Data.PagedArray](./data-pagedarray.md) - A persistent vector for dense, consecutive IDs. Each write copies at most one 32-entry page per level. Retained versions share the other pages. Prefer Array for a single owner and IntMap for sparse keys.
 - [Data.Pretty](./data-pretty.md) - A Leijen-style pretty printer.
 - [Data.PriorityQueue](./data-priorityqueue.md) - A persistent min-priority queue. A leftist heap keeps the shorter path on the right, so merging visits logarithmically many nodes. Equal priorities have deterministic but unspecified order. Include a sequence number in the priority when insertion order matters.
+- [Data.Provenance](./data-provenance.md)
 - [Data.Result](./data-result.md) - Operations over `Result`.
 - [Data.Scope](./data-scope.md) - Lexical scope resolution over branded names: a spelling-to-binder stack.
 - [Data.Set](./data-set.md) - Ordered sets, reusing the balanced-tree map.
+- [Data.Sha256](./data-sha256.md) - SHA-256 digests. `sha256` is written in Prism and runs wherever Prism does. It is slow on large inputs, so `sha256_file` asks a system tool first and falls back to it. For content addressing inside a program, prefer `Data.Blake3`, which the runtime computes.
 - [Data.SmallMap](./data-smallmap.md) - A persistent association list for short environments. Keys need only equality. Lookup and updates take linear time and share untouched tails.
 - [Data.SourceMap](./data-sourcemap.md)
 - [Data.SpanMap](./data-spanmap.md)
@@ -76,6 +79,7 @@ Prism's standard library is ordinary Prism source, not compiler built-ins. A sma
 - [Data.Substitution](./data-substitution.md)
 - [Data.Tensor](./data-tensor.md) - Dense multi-dimensional tensors over a flat `FloatBuf`.
 - [Data.Traversal](./data-traversal.md)
+- [Data.TreeDiff](./data-treediff.md)
 - [Data.UnionFind](./data-unionfind.md) - A persistent union-find (disjoint-set) over an ordered key type.
 - [Data.UnionFind.Payload](./data-unionfind-payload.md) - A persistent union-find whose canonical roots carry a descriptor payload.
 - [Data.Validation](./data-validation.md) - `Validation`, the error-accumulating sibling of `Result`.
@@ -126,6 +130,18 @@ Prism's standard library is ordinary Prism source, not compiler built-ins. A sma
 - [Syntax.TcInput](./syntax-tcinput.md) - Typed vocabulary for the `prism-tc-input-v1` checker-input artifact.
 - [Syntax.Token](./syntax-token.md) - The token vocabulary of the `prism-syntax-tokens-v1` artifact.
 - [Syntax.Walk](./syntax-walk.md) - Generic traversal over the surface syntax tree.
+- [Test.Bench](./test-bench.md)
+- [Test.Corpus](./test-corpus.md)
+- [Test.Differential](./test-differential.md)
+- [Test.Generator](./test-generator.md)
+- [Test.Leak](./test-leak.md)
+- [Test.Metamorphic](./test-metamorphic.md)
+- [Test.Mutation](./test-mutation.md)
+- [Test.Observation](./test-observation.md)
+- [Test.Reduce](./test-reduce.md)
+- [Test.Regression](./test-regression.md)
+- [Test.Replay](./test-replay.md)
+- [Test.Snapshot](./test-snapshot.md)
 - [Arena](./arena.md) - Arena: allocation as an algebraic effect.
 - [Blit](./blit.md) - Range copy over the sequence types a real primitive can back.
 - [Cli](./cli.md) - CLI: an applicative command-line parser as a first-class value.
@@ -149,4 +165,5 @@ Prism's standard library is ordinary Prism source, not compiler built-ins. A sma
 - [Test](./test.md) - Test assertions and per-type value generators for property testing.
 - [Time](./time.md) - Time: instants, wall-clock timestamps, durations, and RFC 3339.
 - [Toml](./toml.md) - A reader for TOML 1.0 documents. `toml_parse` returns the document as one table, with keys in source order and every error positioned by line and column. Tables are association lists, so a lookup is linear in the table's width. That suits configuration files, where a table holds tens of keys.
+- [Toolchain](./toolchain.md)
 - [Wire](./wire.md) - The opt-in serialization layer.

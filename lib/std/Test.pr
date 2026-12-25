@@ -78,7 +78,7 @@ fn differ(want : String, got : String) : a ! {Fail, IO, Output} =
       None
   raise_failure("values differ", Some(want), Some(got), diff)
 
-fn multi(xs : List(String)) : Bool =
+fn multi(xs : List(String)) : Bool @ {bounded_stack, noalloc} =
   match xs of
     _ :: _ :: _ => true
     _ => false

@@ -16,6 +16,14 @@
 -- errors (inside `run_argv`), which name the offending token, state the form
 -- expected, and print the usage line derived from those same specs.
 --
+-- Commands nest. A `Tree` body holds whole commands, each of which may be a
+-- tree itself, so `tool store gc` is a leaf two levels down and every level
+-- answers `--help`. `parse_argv` is the structured entry: it returns the value or
+-- a `Stop` carrying the error, its stable `error_code`, near-miss suggestions and
+-- the usage line, and `run_argv` is its rendering. `complete` reads the same
+-- description to offer the next word to a shell, and `run_main` ties parsing,
+-- completion and the exit status together for a program's `main`.
+--
 -- Everything here is pure: a `Parser` reads a `Tokens` structure, and `Tokens`
 -- comes from lexing a `List(String)`. The tie to the real command line is
 -- `run_args`, which feeds `args()` (the `Env` capability) to `run_argv`. Because
@@ -23,10 +31,12 @@
 -- the `.replay` trace like any other observation: CLI parsing is inside the
 -- determinism contract, argv and all.
 
-import Data.List (map, append, reverse, nth)
+import Data.List (map, append, reverse, nth, filter, foldl, range, last)
 import Data.Maybe (..)
 import Data.Result (..)
-import Data.String (starts_with, str_join, pad_right, index_of, contains)
+import Data.String (
+  starts_with, str_join, pad_right, index_of, contains, str_slice
+)
 import Data.Char (is_digit)
 
 -- | ASCII byte of `-`, the flag sigil.
@@ -44,6 +54,21 @@ let short_flag_min_len : Int = 2
 -- Indent of a listed argument or subcommand under its heading.
 let list_indent : Int = 2
 
+-- | Exit status of a run that parsed, or that was asked for help.
+pub let exit_ok : Int = 0
+
+-- | Exit status of a usage error, the conventional status for a command line the
+-- program could not read.
+pub let exit_usage : Int = 2
+
+-- | The hidden first word a completion script passes: what follows it is the
+-- command line typed so far, and `run_main` answers with candidates.
+pub let complete_command : String = "__complete"
+
+-- A suggestion is offered when a third of the typed word, rounded up, covers the
+-- edits that separate it from a known name.
+let near_divisor : Int = 3
+
 -- | A parse failure, carrying enough to name the offending token and the form
 -- expected. Rendered to a message by `describe`.
 pub type CliError
@@ -54,16 +79,19 @@ pub type CliError
   | BadValue(String, String)
   | UnknownFlag(String)
   | UnknownCommand(String)
+  | Invalid(String)
   deriving (Eq, Show)
 
 -- | The static description of one option, carried by the parser for help and to
--- tell the lexer whether the flag consumes a following value.
+-- tell the lexer whether the flag consumes a following value. `choices` lists the
+-- values a restricted flag accepts and is empty for a free one.
 pub type OptSpec = OptSpec {
   long: String,
   short: String,
   meta: String,
   help: String,
-  takes_value: Bool
+  takes_value: Bool,
+  choices: List(String)
 } deriving (Eq, Show)
 
 -- | The static description of one positional argument.
@@ -98,13 +126,16 @@ opaque type Parser(a) = Parser {
 -- lint: allow(L0203)
 pub type SubCmd(a) = SubCmd { key: String, about: String, sub: Parser(a) }
 
--- | A top-level command is either a single parser or a group of subcommands, all
--- producing the same result type (so distinct subcommands map to distinct
--- constructors of the user's ADT).
--- Both alternatives bottom out in parser functions, so the body is not comparable
--- or printable.
+-- | A command is a single parser, a flat group of subcommands, or a tree of whole
+-- commands that may nest to any depth. Every leaf produces the same result type
+-- (so distinct subcommands map to distinct constructors of the user's ADT).
+-- Every alternative bottoms out in parser functions, so the body is not
+-- comparable or printable.
 -- lint: allow(L0203)
-pub type Body(a) = Plain(Parser(a)) | Group(List(SubCmd(a)))
+pub type Body(a)
+  = Plain(Parser(a))
+  | Group(List(SubCmd(a)))
+  | Tree(List(Command(a)))
 
 -- | A complete command: a program name and one-line description for usage, plus
 -- its body.
@@ -119,6 +150,14 @@ pub type Outcome(a)
   = Parsed(a)
   | ShowHelp(String)
   | BadUsage(String)
+  deriving (Eq, Show)
+
+-- | Why parsing stopped short of a value: a help request carrying the rendered
+-- text, or a usage error carrying the error, the known names nearest the
+-- offending token, and the usage line of the command that rejected it.
+pub type Stop
+  = Help(String)
+  | Usage(CliError, List(String), String)
   deriving (Eq, Show)
 
 -- Combinators -----------------------------------------------------------------
@@ -153,6 +192,54 @@ fn run_ap(pf : Parser((b) -> c), px : Parser(b), t : Tokens, i : Int) =
         Err(e) => Err(e)
         Ok((b, k)) => Ok((g(b), k))
 
+-- | Refine a parser's result with a check that either accepts it, possibly
+-- converting it, or rejects it with a reason. The reason becomes an `Invalid`
+-- usage error, so a value that lexes but makes no sense is refused in the same
+-- voice as a malformed one.
+--
+-- ```prism
+-- # let jobs = check_p(in_range("jobs", 1, 64), opt_int("jobs", "j", "N", "parallel jobs", 4))
+-- # let cmd = Command { name = "build", about = "build the project", body = Plain(jobs) }
+-- run_argv(cmd, ["--jobs", "0"])
+-- ```
+-- ```output
+-- Cli.BadUsage(error: jobs must be between 1 and 64, got 0
+--
+-- Usage: build [--jobs N] [--help])
+-- ```
+pub fn check_p(f, p : Parser(b)) =
+  Parser {
+    opts = p.opts,
+    args = p.args,
+    run = \(t, i) -> run_check(f, p, t, i)
+  }
+
+fn run_check(f, p : Parser(b), t : Tokens, i : Int) =
+  match (p.run)(t, i) of
+    Err(e) => Err(e)
+    Ok((a, j)) =>
+      match f(a) of
+        Ok(b) => Ok((b, j))
+        Err(why) => Err(Invalid(why))
+
+-- | A check for `check_p`: an integer named `what` between `lo` and `hi`
+-- inclusive.
+pub fn in_range(what, lo, hi) = \(n) -> check_range(what, lo, hi, n)
+
+fn check_range(what, lo, hi, n) =
+  if n >= lo && n <= hi then
+    Ok(n)
+  else
+    Err(concat_all([
+        what,
+        " must be between ",
+        show_int(lo),
+        " and ",
+        show_int(hi),
+        ", got ",
+        show_int(n),
+      ]))
+
 -- | Apply a two-argument curried constructor to two parsers.
 pub fn build2(f, pa, pb) = ap_p(map_p(f, pa), pb)
 
@@ -170,7 +257,8 @@ fn mk_opt(long, short, meta, help, takes_value) =
     short = short,
     meta = meta,
     help = help,
-    takes_value = takes_value
+    takes_value = takes_value,
+    choices = Nil
   }
 
 -- | An optional string flag with a default when absent.
@@ -188,6 +276,60 @@ pub fn req_str(long, short, meta, help) =
     args = Nil,
     run = \(t, i) -> read_req_str(long, t, i)
   }
+
+-- | An optional string flag restricted to `choices`, the first of which is the
+-- default. Help lists the accepted values, completion offers them, and any other
+-- value is an error naming the flag.
+--
+-- ```prism
+-- # let p = opt_choice("color", "", "WHEN", "colour the output", ["auto", "always", "never"])
+-- # let cmd = Command { name = "show", about = "print a report", body = Plain(p) }
+-- run_argv(cmd, ["--color", "sometimes"])
+-- ```
+-- ```output
+-- Cli.BadUsage(error: invalid value 'sometimes' for '--color' (expected auto, always or never)
+--
+-- Usage: show [--color WHEN] [--help])
+-- ```
+pub fn opt_choice(long, short, meta, help, choices) =
+  let default =
+    match choices of
+      first :: _ => first
+      [] => ""
+  let spec = { mk_opt(long, short, meta, help, true) | choices = choices }
+  let raw = Parser {
+    opts = [spec],
+    args = Nil,
+    run = \(t, i) -> read_opt_str(long, default, t, i)
+  }
+  check_p(\(v) -> check_choice(long, choices, v), raw)
+
+fn check_choice(long, choices, v) =
+  if member(v, choices) then
+    Ok(v)
+  else
+    Err(concat_all([
+        "invalid value '",
+        v,
+        "' for '--",
+        long,
+        "' (expected ",
+        alternatives(choices),
+        ")",
+      ]))
+
+fn member(x, xs) =
+  match xs of
+    [] => false
+    y :: rest => str_eq(x, y) || member(x, rest)
+
+-- `a`, `a or b`, `a, b or c`: the last two joined by "or", the rest by commas.
+fn alternatives(xs) =
+  match xs of
+    [] => ""
+    [x] => x
+    [x, y] => concat_all([x, " or ", y])
+    x :: rest => concat_all([x, ", ", alternatives(rest)])
 
 -- | An optional integer flag with a default; a non-integer value is an error.
 pub fn opt_int(long, short, meta, help, default) =
@@ -389,14 +531,87 @@ fn finish_leaf(p : Parser(a), toks) =
         Some(value) => Err(UnexpectedArg(value))
     Err(e) => Err(e)
 
-fn find_sub(subs : List(SubCmd(a)), key) =
-  match subs of
+-- A flat subcommand seen as the one-level command it abbreviates.
+fn sub_command(sc : SubCmd(a)) =
+  Command { name = sc.key, about = sc.about, body = Plain(sc.sub) }
+
+-- | The commands directly under `cmd`: its subcommands for a group or a tree,
+-- none for a leaf.
+pub fn subcommands(cmd : Command(a)) : List(Command(a)) =
+  match cmd.body of
+    Plain(_) => Nil
+    Group(subs) => map(sub_command, subs)
+    Tree(kids) => kids
+
+fn command_name(cmd : Command(a)) = cmd.name
+
+-- | The options a parser declares, in declaration order.
+pub fn option_specs(p : Parser(a)) : List(OptSpec) = p.opts
+
+-- | The positional arguments a parser declares, in order.
+pub fn argument_specs(p : Parser(a)) : List(ArgSpec) = p.args
+
+fn find_command(kids : List(Command(a)), key) =
+  match kids of
     [] => None
-    sc :: rest =>
-      if str_eq(sc.key, key) then
-        Some(sc)
+    kid :: rest =>
+      if str_eq(kid.name, key) then
+        Some(kid)
       else
-        find_sub(rest, key)
+        find_command(rest, key)
+
+-- A child command renamed to its full path, so the usage and help it renders
+-- read `tool store gc` rather than `gc`.
+fn qualify(cmd : Command(a), kid : Command(a)) =
+  Command {
+    name = concat_all([cmd.name, " ", kid.name]),
+    about = kid.about,
+    body = kid.body
+  }
+
+-- | Parse argv against a command, yielding the value or the reason parsing
+-- stopped. This is the structured form of `run_argv`: a tool that reports in its
+-- own format reads the error and its suggestions from the `Stop` instead of a
+-- rendered message.
+--
+-- ```prism
+-- # let gc = Command { name = "gc", about = "drop unreachable objects", body = Plain(switch("dry-run", "n", "report only")) }
+-- # let store = Command { name = "store", about = "inspect the store", body = Tree([gc]) }
+-- # let cmd = Command { name = "tool", about = "a toolchain", body = Tree([store]) }
+-- parse_argv(cmd, ["store", "gx"])
+-- ```
+-- ```output
+-- Err(Cli.Usage(Cli.UnknownCommand(gx), [gc], Usage: tool store <command> [args]))
+-- ```
+pub fn parse_argv(cmd : Command(a), argv : List(String)) : Result(a, Stop) =
+  match cmd.body of
+    Plain(p) => parse_plain(cmd, p, argv)
+    _ => parse_tree(cmd, subcommands(cmd), argv)
+
+fn parse_plain(cmd : Command(a), p : Parser(a), argv) =
+  if has_help(argv) then
+    Err(Help(plain_help(cmd, p)))
+  else
+    match run_leaf(p, argv) of
+      Ok(a) => Ok(a)
+      Err(e) => Err(Usage(e, near_flags(e, p.opts), synopsis(cmd, p)))
+
+fn parse_tree(
+  cmd : Command(a),
+  kids : List(Command(a)),
+  argv : List(String)
+) : Result(a, Stop) =
+  match argv of
+    [] => Err(Help(tree_help(cmd, kids)))
+    key :: rest =>
+      if is_help_tok(key) then
+        Err(Help(tree_help(cmd, kids)))
+      else
+        match find_command(kids, key) of
+          Some(kid) => parse_argv(qualify(cmd, kid), rest)
+          None =>
+            let hints = near(key, map(command_name, kids))
+            Err(Usage(UnknownCommand(key), hints, group_usage(cmd)))
 
 -- | Parse argv against a command, yielding a value, a help request, or a usage
 -- error. argv is the argument list only (no program name); `cmd.name` supplies
@@ -411,39 +626,80 @@ fn find_sub(subs : List(SubCmd(a)), key) =
 -- Cli.Parsed((example.com, 8080))
 -- ```
 pub fn run_argv(cmd : Command(a), argv) =
-  match cmd.body of
-    Plain(p) => run_plain(cmd, p, argv)
-    Group(subs) => run_group(cmd, subs, argv)
+  match parse_argv(cmd, argv) of
+    Ok(a) => Parsed(a)
+    Err(Help(text)) => ShowHelp(text)
+    Err(Usage(e, hints, usage)) => BadUsage(render_usage(e, hints, usage))
 
-fn run_plain(cmd : Command(a), p : Parser(a), argv) =
-  if has_help(argv) then
-    ShowHelp(plain_help(cmd, p))
+-- | The exit status an outcome calls for: `exit_usage` for a usage error,
+-- `exit_ok` for a value or a help request.
+pub fn exit_status(outcome : Outcome(a)) : Int =
+  match outcome of
+    BadUsage(_) => exit_usage
+    _ => exit_ok
+
+-- Suggestions -----------------------------------------------------------------
+
+-- One row of the edit-distance table from the row above it. `diag` and `left`
+-- are the cells up-left and left of the one being filled.
+fn distance_row(ca, bs, diag, left, above) =
+  match (bs, above) of
+    (cb :: more, up :: rest) =>
+      let step =
+        if cb == ca then
+          0
+        else
+          1
+      let cell = min(min(up + 1, left + 1), diag + step)
+      Cons(cell, distance_row(ca, more, up, cell, rest))
+    _ => Nil
+
+fn next_row(a, bs, above, i) =
+  match above of
+    [] => Nil
+    diag :: rest =>
+      Cons(i + 1, distance_row(byte_at(a, i), bs, diag, i + 1, rest))
+
+-- Byte edit distance: insertions, deletions and substitutions turning `a` into
+-- `b`. Names on a command line are short, so the quadratic table is small.
+fn edit_distance(a, b) =
+  let bs = map(\(j) -> byte_at(b, j), range(0, byte_len(b)))
+  let top = range(0, byte_len(b) + 1)
+  let bottom =
+    foldl(\(row, i) -> next_row(a, bs, row, i), top, range(0, byte_len(a)))
+  match last(bottom) of
+    Some(d) => d
+    None => 0
+
+-- The known names a typed word plausibly meant, in declaration order: those it
+-- abbreviates and those a few edits away. A single letter suggests nothing.
+fn near(word, names) =
+  let budget = (byte_len(word) + near_divisor - 1) / near_divisor
+  filter(\(n) -> is_near(word, budget, n), names)
+
+-- A prefix always qualifies. Otherwise each edit changes length by at most one.
+fn is_near(word, budget, name) =
+  byte_len(word) > 1
+    && (starts_with(word, name)
+      || abs(byte_len(word) - byte_len(name)) <= budget
+        && edit_distance(word, name) <= budget)
+
+fn opt_long(s : OptSpec) = s.long
+
+fn strip_dashes(tok) =
+  if starts_with("-", tok) then
+    strip_dashes(str_slice(tok, 1, byte_len(tok)))
   else
-    match run_leaf(p, argv) of
-      Ok(a) => Parsed(a)
-      Err(e) => BadUsage(err_with_usage(synopsis(cmd, p), e))
+    tok
 
-fn run_group(cmd : Command(a), subs : List(SubCmd(a)), argv) =
-  match argv of
-    [] => ShowHelp(group_help(cmd, subs))
-    key :: rest =>
-      if is_help_tok(key) then
-        ShowHelp(group_help(cmd, subs))
-      else
-        dispatch(cmd, subs, key, rest)
-
-fn dispatch(cmd : Command(a), subs : List(SubCmd(a)), key, rest) =
-  match find_sub(subs, key) of
-    None => BadUsage(err_with_usage(group_usage(cmd), UnknownCommand(key)))
-    Some(sc) => run_sub(cmd, sc, rest)
-
-fn run_sub(cmd : Command(a), sc : SubCmd(a), rest) =
-  if has_help(rest) then
-    ShowHelp(sub_help(cmd, sc))
-  else
-    match run_leaf(sc.sub, rest) of
-      Ok(a) => Parsed(a)
-      Err(e) => BadUsage(err_with_usage(sub_usage(cmd, sc), e))
+fn near_flags(e, specs : List(OptSpec)) =
+  match e of
+    UnknownFlag(tok) =>
+      map(
+          \(n) -> concat("--", n),
+          near(strip_dashes(tok), map(opt_long, specs)),
+        )
+    _ => Nil
 
 fn has_help(argv) =
   match argv of
@@ -474,7 +730,7 @@ fn has_help(argv) =
 pub fn help_text(cmd : Command(a)) =
   match cmd.body of
     Plain(p) => plain_help(cmd, p)
-    Group(subs) => group_help(cmd, subs)
+    _ => tree_help(cmd, subcommands(cmd))
 
 -- Help and usage rendering ----------------------------------------------------
 
@@ -500,13 +756,6 @@ fn synopsis(cmd : Command(a), p : Parser(a)) =
 fn group_usage(cmd : Command(a)) =
   concat_all(["Usage: ", cmd.name, " <command> [args]"])
 
-fn sub_usage(cmd : Command(a), sc : SubCmd(a)) =
-  let name = concat_all([cmd.name, " ", sc.key])
-  synopsis(
-      Command { name = name, about = sc.about, body = Plain(sc.sub) },
-      sc.sub,
-    )
-
 fn opt_flags(s : OptSpec) =
   if str_eq(s.short, "") then
     concat_all(["      --", s.long])
@@ -519,13 +768,18 @@ fn opt_line(s : OptSpec) =
       concat_all([opt_flags(s), " ", s.meta])
     else
       opt_flags(s)
-  concat_all([pad_right(lhs, help_col), s.help])
+  concat_all([pad_right(lhs, help_col), s.help, choice_note(s.choices)])
+
+fn choice_note(choices) =
+  match choices of
+    [] => ""
+    _ :: _ => concat_all([" [", str_join(", ", choices), "]"])
 
 fn arg_line(ar : ArgSpec) =
   concat_all(["  ", pad_right(ar.meta, help_col - list_indent), ar.help])
 
-fn cmd_line(sc : SubCmd(a)) =
-  concat_all(["  ", pad_right(sc.key, help_col - list_indent), sc.about])
+fn cmd_line(kid : Command(a)) =
+  concat_all(["  ", pad_right(kid.name, help_col - list_indent), kid.about])
 
 -- The implicit `--help` option, rendered through the same `opt_line` as every
 -- real option so its column lines up.
@@ -535,7 +789,8 @@ let help_spec : OptSpec =
     short = "h",
     meta = "",
     help = "show this help and exit",
-    takes_value = false
+    takes_value = false,
+    choices = Nil
   }
 
 -- The "Arguments:" section, or no lines at all when there are no positionals.
@@ -551,18 +806,11 @@ fn plain_help(cmd : Command(a), p : Parser(a)) =
     ])))
   str_join("\n", append(header, append(arg_section(p.args), opt_sec)))
 
-fn group_help(cmd : Command(a), subs : List(SubCmd(a))) =
+fn tree_help(cmd : Command(a), kids : List(Command(a))) =
   let header = [group_usage(cmd), "", cmd.about, "", "Commands:"]
   let footer =
     ["", concat_all(["Run '", cmd.name, " <command> --help' for details."])]
-  str_join("\n", append(header, append(map(cmd_line, subs), footer)))
-
-fn sub_help(cmd : Command(a), sc : SubCmd(a)) =
-  let name = concat_all([cmd.name, " ", sc.key])
-  plain_help(
-      Command { name = name, about = sc.about, body = Plain(sc.sub) },
-      sc.sub,
-    )
+  str_join("\n", append(header, append(map(cmd_line, kids), footer)))
 
 -- | A one-line description of a parse error, naming the offending token and the
 -- form expected.
@@ -573,20 +821,164 @@ fn sub_help(cmd : Command(a), sc : SubCmd(a)) =
 -- ```output
 -- error: required flag '--host' was not provided
 -- ```
-pub fn describe(err) =
-  match err of
-    MissingFlag(f) =>
-      concat_all(["error: required flag '--", f, "' was not provided"])
-    MissingArg(m) => concat_all(["error: missing argument <", m, ">"])
-    UnexpectedArg(value) =>
-      concat_all(["error: unexpected argument '", value, "'"])
-    NeedsValue(f) => concat_all(["error: flag '", f, "' expects a value"])
-    BadValue(tok, exp) =>
-      concat_all(["error: '", tok, "' is not a valid <", exp, ">"])
-    UnknownFlag(f) => concat_all(["error: unknown flag '", f, "'"])
-    UnknownCommand(c) => concat_all(["error: unknown command '", c, "'"])
+pub fn describe(err) = concat("error: ", reason(err))
 
-fn err_with_usage(usage, err) = str_join("\n", [describe(err), "", usage])
+-- | What went wrong, without the `error:` label, for a caller that frames the
+-- message itself.
+pub fn reason(err) =
+  match err of
+    MissingFlag(f) => concat_all(["required flag '--", f, "' was not provided"])
+    MissingArg(m) => concat_all(["missing argument <", m, ">"])
+    UnexpectedArg(value) => concat_all(["unexpected argument '", value, "'"])
+    NeedsValue(f) => concat_all(["flag '", f, "' expects a value"])
+    BadValue(tok, exp) => concat_all(["'", tok, "' is not a valid <", exp, ">"])
+    UnknownFlag(f) => concat_all(["unknown flag '", f, "'"])
+    UnknownCommand(c) => concat_all(["unknown command '", c, "'"])
+    Invalid(why) => why
+
+-- | A stable machine-readable name for a parse error, independent of the wording
+-- `describe` chooses.
+pub fn error_code(err) =
+  match err of
+    MissingFlag(_) => "missing-flag"
+    MissingArg(_) => "missing-argument"
+    UnexpectedArg(_) => "unexpected-argument"
+    NeedsValue(_) => "missing-value"
+    BadValue(_, _) => "bad-value"
+    UnknownFlag(_) => "unknown-flag"
+    UnknownCommand(_) => "unknown-command"
+    Invalid(_) => "invalid-value"
+
+fn quoted(s) = concat_all(["'", s, "'"])
+
+fn tip_lines(hints) =
+  match hints of
+    [] => Nil
+    _ :: _ =>
+      [
+          "",
+          concat_all([
+              "  tip: did you mean ",
+              alternatives(map(quoted, hints)),
+              "?",
+            ]),
+        ]
+
+fn render_usage(err, hints, usage) =
+  str_join("\n", Cons(describe(err), append(tip_lines(hints), ["", usage])))
+
+-- Completion ------------------------------------------------------------------
+
+fn with_prefix(word, names) = filter(\(n) -> starts_with(word, n), names)
+
+fn long_flag(s : OptSpec) = concat("--", s.long)
+
+-- The spec of a flag token that consumes the word after it.
+fn valued_spec(specs : List(OptSpec), tok) =
+  let found =
+    if is_long_flag(tok) then
+      find_long(specs, strip_dashes(tok))
+    elif is_short_flag(tok) then
+      find_short(specs, strip_dashes(tok))
+    else
+      None
+  match found of
+    Some(spec) =>
+      if spec.takes_value then
+        Some(spec)
+      else
+        None
+    None => None
+
+fn complete_leaf(specs : List(OptSpec), words) =
+  match words of
+    [] => Nil
+    [word] =>
+      if starts_with("-", word) then
+        with_prefix(word, append(map(long_flag, specs), ["--help"]))
+      else
+        Nil
+    prev :: rest =>
+      match (valued_spec(specs, prev), rest) of
+        (Some(spec), [word]) => with_prefix(word, spec.choices)
+        _ => complete_leaf(specs, rest)
+
+fn complete_tree(kids : List(Command(a)), words : List(String)) : List(String) =
+  match words of
+    [] => Nil
+    [word] =>
+      if starts_with("-", word) then
+        with_prefix(word, ["--help"])
+      else
+        with_prefix(word, map(command_name, kids))
+    key :: rest =>
+      match find_command(kids, key) of
+        Some(kid) => complete(kid, rest)
+        None => Nil
+
+-- | The candidates for the word being typed. `words` is the command line so far
+-- without the program name, its last element the partial word (empty when the
+-- cursor follows a space). A tree offers its subcommands, a leaf offers its long
+-- flags once the word starts with `-`, and a restricted flag offers its values.
+-- An empty answer leaves the shell to its default, completing file names.
+--
+-- ```prism
+-- # let gc = Command { name = "gc", about = "drop unreachable objects", body = Plain(switch("dry-run", "n", "report only")) }
+-- # let get = Command { name = "get", about = "print an object", body = Plain(switch("raw", "r", "skip decoding")) }
+-- # let store = Command { name = "store", about = "inspect the store", body = Tree([gc, get]) }
+-- # let cmd = Command { name = "tool", about = "a toolchain", body = Tree([store]) }
+-- (complete(cmd, ["store", "g"]), complete(cmd, ["store", "gc", "--d"]))
+-- ```
+-- ```output
+-- ([gc, get], [--dry-run])
+-- ```
+pub fn complete(cmd : Command(a), words : List(String)) : List(String) =
+  match cmd.body of
+    Plain(p) => complete_leaf(p.opts, words)
+    _ => complete_tree(subcommands(cmd), words)
+
+-- | A bash script that completes `prog` by asking it: source the output once and
+-- the shell calls `prog __complete WORDS...` on each tab, which `run_main`
+-- answers from the command description.
+pub fn bash_completion(prog) =
+  str_join("\n", [
+      concat_all(["_", prog, "_complete() \{"]),
+      "  local IFS=$'\\n'",
+      concat_all([
+          "  COMPREPLY=($(",
+          prog,
+          " ",
+          complete_command,
+          " \"$\{COMP_WORDS[@]:1:$COMP_CWORD\}\"))",
+        ]),
+      "\}",
+      concat_all(["complete -o default -F _", prog, "_complete ", prog]),
+    ])
+
+-- | The zsh counterpart of `bash_completion`.
+pub fn zsh_completion(prog) =
+  str_join("\n", [
+      concat_all(["#compdef ", prog]),
+      concat_all(["_", prog, "_complete() \{"]),
+      "  local -a found",
+      concat_all([
+          "  found=($\{(f)\"$(",
+          prog,
+          " ",
+          complete_command,
+          " \"$\{(@)words[2,CURRENT]\}\")\"\})",
+        ]),
+      "  (( $#found )) && compadd -a found",
+      "\}",
+      concat_all(["compdef _", prog, "_complete ", prog]),
+    ])
+
+-- The real command line -------------------------------------------------------
+
+fn print_lines(xs) =
+  match xs of
+    [] => ()
+    _ :: _ => println(str_join("\n", xs))
 
 -- The real command line -------------------------------------------------------
 
@@ -594,3 +986,19 @@ fn err_with_usage(usage, err) = str_join("\n", [describe(err), "", usage])
 -- capability (`args`), so a recorded run replays its arguments from the trace:
 -- CLI parsing is inside the determinism contract.
 pub fn run_args(cmd) = run_argv(cmd, args())
+
+-- | A program's whole command line in one call: parse the process arguments and
+-- hand the value to `k`. Help goes to standard output and exits `exit_ok`; a
+-- usage error goes to standard error and exits `exit_usage`; a completion
+-- request (`complete_command` first) prints one candidate per line.
+pub fn run_main(cmd, k) =
+  match args() of
+    first :: words if str_eq(first, complete_command) =>
+      print_lines(complete(cmd, words))
+    argv =>
+      match run_argv(cmd, argv) of
+        Parsed(x) => k(x)
+        ShowHelp(text) => println(text)
+        BadUsage(msg) =>
+          eprintln(msg)
+          exit(exit_usage)

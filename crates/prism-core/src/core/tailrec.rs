@@ -620,6 +620,8 @@ enum CallFrame<'a> {
 // shrink an SCC and let a mutually recursive non-tail cycle slip the
 // bounded-stack check, so both sources matter; over-approximating via `fv` only
 // grows an SCC, which is safe (it demands tail recursion of a few more calls).
+// A parameter is bound for the whole body, so one spelled like a user function
+// shadows it and is no reference to it.
 fn call_graph(core: &Core, users: &BTreeSet<Sym>, refs: bool) -> BTreeMap<Sym, BTreeSet<Sym>> {
     core.fns
         .iter()
@@ -629,7 +631,7 @@ fn call_graph(core: &Core, users: &BTreeSet<Sym>, refs: bool) -> BTreeMap<Sym, B
             let edges: BTreeSet<Sym> = if refs {
                 heads
                     .into_iter()
-                    .chain(fv::comp(&f.body))
+                    .chain(fv::comp_without(&f.body, &f.params))
                     .filter(|n| users.contains(n))
                     .collect()
             } else {
@@ -1047,5 +1049,23 @@ mod tests {
         let users = group(&["f", "g"]);
         assert_eq!(scc_of(&core, &users, "f".into()), group(&["f", "g"]));
         assert_eq!(scc_of_calls(&core, &users, "f".into()), group(&["f"]));
+    }
+
+    #[test]
+    fn parameter_named_like_a_caller_is_not_a_reference() {
+        // g calls f, and f only returns its own parameter, which happens to be
+        // spelled `g`. The parameter shadows the function, so there is no cycle.
+        let core = Core {
+            fns: vec![
+                CoreFn {
+                    params: vec!["g".into()],
+                    ..fnamed("f", Comp::Return(Value::Var("g".into())))
+                },
+                fnamed("g", Comp::Call("f".into(), vec![Value::Unit])),
+            ],
+        };
+        let users = group(&["f", "g"]);
+        assert_eq!(scc_of(&core, &users, "f".into()), group(&["f"]));
+        assert_eq!(scc_of(&core, &users, "g".into()), group(&["g"]));
     }
 }

@@ -43,13 +43,13 @@ import Syntax.Source (..)
 type RpLine = RpLine { idx: Int, lo: Int, hi: Int }
 
 -- A tab advances to the next four-column stop, the renderer's fixed tab width.
-fn rp_tab_width() : Int = 4
+fn rp_tab_width() : Int @ {bounded_stack, noalloc} = 4
 
 -- The byte length of the line separator starting at `i`, or zero when none
 -- starts there. The set is the renderer's seven: carriage return, line feed,
 -- vertical tab, form feed, next line, line separator, paragraph separator. A
 -- carriage return followed by a line feed is one terminator, not two.
-fn rp_sep(text : String, i : Int) : Int =
+fn rp_sep(text : String, i : Int) : Int @ bounded_stack =
   let b = byte_at(text, i)
   if b == 13 then
     if byte_at(text, i + 1) == 10 then
@@ -67,7 +67,7 @@ fn rp_sep(text : String, i : Int) : Int =
 
 -- The third byte of U+2028 and U+2029, the two separators spelled `e2 80 a8`
 -- and `e2 80 a9`.
-fn rp_sep_u2028(c : Int) : Int =
+fn rp_sep_u2028(c : Int) : Int @ {bounded_stack, noalloc} =
   if c == 168 || c == 169 then
     3
   else
@@ -123,7 +123,7 @@ fn rp_bytes(text : String, lo : Int, hi : Int) : String =
 
 -- The ASCII whitespace the renderer collapses to a single space: space, tab,
 -- line feed, vertical tab, form feed, carriage return.
-fn rp_ws(b : Int) : Bool =
+fn rp_ws(b : Int) : Bool @ {bounded_stack, noalloc} =
   b == 32 || b == 9 || b == 10 || b == 11 || b == 12 || b == 13
 
 -- A line with its trailing whitespace dropped, terminator included.
@@ -136,7 +136,7 @@ fn rp_trim_end(s : String) : String =
 -- The columns the character at char index `i` of a trimmed line occupies. Past
 -- the end of the line every column is one wide, which is what keeps the arrow
 -- rows aligned once they run past the source text.
-fn rp_width(line : String, i : Int) : Int =
+fn rp_width(line : String, i : Int) : Int @ bounded_stack =
   if i >= str_len(line) then
     1
   elif char_at(line, i) == 9 then
@@ -176,7 +176,12 @@ fn rp_under(line : String, arrow : Int, m : Int, lo : Int, hi : Int) : String =
   out
 
 -- The first cell character of the underline row at a column.
-fn rp_under_head(col : Int, m : Int, lo : Int, hi : Int) : String =
+fn rp_under_head(
+  col : Int,
+  m : Int,
+  lo : Int,
+  hi : Int
+) : String @ bounded_stack =
   if col == m && lo <= col && col < hi then
     "┬"
   elif col == m then
@@ -187,7 +192,12 @@ fn rp_under_head(col : Int, m : Int, lo : Int, hi : Int) : String =
     " "
 
 -- The fill the underline row repeats across the rest of a wide cell.
-fn rp_under_tail(col : Int, m : Int, lo : Int, hi : Int) : String =
+fn rp_under_tail(
+  col : Int,
+  m : Int,
+  lo : Int,
+  hi : Int
+) : String @ bounded_stack =
   if col == m && lo <= col && col < hi then
     "─"
   elif col == m then
@@ -215,7 +225,7 @@ fn rp_arrow(line : String, arrow : Int, m : Int) : String =
   out
 
 -- The first cell character of the arrow row at a column.
-fn rp_arrow_head(col : Int, m : Int) : String =
+fn rp_arrow_head(col : Int, m : Int) : String @ bounded_stack =
   if col == m then
     "╰"
   elif col > m then
@@ -224,7 +234,7 @@ fn rp_arrow_head(col : Int, m : Int) : String =
     " "
 
 -- The fill the arrow row repeats across the rest of a wide cell.
-fn rp_arrow_tail(col : Int, m : Int) : String =
+fn rp_arrow_tail(col : Int, m : Int) : String @ bounded_stack =
   if col >= m then
     "─"
   else
@@ -244,7 +254,7 @@ fn rp_cell(head : String, tail : String, w : Int) : String =
 -- ```output
 -- Lexical Error
 -- ```
-pub fn rp_kind(p : DiagPhase) : String =
+pub fn rp_kind(p : DiagPhase) : String @ bounded_stack =
   match p of
     DPLex => "Lexical Error"
     DPParse => "Parse Error"

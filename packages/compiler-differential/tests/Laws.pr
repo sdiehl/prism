@@ -1,0 +1,169 @@
+import Test (fail_with)
+import Data.List (map, range)
+import Generate (programs)
+import Data.String (contains)
+import Data.Provenance (empty_trace, explain_by, explanation)
+import Data.TreeDiff (first_tree_diff)
+import Data.Foldable (length, elem, any)
+import Test.Reduce (Strategy, deletion_count, delete_chunk, reduce_case_by)
+import Test.Differential (Agree, Different, Inconclusive, compare_case)
+import Test.Observation (observe, compare_output, first_byte)
+import Test.Replay (Receipt, replay_reduction)
+import Test.Generator (campaign, Stopped)
+import Quickcheck (gen_const, gen_at)
+import Proc (
+  command, run_proc, Exited, DeadlineExceeded, Outcome, OutputLimit, Stdout
+)
+
+let witness = 7
+
+let first_noise = 2
+
+let noise_limit = 6
+
+let example = Cons(1, Cons(witness, range(first_noise, noise_limit)))
+
+let reduction_budget = 60
+
+let blocked_budget = 3
+
+let pair_size = 2
+
+let timeout_ms = 20
+
+let output_bytes = 100
+
+let echo_ms = 3000
+
+let sample_size = 4
+
+fn expect(b, label) =
+  if b then
+    ()
+  else
+    fail_with(label)
+
+fn proposals(xs : List(Int), i) = delete_chunk(xs, length(xs), i)
+
+fn fingerprint(xs : List(Int)) = show(xs)
+
+fn fails(xs : List(Int)) =
+  if elem(witness, xs) then
+    Different("seven")
+  else
+    Different("other")
+
+test fn reduction_laws() =
+  let xs = example
+  let count = deletion_count(length(xs))
+  expect(proposals(xs, count) == None, "deletion boundary")
+  expect(proposals(xs, count - 1) /= None, "last deletion")
+  let strategy = Strategy {
+    key = fingerprint,
+    size = \(vs) -> length(vs),
+    child = proposals
+  }
+  let r = reduce_case_by(xs, "seven", reduction_budget, strategy, fails)
+  expect(r.value == [witness] && not(r.exhausted), "lost signature")
+  let recpt = Receipt {
+    original = fingerprint(xs),
+    reduced = fingerprint(r.value),
+    reason = "seven",
+    path = r.path
+  }
+  expect(
+      replay_reduction(recpt, xs, fingerprint, proposals, fails)
+        == Ok([witness]),
+      "replay",
+    )
+  expect(
+      replay_reduction(recpt, [witness], fingerprint, proposals, fails)
+        == Err("source changed"),
+      "stale source",
+    )
+  let r0 = reduce_case_by(xs, "seven", 0, strategy, fails)
+  expect(r0.exhausted && r0.probes == 0, "budget")
+  let blocked = reduce_case_by(
+      xs,
+      "seven",
+      blocked_budget,
+      strategy,
+      \(_) -> Inconclusive("timeout"),
+    )
+  expect(
+      blocked.value == xs && blocked.unknown == blocked_budget,
+      "timeout shrank",
+    )
+
+type Tree = Leaf(Int) | Node(List(Tree))
+
+fn kids(t) =
+  match t of
+    Leaf(_) => []
+    Node(ts) => ts
+
+fn same(x, y) =
+  match (x, y) of
+    (Leaf(a), Leaf(b)) => a == b
+    (Node(_), Node(_)) => true
+    _ => false
+
+test fn structural_laws() =
+  let a = Node([Leaf(1), Node([Leaf(witness)])])
+  let b = Node([Leaf(1), Node([])])
+  match first_tree_diff(kids, same, a, b) of
+    Some(d) => expect(d.path == [1, 0], "missing child")
+    None => fail_with("tree difference lost")
+  match explain_by(empty_trace(), "fact", []) of
+    None => fail_with("leaf rejected")
+    Some((x, t)) =>
+      match explain_by(t, "root", [x, x]) of
+        None => fail_with("invalid premises")
+        Some((y, t2)) =>
+          match explanation(t2, y) of
+            None => fail_with("unknown root")
+            Some(rs) =>
+              expect(length(rs) == pair_size, "shared premise repeated")
+
+test fn observed() =
+  let b = buf_of_string("xy")
+  let c = buf_of_string("xz")
+  let ok = Outcome { status = Exited(0), out = b, err = b }
+  expect(first_byte(b, c) == Some(1), "byte offset")
+  expect(
+      compare_output(ok, { ok | status = DeadlineExceeded }) /= Agree,
+      "deadline",
+    )
+  let timeout = run_proc(
+      \() -> observe(command("/bin/sleep", ["1"]), timeout_ms, output_bytes),
+    )
+  expect(timeout.status == DeadlineExceeded, "timeout status")
+  let capped = run_proc(
+      \() -> observe(command("/bin/echo", ["hello"]), echo_ms, pair_size),
+    )
+  expect(capped.status == OutputLimit(Stdout), "limit status")
+
+test fn generation_laws() =
+  match (campaign(gen_const([witness]), 1u64, sample_size, pair_size, fails)) of
+    Stopped(_, _, xs, _) => expect(xs == [witness], "generation")
+    _ => fail_with("campaign missed failure")
+  let eq = compare_case(
+      1,
+      \(x) -> x,
+      \(x) -> x,
+      \(x, y) -> if x == y then Agree else Different("x"),
+    )
+  expect(eq == Agree, "compare")
+
+let seed_count = 64
+
+test fn generated_effects() =
+  let g = programs()
+  let inputs =
+    map(\(n) -> gen_at(g, to_u64(n), sample_size), range(0, seed_count))
+  let seen = \(text) -> any(\(s) -> contains(text, s), inputs)
+  expect(seen("let x = x +"), "shadowed binder")
+  expect(seen("resume k => x"), "discard resumption")
+  expect(seen("resume k => k(x)\n"), "resume once")
+  expect(seen("k(x) + k(x + 1)"), "resume twice")
+  expect(seen("let x = x + 1 in k(x)"), "shadowed handler argument")

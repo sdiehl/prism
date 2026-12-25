@@ -13,7 +13,7 @@ use crate::debug::trace;
 use crate::lineage::provenance::{
     sha256_hex, CapEvent, CapOp, EventValue, OP_CLOCK_MONO_NOW, OP_CLOCK_WALL_NOW, OP_ENTROPY_READ,
     OP_ENV_ARG, OP_ENV_ARGS_COUNT, OP_ENV_GETENV, OP_ENV_PROBE_ENABLED, OP_FS_APPEND_FILE,
-    OP_FS_FILE_EXISTS, OP_FS_READ_FILE, OP_FS_READ_FILE_BYTES, OP_FS_REMOVE_FILE,
+    OP_FS_CALL, OP_FS_FILE_EXISTS, OP_FS_READ_FILE, OP_FS_READ_FILE_BYTES, OP_FS_REMOVE_FILE,
     OP_FS_WRITE_BYTES, OP_FS_WRITE_FILE, OP_NET_ACCEPT, OP_NET_CLOSE, OP_NET_CONNECT,
     OP_NET_LISTEN, OP_NET_LOCAL_ADDR, OP_NET_PEER_ADDR, OP_NET_POLL, OP_NET_RECV, OP_NET_SEND,
     OP_PROCESS_SYSTEM, OP_PROC_COLLECT, OP_PROC_COLLECT_PIPELINE, OP_STORE_GET, OP_STORE_HAS,
@@ -321,7 +321,7 @@ pub(super) fn answer(index: usize, op: CapOp, key: &str, frame: &Obs) -> Result<
     let mismatch = |got: &Obs| FrameError::Kind.explain(index, op.label(), got);
     let (recorded, result) = frame.bound_result().ok_or_else(|| mismatch(frame))?;
     if recorded != key {
-        if matches!(op, OP_PROC_COLLECT | OP_PROC_COLLECT_PIPELINE) {
+        if matches!(op, OP_PROC_COLLECT | OP_PROC_COLLECT_PIPELINE | OP_FS_CALL) {
             return Err(command_mismatch(index));
         }
         return Err(format!("{} with a different request", mismatch(&result)));

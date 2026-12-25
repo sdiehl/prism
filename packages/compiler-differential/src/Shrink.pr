@@ -1,0 +1,32 @@
+-- | Delete line chunks first, then shrink tokens at UTF-8 byte boundaries.
+import Test.Reduce (delete_chunk, deletion_count)
+import Data.Foldable (length)
+import Data.List (nth)
+import Data.String (split, str_join)
+import Syntax.Lex (lex_raw)
+import Syntax.Edit (ed_apply, ed_replace)
+import Syntax.Token (Token, TInt)
+
+fn edit_token(text, t : Token) =
+  let replacement =
+    if t.kind == TInt then
+      "0"
+    else
+      ""
+  match ed_apply(text, [ed_replace(t.span, replacement)]) of
+    Ok(next) => next
+    Err(_) => text
+
+-- | Candidate indices remain stable across replay against the same source.
+pub fn shrink_source(text : String, i : Int) : Option(String) =
+  let lines = split(char_at("\n", 0), text)
+  let n = length(lines)
+  match delete_chunk(lines, n, i) of
+    Some(kept) => Some(str_join("\n", kept))
+    None =>
+      match lex_raw(text) of
+        Err(_) => None
+        Ok(raw) =>
+          match nth(i - deletion_count(n), raw.tokens) of
+            None => None
+            Some(t) => Some(edit_token(text, t))

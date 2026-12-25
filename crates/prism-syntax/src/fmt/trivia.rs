@@ -18,7 +18,10 @@ impl Fmt<'_> {
     // way, since a reparsed literal re-slices to the same text.
     pub(super) fn lit_text(&self, span: Span, canonical: impl FnOnce() -> String) -> String {
         let src = self.source.get(span.start..span.end).unwrap_or_default();
-        if src.contains('_') || src.contains(['e', 'E']) {
+        if lex::integer_base(src.trim_start_matches('-')).is_some()
+            || src.contains('_')
+            || src.contains(['e', 'E'])
+        {
             src.to_string()
         } else {
             canonical()

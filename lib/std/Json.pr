@@ -95,14 +95,15 @@ pub fn json_error_message(e : JsonError) : String =
 -- The maximum nesting depth the parser admits before rejecting, which also bounds
 -- its own recursion so a hostile deeply-nested input fails cleanly rather than
 -- exhausting the native stack.
-fn max_depth() : Int = 512
+fn max_depth() : Int @ {bounded_stack, noalloc} = 512
 
 -- The one-character string of a scalar value given as an `Int` code point.
 fn char_str(cp : Int) : String = str_of_char(chr(cp))
 
 -- ASCII code points used by the grammar, named where a bare number would be
 -- opaque. `is_digit` (Data.Char) covers `0`-`9`.
-fn is_ws(c : Int) : Bool = c == 32 || c == 9 || c == 10 || c == 13
+fn is_ws(c : Int) : Bool @ {bounded_stack, noalloc} =
+  c == 32 || c == 9 || c == 10 || c == 13
 
 -- The scanner walks raw UTF-8 bytes: `bytes_index` is constant-time where the
 -- codepoint accessors re-walk the prefix on every call, which turned the whole
@@ -155,7 +156,7 @@ fn lit_at_go(b : Bytes, i : Int, lit : String, k : Int, m : Int) : Bool =
     false
 
 -- The value of a single hex digit, or `None`.
-fn hex_val(c : Int) : Option(Int) =
+fn hex_val(c : Int) : Option(Int) @ bounded_stack =
   if c >= 48 && c <= 57 then
     Some(c - 48)
   elif c >= 97 && c <= 102 then
@@ -361,7 +362,7 @@ fn classify_number(
   lossy : Bool,
   lexeme : String,
   is_dec : Bool
-) : Option(Json) =
+) : Option(Json) @ bounded_stack =
   if is_dec then
     let f = parse_float(lexeme)
     if lossy || str_eq(show_float(f), lexeme) then
@@ -639,9 +640,9 @@ fn hex_digit(n : Int) : String =
 
 -- A finite float prints via the owned formatter; a non-finite one is not
 -- representable in JSON and encodes as `null` (the JavaScript convention).
-fn is_finite(f : Float) : Bool = f == f && f - f == 0.0
+fn is_finite(f : Float) : Bool @ bounded_stack = f == f && f - f == 0.0
 
-fn encode_float(f : Float) : String =
+fn encode_float(f : Float) : String @ bounded_stack =
   if is_finite(f) then
     show_float(f)
   else
@@ -900,7 +901,7 @@ pub fn json_children(j : Json) : List(Json) =
     JObj(fields) => map(json_field_value, fields)
     _ => []
 
-fn json_field_value(kv : (String, Json)) : Json =
+fn json_field_value(kv : (String, Json)) : Json @ {bounded_stack, noalloc} =
   match kv of
     (_, v) => v
 
@@ -939,7 +940,7 @@ fn json_rekey(
         Some(tl) => Some(Cons((json_field_name(kv), v), tl))
     _ => None
 
-fn json_field_name(kv : (String, Json)) : String =
+fn json_field_name(kv : (String, Json)) : String @ {bounded_stack, noalloc} =
   match kv of
     (k, _) => k
 

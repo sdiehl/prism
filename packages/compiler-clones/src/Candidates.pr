@@ -1,0 +1,189 @@
+-- | Keep full-digest groups for clones. Limit only the approximate search.
+import Fingerprint (Tree, frame)
+import AntiUnify (generalize, Difference)
+import Syntax.Ast (..)
+import Names (environment)
+import Normalize (implementation)
+import Data.List (
+  map, append, concat_map, reverse, take, sort_by, filter_map, head
+)
+import Data.Map (map_values)
+import Data.Index (group_by)
+import Data.SourceMap (SourceMap, line_column)
+import Data.Foldable (length, any, all)
+
+-- | A named occurrence in the source file.
+pub type Site = Site {
+  source: SourceMap,
+  file: String,
+  owner: String,
+  line: Int,
+  col: Int,
+  tree: Tree
+}
+
+-- | Size is the shared node count before accounting for extraction costs.
+pub type Finding = Finding {
+  kind: String,
+  places: List(Site),
+  shared: Int,
+  score: Int,
+  gaps: List(Difference)
+}
+
+let max_peers = 12
+
+let max_parameters = 3
+
+let full_percent = 100
+
+let minimum_percent = 75
+
+fn real_node(t : Tree) =
+  t.tag /= "arm" && t.tag /= "parameter" && t.site.hi > t.site.lo
+
+fn visit(file, owner, source, min_size, t : Tree) : List(Site) =
+  if t.size < min_size then
+    []
+  else
+    let rest = concat_map(
+        \(child) -> visit(file, owner, source, min_size, child),
+        t.kids,
+      )
+    if not(real_node(t)) then
+      rest
+    else
+      let (line, col) = line_column(source, t.site.lo)
+      Cons(
+          Site {
+            source = source,
+            file = file,
+            owner = owner,
+            line = line,
+            col = col,
+            tree = t
+          },
+          rest,
+        )
+
+fn declarations(it : Item) =
+  match it of
+    IDecl { decl = d, declkind = _, vis = _, dep = _ } => [d]
+    IInstance { name = _, cls = _, head = _, context = _, decls = ds, span = _ } =>
+      ds
+    _ => []
+
+-- | Parse once and normalize each body once, retaining its subtrees.
+pub fn sites(
+  file : String,
+  source : SourceMap,
+  items : List(Item),
+  min_size : Int
+) : List(Site) =
+  let env = environment(file, items)
+  concat_map(
+      \(d : Decl) -> visit(file, d.name, source, min_size, implementation(env, d)),
+      concat_map(declarations, items),
+    )
+
+fn index_groups(key : (Tree) -> String, xs : List(Site)) =
+  map_values(group_by(\(s : Site) -> key(s.tree), xs))
+
+fn identical(kind, xs : List(Site)) =
+  match xs of
+    x :: y :: rest =>
+      [
+          Finding {
+            kind = kind,
+            places = xs,
+            shared = x.tree.size,
+            score = x.tree.size * (1 + length(rest)),
+            gaps = []
+          },
+        ]
+    _ => []
+
+fn alpha_group(xs : List(Site)) =
+  match xs of
+    [] => []
+    x :: rest =>
+      if any(\(y) -> y.tree.exact /= x.tree.exact, rest) then
+        identical("alpha", xs)
+      else
+        identical("exact", xs)
+
+fn overlaps(a : Site, b : Site) =
+  a.file == b.file
+    && a.tree.site.lo < b.tree.site.hi
+    && b.tree.site.lo < a.tree.site.hi
+
+fn compare_near(a : Site, b : Site) =
+  let n = max(a.tree.size, b.tree.size)
+  if (overlaps(a, b)
+      || a.tree.alpha == b.tree.alpha
+      || min(a.tree.size, b.tree.size) * full_percent < n * minimum_percent) then
+    []
+  else
+    let g = generalize(a.tree, b.tree)
+    let cost = length(g.gaps)
+    if (cost == 0
+        || cost > max_parameters
+        || g.common * full_percent < n * minimum_percent) then
+      []
+    else
+      [
+          Finding {
+            kind = "near",
+            places = [a, b],
+            shared = g.common,
+            score = g.common - cost,
+            gaps = g.gaps
+          },
+        ]
+
+fn near(xs : List(Site)) : List(Finding) =
+  match xs of
+    [] => []
+    x :: rest =>
+      append(
+          concat_map(\(y) -> compare_near(x, y), take(max_peers, rest)),
+          near(rest),
+        )
+
+fn anchor(t : Tree) = frame(Cons(t.tag, map(\(x : Tree) -> x.tag, t.kids)))
+
+fn covers(large : Site, small : Site) =
+  large.file == small.file
+    && large.tree.site.lo <= small.tree.site.lo
+    && large.tree.site.hi >= small.tree.site.hi
+
+fn redundant(kept : List(Finding), f : Finding) =
+  any(
+      \(g) -> (g.kind /= "near" || f.kind == "near") && all(\(s) -> any(\(p) -> covers(p, s), g.places), f.places),
+      kept,
+    )
+
+fn select_top(xs, kept, remaining) =
+  match xs of
+    [] => kept
+    f :: rest =>
+      if remaining <= 0 then
+        kept
+      elif redundant(kept, f) then
+        select_top(rest, kept, remaining)
+      else
+        select_top(rest, Cons(f, kept), remaining - 1)
+
+-- | Look for matching skeletons and similar immediate child lists. Only one
+-- representative per alpha class participates in the approximate comparison.
+pub fn rank_findings(xs : List(Site), limit : Int) : List(Finding) =
+  let groups = index_groups(\(t : Tree) -> t.alpha, xs)
+  let clones = concat_map(alpha_group, groups)
+  let reps = filter_map(head, groups)
+  let skeletons = concat_map(near, index_groups(\(t : Tree) -> t.shape, reps))
+  let wider = concat_map(near, index_groups(anchor, reps))
+  let ranked = sort_by(
+      \(x : Finding, y : Finding) -> y.score - x.score,
+      append(clones, append(skeletons, wider)),
+    )
+  reverse(select_top(ranked, [], limit))

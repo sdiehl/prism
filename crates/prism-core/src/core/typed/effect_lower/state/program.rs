@@ -560,6 +560,7 @@ fn reified_program(
         sites,
         sigs: &sigs,
         extended: &widened_tails,
+        extending: &extending,
         latent: credited,
         names: BTreeMap::new(),
         reifying_quantifiers: &reifying,

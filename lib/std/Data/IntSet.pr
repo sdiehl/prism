@@ -43,7 +43,8 @@ pub let intset_empty : IntSet = IntSet(intmap_empty)
 -- ```output
 -- [7]
 -- ```
-pub fn intset_singleton(x : I64) : IntSet = IntSet(intmap_singleton(x, ()))
+pub fn intset_singleton(x : I64) : IntSet @ bounded_stack =
+  IntSet(intmap_singleton(x, ()))
 
 -- | Add `x` (a no-op when already present).
 -- Time complexity: O(W), with `W <= 64`.

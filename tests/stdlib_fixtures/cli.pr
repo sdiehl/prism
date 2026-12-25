@@ -1,0 +1,170 @@
+import Cli (..)
+import Cli.Schema (command_schema, stop_json)
+import Json (encode)
+import Test (expect_equal)
+
+type Req
+  = Build(String, Int, String)
+  | Gc(Bool)
+  | Get(String)
+  deriving (Eq, Show)
+
+let default_jobs : Int = 4
+
+let max_jobs : Int = 64
+
+fn build() =
+  build3(
+      \(profile) -> \(jobs) -> \(target) -> Build(profile, jobs, target),
+      opt_choice("profile", "p", "NAME", "optimization profile", [
+          "debug",
+          "release",
+        ]),
+      check_p(
+          in_range("jobs", 1, max_jobs),
+          opt_int("jobs", "j", "N", "parallel jobs", default_jobs),
+        ),
+      arg_str_default("TARGET", "what to build", "all"),
+    )
+
+fn gc() = map_p(\(dry) -> Gc(dry), switch("dry-run", "n", "report only"))
+
+fn get() = map_p(\(hash) -> Get(hash), arg_str("HASH", "object address"))
+
+fn store(body) =
+  Command { name = "store", about = "inspect the store", body = body }
+
+fn tool() =
+  Command {
+    name = "tool",
+    about = "a toolchain",
+    body = Tree([
+        Command {
+          name = "build",
+          about = "build the project",
+          body = Plain(build())
+        },
+        store(Tree([
+            Command {
+              name = "gc",
+              about = "drop unreachable objects",
+              body = Plain(gc())
+            },
+            Command {
+              name = "get",
+              about = "print an object",
+              body = Plain(get())
+            },
+          ])),
+      ])
+  }
+
+-- The same two leaves as a flat group, which must read exactly like the tree.
+fn flat_store() =
+  store(Group([
+      SubCmd { key = "gc", about = "drop unreachable objects", sub = gc() },
+      SubCmd { key = "get", about = "print an object", sub = get() },
+    ]))
+
+fn nested_store() =
+  match find(\(c) -> c.name == "store", subcommands(tool())) of
+    Some(c) => c
+    None => flat_store()
+
+fn parsed(argv) = parse_argv(tool(), argv)
+
+fn status(argv) = exit_status(run_argv(tool(), argv))
+
+fn completed(words) = complete(tool(), words)
+
+-- A stop reduced to what a caller branches on: its code and its suggestions.
+fn stopped(argv) =
+  match parse_argv(tool(), argv) of
+    Ok(_) => ("parsed", Nil)
+    Err(Help(_)) => ("help", Nil)
+    Err(Usage(err, hints, _)) => (error_code(err), hints)
+
+fn stop_document(argv) =
+  match parse_argv(tool(), argv) of
+    Err(stop) => encode(stop_json(stop))
+    Ok(_) => "parsed"
+
+let store_schema : String =
+  r"""{"command":{"about":"inspect the store","arguments":[],"commands":[{"about":"drop unreachable objects","arguments":[],"commands":[],"name":"gc","options":[{"choices":[],"help":"report only","long":"dry-run","short":"n","value":""}]},{"about":"print an object","arguments":[{"help":"object address","name":"HASH","required":true}],"commands":[],"name":"get","options":[]}],"name":"store","options":[]},"version":1}"""
+
+let unknown_command : String =
+  r"""{"code":"unknown-command","hints":["gc"],"kind":"usage","message":"unknown command 'gx'","status":2,"usage":"Usage: tool store <command> [args]","version":1}"""
+
+let near_miss : String =
+  r"""error: unknown flag '--dry'
+
+  tip: did you mean '--dry-run'?
+
+Usage: tool store gc [--dry-run] [--help]"""
+
+fn parse_cases() =
+  [
+      (["store", "gc", "-n"], Ok(Gc(true))),
+      (["store", "get", "abc"], Ok(Get("abc"))),
+      (["build"], Ok(Build("debug", default_jobs, "all"))),
+      (
+          ["build", "--profile=release", "-j", "64", "lib"],
+          Ok(Build("release", max_jobs, "lib")),
+        ),
+    ]
+
+fn stop_cases() =
+  [
+      ([], ("help", Nil)),
+      (["store", "--help"], ("help", Nil)),
+      (["store", "gc", "-h"], ("help", Nil)),
+      (["stor"], ("unknown-command", ["store"])),
+      (["buld"], ("unknown-command", ["build"])),
+      (["bu"], ("unknown-command", ["build"])),
+      (["store", "gx"], ("unknown-command", ["gc"])),
+      (["frobnicate"], ("unknown-command", Nil)),
+      (["store", "gc", "--dry"], ("unknown-flag", ["--dry-run"])),
+      (["build", "--profile", "fast"], ("invalid-value", Nil)),
+      (["build", "--jobs", "0"], ("invalid-value", Nil)),
+      (["build", "--jobs", "many"], ("bad-value", Nil)),
+      (["store", "get"], ("missing-argument", Nil)),
+      (["store", "gc", "extra"], ("unexpected-argument", Nil)),
+    ]
+
+fn status_cases() =
+  [(["stor"], exit_usage), (["store"], exit_ok), (["store", "gc"], exit_ok)]
+
+fn completion_cases() =
+  [
+      ([""], ["build", "store"]),
+      (["s"], ["store"]),
+      (["store", "g"], ["gc", "get"]),
+      (["store", "gc", "--"], ["--dry-run", "--help"]),
+      (["build", "--profile", ""], ["debug", "release"]),
+      (["build", "-p", "r"], ["release"]),
+      (["build", "--jobs", ""], Nil),
+      (["build", "--jobs", "3", "--p"], ["--profile"]),
+      (["nope", ""], Nil),
+    ]
+
+-- Each case's input run through `f`, to set beside the answers the table wants.
+fn got(f, cases) = map(\(c) -> f(fst(c)), cases)
+
+fn want(cases) = map(snd, cases)
+
+fn main() =
+  expect_equal(want(parse_cases()), got(parsed, parse_cases()))
+  expect_equal(want(stop_cases()), got(stopped, stop_cases()))
+  expect_equal(want(status_cases()), got(status, status_cases()))
+  expect_equal(want(completion_cases()), got(completed, completion_cases()))
+  expect_equal(BadUsage(near_miss), run_argv(tool(), ["store", "gc", "--dry"]))
+  expect_equal(help_text(flat_store()), help_text(nested_store()))
+  expect_equal(run_argv(flat_store(), ["get", "--help"]), run_argv(nested_store(), [
+      "get",
+      "--help",
+    ]))
+  expect_equal(run_argv(flat_store(), ["gt"]), run_argv(nested_store(), ["gt"]))
+  expect_equal(store_schema, encode(command_schema(nested_store())))
+  expect_equal(store_schema, encode(command_schema(flat_store())))
+  expect_equal(unknown_command, stop_document(["store", "gx"]))
+  print(true)

@@ -71,7 +71,7 @@ pub fn censor(
       r
 
 -- | Emit every item of `log` in order.
-pub fn tells(log : List(w)) : Unit ! {Writer(w)} =
+pub fn tells(log : List(w)) : Unit @ bounded_stack ! {Writer(w)} =
   match log of
     [] => ()
     m :: rest =>

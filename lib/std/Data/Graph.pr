@@ -268,7 +268,7 @@ pub fn graph_scc(g : Map(k, List(k))) : List(List(k)) given Ord(k) =
 -- to hand out, the finished components (in reverse of the output order), and the
 -- explicit DFS work stack of `(node, unprocessed-successors)` frames. Iterative,
 -- like the compiler's own `scc.rs`, so a deep chain never overflows the stack.
-fn scc_init() : (Map(k, (Int, Int)), Map(k, Unit), List(k), Int, List(List(k)), List((k, List(k)))) =
+fn scc_init() : (Map(k, (Int, Int)), Map(k, Unit), List(k), Int, List(List(k)), List((k, List(k)))) @ bounded_stack =
   (map_empty, set_empty, Nil, 0, Nil, Nil)
 
 -- Begin (or skip) a DFS tree rooted at `u`, then drive it to completion.

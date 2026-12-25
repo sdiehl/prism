@@ -1,0 +1,66 @@
+import Test.Leak (
+  Balance, Clean, Leaked, Unreported, leak_variable, audited, balance_of,
+  observe_balance
+)
+import Proc (
+  Proc, Command, Outcome, Exited, Signaled, SetVar, UnsetVar, command,
+  with_fake_proc
+)
+import Test (expect_equal)
+
+let deadline : Int = 1000
+
+let kept : Int = 4096
+
+let killed : Int = 9
+
+-- A host that answers by program name, and reports a balance only to a command
+-- that asked for one.
+fn host(c : Command) : Outcome =
+  let asked = any(\(e) -> e == SetVar(leak_variable, "1"), c.env_edits)
+  let said =
+    if not(asked) then
+      ""
+    elif c.program == "tidy" then
+      "prism: 0 cells leaked\n"
+    elif c.program == "sloppy" then
+      "note: prism: 9 cells leaked\nprism: 3 cells leaked\n"
+    else
+      "not a prism program\n"
+  let status =
+    if c.program == "crash" then
+      Signaled(killed)
+    else
+      Exited(0)
+  Outcome {
+    status = status,
+    out = buf_of_string(c.program),
+    err = buf_of_string(said)
+  }
+
+fn balances() : List(Balance) ! {Proc} =
+  map(\(name) -> snd(observe_balance(command(name, []), deadline, kept)), [
+      "tidy",
+      "sloppy",
+      "foreign",
+      "crash",
+    ])
+
+fn main() =
+  expect_equal(
+      [Clean, Leaked(3), Unreported, Unreported],
+      with_fake_proc(host, balances),
+    )
+  expect_equal(
+      [UnsetVar("HOME"), SetVar(leak_variable, "1")],
+      audited(
+          { command("tidy", []) | env_edits = [UnsetVar("HOME")] },
+        ).env_edits,
+    )
+  expect_equal([Unreported, Unreported, Leaked(12), Clean], map(balance_of, [
+      "",
+      "prism: many cells leaked\n",
+      "prism: 12 cells leaked",
+      "x\nprism: 0 cells leaked\n\n",
+    ]))
+  print(true)

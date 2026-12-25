@@ -34,6 +34,7 @@ examples/scheduler_policy.pr
 examples/stencil.pr
 examples/systemf.pr
 examples/systemf_dk.pr
+examples/traverse_ast.pr
 examples/trmc.pr
 tests/cases/run/big_drop.pr
 tests/cases/run/big_show_overflow.pr
@@ -52,7 +53,6 @@ tests/cases/run/handler_funval.pr
 tests/cases/run/handler_implicit_return.pr
 tests/cases/run/handler_partial_forward.pr
 tests/cases/run/intmap.pr
-tests/cases/run/law_checked.pr
 tests/cases/run/law_reader.pr
 tests/cases/run/law_ufp.pr
 tests/cases/run/local_mono_effectful_helper.pr

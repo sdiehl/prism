@@ -98,6 +98,8 @@ pub(super) struct Reifier<'a> {
     /// The functions whose tails the island's row was spelled under: a call
     /// to one hands its tail a row less the labels the extension added.
     pub(super) extended: &'a BTreeSet<Sym>,
+    /// Members and direct callers whose signatures inherit the island row.
+    pub(super) extending: &'a BTreeSet<Sym>,
     /// What every function still performs: a thunk written here reads the
     /// evidence of this scope when its body performs something threaded.
     pub(super) latent: &'a Latent,
@@ -1268,6 +1270,22 @@ impl Reifier<'_> {
     }
     async fn direct_step(&mut self, stk: &mut Stk, comp: &TypedComp) -> Option<TypedComp> {
         let kind = match comp.kind() {
+            TypedCompKind::Handle { ops, .. }
+                if ops
+                    .arms()
+                    .iter()
+                    .any(|arm| self.reified.contains(&arm.name())) =>
+            {
+                // A direct clause can itself install a handler (nested
+                // fallbacks). Drive that site before hoisting the clause.
+                let mut sites = Sites {
+                    reifier: self,
+                    generated: Vec::new(),
+                };
+                let rebuilt = sites.comp_child(stk, comp, &()).await;
+                sites.reifier.drivers.extend(sites.generated);
+                return self.why.is_none().then_some(rebuilt);
+            }
             TypedCompKind::Return(value) => {
                 TypedCompKind::Return(stk.descend(|stk| self.value_step(stk, value)).await?)
             }
@@ -2691,7 +2709,11 @@ impl Rewrite for Runners<'_, '_> {
         let TypedCompKind::Lam(_, call) = original.kind() else {
             return rebuilt;
         };
-        if !self.needs_driver(call) {
+        // A direct caller can inherit the same ambient row without
+        // answering with cells itself.
+        if !matches!(call.kind(), TypedCompKind::Call {callee, ..}
+            if self.reifier.extending.contains(callee))
+        {
             return rebuilt;
         }
         let TypedValueKind::Thunk(lambda) = &mut rebuilt.kind else {
@@ -3613,6 +3635,7 @@ mod tests {
             sites: &sites,
             sigs: &sigs,
             extended: &extended,
+            extending: &members,
             latent: &latent,
             open: false,
             answering: None,

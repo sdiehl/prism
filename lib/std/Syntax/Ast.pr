@@ -356,11 +356,11 @@ pub type Item
   | IDecl { decl: Decl, declkind: String, vis: Option(String), dep: Option(String) }
 
 -- | The wrapped node, without its location.
-pub fn node_of(sp : Sp(a)) : a = sp.node
+pub fn node_of(sp : Sp(a)) : a @ {bounded_stack, noalloc} = sp.node
 
 -- | The node's byte span.
-pub fn span_of(sp : Sp(a)) : Span = sp.span
+pub fn span_of(sp : Sp(a)) : Span @ {bounded_stack, noalloc} = sp.span
 
 -- | Whether the parser synthesized this node from surface sugar rather than
 -- reading it verbatim from the source.
-pub fn is_synth(sp : Sp(a)) : Bool = sp.synth
+pub fn is_synth(sp : Sp(a)) : Bool @ {bounded_stack, noalloc} = sp.synth

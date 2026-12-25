@@ -126,7 +126,7 @@ let (t, _ids) = intern_all(intern_empty, ["a", "b"])
 
 ### `intern_size`
 
-```prism,sig,h-c628bd97a39c6ca0658c23ab06facd3d70f26814a8c4fe3f9a644085b4a40e64
+```prism,sig,h-cc086c2d78c5ccdee8c1185c048923b9f7ba44584775dd972bba82cc27c0921a
 intern_size : (Data.Intern.Intern) -> Int
 ```
 

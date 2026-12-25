@@ -1,24 +1,45 @@
 -- System F with the ordered-context bidirectional algorithm of Dunfield and
--- Krishnaswami (DK). This deliberately shares the surface and resolved syntax
--- of `systemf.pr`, so the two examples isolate one design choice:
+-- Krishnaswami (DK). It shares the surface syntax, the resolver, the printer
+-- and the example programs of `systemf.pr`, so the two files isolate one design
+-- choice: where the checker keeps what it knows about a metavariable.
 --
---   systemf.pr     equality/subsumption + a payload union-find
---   systemf_dk.pr  checking/synthesis + ordered existential contexts
+--   systemf.pr     an unordered solver effect and an explicit escape check
+--   systemf_dk.pr  one ordered context that every judgment takes and returns
 --
--- The latter is the algorithm implemented by Typechecker Zoo's Rust System F
--- crate. Existentials are declared, solved, and discarded in one ordered
--- context. A solution may mention only entries older than itself; markers and
--- rigid-variable entries therefore make scope escape impossible by
--- construction. Unlike `systemf.pr`'s convenient implicit application path,
--- this checker keeps System F type application explicit.
+-- This is the algorithm implemented by Typechecker Zoo's Rust System F crate.
+-- Existentials are declared, solved and discarded in the context. A solution
+-- may mention only entries older than its existential, and leaving a quantifier
+-- truncates the context at its entry.
+--
+-- The two checkers agree on every verdict below. The differences are
+-- intentional:
+--
+--   scope          an escaping solution is refused when it is proposed, because
+--                  the rigid variable is younger than the existential; there is
+--                  no separate escape check and the error names the solution
+--   rigid names    a quantifier is opened by entering its own binder in the
+--                  context, where `systemf.pr` mints a fresh identity
+--   solver         solutions are context entries, so every judgment returns the
+--                  context it refined and no effect carries the substitution
+--   predicativity  an existential cannot be solved to a quantified type because
+--                  the bound variable would be out of scope, where `systemf.pr`
+--                  tests for a monotype
+--   bare lambdas   synthesis guesses a monotype for both the parameter and the
+--                  result; an annotated lambda synthesizes its body, so a
+--                  polymorphic result survives
 --
 -- Expected output:
 --   id                 : forall a. a -> a
 --   id[Int] 42         : Int
---   higher rank        : (forall a. a -> a) -> Bool
+--   id true            : Bool
+--   higher rank        : (forall a. a -> a) -> Int
+--   rank-2 argument    : Int
+--   shadowing          : forall a. a -> (forall a'. a' -> a')
 --   impredicative      : forall a. a -> a
+--   infinite type      : error: occurs check: ?2 occurs in ?2 -> ?3
+--   escaping variable  : error: scope escape while solving ?0 := a
 --   bad application    : error: application expects a function, got Int
---   bad argument       : error: no subtype rule for Int <: Bool
+--   bad branches       : error: no subtype rule for Bool <: Int
 
 import Control.State (..)
 import Control.Fresh (Fresh, run_fresh)
@@ -55,6 +76,7 @@ type Expr
   | EInt(Int)
   | EBool(Bool)
   | ELam(String, Ty, Expr)
+  | EFun(String, Expr)
   | EApp(Expr, Expr)
   | ETLam(String, Expr)
   | ETApp(Expr, Ty)
@@ -73,7 +95,7 @@ type TySpace = TyTag
 type RTy
   = RInt
   | RBool
-  | RVar(Name(TySpace))
+  | RVar(Binder(TySpace))
   | RMeta(Int)
   | RArrow(RTy, RTy)
   | RForall(Binder(TySpace), RTy)
@@ -83,6 +105,7 @@ type RExpr
   | RIntE(Int)
   | RBoolE(Bool)
   | RLam(Binder(TermSpace), RTy, RExpr)
+  | RFun(Binder(TermSpace), RExpr)
   | RApp(RExpr, RExpr)
   | RTLam(Binder(TySpace), RExpr)
   | RTApp(RExpr, RTy)
@@ -105,7 +128,7 @@ fn resolve_ty(sc : Scopes, ty : Ty) : RTy ! {Fresh, TypeError} =
     TyBool => RBool
     TyVar(a) =>
       match scope_lookup(sc.tys, a) of
-        Ok(b) => RVar(bound_name(b))
+        Ok(b) => RVar(b)
         Err(_e) => type_error("unbound type variable {a}")
     TyMeta(_) => type_error("metavariable escaped into a source annotation")
     TyArrow(a, b) => RArrow(resolve_ty(sc, a), resolve_ty(sc, b))
@@ -132,6 +155,12 @@ fn resolve_expr(sc : Scopes, e : Expr) : RExpr ! {Fresh, TypeError} =
           rp,
           resolve_expr({ sc | terms = scope_push(sc.terms, binder) }, body),
         )
+    EFun(x, body) =>
+      let binder = fresh_binder(x)
+      RFun(
+          binder,
+          resolve_expr({ sc | terms = scope_push(sc.terms, binder) }, body),
+        )
     EApp(f, x) => RApp(resolve_expr(sc, f), resolve_expr(sc, x))
     ETLam(a, body) =>
       let binder = fresh_binder(a)
@@ -154,16 +183,20 @@ fn resolve_expr(sc : Scopes, e : Expr) : RExpr ! {Fresh, TypeError} =
       RIf(resolve_expr(sc, c), resolve_expr(sc, yes), resolve_expr(sc, no))
     EBin(op, x, y) => RBin(op, resolve_expr(sc, x), resolve_expr(sc, y))
 
-fn subst(name : Name(TySpace), replacement : RTy, ty : RTy) : RTy =
+-- Substitution stops at a quantifier that rebinds the substituted variable.
+fn subst(a : Binder(TySpace), replacement : RTy, ty : RTy) : RTy =
   match ty of
-    RVar(a) =>
-      if name == a then
+    RVar(b) =>
+      if a == b then
         replacement
       else
         ty
-    RArrow(a, b) =>
-      RArrow(subst(name, replacement, a), subst(name, replacement, b))
-    RForall(b, body) => RForall(b, subst(name, replacement, body))
+    RArrow(x, y) => RArrow(subst(a, replacement, x), subst(a, replacement, y))
+    RForall(b, body) =>
+      if a == b then
+        ty
+      else
+        RForall(b, subst(a, replacement, body))
     _ => ty
 
 -- Ordered contexts. The list is newest-first. A solved existential stays at
@@ -302,7 +335,7 @@ fn apply_context(ctx : Context, ty : RTy) : RTy =
 fn well_formed(ctx : Context, ty : RTy) : Bool =
   match ty of
     RInt | RBool => true
-    RVar(a) => has_tvar(a, ctx)
+    RVar(a) => has_tvar(bound_name(a), ctx)
     RMeta(a) => has_meta(a, ctx)
     RArrow(a, b) => well_formed(ctx, a) && well_formed(ctx, b)
     RForall(a, body) => well_formed(push(ctx, TVarBnd(bound_name(a))), body)
@@ -320,25 +353,29 @@ fn occurs(ctx : Context, a : Int, ty : RTy) : Bool =
     RForall(_, body) => occurs(ctx, a, body)
     _ => false
 
--- Pretty printing recovers source hints without returning to string identity.
-
+-- Printing recovers spellings from binder hints. A quantifier whose hint is
+-- already in use picks up tick suffixes, so shadowed spellings disambiguate at
+-- the printer and nowhere else. A rigid variable prints as its own spelling.
 fn show_ty(ty : RTy) : String = show_ty_at(0, [], ty)
 
-fn hint_for(env : List((Name(TySpace), String)), n : Name(TySpace)) : String =
+fn hint_for(
+  env : List((Binder(TySpace), String)),
+  a : Binder(TySpace)
+) : String =
   match env of
-    [] => "%{name_id(n)}"
-    (m, hint) :: rest =>
-      if n == m then
+    [] => a.hint
+    (b, hint) :: rest =>
+      if a == b then
         hint
       else
-        hint_for(rest, n)
+        hint_for(rest, a)
 
-fn hint_taken(env : List((Name(TySpace), String)), hint : String) : Bool =
+fn hint_taken(env : List((Binder(TySpace), String)), hint : String) : Bool =
   match env of
     [] => false
-    (_m, h) :: rest => h == hint || hint_taken(rest, hint)
+    (_b, h) :: rest => h == hint || hint_taken(rest, hint)
 
-fn free_hint(env : List((Name(TySpace), String)), hint : String) : String =
+fn free_hint(env : List((Binder(TySpace), String)), hint : String) : String =
   if hint_taken(env, hint) then
     free_hint(env, concat(hint, "'"))
   else
@@ -346,7 +383,7 @@ fn free_hint(env : List((Name(TySpace), String)), hint : String) : String =
 
 fn show_ty_at(
   precedence : Int,
-  env : List((Name(TySpace), String)),
+  env : List((Binder(TySpace), String)),
   ty : RTy
 ) : String =
   match ty of
@@ -355,15 +392,14 @@ fn show_ty_at(
     RVar(a) => hint_for(env, a)
     RMeta(a) => "?{a}"
     RArrow(a, b) =>
-      let text = "{show_ty_at(1 + 1, env, a)} -> {show_ty_at(1, env, b)}"
+      let text = "{show_ty_at(2, env, a)} -> {show_ty_at(1, env, b)}"
       if precedence > 1 then
         "({text})"
       else
         text
     RForall(b, body) =>
       let shown = free_hint(env, b.hint)
-      let inner = Cons((bound_name(b), shown), env)
-      let text = "forall {shown}. {show_ty_at(0, inner, body)}"
+      let text = "forall {shown}. {show_ty_at(0, Cons((b, shown), env), body)}"
       if precedence > 0 then
         "({text})"
       else
@@ -455,8 +491,7 @@ fn instantiate_right(ctx : Context, ty : RTy, a : Int) : Context ! {Dk} =
       let (m, with_meta) = fresh_evar(push(ctx, Mark(marker)))
       match m of
         RMeta(_) =>
-          let checked =
-            instantiate_right(with_meta, subst(bound_name(b), m, body), a)
+          let checked = instantiate_right(with_meta, subst(b, m, body), a)
           leave_mark(checked, marker)
         _ => type_error("internal: fresh existential is not a meta")
     _ =>
@@ -487,10 +522,18 @@ fn subtype(ctx : Context, left : RTy, right : RTy) : Context ! {Dk} =
     (RForall(x, body), _want) =>
       let marker = get()
       let (m, scoped) = fresh_evar(push(ctx, Mark(marker)))
-      let checked = subtype(scoped, subst(bound_name(x), m, body), b)
+      let checked = subtype(scoped, subst(x, m, body), b)
       leave_mark(checked, marker)
-    (RMeta(x), want) => instantiate_left(ctx, x, want)
-    (have, RMeta(x)) => instantiate_right(ctx, have, x)
+    (RMeta(x), want) =>
+      if occurs(ctx, x, want) then
+        type_error("occurs check: ?{x} occurs in {show_ty(want)}")
+      else
+        instantiate_left(ctx, x, want)
+    (have, RMeta(x)) =>
+      if occurs(ctx, x, have) then
+        type_error("occurs check: ?{x} occurs in {show_ty(have)}")
+      else
+        instantiate_right(ctx, have, x)
     _ => type_error("no subtype rule for {show_ty(a)} <: {show_ty(b)}")
 
 -- Checking consumes an expected type; synthesis produces one. Context output
@@ -506,15 +549,28 @@ fn check(ctx : Context, expr : RExpr, ty : RTy) : Context ! {Dk} =
       let ctx2 = subtype(ctx1, apply_context(ctx1, domain), annotation)
       let scoped = push(ctx2, VarBnd(bound_name(x), annotation))
       remove_term(check(scoped, body, codomain), bound_name(x))
+    (RFun(x, body), RArrow(domain, codomain)) =>
+      -- The wanted parameter type, quantified or not, binds the parameter.
+      let scoped = push(ctx, VarBnd(bound_name(x), domain))
+      remove_term(check(scoped, body, codomain), bound_name(x))
     (RTLam(actual, e), RForall(expected_binder, body)) =>
       let actual_name = bound_name(actual)
-      let aligned = subst(bound_name(expected_binder), RVar(actual_name), body)
+      let aligned = subst(expected_binder, RVar(actual), body)
       let scoped = push(ctx, TVarBnd(actual_name))
       leave_tvar(check(scoped, e, aligned), actual_name)
     (e, RForall(a, body)) =>
       let scoped = push(ctx, TVarBnd(bound_name(a)))
       let checked = check(scoped, e, body)
       leave_tvar(checked, bound_name(a))
+    (RLet(x, value, body), want) =>
+      let (value_ty, ctx1) = infer(ctx, value)
+      let scoped =
+        push(ctx1, VarBnd(bound_name(x), apply_context(ctx1, value_ty)))
+      remove_term(check(scoped, body, want), bound_name(x))
+    (RIf(cond, yes, no), want) =>
+      let ctx1 = check(ctx, cond, RBool)
+      let ctx2 = check(ctx1, yes, want)
+      check(ctx2, no, apply_context(ctx2, want))
     (e, want) =>
       let (have, ctx1) = infer(ctx, e)
       subtype(ctx1, apply_context(ctx1, have), apply_context(ctx1, want))
@@ -525,11 +581,18 @@ fn infer(ctx : Context, expr : RExpr) : (RTy, Context) ! {Dk} =
     RIntE(_) => (RInt, ctx)
     RBoolE(_) => (RBool, ctx)
     RLam(x, param, body) =>
-      let with_term = push(ctx, VarBnd(bound_name(x), param))
-      let (result, with_result) = fresh_evar(with_term)
-      let checked = check(with_result, body, result)
+      let scoped = push(ctx, VarBnd(bound_name(x), param))
+      let (result, checked) = infer(scoped, body)
       let result_ty = apply_context(checked, result)
       (RArrow(param, result_ty), remove_term(checked, bound_name(x)))
+    RFun(x, body) =>
+      let (param, with_param) = fresh_evar(ctx)
+      let (result, with_result) = fresh_evar(with_param)
+      let scoped = push(with_result, VarBnd(bound_name(x), param))
+      let checked = check(scoped, body, result)
+      let ty =
+        RArrow(apply_context(checked, param), apply_context(checked, result))
+      (ty, remove_term(checked, bound_name(x)))
     RApp(f, x) =>
       let (fn_ty, ctx1) = infer(ctx, f)
       infer_app(ctx1, apply_context(ctx1, fn_ty), x)
@@ -541,7 +604,7 @@ fn infer(ctx : Context, expr : RExpr) : (RTy, Context) ! {Dk} =
     RTApp(f, arg) =>
       let (fn_ty, ctx1) = infer(ctx, f)
       match apply_context(ctx1, fn_ty) of
-        RForall(a, body) => (subst(bound_name(a), arg, body), ctx1)
+        RForall(a, body) => (subst(a, arg, body), ctx1)
         other =>
           type_error("type application expects forall, got {show_ty(other)}")
     RAnn(e, annotation) => (annotation, check(ctx, e, annotation))
@@ -555,14 +618,17 @@ fn infer(ctx : Context, expr : RExpr) : (RTy, Context) ! {Dk} =
     RIf(cond, yes, no) =>
       let ctx1 = check(ctx, cond, RBool)
       let (yes_ty, ctx2) = infer(ctx1, yes)
-      let (no_ty, ctx3) = infer(ctx2, no)
-      let ctx4 =
-        subtype(ctx3, apply_context(ctx3, yes_ty), apply_context(ctx3, no_ty))
-      (apply_context(ctx4, yes_ty), ctx4)
+      let ty = apply_context(ctx2, yes_ty)
+      let ctx3 = check(ctx2, no, ty)
+      (apply_context(ctx3, ty), ctx3)
     RBin(op, x, y) => infer_binop(ctx, op, x, y)
 
 fn infer_app(ctx : Context, fn_ty : RTy, arg : RExpr) : (RTy, Context) ! {Dk} =
   match apply_context(ctx, fn_ty) of
+    RForall(a, body) =>
+      -- Implicit instantiation: guess the type argument and carry on.
+      let (m, ctx1) = fresh_evar(ctx)
+      infer_app(ctx1, subst(a, m, body), arg)
     RArrow(domain, codomain) =>
       let checked = check(ctx, arg, domain)
       (apply_context(checked, codomain), checked)
@@ -613,6 +679,33 @@ fn report(label : String, expr : Expr) : Unit ! {IO} =
     Err(msg) => println("{label} : error: {msg}")
 
 fn identity() : Expr = ETLam("a", ELam("x", TyVar("a"), EVar("x")))
+
+fn poly_id() : Ty = TyForall("a", TyArrow(TyVar("a"), TyVar("a")))
+
+-- `\f -> if f true then f 1 else f 2`, using its argument at two types.
+fn use_twice() : Expr =
+  EAnn(
+      EFun(
+          "f",
+          EIf(
+              EApp(EVar("f"), EBool(true)),
+              EApp(EVar("f"), EInt(1)),
+              EApp(EVar("f"), EInt(2)),
+            ),
+        ),
+      TyArrow(poly_id(), TyInt),
+    )
+
+-- `/\a. \(x : a) -> /\a. \(y : a) -> y`: the inner `a` is a different variable.
+fn shadowed() : Expr =
+  ETLam(
+      "a",
+      ELam("x", TyVar("a"), ETLam("a", ELam("y", TyVar("a"), EVar("y")))),
+    )
+
+-- `\x -> ((\y -> x) : forall a. a -> a)`: the type of `x` would have to be the
+-- rigid `a`, which does not exist outside the annotation.
+fn escaping() : Expr = EFun("x", EAnn(EFun("y", EVar("x")), poly_id()))
 
 fn church_pair() : Expr =
   ETLam(
@@ -700,7 +793,7 @@ fn occurs_rejected() : Bool =
 
 fn dk_escape_body(a : Binder(TySpace)) : Unit ! {Dk} =
   let (m, ctx) = fresh_evar(empty_context())
-  subtype(push(ctx, TVarBnd(bound_name(a))), m, RVar(bound_name(a)))
+  subtype(push(ctx, TVarBnd(bound_name(a))), m, RVar(a))
   ()
 
 fn scope_escape_rejected() : Bool =
@@ -734,8 +827,39 @@ fn baseline_checks() : Unit ! {IO} =
         ),
     )
   baseline(
-      "implicit forall application is rejected",
-      contains("error:", shown_type(EApp(identity(), EBool(true)))),
+      "implicit instantiation is predicative",
+      contains("error:", shown_type(EApp(identity(), use_twice()))),
+    )
+  baseline(
+      "explicit instantiation is impredicative",
+      shown_type(
+          EApp(ETApp(identity(), TyArrow(poly_id(), TyInt)), use_twice()),
+        )
+        == "(forall a. a -> a) -> Int",
+    )
+  baseline(
+      "term shadowing resolves innermost",
+      shown_type(ELet("x", EInt(1), ELet("x", EBool(true), EVar("x"))))
+        == "Bool",
+    )
+  baseline(
+      "a wanted arrow types a bare lambda",
+      shown_type(EAnn(EFun("x", EVar("x")), TyArrow(TyInt, TyInt)))
+        == "Int -> Int",
+    )
+  baseline(
+      "branches agree at the reported type",
+      contains(
+          "error:",
+          shown_type(EIf(EBool(true), identity(), ELam("x", TyInt, EVar("x")))),
+        ),
+    )
+  baseline(
+      "bad argument is rejected",
+      contains(
+          "no subtype rule for Int <: Bool",
+          shown_type(EApp(ELam("x", TyBool, EVar("x")), EInt(1))),
+        ),
     )
   baseline(
       "Church pair checks at its rank-3 type",
@@ -776,15 +900,14 @@ fn baseline_checks() : Unit ! {IO} =
 
 fn main() : Unit ! {IO} =
   baseline_checks()
-  let id = identity()
-  let answer = 42
-  report("id                ", id)
-  report("id[Int] 42        ", EApp(ETApp(id, TyInt), EInt(answer)))
-  let poly_id = TyForall("a", TyArrow(TyVar("a"), TyVar("a")))
-  report(
-      "higher rank       ",
-      ELam("f", poly_id, EApp(ETApp(EVar("f"), TyBool), EBool(true))),
-    )
-  report("impredicative     ", EApp(ETApp(id, poly_id), identity()))
+  report("id                ", identity())
+  report("id[Int] 42        ", EApp(ETApp(identity(), TyInt), EInt(42)))
+  report("id true           ", EApp(identity(), EBool(true)))
+  report("higher rank       ", use_twice())
+  report("rank-2 argument   ", EApp(use_twice(), EFun("x", EVar("x"))))
+  report("shadowing         ", shadowed())
+  report("impredicative     ", EApp(ETApp(identity(), poly_id()), identity()))
+  report("infinite type     ", EFun("x", EApp(EVar("x"), EVar("x"))))
+  report("escaping variable ", escaping())
   report("bad application   ", EApp(EInt(1), EBool(true)))
-  report("bad argument      ", EApp(ELam("x", TyBool, EVar("x")), EInt(1)))
+  report("bad branches      ", EIf(EBool(true), EInt(1), EBool(false)))

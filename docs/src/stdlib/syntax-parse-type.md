@@ -10,7 +10,7 @@ Structural ownership lives in Syntax.Parse.GeneratedType. The generated parser p
 
 ### `parse_type`
 
-```prism,sig,h-2f49094e8bfa6385025bb5f9c2d37abd0af1f84ffbe11bae300d32959c05b7ce
+```prism,sig,h-27475ad44bfef5ff880242e1a98860579b41b26914b2473ea5f6a5c2a1f552e5
 parse_type : (Syntax.Cursor.Cursor, Int) -> Syntax.Parse.Support.Parsed(Syntax.Ast.Ty)
 ```
 
@@ -18,7 +18,7 @@ Parse one complete surface type.
 
 ### `parse_type_head`
 
-```prism,sig,h-688240b24bf67c0c55724aab1cd3e9361121eb5be1d93f0eeafaa3a019abf892
+```prism,sig,h-36078e289d0bffed74352ab43a466aca9148474312310e05bc93fa709b49b682
 parse_type_head : (Syntax.Cursor.Cursor, Int) -> Syntax.Parse.Support.Parsed(Syntax.Ast.Ty)
 ```
 
@@ -26,7 +26,7 @@ Parse through the arrow layer while leaving a trailing effect suffix for declara
 
 ### `parse_type_arg`
 
-```prism,sig,h-79eb32e3441c7e5f67b853bf164b2792fd6d7df88cd259a1b82f9ec641d576fc
+```prism,sig,h-20b5b2bad1dea61f0e597053324bec0fbcbed6d272a23f73bf31ef3e2b056aa8
 parse_type_arg : (Syntax.Cursor.Cursor, Int) -> Syntax.Parse.Support.Parsed(Syntax.Ast.Ty)
 ```
 
@@ -34,7 +34,7 @@ Parse a type-constructor argument, including row and natural arguments.
 
 ### `parse_effect_row`
 
-```prism,sig,h-41140d43551de44e53e390f01cc3cb3251acfc04af7e6d11cd3fe52341e1ca3d
+```prism,sig,h-bbae210a30bc395480614cf2ba77957707d23bfffe6c80dff7b3855ec9be50db
 parse_effect_row : (Syntax.Cursor.Cursor, Int) -> Syntax.Parse.Support.Parsed(Syntax.Ast.Row)
 ```
 
@@ -42,7 +42,7 @@ Parse an effect suffix including its leading `!`.
 
 ### `parse_eff_label`
 
-```prism,sig,h-2bbd7f1f2bbae0ad08274f524f6179010889a5902281a47b9f6aba114dee9d6d
+```prism,sig,h-0655af5f7010fee6ae226ad3f02c3d6ccc7f567e5982a8c3a0fb18afe2864ed3
 parse_eff_label : (Syntax.Cursor.Cursor, Int) -> Syntax.Parse.Support.Parsed(Syntax.Ast.EffLabel)
 ```
 

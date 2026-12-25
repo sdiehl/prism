@@ -1,12 +1,14 @@
-// Three boundaries answer a small integer rather than a message, so that the
+// Four boundaries answer a small integer rather than a message, so that the
 // same failure is the same Prism value whichever tier a program is running on
 // and whoever wrote the handler: the socket table shared by `src/eval/net.rs`,
 // `runtime/prism_net.c`, and `lib/std/Net.pr`, the mobility table shared by
 // `src/eval/mobility.rs`, `runtime/prism_mobility.c`, and `lib/std/Teleport.pr`,
-// and the child-process table shared by `src/eval/proc.rs`,
-// `runtime/prism_proc.c`, and `lib/std/Proc.pr`.
+// the child-process table shared by `src/eval/proc.rs`,
+// `runtime/prism_proc.c`, and `lib/std/Proc.pr`, and the filesystem table
+// shared by `src/eval/fs.rs`, `runtime/prism_fs.c`, and
+// `lib/std/Filesystem.pr`.
 //
-// Each of those nine lists is a plain sequence of constants in a different
+// Each of those twelve lists is a plain sequence of constants in a different
 // language, which is exactly the shape that drifts silently: renumbering one
 // list does not fail to compile anywhere, it just makes one tier report
 // `Refused` where the other reports `Unreachable`. Nothing in the build can
@@ -48,7 +50,7 @@ fn c_table(src: &str, prefix: &str) -> Table {
         .collect()
 }
 
-// Every `const NAME: i64 = <n>;` in the file. Both modules use that type for
+// Every `const NAME: i64 = <n>;` in the file. These modules use that type for
 // their classification codes and for nothing else, so no filtering by position
 // is needed and the guard does not depend on where in the file the table sits.
 fn rust_table(src: &str) -> Table {
@@ -130,6 +132,19 @@ fn the_process_classification_table_is_one_table() {
         &prism_table(&read("lib/std/Proc.pr"), "proc_code_"),
         // `HostError` is the fallback `proc_error` reaches, as `Other` is for Net.
         &["other"],
+    );
+}
+
+#[test]
+fn the_filesystem_classification_table_is_one_table() {
+    agree(
+        "Fs",
+        &c_table(&read("runtime/prism_fs.c"), "PRISM_FS_"),
+        &rust_table(&read("src/eval/fs.rs")),
+        &prism_table(&read("lib/std/Filesystem.pr"), "fs_code_"),
+        // Success is matched as a literal `0` where each answer is taken apart,
+        // so Filesystem.pr never names it.
+        &["ok"],
     );
 }
 

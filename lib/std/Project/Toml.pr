@@ -158,7 +158,7 @@ fn entries(
         (_, Err(reason)) => Err(reason)
         (Ok(first), Ok(more)) => Ok(first :: more)
 
-fn key_of(pair : (String, Toml)) : String =
+fn key_of(pair : (String, Toml)) : String @ {bounded_stack, noalloc} =
   match pair of
     (key, _) => key
 
@@ -216,7 +216,10 @@ fn run(steps : List(Step), p : Project) : Result(Project, String) =
         Ok(next) => run(rest, next)
         Err(reason) => Err(reason)
 
-fn or_default(found : Option(String), fallback : String) : String =
+fn or_default(
+  found : Option(String),
+  fallback : String
+) : String @ {bounded_stack, noalloc} =
   match found of
     Some(s) => s
     None => fallback

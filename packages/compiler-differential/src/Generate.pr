@@ -1,0 +1,38 @@
+-- | Generate a closed program with a nested shadowed binding.
+import Quickcheck (Gen, gen_map2, gen_one_of)
+import Data.List (range, append)
+
+let small_limit = 4
+
+let prime = 17
+
+let typical = 42
+
+let largest = 99
+
+let operands = append(range(1, small_limit), [prime, typical, largest])
+
+fn example(a : Int, b : Int) =
+  "fn unused() = 13\nfn f(x) =\n  let x = x + {a}\n  x * {b}\nfn main() = println(f(7))\n"
+
+-- | Deliberately small domains keep generated fixtures easy to inspect.
+pub fn programs() : Gen(String) =
+  let values = gen_one_of(0, operands)
+  let args = gen_map2(\(a, b) -> (a, b), values, values)
+  let arms =
+    gen_one_of("", ["x", "k(x)", "k(x) + k(x + 1)", "let x = x + 1 in k(x)"])
+  gen_map2(sample, args, arms)
+
+fn handled(a : Int, b : Int, arm : String) =
+  let decl = "effect Step\n  step(Int) : Int\n\n"
+  let body =
+    "fn f(x : Int) =\n  let x = x + {a}\n  let x = step(x)\n  x + {b}\n\n"
+  let handle_body = "fn main() =\n  let x = {b}\n  let result =\n    handle f(x) with\n      step(x) resume k => {arm}\n      return x => x + {a}\n  println(result + x)\n"
+  concat(decl, concat(body, handle_body))
+
+fn sample(pair : (Int, Int), arm : String) =
+  let (a, b) = pair
+  if arm == "" then
+    example(a, b)
+  else
+    handled(a, b, arm)

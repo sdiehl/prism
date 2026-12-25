@@ -1,4 +1,4 @@
-import Replay (..)
+import Replay (record, replay, deserialize, serialize)
 
 -- Record an action that draws from Random and reads the argument count, then
 -- replay the captured trace, both directly and after a serialize/deserialize

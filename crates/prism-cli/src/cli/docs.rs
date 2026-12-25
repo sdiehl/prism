@@ -98,7 +98,8 @@ pub fn docs_cmd(
             crate::stdlib_expect_files(),
         )
     } else {
-        let (modules, roots, base, default_out, title, description) = resolve_docs_input(path)?;
+        let (modules, roots, base, default_out, title, description) =
+            resolve_docs_input(path, cfg)?;
         let files = crate::project_expect_files(&modules, &base);
         let g = crate::project_pages_with_description(modules, &roots, &title, &description)
             .map_err(|e| (e, String::new(), file_name(path)))?;
@@ -225,7 +226,7 @@ fn verify_docs_manifest_cmd(
     identity: Option<&(String, Vec<crate::Root>)>,
     cfg: &crate::Config,
 ) -> CmdResult {
-    let manifest = crate::lineage::docs_manifest_path(dir);
+    let manifest = crate::lineage::discover_sidecar(crate::lineage::docs_manifest_path(dir));
     let graph = crate::lineage::read_lineage(&manifest)
         .map_err(|e| (e, String::new(), manifest.display().to_string()))?;
     let report = crate::lineage::verify(&graph, dir)
@@ -276,7 +277,10 @@ fn expect_result(doctests_ok: bool, accept: bool, expect: &crate::ExpectReport) 
 // plain directory documents every `.pr` file beneath it. A single `.pr` file is
 // one module. The dotted module name is the source path relative to the source
 // root.
-pub(crate) fn resolve_docs_input(path: &Path) -> Result<DocsInput, (Error, String, String)> {
+pub(crate) fn resolve_docs_input(
+    path: &Path,
+    cfg: &crate::Config,
+) -> Result<DocsInput, (Error, String, String)> {
     let manifest = if path
         .file_name()
         .is_some_and(crate::project::is_manifest_name)
@@ -293,7 +297,8 @@ pub(crate) fn resolve_docs_input(path: &Path) -> Result<DocsInput, (Error, Strin
             .map_err(|e| (e, String::new(), path.display().to_string()))?;
         let files = glob_pr(&project.src_dir);
         let modules = read_modules(&project.src_dir, &files, &project.root)?;
-        let roots = crate::project_roots(&project.src_dir, &project.dep_src_dirs);
+        let roots = crate::project::project_search_roots(&project, cfg.flags())
+            .map_err(|e| (e, String::new(), path.display().to_string()))?;
         let out = project.root.join("target").join("docs");
         Ok((
             modules,

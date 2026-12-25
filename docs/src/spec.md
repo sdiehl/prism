@@ -113,7 +113,7 @@ The operator set is fixed; the language has no user-defined operators. Arithmeti
 
 ### 3.4 Literals {#literals}
 
-An `integer` is a run of decimal digits, optionally grouped by underscore separators (`1_000_000`) that are cosmetic and carry no value. A value that fits in a machine word is an immediate; a larger literal is an arbitrary-precision integer (bignum). The suffix `i64` or `u64` selects a fixed-width 64-bit lane that wraps on overflow. A `float` is an IEEE-754 double, written with a fractional part (`1.5`), an exponent (`1e25`, `1.5e3`), or both; the exponent may be signed (`1e-25`, `1E25`) and separators are admitted in its mantissa and exponent on the same rule. Exponent notation always denotes a `Float`. A separator is valid only between two digits, so a leading, trailing, doubled, or `.`/`e`-adjacent underscore is a lexical error. A `char` is a single Unicode scalar in single quotes. A `string` is double-quoted UTF-8.
+An `integer` uses decimal digits, binary digits after `0b`, or hexadecimal digits after `0x`. Expressions and patterns accept all three bases. An underscore may separate digits of the same base, as in `1_000_000`, `0b1010_0110` and `0xDEAD_BEEF`. Hexadecimal digits accept either case. A value that fits in a machine word is an immediate; a larger literal is an arbitrary-precision integer (bignum). The suffix `i64` or `u64` selects a fixed-width 64-bit lane that wraps on overflow. A `float` is an IEEE-754 double, written with a fractional part (`1.5`), an exponent (`1e25`, `1.5e3`), or both; the exponent may be signed (`1e-25`, `1E25`) and separators are admitted in its mantissa and exponent on the same rule. Only decimal literals take an exponent. In `0x1e3`, the `e` is a digit. A separator is valid only between two digits, so a leading, trailing, doubled, or `.`/`e`-adjacent underscore is a lexical error. A `char` is a single Unicode scalar in single quotes. A `string` is double-quoted UTF-8.
 
 There are no negative literals at the lexical level: a leading minus is the unary-minus operator ([operator precedence](#operator-precedence)), so `-5`, `-5i64`, and `-1.5` are `-` applied to the literal. `-5u64` is rejected because negation is undefined on the unsigned lane, and the exponent sign lives inside the `float` token, so it never collides with that operator.[^i64-min-literal] The formatter preserves a writer's separator grouping verbatim.
 
@@ -290,7 +290,7 @@ fn main() =
 
 ### 5.3 Let Statements {#let-statements}
 
-A `let` evaluates its right-hand side strictly, binds the resulting value, and makes the name available to the rest of the enclosing layout block. Bindings shadow outer names and may destructure values with a [pattern](#patterns). The expression form, `let name = value in body`, is useful where a layout block would be awkward; consecutive layout statements elaborate to the same right-nested `let` structure.
+A `let` evaluates its right-hand side strictly, binds the resulting value, and makes the name available to the rest of the enclosing layout block. Bindings shadow outer names and may destructure values with a [pattern](#patterns). A local binding takes precedence over a global or imported name. The compiler warns about implicit shadowing by default. A parameter that repeats its own function’s name is a declaration error (E6000). The expression form, `let name = value in body`, is useful where a layout block would be awkward; consecutive layout statements elaborate to the same right-nested `let` structure.
 
 ```prism
 fn main() =
@@ -1493,7 +1493,7 @@ The two pieces fit together in a few lines: `roll` is `replayable` because it re
 
 ### 8.14 Lineage {#lineage}
 
-Record and replay pins a run; lineage explains one. A run recorded with a `--lineage` sidecar carries, beside the replay trace, a typed account of everything that produced its output, so an artifact can be asked why it exists after the source, inputs, and environment are gone. `prism run p.pr --record run.replay --lineage run.plineage -- args` writes both: the `.replay` trace ([record and replay](#record-and-replay)) and a `.plineage` sidecar. `--lineage` requires `--record`, because the sidecar names the trace it explains.
+Record and replay pins a run; lineage explains one. A run recorded with a `--lineage` sidecar carries, beside the replay trace, a typed account of everything that produced its output, so an artifact can be asked why it exists after the source, inputs, and environment are gone. `prism run p.pr --record run.replay --lineage run.prl -- args` writes both: the `.replay` trace ([record and replay](#record-and-replay)) and a `.prl` sidecar. `--lineage` requires `--record`, because the sidecar names the trace it explains.
 
 The sidecar names the source, Std, and package roots (content-addressed, [content-addressed core](./compiler.md#content-addressed-core)); the full compiler identity (version, hash scheme, target, backend, optimizer surface, and every behavior-affecting flag); the invocation's `argv`; each environment read; each input file by content digest and byte length; any file the run wrote; the stdout digest; and the replay trace digest, recorded as a relation so verification reads the graph rather than a filesystem convention. It records observations of the world, not the world: an input file is named by the hash of the bytes read, never by trusting the file still on disk.[^unreliable-disk]
 
@@ -1518,14 +1518,14 @@ Record it twice, changing only the input file in between, and ask what moved:
 
 ```console
 $ printf ada > name.txt
-$ prism run greet.pr --record run.replay --lineage run.plineage
+$ prism run greet.pr --record run.replay --lineage run.prl
 hello ada
-recorded 4 observations to run.replay and run lineage to run.plineage
+recorded 4 observations to run.replay and run lineage to run.prl
 $ printf grace > name.txt
-$ prism run greet.pr --record run2.replay --lineage run2.plineage
+$ prism run greet.pr --record run2.replay --lineage run2.prl
 hello grace
-recorded 4 observations to run2.replay and run lineage to run2.plineage
-$ prism diff run.plineage run2.plineage
+recorded 4 observations to run2.replay and run lineage to run2.prl
+$ prism diff run.prl run2.prl
 lineage diff: 3 moved, 0 added, 0 removed, 5 preserved
   moved    trace: sha256:f8e63490265d... -> sha256:46f3e178a163...
   moved    stdout: stdout:sha256:e27f6e52492b... -> stdout:sha256:9b915ac89684...
@@ -1537,7 +1537,7 @@ lineage diff: 3 moved, 0 added, 0 removed, 5 preserved
   same     argv: sha256:5feceb66ffc8...
 ```
 
-The source root and compiler identity held; the changed input, the trace it drove, and the stdout it produced all moved. `prism lineage verify run.plineage --replay` confirms the first run still reproduces exactly, provided its input files are unchanged on disk.
+The source root and compiler identity held; the changed input, the trace it drove, and the stdout it produced all moved. `prism lineage verify run.prl --replay` confirms the first run still reproduces exactly, provided its input files are unchanged on disk.
 
 A passed verification can be persisted. `prism lineage verify SIDECAR --certify out.cert` mints a digest-named certificate over the sidecar it verified, its claim being `replay-verified` under `--replay` or `lineage-verified` otherwise, riding the store's existing certificate discipline ([parity certificates](./compiler.md#verification-caching)). `prism lineage check-cert out.cert SIDECAR` checks a certificate against the sidecar it names; a certificate whose subject digest does not match the sidecar is rejected, and a certificate carrying a claim the reader does not recognize is rejected rather than trusted, so no unknown assertion is ever silently honored.
 

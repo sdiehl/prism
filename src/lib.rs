@@ -116,8 +116,8 @@ pub use driver::{
 };
 #[cfg(feature = "native")]
 pub use driver::{
-    build, build_at, build_on, build_on_report, emit_ir, verify_backend_recomposition_on,
-    NativeBuildReport, NativeCacheStatus,
+    build, build_at, build_cached, build_on, build_on_report, emit_ir,
+    verify_backend_recomposition_on, NativeBuildReport, NativeCacheStatus,
 };
 #[cfg(feature = "mlir")]
 pub use driver::{build_mlir, build_mlir_at, build_mlir_on};

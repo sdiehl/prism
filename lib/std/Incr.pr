@@ -101,24 +101,25 @@ type St(e : Row) = St {
 fn st_put(s : St(e), key : String, n : Node(e)) : St(e) =
   St { ..s, tbl = map_insert(key, n, s.tbl) }
 
-fn st_push(s : St(e), key : String) : St(e) =
+fn st_push(s : St(e), key : String) : St(e) @ bounded_stack =
   St { ..s, stack = Cons(key, s.stack) }
 
-fn st_pop(s : St(e)) : St(e) =
+fn st_pop(s : St(e)) : St(e) @ bounded_stack =
   match s.stack of
     _ :: rest => St { ..s, stack = rest }
     [] => s
 
 -- Take the next fresh node key and advance the counter.
-fn st_fresh(s : St(e)) : (St(e), String) =
+fn st_fresh(s : St(e)) : (St(e), String) @ bounded_stack =
   (St { ..s, next = s.next + 1 }, show_int(s.next))
 
 -- The durable side of `St`: the loaded warm cache, whether the creation prefix is
 -- still open, appending an eligible (prefix) memo key, and reading the eligible
 -- set back out at snapshot time.
-fn st_close_prefix(s : St(e)) : St(e) = St { ..s, prefix_open = false }
+fn st_close_prefix(s : St(e)) : St(e) @ bounded_stack =
+  St { ..s, prefix_open = false }
 
-fn st_add_persist(s : St(e), key : String) : St(e) =
+fn st_add_persist(s : St(e), key : String) : St(e) @ bounded_stack =
   St { ..s, persist_keys = Cons(key, s.persist_keys) }
 
 -- An injective string rendering of a byte string (decimal bytes, comma
@@ -700,28 +701,29 @@ type TSt(e : Row) = TSt {
 fn t_put(s : TSt(e), key : String, n : TNode(e)) : TSt(e) =
   TSt { ..s, tbl = map_insert(key, n, s.tbl) }
 
-fn t_push(s : TSt(e), key : String) : TSt(e) =
+fn t_push(s : TSt(e), key : String) : TSt(e) @ bounded_stack =
   TSt { ..s, stack = Cons(key, s.stack) }
 
-fn t_pop(s : TSt(e)) : TSt(e) =
+fn t_pop(s : TSt(e)) : TSt(e) @ bounded_stack =
   match s.stack of
     _ :: rest => TSt { ..s, stack = rest }
     [] => s
 
-fn t_fresh(s : TSt(e)) : (TSt(e), String) =
+fn t_fresh(s : TSt(e)) : (TSt(e), String) @ bounded_stack =
   (TSt { ..s, next = s.next + 1 }, show_int(s.next))
 
-fn t_close_prefix(s : TSt(e)) : TSt(e) = TSt { ..s, prefix_open = false }
+fn t_close_prefix(s : TSt(e)) : TSt(e) @ bounded_stack =
+  TSt { ..s, prefix_open = false }
 
-fn t_add_persist(s : TSt(e), key : String) : TSt(e) =
+fn t_add_persist(s : TSt(e), key : String) : TSt(e) @ bounded_stack =
   TSt { ..s, persist_keys = Cons(key, s.persist_keys) }
 
-fn t_root_prepend(s : TSt(e), frame : Frame) : TSt(e) =
+fn t_root_prepend(s : TSt(e), frame : Frame) : TSt(e) @ bounded_stack =
   TSt { ..s, root_trace = Cons(frame, s.root_trace) }
 
 -- The node currently being computed (demander-stack head), or `None` at the top
 -- of the graph, where output lands on the root trace instead of any node.
-fn t_cur(s : TSt(e)) : Option(String) =
+fn t_cur(s : TSt(e)) : Option(String) @ bounded_stack =
   match s.stack of
     cur :: _ => Some(cur)
     [] => None

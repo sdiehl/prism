@@ -1,15 +1,19 @@
 //! `prism lint`: judge source files against the house style rules.
 //!
 //! The Rust front end parses each target and produces its surface-syntax
-//! artifact; the rules themselves live in the Prism `lint` package, which runs
-//! interpreted in one session over every document and reports findings on a
-//! tab-separated line protocol. This module walks the targets, hosts the
-//! session, and renders the report.
+//! artifact; the rules themselves live in the Prism `lint` package, which
+//! judges every document in one session and reports findings on a
+//! tab-separated line protocol. The interpreter is the reference executor of
+//! that package; a compiled build of it is an accelerator that must print the
+//! same protocol. This module walks the targets, hosts the session, and
+//! renders the report.
 
+use crate::pkg::trust::private_temp_dir;
 use crate::project::{find_manifest, Format, Schema};
 use crate::DumpPhase;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::{fs, path};
 
 use prism_common::format::FormatTag;
@@ -20,7 +24,10 @@ use crate::error::{Error, SourceMap};
 use crate::fmt::decl::fmt_data;
 use crate::parse::parse;
 use crate::types::{EQ_CLASS, SHOW_CLASS};
-use crate::{dump_on, interpret_io_on_with_args, with_prelude, Config, OptLevel, Root};
+use crate::{
+    build_cached, build_on, dump_on, interpret_io_on_with_args, with_prelude, Config, OptLevel,
+    Root,
+};
 
 const REPORT_SCHEMA: FormatTag = FormatTag::new("prism-lint-v1");
 const PROTOCOL_VERSION: &str = "1";
@@ -39,6 +46,12 @@ const ENTRY_NAME: &str = "main";
 const BUNDLE_LABEL: &str = "lint rules";
 const TOOL_PACKAGE: &str = "lint";
 const ENTRY_MODULE: &str = "Lint";
+const NATIVE_RULES: &str = "prism-lint";
+const ARTIFACT_FILES: &str = "--artifact-files";
+const KIB: usize = 1024;
+// Compiling the rule package costs about as much as interpreting it over this
+// much surface syntax, so a smaller batch with no cached build is interpreted.
+const NATIVE_BATCH_BYTES: usize = 512 * KIB;
 const LINT_SRC: &str = include_str!("../../../../packages/lint/src/Lint.pr");
 const RULES_SRC: &str = include_str!("../../../../packages/lint/src/Rules.pr");
 const FINDINGS_SRC: &str = include_str!("../../../../packages/lint/src/Findings.pr");
@@ -176,12 +189,131 @@ struct LintReport {
     findings: Vec<Finding>,
 }
 
+/// How one run executes the rule package.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Executor {
+    /// Run the compiled rules when a build of them is cached or the batch is
+    /// large enough to pay for compiling them, and interpret otherwise.
+    Auto,
+    /// Always interpret: the reference the compiled rules must agree with.
+    Interpret,
+    /// Always run the compiled rules, and fail when they cannot be built or run.
+    Native,
+}
+
+impl Executor {
+    /// The executor the command-line switches select; neither means `Auto`.
+    #[must_use]
+    pub const fn of(interpret: bool, native: bool) -> Self {
+        match (interpret, native) {
+            (true, _) => Self::Interpret,
+            (false, true) => Self::Native,
+            (false, false) => Self::Auto,
+        }
+    }
+}
+
+/// The compiled rule package in a private directory, beside the documents
+/// staged for it; the directory goes when the run ends.
+struct NativeRules(PathBuf);
+
+impl Drop for NativeRules {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+impl NativeRules {
+    // A cached build is taken as is; `compile` says whether a missing one is
+    // worth building.
+    fn prepare(
+        src: &str,
+        roots: &[Root],
+        compile: bool,
+        cfg: &Config,
+    ) -> Result<Option<Self>, Error> {
+        let rules = Self(private_temp_dir(NATIVE_RULES).map_err(Error::Io)?);
+        let tool = rules.0.join(NATIVE_RULES);
+        // The executable is reused whole across runs, so one object serves it
+        // better than thousands of separately compiled ones.
+        let mut tool_cfg = cfg.clone();
+        tool_cfg.set_timing(None);
+        tool_cfg.update_flags(|flags| flags.scc_backend = false);
+        if build_cached(src, roots, &tool, &tool_cfg)? {
+            return Ok(Some(rules));
+        }
+        if !compile {
+            return Ok(None);
+        }
+        build_on(src, roots, &tool, &tool_cfg)?;
+        Ok(Some(rules))
+    }
+
+    // Documents travel as files: one surface artifact can exceed the operating
+    // system argument limit.
+    fn run(&self, known: &str, documents: &[(String, String)]) -> Result<Vec<u8>, String> {
+        let mut command = Command::new(self.0.join(NATIVE_RULES));
+        command
+            .arg(ARTIFACT_FILES)
+            .arg(known)
+            .arg(documents.len().to_string());
+        for (index, (surface, path)) in documents.iter().enumerate() {
+            let staged = self.0.join(index.to_string());
+            fs::write(&staged, surface).map_err(|e| format!("staging lint document: {e}"))?;
+            command.arg(staged).arg(path);
+        }
+        let output = command
+            .output()
+            .map_err(|e| format!("starting native lint rules: {e}"))?;
+        if !output.status.success() {
+            return Err(format!(
+                "native lint rules failed ({}): {}",
+                output.status,
+                String::from_utf8_lossy(&output.stderr)
+            ));
+        }
+        Ok(output.stdout)
+    }
+}
+
+// The protocol text of the compiled rules, or `None` when this run should be
+// interpreted. Under `Auto` a host that cannot build or run the tool still
+// lints, because the interpreter is the reference; `Native` reports the failure.
+fn native_protocol(
+    executor: Executor,
+    src: &str,
+    roots: &[Root],
+    known: &str,
+    documents: &[(String, String)],
+    cfg: &Config,
+) -> Result<Option<Vec<u8>>, String> {
+    let surface_bytes: usize = documents.iter().map(|(surface, _)| surface.len()).sum();
+    let compile = match executor {
+        Executor::Interpret => return Ok(None),
+        Executor::Native => true,
+        Executor::Auto => surface_bytes >= NATIVE_BATCH_BYTES,
+    };
+    let ran = NativeRules::prepare(src, roots, compile, cfg)
+        .map_err(|e| format!("native lint rules failed to build: {e}"))
+        .and_then(|rules| rules.map(|rules| rules.run(known, documents)).transpose());
+    match ran {
+        Err(_) if executor == Executor::Auto => Ok(None),
+        ran => ran,
+    }
+}
+
 /// Judge `paths` against the house style rules.
 ///
 /// Paths are files, or directories walked for `.pr` files. Findings fail the
 /// exit code unless `advisory` is set; suppressions via `-- lint: allow(..)`
 /// pragmas are counted, never silent.
-pub fn lint_cmd(paths: &[PathBuf], json: bool, advisory: bool, cfg: &Config) -> CmdResult {
+pub fn lint_cmd(
+    paths: &[PathBuf],
+    json: bool,
+    advisory: bool,
+    executor: Executor,
+    cfg: &Config,
+) -> CmdResult {
     let targets = collect_targets(paths);
     if targets.is_empty() {
         println!("no .pr files to lint");
@@ -222,12 +354,8 @@ pub fn lint_cmd(paths: &[PathBuf], json: bool, advisory: bool, cfg: &Config) -> 
         }
     }
 
-    let mut args = vec![known.join("\n"), documents.len().to_string()];
-    for (surface, path) in documents {
-        args.push(surface);
-        args.push(path);
-    }
-    let files = (args.len() - 2) / 2;
+    let known = known.join("\n");
+    let files = documents.len();
 
     let rules = tool_package_source(TOOL_PACKAGE, ENTRY_MODULE, LINT_SRC, cfg)
         .map_err(|e| lint_error(e.to_string(), ""))?;
@@ -242,21 +370,13 @@ pub fn lint_cmd(paths: &[PathBuf], json: bool, advisory: bool, cfg: &Config) -> 
         Root::Embedded(crate::stdlib::STDLIB),
     ];
 
-    // The rules are an interpreter oracle over already-parsed syntax; Core
-    // optimization cannot improve their judgment and is disproportionately
-    // expensive for a lint pass.
-    let mut shadow_cfg = cfg.clone().use_level(OptLevel::O0);
-    shadow_cfg.set_timing(None);
-    let mut output = Vec::new();
-    interpret_io_on_with_args(
-        &with_prelude(&rules),
-        &roots,
-        &mut output,
-        &mut &b""[..],
-        &shadow_cfg,
-        args,
-    )
-    .map_err(|e| lint_error(format!("lint rules failed to run: {e}"), ""))?;
+    let program = with_prelude(&rules);
+    let output = match native_protocol(executor, &program, &roots, &known, &documents, cfg)
+        .map_err(|m| lint_error(m, ""))?
+    {
+        Some(output) => output,
+        None => interpreted_protocol(&program, &roots, known, documents, cfg)?,
+    };
     let protocol_text = String::from_utf8(output)
         .map_err(|e| lint_error(format!("lint rules emitted non-UTF-8 output: {e}"), ""))?;
     let (mut findings, suppressed) =
@@ -291,6 +411,38 @@ pub fn lint_cmd(paths: &[PathBuf], json: bool, advisory: bool, cfg: &Config) -> 
         return Err(lint_error(format!("{errors} lint findings"), ""));
     }
     Ok(())
+}
+
+// The reference executor: one interpreted session that receives every
+// document's text as an argument.
+fn interpreted_protocol(
+    program: &str,
+    roots: &[Root],
+    known: String,
+    documents: Vec<(String, String)>,
+    cfg: &Config,
+) -> Result<Vec<u8>, CmdError> {
+    let mut args = vec![known, documents.len().to_string()];
+    for (surface, path) in documents {
+        args.push(surface);
+        args.push(path);
+    }
+    // The rules judge already-parsed syntax; Core optimization cannot improve
+    // their judgment and is disproportionately expensive for an interpreted
+    // lint pass.
+    let mut shadow_cfg = cfg.clone().use_level(OptLevel::O0);
+    shadow_cfg.set_timing(None);
+    let mut output = Vec::new();
+    interpret_io_on_with_args(
+        program,
+        roots,
+        &mut output,
+        &mut &b""[..],
+        &shadow_cfg,
+        args,
+    )
+    .map_err(|e| lint_error(format!("lint rules failed to run: {e}"), ""))?;
+    Ok(output)
 }
 
 // Check the proposed declaration in its original module. This uses the

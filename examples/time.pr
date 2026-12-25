@@ -14,8 +14,11 @@
 --   90000000000
 --   elapsed 7
 
-import Time (..)
-import Concurrent (..)
+import Time (
+  Wall, mono_clock, elapsed, format_rfc3339, wall_add, millis, dur_nanos,
+  dur_add, minutes, seconds
+)
+import Concurrent (sleep, run_clock)
 
 fn timed() =
   let start = mono_clock()

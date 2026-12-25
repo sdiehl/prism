@@ -376,7 +376,7 @@ mod tests {
     #[test]
     fn replay_relation_records_the_trace_relative_to_its_sidecar() {
         let relation = replay_relation(
-            Path::new("out/run.plineage"),
+            Path::new("out/run.prl"),
             Path::new("out/run.replay"),
             b"trace",
         )
@@ -390,10 +390,10 @@ mod tests {
     #[test]
     fn replay_relation_refuses_a_trace_outside_the_sidecar_directory() {
         for (sidecar, replay) in [
-            ("out/run.plineage", "/tmp/run.replay"),
-            ("run.plineage", "/tmp/run.replay"),
-            ("out/run.plineage", "elsewhere/run.replay"),
-            ("out/run.plineage", "out/../run.replay"),
+            ("out/run.prl", "/tmp/run.replay"),
+            ("run.prl", "/tmp/run.replay"),
+            ("out/run.prl", "elsewhere/run.replay"),
+            ("out/run.prl", "out/../run.replay"),
         ] {
             assert!(
                 replay_relation(Path::new(sidecar), Path::new(replay), b"trace").is_err(),

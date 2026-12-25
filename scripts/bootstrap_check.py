@@ -103,11 +103,13 @@ def check():
         src = tmp / "src"
         src.mkdir()
         syntax = Path("lib/std/Syntax")
-        paths = [*SOURCES, *sorted(syntax.rglob("*.pr"))]
+        # The pinned Data.Char predates the stack certificates used by Syntax.Lex.
+        char = syntax.parent / "Data/Char.pr"
+        paths = [*SOURCES, char, *sorted(syntax.rglob("*.pr"))]
         inputs = list(map(lex.file_identity, paths))
         for path in paths:
             dest = src / (
-                path.relative_to(syntax.parent) if syntax in path.parents else path.name
+                path.relative_to(syntax.parent) if syntax.parent in path.parents else path.name
             )
             if path == PLATE_ADAPTER:
                 dest = src / ADAPTER_MODULE.name

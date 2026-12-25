@@ -49,11 +49,11 @@ pub type ResolvedDoc = ResolvedDoc {
 
 -- | The schema tag this vocabulary decodes.
 -- lint: allow(L0204)
-pub fn resolved_schema() : String = "prism-resolved-syntax-v2"
+pub fn resolved_schema() : String @ bounded_stack = "prism-resolved-syntax-v2"
 
 -- | Older documents carry no local binding evidence.
 -- lint: allow(L0204)
-pub fn resolved_schema_v1() : String = "prism-resolved-syntax-v1"
+pub fn resolved_schema_v1() : String @ bounded_stack = "prism-resolved-syntax-v1"
 
 -- | The node kinds the artifact spells, one function per form, so a consumer
 -- matches on a named kind rather than retyping a bare string at each use site.
@@ -99,105 +99,106 @@ pub fn rkinds() : List(String) =
 pub fn rkind_known(k : String) : Bool = elem(k, rkinds())
 
 -- | An integer literal.
-pub fn rkind_int() : String = "int"
+pub fn rkind_int() : String @ bounded_stack = "int"
 
 -- | A float literal.
-pub fn rkind_float() : String = "float"
+pub fn rkind_float() : String @ bounded_stack = "float"
 
 -- | A character literal.
-pub fn rkind_char() : String = "char"
+pub fn rkind_char() : String @ bounded_stack = "char"
 
 -- | A boolean literal.
-pub fn rkind_bool() : String = "bool"
+pub fn rkind_bool() : String @ bounded_stack = "bool"
 
 -- | The unit value.
-pub fn rkind_unit() : String = "unit"
+pub fn rkind_unit() : String @ bounded_stack = "unit"
 
 -- | A string literal.
-pub fn rkind_str() : String = "str"
+pub fn rkind_str() : String @ bounded_stack = "str"
 
 -- | A variable reference. Its span covers exactly the identifier, which is what
 -- makes references, and only references, addressable in the source.
-pub fn rkind_var() : String = "var"
+pub fn rkind_var() : String @ bounded_stack = "var"
 
 -- | A typed hole.
-pub fn rkind_hole() : String = "hole"
+pub fn rkind_hole() : String @ bounded_stack = "hole"
 
 -- | A binary operator application.
-pub fn rkind_bin() : String = "bin"
+pub fn rkind_bin() : String @ bounded_stack = "bin"
 
 -- | An arithmetic negation.
-pub fn rkind_neg() : String = "neg"
+pub fn rkind_neg() : String @ bounded_stack = "neg"
 
 -- | A conditional.
-pub fn rkind_if() : String = "if"
+pub fn rkind_if() : String @ bounded_stack = "if"
 
 -- | A let binding. Its span starts at the `let` keyword, so the bound name it
 -- introduces is not separately addressable.
-pub fn rkind_let() : String = "let"
+pub fn rkind_let() : String @ bounded_stack = "let"
 
 -- | A lambda.
-pub fn rkind_lam() : String = "lam"
+pub fn rkind_lam() : String @ bounded_stack = "lam"
 
 -- | A function application.
-pub fn rkind_call() : String = "call"
+pub fn rkind_call() : String @ bounded_stack = "call"
 
 -- | A pipeline application.
-pub fn rkind_pipe() : String = "pipe"
+pub fn rkind_pipe() : String @ bounded_stack = "pipe"
 
 -- | A match expression.
-pub fn rkind_match() : String = "match"
+pub fn rkind_match() : String @ bounded_stack = "match"
 
 -- | A list literal.
-pub fn rkind_list() : String = "list"
+pub fn rkind_list() : String @ bounded_stack = "list"
 
 -- | A tuple literal.
-pub fn rkind_tuple() : String = "tuple"
+pub fn rkind_tuple() : String @ bounded_stack = "tuple"
 
 -- | A record field access.
-pub fn rkind_field() : String = "field"
+pub fn rkind_field() : String @ bounded_stack = "field"
 
 -- | An unboxed tuple literal.
-pub fn rkind_unboxed_tuple() : String = "unboxed-tuple"
+pub fn rkind_unboxed_tuple() : String @ bounded_stack = "unboxed-tuple"
 
 -- | An unboxed record literal.
-pub fn rkind_unboxed_record() : String = "unboxed-record"
+pub fn rkind_unboxed_record() : String @ bounded_stack = "unboxed-record"
 
 -- | An unboxed record field access.
-pub fn rkind_unboxed_field() : String = "unboxed-field"
+pub fn rkind_unboxed_field() : String @ bounded_stack = "unboxed-field"
 
 -- | A record construction.
-pub fn rkind_record() : String = "record"
+pub fn rkind_record() : String @ bounded_stack = "record"
 
 -- | A record update.
-pub fn rkind_record_update() : String = "record-update"
+pub fn rkind_record_update() : String @ bounded_stack = "record-update"
 
 -- | A nested-path record update.
-pub fn rkind_record_update_path() : String = "record-update-path"
+pub fn rkind_record_update_path() : String @ bounded_stack = "record-update-path"
 
 -- | An effect handler installation.
 pub fn rkind_handle() : String = "handle"
 
 -- | An effect mask.
-pub fn rkind_mask() : String = "mask"
+pub fn rkind_mask() : String @ bounded_stack = "mask"
 
 -- | An explicit instantiation.
-pub fn rkind_inst() : String = "inst"
+pub fn rkind_inst() : String @ bounded_stack = "inst"
 
 -- | An index read.
-pub fn rkind_index() : String = "index"
+pub fn rkind_index() : String @ bounded_stack = "index"
 
 -- | An index write.
-pub fn rkind_index_set() : String = "index-set"
+pub fn rkind_index_set() : String @ bounded_stack = "index-set"
 
 -- | A type annotation.
-pub fn rkind_ann() : String = "ann"
+pub fn rkind_ann() : String @ bounded_stack = "ann"
 
 -- | The immediate children of one resolved node, in source order. The one
 -- constructor-naming site for `RNode` traversal; every generic walk derives
 -- from it, so a consumer never re-matches the node shape.
 -- lint: allow(L0204)
-pub fn rnode_children(n : RNode) : List(RNode) = n.children
+pub fn rnode_children(n : RNode) : List(RNode) @ {bounded_stack, noalloc} =
+  n.children
 
 -- | Put a replacement child list back into a resolved node, keeping its id,
 -- kind, and span. Fails closed: a list of the wrong length yields the node

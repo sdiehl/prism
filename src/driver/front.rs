@@ -473,8 +473,29 @@ pub(super) fn run_front(
     cfg: &Config,
     request: FrontRequest,
 ) -> Result<Front, Error> {
-    run_front_located(src, roots, cfg, request)
-        .map_err(|e| crate::resolve::with_origin_source(e, roots))
+    let front = run_front_located(src, roots, cfg, request)
+        .map_err(|e| crate::resolve::with_origin_source(e, roots))?;
+    deny_warnings(cfg, request.policy(), &front)?;
+    Ok(front)
+}
+
+// How the failure names the knob that caused it.
+const DENY_FLAG: &str = "`--deny-warnings`";
+
+// Under the deny knob a front that reported warnings fails. The check reads the
+// finished judgment, after any cache lookup, so the knob stays out of every key.
+fn deny_warnings(cfg: &Config, opts: FrontOpts, front: &Front) -> Result<(), Error> {
+    if !cfg.flags().deny_warnings || !opts.diagnostics {
+        return Ok(());
+    }
+    let count = front.checked_front().checked.reports.warnings.len();
+    if count == 0 {
+        return Ok(());
+    }
+    let noun = if count == 1 { "warning" } else { "warnings" };
+    Err(Error::ResolveCommand(format!(
+        "denied {count} {noun} ({DENY_FLAG})"
+    )))
 }
 
 fn run_front_located(
@@ -590,6 +611,7 @@ fn front_key_for(schema: &[u8], input: &str, cfg: &Config, opts: FrontOpts) -> S
             cfg.flags().warn_dupes as u8,
             cfg.flags().warn_stdlib_dupes as u8,
             cfg.flags().warn_prelude_capture as u8,
+            u8::from(cfg.flags().warn_shadowing),
             // The build mode changes which declarations the front retains
             // (production strips `test fn`; test keeps them) without entering the
             // artifact fingerprint, so it must split the session cache: a shared
@@ -646,7 +668,9 @@ pub(super) fn run_front_seeing(
         let opts = request.policy();
         let (program, seen) = resolve_modules_seeing(parse_unit(src)?, src, roots)?;
         let prepared = prepare_resolved_front(src, cfg, opts, program)?;
-        Ok((finish_front(src, cfg, opts, prepared)?, seen))
+        let front = finish_front(src, cfg, opts, prepared)?;
+        deny_warnings(cfg, opts, &front)?;
+        Ok((front, seen))
     };
     run().map_err(|e| crate::resolve::with_origin_source(e, roots))
 }
@@ -716,7 +740,7 @@ fn prepare_resolved_front(
     // module check via `strip_tests_for_mode`.
     super::modules::strip_tests_for_mode(cfg.mode(), &mut program);
     let mut lints = if opts.diagnostics {
-        lint_surface(src, &program)
+        lint_surface(src, &program, cfg.flags().warn_shadowing)
     } else {
         Vec::new()
     };
@@ -757,8 +781,10 @@ fn apply_prelude_captures(
     lints: &mut Vec<Warning>,
 ) -> Result<(), Error> {
     match cfg.flags().warn_prelude_capture {
-        WarnDupes::Off => {}
-        WarnDupes::Warn => lints.extend(lint_prelude_captures(program)),
+        WarnDupes::Warn if cfg.flags().warn_shadowing => {
+            lints.extend(lint_prelude_captures(program));
+        }
+        WarnDupes::Off | WarnDupes::Warn => {}
         WarnDupes::Strict => {
             if let Some((name, capture)) = program
                 .prelude_captures

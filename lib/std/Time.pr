@@ -52,11 +52,11 @@ pub fn nanos_per_milli() : Int @ noalloc = 1000000
 -- | Nanoseconds in one microsecond.
 pub fn nanos_per_micro() : Int @ noalloc = 1000
 
-fn secs_per_day() : Int = 86400
+fn secs_per_day() : Int @ {bounded_stack, noalloc} = 86400
 
-fn secs_per_hour() : Int = 3600
+fn secs_per_hour() : Int @ {bounded_stack, noalloc} = 3600
 
-fn secs_per_min() : Int = 60
+fn secs_per_min() : Int @ {bounded_stack, noalloc} = 60
 
 -- | A signed span of time, in nanoseconds.
 pub newtype Duration = Duration(Int) deriving (Eq, Show)
@@ -321,7 +321,7 @@ pub fn wall_cmp(a : Wall, b : Wall) : Int =
 -- ```prism,no_run
 -- run_clock_real(\() -> mono_clock())
 -- ```
-pub fn mono_clock() : Instant = Instant(mono_now())
+pub fn mono_clock() : Instant @ bounded_stack = Instant(mono_now())
 
 -- | Read the wall clock. Deterministic under `run_clock`, real (and recorded)
 -- under `run_clock_real`.
@@ -329,7 +329,7 @@ pub fn mono_clock() : Instant = Instant(mono_now())
 -- ```prism,no_run
 -- format_rfc3339(run_clock_real(\() -> wall_clock()))
 -- ```
-pub fn wall_clock() : Wall = Wall(wall_now())
+pub fn wall_clock() : Wall @ bounded_stack = Wall(wall_now())
 
 -- | Run `action` against the real OS clock. `now`/`sleep` still thread a virtual
 -- counter (they are the scheduler's logical time), so this is a superset of
@@ -354,7 +354,7 @@ pub fn run_clock_real(action : () -> a ! {Clock, IO | e}) : a =
 -- or after the epoch, so truncating division coincides with floor division.
 
 -- Days since 1970-01-01 for the given civil date.
-fn days_from_civil(y : Int, m : Int, d : Int) : Int =
+fn days_from_civil(y : Int, m : Int, d : Int) : Int @ bounded_stack =
   let yy =
     if m <= 2 then
       y - 1
@@ -372,7 +372,7 @@ fn days_from_civil(y : Int, m : Int, d : Int) : Int =
   era * 146097 + doe - 719468
 
 -- Civil (year, month, day) for a day count since 1970-01-01.
-fn civil_from_days(z0 : Int) : (Int, Int, Int) =
+fn civil_from_days(z0 : Int) : (Int, Int, Int) @ bounded_stack =
   let z = z0 + 719468
   let era = z / 146097
   let doe = z - era * 146097
@@ -458,7 +458,7 @@ fn digits_go(s : String, i : Int, hi : Int, acc : Int) : Option(Int) =
       None
 
 -- True when `s` has char `c` at index `i`.
-fn char_is(s : String, i : Int, c : Int) : Bool =
+fn char_is(s : String, i : Int, c : Int) : Bool @ bounded_stack =
   i < str_len(s) && char_at(s, i) == c
 
 -- Parse the optional fractional seconds beginning at `i` (a leading '.'), padding
@@ -485,7 +485,7 @@ fn frac_go(s : String, i : Int, seen : Int, acc : Int) : (Int, Int) =
     (scale_frac(acc, min(seen, 9)), i)
 
 -- Scale `acc` (a `d`-digit fraction) up to nine digits (nanoseconds).
-fn scale_frac(acc : Int, d : Int) : Int =
+fn scale_frac(acc : Int, d : Int) : Int @ bounded_stack =
   if d >= 9 then
     acc
   else
@@ -512,7 +512,8 @@ fn parse_zone(s : String, i : Int) : Option(Int) =
     None
 
 -- True when `lo <= x <= hi`.
-fn in_range(x : Int, lo : Int, hi : Int) : Bool = x >= lo && x <= hi
+fn in_range(x : Int, lo : Int, hi : Int) : Bool @ {bounded_stack, noalloc} =
+  x >= lo && x <= hi
 
 -- | Parse an RFC 3339 timestamp to a wall reading in UTC, or `None` if the string
 -- is not a well-formed `YYYY-MM-DDTHH:MM:SS[.frac](Z|(+|-)HH:MM)`. The date/time

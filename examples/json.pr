@@ -9,7 +9,7 @@
 --   [1,2,[3,4]]
 --   line 1 col 7: expected ',' or ']' in array
 
-import Json (..)
+import Json (decode, encode, json_error_message)
 
 fn show_result(s) =
   match decode(s) of

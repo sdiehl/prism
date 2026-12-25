@@ -6,14 +6,14 @@
 -- `s.[ path ]` to read every focus into a list.
 --
 -- Expected output:
---   Vec2(1, 4)
---   Player(hero, Vec2(7, 4), 30, [])
---   Player(hero, Vec2(3, 8), 25, [])
---   [Player(a, Vec2(0, 0), 15, []), Player(b, Vec2(0, 0), 10, [])]
---   World([Player(a, Vec2(1, 2), 100, []), Player(b, Vec2(1, 2), 0, [])], 1)
---   Circle(20)
---   Square(3)
---   [Player(a, Vec2(1, 2), 15, []), Player(b, Vec2(1, 2), 0, [])]
+--   Vec2 { x = 1, y = 4 }
+--   Player { name = "hero", pos = Vec2 { x = 7, y = 4 }, hp = 30, bag = [] }
+--   Player { name = "hero", pos = Vec2 { x = 3, y = 8 }, hp = 25, bag = [] }
+--   [Player { name = "a", pos = Vec2 { x = 0, y = 0 }, hp = 15, bag = [] }, Player { name = "b", pos = Vec2 { x = 0, y = 0 }, hp = 10, bag = [] }]
+--   World { party = [Player { name = "a", pos = Vec2 { x = 1, y = 2 }, hp = 100, bag = [] }, Player { name = "b", pos = Vec2 { x = 1, y = 2 }, hp = 0, bag = [] }], turn = 1 }
+--   Circle { radius = 20 }
+--   Square { side = 3 }
+--   [Player { name = "a", pos = Vec2 { x = 1, y = 2 }, hp = 15, bag = [] }, Player { name = "b", pos = Vec2 { x = 1, y = 2 }, hp = 0, bag = [] }]
 --   [5, 0]
 --   [5]
 

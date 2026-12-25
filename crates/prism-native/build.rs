@@ -31,6 +31,7 @@ const RUNTIME_HEADERS: &[&str] = &[
     "prism_io.h",
     "prism_net.h",
     "prism_proc.h",
+    "prism_fs.h",
     "prism_mobility.h",
 ];
 const RUNTIME_SOURCES: &[&str] = &[
@@ -50,6 +51,7 @@ const RUNTIME_SOURCES: &[&str] = &[
     "prism_io.c",
     "prism_net.c",
     "prism_proc.c",
+    "prism_fs.c",
     "prism_mobility.c",
 ];
 const RUNTIME_DIR: &str = "../../runtime";

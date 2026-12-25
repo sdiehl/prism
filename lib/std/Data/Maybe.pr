@@ -11,7 +11,7 @@
 -- ```output
 -- true
 -- ```
-pub fn is_some(o) =
+pub fn is_some(o : Option(a)) : Bool @ {bounded_stack, noalloc} =
   match o of
     None => false
     Some(_x) => true
@@ -24,7 +24,7 @@ pub fn is_some(o) =
 -- ```output
 -- true
 -- ```
-pub fn is_none(o) =
+pub fn is_none(o : Option(a)) : Bool @ {bounded_stack, noalloc} =
   match o of
     None => true
     Some(_x) => false
@@ -44,7 +44,7 @@ pub fn is_none(o) =
 -- ```prism,compile_fail
 -- unwrap_or(0, 5)
 -- ```
-pub fn unwrap_or(d, o) =
+pub fn unwrap_or(d : a, o : Option(a)) : a @ {bounded_stack, noalloc} =
   match o of
     None => d
     Some(x) => x
@@ -98,7 +98,7 @@ pub fn map_or(d, f, o) =
 -- ```output
 -- Some(1)
 -- ```
-pub fn option_or(alt, o) =
+pub fn option_or(alt : Option(a), o : Option(a)) : Option(a) @ bounded_stack =
   match o of
     None => alt
     Some(x) => Some(x)
@@ -111,7 +111,7 @@ pub fn option_or(alt, o) =
 -- ```output
 -- [7]
 -- ```
-pub fn option_to_list(o) =
+pub fn option_to_list(o : Option(a)) : List(a) @ bounded_stack =
   match o of
     None => Nil
     Some(x) => Cons(x, Nil)
@@ -124,7 +124,7 @@ pub fn option_to_list(o) =
 -- ```output
 -- (Some((1, 2)), None)
 -- ```
-pub fn both(o1, o2) =
+pub fn both(o1 : Option(a), o2 : Option(b)) : Option((a, b)) @ bounded_stack =
   match o1 of
     None => None
     Some(x) =>

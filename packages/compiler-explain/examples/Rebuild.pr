@@ -1,0 +1,178 @@
+-- Consume four installed query reports without importing a compiler worker.
+-- These checks establish consistency, not the identity of the producer.
+import Compiler.Compare (compare_runs, comparison_json)
+import Data.Foldable (length)
+import Data.List (map, reverse, foldl, filter)
+import Json (Json, JObj, JArr, JStr, JInt, JBool, JNull, encode, decode)
+
+effect Invalid
+  never invalid(String) : a
+
+type Query = Query { doc: Json, inputs: Json }
+
+fn field(doc, k) =
+  match doc of
+    JObj(xs) =>
+      match assoc_get(xs, k) of
+        Some(v) => v
+        None => JNull
+    _ => JNull
+
+fn text(doc, k) : String ! {Invalid} =
+  match field(doc, k) of
+    JStr(s) if s /= "" => s
+    _ => invalid("missing {k}")
+
+fn duplicate(acc, k) =
+  match assoc_get(acc, k) of
+    Some(_) => true
+    None => false
+
+fn inputs(nodes, ids, acc) : List((String, Json)) ! {Invalid} =
+  match (nodes, ids) of
+    ([], []) => acc
+    (n :: ns, JInt(i) :: rest) =>
+      let JInt(id) = field(n, "id") else invalid("missing node id")
+      let JArr([]) = field(n, "premises") else invalid("expected input node")
+      let f = field(n, "fact")
+      let k = text(f, "kind")
+      if id /= i || id /= length(acc) || duplicate(acc, k) then
+        invalid("invalid premise {k}")
+      else
+        inputs(ns, rest, (k, field(f, "value")) :: acc)
+    _ => invalid("incomplete derivation")
+
+fn unpack(result) =
+  match result of
+    Ok(x) => x
+    Err(msg) => invalid(msg)
+
+fn premises(trace) =
+  let JArr(nodes) = field(trace, "nodes") else invalid("missing nodes")
+  let r :: ns = reverse(nodes) else invalid("missing root")
+  let JInt(id) = field(r, "id") else invalid("missing root id")
+  let JArr(ids) = field(r, "premises") else invalid("missing premises")
+  if id /= length(ids) then
+    invalid("invalid root")
+  (r, JObj(reverse(inputs(ns, ids, []))), id)
+
+fn query(raw : String) : Query ! {Invalid} =
+  let Ok(JObj(fields)) = decode(raw) else invalid("missing evidence")
+  let trace = field(JObj(fields), "evidence")
+  let doc = JObj(filter(\(pair) -> fst(pair) /= "evidence", fields))
+  let schema = text(trace, "schema")
+  let JInt(root) = field(trace, "root") else invalid("missing root")
+  let (r, facts, id) = premises(trace)
+  let subject = text(r, "fact")
+  let digest = blake3(encode(JArr([JStr(blake3(encode(facts))), doc])))
+  if (schema /= "prism.evidence/1" || id /= root || subject /= digest) then
+    invalid("inconsistent query evidence")
+  else
+    Query { doc = doc, inputs = facts }
+
+fn producer(q : Query) =
+  let driver = text(q.inputs, "compiler")
+  let worker = text(q.inputs, "frontend")
+  let host = text(q.inputs, "host")
+  (driver, worker, host)
+
+fn measured(acc, site) : Int ! {Invalid} =
+  let JInt(cells) = field(field(site, "observed"), "fresh")
+  else
+    invalid("unmeasured site")
+  acc + cells
+
+fn event_count(n, event) =
+  match event of
+    JArr([_, JInt(count), _, _]) => n + count
+    _ => invalid("invalid profile event")
+
+fn summary(raw) =
+  let Ok(profile) = decode(raw) else invalid("invalid profile")
+  let JArr(events) = field(profile, "events") else invalid("missing events")
+  let JInt(total) = field(field(profile, "totals"), "cells allocated")
+  else
+    invalid("missing total")
+  (foldl(event_count, 0, events), total)
+
+fn report(docs, profiles) : String ! {Invalid} =
+  let [a, e, r, s] = docs else invalid("expected four reports")
+  let alloc = query(a)
+  let effects = query(e)
+  let check = query(r)
+  let slower = query(s)
+  let name = text(alloc.doc, "function")
+  let revision = producer(alloc)
+  let source = text(alloc.inputs, "source")
+  if (revision /= producer(effects)
+      || revision /= producer(check)
+      || revision /= producer(slower)) then
+    invalid("mixed toolchains")
+  if (source /= text(effects.inputs, "source")
+      || source /= text(check.inputs, "source")) then
+    invalid("mixed inputs")
+  if (text(alloc.doc, "format") /= "prism-why-alloc-v1"
+      || text(effects.doc, "format") /= "prism-why-effect-v1"
+      || text(check.doc, "schema") /= "prism.why-rebuild/1"
+      || name /= text(effects.doc, "function")) then
+    invalid("unexpected query")
+  finding((alloc, effects, check, slower), profiles, name, source)
+
+fn products(alloc : Query) =
+  let JBool(true) = field(alloc.inputs, "profiled")
+  else
+    invalid("missing measurement")
+  let JArr(sites) = field(alloc.doc, "sites") else invalid("missing sites")
+  foldl(measured, 0, sites)
+
+fn finding(reports : (Query, Query, Query, Query), profiles, name, source) =
+  let (alloc, effects, check, slower) = reports
+  let (before, after) = profiles
+  let comparison = unpack(compare_runs(name, before, after))
+  let fresh = products(alloc)
+  let (old, old_total) = summary(before)
+  let (new, new_total) = summary(after)
+  if new /= fresh then
+    invalid("inconsistent site counts")
+  let subject = text(alloc.doc, "subject")
+  let baseline_hash = text(slower.inputs, "baseline_profile")
+  let current_hash = text(slower.inputs, "current_profile")
+  if (comparison_json(comparison) /= encode(slower.doc)
+      || comparison.current_subject /= subject
+      || blake3(before) /= baseline_hash
+      || blake3(after) /= current_hash) then
+    invalid("profile mismatch")
+  else
+    encode(JObj([
+        ("function", JStr(name)),
+        ("source", JStr(source)),
+        ("effect", field(effects.doc, "effect")),
+        ("row", field(effects.doc, "row")),
+        ("check", field(check.doc, "decision")),
+        ("fresh_products_before", JInt(old)),
+        ("fresh_products_after", JInt(fresh)),
+        ("whole_run_cells_before", JInt(old_total)),
+        ("whole_run_cells_after", JInt(new_total)),
+        ("timing", JStr(comparison.timing)),
+        ("first_change", field(slower.doc, "first_divergence")),
+      ]))
+
+fn main() =
+  let usage = "usage: reader ALLOC EFFECT REBUILD SLOWER BASELINE CURRENT"
+  let result =
+    handle (match args() of {
+        [] => usage,
+        [a, e, r, s, before, after] =>
+          report(map(read_file, [a, e, r, s]), (
+              read_file(before),
+              read_file(after),
+            )),
+        _ => invalid(usage)
+      }) with
+      never invalid(msg) => Err(msg)
+      return out => Ok(out)
+  match result of
+    Ok(out) => println(out)
+    Err(msg) =>
+      eprintln(msg)
+      exit(1)

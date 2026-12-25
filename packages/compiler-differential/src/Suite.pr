@@ -1,0 +1,84 @@
+import Compare (
+  Tools, Mode, CheckOnly, LLVM, Execute, Routes, GroupRef, GroupHost,
+  compare_source
+)
+import Test.Corpus (insert_case, load_cases)
+import Test.Regression (
+  Fixture, pack_case, unpack_case, regression, Fixed, Blocked
+)
+import Test.Differential (Inconclusive)
+import Path (path)
+import Filesystem (run_filesystem)
+
+-- | Invalid input or an incomplete comparison.
+pub let inconclusive_exit = 2
+
+-- | Stable names shared by stored cases and command-line selection.
+pub fn mode_of(s : String) : Option(Mode) =
+  if s == "check" then
+    Some(CheckOnly)
+  elif s == "run" then
+    Some(Execute)
+  elif s == "routes" then
+    Some(Routes)
+  elif s == "llvm" then
+    Some(LLVM)
+  elif s == "meta-ref" then
+    Some(GroupRef)
+  elif s == "meta-host" then
+    Some(GroupHost)
+  else
+    None
+
+fn relation(m) =
+  match m of
+    CheckOnly => "check"
+    Execute => "run"
+    Routes => "routes"
+    LLVM => "llvm"
+    GroupRef => "meta-ref"
+    GroupHost => "meta-host"
+
+-- | Only persist a case after a successful reproduction.
+pub fn record_failure(dir, t : Tools, reason, source) =
+  let f =
+    Fixture { relation = relation(t.mode), reason = reason, source = source }
+  match path(dir) of
+    Err(_) => Err("invalid corpus path")
+    Ok(p) => run_filesystem(\() -> insert_case(p, pack_case(f)))
+
+fn retry(t : Tools, name, src) =
+  match mode_of(name) of
+    Some(m) => compare_source({ t | mode = m }, src)
+    None => Inconclusive("unknown relation {name}")
+
+fn visit(t : Tools, cases : List((String, String)), code : Int) =
+  match cases of
+    [] => code
+    (id, text) :: rest =>
+      match unpack_case(text) of
+        Err(message) =>
+          eprintln("{id} {message}")
+          visit(t, rest, inconclusive_exit)
+        Ok(f) =>
+          let finding = regression(f, \(name, src) -> retry(t, name, src))
+          eprintln("{id} {f.relation} {show(finding)}")
+          match finding of
+            Fixed => visit(t, rest, code)
+            Blocked(_) => visit(t, rest, inconclusive_exit)
+            _ =>
+              visit(
+                  t,
+                  rest,
+                  if code == inconclusive_exit then inconclusive_exit else 1,
+                )
+
+-- | Run every stored relation. Blocked cases take precedence over failures.
+pub fn replay_suite(t : Tools, dir) =
+  match path(dir) of
+    Err(_) => Err("invalid corpus path")
+    Ok(p) =>
+      match run_filesystem(\() -> load_cases(p)) of
+        Err(s) => Err(s)
+        Ok([]) => Err("empty corpus")
+        Ok(cases) => Ok(visit(t, cases, 0))

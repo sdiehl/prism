@@ -6,10 +6,10 @@ import Wire (bytes_of_buf)
 opaque type ByteBuilder = ByteChunks(Buf)
 
 -- | Begin an empty buffer.
-pub fn byte_empty() : ByteBuilder = ByteChunks(buf_empty())
+pub fn byte_empty() : ByteBuilder @ bounded_stack = ByteChunks(buf_empty())
 
 -- | Append UTF-8 encoded text, including any embedded NULs.
-pub fn byte_text(b : ByteBuilder, text : String) : ByteBuilder =
+pub fn byte_text(b : ByteBuilder, text : String) : ByteBuilder @ bounded_stack =
   match b of
     ByteChunks(out) => ByteChunks(buf_append_str(out, text))
 
@@ -25,6 +25,6 @@ pub fn byte_append(b : ByteBuilder, src : Bytes) : ByteBuilder =
     ByteChunks(out) => ByteChunks(copy_bytes(out, src, 0, bytes_length(src)))
 
 -- | Freeze the current prefix.
-pub fn byte_finish(b : ByteBuilder) : Bytes =
+pub fn byte_finish(b : ByteBuilder) : Bytes @ bounded_stack =
   match b of
     ByteChunks(out) => bytes_of_buf(out)

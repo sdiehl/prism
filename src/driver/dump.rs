@@ -22,7 +22,7 @@ use crate::core::traverse::Visit;
 use crate::core::typed::summary::encode_summaries;
 use crate::core::typed::summary::{summarize_counted, FunctionSummary};
 use crate::core::{
-    captures, core_identity_json, core_to_json, fip_annots, hash_program, pp_core_pretty,
+    captures, core_identity_json, core_to_json, fip_keywords, hash_program, pp_core_pretty,
     scc_groups, shape_digests, Comp, Core, CoreFn, DepGraph, Digest, Hashes, Value,
     HASH_PREFIX_HEX, HASH_SCHEME,
 };
@@ -505,7 +505,7 @@ pub fn dump_on(phase: DumpPhase, src: &str, roots: &[Root], cfg: &Config) -> Res
         // so a program that reads it can recompute the same digests.
         DumpPhase::CoreIdentity => {
             let (program, checked, core) = elaborated(src, roots)?;
-            let metas = hash_meta(&checked, &borrow_sigs(&program), &fip_annots(&program));
+            let metas = hash_meta(&checked, &borrow_sigs(&program), &fip_keywords(&program));
             let hashes = hash_program(&core, &metas);
             Ok(core_identity(&core, &metas, &hashes, &prelude_fn_names()?))
         }
@@ -513,7 +513,7 @@ pub fn dump_on(phase: DumpPhase, src: &str, roots: &[Root], cfg: &Config) -> Res
             let (program, checked, core) = elaborated(src, roots)?;
             let hashes = hash_program(
                 &core,
-                &hash_meta(&checked, &borrow_sigs(&program), &fip_annots(&program)),
+                &hash_meta(&checked, &borrow_sigs(&program), &fip_keywords(&program)),
             );
             let mut names: Vec<&Sym> = hashes.keys().collect();
             names.sort_by_key(|s| s.as_str());
@@ -538,7 +538,7 @@ pub fn dump_on(phase: DumpPhase, src: &str, roots: &[Root], cfg: &Config) -> Res
                 let (program, checked, core) = elaborated(src, roots)?;
                 let hashes = hash_program(
                     &core,
-                    &hash_meta(&checked, &borrow_sigs(&program), &fip_annots(&program)),
+                    &hash_meta(&checked, &borrow_sigs(&program), &fip_keywords(&program)),
                 );
                 native_kont_table_of(&hashes, roots, cfg, NativeKontIdentityRows::Portable)
             }
@@ -555,7 +555,7 @@ pub fn dump_on(phase: DumpPhase, src: &str, roots: &[Root], cfg: &Config) -> Res
                 let (program, checked, core) = elaborated(src, roots)?;
                 let hashes = hash_program(
                     &core,
-                    &hash_meta(&checked, &borrow_sigs(&program), &fip_annots(&program)),
+                    &hash_meta(&checked, &borrow_sigs(&program), &fip_keywords(&program)),
                 );
                 let table =
                     native_kont_table_of(&hashes, roots, cfg, NativeKontIdentityRows::Portable)?;
@@ -586,7 +586,7 @@ pub fn dump_on(phase: DumpPhase, src: &str, roots: &[Root], cfg: &Config) -> Res
             let (program, checked, core) = elaborated(src, roots)?;
             let hashes = hash_program(
                 &core,
-                &hash_meta(&checked, &borrow_sigs(&program), &fip_annots(&program)),
+                &hash_meta(&checked, &borrow_sigs(&program), &fip_keywords(&program)),
             );
             let mut by_hash: BTreeMap<&str, Vec<&Sym>> = BTreeMap::new();
             for (sym, h) in &hashes {
@@ -621,7 +621,7 @@ pub fn dump_on(phase: DumpPhase, src: &str, roots: &[Root], cfg: &Config) -> Res
             let (program, checked, core) = elaborated(src, roots)?;
             let hashes = hash_program(
                 &core,
-                &hash_meta(&checked, &borrow_sigs(&program), &fip_annots(&program)),
+                &hash_meta(&checked, &borrow_sigs(&program), &fip_keywords(&program)),
             );
             let graph = DepGraph::of(&core);
             let types: BTreeMap<&str, String> = checked

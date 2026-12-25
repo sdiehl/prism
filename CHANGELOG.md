@@ -1,5 +1,22 @@
 # Changelog
 
+## 0.37.0 - Poinsettia
+
+- Prism tests its own compiler in a recursive improvement loop.
+- `compiler-differential` compares compilers and shrinks failing programs.
+- Nightly tests mutate programs and replay saved regressions.
+- The `compiler-clones` package finds repeated code across local renamings.
+- The self-hosted compiler reuses checked modules across `prism check` runs.
+- `prism why-rebuild` and `prism why-effect` explain rechecks and trace effects.
+- Frozen compiler rebuilds made 23.9% fewer reference-counting calls.
+- `prism lint` runs compiled rules on large projects and caches the executable.
+- `prism test` and `prism docs` resolve vendored dependencies offline.
+- Lineage files now use the `.prl` extension.
+- `Cli` adds nested commands, validated options, shell completion and JSON output.
+- The standard library adds SHA-256, tool discovery, snapshots, benchmarks and leak checks.
+- Binary and hexadecimal integers work in expressions and patterns.
+- `--deny-warnings` fails a compile that reports any warning.
+
 ## 0.36.0 - Gingerbread
 
 - The compiler written in Prism now builds and tests multi-module packages.

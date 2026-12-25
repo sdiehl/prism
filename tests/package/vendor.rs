@@ -158,6 +158,48 @@ fn bundle(name: &str, pins: &[(&str, &str)], module: (&str, &str)) -> Vec<u8> {
 }
 
 #[test]
+fn project_tests_resolve_vendored_packages_offline() {
+    let (tmp, app) = mixed("offline-tests");
+    assert_success(&vendor(&tmp, &app, &["geo"]));
+    strand(&tmp);
+    fs::create_dir_all(app.join("tests")).unwrap();
+    fs::write(
+        app.join("tests/area.pr"),
+        indoc! {"
+            import Geo (area)
+            import Test (expect_equal)
+
+            test fn vendored_area() = expect_equal(24, area(3, 4))
+        "},
+    )
+    .unwrap();
+    let out = prism()
+        .current_dir(&app)
+        .args(["test", "--fail-if-no-tests"])
+        .env("PRISM_STORE_PATH", tmp.join("empty-store"))
+        .output()
+        .unwrap();
+    assert_success(&out);
+    let docs = || {
+        prism()
+            .current_dir(&app)
+            .args(["docs", ".", "--test"])
+            .env("PRISM_STORE_PATH", tmp.join("empty-store"))
+            .output()
+            .unwrap()
+    };
+    assert_success(&docs());
+    fs::remove_dir_all(app.join("vendor")).unwrap();
+    let missing = docs();
+    assert!(!missing.status.success());
+    assert!(
+        stderr_of(&missing).contains("geo"),
+        "{}",
+        stderr_of(&missing)
+    );
+}
+
+#[test]
 fn a_vendored_package_builds_with_no_sibling_and_an_empty_store() {
     let (tmp, app) = mixed("offline");
     let out = vendor(&tmp, &app, &["geo"]);

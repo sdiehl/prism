@@ -52,15 +52,16 @@ opaque type IntMap(v)
 
 -- The order-preserving branch word of a key: the two's-complement bits with the
 -- sign bit flipped, so `x < y` on `I64` iff `im_word(x) < im_word(y)` on `U64`.
-fn im_word(k : I64) : U64 = u64_xor(to_u64(int_of_i64(k)), int_sign)
+fn im_word(k : I64) : U64 @ bounded_stack =
+  u64_xor(to_u64(int_of_i64(k)), int_sign)
 
 -- The bitwise complement, spelled as an exclusive or against the all-ones word.
-fn im_not(x : U64) : U64 = u64_xor(x, int_ones)
+fn im_not(x : U64) : U64 @ bounded_stack = u64_xor(x, int_ones)
 
 -- The bits of `w` strictly above the branch bit `m`. At `m = 2^63` the shift
 -- wraps to zero, the complement is zero, and the prefix is empty, which is right
 -- because no bit sits above the sign bit.
-fn im_prefix(w : U64, m : U64) : U64 =
+fn im_prefix(w : U64, m : U64) : U64 @ bounded_stack =
   u64_and(w, im_not(u64_shl(m, 1u64) - 1u64))
 
 -- True when `w` takes the zero side of the branch bit `m`.
@@ -76,7 +77,7 @@ fn im_nomatch(w : U64, p : U64, m : U64) : Bool = not(im_prefix(w, m) == p)
 -- ladder `1, 2, 4, ... 32`, which is the algorithm rather than a tunable, so each
 -- one is written in place.
 -- lint: allow(L0108)
-fn im_high_bit(x : U64) : U64 =
+fn im_high_bit(x : U64) : U64 @ bounded_stack =
   let a = u64_or(x, u64_shr(x, 1u64))
   let b = u64_or(a, u64_shr(a, 2u64))
   let c = u64_or(b, u64_shr(b, 4u64))
@@ -98,7 +99,12 @@ fn im_link(w1 : U64, t1 : IntMap(v), w2 : U64, t2 : IntMap(v)) : IntMap(v) =
 -- Rebuild a branch, collapsing it when a side went empty. Every constructor of a
 -- branch outside `im_link` goes through here, which is what keeps the invariant
 -- that both children are non-empty, and with it the canonical shape.
-fn im_bin(p : U64, m : U64, l : IntMap(v), r : IntMap(v)) : IntMap(v) =
+fn im_bin(
+  p : U64,
+  m : U64,
+  l : IntMap(v),
+  r : IntMap(v)
+) : IntMap(v) @ bounded_stack =
   match l of
     IMEmpty => r
     _ =>
@@ -143,7 +149,8 @@ pub let intmap_empty : IntMap(v) = IMEmpty
 -- ```output
 -- [(7, a)]
 -- ```
-pub fn intmap_singleton(key : I64, value : v) : IntMap(v) = IMLeaf(key, value)
+pub fn intmap_singleton(key : I64, value : v) : IntMap(v) @ bounded_stack =
+  IMLeaf(key, value)
 
 -- | Insert `key` with `value`, overwriting any existing binding.
 -- Time complexity: O(W), with `W <= 64`.

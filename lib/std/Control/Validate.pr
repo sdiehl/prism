@@ -54,7 +54,7 @@ pub fn exec_validate(action : () -> a ! {Validate(e) | r}) : List(e) =
     Invalid(errs) => errs
 
 -- | Raise each error as a non-fatal dispute, in list order.
-pub fn disputes(errs : List(e)) : Unit ! {Validate(e)} =
+pub fn disputes(errs : List(e)) : Unit @ bounded_stack ! {Validate(e)} =
   match errs of
     [] => ()
     err :: rest =>

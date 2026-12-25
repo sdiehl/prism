@@ -8,13 +8,15 @@ A parser is a pure value describing what a command accepts: typed options (long/
 
 One description, three artifacts: the same `Command` value drives all three. It is the parser (`run_argv`), turning argv into the result type or an error. It is the help text (`help_text`), rendered from the option and argument specs the parser carries, so `--help` can never drift from what parses. And it is the errors (inside `run_argv`), which name the offending token, state the form expected, and print the usage line derived from those same specs.
 
+Commands nest. A `Tree` body holds whole commands, each of which may be a tree itself, so `tool store gc` is a leaf two levels down and every level answers `--help`. `parse_argv` is the structured entry: it returns the value or a `Stop` carrying the error, its stable `error_code`, near-miss suggestions and the usage line, and `run_argv` is its rendering. `complete` reads the same description to offer the next word to a shell, and `run_main` ties parsing, completion and the exit status together for a program's `main`.
+
 Everything here is pure: a `Parser` reads a `Tokens` structure, and `Tokens` comes from lexing a `List(String)`. The tie to the real command line is `run_args`, which feeds `args()` (the `Env` capability) to `run_argv`. Because argv arrives through that capability, a recorded run replays its arguments from the `.replay` trace like any other observation: CLI parsing is inside the determinism contract, argv and all.
 
 ## Types
 
 ### `CliError`
 
-```prism,def,h-89d590c7e644f924a2b0f42d2dd6b6b8fd4790d046e28cad40526ba9cda2292b
+```prism,def,h-097f8a7fc9ebf66922fc7ba440a8e71d1b7a3a02c45a0e7892b62abfd8cc6257
 type CliError
   = MissingFlag(String)
   | MissingArg(String)
@@ -23,6 +25,7 @@ type CliError
   | BadValue(String, String)
   | UnknownFlag(String)
   | UnknownCommand(String)
+  | Invalid(String)
   deriving (Eq, Show)
 ```
 
@@ -30,17 +33,18 @@ A parse failure, carrying enough to name the offending token and the form expect
 
 ### `OptSpec`
 
-```prism,def,h-d62414d19a75c1d7d37a53b74faa4dce51de3a51173b26fd0f9f02012848cf3a
+```prism,def,h-c727e6478aef5b26936b397df1018316929603ad6cee37e5b746cf0e842ff685
 type OptSpec = OptSpec {
   long: String,
   short: String,
   meta: String,
   help: String,
-  takes_value: Bool
+  takes_value: Bool,
+  choices: List(String)
 } deriving (Eq, Show)
 ```
 
-The static description of one option, carried by the parser for help and to tell the lexer whether the flag consumes a following value.
+The static description of one option, carried by the parser for help and to tell the lexer whether the flag consumes a following value. `choices` lists the values a restricted flag accepts and is empty for a free one.
 
 ### `ArgSpec`
 
@@ -87,11 +91,14 @@ One named subcommand: its key on the command line, a one-line description, and t
 
 ### `Body`
 
-```prism,def,h-f8104f2931e6c009b4de4189c4191dd024bff6537f6cf4f446d86ab1e177c0af
-type Body(a) = Plain(Parser(a)) | Group(List(SubCmd(a)))
+```prism,def,h-5d6c1ad08a0a449f8133ad9c7baa3b54c4773495b0ce9012c0dcbc1914edcf41
+type Body(a)
+  = Plain(Parser(a))
+  | Group(List(SubCmd(a)))
+  | Tree(List(Command(a)))
 ```
 
-A top-level command is either a single parser or a group of subcommands, all producing the same result type (so distinct subcommands map to distinct constructors of the user's ADT). Both alternatives bottom out in parser functions, so the body is not comparable or printable.
+A command is a single parser, a flat group of subcommands, or a tree of whole commands that may nest to any depth. Every leaf produces the same result type (so distinct subcommands map to distinct constructors of the user's ADT). Every alternative bottoms out in parser functions, so the body is not comparable or printable.
 
 ### `Command`
 
@@ -113,6 +120,17 @@ type Outcome(a)
 
 The outcome of parsing argv: a value, a help request (carrying the rendered text), or a usage error (carrying the rendered message).
 
+### `Stop`
+
+```prism,def,h-e086ee4a2223bb9658855b558712c58e53d05824cc42082c8aab6d65d1b4661d
+type Stop
+  = Help(String)
+  | Usage(CliError, List(String), String)
+  deriving (Eq, Show)
+```
+
+Why parsing stopped short of a value: a help request carrying the rendered text, or a usage error carrying the error, the known names nearest the offending token, and the usage line of the command that rejected it.
+
 ## Functions and Values
 
 ### `dash`
@@ -130,6 +148,30 @@ help_col : Int
 ```
 
 Column the help text aligns descriptions to.
+
+### `exit_ok`
+
+```prism,sig,h-aa8c1e94cb6af66a9948be0d0c22df3618af7865a09454b430d9ddb258c3d5e8
+exit_ok : Int
+```
+
+Exit status of a run that parsed, or that was asked for help.
+
+### `exit_usage`
+
+```prism,sig,h-90aa6d93dc21f7e5b51c8d260ed408069562c9744ce829d0b27e9ef063b5542d
+exit_usage : Int
+```
+
+Exit status of a usage error, the conventional status for a command line the program could not read.
+
+### `complete_command`
+
+```prism,sig,h-8e43da5ee64cadef7be5cbce5bd363cc9afcec2b8589656c099d080207043364
+complete_command : String
+```
+
+The hidden first word a completion script passes: what follows it is the command line typed so far, and `run_main` answers with candidates.
 
 ### `pure_p`
 
@@ -154,6 +196,34 @@ ap_p : forall a b. (Cli.Parser((a) -> b), Cli.Parser(a)) -> Cli.Parser(b)
 ```
 
 Applicative application: run `pf` then `px`, threading the positional cursor left to right, and apply the function to the argument. This is what lets a curried constructor be filled field by field.
+
+### `check_p`
+
+```prism,sig,h-bdcb9c6668735f4b039fa75afc394cdc0b5f996e46cf837a7b2385fe69ff1733
+check_p : forall a b. ((b) -> Result(a, String), Cli.Parser(b)) -> Cli.Parser(a)
+```
+
+Refine a parser's result with a check that either accepts it, possibly converting it, or rejects it with a reason. The reason becomes an `Invalid` usage error, so a value that lexes but makes no sense is refused in the same voice as a malformed one.
+
+```prism,mod=Cli
+# let jobs = check_p(in_range("jobs", 1, 64), opt_int("jobs", "j", "N", "parallel jobs", 4))
+# let cmd = Command { name = "build", about = "build the project", body = Plain(jobs) }
+run_argv(cmd, ["--jobs", "0"])
+```
+
+```output
+Cli.BadUsage(error: jobs must be between 1 and 64, got 0
+
+Usage: build [--jobs N] [--help])
+```
+
+### `in_range`
+
+```prism,sig,h-9172191a7ec8ffc9ac25a68e5282c4582f32f2c9dab2366cd73e5d569c0e1be1
+in_range : (String, Int, Int) -> (Int) -> Result(Int, String)
+```
+
+A check for `check_p`: an integer named `what` between `lo` and `hi` inclusive.
 
 ### `build2`
 
@@ -181,7 +251,7 @@ Apply a four-argument curried constructor to four parsers.
 
 ### `opt_str`
 
-```prism,sig,h-b92f8552f23efbbff562af3f9484ad119eebe06650d5fd1e68943900a96f4166
+```prism,sig,h-b6c6fdee75021e18a22cf8725e97539b27e532c7e4fd7ca1a1f0c7574ad1c816
 opt_str : (String, String, String, String, String) -> Cli.Parser(String)
 ```
 
@@ -189,15 +259,35 @@ An optional string flag with a default when absent.
 
 ### `req_str`
 
-```prism,sig,h-d9252e61a779459bda12446ef773f8f8981cd0d2c04cbdf42dead1a2a00e3171
+```prism,sig,h-7d38ceda3b66327eeed3618300efa3e3df1846aada5f214e3a76679d58df1131
 req_str : (String, String, String, String) -> Cli.Parser(String)
 ```
 
 A required string flag: an error when absent.
 
+### `opt_choice`
+
+```prism,sig,h-a5ae36a5659113e06e875d2949ac590d8cbeeff7898c2299df39c808c5336fe1
+opt_choice : (String, String, String, String, List(String)) -> Cli.Parser(String)
+```
+
+An optional string flag restricted to `choices`, the first of which is the default. Help lists the accepted values, completion offers them, and any other value is an error naming the flag.
+
+```prism,mod=Cli
+# let p = opt_choice("color", "", "WHEN", "colour the output", ["auto", "always", "never"])
+# let cmd = Command { name = "show", about = "print a report", body = Plain(p) }
+run_argv(cmd, ["--color", "sometimes"])
+```
+
+```output
+Cli.BadUsage(error: invalid value 'sometimes' for '--color' (expected auto, always or never)
+
+Usage: show [--color WHEN] [--help])
+```
+
 ### `opt_int`
 
-```prism,sig,h-a2b2c1b4f714a138d7528d10299758b75760b3152af1df301be44fd5ffc22ab5
+```prism,sig,h-e3a94f6c5d10509274a3a5df9066ce0b9ff32385a8149437864aca7796f4054d
 opt_int : (String, String, String, String, Int) -> Cli.Parser(Int)
 ```
 
@@ -205,7 +295,7 @@ An optional integer flag with a default; a non-integer value is an error.
 
 ### `switch`
 
-```prism,sig,h-96915b25a7a97b9a9c1c252a321f8f6be51b13f900f0d736e244082e39431260
+```prism,sig,h-1dca3865718c42a68326323f9310c35ed27dd80cd37524edb723d929b8c11a5e
 switch : (String, String, String) -> Cli.Parser(Bool)
 ```
 
@@ -237,15 +327,58 @@ A required integer positional; a non-integer token is an error.
 
 ### `lex`
 
-```prism,sig,h-d05f72d30b4faa4e840bcc51b12a68495c8923b2b631bd96da322cbfdbb32450
+```prism,sig,h-5eb8dc44ee46d8813e987eaaf22b4844baa09a0152494f35e5be588c81ad08bc
 lex : (List(Cli.OptSpec), List(String)) -> Result(Cli.Tokens, Cli.CliError)
 ```
 
 Lex argv against the option specs (which say whether each flag takes a value). Options are canonicalized to their long name; anything not a flag is a positional. `--help`/`-h` are skipped here (detected earlier by `has_help`).
 
+### `subcommands`
+
+```prism,sig,h-0695b802fe93d0900403c938148f641a33a7a8a1daca8e1c119220b53f95d76e
+subcommands : forall a. (Cli.Command(a)) -> List(Cli.Command(a))
+```
+
+The commands directly under `cmd`: its subcommands for a group or a tree, none for a leaf.
+
+### `option_specs`
+
+```prism,sig,h-f569a5359c4333e96c0608feacb34cecfbc15cd62d32a81448af858ebf0c24e2
+option_specs : forall a. (Cli.Parser(a)) -> List(Cli.OptSpec)
+```
+
+The options a parser declares, in declaration order.
+
+### `argument_specs`
+
+```prism,sig,h-d3fbe7302b1bc03df0ca194607b374482be81e46929528752a9bfb5418fee2ca
+argument_specs : forall a. (Cli.Parser(a)) -> List(Cli.ArgSpec)
+```
+
+The positional arguments a parser declares, in order.
+
+### `parse_argv`
+
+```prism,sig,h-65913fbb1e43dff92cbdedf577c7a46e2357654f865482aadb8a1eee7129e745
+parse_argv : forall a. (Cli.Command(a), List(String)) -> Result(a, Cli.Stop)
+```
+
+Parse argv against a command, yielding the value or the reason parsing stopped. This is the structured form of `run_argv`: a tool that reports in its own format reads the error and its suggestions from the `Stop` instead of a rendered message.
+
+```prism,mod=Cli
+# let gc = Command { name = "gc", about = "drop unreachable objects", body = Plain(switch("dry-run", "n", "report only")) }
+# let store = Command { name = "store", about = "inspect the store", body = Tree([gc]) }
+# let cmd = Command { name = "tool", about = "a toolchain", body = Tree([store]) }
+parse_argv(cmd, ["store", "gx"])
+```
+
+```output
+Err(Cli.Usage(Cli.UnknownCommand(gx), [gc], Usage: tool store <command> [args]))
+```
+
 ### `run_argv`
 
-```prism,sig,h-946937e6cf708141cd2f838261715880c821de8db165a6708bc2a161519007d3
+```prism,sig,h-0880a263bf7409a092f18a0ef5e78f805001fb49ae81ad9f552ce9e6dbe011b7
 run_argv : forall a. (Cli.Command(a), List(String)) -> Cli.Outcome(a)
 ```
 
@@ -261,9 +394,17 @@ run_argv(cmd, ["--host", "example.com"])
 Cli.Parsed((example.com, 8080))
 ```
 
+### `exit_status`
+
+```prism,sig,h-0f280c92618e8a2d28e342df9b10332b441f4dc21bde417611c2b14a196b3823
+exit_status : forall a. (Cli.Outcome(a)) -> Int
+```
+
+The exit status an outcome calls for: `exit_usage` for a usage error, `exit_ok` for a value or a help request.
+
 ### `help_text`
 
-```prism,sig,h-93aae4ea3783fd7aead285d391c98f5727d1ab09160f713a3ad11ba6ea8d926f
+```prism,sig,h-1e9bc976eff6c229d27c0e4b6825a300be75e3985100afbe30bc4e7c5cd10feb
 help_text : forall a. (Cli.Command(a)) -> String
 ```
 
@@ -288,7 +429,7 @@ Options:
 
 ### `describe`
 
-```prism,sig,h-ebc9a7833de22e12a15489f092feb85fe3f6119f0eb1ba7a6c05dec779f4c949
+```prism,sig,h-1cd1e7e684d50970e32d4311b824a77f086dd804f92afe5728264243e6a9fb76
 describe : (Cli.CliError) -> String
 ```
 
@@ -302,10 +443,70 @@ describe(MissingFlag("host"))
 error: required flag '--host' was not provided
 ```
 
+### `reason`
+
+```prism,sig,h-cce9ea9c76f916ee13a50831fc4a969efe0a92e9a4d754dd4783567ae19a3608
+reason : (Cli.CliError) -> String
+```
+
+What went wrong, without the `error:` label, for a caller that frames the message itself.
+
+### `error_code`
+
+```prism,sig,h-7df532888dee7b6bf889bca163895a5ee21e102a647994852d17d6b12d3d9671
+error_code : (Cli.CliError) -> String
+```
+
+A stable machine-readable name for a parse error, independent of the wording `describe` chooses.
+
+### `complete`
+
+```prism,sig,h-871af0cfa7f05eca869375033c5d8ecbc6e927bf406c028ce01d9a8c291088bf
+complete : forall a. (Cli.Command(a), List(String)) -> List(String)
+```
+
+The candidates for the word being typed. `words` is the command line so far without the program name, its last element the partial word (empty when the cursor follows a space). A tree offers its subcommands, a leaf offers its long flags once the word starts with `-`, and a restricted flag offers its values. An empty answer leaves the shell to its default, completing file names.
+
+```prism,mod=Cli
+# let gc = Command { name = "gc", about = "drop unreachable objects", body = Plain(switch("dry-run", "n", "report only")) }
+# let get = Command { name = "get", about = "print an object", body = Plain(switch("raw", "r", "skip decoding")) }
+# let store = Command { name = "store", about = "inspect the store", body = Tree([gc, get]) }
+# let cmd = Command { name = "tool", about = "a toolchain", body = Tree([store]) }
+(complete(cmd, ["store", "g"]), complete(cmd, ["store", "gc", "--d"]))
+```
+
+```output
+([gc, get], [--dry-run])
+```
+
+### `bash_completion`
+
+```prism,sig,h-2dfbed5c60c7f78cdd0b95f836b5d5a0928778d41e42ceef6e504f1b8bb704fa
+bash_completion : (String) -> String
+```
+
+A bash script that completes `prog` by asking it: source the output once and the shell calls `prog __complete WORDS...` on each tab, which `run_main` answers from the command description.
+
+### `zsh_completion`
+
+```prism,sig,h-beb612e46adc5dc41c7fe1f0f2e932317b6a4ef5a4c0570a3db98f2b83646500
+zsh_completion : (String) -> String
+```
+
+The zsh counterpart of `bash_completion`.
+
 ### `run_args`
 
-```prism,sig,h-4f398c6f31bef533b4bd6d93f5845b41436cedcc3ca11a2771d7cb98a9ac4cd5
+```prism,sig,h-f4bee289800daf70b4551940e1e600ab4d6e1ec26f42734797f132b575dd642e
 run_args : forall a. (Cli.Command(a)) -> Cli.Outcome(a) ! {Env}
 ```
 
 Parse the process arguments against `cmd`. argv arrives through the `Env` capability (`args`), so a recorded run replays its arguments from the trace: CLI parsing is inside the determinism contract.
+
+### `run_main`
+
+```prism,sig,h-158dfce69c1f48a86d349fe384aa0e8999f39cf1f0fd5233d998f248b412a4fb
+run_main : forall e0 a. (Cli.Command(a), (a) -> Unit ! {Env, IO, Output, e0}) -> Unit ! {Env, IO, Output, e0}
+```
+
+A program's whole command line in one call: parse the process arguments and hand the value to `k`. Help goes to standard output and exits `exit_ok`; a usage error goes to standard error and exits `exit_usage`; a completion request (`complete_command` first) prints one candidate per line.

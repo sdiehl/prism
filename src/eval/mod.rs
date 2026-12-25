@@ -11,7 +11,7 @@ use crate::core::builtins::Builtin;
 use crate::core::{Comp, Core, CoreFn, CorePat};
 use crate::lineage::provenance::{
     CapEvent, CapOp, EventValue, Observation, OP_CONSOLE_EPRINT, OP_CONSOLE_NEWLINE,
-    OP_CONSOLE_PRINT, OP_CONSOLE_READ_INT, OP_CONSOLE_READ_LINE, OP_FS_APPEND_FILE,
+    OP_CONSOLE_PRINT, OP_CONSOLE_READ_INT, OP_CONSOLE_READ_LINE, OP_FS_APPEND_FILE, OP_FS_CALL,
     OP_FS_REMOVE_FILE, OP_FS_WRITE_BYTES, OP_FS_WRITE_FILE, OP_PROC_COLLECT,
     OP_PROC_COLLECT_PIPELINE, OP_RANDOM_RAND,
 };
@@ -29,6 +29,7 @@ pub mod kont;
 mod runtime_oracle;
 
 mod builtin;
+mod fs;
 mod mobility;
 mod net;
 mod node;
@@ -55,6 +56,20 @@ const FUNCTION_REPR: &str = "<function>";
 const CONTINUATION_REPR: &str = "<continuation>";
 const LOCAL_REF_REPR: &str = "<local-ref>";
 const NO_MAIN_FUNCTION: &str = "no main function";
+
+// Why a durable run refuses each kind of whole-exchange host call.
+const DURABLE_NO_CHILD: &str = "a durable run cannot spawn a child process";
+const DURABLE_NO_FILESYSTEM: &str = "a durable run cannot reach the host filesystem";
+
+// One encoded request the host answers in a single step: the operation it is
+// recorded as, what it acts on (for the provenance event), why a durable run
+// refuses it, and the host half that answers it.
+struct HostExchange {
+    op: CapOp,
+    subject: String,
+    durable: &'static str,
+    run: fn(&[u8]) -> Vec<u8>,
+}
 
 #[derive(Clone, Debug)]
 pub enum Rv {
@@ -1142,37 +1157,60 @@ impl<'a> Machine<'a> {
         Ok(v)
     }
 
-    // Run one child process through the tape. The frame is the request's digest
-    // followed by the response, so a replay serves a recorded outcome only to the
-    // command that produced it and fails loudly on any other. A durable run
-    // refuses: resuming one would re-serve an outcome without re-running a child
-    // whose effects on the world were never part of the trace.
-    // A pipeline is the same exchange with every stage in one frame.
+    // Run one child process through the tape. A pipeline is the same exchange
+    // with every stage in one frame.
     fn observe_proc(&mut self, req: &[u8], pipeline: bool) -> Result<Rv, String> {
-        let op = if pipeline {
-            OP_PROC_COLLECT_PIPELINE
+        let exchange = if pipeline {
+            HostExchange {
+                op: OP_PROC_COLLECT_PIPELINE,
+                subject: proc::program_of(req, true),
+                durable: DURABLE_NO_CHILD,
+                run: proc::collect_pipeline,
+            }
         } else {
-            OP_PROC_COLLECT
+            HostExchange {
+                op: OP_PROC_COLLECT,
+                subject: proc::program_of(req, false),
+                durable: DURABLE_NO_CHILD,
+                run: proc::collect,
+            }
         };
+        self.observe_exchange(req, exchange)
+    }
+
+    // Perform one filesystem operation through the tape, on the same terms as a
+    // child process.
+    fn observe_fs(&mut self, req: &[u8]) -> Result<Rv, String> {
+        let exchange = HostExchange {
+            op: OP_FS_CALL,
+            subject: fs::subject_of(req),
+            durable: DURABLE_NO_FILESYSTEM,
+            run: fs::call,
+        };
+        self.observe_exchange(req, exchange)
+    }
+
+    // One encoded request answered by the host in one step. The frame is the
+    // request's digest followed by the response, so a replay serves a recorded
+    // outcome only to the request that produced it and fails loudly on any
+    // other. A durable run refuses: resuming one would re-serve an outcome
+    // without redoing an effect on the world that was never part of the trace.
+    fn observe_exchange(&mut self, req: &[u8], exchange: HostExchange) -> Result<Rv, String> {
+        let HostExchange {
+            op,
+            subject,
+            durable,
+            run,
+        } = exchange;
         if matches!(self.tape, Tape::Durable { .. }) {
-            return Err(format!(
-                "{}: a durable run cannot spawn a child process",
-                op.label()
-            ));
+            return Err(format!("{}: {durable}", op.label()));
         }
         let digest = *blake3::hash(req).as_bytes();
-        let args = vec![
-            EventValue::Str(proc::program_of(req, pipeline)),
-            EventValue::Bytes(digest.to_vec()),
-        ];
+        let args = vec![EventValue::Str(subject), EventValue::Bytes(digest.to_vec())];
         let request = req.to_vec();
         let framed = self.observe(op, args, ObsKind::Bytes, move |_| {
             let mut frame = digest.to_vec();
-            frame.extend(if pipeline {
-                proc::collect_pipeline(&request)
-            } else {
-                proc::collect(&request)
-            });
+            frame.extend(run(&request));
             Ok(Rv::Buf(Rc::new(frame)))
         })?;
         match framed {
@@ -1514,6 +1552,8 @@ impl<'a> Machine<'a> {
                     State::Ret(self.observe_proc(req, false)?)
                 } else if let (Builtin::ProcPipeline, [Rv::Buf(req)]) = (*name, vals.as_slice()) {
                     State::Ret(self.observe_proc(req, true)?)
+                } else if let (Builtin::FsCall, [Rv::Buf(req)]) = (*name, vals.as_slice()) {
+                    State::Ret(self.observe_fs(req)?)
                 } else if let (Builtin::KontEncode, [work]) = (*name, vals.as_slice()) {
                     // The mobility envelope. Both halves need the machine
                     // itself (one to stamp the run's identity onto the bytes,

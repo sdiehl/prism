@@ -9,9 +9,9 @@ opaque type PriorityQueue(k, v)
   | Heap(Int, k, v, PriorityQueue(k, v), PriorityQueue(k, v))
 
 -- | An empty queue.
-pub fn pq_empty() : PriorityQueue(k, v) = Vacant
+pub fn pq_empty() : PriorityQueue(k, v) @ bounded_stack = Vacant
 
-fn rank(borrow q : PriorityQueue(k, v)) : Int =
+fn rank(borrow q : PriorityQueue(k, v)) : Int @ {bounded_stack, noalloc} =
   match q of
     Vacant => 0
     Heap(r, _, _, _, _) => r
@@ -52,7 +52,7 @@ pub fn pq_push(
 -- ```output
 -- Some((1, a))
 -- ```
-pub fn pq_peek(borrow q : PriorityQueue(k, v)) : Option((k, v)) =
+pub fn pq_peek(borrow q : PriorityQueue(k, v)) : Option((k, v)) @ bounded_stack =
   match q of
     Vacant => None
     Heap(_, key, value, _, _) => Some((key, value))

@@ -1,0 +1,43 @@
+-- Matrix multiplication checked by axis name. `Data.StaticTensor` keeps a
+-- tensor's shape in its type as a row of named dimensions. `left` builds an
+-- operand with axes `i` and `k`, `right` one with axes `k` and `j`, and `matmul`
+-- contracts the shared axis `k`. The extents come from the vector literals, so
+-- a product whose inner extents disagree, or whose operands are swapped, is a
+-- type error and no shape is compared at run time. A shape is a row: the order
+-- its axes are written in does not matter. `dynamic` forgets the static axes
+-- and shares storage with an ordinary `Data.Tensor`.
+--
+-- Prints:
+--   58
+--   64
+--   139
+--   154
+--   415
+
+import Data.StaticTensor (Tensor, left, right, matmul, dynamic)
+import Data.Tensor (at_tensor, sum_all)
+
+-- The dimensions stay polymorphic: any `m` by `n` times `n` by `p`.
+fn contract(
+  a : Tensor(Float, {i: m, k: n}),
+  b : Tensor(Float, {k: n, j: p})
+) : Tensor(Float, {i: m, j: p}) ! {Fail} =
+  matmul(a, b)
+
+-- The same shape with its axes written in the other order.
+fn cell(
+  t : Tensor(Float, {j: 2, i: 2}),
+  row : Int,
+  col : Int
+) : Float ! {Fail} =
+  at_tensor(dynamic(t), [row, col])
+
+fn main() : Unit ! {IO, Fail} =
+  let a = left([[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]])
+  let b = right([[7.0, 8.0], [9.0, 10.0], [11.0, 12.0]])
+  let c = contract(a, b)
+  println(cell(c, 0, 0))
+  println(cell(c, 0, 1))
+  println(cell(c, 1, 0))
+  println(cell(c, 1, 1))
+  println(sum_all(dynamic(c)))

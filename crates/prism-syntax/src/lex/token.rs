@@ -304,19 +304,19 @@ fn cook(inner: &str) -> Result<String, LexFail> {
 }
 use marginalia::{BuiltinKind, Classify, TriviaPiece};
 
-use crate::ast::{IntLit, Suffix};
+use crate::ast::{BigInt, IntLit, Suffix};
 use crate::kw;
 
-// A digit separator `_` is admissible only flanked by two ASCII digits. Returns
+// A separator must sit between two digits of the same radix. Returns
 // the byte offset (within `s`) of the first misplaced separator, catching the
 // leading, trailing, doubled, and adjacent-to-`.`/`e`/sign cases in one rule.
-fn bad_separator(s: &str) -> Option<usize> {
+fn bad_separator(s: &str, radix: u32) -> Option<usize> {
     let b = s.as_bytes();
     b.iter().enumerate().find_map(|(i, &c)| {
         let flanked = c == b'_'
             && i > 0
-            && b[i - 1].is_ascii_digit()
-            && b.get(i + 1).is_some_and(u8::is_ascii_digit);
+            && char::from(b[i - 1]).is_digit(radix)
+            && b.get(i + 1).is_some_and(|&d| char::from(d).is_digit(radix));
         (c == b'_' && !flanked).then_some(i)
     })
 }
@@ -334,7 +334,7 @@ fn strip_separators(s: &str) -> String {
 )]
 fn parse_float(lex: &mut Lexer<'_, Token>) -> Result<f64, LexFail> {
     let s = lex.slice();
-    if let Some(off) = bad_separator(s) {
+    if let Some(off) = bad_separator(s, DECIMAL) {
         return Err(LexFail::NumberSep {
             offset: lex.span().start + off,
         });
@@ -351,21 +351,34 @@ fn parse_int(lex: &mut Lexer<'_, Token>) -> Result<IntLit, LexFail> {
     integer_payload(lex.slice(), lex.span().start)
 }
 
+const DECIMAL: u32 = 10;
+const BINARY: u32 = 2;
+const HEX: u32 = 16;
+
+pub(crate) fn integer_base(s: &str) -> Option<(u32, &str)> {
+    s.strip_prefix("0x")
+        .map(|d| (HEX, d))
+        .or_else(|| s.strip_prefix("0b").map(|d| (BINARY, d)))
+}
+
 fn integer_payload(s: &str, start: usize) -> Result<IntLit, LexFail> {
     let (digits, suffix) = match (s.strip_suffix("i64"), s.strip_suffix("u64")) {
         (Some(d), _) => (d, Suffix::I64),
         (None, Some(d)) => (d, Suffix::U64),
         (None, None) => (s, Suffix::None),
     };
-    if let Some(off) = bad_separator(digits) {
+    let (base, body) = integer_base(digits).unwrap_or((DECIMAL, digits));
+    if let Some(off) = bad_separator(body, base) {
+        // The Prism scanner stops at an invalid digit before a later separator.
+        if body[..off].chars().any(|c| c != '_' && !c.is_digit(base)) {
+            return Err(LexFail::Invalid);
+        }
         return Err(LexFail::NumberSep {
-            offset: start + off,
+            offset: start + digits.len() - body.len() + off,
         });
     }
-    // The regex guarantees `digits` is a non-empty run of digits and separators.
-    let value = strip_separators(digits)
-        .parse()
-        .map_err(|_| LexFail::Invalid)?;
+    let value =
+        BigInt::parse_bytes(strip_separators(body).as_bytes(), base).ok_or(LexFail::Invalid)?;
     Ok(IntLit { value, suffix })
 }
 
@@ -654,7 +667,7 @@ pub enum Token {
     #[regex(r"'(\\.|[^'\\\n])'", parse_char, priority = 4)]
     CharLit(char),
 
-    #[regex(r"[0-9][0-9_]*(i64|u64)?", parse_int, priority = 3)]
+    #[regex(r"0[bx][A-Za-z0-9_]*|[0-9][0-9_]*(i64|u64)?", parse_int, priority = 3)]
     Int(IntLit),
 
     #[regex(r"[a-z_][A-Za-z0-9_]*", |l| l.slice().to_owned(), priority = 2)]
@@ -1073,6 +1086,15 @@ mod tests {
                 other => panic!("`{s}` did not lex to a single Float: {other:?}"),
             }
         };
+        assert_eq!(int("0b1010_0110"), int("166"));
+        assert_eq!(int("0xDeAd_BEEFu64"), int("3735928559u64"));
+        assert_eq!(
+            int("0xffff_ffff_ffff_ffff_ffff"),
+            int("1208925819614629174706175")
+        );
+        for bad in ["0x", "0b", "0xg", "0b102", "0xu64", "0x1i64x"] {
+            assert!(crate::lex::lex_raw(bad).is_err(), "{bad}");
+        }
         assert_eq!(int("1_000_000").value, BigInt::from(1_000_000));
         assert_eq!(int("1_000_000").suffix, Suffix::None);
         assert_eq!(int("10_00i64").suffix, Suffix::I64);
@@ -1090,7 +1112,9 @@ mod tests {
     // lexer error, not a silent split into an identifier.
     #[test]
     fn bad_separators_rejected() {
-        for s in ["1__0", "1000_", "1_.5", "1e_5", "1.5_"] {
+        for s in [
+            "0x_f", "0b1_", "0xF__F", "1__0", "1000_", "1_.5", "1e_5", "1.5_",
+        ] {
             assert!(
                 matches!(
                     crate::lex::lex_raw(s),

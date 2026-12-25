@@ -1,0 +1,160 @@
+import Suite (inconclusive_exit, mode_of, replay_suite, record_failure)
+import Test.Mutation (mutate)
+import Variants (mutate_literal)
+import Filesystem (run_filesystem, read_text, explain)
+import Path (path)
+import Compare (Tools, CheckOnly, Execute, compare_source)
+import Generate (programs)
+import Shrink (shrink_source)
+import Test.Differential (Agree, Different, Inconclusive)
+import Test.Reduce (Strategy, reduce_case_by)
+import Test.Replay (Receipt, replay_reduction)
+import Test.Generator (campaign, Complete, Stopped)
+import Data.String (starts_with)
+import Data.Bytes (string_to_bytes, bytes_length)
+import Quickcheck (shrink_path)
+
+let generation_size = 5
+
+let default_budget = 12
+
+fn stop(code, message) =
+  eprintln(message)
+  exit(code)
+
+fn usage() =
+  stop(
+      inconclusive_exit,
+      "usage: compare MODE LEFT RIGHT INPUT [budget-or-seed] (check, llvm, run, routes, generate, mutate, meta-ref, meta-host, replay)",
+    )
+
+fn byte_count(s) = bytes_length(string_to_bytes(s))
+
+fn key(s) = blake3(s)
+
+fn reduce_failure(t, input, reason, budget) =
+  let trial = \(s) -> compare_source(t, s)
+  let result = reduce_case_by(
+      input,
+      reason,
+      budget,
+      Strategy { key = key, size = byte_count, child = shrink_source },
+      trial,
+    )
+  let receipt = Receipt {
+    original = key(input),
+    reduced = key(result.value),
+    reason = reason,
+    path = result.path
+  }
+  match replay_reduction(receipt, input, key, shrink_source, trial) of
+    Err(s) => stop(inconclusive_exit, s)
+    Ok(reduced) =>
+      eprintln("different {reason}")
+      eprintln(
+          "input {receipt.original} reduced {receipt.reduced} path {shrink_path(receipt.path)}",
+        )
+      eprintln(
+          "bytes {byte_count(input)} -> {byte_count(reduced)}, attempts {result.attempts}, probes {result.probes}, inconclusive {result.unknown}, exhausted {result.exhausted}",
+        )
+      let dir = t.corpus
+      if dir == "" then
+        ()
+      else
+        match record_failure(dir, t, reason, reduced) of
+          Err(e) => stop(inconclusive_exit, e)
+          Ok((id, fresh)) => eprintln("case {id} new={fresh}")
+      print(reduced)
+      exit(1)
+
+fn compare_file(t, file, budget, mutations) =
+  match path(file) of
+    Err(_) => stop(inconclusive_exit, "invalid input path")
+    Ok(p) =>
+      match run_filesystem(\() -> read_text(p)) of
+        Err(e) => stop(inconclusive_exit, explain(e))
+        Ok(input) =>
+          if mutations then
+            mutate_file(t, input, budget)
+          else
+            compare_input(t, input, budget)
+
+fn mutate_file(t, input, budget) =
+  let result =
+    mutate(input, budget, key, mutate_literal, \(s) -> compare_source(t, s))
+  eprintln(
+      "tested {result.tested} skipped {result.skipped} blocked {result.blocked}",
+    )
+  match result.witness of
+    Some((i, source, reason)) =>
+      eprintln("mutation {i}")
+      reduce_failure(t, source, reason, budget)
+    None =>
+      if result.tested == 0 || result.blocked > 0 then
+        stop(inconclusive_exit, "incomplete mutation run")
+      else
+        eprintln("agree")
+
+fn compare_input(t, input, budget) =
+  match compare_source(t, input) of
+    Agree => eprintln("agree")
+    Inconclusive(s) => stop(inconclusive_exit, "inconclusive {s}")
+    Different(reason) => reduce_failure(t, input, reason, budget)
+
+fn generate_cases(t, count, start) =
+  match (campaign(
+        programs(),
+        to_u64(start),
+        generation_size,
+        count,
+        \(s) -> compare_source(t, s),
+      )) of
+    Complete(n) => eprintln("agree {n} cases")
+    Stopped(seed, _, input, outcome) =>
+      eprintln("seed {show(seed)}")
+      match outcome of
+        Different(reason) => reduce_failure(t, input, reason, default_budget)
+        _ => stop(inconclusive_exit, show(outcome))
+
+fn dispatch(mode, left, right, file, budget) =
+  if (not(starts_with("/", left) && starts_with("/", right)) || budget < 0) then
+    usage()
+  else
+    let t =
+      Tools {
+        left = left,
+        right = right,
+        mode = CheckOnly,
+        search = getenv("PATH"),
+        corpus = getenv("DIFF_CORPUS")
+      }
+    if mode == "generate" then
+      match parse_int(file) of
+        Some(n) if n > 0 => generate_cases({ t | mode = Execute }, n, budget)
+        _ => usage()
+    elif mode == "replay" then
+      match replay_suite(t, file) of
+        Err(e) => stop(inconclusive_exit, e)
+        Ok(code) => exit(code)
+    elif mode == "mutate" then
+      compare_file({ t | mode = Execute }, file, budget, true)
+    else
+      match mode_of(mode) of
+        None => usage()
+        Some(m) => compare_file({ t | mode = m }, file, budget, false)
+
+fn main() =
+  match args() of
+    [mode, left, right, file] =>
+      dispatch(
+          mode,
+          left,
+          right,
+          file,
+          if mode == "mutate" then default_budget elif mode == "generate" then 1 else 0,
+        )
+    [mode, left, right, file, n] =>
+      match parse_int(n) of
+        Some(budget) => dispatch(mode, left, right, file, budget)
+        None => usage()
+    _ => usage()

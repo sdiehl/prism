@@ -407,12 +407,10 @@ check(
 );
 
 section("an effect relates to what interprets it");
-// In the standard library only `Test`'s failure reports perform `Output`, so
-// before `handles` this card related to almost nothing in either direction.
 check(
-  "only the test failure reports perform it",
+  "CLI output and test failure reports perform it",
   rel.get("performs", "in", "Output").join() ===
-    "Test.expect,Test.expect_equal,Test.expect_text,Test.fail_with,Test.property,Test.property_with,Test@differ,Test@raise_context,Test@raise_failure",
+    "Cli.run_main,Cli@print_lines,Test.expect,Test.expect_equal,Test.expect_text,Test.fail_with,Test.property,Test.property_with,Test@differ,Test@raise_context,Test@raise_failure",
   rel.get("performs", "in", "Output").join(),
 );
 check(

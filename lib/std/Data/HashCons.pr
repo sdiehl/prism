@@ -9,7 +9,7 @@ import Data.PagedArray (
 opaque type Arena(k) = Arena(Map(k, Int), PagedArray(k))
 
 -- | An empty canonical node table.
-pub fn arena_empty() : Arena(k) = Arena(map_empty, paged_empty())
+pub fn arena_empty() : Arena(k) @ bounded_stack = Arena(map_empty, paged_empty())
 
 -- | Reuse an existing ID or allocate a new one in first-seen order.
 pub fn hash_cons(arena : Arena(k), key : k) : (Arena(k), Int) given Ord(k) =

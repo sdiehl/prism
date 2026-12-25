@@ -26,7 +26,7 @@ import Data.List (append, concat_map, flatten, map)
 import Data.String (starts_with, trim)
 import Json (FromJson, ToJson)
 import Json as J
-import Wire (Serialize, Stable)
+import Wire (Serialize, Stable, wire_scheme_tag)
 
 -- | Where a dependency's code comes from. A local path is relative to the
 -- depending package. A Git release is named by an opaque tag with no ordering.
@@ -96,12 +96,12 @@ pub type Project = Project {
 } deriving (Eq, Show, Serialize, Stable, ToJson, FromJson)
 
 -- | The layout version `project` writes and this module validates.
-pub fn project_schema() : Int = 1
+pub fn project_schema() : Int @ {bounded_stack, noalloc} = 1
 
 -- | A project with the conventional layout: modules under `src` and the entry
 -- point at `src/main.pr`. Set the remaining fields with a record update.
 -- `authors`, `maintainers` and `license` are required and start empty.
-pub fn project(name : String, version : String) : Project =
+pub fn project(name : String, version : String) : Project @ bounded_stack =
   Project {
     schema = project_schema(),
     name = name,
@@ -126,50 +126,57 @@ pub fn project(name : String, version : String) : Project =
   }
 
 -- | A dependency on another package at a path relative to this one.
-pub fn path_dependency(name : String, path : String) : Dependency =
+pub fn path_dependency(name : String, path : String) : Dependency @ bounded_stack =
   Dependency {
     name = name,
     source = Local { path = path }
   }
 
 -- | A dependency on a Git release, named by its URL and an opaque tag.
-pub fn git_dependency(name : String, url : String, tag : String) : Dependency =
+pub fn git_dependency(
+  name : String,
+  url : String,
+  tag : String
+) : Dependency @ bounded_stack =
   Dependency {
     name = name,
     source = Git { url = url, tag = tag }
   }
 
 -- | A dependency fixed to a content hash written `prism-core-hash-v2:<hex>`.
-pub fn pinned_dependency(name : String, pin : String) : Dependency =
+pub fn pinned_dependency(name : String, pin : String) : Dependency @ bounded_stack =
   Dependency {
     name = name,
     source = Pinned { pin = pin }
   }
 
 -- | Silence a lint rule in this package.
-pub fn lint_allow(rule : String) : Lint = Lint { rule = rule, level = Allow }
+pub fn lint_allow(rule : String) : Lint @ bounded_stack =
+  Lint { rule = rule, level = Allow }
 
 -- | Report a lint rule without failing.
-pub fn lint_warn(rule : String) : Lint = Lint { rule = rule, level = Warn }
+pub fn lint_warn(rule : String) : Lint @ bounded_stack =
+  Lint { rule = rule, level = Warn }
 
 -- | Fail on a lint rule.
-pub fn lint_deny(rule : String) : Lint = Lint { rule = rule, level = Deny }
+pub fn lint_deny(rule : String) : Lint @ bounded_stack =
+  Lint { rule = rule, level = Deny }
 
 -- | Turn a boolean compiler flag on or off.
-pub fn flag_switch(name : String, on : Bool) : Flag =
+pub fn flag_switch(name : String, on : Bool) : Flag @ bounded_stack =
   Flag { flag = name, setting = Switch(on) }
 
 -- | Set a numeric compiler flag.
-pub fn flag_count(name : String, n : Int) : Flag =
+pub fn flag_count(name : String, n : Int) : Flag @ bounded_stack =
   Flag { flag = name, setting = Count(n) }
 
 -- | Set a compiler flag that takes one of several named values.
-pub fn flag_choice(name : String, choice : String) : Flag =
+pub fn flag_choice(name : String, choice : String) : Flag @ bounded_stack =
   Flag { flag = name, setting = Choice(choice) }
 
 -- | The SPDX license identifiers a manifest may name. One identifier, never an
 -- expression, so a license audit stays finite.
-pub fn project_licenses() : List(String) =
+pub fn project_licenses() : List(String) @ bounded_stack =
   [
       "MIT",
       "MIT-0",
@@ -198,11 +205,11 @@ pub fn project_licenses() : List(String) =
     ]
 
 -- | The scheme a content pin is written under.
-pub fn pin_scheme() : String = "prism-core-hash-v2"
+pub fn pin_scheme() : String @ bounded_stack = wire_scheme_tag
 
 -- The ASCII ranges `0-9`, `a-f` and `A-F`.
 -- lint: allow(L0108)
-fn is_hex_digit(c : Int) : Bool =
+fn is_hex_digit(c : Int) : Bool @ {bounded_stack, noalloc} =
   c >= 48 && c <= 57 || c >= 97 && c <= 102 || c >= 65 && c <= 70
 
 fn all_hex(s : String, i : Int, n : Int) : Bool =
@@ -230,7 +237,7 @@ pub fn pin_digest(pin : String) : Option(String) =
 
 fn blank(s : String) : Bool = trim(s) == ""
 
-fn when(broken : Bool, problem : String) : List(String) =
+fn when(broken : Bool, problem : String) : List(String) @ bounded_stack =
   if broken then
     [problem]
   else
@@ -299,15 +306,15 @@ fn dependency_problems(dep : Dependency) : List(String) =
           source_problems(name, source),
         )
 
-fn dependency_name(dep : Dependency) : String =
+fn dependency_name(dep : Dependency) : String @ {bounded_stack, noalloc} =
   match dep of
     Dependency { name = name, source = source } => name
 
-fn lint_rule(lint : Lint) : String =
+fn lint_rule(lint : Lint) : String @ {bounded_stack, noalloc} =
   match lint of
     Lint { rule = rule, level = level } => rule
 
-fn flag_name(entry : Flag) : String =
+fn flag_name(entry : Flag) : String @ {bounded_stack, noalloc} =
   match entry of
     Flag { flag = flag, setting = setting } => flag
 

@@ -1,0 +1,139 @@
+-- | Golden files.
+--
+-- A snapshot is the text a program produced the last time someone read it and
+-- agreed. `check_snapshot` compares fresh output with the file and answers with
+-- what it found. `accept_snapshot` puts the fresh output in the file's place,
+-- through a staged rename, so an interrupted run leaves the old text whole.
+-- `snapshot` picks between the two by `Mode`, which lets one test body serve
+-- both the gate and the reseat.
+--
+-- Nothing here reads the environment or prints. The caller chooses the mode and
+-- reports the verdict, so the same code runs over a real tree and over
+-- `with_fake_fs`.
+import Filesystem (Fs, read_text, exists_at, make_dir, explain)
+import Path (Path, path_str, parent)
+import Temp (write_text_atomic)
+import Data.String (split, str_join)
+import Data.Diff (
+  Divergence, DiffAt, DiffLeftEnd, DiffRightEnd, first_diff, diff_index
+)
+
+-- | Whether a differing snapshot is a failure or the new truth.
+pub type Mode = Verify | Accept deriving (Eq, Show)
+
+-- | What comparing or accepting found. `Missing` and `Changed` are failures
+-- under `Verify`; `Written` is what `Accept` answers when it had to write;
+-- `Refused` carries the filesystem's reason.
+pub type Verdict
+  = Unchanged
+  | Missing
+  | Changed(Divergence(String))
+  | Written
+  | Refused(String)
+  deriving (Eq, Show)
+
+-- The line feed code point, the separator a comparison splits on.
+let newline : Int = 10
+
+-- | Where the lines of `got` first depart from the lines of `want`, or `None`
+-- when they are the same text. The left side of the divergence is the
+-- snapshot, the right side the fresh output, and its index counts the lines
+-- that agreed.
+--
+-- ```prism
+-- first_change("usage\n  build\n  test", "usage\n  build\n  check\n  test")
+-- ```
+-- ```output
+-- Some(Data.Diff.DiffAt(2,   test,   check))
+-- ```
+pub fn first_change(want : String, got : String) : Option(Divergence(String)) =
+  if want == got then
+    None
+  else
+    first_diff(split(newline, want), split(newline, got))
+
+-- | Compare `actual` with the snapshot at `file`, changing nothing.
+pub fn check_snapshot(file : Path, actual : String) : Verdict ! {Fs} =
+  if not(exists_at(file)) then
+    Missing
+  else
+    match read_text(file) of
+      Err(e) => Refused(explain(e))
+      Ok(want) =>
+        match first_change(want, actual) of
+          None => Unchanged
+          Some(change) => Changed(change)
+
+fn ensure_parent(file : Path) =
+  match parent(file) of
+    None => Ok(())
+    Some(dir) => make_dir(dir)
+
+fn write_snapshot(file : Path, actual : String) =
+  match ensure_parent(file) of
+    Err(e) => Refused(explain(e))
+    Ok(_) =>
+      match write_text_atomic(file, actual) of
+        Err(e) => Refused(explain(e))
+        Ok(_) => Written
+
+-- | Make `actual` the snapshot at `file`. A file that already holds it is left
+-- untouched and answers `Unchanged`, so a reseat rewrites only what moved.
+pub fn accept_snapshot(file : Path, actual : String) : Verdict ! {Fs} =
+  match check_snapshot(file, actual) of
+    Unchanged => Unchanged
+    Refused(why) => Refused(why)
+    _ => write_snapshot(file, actual)
+
+-- | `check_snapshot` under `Verify`, `accept_snapshot` under `Accept`. A gate
+-- that fails, the reseat, and the gate again:
+--
+-- ```prism
+-- import Path (relative)
+-- import Filesystem (with_fake_fs)
+--
+-- fn main() : Unit ! {IO} =
+--   let file = relative(["snapshots", "help.txt"])
+--   let pass = \(mode) -> holds(snapshot(mode, file, "new"))
+--   match with_fake_fs([(file, "old")], \() -> map(pass, [Verify, Accept, Verify])) of
+--     (passed, _) => println(show(passed))
+-- ```
+-- ```output
+-- [false, true, true]
+-- ```
+pub fn snapshot(mode : Mode, file : Path, actual : String) : Verdict ! {Fs} =
+  match mode of
+    Verify => check_snapshot(file, actual)
+    Accept => accept_snapshot(file, actual)
+
+-- | Whether a verdict lets the test pass: the snapshot held, or it was accepted.
+pub fn holds(v : Verdict) : Bool =
+  match v of
+    Unchanged => true
+    Written => true
+    _ => false
+
+fn sides(d : Divergence(String)) : List(String) =
+  match d of
+    DiffAt(_, want, got) => [concat("- ", want), concat("+ ", got)]
+    DiffLeftEnd(_, got) => [concat("+ ", got)]
+    DiffRightEnd(_, want) => [concat("- ", want)]
+
+-- | A verdict as the lines a test runner prints: the file, what happened to it,
+-- and for a change the line it starts at with `-` the snapshot and `+` the fresh
+-- output.
+pub fn report(file : Path, v : Verdict) : String =
+  let name = path_str(file)
+  match v of
+    Unchanged => concat_all(["snapshot ", name, " unchanged"])
+    Written => concat_all(["snapshot ", name, " written"])
+    Missing => concat_all(["snapshot ", name, " is missing"])
+    Refused(why) => concat_all(["snapshot ", name, ": ", why])
+    Changed(d) =>
+      let head = concat_all([
+          "snapshot ",
+          name,
+          " changed at line ",
+          show_int(diff_index(d) + 1),
+        ])
+      str_join("\n", Cons(head, sides(d)))

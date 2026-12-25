@@ -2,7 +2,7 @@
 //!
 //! `prism docs` records what it documented into a [`DocsLineage`], then
 //! [`DocsLineage::to_graph`] lifts it into the shared [`LineageGraph`] as the
-//! [`Variant::Docs`] manifest written beside the pages (`<outdir>/docs.plineage`).
+//! [`Variant::Docs`] manifest written beside the pages (`<outdir>/docs.prl`).
 //! A manifest names the same roots and compiler identity a build carries, plus the
 //! generator that rendered the pages, one page node per emitted page (an
 //! `artifact` stamped `docs-page`, so it rehashes through the shared verifier), and
@@ -203,13 +203,13 @@ fn assemble_docs(docs: &DocsLineage) -> LineageGraph {
     graph::finalize(Variant::Docs, nodes, edges)
 }
 
-/// The manifest path for a docs output directory (`<outdir>/docs.plineage`).
+/// The manifest path for a docs output directory (`<outdir>/docs.prl`).
 #[must_use]
 pub fn docs_manifest_path(outdir: &Path) -> PathBuf {
     outdir.join(DOCS_MANIFEST_FILE)
 }
 
-/// Write a docs manifest into `outdir` as `docs.plineage`.
+/// Write a docs manifest into `outdir` as `docs.prl`.
 ///
 /// The file is newline-terminated: the manifest is a committed artifact, and a
 /// text file ending without a newline fights every tool that normalizes one on.

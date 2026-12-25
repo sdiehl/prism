@@ -1,0 +1,42 @@
+-- | Reconstruct a reduced example and recheck the original failure class.
+import Test.Differential (Verdict, preserves)
+
+-- | Content keys, expected failure class and child indices for replay.
+pub type Receipt = Receipt {
+  original: String,
+  reduced: String,
+  reason: String,
+  path: List(Int)
+} deriving (Eq, Show)
+
+fn follow(value, path, child) =
+  match path of
+    [] => Some(value)
+    i :: rest =>
+      if i < 0 then
+        None
+      else
+        match child(value, i) of
+          None => None
+          Some(x) => follow(x, rest, child)
+
+-- | Check both content keys before executing the final trial.
+pub fn replay_reduction(
+  record : Receipt,
+  start : a,
+  key : (a) -> String,
+  child : (a, Int) -> Option(a),
+  trial : (a) -> Verdict ! {| e}
+) : Result(a, String) ! { | e} =
+  if key(start) /= record.original then
+    Err("source changed")
+  else
+    match follow(start, record.path, child) of
+      None => Err("invalid reduction path")
+      Some(x) =>
+        if key(x) /= record.reduced then
+          Err("reduction changed")
+        elif preserves(record.reason, trial(x)) then
+          Ok(x)
+        else
+          Err("failure did not reproduce")

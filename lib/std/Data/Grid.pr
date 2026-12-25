@@ -12,13 +12,17 @@ opaque newtype Tensor(a, s : Shape) = Grid(FloatBuf)
 -- `{y: 2, x: 3}`. The dimensions need no runtime storage after allocation.
 -- Use `t[i, j]` on concrete shapes. A bad read raises Fail. A bad write
 -- leaves the grid unchanged. Each coordinate is checked independently.
-pub fn grid(h : Dim(n), w : Dim(m), fill : Float) : Tensor(Float, {y: n, x: m}) =
+pub fn grid(
+  h : Dim(n),
+  w : Dim(m),
+  fill : Float
+) : Tensor(Float, {y: n, x: m}) @ bounded_stack =
   let Extent(rows) = h
   let Extent(cols) = w
   Grid(tbuf_new(rows * cols, fill))
 
 -- | Share the flat buffer in row-major order.
-pub fn cells(t : Tensor(Float, s)) : FloatBuf =
+pub fn cells(t : Tensor(Float, s)) : FloatBuf @ {bounded_stack, noalloc} =
   match t of
     Grid(b) => b
 

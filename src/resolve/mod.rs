@@ -36,6 +36,7 @@ mod lints;
 mod load;
 use identity::{CanonicalName, ModuleName};
 
+pub(crate) use lints::lint_bindings_with_shadowing;
 pub use lints::{lint_bindings, lint_prelude_captures, prelude_capture};
 pub use load::{
     load, module_source, serving_root, with_origin_source, Module, Root, SourceBundleArtifactKind,
@@ -163,6 +164,15 @@ type Exports = BTreeMap<String, CanonicalName>;
 pub(crate) fn runtime_names(prog: &Program) -> Result<BTreeSet<String>, TypeError> {
     let mut seen = BTreeSet::new();
     for d in &prog.fns {
+        let name = names::bare_name(&d.name);
+        if d.params.iter().any(|p| p.name == name) {
+            return Err(ErrKind::DuplicateDecl {
+                kind: "function and parameter".into(),
+                name: name.into(),
+            }
+            .at(d.span)
+            .with_help("rename the parameter to keep the recursive function in scope"));
+        }
         if !seen.insert(d.name.clone()) {
             return Err(ErrKind::DuplicateDecl {
                 kind: "function".into(),
@@ -1648,7 +1658,17 @@ impl<'a> Rw<'a> {
         let id = at.map(|start| {
             let span = Span::new(start, start + name.len());
             let id = BindingId(self.bindings.len());
+            let shadowed_global = if self.module.is_empty()
+                && !self.in_prelude
+                && self.local(name).is_none()
+                && !name.starts_with('_')
+            {
+                self.lookup(name, None)
+            } else {
+                None
+            };
             self.bindings.push(Binding {
+                shadowed_global,
                 name: name.into(),
                 span,
                 uses: Vec::new(),
@@ -1761,11 +1781,13 @@ impl<'a> Rw<'a> {
     /// that would have to choose between them is an error. The first candidate
     /// is returned anyway so one reference yields one diagnostic rather than a
     /// cascade from downstream phases.
-    fn pick(&mut self, scope: &Scope, name: &str, span: Span) -> Option<String> {
+    fn pick(&mut self, scope: &Scope, name: &str, span: Option<Span>) -> Option<String> {
         match scope.opened.get(name)?.as_slice() {
             [] => None,
             [only] => Some(only.as_str().to_string()),
             many => {
+                // A shadowing binder is not a use of an ambiguous import.
+                let span = span?;
                 let owners: Vec<&str> = many.iter().map(|c| names::module_of(c.as_str())).collect();
                 let first = many[0].as_str().to_string();
                 self.record(
@@ -1784,7 +1806,7 @@ impl<'a> Rw<'a> {
     /// rewritten: the region's own definitions, then the prelude's, then the
     /// region's imports, then the prelude's. The first tier that binds the name
     /// wins outright; a lower tier never contributes a candidate to it.
-    fn lookup(&mut self, name: &str, span: Span) -> Option<String> {
+    fn lookup(&mut self, name: &str, span: Option<Span>) -> Option<String> {
         if !self.in_prelude {
             if let Some(c) = self.s.own.get(name) {
                 return Some(c.as_str().to_string());
@@ -1795,8 +1817,8 @@ impl<'a> Rw<'a> {
         }
         for scope in self.scopes() {
             let Some(scope) = scope else { continue };
-            if let Some(hit) = self.pick(scope, name, span) {
-                return Some(hit);
+            if scope.opened.contains_key(name) {
+                return self.pick(scope, name, span);
             }
         }
         // Last: a prelude name the user displaced. A library module reaches its
@@ -1900,7 +1922,7 @@ impl<'a> Rw<'a> {
         if self.local(name).is_some() {
             return name.to_string();
         }
-        if let Some(canon) = self.lookup(name, span) {
+        if let Some(canon) = self.lookup(name, Some(span)) {
             return canon;
         }
         self.imported_operation(name, span)
@@ -1980,7 +2002,8 @@ impl<'a> Rw<'a> {
         if let Some((q, n)) = name.rsplit_once('.') {
             return self.qualified(q, n, name, span);
         }
-        self.lookup(name, span).unwrap_or_else(|| name.to_string())
+        self.lookup(name, Some(span))
+            .unwrap_or_else(|| name.to_string())
     }
 
     // Record a resolved reference.

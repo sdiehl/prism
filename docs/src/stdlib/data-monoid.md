@@ -156,7 +156,7 @@ instance monoidProduct : Monoid(Product(a))
 
 ### `semigroupAll`
 
-```prism,def,h-5877388a5c27f668cf701cf5f144a9b83bfdaeee1f8fcbaf121a99cbe6bdaecd
+```prism,def,h-55a854d0cda21ab23b9ef919d2f5d5ca87f3e3df614ea4004254b1346d99a512
 instance semigroupAll : Semigroup(All)
 ```
 
@@ -168,7 +168,7 @@ instance monoidAll : Monoid(All)
 
 ### `semigroupAny`
 
-```prism,def,h-250ad4e22e0910837d82cb3cfce85f5cd687357482145c6b27d4dbcca9244e38
+```prism,def,h-a1ace9f9eccf88dc34c937cff683e7a8eaec5188cee401ae24e33786ff2a3f30
 instance semigroupAny : Semigroup(Any)
 ```
 
@@ -194,7 +194,7 @@ instance semigroupMax : Semigroup(Max(a))
 
 ### `mk_sum`
 
-```prism,sig,h-3e41fcd94fe60fa0c4141ca617b95d932991bcf908d772f4c957154a535a319e
+```prism,sig,h-23c59679b621dc0a1261ebda971061aa2c4e62a4be46f0822c281da007ef079d
 mk_sum : forall a. (a) -> Data.Monoid.Sum(a)
 ```
 
@@ -202,7 +202,7 @@ Wrap for a `Sum` fold.
 
 ### `get_sum`
 
-```prism,sig,h-a07742925d92a8e0c47866728460870dab1ea4a4aa514f38a5d47e4ff870db38
+```prism,sig,h-37f47f3a31b93ae818b29ed893e1c39ae7eab84606a90077e4f7cdc5c7ea4376
 get_sum : forall a. (Data.Monoid.Sum(a)) -> a
 ```
 
@@ -210,7 +210,7 @@ The payload of a `Sum`.
 
 ### `mk_product`
 
-```prism,sig,h-58024e7a10f7ccb16052448a4deec3cb83a738980137f614dc95383e85de6731
+```prism,sig,h-99edbb19fc999119598a797b9428547a82407ff1147fd2af2b0537b33227d149
 mk_product : forall a. (a) -> Data.Monoid.Product(a)
 ```
 
@@ -218,7 +218,7 @@ Wrap for a `Product` fold.
 
 ### `get_product`
 
-```prism,sig,h-b626497a0523c2a54428a5dda8021bb87e96dadb6bc16f02afdce2372a3a38fd
+```prism,sig,h-6d2640203db3eb569d7f8cc9481cd373410ebaa5969862f95da2e0c08b4a1d1f
 get_product : forall a. (Data.Monoid.Product(a)) -> a
 ```
 
@@ -226,7 +226,7 @@ The payload of a `Product`.
 
 ### `mk_all`
 
-```prism,sig,h-ba9f159b52e7ca45ff5d60e12c55b5b643edcfcd8b15b7e20876bad424e0c831
+```prism,sig,h-2529b979cb8271ceac5a8d5a8b0007d3debe2876f06dc39842d6be07ef64a0e4
 mk_all : (Bool) -> Data.Monoid.All
 ```
 
@@ -234,7 +234,7 @@ Wrap for an `All` fold.
 
 ### `get_all`
 
-```prism,sig,h-5f6698b49d44a401d95367340e2d693cf7a0c42951bb34da5f1f4ef2f437551e
+```prism,sig,h-30204aeca369a1e285fc17bf1336e5eeb4ee376fd1ac22dd3c3a672adefa143d
 get_all : (Data.Monoid.All) -> Bool
 ```
 
@@ -242,7 +242,7 @@ The payload of an `All`.
 
 ### `mk_any`
 
-```prism,sig,h-56b61003b87d0f9f6b20824a8bd78495c7dac25c8e6e1d829e5414680da29918
+```prism,sig,h-04ee97c3edea436d207c63dbb5fb7021a0773511ceb95de7c8652eb8d2f0d655
 mk_any : (Bool) -> Data.Monoid.Any
 ```
 
@@ -250,7 +250,7 @@ Wrap for an `Any` fold.
 
 ### `get_any`
 
-```prism,sig,h-67a9da0e95dbf30a6b3a91b172cfbbba4185d1ec01525466091f237293f39243
+```prism,sig,h-c922f7d24638b0f0458382cc350a97dcc0de3d307208c025244ba21f7bac602a
 get_any : (Data.Monoid.Any) -> Bool
 ```
 
@@ -258,7 +258,7 @@ The payload of an `Any`.
 
 ### `mk_min`
 
-```prism,sig,h-caedcb3a2b1f875eb4063b2369b0003eeef1834d27575a37e69ecab174dc336f
+```prism,sig,h-90d0ea0f341bec42d23463adadc605a2d9d2fc4ae483225dbf9e82cf00dad8e2
 mk_min : forall a. (a) -> Data.Monoid.Min(a)
 ```
 
@@ -266,7 +266,7 @@ Wrap for a `Min` fold.
 
 ### `get_min`
 
-```prism,sig,h-7aa43ac747c8445edff629c13148d4e0c373cb7e33c81d91760eeda58d251325
+```prism,sig,h-6506878425c0d2ec01354eea49f637790df0f54e82b2c97054d82b83efa66a03
 get_min : forall a. (Data.Monoid.Min(a)) -> a
 ```
 
@@ -274,7 +274,7 @@ The payload of a `Min`.
 
 ### `mk_max`
 
-```prism,sig,h-a82ba4ba6c813e3d862f8f870ba4bfb8c62cd46a7679c2b0f5b9d9b54201c45d
+```prism,sig,h-19ecdb72d5c565a632234ebf5420116e4ce6ac1b04c383e4d63ea9b40cdad095
 mk_max : forall a. (a) -> Data.Monoid.Max(a)
 ```
 
@@ -282,7 +282,7 @@ Wrap for a `Max` fold.
 
 ### `get_max`
 
-```prism,sig,h-ef81653c5717c716e128b7bda889ee99798ce41b6cf1ed5cabc878c8c2cc5ff0
+```prism,sig,h-3aa3f7361fc761e28a311d4d95d6a27151cf882f4c1cca8605f826b1297827a1
 get_max : forall a. (Data.Monoid.Max(a)) -> a
 ```
 

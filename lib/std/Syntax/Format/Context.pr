@@ -15,7 +15,7 @@ pub type Cx = Cx { src: String, trivia: Array(Trivia), count: Int }
 pub type Mode = Layout | Flat deriving (Eq, Show)
 
 -- | Whether `m` is the block layout.
-pub fn is_layout(m : Mode) : Bool =
+pub fn is_layout(m : Mode) : Bool @ {bounded_stack, noalloc} =
   match m of
     Layout => true
     Flat => false

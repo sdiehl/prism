@@ -437,6 +437,11 @@ title = "Named and default arguments"
 category = "Functions"
 
 [[example]]
+path = "named_axes.pr"
+title = "Named-axis matrix multiplication"
+category = "Numerics"
+
+[[example]]
 path = "named_handlers.pr"
 title = "Named handlers"
 category = "Effects"
@@ -642,7 +647,7 @@ category = "Types"
 
 [[example]]
 path = "systemf.pr"
-title = "System F type inference"
+title = "Bidirectional System F with a solver effect"
 category = "Showcases"
 role = "showcase"
 
@@ -676,6 +681,11 @@ category = "Effects"
 path = "transact.pr"
 title = "Transactional failure"
 category = "Control"
+
+[[example]]
+path = "traverse_ast.pr"
+title = "Derived traversal over an AST"
+category = "Languages"
 
 [[example]]
 path = "tree.pr"

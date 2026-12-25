@@ -25,7 +25,7 @@ import Syntax.Token (..)
 import Syntax.Lex (..)
 
 -- The line-feed byte, the only terminator the offside pass counts lines by.
-fn ly_lf() : Int = 10
+fn ly_lf() : Int @ {bounded_stack, noalloc} = 10
 
 -- The offside driver's state: the indent stack (top = head), whether the last
 -- opener is still pending a block, whether an opener is being carried across a
@@ -96,19 +96,19 @@ fn ly_scan_gap(
 
 -- The line `prev_off` sits on: zero before any entry has been seen, which is
 -- the line byte zero sits on.
-fn ly_prev_line(st : LState) : Int =
+fn ly_prev_line(st : LState) : Int @ {bounded_stack, noalloc} =
   match st.prev_line of
     Some(l) => l
     None => 0
 
 -- The head of an indent stack, or None when empty.
-fn ly_top(xs : List(Int)) : Option(Int) =
+fn ly_top(xs : List(Int)) : Option(Int) @ bounded_stack =
   match xs of
     [] => None
     h :: _ => Some(h)
 
 -- The tail of an indent stack.
-fn ly_pop(xs : List(Int)) : List(Int) =
+fn ly_pop(xs : List(Int)) : List(Int) @ bounded_stack =
   match xs of
     [] => Nil
     _ :: t => t
@@ -116,24 +116,24 @@ fn ly_pop(xs : List(Int)) : List(Int) =
 -- Whether an indent stack holds more than `floor` frames. Answered by walking
 -- `floor` frames rather than the whole stack, since the floor is a small
 -- constant and the stack is as deep as the source nests.
-fn ly_deeper_than(xs : List(Int), floor : Int) : Bool =
+fn ly_deeper_than(xs : List(Int), floor : Int) : Bool @ bounded_stack =
   match xs of
     [] => false
     _ :: t => floor <= 0 || ly_deeper_than(t, floor - 1)
 
 -- A zero-width virtual token of the given kind at `off`.
-fn ly_virt(k : TokenKind, off : Int) : Token =
+fn ly_virt(k : TokenKind, off : Int) : Token @ bounded_stack =
   Token {
     kind = k,
     span = Span { lo = off, hi = off },
     value = None
   }
 
-fn ly_vopen(off : Int) : Token = ly_virt(TVOpen, off)
+fn ly_vopen(off : Int) : Token @ bounded_stack = ly_virt(TVOpen, off)
 
-fn ly_vclose(off : Int) : Token = ly_virt(TVClose, off)
+fn ly_vclose(off : Int) : Token @ bounded_stack = ly_virt(TVClose, off)
 
-fn ly_vsep(off : Int) : Token = ly_virt(TVSemi, off)
+fn ly_vsep(off : Int) : Token @ bounded_stack = ly_virt(TVSemi, off)
 
 -- The fixed tokens that open a layout block: their following indented line is
 -- the block. Matches the compiler's `opens_block` set (the synthetic head opener
@@ -184,13 +184,13 @@ fn ly_opens_decl(k : TokenKind) : Bool =
     _ => false
 
 -- The start offset of an entry.
-fn ly_e_lo(e : LEntry) : Int =
+fn ly_e_lo(e : LEntry) : Int @ {bounded_stack, noalloc} =
   match e of
     LTok(t) => t.span.lo
     LHead(o) => o
 
 -- The end offset of an entry.
-fn ly_e_hi(e : LEntry) : Int =
+fn ly_e_hi(e : LEntry) : Int @ {bounded_stack, noalloc} =
   match e of
     LTok(t) => t.span.hi
     LHead(o) => o
@@ -217,7 +217,7 @@ fn ly_e_carry(e : LEntry) : Bool =
     LHead(_) => false
 
 -- Whether text[lo, hi) contains a newline.
-fn ly_has_nl(text : String, lo : Int, hi : Int) : Bool =
+fn ly_has_nl(text : String, lo : Int, hi : Int) : Bool @ bounded_stack =
   if lo >= hi then
     false
   elif byte_at(text, lo) == ly_lf() then
@@ -226,7 +226,11 @@ fn ly_has_nl(text : String, lo : Int, hi : Int) : Bool =
     ly_has_nl(text, lo + 1, hi)
 
 -- Whether two adjacent tokens stay on one line.
-fn ly_same_line(text : String, prev_hi : Int, next_lo : Int) : Bool =
+fn ly_same_line(
+  text : String,
+  prev_hi : Int,
+  next_lo : Int
+) : Bool @ bounded_stack =
   if ly_has_nl(text, prev_hi, next_lo) then
     false
   else
@@ -261,13 +265,16 @@ fn ly_close_loop(
     CNone => CloseR { stack = stack, out = out }
 
 -- Whether this token begins a fresh line relative to the previous token.
-fn ly_is_newline(prev : Option(Int), cur : Int) : Bool =
+fn ly_is_newline(
+  prev : Option(Int),
+  cur : Int
+) : Bool @ {bounded_stack, noalloc} =
   match prev of
     None => true
     Some(pl) => cur > pl
 
 -- Whether no token has been seen yet (the Eager top-level block is still unopen).
-fn ly_first(prev : Option(Int)) : Bool =
+fn ly_first(prev : Option(Int)) : Bool @ {bounded_stack, noalloc} =
   match prev of
     None => true
     Some(_) => false
@@ -317,7 +324,7 @@ fn ly_phase1(
       Ph1R { stack = st.stack, out = out, po = po1, carry = carry1 }
 
 -- Boolean negation, spelled locally to keep call sites terse.
-fn ly_not(b : Bool) : Bool =
+fn ly_not(b : Bool) : Bool @ {bounded_stack, noalloc} =
   if b then
     false
   else

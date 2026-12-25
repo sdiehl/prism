@@ -13,7 +13,7 @@ use prism_common::format::FormatTag;
 use serde::{Deserialize, Serialize};
 
 use crate::core::builtins::Builtin;
-use crate::core::fbip::{borrow_sigs, fip_annots, Fips};
+use crate::core::fbip::{borrow_sigs, fip_annots, fip_keywords, Fips};
 use crate::core::traverse::Visit;
 use crate::core::{
     hash_program, reachable_fns, Comp, Core, DepGraph, Hashes, OptLevel, HASH_SCHEME,
@@ -960,7 +960,7 @@ fn semantic_state(
     let (program, checked, core) = result.map_err(|error| compiler_refusal("elaborate", &error))?;
     let sigs = borrow_sigs(&program);
     let fips = fip_annots(&program);
-    let metas = hash_meta(&checked, &sigs, &fips);
+    let metas = hash_meta(&checked, &sigs, &fip_keywords(&program));
     let hashes = hash_program(&core, &metas);
     let graph = DepGraph::of(&core);
     let namespace = PatchTarget::new(

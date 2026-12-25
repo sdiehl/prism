@@ -20,7 +20,7 @@ The one-element list `Cons(x, Nil)`. Time complexity: O(1).
 
 ### `is_nil`
 
-```prism,sig,h-3e7df39ca0ee1696a0e290ae855602f999b20fde82e405252d532086473bff1e
+```prism,sig,h-6655ed1eea95667c2cb8cc2736a52351c0a882178b0d332274d1c225523f1a90
 is_nil : forall a. (List(a)) -> Bool
 ```
 
@@ -492,7 +492,7 @@ partition(\(x) -> x > 1, [1, 2, 3])
 
 ### `chunks_of`
 
-```prism,sig,h-55f8adc72034a6c6f2be015c8e62869f2b9e8dce350dd0a3fdf733b502e1944a
+```prism,sig,h-1fdfdcb8a112125e2ae7fa703dbb229ea07a71822c7bc8535745d51926322a41
 chunks_of : forall a. (Int, List(a)) -> List(List(a))
 ```
 

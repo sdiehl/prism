@@ -73,7 +73,7 @@ opaque newtype Chan = Chan(Int)
 -- | Cancel the root fiber and, by structured descent, every live child. This is
 -- the deliberate surface for aborting an entire cooperative run; keeping the
 -- numeric handle private prevents callers from forging arbitrary fiber ids.
-pub fn cancel_root() : Unit ! {Async(a)} = cancel(Fiber(0))
+pub fn cancel_root() : Unit @ bounded_stack ! {Async(a)} = cancel(Fiber(0))
 
 -- The scheduler's answer to a `poll_yield`/`poll_send`: `Go` resumes normally,
 -- `Stop` means this fiber has been cancelled and must unwind now.
@@ -90,7 +90,7 @@ pub type Outcome(a) = Completed(a) | Was_Cancelled deriving (Eq, Show)
 
 -- | Reschedule the current fiber. A cooperative yield point; also a cancellation
 -- point (a cancelled fiber unwinds here instead of resuming).
-pub fn yield() : Unit ! {Async(a)} =
+pub fn yield() : Unit @ bounded_stack ! {Async(a)} =
   match poll_yield() of
     Go => ()
     Stop => kill()
@@ -98,7 +98,7 @@ pub fn yield() : Unit ! {Async(a)} =
 -- | Block until fiber `f` finishes, returning its result. If `f` was cancelled,
 -- this raises the in-scheduler `vanished` signal (observe it with `try_await`);
 -- if the waiting fiber is itself cancelled, it unwinds here.
-pub fn await(f : Fiber) : a ! {Async(a)} =
+pub fn await(f : Fiber) : a @ bounded_stack ! {Async(a)} =
   match poll_await(f) of
     Arrived(v) => v
     Gone => vanished()
@@ -106,7 +106,7 @@ pub fn await(f : Fiber) : a ! {Async(a)} =
 
 -- | Send `v` on channel `c`. On a bounded channel a full buffer parks the sender
 -- until a receiver drains it; a cancellation delivered while parked unwinds here.
-pub fn send(c : Chan, v : a) : Unit ! {Async(a)} =
+pub fn send(c : Chan, v : a) : Unit @ bounded_stack ! {Async(a)} =
   match poll_send(c, v) of
     Go => ()
     Stop => kill()
@@ -131,7 +131,7 @@ pub fn send(c : Chan, v : a) : Unit ! {Async(a)} =
 -- ```output
 -- 7
 -- ```
-pub fn recv(c : Chan) : a ! {Async(a)} =
+pub fn recv(c : Chan) : a @ bounded_stack ! {Async(a)} =
   match poll_recv(c) of
     Arrived(v) => v
     Gone => kill()
@@ -139,7 +139,7 @@ pub fn recv(c : Chan) : a ! {Async(a)} =
 
 -- | Wait for a registered socket index under a reactor. False means the
 -- idle timeout expired. Cancellation takes the usual unwind path.
-pub fn await_ready(key : Int) : Bool ! {Async(a)} =
+pub fn await_ready(key : Int) : Bool @ bounded_stack ! {Async(a)} =
   match poll_ready(key) of
     Arrived(_) => true
     Gone => false
@@ -307,7 +307,7 @@ fn is_member(fid : Int, xs : List(Int)) : Bool =
         is_member(fid, r)
 
 -- The direct children of `p` recorded in the fork tree.
-fn children_of(p : Int, kids : List((Int, Int))) : List(Int) =
+fn children_of(p : Int, kids : List((Int, Int))) : List(Int) @ bounded_stack =
   match kids of
     [] => Nil
     (par, ch) :: rest =>
@@ -427,7 +427,7 @@ fn list_len(xs : List(a)) : Int =
     _ :: r => 1 + list_len(r)
 
 -- The capacity of channel `cid`, or `None` if it is unbounded.
-fn cap_of(cid : Int, caps : List((Int, Int))) : Option(Int) =
+fn cap_of(cid : Int, caps : List((Int, Int))) : Option(Int) @ bounded_stack =
   match caps of
     [] => None
     (c, n) :: rest =>
@@ -928,7 +928,7 @@ fn fork_all(tasks : List(() -> a ! {Async(a) | e})) : List(Fiber) =
     t :: rest => Cons(fork(t), fork_all(rest))
 
 -- Await every fiber, returning the results in order.
-fn await_all(fs : List(Fiber)) : List(a) =
+fn await_all(fs : List(Fiber)) : List(a) @ bounded_stack =
   match fs of
     [] => Nil
     f :: rest => Cons(await(f), await_all(rest))

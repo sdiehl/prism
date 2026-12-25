@@ -1,0 +1,47 @@
+-- | Token-based proposals keep comments and strings intact.
+import Syntax.Lex (lex_raw)
+import Syntax.Token (Token, TInt, TFixed)
+import Syntax.Edit (ed_apply, ed_replace, ed_insert_at)
+import Data.List (filter, nth)
+
+let replacements = 2
+
+fn edited(s, edits) =
+  match ed_apply(s, edits) of
+    Ok(next) => Some(next)
+    Err(_) => None
+
+-- | Substitute each integer literal with zero and one. These are new inputs,
+-- so compare compilers on each mutant, never the mutant against its parent.
+pub fn mutate_literal(s : String, i : Int) : Option(String) =
+  if i < 0 then
+    None
+  else
+    match lex_raw(s) of
+      Err(_) => None
+      Ok(raw) =>
+        let numbers = filter(\(t) -> t.kind == TInt, raw.tokens)
+        match nth(i / replacements, numbers) of
+          None => None
+          Some(t) =>
+            let value =
+              if i % replacements == 0 then
+                "0"
+              else
+                "1"
+            edited(s, [ed_replace(t.span, value)])
+
+fn wrap(s, ts : List(Token)) =
+  match ts of
+    a :: b :: c :: rest =>
+      if (a.kind == TFixed("(") && b.kind == TInt && c.kind == TFixed(")")) then
+        edited(s, [ed_insert_at(b.span.lo, "("), ed_insert_at(b.span.hi, ")")])
+      else
+        wrap(s, Cons(b, Cons(c, rest)))
+    _ => None
+
+-- | Add grouping inside an existing pair around a single integer literal.
+pub fn group_literal(s : String) : Option(String) =
+  match lex_raw(s) of
+    Err(_) => None
+    Ok(raw) => wrap(s, raw.tokens)

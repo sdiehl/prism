@@ -13,7 +13,7 @@
 --   B: end
 --   done: 2
 
-import Concurrent (..)
+import Concurrent (Async, yield, scope, run_async)
 
 effect Log
   log(String) : Unit

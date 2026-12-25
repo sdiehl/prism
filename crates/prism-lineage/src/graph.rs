@@ -30,18 +30,20 @@ pub use super::node_id::NodeId;
 pub const LINEAGE_FORMAT: FormatTag = FormatTag::new("prism-build-lineage-v1");
 /// The shared lineage graph envelope every producer emits.
 pub const LINEAGE_GRAPH_FORMAT: FormatTag = FormatTag::new("prism-lineage-graph-v1");
-pub const LINEAGE_EXTENSION: &str = "plineage";
+pub const LINEAGE_EXTENSION: &str = "prl";
+/// Read older sidecars without changing the graph format.
+pub const LEGACY_LINEAGE_EXTENSION: &str = "plineage";
 /// The fixed file name a docs manifest is written under, beside the generated
-/// pages (`<outdir>/docs.plineage`). One home so the writer and every verifier
+/// pages (`<outdir>/docs.prl`). One home so the writer and every verifier
 /// name the same file.
-pub const DOCS_MANIFEST_FILE: &str = "docs.plineage";
+pub const DOCS_MANIFEST_FILE: &str = "docs.prl";
 /// The artifact kind stamped on a documentation page node, so a page reads back
 /// as a page rather than a build artifact.
 pub const DOCS_PAGE_KIND: &str = "docs-page";
 /// The docs generator's format identifier, carried by the generator node so a
 /// manifest names which renderer produced its pages.
 pub const DOCS_GENERATOR_FORMAT: FormatTag = FormatTag::new("prism-docs-markdown-v1");
-/// The conventional extension of a run's durable trace (`foo.plineage` records its
+/// The conventional extension of a run's durable trace (`foo.prl` records its
 /// trace as `foo.replay`), named in verifier messages.
 ///
 /// A sidecar's trace node records its actual replay path explicitly; a sidecar

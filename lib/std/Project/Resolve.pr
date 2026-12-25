@@ -119,7 +119,7 @@ pub fn refusal_message(refusal : Refusal) : String =
     PinStale(name, built, current) =>
       "package `{name}` was bundled against standard library {built}, but this build uses {current}"
 
-fn show_pin(pin : String) : String =
+fn show_pin(pin : String) : String @ bounded_stack =
   if pin == "" then
     "a local path"
   else

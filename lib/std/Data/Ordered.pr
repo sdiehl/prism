@@ -96,7 +96,7 @@ fn look_by(cmp : (k, k) -> Int, key : k, m : Map(k, v, brand)) : Option(v) =
 
 -- | The empty map under witness `w`, carrying `w`'s brand.
 -- Time complexity: O(1).
-pub fn ord_empty(_w : OrdWitness(k, brand)) : OrderedMap(k, v, brand) =
+pub fn ord_empty(_w : OrdWitness(k, brand)) : OrderedMap(k, v, brand) @ bounded_stack =
   OrderedMap(map_empty)
 
 -- | Insert under witness `w`; the result carries `w`'s brand.

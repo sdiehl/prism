@@ -46,22 +46,22 @@
 -- one a `Link`, and `walk` and `discover` step over it, so no walk can loop or
 -- leave the tree it was given.
 --
--- The host handler has no filesystem primitives of its own beyond reading and
--- writing a file. It asks the platform's standard tools through `Proc`, with
--- every path passed as an argument and never spliced into a script, so a name
--- cannot be read as shell syntax. A name the host spells in bytes that are not
--- UTF-8 cannot be a `Path`, and a directory holding one answers `NotUtf8`.
+-- The host handler performs each operation in one call to the runtime, which
+-- uses the platform's own system calls and runs no other program. A path
+-- crosses as bytes, so no name can be read as anything but a name. A name the
+-- host spells in bytes that are not UTF-8 cannot be a `Path`, and a directory
+-- holding one answers `NotUtf8`. `move_over` is one rename: a move to another
+-- filesystem is refused, never done as a copy.
 
 import Path (
   Path, path, path_str, join, relative, parent, file_name, components,
   is_absolute
 )
 import Proc (..)
-import Shell (describe, lines)
 import Glob (Glob, glob_matches_any)
 import Data.List (map, reverse, sort_by, filter)
 import Data.Map (map_empty, map_insert, map_lookup, map_to_list, map_from_list)
-import Data.String (trim, str_repeat)
+import Data.String (str_repeat)
 
 -- | What is at a path. `Special` is anything that is not a regular file, a
 -- directory, or a symbolic link: a socket, a device, a named pipe.
@@ -116,24 +116,35 @@ pub effect Fs
   move_over(Path, Path) : Result(Unit, FsError)
   fresh_dir(Path, String) : Result(Path, FsError)
 
-let fs_shell : String = "/bin/sh"
+-- The codes the host answers with. Both runtimes use the same numbers.
+let fs_code_refused : Int = 1
 
-let fs_script_name : String = "prism-fs"
+let fs_code_missing : Int = 71
 
--- Exit codes the scripts below use to name a failure. They sit above the
--- codes the standard tools exit with, so a tool's own failure is never read as
--- one of them.
-let fs_exit_missing : Int = 71
+let fs_code_not_directory : Int = 72
 
-let fs_exit_not_directory : Int = 72
+let fs_code_is_directory : Int = 73
 
-let fs_exit_is_directory : Int = 73
+let fs_code_unreadable : Int = 74
 
-let fs_exit_unreadable : Int = 74
+-- The host's operations, by their number in a request.
+let fs_op_inspect : Int = 0
 
--- A status that is not an exit code at all: a signal, a deadline, a spawn
--- failure.
-let fs_no_exit : Int = -1
+let fs_op_list : Int = 1
+
+let fs_op_read : Int = 2
+
+let fs_op_make : Int = 3
+
+let fs_op_remove : Int = 4
+
+let fs_op_move : Int = 5
+
+let fs_op_fresh : Int = 6
+
+let fs_codec_version : Int = 1
+
+let fs_varint_base : Int = 128
 
 let fs_nul : Int = 0
 
@@ -148,26 +159,6 @@ let fs_kind_special : Int = ord('o')
 let fs_parent_name : String = ".."
 
 let fs_fake_serial_width : Int = 8
-
-let fs_inspect_script : String =
-  "if [ -h \"$1\" ]; then printf l; elif [ -d \"$1\" ]; then printf d; elif [ -f \"$1\" ]; then printf f; wc -c < \"$1\"; elif [ -e \"$1\" ]; then printf o; else exit 71; fi"
-
-let fs_list_script : String =
-  "if [ ! -d \"$1\" ]; then if [ -e \"$1\" ] || [ -h \"$1\" ]; then exit 72; fi; exit 71; fi; cd \"$1\" || exit 1; for f in * .[!.]* ..?*; do if [ -h \"./$f\" ]; then printf 'l%s\\0' \"$f\"; elif [ -d \"./$f\" ]; then printf 'd%s\\0' \"$f\"; elif [ -f \"./$f\" ]; then printf 'f%s\\0' \"$f\"; elif [ -e \"./$f\" ]; then printf 'o%s\\0' \"$f\"; fi; done"
-
-let fs_readable_script : String =
-  "if [ -d \"$1\" ]; then exit 73; fi; if [ ! -e \"$1\" ]; then exit 71; fi; if [ ! -r \"$1\" ]; then exit 74; fi"
-
-let fs_make_script : String =
-  "if [ -e \"$1\" ] && [ ! -d \"$1\" ]; then exit 72; fi; exec mkdir -p \"$1\""
-
-let fs_remove_script : String = "exec rm -rf \"$1\""
-
-let fs_move_script : String =
-  "if [ ! -e \"$1\" ] && [ ! -h \"$1\" ]; then exit 71; fi; if [ -d \"$2\" ]; then exit 73; fi; exec mv -f \"$1\" \"$2\""
-
-let fs_fresh_script : String =
-  "if [ ! -d \"$1\" ]; then if [ -e \"$1\" ] || [ -h \"$1\" ]; then exit 72; fi; exit 71; fi; exec mktemp -d \"$1/$2.XXXXXXXX\""
 
 -- | Run `action` against the host's filesystem.
 --
@@ -186,7 +177,7 @@ pub fn run_fs(action : () -> a ! {Fs, Proc, IO | e}) : a =
     list_dir(p) resume k => k(fs_host_list(p))
     read_at(p) resume k => k(fs_host_read(p))
     write_at(p, bytes) resume k => k(fs_host_write(p, bytes))
-    make_dir(p) resume k => k(fs_host_unit(p, fs_make_script, [p]))
+    make_dir(p) resume k => k(fs_host_unit(p, fs_op_make))
     remove_all(p) resume k => k(fs_host_remove(p))
     move_over(from, to) resume k => k(fs_host_move(from, to))
     fresh_dir(dir, prefix) resume k => k(fs_host_fresh(dir, prefix))
@@ -261,7 +252,7 @@ pub fn with_fake_fs(
   (r, fs_fake_files(map_to_list(disk.nodes)))
 
 -- | Is anything at `p`?
-pub fn exists_at(p : Path) : Bool ! {Fs} =
+pub fn exists_at(p : Path) : Bool @ bounded_stack ! {Fs} =
   match inspect(p) of
     Some(_) => true
     None => false
@@ -282,7 +273,10 @@ pub fn read_text(p : Path) : Result(String, FsError) ! {Fs} =
         None => Err(NotUtf8(p))
 
 -- | Create or overwrite the file `p` with `s`, in place.
-pub fn write_text(p : Path, s : String) : Result(Unit, FsError) ! {Fs} =
+pub fn write_text(
+  p : Path,
+  s : String
+) : Result(Unit, FsError) @ bounded_stack ! {Fs} =
   write_at(p, buf_of_string(s))
 
 -- | Every regular file under `top`, as paths relative to `top`, in `path_cmp`
@@ -411,51 +405,90 @@ fn fs_host_path(p : Path) : String =
   else
     "./{path_str(p)}"
 
--- One script, run to completion: its exit code (or `fs_no_exit`), what it
--- wrote, and one line of why it failed.
-fn fs_host(script : String, paths : List(Path)) : (Int, Buf, String) ! {Proc} =
-  let c = command(
-      fs_shell,
-      Cons("-c", Cons(script, Cons(fs_script_name, map(fs_host_path, paths)))),
-    )
-  let o = collect(
-      { c | env_edits = [SetVar("LC_ALL", "C")], stdout_policy = Capture(max_capture) },
-    )
-  match o.status of
-    Exited(code) => (code, o.out, fs_host_why(o))
-    _ => (fs_no_exit, o.out, fs_host_why(o))
+-- The request codec. Every integer is an unsigned LEB128 varint and a string is
+-- its length followed by its bytes; the layout is private to this module and
+-- the two hosts, and its first field is a version.
+fn fs_uv(b : Buf, n : Int) : Buf @ bounded_stack =
+  if n < fs_varint_base then
+    buf_push(b, n)
+  else
+    fs_uv(buf_push(b, n % fs_varint_base + fs_varint_base), n / fs_varint_base)
 
-fn fs_host_why(o : Outcome) : String =
-  match text(o.err) of
-    Some(s) =>
-      match lines(s) of
-        line :: _ => line
-        [] => describe(o.status)
-    None => describe(o.status)
+fn fs_strs(b : Buf, xs : List(String)) : Buf =
+  match xs of
+    [] => b
+    s :: rest => fs_strs(buf_append_str(fs_uv(b, byte_len(s)), s), rest)
+
+fn fs_count(xs : List(a)) : Int =
+  match xs of
+    [] => 0
+    _ :: rest => 1 + fs_count(rest)
+
+-- A cursor of -1 means the response ran out, and every later step keeps it
+-- there, so a short response decodes to a refusal and never to missing bytes.
+fn fs_get_uv(b : Buf, i : Int) : (Int, Int) = fs_get_uv_go(b, i, 1, 0)
+
+fn fs_get_uv_go(b : Buf, i : Int, scale : Int, acc : Int) : (Int, Int) =
+  if i < 0 || i >= buf_len(b) then
+    (0, -1)
+  else
+    let byte = buf_get(b, i)
+    if byte < fs_varint_base then
+      (acc + byte * scale, i + 1)
+    else
+      fs_get_uv_go(
+          b,
+          i + 1,
+          scale * fs_varint_base,
+          acc + (byte - fs_varint_base) * scale,
+        )
+
+fn fs_get_buf(b : Buf, i : Int) : (Buf, Int) =
+  let (n, j) = fs_get_uv(b, i)
+  if j < 0 || j + n > buf_len(b) then
+    (buf_empty(), -1)
+  else
+    (buf_slice(b, j, n), j + n)
+
+-- One operation, done whole by the host: its code, the bytes it answered, and
+-- one line of why it was refused.
+fn fs_request(op : Int, names : List(String)) : (Int, Buf, String) ! {IO} =
+  let start = fs_uv(fs_uv(buf_empty(), fs_codec_version), op)
+  let b = prim_fs_call(fs_strs(fs_uv(start, fs_count(names)), names))
+  let (version, i0) = fs_get_uv(b, 0)
+  let (code, i1) = fs_get_uv(b, i0)
+  let (why, i2) = fs_get_buf(b, i1)
+  let (out, i3) = fs_get_buf(b, i2)
+  match text(why) of
+    Some(line) =>
+      if i3 < 0 || version /= fs_codec_version then
+        (fs_code_refused, buf_empty(), "the host answered nothing readable")
+      else
+        (code, out, line)
+    None => (fs_code_refused, buf_empty(), "the host answered nothing readable")
+
+fn fs_host(op : Int, paths : List(Path)) : (Int, Buf, String) ! {IO} =
+  fs_request(op, map(fs_host_path, paths))
 
 fn fs_host_error(p : Path, code : Int, why : String) : FsError =
-  if code == fs_exit_missing then
+  if code == fs_code_missing then
     Missing(p)
-  elif code == fs_exit_not_directory then
+  elif code == fs_code_not_directory then
     NotDirectory(p)
-  elif code == fs_exit_is_directory then
+  elif code == fs_code_is_directory then
     IsDirectory(p)
-  elif code == fs_exit_unreadable then
+  elif code == fs_code_unreadable then
     Refused(p, "permission denied")
   else
     Refused(p, why)
 
-fn fs_host_unit(
-  p : Path,
-  script : String,
-  paths : List(Path)
-) : Result(Unit, FsError) ! {Proc} =
-  match fs_host(script, paths) of
+fn fs_host_unit(p : Path, op : Int) : Result(Unit, FsError) ! {IO} =
+  match fs_host(op, [p]) of
     (0, _, _) => Ok(())
     (code, _, why) => Err(fs_host_error(p, code, why))
 
-fn fs_host_inspect(p : Path) : Option(Info) ! {Proc} =
-  match fs_host(fs_inspect_script, [p]) of
+fn fs_host_inspect(p : Path) : Option(Info) ! {IO} =
+  match fs_host(fs_op_inspect, [p]) of
     (0, out, _) => fs_parse_info(out)
     _ => None
 
@@ -467,7 +500,7 @@ fn fs_parse_info(out : Buf) : Option(Info) =
       Some(File) =>
         match text(buf_slice(out, 1, buf_len(out) - 1)) of
           Some(digits) =>
-            match parse_int(trim(digits)) of
+            match parse_int(digits) of
               Some(n) => Some(Info { kind = File, size = n })
               None => None
           None => None
@@ -486,8 +519,8 @@ fn fs_kind_of(tag : Int) : Option(Kind) =
   else
     None
 
-fn fs_host_list(p : Path) : Result(List(Entry), FsError) ! {Proc} =
-  match fs_host(fs_list_script, [p]) of
+fn fs_host_list(p : Path) : Result(List(Entry), FsError) ! {IO} =
+  match fs_host(fs_op_list, [p]) of
     (0, out, _) =>
       match fs_parse_entries(out, buf_len(out) - 1, buf_len(out), Nil) of
         Some(entries) =>
@@ -522,19 +555,19 @@ fn fs_parse_entry(record : Buf) : Option(Entry) =
     (Some(kind), Some(name)) => Some(Entry { name = name, kind = kind })
     _ => None
 
-fn fs_host_read(p : Path) : Result(Buf, FsError) ! {Proc, IO} =
-  match fs_host(fs_readable_script, [p]) of
-    (0, _, _) => Ok(prim_read_bytes(fs_host_path(p)))
+fn fs_host_read(p : Path) : Result(Buf, FsError) ! {IO} =
+  match fs_host(fs_op_read, [p]) of
+    (0, out, _) => Ok(out)
     (code, _, why) => Err(fs_host_error(p, code, why))
 
-fn fs_host_write(p : Path, bytes : Buf) : Result(Unit, FsError) ! {Proc, IO} =
+fn fs_host_write(p : Path, bytes : Buf) : Result(Unit, FsError) ! {IO} =
   match prim_write_bytes(fs_host_path(p), bytes) of
     Ok(_) => Ok(())
     Err(why) => Err(fs_host_write_error(p, why))
 
 -- The host says only that the write failed. A missing parent is the common
 -- reason and worth naming, so it is looked for once the write has failed.
-fn fs_host_write_error(p : Path, why : String) : FsError ! {Proc} =
+fn fs_host_write_error(p : Path, why : String) : FsError ! {IO} =
   match parent(p) of
     Some(dir) =>
       match fs_host_inspect(dir) of
@@ -546,15 +579,15 @@ fn fs_host_write_error(p : Path, why : String) : FsError ! {Proc} =
             NotDirectory(dir)
     None => Refused(p, why)
 
-fn fs_host_write_target(p : Path, why : String) : FsError ! {Proc} =
+fn fs_host_write_target(p : Path, why : String) : FsError ! {IO} =
   if fs_kind_is(fs_host_inspect(p), Directory) then
     IsDirectory(p)
   else
     Refused(p, why)
 
-fn fs_host_remove(p : Path) : Result(Unit, FsError) ! {Proc} =
+fn fs_host_remove(p : Path) : Result(Unit, FsError) ! {IO} =
   if fs_removable(p) then
-    fs_host_unit(p, fs_remove_script, [p])
+    fs_host_unit(p, fs_op_remove)
   else
     Err(Refused(p, "refusing to remove this directory"))
 
@@ -565,31 +598,25 @@ fn fs_removable(p : Path) : Bool =
     Some(_) => true
     None => false
 
-fn fs_host_move(from : Path, to : Path) : Result(Unit, FsError) ! {Proc} =
-  match fs_host(fs_move_script, [from, to]) of
+fn fs_host_move(from : Path, to : Path) : Result(Unit, FsError) ! {IO} =
+  match fs_host(fs_op_move, [from, to]) of
     (0, _, _) => Ok(())
     (code, _, why) =>
-      if code == fs_exit_is_directory then
+      if code == fs_code_is_directory then
         Err(IsDirectory(to))
       else
         Err(fs_host_error(from, code, why))
 
-fn fs_host_fresh(dir : Path, prefix : String) : Result(Path, FsError) ! {Proc} =
+fn fs_host_fresh(dir : Path, prefix : String) : Result(Path, FsError) ! {IO} =
   if not(fs_prefix_ok(prefix)) then
     Err(Refused(dir, "a directory prefix must be a single name"))
   else
-    let c = command(fs_shell, [
-        "-c",
-        fs_fresh_script,
-        fs_script_name,
-        fs_host_path(dir),
-        prefix,
-      ])
-    let o = collect({ c | env_edits = [SetVar("LC_ALL", "C")] })
-    match (o.status, text(o.out)) of
-      (Exited(0), Some(made)) => fs_fresh_path(dir, trim(made))
-      (Exited(code), _) => Err(fs_host_error(dir, code, fs_host_why(o)))
-      _ => Err(Refused(dir, fs_host_why(o)))
+    match fs_request(fs_op_fresh, [fs_host_path(dir), prefix]) of
+      (0, out, _) =>
+        match text(out) of
+          Some(made) => fs_fresh_path(dir, made)
+          None => Err(NotUtf8(dir))
+      (code, _, why) => Err(fs_host_error(dir, code, why))
 
 fn fs_fresh_path(dir : Path, made : String) : Result(Path, FsError) =
   match path(made) of
@@ -667,7 +694,7 @@ fn fs_fake_children(nodes : List((Path, FakeNode)), dir : Path) : List(Entry) =
             fs_fake_children(rest, dir)
         _ => fs_fake_children(rest, dir)
 
-fn fs_fake_kind(node : FakeNode) : Kind =
+fn fs_fake_kind(node : FakeNode) : Kind @ bounded_stack =
   match node of
     FakeFile(_) => File
     FakeDir => Directory

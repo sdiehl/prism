@@ -10,7 +10,7 @@ This module deliberately knows nothing about Type grammar control flow. Generate
 
 ### `validate_usage`
 
-```prism,sig,h-89673e0d149f66a01faedcca253c3b2ec4e7d442023c72a4e4b51231c02a9944
+```prism,sig,h-50c2fcea848015fea09986f42a0cdb552ceeb96ebd14bb07387bae858748b003
 validate_usage : (Syntax.Cursor.Cursor, Syntax.Ast.Ty, List(String), Bool, Syntax.Cursor.Cursor) -> Syntax.Parse.Support.Parsed(Syntax.Ast.Ty)
 ```
 

@@ -30,13 +30,13 @@ type Storage
   | Product(FloatBuf, FloatBuf)
   | MulAdd(FloatBuf, FloatBuf, FloatBuf)
 
-fn storage_len(borrow data : Storage) : Int =
+fn storage_len(borrow data : Storage) : Int @ bounded_stack =
   match data of
     Dense(b) => tbuf_len(b)
     Product(a, _) => tbuf_len(a)
     MulAdd(a, _, _) => tbuf_len(a)
 
-fn element(borrow data : Storage, p : Int) : Float =
+fn element(borrow data : Storage, p : Int) : Float @ bounded_stack =
   match data of
     Dense(b) => tbuf_get(b, p)
     Product(a, b) => tbuf_get(a, p) * tbuf_get(b, p)
@@ -73,7 +73,7 @@ pub fn buf(borrow t : Tensor) : FloatBuf =
 -- ```output
 -- [2, 3]
 -- ```
-pub fn shape(borrow t : Tensor) : List(Int) = t.dims
+pub fn shape(borrow t : Tensor) : List(Int) @ {bounded_stack, noalloc} = t.dims
 
 -- | The flat-offset stride of each axis.
 --
@@ -83,7 +83,7 @@ pub fn shape(borrow t : Tensor) : List(Int) = t.dims
 -- ```output
 -- [3, 1]
 -- ```
-pub fn strides(borrow t : Tensor) : List(Int) = t.steps
+pub fn strides(borrow t : Tensor) : List(Int) @ {bounded_stack, noalloc} = t.steps
 
 -- | The name of each axis.
 --
@@ -93,7 +93,7 @@ pub fn strides(borrow t : Tensor) : List(Int) = t.steps
 -- ```output
 -- [0, 1]
 -- ```
-pub fn axes(borrow t : Tensor) : List(String) = t.labels
+pub fn axes(borrow t : Tensor) : List(String) @ {bounded_stack, noalloc} = t.labels
 
 -- | The number of axes.
 --
@@ -141,7 +141,7 @@ fn checked_offset(
   dims : List(Int),
   steps : List(Int),
   acc : Int
-) : Option(Int) =
+) : Option(Int) @ bounded_stack =
   match idx of
     [] =>
       match (dims, steps) of
@@ -182,7 +182,11 @@ pub fn new(shape : List(Int), fill : Float) : Tensor =
     fail()
 
 -- Write a list of values into a buffer starting at index `i`.
-fn fill_from(b : FloatBuf, i : Int, xs : List(Float)) : FloatBuf =
+fn fill_from(
+  b : FloatBuf,
+  i : Int,
+  xs : List(Float)
+) : FloatBuf @ bounded_stack =
   match xs of
     [] => b
     x :: rest => fill_from(tbuf_set(b, i, x), i + 1, rest)

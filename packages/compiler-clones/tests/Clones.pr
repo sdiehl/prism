@@ -1,0 +1,139 @@
+import Test (fail_with)
+import Data.List (nth, zip)
+import Data.Foldable (length, any, all)
+import Syntax.Parse (parse_source)
+import Syntax.Ast (..)
+import Names (environment, global)
+import Normalize (implementation)
+import AntiUnify (generalize, Template, Form, Shared, Hole, Difference)
+import Fingerprint (Tree)
+import Candidates (sites, rank_findings)
+import Data.SourceMap (source_file)
+
+fn fits(
+  template : Template,
+  t : Tree,
+  gaps : List(Difference),
+  lhs : Bool
+) : Bool =
+  match template of
+    Shared(x) => x.alpha == t.alpha
+    Hole(i) =>
+      match nth(i, gaps) of
+        Some(d) =>
+          if lhs then
+            d.left.alpha == t.alpha
+          else
+            d.right.alpha == t.alpha
+        None => false
+    Form(tag, atom, slot, kids) =>
+      let label =
+        match slot of
+          None => t.atom == atom
+          Some(i) =>
+            match nth(i, gaps) of
+              Some(d) =>
+                if lhs then
+                  d.left.atom == t.atom
+                else
+                  d.right.atom == t.atom
+              None => false
+      label
+        && tag == t.tag
+        && length(kids) == length(t.kids)
+        && all(\(p) -> fits(fst(p), snd(p), gaps, lhs), zip(kids, t.kids))
+
+fn check_law(b, s) =
+  if b then
+    ()
+  else
+    fail_with(s)
+
+fn parsed(text) =
+  match parse_source(text) of
+    Err(e) => fail_with(show(e))
+    Ok(xs) => xs
+
+fn single(text) =
+  let items = parsed(text)
+  match items of
+    IDecl { decl = d, declkind = _, vis = _, dep = _ } :: _ =>
+      implementation(environment("test", items), d)
+    _ => fail_with("expected a declaration")
+
+let sample_minimum = 5
+
+let sample_limit = 10
+
+let operator_and_literal = 2
+
+test fn rename_preserves_structure() =
+  let a = single("fn double(x) = x + x")
+  let b = single("fn twice(y) = y + y")
+  let c = single("-- hi\nfn other(x) = x+x")
+  check_law(
+      a.exact == c.exact && a.exact /= b.exact && a.alpha == b.alpha,
+      "renaming",
+    )
+
+test fn shadowing_preserves_binding_identity() =
+  let nested = single("fn f(x) = let x = x + 1 in x")
+  let renamed = single("fn f(y) = let z = y + 1 in z")
+  let captured = single("fn f(y) = let z = y + 1 in y")
+  check_law(
+      nested.alpha == renamed.alpha && nested.alpha /= captured.alpha,
+      "shadowing",
+    )
+  let p = single("fn f(x) = match x of\n  Some(y) => y\n  None => x")
+  let q = single("fn f(a) = match a of\n  Some(b) => b\n  None => a")
+  check_law(p.alpha == q.alpha, "pattern")
+
+test fn reuse_repeated_holes() =
+  let g = generalize(
+      single("fn f(x) = (x + 1, x + 1)"),
+      single("fn g(y) = (y + 2, y + 2)"),
+    )
+  check_law(length(g.gaps) == 1, "reuse parameter")
+
+test fn rank_related_folds() =
+  let src = "fn sum(xs) = foldl(\\(a, x) -> a + x, 0, xs)\nfn product(xs) = foldl(\\(a, x) -> a * x, 1, xs)\n"
+  let out = rank_findings(
+      sites("demo", source_file("demo", src), parsed(src), sample_minimum),
+      sample_limit,
+    )
+  check_law(
+      any(
+          \(f) -> f.kind == "near" && length(f.gaps) == operator_and_literal,
+          out,
+        ),
+      "sum and product",
+    )
+
+test fn reconstruct_both_inputs() =
+  let x = single("fn f(x) = (x + 1, x + 1)")
+  let y = single("fn g(y) = (y * 2, y * 2)")
+  let both = generalize(x, y)
+  check_law(
+      length(both.gaps) == operator_and_literal
+        && fits(both.body, x, both.gaps, true)
+        && fits(both.body, y, both.gaps, false),
+      "reconstruction",
+    )
+
+test fn respect_external_and_local_names() =
+  let free = single("fn g(x) = other(x)")
+  let different = single("fn g(x) = another(x)")
+  check_law(free.alpha /= different.alpha, "free references")
+  let a1 = parsed("import First (value)")
+  let a2 = parsed("import Second (value)")
+  check_law(
+      global(environment("test", a1), "value")
+        /= global(environment("test", a2), "value"),
+      "explicit imports",
+    )
+  let scoped = single("fn f(x) = \\(x) -> x")
+  let outer = single("fn f(x) = \\(y) -> x")
+  check_law(scoped.alpha /= outer.alpha, "lambda capture")
+  let change =
+    generalize(single("fn f(x) = outer(x)"), single("fn f(y) = outer(wrap(y))"))
+  check_law(length(change.gaps) == 1, "unequal subtrees")

@@ -7,7 +7,7 @@
 
 import Data.Map (..)
 import Data.List (..)
-import Incr (..)
+import Incr (run_incr, input, memo, get, set)
 
 -- Insert into a list kept in descending-by-score order. A small comparator sort
 -- stands in for a stdlib `sort_by`; `cmp` returns -1/0/1.
@@ -25,6 +25,7 @@ fn ins_desc(p : (String, Int), xs : List((String, Int))) : List((String, Int)) =
 fn by_score_desc(xs : List((String, Int))) : List((String, Int)) =
   foldr(ins_desc, Nil, xs)
 
+-- | Build the score graph, then print the totals and banner after each score change.
 pub fn leaderboard() =
   run_incr() fn
     let scores =
@@ -53,4 +54,5 @@ pub fn leaderboard() =
     set(scores, map_insert("neo", 11, get(scores)))
     show_state()
 
+-- | Run the leaderboard demo.
 pub fn main() = leaderboard()

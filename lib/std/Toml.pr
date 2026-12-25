@@ -96,7 +96,7 @@ type Src = Src(Bytes, Int)
 -- A failure before positions are resolved: the reason and its byte offset.
 type Fault = Fault(String, Int)
 
-fn size(s : Src) : Int =
+fn size(s : Src) : Int @ {bounded_stack, noalloc} =
   match s of
     Src(_, n) => n
 
@@ -119,51 +119,53 @@ fn text_of(b : Bytes) : String =
     Some(text) => text
     None => ""
 
-fn fail(reason : String, i : Int) : Result(a, Fault) = Err(Fault(reason, i))
+fn fail(reason : String, i : Int) : Result(a, Fault) @ bounded_stack =
+  Err(Fault(reason, i))
 
-fn tab() : Int = 9
+fn tab() : Int @ {bounded_stack, noalloc} = 9
 
-fn newline() : Int = 10
+fn newline() : Int @ {bounded_stack, noalloc} = 10
 
-fn carriage() : Int = 13
+fn carriage() : Int @ {bounded_stack, noalloc} = 13
 
-fn space() : Int = 32
+fn space() : Int @ {bounded_stack, noalloc} = 32
 
-fn quote() : Int = 34
+fn quote() : Int @ {bounded_stack, noalloc} = 34
 
-fn hash() : Int = 35
+fn hash() : Int @ {bounded_stack, noalloc} = 35
 
-fn tick() : Int = 39
+fn tick() : Int @ {bounded_stack, noalloc} = 39
 
-fn plus() : Int = 43
+fn plus() : Int @ {bounded_stack, noalloc} = 43
 
-fn comma() : Int = 44
+fn comma() : Int @ {bounded_stack, noalloc} = 44
 
-fn minus() : Int = 45
+fn minus() : Int @ {bounded_stack, noalloc} = 45
 
-fn dot() : Int = 46
+fn dot() : Int @ {bounded_stack, noalloc} = 46
 
-fn colon() : Int = 58
+fn colon() : Int @ {bounded_stack, noalloc} = 58
 
-fn equals() : Int = 61
+fn equals() : Int @ {bounded_stack, noalloc} = 61
 
-fn bracket() : Int = 91
+fn bracket() : Int @ {bounded_stack, noalloc} = 91
 
-fn backslash() : Int = 92
+fn backslash() : Int @ {bounded_stack, noalloc} = 92
 
-fn bracket_end() : Int = 93
+fn bracket_end() : Int @ {bounded_stack, noalloc} = 93
 
-fn underscore() : Int = 95
+fn underscore() : Int @ {bounded_stack, noalloc} = 95
 
-fn brace() : Int = 123
+fn brace() : Int @ {bounded_stack, noalloc} = 123
 
-fn brace_end() : Int = 125
+fn brace_end() : Int @ {bounded_stack, noalloc} = 125
 
-fn delete() : Int = 127
+fn delete() : Int @ {bounded_stack, noalloc} = 127
 
-fn is_digit(c : Int) : Bool = c >= 48 && c <= 57
+fn is_digit(c : Int) : Bool @ {bounded_stack, noalloc} = c >= 48 && c <= 57
 
-fn is_letter(c : Int) : Bool = c >= 65 && c <= 90 || c >= 97 && c <= 122
+fn is_letter(c : Int) : Bool @ {bounded_stack, noalloc} =
+  c >= 65 && c <= 90 || c >= 97 && c <= 122
 
 fn is_bare(c : Int) : Bool =
   is_digit(c) || is_letter(c) || c == underscore() || c == minus()
@@ -246,7 +248,7 @@ fn hex_run(s : Src, i : Int, count : Int, acc : Int) : Int =
     else
       hex_run(s, i + 1, count - 1, acc * 16 + digit)
 
-fn is_scalar(code : Int) : Bool =
+fn is_scalar(code : Int) : Bool @ {bounded_stack, noalloc} =
   code >= 0 && code <= 1114111 && not(code >= 55296 && code <= 57343)
 
 fn push(acc : Bytes, text : String) : Bytes =
@@ -259,7 +261,8 @@ fn flush(s : Src, run : Run, to : Int) : Bytes =
   match run of
     Run(acc, start) => bytes_concat(acc, cut(s, start, to))
 
-fn restart(acc : Bytes, at_offset : Int) : Run = Run(acc, at_offset)
+fn restart(acc : Bytes, at_offset : Int) : Run @ bounded_stack =
+  Run(acc, at_offset)
 
 -- A `\uXXXX` or `\UXXXXXXXX` escape with `digits` hex digits starting at `i`.
 fn unicode_escape(
@@ -551,7 +554,7 @@ fn grouped(
   else
     None
 
-fn int_max() : Int = 9223372036854775807
+fn int_max() : Int @ bounded_stack = 9223372036854775807
 
 -- Fold digits into the negated magnitude, which reaches one further than the
 -- positive range, and stop before a step would leave 64 bits. `spare` is 1
@@ -576,9 +579,9 @@ fn fold_digits(
 
 fn is_hex(c : Int) : Bool = hex_value(c) >= 0
 
-fn is_octal(c : Int) : Bool = c >= 48 && c <= 55
+fn is_octal(c : Int) : Bool @ {bounded_stack, noalloc} = c >= 48 && c <= 55
 
-fn is_binary(c : Int) : Bool = c == 48 || c == 49
+fn is_binary(c : Int) : Bool @ {bounded_stack, noalloc} = c == 48 || c == 49
 
 -- A prefixed integer such as `0xff`, with `i` at the first digit.
 fn radix(
@@ -642,7 +645,7 @@ fn fraction_end(s : Src, i : Int, end : Int) : Int =
     i
 
 -- Multiplying keeps the sign of zero, which subtracting from zero loses.
-fn negative_one() : Float = 0.0 - 1.0
+fn negative_one() : Float @ bounded_stack = 0.0 - 1.0
 
 fn lexeme(s : Src, i : Int, end : Int) : String =
   text_of(strip_underscores(s, i, end, no_bytes(s)))
@@ -863,9 +866,9 @@ fn freeze_entries(entries : List((String, Node))) : List((String, Toml)) =
     [] => []
     (name, node) :: rest => (name, freeze(node)) :: freeze_entries(rest)
 
-fn max_depth() : Int = 128
+fn max_depth() : Int @ {bounded_stack, noalloc} = 128
 
-fn is_empty(entries : List((String, Node))) : Bool =
+fn is_empty(entries : List((String, Node))) : Bool @ {bounded_stack, noalloc} =
   match entries of
     [] => true
     _ => false

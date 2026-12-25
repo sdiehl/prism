@@ -1,0 +1,171 @@
+-- | Execute two installed toolchains in fresh project directories.
+import Variants (group_literal)
+import Test.Metamorphic (check_law)
+import Test.Observation (observe, compare_output, completed, first_byte)
+import Test.Differential (Verdict, Agree, Different, Inconclusive, compare_case)
+import Path (path_str, join, relative, path)
+import Proc (Outcome, Exited, Clean, SetVar, command)
+import Temp (with_temp_dir)
+import Filesystem (run_filesystem, explain, write_text)
+
+-- | Execution modes select the compiler CLI and the comparison relation.
+pub type Mode
+  = CheckOnly
+  | LLVM
+  | Execute
+  | Routes
+  | GroupRef
+  | GroupHost
+  deriving (Eq, Show)
+
+-- | Compiler paths and environment settings captured before the first trial.
+pub type Tools = Tools {
+  left: String,
+  right: String,
+  mode: Mode,
+  search: String,
+  corpus: String
+} deriving (Eq, Show)
+
+type Run = Finished(Outcome) | Failed(String)
+
+let kibibyte = 1024
+
+let output_mib = 64
+
+let output_limit = output_mib * kibibyte * kibibyte
+
+let compile_ms = 30000
+
+let execution_ms = 3000
+
+fn invoke(dir, search, program, argv, timeout) =
+  let cmd = command(program, argv)
+  let home = path_str(dir)
+  let vars = [
+      SetVar("HOME", home),
+      SetVar("TMPDIR", home),
+      SetVar("XDG_CACHE_HOME", home),
+      SetVar("PRISM_COMPILER_CACHE", "0"),
+      SetVar("PATH", search),
+      SetVar("LC_ALL", "C"),
+      SetVar("TZ", "UTC"),
+    ]
+  observe(
+      { cmd | directory = Some(dir), base_env = Clean, env_edits = vars },
+      timeout,
+      output_limit,
+    )
+
+fn run_one(t : Tools, compiler, dir, reference) =
+  match t.mode of
+    CheckOnly =>
+      invoke(dir, t.search, compiler, ["check", "Input.pr"], compile_ms)
+    LLVM =>
+      invoke(dir, t.search, compiler, ["dump", "llvm", "Input.pr"], compile_ms)
+    Execute | Routes | GroupRef | GroupHost =>
+      let args = ["Input.pr", "-o", "program"]
+      invoke(
+          dir,
+          t.search,
+          compiler,
+          if reference then args elif t.mode == Routes then "build" :: "--general" :: args else Cons("build", args),
+          compile_ms,
+        )
+
+-- Preserve the first observable difference across shrinking. In particular,
+-- two unrelated successful exits with different stdout are distinct witnesses.
+fn byte_label(bs, i) =
+  if i < buf_len(bs) then
+    show(buf_get(bs, i))
+  else
+    "eof"
+
+fn witness(reason, x, y) =
+  match first_byte(x, y) of
+    None => Different(reason)
+    Some(i) =>
+      Different("{reason} byte {i} {byte_label(x, i)}/{byte_label(y, i)}")
+
+fn compare_pair(mode, a : Outcome, b : Outcome) =
+  let codes = "{show(a.status)} / {show(b.status)}"
+  if not(completed(a) && completed(b)) then
+    Inconclusive(codes)
+  elif mode == Execute then
+    match compare_output(a, b) of
+      Different(s) if a.status == b.status =>
+        if buf_eq(a.out, b.out) then
+          witness(s, a.err, b.err)
+        else
+          witness(s, a.out, b.out)
+      verdict => verdict
+  elif a.status /= b.status then
+    Different("compiler {codes}")
+  elif a.status /= Exited(0) then
+    Inconclusive("both compilers failed {codes}")
+  elif mode == CheckOnly then
+    Agree
+  else
+    compare_ir(a, b)
+
+fn compare_ir(a : Outcome, b : Outcome) =
+  if buf_len(a.out) == 0 || buf_len(b.out) == 0 then
+    Inconclusive("missing LLVM output")
+  elif buf_eq(a.out, b.out) then
+    Agree
+  else
+    Different("LLVM")
+
+fn run_in(t : Tools, compiler, dir, input, reference) =
+  let file = join(dir, relative(["Input.pr"]))
+  match write_text(file, input) of
+    Err(e) => Failed(explain(e))
+    Ok(_) =>
+      let built = run_one(t, compiler, dir, reference)
+      if t.mode /= Execute && t.mode /= Routes then
+        Finished(built)
+      elif built.status == Exited(0) then
+        Finished(invoke(dir, t.search, "./program", [], execution_ms))
+      else
+        Failed("build {show(built.status)}")
+
+fn isolated(t, compiler, input, reference) =
+  match path("/tmp") of
+    Err(_) => Failed("temporary root")
+    Ok(parent) =>
+      let attempt = run_filesystem(
+          \() -> with_temp_dir(parent, "diff", \(dir) -> run_in(t, compiler, dir, input, reference)),
+        )
+      match attempt of
+        Ok(v) => v
+        Err(e) => Failed(explain(e))
+
+fn judge(mode, x, y) =
+  match (x, y) of
+    (Finished(a), Finished(b)) => compare_pair(mode, a, b)
+    (Failed(s), _) => Inconclusive("left {s}")
+    (_, Failed(s)) => Inconclusive("right {s}")
+
+-- | Each side uses a fresh directory with the same relative entry name.
+pub fn compare_source(t : Tools, input : String) : Verdict ! {IO} =
+  match t.mode of
+    Routes =>
+      let fast = { t | mode = Execute }
+      let reference = isolated(fast, t.left, input, true)
+      let normal = isolated(fast, t.right, input, false)
+      match judge(Execute, reference, normal) of
+        Agree =>
+          match (judge(Execute, normal, isolated(t, t.right, input, false))) of
+            Different(reason) => Different("general {reason}")
+            other => other
+        other => other
+    GroupRef => grouping(t, t.left, true, input)
+    GroupHost => grouping(t, t.right, false, input)
+    _ =>
+      compare_case(input, \(s) -> isolated(t, t.left, s, true), \(s) -> isolated(t, t.right, s, false)) fn(a, b)
+        judge(t.mode, a, b)
+
+fn grouping(t : Tools, compiler, reference, input) =
+  let tool = { t | mode = Execute }
+  check_law("group", input, group_literal, \(s) -> isolated(tool, compiler, s, reference)) fn(a, b)
+    judge(Execute, a, b)

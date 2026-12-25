@@ -1,6 +1,6 @@
 //! CLI-level world-timeline regressions over the committed fixture.
 //!
-//! `tests/fixtures/world.plineage` is a hand-shaped two-branch timeline: branch 0
+//! `tests/fixtures/world.prl` is a hand-shaped two-branch timeline: branch 0
 //! runs the Conway rule over ticks 0..4, and branch 1 forks unperturbed at tick 2
 //! under a second rule. It is the shape contract the browser emitter targets and
 //! the Rust decoder accepts; these cases drive `prism lineage show/why/verify` over
@@ -10,7 +10,7 @@ use std::path::Path;
 
 use crate::support::prism;
 
-const FIXTURE: &str = "tests/fixtures/world.plineage";
+const FIXTURE: &str = "tests/fixtures/world.prl";
 // The HighLife tip: branch 1, tick 4. Its full content-hash id and a prefix a user
 // would copy from the resident (which shows truncated hashes).
 const TIP: &str = "f844444444444444444444444444444444444444444444444444444444444444";

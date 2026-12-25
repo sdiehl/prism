@@ -8,15 +8,15 @@
 -- tile moves exactly that tile's input node plus the outputs that depend on it.
 --
 -- Run it from this directory so the relative paths resolve here:
---   prism run pipeline.pr --record run.replay --lineage run.plineage
+--   prism run pipeline.pr --record run.replay --lineage run.prl
 --
 -- Paths are chosen so the demo works from this directory and the repo root alike:
 -- when `config.json` is not in the working directory we fall back to the checked-in
 -- location, which keeps the non-gated `run --examples` sweep (run from the repo
 -- root) green without a per-example fixture convention.
 
-import Json (..)
-import Data.Bytes (..)
+import Json (Json, JObj, JInt, JStr, JArr, JNull, decode, encode)
+import Data.Bytes (Bytes, bytes_index, read_bytes, bytes_length)
 
 -- A per-tile tally: the above-threshold count, the byte sum, and the four
 -- histogram buckets (values 0..63, 64..127, 128..191, 192..255).

@@ -155,3 +155,14 @@ fn scope_caller_named_after_a_concurrent_parameter_infers_its_row() {
         "() -> Int ! {Concurrent.Async(Int), Trace}"
     );
 }
+
+#[test]
+fn parameter_cannot_hide_its_own_recursive_binder() {
+    for source in [
+        include_str!("../fixtures/programs/decl_order/shadow_self.pr"),
+        include_str!("../fixtures/programs/decl_order/shadow_self_call.pr"),
+    ] {
+        let err = prism::check(&prism::with_prelude(source)).expect_err("duplicate binder");
+        assert_eq!(err.code().as_str(), "E6000");
+    }
+}

@@ -358,3 +358,13 @@ fn equal_precedence_nesting_keeps_its_tree(
     assert_eq!(out, case.expect(), "from {:?}", case.src());
     roundtrips(case.src());
 }
+
+#[test]
+fn preserves_integer_radices_in_patterns_and_expressions() {
+    let input = "fn choose_word(x) = match x of { Some(0b10) => -0xFa, _ => 0b0_1 }\n";
+    let formatted = prism::format(input).unwrap();
+    for spelling in ["0b10", "-0xFa", "0b0_1"] {
+        assert!(formatted.contains(spelling), "{formatted}");
+    }
+    assert_eq!(formatted, prism::format(&formatted).unwrap());
+}

@@ -1,0 +1,181 @@
+-- | Settle the host tools a build needs, once, and say which were chosen.
+--
+-- A build that asks the host for `clang` at every step can be answered by a
+-- different compiler halfway through. `resolve` turns each tool into an
+-- absolute path before anything runs. A setting wins when one is given: an
+-- absolute path must name a file that exists, and a bare name is the only name
+-- searched for. With no setting, the first candidate name found on the search
+-- path is taken. `locate_root` does the same for a directory, known by a file it must
+-- hold. `tools_json` writes the choices down, with the version each tool gave
+-- for itself, so a build can be traced to the tools that made it.
+import Proc (Proc, command, collect, check, text)
+import Shell (which, within, lines)
+import Path (Path, path, path_str, is_absolute, join, relative)
+import Json (Json, JInt, JStr, JArr, JObj)
+import Data.List (map)
+import Data.String (str_join)
+
+-- | One settled choice: what it is for, where it is, and what it said it was.
+-- A directory has no version and carries the empty string.
+pub type Tool = Tool {
+  name: String,
+  location: Path,
+  version: String
+} deriving (Eq, Show)
+
+-- | Why nothing was chosen: none of the names is on the search path, or the
+-- setting names something that is not there.
+pub type Unresolved
+  = Missing(String, List(String))
+  | BadSetting(String, String)
+  deriving (Eq, Show)
+
+-- | The version of the document `tools_json` writes.
+pub let schema_version : Int = 1
+
+-- | How long a tool gets to answer `--version`, in milliseconds.
+pub let version_deadline : Int = 5000
+
+fn first_found(
+  names : List(String),
+  dirs : List(Path)
+) : Option(Path) ! {FileSystem} =
+  match names of
+    [] => None
+    name :: rest =>
+      match which(name, dirs) of
+        Some(p) => Some(p)
+        None => first_found(rest, dirs)
+
+fn pinned(
+  what : String,
+  setting : String,
+  p : Path,
+  dirs : List(Path)
+) : Result(Path, Unresolved) ! {FileSystem} =
+  if is_absolute(p) then
+    if file_exists(path_str(p)) then
+      Ok(p)
+    else
+      Err(BadSetting(what, setting))
+  else
+    match which(setting, dirs) of
+      Some(found) => Ok(found)
+      None => Err(BadSetting(what, setting))
+
+-- | Where the tool `what` is. An empty `setting` means none was given, and
+-- `names` are then searched for in `dirs`, in order.
+pub fn locate(
+  what : String,
+  setting : String,
+  names : List(String),
+  dirs : List(Path)
+) : Result(Path, Unresolved) ! {FileSystem} =
+  if setting == "" then
+    match first_found(names, dirs) of
+      Some(p) => Ok(p)
+      None => Err(Missing(what, names))
+  else
+    match path(setting) of
+      Ok(p) => pinned(what, setting, p, dirs)
+      Err(_) => Err(BadSetting(what, setting))
+
+-- | The first line `location --version` writes, or the empty string when the
+-- tool fails, runs past `version_deadline` or writes no text.
+pub fn version_of(location : Path) : String ! {Proc} =
+  match (check(
+        collect(
+            within(
+                command(path_str(location), ["--version"]),
+                version_deadline,
+              ),
+          ),
+      )) of
+    Err(_) => ""
+    Ok(out) =>
+      match text(out) of
+        None => ""
+        Some(s) =>
+          match lines(s) of
+            [] => ""
+            line :: _ => line
+
+-- | `locate` the tool, then ask it for its version.
+pub fn resolve(
+  what : String,
+  setting : String,
+  names : List(String),
+  dirs : List(Path)
+) : Result(Tool, Unresolved) ! {FileSystem, Proc} =
+  match locate(what, setting, names, dirs) of
+    Err(e) => Err(e)
+    Ok(p) => Ok(Tool { name = what, location = p, version = version_of(p) })
+
+fn holds(marker : String, dir : Path) : Bool ! {FileSystem} =
+  is_absolute(dir) && file_exists(path_str(join(dir, relative([marker]))))
+
+fn first_holding(
+  marker : String,
+  dirs : List(Path)
+) : Option(Path) ! {FileSystem} =
+  match dirs of
+    [] => None
+    d :: rest =>
+      if holds(marker, d) then
+        Some(d)
+      else
+        first_holding(marker, rest)
+
+-- | The directory `what`, known by the file `marker` directly inside it. A
+-- `setting` must be an absolute directory that holds the marker; without one
+-- the first of `candidates` that does is taken.
+pub fn locate_root(
+  what : String,
+  setting : String,
+  marker : String,
+  candidates : List(Path)
+) : Result(Tool, Unresolved) ! {FileSystem} =
+  let chosen =
+    if setting == "" then
+      match first_holding(marker, candidates) of
+        Some(d) => Ok(d)
+        None => Err(Missing(what, map(path_str, candidates)))
+    else
+      match path(setting) of
+        Ok(d) =>
+          if holds(marker, d) then
+            Ok(d)
+          else
+            Err(BadSetting(what, setting))
+        Err(_) => Err(BadSetting(what, setting))
+  match chosen of
+    Ok(d) => Ok(Tool { name = what, location = d, version = "" })
+    Err(e) => Err(e)
+
+-- | One line saying what could not be settled and what was tried.
+--
+-- ```prism
+-- describe(Missing("compiler", ["clang-22", "clang"]))
+-- ```
+-- ```output
+-- no compiler found: tried clang-22, clang
+-- ```
+pub fn describe(e : Unresolved) : String =
+  match e of
+    Missing(what, tried) => "no {what} found: tried {str_join(", ", tried)}"
+    BadSetting(what, setting) =>
+      "the {what} setting names nothing usable: {setting}"
+
+fn tool_json(t : Tool) : Json =
+  JObj([
+      ("name", JStr(t.name)),
+      ("location", JStr(path_str(t.location))),
+      ("version", JStr(t.version)),
+    ])
+
+-- | The settled choices as one JSON document, in the order given.
+pub fn tools_json(tools : List(Tool)) : Json =
+  JObj([
+      ("schema_version", JInt(schema_version)),
+      ("tools", JArr(map(tool_json, tools))),
+    ])

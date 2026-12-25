@@ -24,7 +24,7 @@ The declaration claims a `fn` return annotation may carry at its root, lifted of
 
 ### `parse_given_clause`
 
-```prism,sig,h-dbaa4302ed5dab4fca5458f8d4cc8ef456a1fa4e2be2568249cb0a64e831abea
+```prism,sig,h-2e36116019ca79fdba8d1e7d3284291974902ead7b8ded24955f1dee3b1d0be7
 parse_given_clause : (Syntax.Cursor.Cursor, Int) -> Syntax.Parse.Support.Parsed(List(Syntax.Ast.Constraint))
 ```
 
@@ -32,7 +32,7 @@ Parse an optional `given Class(Type), ...` clause.  This is public because ordin
 
 ### `parse_effect_item`
 
-```prism,sig,h-44199cc809fd572d75a8cc1be4f2049411b3386b433149aeeee9c3a93d2035e5
+```prism,sig,h-9eed90641453f9d6442ebbbd78163d7dcf7336ec9ed6a1cab4fa9ee12a37a131
 parse_effect_item : (Syntax.Cursor.Cursor, Int, Option(String)) -> Syntax.Parse.Support.Parsed(Syntax.Ast.Item)
 ```
 
@@ -40,7 +40,7 @@ Parse an `effect` item. `c` points at the keyword, and `vis` is the already-deco
 
 ### `parse_alias_item`
 
-```prism,sig,h-93519964475ec70226038dc3c6f1f4c8172aaf5c14346719eb20bfeb101c4005
+```prism,sig,h-72960e5226bd3612499ceb21f3663f89b2a7c9b5a6e5e5719e21d3fbc81e2c05
 parse_alias_item : (Syntax.Cursor.Cursor, Int, Option(String)) -> Syntax.Parse.Support.Parsed(Syntax.Ast.Item)
 ```
 
@@ -48,7 +48,7 @@ Parse the shared `alias` family. A brace RHS constructs an effect alias; every o
 
 ### `parse_class_item`
 
-```prism,sig,h-091c5bbf818db98574c679021de921b42dbbe9c0d1cee27e2fae235280ba5102
+```prism,sig,h-e0982bfb4af28b742d73c380cdb7c0661137ef6d5aeb45b0faadc0cc25971855
 parse_class_item : (Syntax.Cursor.Cursor, Int, Option(String)) -> Syntax.Parse.Support.Parsed(Syntax.Ast.Item)
 ```
 
@@ -56,7 +56,7 @@ Parse a class declaration, including marker classes without a body and layout bo
 
 ### `parse_instance_item`
 
-```prism,sig,h-b5d3dc18ce964daec8e19627c891d0bb4aa28d48ca55a1ed4ed2da6f77208446
+```prism,sig,h-ca985c4dce245e1aac003357ee19b1eb218e07aa2db8c5b11c939df309f57d45
 parse_instance_item : (Syntax.Cursor.Cursor, Int, Option(String)) -> Syntax.Parse.Support.Parsed(Syntax.Ast.Item)
 ```
 
@@ -80,7 +80,7 @@ Lift a root usage row made only of declaration claims (`@ noalloc`, `@ bounded_s
 
 ### `parse_canonical_item`
 
-```prism,sig,h-7b18fe926d3e15423dddc22e4127b89cbfd9f73abade39049cc05f92b52061de
+```prism,sig,h-25b93c786197e9b4d976e0c6c55ddaf436fc86c1d4847fddb536d0d1b6bdd549
 parse_canonical_item : (Syntax.Cursor.Cursor, Int, Option(String)) -> Syntax.Parse.Support.Parsed(Syntax.Ast.Item)
 ```
 

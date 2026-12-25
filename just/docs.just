@@ -64,7 +64,7 @@ index-diff REV="HEAD" PATH="packages/spectra":
 docs-gen:
     cargo build --release --features native
     ./target/release/prism docs --stdlib --out docs/src/stdlib
-    ./target/release/prism docs --stdlib --test
+    PRISM_DENY_WARNINGS=1 ./target/release/prism docs --stdlib --test
 
 # Regenerate and doctest the package references (the book's Packages part).
 [group('docs')]
@@ -85,6 +85,7 @@ docs-packages:
     ./target/release/prism docs packages/refract --out docs/src/packages/refract
     ./target/release/prism docs packages/refract --out packages/refract/docs
     ./target/release/prism docs packages/refract --test
+    ./target/release/prism pkg accept-usage packages/refract
     ./target/release/prism docs packages/semver --out docs/src/packages/semver
     ./target/release/prism docs packages/semver --out packages/semver/docs
     ./target/release/prism docs packages/semver --test
@@ -97,6 +98,7 @@ docs-packages:
     ./target/release/prism docs packages/llvm --out docs/src/packages/llvm
     ./target/release/prism docs packages/llvm --out packages/llvm/docs
     ./target/release/prism docs packages/llvm --test
+    ./target/release/prism pkg accept-usage packages/llvm
 
 # Regenerate the compaction scoreboard; pass `--check` to verify it.
 [group('generated artifacts')]

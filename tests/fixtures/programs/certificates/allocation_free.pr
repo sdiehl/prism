@@ -1,0 +1,156 @@
+-- One `@ noalloc` function per operation the allocation certificate admits
+-- with no witness, and an unclaimed driver that repeats the one named on
+-- standard input. Run at two counts, a loop that allocates nothing leaves the
+-- runtime's allocation totals unchanged. Loops are named by the operation's
+-- stable tag; `empty` measures the driver alone.
+
+fn m_eq(a : Int, b : Int) : Bool @ noalloc = a == b
+
+fn m_ne(a : Int, b : Int) : Bool @ noalloc = a /= b
+
+fn m_lt(a : Int, b : Int) : Bool @ noalloc = a < b
+
+fn m_le(a : Int, b : Int) : Bool @ noalloc = a <= b
+
+fn m_gt(a : Int, b : Int) : Bool @ noalloc = a > b
+
+fn m_ge(a : Int, b : Int) : Bool @ noalloc = a >= b
+
+fn m_eqf(a : Float, b : Float) : Bool @ noalloc = a == b
+
+fn m_nef(a : Float, b : Float) : Bool @ noalloc = a /= b
+
+fn m_ltf(a : Float, b : Float) : Bool @ noalloc = a < b
+
+fn m_lef(a : Float, b : Float) : Bool @ noalloc = a <= b
+
+fn m_gtf(a : Float, b : Float) : Bool @ noalloc = a > b
+
+fn m_gef(a : Float, b : Float) : Bool @ noalloc = a >= b
+
+fn m_printf(x : Float) : Unit @ noalloc ! {IO} = print(x)
+
+fn m_prints(s : String) : Unit @ noalloc ! {IO} = print(s)
+
+fn m_printnl(s : String) : Unit @ noalloc ! {IO} = println(s)
+
+fn m_srand(i : Int) : Unit @ noalloc ! {IO} = srand(i)
+
+-- The certificate refuses this one: the sum is a fresh boxed float. Its loop
+-- shows the totals moving when an iteration does allocate.
+fn c_addf(a : Float, b : Float) : Float = a + b
+
+fn as_bit(b : Bool) : Int =
+  if b then
+    1
+  else
+    0
+
+fn loop_of(name : String) : Int ! {Exn} =
+  if str_eq(name, "empty") then
+    0
+  elif str_eq(name, "Eq") then
+    1
+  elif str_eq(name, "Ne") then
+    2
+  elif str_eq(name, "Lt") then
+    3
+  elif str_eq(name, "Le") then
+    4
+  elif str_eq(name, "Gt") then
+    5
+  elif str_eq(name, "Ge") then
+    6
+  elif str_eq(name, "Eqf") then
+    7
+  elif str_eq(name, "Nef") then
+    8
+  elif str_eq(name, "Ltf") then
+    9
+  elif str_eq(name, "Lef") then
+    10
+  elif str_eq(name, "Gtf") then
+    11
+  elif str_eq(name, "Gef") then
+    12
+  elif str_eq(name, "PrintF") then
+    13
+  elif str_eq(name, "PrintS") then
+    14
+  elif str_eq(name, "PrintNl") then
+    15
+  elif str_eq(name, "Srand") then
+    16
+  elif str_eq(name, "Addf") then
+    17
+  else
+    error(1)
+
+fn measure(
+  sel : Int,
+  i : Int,
+  j : Int,
+  x : Float,
+  y : Float,
+  s : String
+) : Int ! {IO} =
+  if sel == 0 then
+    0
+  elif sel == 1 then
+    as_bit(m_eq(i, j))
+  elif sel == 2 then
+    as_bit(m_ne(i, j))
+  elif sel == 3 then
+    as_bit(m_lt(i, j))
+  elif sel == 4 then
+    as_bit(m_le(i, j))
+  elif sel == 5 then
+    as_bit(m_gt(i, j))
+  elif sel == 6 then
+    as_bit(m_ge(i, j))
+  elif sel == 7 then
+    as_bit(m_eqf(x, y))
+  elif sel == 8 then
+    as_bit(m_nef(x, y))
+  elif sel == 9 then
+    as_bit(m_ltf(x, y))
+  elif sel == 10 then
+    as_bit(m_lef(x, y))
+  elif sel == 11 then
+    as_bit(m_gtf(x, y))
+  elif sel == 12 then
+    as_bit(m_gef(x, y))
+  elif sel == 13 then
+    m_printf(x)
+    0
+  elif sel == 14 then
+    m_prints(s)
+    0
+  elif sel == 15 then
+    m_printnl(s)
+    0
+  elif sel == 16 then
+    m_srand(i)
+    0
+  else
+    as_bit(m_ltf(c_addf(x, y), x))
+
+fn drive(
+  sel : Int,
+  n : Int,
+  acc : Int,
+  i : Int,
+  x : Float,
+  y : Float,
+  s : String
+) : Int ! {IO} =
+  if n == 0 then
+    acc
+  else
+    drive(sel, n - 1, acc + measure(sel, i, n, x, y, s), i, x, y, s)
+
+fn main() : Unit ! {IO, Exn} =
+  let sel = loop_of(prim_read_line())
+  let n = prim_read_int()
+  let i = prim_read_int()
+  println(drive(sel, n, 0, i, to_float(i), to_float(n), "s"))

@@ -1,0 +1,134 @@
+-- | Locals use lexical distance. Keep external names tied to their origin.
+import Data.List (foldl, map, concat_map)
+import Data.Map (map_insert, map_empty, map_lookup, map_lookup_default)
+import Data.String (index_of, str_join, str_slice)
+import Syntax.Ast (..)
+import Fingerprint (frame)
+
+-- | An immutable environment, extended separately for each scope.
+pub type LexicalScope = LexicalScope {
+  origin: String,
+  locals: List(String),
+  globals: Map(String, String),
+  globs: List(String)
+}
+
+fn import_item(env : LexicalScope, it : Item) =
+  match it of
+    IImport {
+      path = parts,
+      mod_alias = nickname,
+      names = names,
+      glob = glob,
+      reexport = _,
+      span = _,
+    } =>
+      let origin = str_join(".", parts)
+      let ids =
+        match names of
+          Some(ns) =>
+            foldl(\(m, n) -> map_insert(n, "{origin}.{n}", m), env.globals, ns)
+          None => env.globals
+      let bound =
+        match nickname of
+          Some(a) => map_insert(a, origin, ids)
+          None => ids
+      { env
+      | globals = bound
+      , globs = if glob then Cons(origin, env.globs) else env.globs
+      }
+    _ => env
+
+fn declared(it : Item) =
+  match it of
+    IDecl { decl = d, declkind = _, vis = _, dep = _ } => [d.name]
+    IData {
+      nt = _,
+      name = n,
+      params = _,
+      param_kinds = _,
+      ctors = cs,
+      derivs = _,
+      span = _,
+      vis = _,
+      dep = _,
+    } =>
+      Cons(n, map(\(c : Ctor) -> c.name, cs))
+    IEffect { name = n, params = _, ops = ops, span = _, vis = _, dep = _ } =>
+      Cons(n, map(\(op : EffOp) -> op.name, ops))
+    IError { name = n, arg_types = _, span = _, vis = _, dep = _ } => [n]
+    IPattern {
+      name = n,
+      params = _,
+      forty = _,
+      viewfn = _,
+      makefn = _,
+      span = _,
+      vis = _,
+      dep = _,
+    } =>
+      [n]
+    IClass {
+      name = n,
+      param = _,
+      supers = _,
+      methods = ms,
+      span = _,
+      vis = _,
+      dep = _,
+    } =>
+      Cons(n, map(\(m : Method) -> m.name, ms))
+    _ => []
+
+-- | Explicit imports share a qualified name. Declarations in this file shadow them.
+pub fn environment(file : String, items : List(Item)) : LexicalScope =
+  let env = foldl(
+      import_item,
+      LexicalScope {
+        origin = file,
+        locals = [],
+        globals = map_empty,
+        globs = []
+      },
+      items,
+    )
+  let ids = foldl(
+      \(m, n) -> map_insert(n, "{file}:{n}", m),
+      env.globals,
+      concat_map(declared, items),
+    )
+  { env | globals = ids }
+
+-- | The nearest name wins.
+pub fn bind_names(env : LexicalScope, names : List(String)) : LexicalScope =
+  { env | locals = foldl(\(xs, n) -> Cons(n, xs), env.locals, names) }
+
+fn distance(ns : List(String), name : String, i : Int) =
+  match ns of
+    [] => None
+    n :: rest =>
+      if n == name then
+        Some(i)
+      else
+        distance(rest, name, i + 1)
+
+-- | Wildcard imports are treated conservatively as a joint search context.
+pub fn global(env : LexicalScope, n : String) : String =
+  match map_lookup(n, env.globals) of
+    Some(v) => v
+    None =>
+      let dot = index_of(".", n)
+      if dot > 0 then
+        let head = str_slice(n, 0, dot)
+        let tail = str_slice(n, dot, byte_len(n))
+        "{map_lookup_default(head, head, env.globals)}{tail}"
+      elif env.globs == [] then
+        n
+      else
+        frame(Cons(n, env.globs))
+
+-- | Keep references to different binders distinct, including shadowed ones.
+pub fn reference(env : LexicalScope, n : String) : (String, String) =
+  match distance(env.locals, n, 0) of
+    Some(i) => ("local", show(i))
+    None => ("global", global(env, n))

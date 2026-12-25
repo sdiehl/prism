@@ -8,7 +8,7 @@ A tiny deterministic byte pipeline that pressure-tests run lineage end to end. I
 - `settings.pr` - builds the pipeline input from a grayscale threshold and a survey tile list using `Config`.
 - `config.json` - the run config: a `threshold` integer and the ordered `tiles` list (tile names without extension).
 - `tiles/<name>.gray` - the raw grayscale tiles (see the format below).
-- `summary.json`, `run.replay`, `run.plineage` - generated outputs, git-ignored.
+- `summary.json`, `run.replay`, `run.prl` - generated outputs, git-ignored.
 
 ## Generate the settings
 
@@ -56,18 +56,18 @@ Run these from this directory (the pipeline resolves paths relative to the worki
 
 ```sh
 # 1. record a run, emitting a replay trace and a lineage sidecar
-prism run pipeline.pr --record run.replay --lineage run.plineage
+prism run pipeline.pr --record run.replay --lineage run.prl
 
 # 2. explain the written output from the sidecar alone (no source needed)
-prism lineage why run.plineage summary.json
+prism lineage why run.prl summary.json
 
 # 3. change one tile, re-record, and diff: only that tile plus its downstream move
 printf '\x11\x20\x30\x40\x60\x80\xa0\xc8' > tiles/north.gray
-prism run pipeline.pr --record run.replay --lineage new.plineage
-prism diff run.plineage new.plineage
+prism run pipeline.pr --record run.replay --lineage new.prl
+prism diff run.prl new.prl
 
 # 4. verify a run reproduces its recorded trace, stdout, and file digests
-prism lineage verify --replay run.plineage
+prism lineage verify --replay run.prl
 ```
 
 Step 3 moves `input-file tiles/north.gray` and its downstream (`trace`, `stdout`, `file-write summary.json`) and leaves `config.json`, `tiles/south.gray`, and `tiles/delta.gray` preserved; `prism diff` exits nonzero so it can gate CI.

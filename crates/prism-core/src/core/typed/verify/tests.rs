@@ -596,6 +596,61 @@ fn rejects_constructor_tag_and_field_drift() {
 }
 
 #[test]
+fn operation_local_type_is_scoped_to_its_arm() {
+    let local = Sym::new("a");
+    let operation_name = Sym::new("get");
+    let effect_name = Sym::new("State");
+    let mut env = VerifyEnv::new();
+    env.insert_operation(
+        operation_name,
+        OperationSig::new(
+            vec![CoreQuantifier::Type(local)],
+            Vec::new(),
+            source(Type::Var(local)),
+            Label::bare(effect_name),
+        ),
+    );
+    let handled = TypedComp::new(
+        CompSig::new(source(Type::Int), EffRow::singleton(effect_name)),
+        TypedCompKind::Do {
+            operation: operation_name,
+            instantiation: vec![CoreInstantiation::Type(Type::Int)],
+            args: Vec::new(),
+        },
+    );
+    let outer = pure(source(Type::Int));
+    let check = |name| {
+        let resume = TypedBinder::new(
+            Sym::new("resume"),
+            CoreType::Thunk(Box::new(pure(CoreType::Function(Box::new(
+                CoreFnSig::new(Vec::new(), vec![source(Type::Var(name))], outer.clone()),
+            ))))),
+        );
+        let arm = TypedHandleOp::new(
+            operation_name,
+            vec![CoreInstantiation::Type(Type::Var(name))],
+            Vec::new(),
+            resume,
+            return_value(value(Type::Int, TypedValueKind::Int(0))),
+        );
+        let clauses = TypedHandler::new(vec![arm]).unwrap();
+        let body = TypedComp::new(
+            outer.clone(),
+            TypedCompKind::Handle {
+                body: Box::new(handled.clone()),
+                return_binder: None,
+                return_body: None,
+                finally_body: None,
+                ops: clauses,
+            },
+        );
+        verify(function::<Elaborated>(&body), &env).is_ok()
+    };
+    assert!(check(local));
+    assert!(!check(Sym::new("undeclared")));
+}
+
+#[test]
 fn checks_handler_residual_rows_and_resumption_type() {
     let operation_name = Sym::new("get");
     let effect_name = Sym::new("State");

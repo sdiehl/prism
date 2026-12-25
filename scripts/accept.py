@@ -52,6 +52,9 @@ REFUSED_ENV = ("PRISM_GATE_CACHE", "PRISM_SHARD_TOTAL", "PRISM_SENTINEL_CORPUS")
 # matching clang when the ambient one is a different LLVM.
 KEPT_ENV = ("PRISM_CC",)
 
+# The usage golden a package may commit at its root.
+USAGE_SUMMARY = "usage-summary.md"
+
 PACKAGES = (
     "tzdb",
     "typst",
@@ -161,6 +164,10 @@ def package_references(env: dict[str, str]) -> int:
         ):
             if status := run(arguments, env=env):
                 return status
+        # A package that commits a usage summary has it rewritten with its docs.
+        if (ROOT / path / USAGE_SUMMARY).exists():
+            if status := run([prism, "pkg", "accept-usage", path], env=env):
+                return status
     return 0
 
 
@@ -200,6 +207,10 @@ FAMILIES: tuple[tuple[str, Callable[[str], bool]], ...] = (
     ("optimizer baseline", lambda p: p == "tests/optimizer_baseline.txt"),
     ("stdlib reference", lambda p: p.startswith("docs/src/stdlib/")),
     ("prepared prelude", lambda p: p == "src/driver/prepared_prelude.tsv"),
+    (
+        "package usage summaries",
+        lambda p: p.startswith("packages/") and p.endswith("/" + USAGE_SUMMARY),
+    ),
     (
         "package references",
         lambda p: p.startswith("docs/src/packages/")

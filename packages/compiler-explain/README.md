@@ -31,3 +31,14 @@ Timings cover the whole uninstrumented process with runtime statistics enabled. 
 ## Library
 
 `Compiler.Explain.query` consumes a reference `dump lowered-json` capture. `explain` accepts a projected body, `with_profile` joins observations and `rank_misses` orders executed sites by fresh cells. `Compiler.Compare.compare_runs` takes a function name and two profile strings. Both modules expose text and versioned JSON renderers. Profiles are local measurements, with no authentication or cross-rewrite source history.
+
+## Replay a compiler rebuild
+
+From prism-in-prism, run `just rebuild-evidence BASELINE IMAGE OUT` on a trusted, flattened native bootstrap and an installed candidate. It compares the two frontends on the same input, emits raw Core, checks the instrumented LLVM against the build and saves all four query reports. To replay the finding from this package, run
+
+```sh
+prism examples/Rebuild.pr -o reader
+./reader OUT/{alloc,effect,rebuild,slower,baseline,current}.json
+```
+
+The reader checks the evidence digests and reproduces the comparison. Site counts cover the named function. Whole-run counts include specialized workers.

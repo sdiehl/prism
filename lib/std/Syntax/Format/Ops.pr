@@ -10,7 +10,7 @@ import Syntax.Ast (..)
 -- lint: allow-file(L0108)
 
 -- | Binding strength of a binary operator; a larger number binds tighter.
-pub fn binop_prec(op : String) : Int =
+pub fn binop_prec(op : String) : Int @ bounded_stack =
   if op == "||" then
     1
   elif op == "&&" then
@@ -48,7 +48,7 @@ pub let level_default : Int = 3
 pub let level_top : Int = 4
 
 -- | The loosest slot an expression can occupy without parentheses.
-pub fn level(e : Expr) : Int =
+pub fn level(e : Expr) : Int @ {bounded_stack, noalloc} =
   match e of
     EMatch(_, _) => level_top
     EIf(_, _, _) => level_top
@@ -89,7 +89,8 @@ pub fn neg_operand_needs_paren(e : Expr) : Bool =
     EPathJoin(_, _) => true
     _ => low_prec_operand(e)
 
-fn is_cmp(op : String) : Bool = binop_prec(op) == 3 || binop_prec(op) == 4
+fn is_cmp(op : String) : Bool @ bounded_stack =
+  binop_prec(op) == 3 || binop_prec(op) == 4
 
 -- | Whether `e` needs parentheses as the left operand of `parent`.
 pub fn needs_left_paren(e : Expr, parent : String) : Bool =

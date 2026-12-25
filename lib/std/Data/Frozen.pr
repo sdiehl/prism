@@ -40,7 +40,7 @@ pub fn fz_thaw(xs : Frozen(a)) : Array(a) @ noalloc =
     Frz(arr) => arr
 
 -- | The element count. Time complexity: O(1).
-pub fn fz_len(borrow xs : Frozen(a)) : Int =
+pub fn fz_len(borrow xs : Frozen(a)) : Int @ bounded_stack =
   match xs of
     Frz(arr) => array_len(arr)
 

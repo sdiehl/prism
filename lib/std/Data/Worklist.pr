@@ -7,7 +7,8 @@ import Data.List (foldl)
 opaque type Worklist(k) = Pending(Deque(k), Map(k, Unit))
 
 -- | Start with no work.
-pub fn work_empty() : Worklist(k) = Pending(deque_empty(), set_empty)
+pub fn work_empty() : Worklist(k) @ bounded_stack =
+  Pending(deque_empty(), set_empty)
 
 -- | Ignore a repeated key while it is pending.
 pub fn work_push(q : Worklist(k), key : k) : Worklist(k) given Ord(k) =

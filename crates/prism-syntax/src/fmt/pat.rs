@@ -8,7 +8,7 @@ use marginalia::pretty::{
 };
 
 use super::lit::{fmt_char, fmt_float};
-use super::{tuple_items, INDENT, LINE_WIDTH};
+use super::{tuple_items, Fmt, INDENT, LINE_WIDTH};
 use crate::ast::{Pattern, S};
 use crate::kw;
 use crate::names::{CONS, NIL};
@@ -17,13 +17,13 @@ use prism_common::worklist::{self, Descend, Stack, Stk};
 // Alternatives of an or-pattern always print on one line: `|` has no bracketing
 // delimiter to break against, so a wrapped alternation would not round-trip to
 // the same layout and the formatter would stop being idempotent.
-async fn or_doc(stk: &mut Stk, alts: &[S<Pattern>]) -> Doc {
+async fn or_doc(fmt: &Fmt<'_>, stk: &mut Stk, alts: &[S<Pattern>]) -> Doc {
     let mut items: Vec<Doc> = Vec::with_capacity(alts.len() * 2 - 1);
     for (i, a) in alts.iter().enumerate() {
         if i > 0 {
             items.push(text(format!(" {} ", kw::BAR)));
         }
-        items.push(child(stk, a).await);
+        items.push(child(fmt, stk, a).await);
     }
     concat(items)
 }
@@ -57,13 +57,13 @@ fn closed_list(p: &S<Pattern>) -> Option<Vec<&S<Pattern>>> {
 // other spine as `a :: b :: rest`. Patterns have no grouping parens, so a cons
 // cell whose operand would need them (an open cons head, or an alternation on
 // either side) keeps the explicit constructor.
-async fn list_doc(stk: &mut Stk, p: &S<Pattern>) -> Option<Doc> {
+async fn list_doc(fmt: &Fmt<'_>, stk: &mut Stk, p: &S<Pattern>) -> Option<Doc> {
     if let Some(elems) = closed_list(p) {
         return Some(block(
             lbracket(),
             rbracket(),
             &comma(),
-            worklist::map(elems, async |e| child(stk, e).await).await,
+            worklist::map(elems, async |e| child(fmt, stk, e).await).await,
         ));
     }
     let mut heads = Vec::new();
@@ -82,24 +82,24 @@ async fn list_doc(stk: &mut Stk, p: &S<Pattern>) -> Option<Doc> {
     }
     let mut items: Vec<Doc> = Vec::with_capacity(heads.len() * 2 + 1);
     for h in heads {
-        items.push(child(stk, h).await);
+        items.push(child(fmt, stk, h).await);
         items.push(text(format!(" {} ", kw::COLON_COLON)));
     }
-    items.push(child(stk, cur).await);
+    items.push(child(fmt, stk, cur).await);
     Some(concat(items))
 }
 
-async fn pat_doc(stk: &mut Stk, p: &S<Pattern>) -> Doc {
+async fn pat_doc(fmt: &Fmt<'_>, stk: &mut Stk, p: &S<Pattern>) -> Doc {
     if is_nil(&p.node) {
         return text(format!("{}{}", kw::LBRACKET, kw::RBRACKET));
     }
-    if let Some(d) = list_doc(stk, p).await {
+    if let Some(d) = list_doc(fmt, stk, p).await {
         return d;
     }
     match &p.node {
         Pattern::Wild => text("_"),
         Pattern::Var(x) => text(x.clone()),
-        Pattern::Int(n) => text(n.to_string()),
+        Pattern::Int(n) => text(fmt.lit_text(p.span, || n.to_string())),
         Pattern::Float(f) => text(fmt_float(*f)),
         Pattern::Char(c) => text(fmt_char(*c)),
         Pattern::Bool(b) => text(b.to_string()),
@@ -110,7 +110,7 @@ async fn pat_doc(stk: &mut Stk, p: &S<Pattern>) -> Doc {
                 lparen(),
                 rparen(),
                 &comma(),
-                worklist::map(subs, async |e| child(stk, e).await).await,
+                worklist::map(subs, async |e| child(fmt, stk, e).await).await,
             ),
         ]),
         Pattern::Tuple(subs) => block(
@@ -118,13 +118,13 @@ async fn pat_doc(stk: &mut Stk, p: &S<Pattern>) -> Doc {
             rparen(),
             &comma(),
             tuple_items(
-                worklist::map(subs, async |e| child(stk, e).await).await,
+                worklist::map(subs, async |e| child(fmt, stk, e).await).await,
                 false,
             ),
         ),
         Pattern::Record(name, fields, spread) => {
             let mut items: Vec<Doc> = worklist::map(fields, async |(f, sub)| {
-                concat([text(format!("{f} = ")), child(stk, sub).await])
+                concat([text(format!("{f} = ")), child(fmt, stk, sub).await])
             })
             .await;
             if *spread {
@@ -137,24 +137,24 @@ async fn pat_doc(stk: &mut Stk, p: &S<Pattern>) -> Doc {
                 style.of(lbrace(), rbrace(), &comma(), items),
             ])
         }
-        Pattern::Or(alts) => or_doc(stk, alts).await,
+        Pattern::Or(alts) => or_doc(fmt, stk, alts).await,
     }
 }
 
-async fn child(stk: &mut Stk, p: &S<Pattern>) -> Doc {
-    stk.descend(|stk| pat_doc(stk, p)).await
+async fn child(fmt: &Fmt<'_>, stk: &mut Stk, p: &S<Pattern>) -> Doc {
+    stk.descend(|stk| pat_doc(fmt, stk, p)).await
 }
 
-fn document(p: &S<Pattern>) -> Doc {
-    Stack::new().enter(|stk| pat_doc(stk, p)).finish()
+fn document(fmt: &Fmt<'_>, p: &S<Pattern>) -> Doc {
+    Stack::new().enter(|stk| pat_doc(fmt, stk, p)).finish()
 }
 
-pub(super) fn fmt_pat_inline(p: &S<Pattern>) -> String {
-    super::render_doc(group(document(p)), |d| pretty_at(d, usize::MAX, 0))
+pub(super) fn fmt_pat_inline(fmt: &Fmt<'_>, p: &S<Pattern>) -> String {
+    super::render_doc(group(document(fmt, p)), |d| pretty_at(d, usize::MAX, 0))
 }
 
-pub(super) fn fmt_pat(p: &S<Pattern>, indent: usize) -> String {
-    super::render_doc(document(p), |d| {
+pub(super) fn fmt_pat(fmt: &Fmt<'_>, p: &S<Pattern>, indent: usize) -> String {
+    super::render_doc(document(fmt, p), |d| {
         pretty_at(d, LINE_WIDTH, indent * INDENT.len())
     })
 }

@@ -1,8 +1,9 @@
--- A tour of the prelude string utilities and the hash-table word counter.
+-- A tour of the prelude string utilities and an ordered-map word counter.
 -- Everything is hard-coded and deterministic: we trim and re-case a phrase,
 -- probe it with the prefix/suffix/substring predicates, locate a needle with
--- index_of, then fold a word list into a HashMap(Int) of frequencies. Keys are
--- sorted before printing so the line order is fixed.
+-- index_of, then fold a word list into a `Map(String, Int)` of frequencies.
+-- Every `Data.Map` operation takes the map last, so the accumulator sits at the
+-- end of each call, and the keys come back in order with no sort.
 --
 -- Prints:
 --   trim:        [hello, Prism]
@@ -18,10 +19,12 @@
 --   size:  5
 --   keys:  cat mat on sat the
 
-fn tally(m : HashMap(Int), ws : List(String)) : HashMap(Int) =
-  match ws of
-    [] => m
-    w :: rest => tally(hm_insert(m, w, hm_get_or(0, m, w) + 1), rest)
+import Data.Map (
+  map_empty, map_insert_with, map_lookup_default, map_size, map_keys
+)
+
+fn tally(ws : List(String)) : Map(String, Int) =
+  foldl(\(m, w) -> map_insert_with(\(a, b) -> a + b, w, 1, m), map_empty, ws)
 
 fn main() : Unit ! {IO} =
   let phrase = "  hello, Prism  "
@@ -34,9 +37,9 @@ fn main() : Unit ! {IO} =
   println("contains:    {contains("Prism", clean)}")
   println("index_of:    {index_of("Prism", clean)}")
   let words = ["the", "cat", "sat", "on", "the", "mat", "the", "cat"]
-  let freq = tally(hm_new(), words)
-  println("the:   {hm_get_or(0, freq, "the")}")
-  println("cat:   {hm_get_or(0, freq, "cat")}")
-  println("mat:   {hm_get_or(0, freq, "mat")}")
-  println("size:  {hm_size(freq)}")
-  println("keys:  {str_join(" ", sort_by_ord(hm_keys(freq)))}")
+  let freq = tally(words)
+  println("the:   {map_lookup_default("the", 0, freq)}")
+  println("cat:   {map_lookup_default("cat", 0, freq)}")
+  println("mat:   {map_lookup_default("mat", 0, freq)}")
+  println("size:  {map_size(freq)}")
+  println("keys:  {str_join(" ", map_keys(freq))}")

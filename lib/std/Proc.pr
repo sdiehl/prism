@@ -176,7 +176,10 @@ let proc_varint_base : Int = 128
 
 -- | `program` with `arguments`, inheriting the environment, with no input, both
 -- streams captured up to `default_capture`, and no deadline.
-pub fn command(program : String, arguments : List(String)) : Command =
+pub fn command(
+  program : String,
+  arguments : List(String)
+) : Command @ bounded_stack =
   Command {
     program = program,
     arguments = arguments,
@@ -195,13 +198,13 @@ pub fn exec(program : String, arguments : List(String)) : Outcome ! {Proc} =
 
 -- | The captured standard output of a run that exited with code 0, or the status
 -- of one that did not.
-pub fn check(o : Outcome) : Result(Buf, ExitStatus) =
+pub fn check(o : Outcome) : Result(Buf, ExitStatus) @ bounded_stack =
   match o.status of
     Exited(0) => Ok(o.out)
     s => Err(s)
 
 -- | `stages` as a pipeline with no deadline.
-pub fn pipeline(stages : List(Command)) : Pipeline =
+pub fn pipeline(stages : List(Command)) : Pipeline @ bounded_stack =
   Pipeline { stages = stages, deadline_ms = None }
 
 -- | The output of a pipeline whose last stage exited with code 0, whatever the
@@ -232,7 +235,7 @@ pub fn check_pipefail(r : PipelineResult) : Result(Buf, StageFailure) =
     Some(f) => Err(f)
 
 -- | Captured bytes as text, when they are valid UTF-8.
-pub fn text(b : Buf) : Option(String) =
+pub fn text(b : Buf) : Option(String) @ bounded_stack =
   if buf_utf8_valid(b) then
     Some(string_of_buf(b))
   else
@@ -368,7 +371,7 @@ fn proc_last_failure(
           Some(StageFailure { stage = i, status = s }),
         )
 
-fn proc_refused(e : ProcError) : Outcome =
+fn proc_refused(e : ProcError) : Outcome @ bounded_stack =
   Outcome { status = SpawnFailed(e), out = buf_empty(), err = buf_empty() }
 
 fn proc_output_ok(o : Output) : Bool =
@@ -376,7 +379,7 @@ fn proc_output_ok(o : Output) : Bool =
     Discard => true
     Capture(n) => n >= 0 && n <= max_capture
 
-fn proc_deadline_ok(d : Option(Int)) : Bool =
+fn proc_deadline_ok(d : Option(Int)) : Bool @ {bounded_stack, noalloc} =
   match d of
     None => true
     Some(ms) => ms >= 0
@@ -433,7 +436,7 @@ fn proc_repeat(x : a, n : Int) : List(a) =
 -- The request codec. Every integer is an unsigned LEB128 varint and every string
 -- or byte run is its length followed by its bytes; the layout is private to this
 -- module and the two hosts, and its first field is a version.
-fn proc_uv(b : Buf, n : Int) : Buf =
+fn proc_uv(b : Buf, n : Int) : Buf @ bounded_stack =
   if n < proc_varint_base then
     buf_push(b, n)
   else
@@ -442,7 +445,7 @@ fn proc_uv(b : Buf, n : Int) : Buf =
         n / proc_varint_base,
       )
 
-fn proc_str(b : Buf, s : String) : Buf =
+fn proc_str(b : Buf, s : String) : Buf @ bounded_stack =
   buf_append_str(proc_uv(b, byte_len(s)), s)
 
 fn proc_strs(b : Buf, xs : List(String)) : Buf =
@@ -462,7 +465,7 @@ fn proc_edits(b : Buf, es : List(EnvEdit)) : Buf =
       proc_edits(proc_str(proc_str(proc_uv(b, 0), k), v), rest)
     UnsetVar(k) :: rest => proc_edits(proc_str(proc_uv(b, 1), k), rest)
 
-fn proc_output(b : Buf, o : Output) : Buf =
+fn proc_output(b : Buf, o : Output) : Buf @ bounded_stack =
   match o of
     Discard => proc_uv(b, 0)
     Capture(n) => proc_uv(proc_uv(b, 1), n)
@@ -485,7 +488,7 @@ fn proc_stages(b : Buf, cs : List(Command)) : Buf =
     [] => b
     c :: rest => proc_stages(proc_stage(b, c), rest)
 
-fn proc_deadline(b : Buf, d : Option(Int)) : Buf =
+fn proc_deadline(b : Buf, d : Option(Int)) : Buf @ bounded_stack =
   match d of
     None => proc_uv(b, 0)
     Some(ms) => proc_uv(b, ms + 1)
@@ -613,5 +616,5 @@ fn proc_get_bufs(b : Buf, i : Int, n : Int) : (List(Buf), Int) =
     let (rest, k) = proc_get_bufs(b, j, n - 1)
     (Cons(x, rest), k)
 
-fn proc_aborted() : Outcome =
+fn proc_aborted() : Outcome @ bounded_stack =
   Outcome { status = Aborted(HostError), out = buf_empty(), err = buf_empty() }

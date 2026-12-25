@@ -34,6 +34,7 @@
 # inputs (pipeline.pr, config.json, tiles/) are committed, the artifacts are not.
 /examples/lineage_tiles/summary.json
 /examples/lineage_tiles/*.replay
+/examples/lineage_tiles/*.prl
 /examples/lineage_tiles/*.plineage
 /examples/spectra-deck/target/
 # Local private-workflow helper scripts: kept on disk, never shipped (they drive

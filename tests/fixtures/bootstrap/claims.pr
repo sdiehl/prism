@@ -1,0 +1,25 @@
+fn keep(x : Int) : Int @ noalloc = x
+
+fn tally(n : Int, acc : Int) : Int @ bounded_stack =
+  if n == 0 then
+    acc
+  else
+    tally(n - 1, acc + 1)
+
+fn pick(flag : Bool, x : a, y : a) : a @ {bounded_stack, noalloc} =
+  if flag then
+    x
+  else
+    y
+
+fn hand(xs : List(Int)) : List(Int) @ linear = xs
+
+fip fn through(x : Int) : Int = x
+
+fbip fn same(x : Int) : Int = x
+
+replayable fn twice(x : Int) : Int = x + x
+
+fn uses(n : Int) : Int = keep(tally(pick(true, n, 0), twice(same(through(0)))))
+
+fn passes(xs : List(Int)) : List(Int) = hand(xs)

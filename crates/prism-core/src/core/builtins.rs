@@ -525,6 +525,12 @@ builtins! {
     // stage's output, and each stage's error stream. The host owns every pipe
     // between stages, so none of them is a value a program can hold.
     ProcPipeline "prim_proc_pipeline" "ProcPipeline" 152 RAW surface 1 Str "(Buf) -> Buf ! {IO}" flags [OffPlatform];
+    // One filesystem operation behind `Std.Filesystem`: the argument is an
+    // encoded request (the operation and its one or two paths) and the answer an
+    // encoded code, a line of why, and the bytes the operation produced. The
+    // host does the whole operation in this one call, so a recorded trace holds
+    // it as one frame.
+    FsCall "prim_fs_call" "FsCall" 164 RAW surface 1 Str "(Buf) -> Buf ! {IO}" flags [OffPlatform];
     ShowInt "show_int" "ShowInt" 24 RAW surface 1 Str "(Int) -> String";
     ShowI64 "show_i64" "ShowI64" 25 RAW surface 1 Str "(I64) -> String";
     ShowU64 "show_u64" "ShowU64" 26 RAW surface 1 Str "(U64) -> String";
@@ -914,6 +920,7 @@ mod tag_tests {
                 (Builtin::KontResume, "KontResume"),
                 (Builtin::ProcCollect, "ProcCollect"),
                 (Builtin::ProcPipeline, "ProcPipeline"),
+                (Builtin::FsCall, "FsCall"),
                 (Builtin::ShowInt, "ShowInt"),
                 (Builtin::ShowI64, "ShowI64"),
                 (Builtin::ShowU64, "ShowU64"),

@@ -8,7 +8,7 @@ import Syntax.Parse.Build (..)
 import Syntax.Parse.Support (surface_float, surface_int)
 
 -- The byte length of an integer literal's width suffix, `i64` or `u64`.
-fn pattern_suffix_len() : Int = 3
+fn pattern_suffix_len() : Int @ {bounded_stack, noalloc} = 3
 
 -- | Lower an integer literal pattern, splitting off its width suffix and
 -- folding a leading minus into the digits.

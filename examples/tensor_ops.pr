@@ -3,7 +3,9 @@
 -- sums in row-major source-loop order, so the printed values are bit-identical on
 -- the interpreter and the native backend. `main` has no effect annotation, so the
 -- `Fail` raised by the shape/contiguity checks is inferred and absorbed at entry.
-import Data.Tensor (..)
+import Data.Tensor (
+  from_list, matmul, sum_all, add, mul, mean, sum_axis, mean_axis
+)
 
 fn main() =
   -- A 2x3 matrix and a 3x2 matrix.

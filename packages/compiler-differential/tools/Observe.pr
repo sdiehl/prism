@@ -1,0 +1,32 @@
+-- | Run a trusted fixture in its prepared directory. Keep the complete
+-- streams, including NUL and non-UTF8 bytes, independent of pipe chunking.
+import Proc (command, run_proc, Clean, SetVar, Exited)
+import Test.Observation (observe)
+import Wire (bytes_of_buf)
+import Data.Bytes (hex_encode)
+
+let blocked = 2
+
+let deadline_ms = 10000
+
+let capacity = 1048576
+
+fn main() =
+  let cmd = command("./program", [])
+  let edits = [
+      SetVar("HOME", "."),
+      SetVar("TMPDIR", "."),
+      SetVar("TZ", "UTC"),
+      SetVar("LC_ALL", "C"),
+    ]
+  let r = run_proc(
+      \() -> observe({ cmd | base_env = Clean, env_edits = edits }, deadline_ms, capacity),
+    )
+  match r.status of
+    Exited(code) =>
+      println(code)
+      println(hex_encode(bytes_of_buf(r.out)))
+      println(hex_encode(bytes_of_buf(r.err)))
+    other =>
+      eprintln(show(other))
+      exit(blocked)

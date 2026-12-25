@@ -72,7 +72,7 @@ pub fn path(s : String) : Result(Path, PathError) =
 
 -- Bytes, not codepoints: a separator and a NUL are single bytes in UTF-8 and
 -- never occur inside a multi-byte sequence, so a byte walk finds exactly them.
-fn path_has_nul(s : String, i : Int) : Bool =
+fn path_has_nul(s : String, i : Int) : Bool @ bounded_stack =
   if i >= byte_len(s) then
     false
   elif byte_at(s, i) == path_nul then
@@ -94,7 +94,7 @@ fn path_split(
   else
     path_split(s, start, i + 1, acc)
 
-fn path_keep(seg : String, acc : List(String)) : List(String) =
+fn path_keep(seg : String, acc : List(String)) : List(String) @ bounded_stack =
   if seg == "" || seg == "." then
     acc
   else
@@ -112,7 +112,7 @@ fn path_keep(seg : String, acc : List(String)) : List(String) =
 pub fn relative(names : List(String)) : Path = Path(false, path_names(names))
 
 -- | The root directory.
-pub fn root() : Path = Path(true, Nil)
+pub fn root() : Path @ bounded_stack = Path(true, Nil)
 
 fn path_names(names : List(String)) : List(String) =
   match names of
@@ -145,12 +145,12 @@ pub fn path_str(p : Path) : String =
     Path(false, cs) => str_join("/", cs)
 
 -- | Is the path rooted?
-pub fn is_absolute(p : Path) : Bool =
+pub fn is_absolute(p : Path) : Bool @ {bounded_stack, noalloc} =
   match p of
     Path(abs, _) => abs
 
 -- | The components, in order. The root is not a component.
-pub fn components(p : Path) : List(String) =
+pub fn components(p : Path) : List(String) @ {bounded_stack, noalloc} =
   match p of
     Path(_, cs) => cs
 

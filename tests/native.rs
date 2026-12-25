@@ -44,6 +44,8 @@ fn interpreter_memo_round_trips() {
 #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
 #[path = "native/aggregate_abi.rs"]
 mod aggregate_abi;
+#[path = "native/allocation_free.rs"]
+mod allocation_free;
 
 #[path = "native/compiler_cache.rs"]
 mod compiler_cache;

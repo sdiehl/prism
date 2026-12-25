@@ -25,7 +25,7 @@ use std::path::{Path, PathBuf};
 use marginalia::Span;
 
 use crate::core::fbip::borrow_sigs;
-use crate::core::{fip_annots, hash_program, HASH_PREFIX_HEX};
+use crate::core::{fip_keywords, hash_program, HASH_PREFIX_HEX};
 use crate::error::{ErrKind, Error};
 use crate::parse::parse;
 use crate::resolve::Root;
@@ -68,7 +68,7 @@ fn derive_with_spans(
     let (program, checked, core) = elaborated(full, roots)?;
     let defs = hash_program(
         &core,
-        &hash_meta(&checked, &borrow_sigs(&program), &fip_annots(&program)),
+        &hash_meta(&checked, &borrow_sigs(&program), &fip_keywords(&program)),
     );
     let mut manifest = LockManifest::empty();
     let mut spans = BTreeMap::new();
