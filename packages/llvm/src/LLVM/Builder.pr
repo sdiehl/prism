@@ -120,11 +120,13 @@ pub fn define_with(
             let next = { s | labels = set_insert(dest, s.labels), label = dest, closed = false, ordinary = false }
             (next, k(()))
       append_inst(inst) resume k =>
-        More(\(s : FunctionState) -> record(s, inst, s.next, (), k))
+        More() fn(s : FunctionState)
+          record(s, inst, s.next, (), \(answer) -> k(answer))
       assign_value(e, t) resume k =>
         More() fn(s : FunctionState)
           let id = "v{s.next}"
-          record(s, Assign(id, e), s.next + 1, Local(t, id), k)
+          record(s, Assign(id, e), s.next + 1, Local(t, id)) fn(answer)
+            k(answer)
       finish(term) resume k =>
         More() fn(s : FunctionState)
           if s.closed then

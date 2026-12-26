@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.38.0 - Mistletoe
+
+- Prism's recursive improvement loop sped up its own compiler and shrank the frontend executable by 23.5%.
+- I estimate that development now moves 8× faster.
+- The self-hosted optimizer reproduces its binaries at O0, O1 and O2.
+- `compiler-differential` reduces optimizer failures to replayable cases.
+- Prism now compiles itself directly to ARM64 machine code on macOS, bypassing LLVM code generation.
+- Prism builds and queries its own content-addressed semantic graph and checks patches against it.
+- Effect handlers and higher-order functions specialize into direct calls.
+- List fusion eliminates intermediate list allocations for eligible pure callbacks.
+- Dead stripping cut a small macOS executable from 96 KB to 37 KB.
+- Effect lowering preserves callback rows and stored resumptions.
+- The runtime supports musl Linux.
+
 ## 0.37.0 - Poinsettia
 
 - Prism tests its own compiler in a recursive improvement loop.

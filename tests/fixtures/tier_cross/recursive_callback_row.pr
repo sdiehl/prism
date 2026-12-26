@@ -1,0 +1,16 @@
+alias Callback(a, e) = (a) -> Option(a) ! {| e}
+
+fn next(f : Callback(Int, e)) : Callback(Int, e) =
+  \(x) -> if x == 0 then Some(x) else f(x - 1)
+
+fn compose(s : Callback(Int, e), f : Callback(Int, e)) : Callback(Int, e) =
+  \(x) -> match s(x) of { None => None, Some(y) => f(y) }
+
+fn walk(s : Callback(Int, e)) : Callback(Int, e) =
+  \(x) -> compose(s, next(\(y) -> walk(s)(y)))(x)
+
+fn visit(x : Int) : Option(Int) ! {IO} =
+  println(x)
+  Some(x)
+
+fn main() = println(show(walk(visit)(2)))

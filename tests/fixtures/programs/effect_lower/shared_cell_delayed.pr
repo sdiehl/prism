@@ -1,0 +1,12 @@
+effect Tick
+  tick() : Int
+
+fn apply(f) = f()
+
+fn clock() = apply(\() -> tick())
+
+fn log(f : () -> Int ! {Tick, IO}) = apply(f)
+
+fn delay(f : () -> Int ! {| e}) = \() -> f()
+
+fn caller(g : () -> Int ! {| e}) = \() -> delay(\() -> apply(g))()

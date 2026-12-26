@@ -1,0 +1,84 @@
+-- | Reduce an ordered set of source fragments. The matrix owns the compiler
+-- invocation and responds to each candidate with the original relation.
+import Data.List (map)
+import Data.Foldable (length)
+import Data.Bytes (string_to_bytes, bytes_length)
+import Json (JArr, JStr, JInt, decode, encode)
+import Test.Reduce (Strategy, reduce_case_by, delete_chunk)
+import Test.Replay (Receipt, replay_reduction)
+import Test.Regression (Fixture, pack_case, unpack_case)
+import Test.Corpus (insert_case)
+import Filesystem (run_filesystem)
+import Path (path)
+import Test.Differential (Agree, Different, Inconclusive)
+
+let inconclusive = 2
+
+fn text(xs) = encode(JArr(xs))
+
+fn key(xs) = blake3(text(xs))
+
+fn child(xs, i) = delete_chunk(xs, length(xs), i)
+
+fn measure(xs) = bytes_length(string_to_bytes(text(xs)))
+
+fn trial(xs) =
+  println(encode(JArr([JStr("probe"), JArr(xs)])))
+  let reply = run_io(\(_) -> read_line())
+  if reply == "agree" then
+    Agree
+  elif reply == "" then
+    exit(inconclusive)
+  elif reply == "blocked" then
+    Inconclusive("blocked")
+  else
+    Different(reply)
+
+fn reduce_input() =
+  let [file, limit, reason, directory] = args() else exit(inconclusive)
+  let Some(budget) = parse_int(limit) else exit(inconclusive)
+  let Ok(JArr(input)) = decode(read_file(file)) else exit(inconclusive)
+  let strategy = Strategy { key = key, size = measure, child = child }
+  let result = reduce_case_by(input, reason, budget, strategy, trial)
+  let receipt = Receipt {
+    original = key(input),
+    reduced = key(result.value),
+    reason = reason,
+    path = result.path
+  }
+  let Ok(xs) = replay_reduction(receipt, input, key, child, trial)
+  else
+    exit(inconclusive)
+  println(encode(JArr([
+      JStr("verified"),
+      JArr(xs),
+      JArr(map(JInt, result.path)),
+      JInt(result.attempts),
+      JInt(result.probes),
+      JInt(result.unknown),
+    ])))
+  store_replay(directory, reason, read_line())
+
+fn store_replay(directory, reason, source) =
+  if source == "" then
+    ()
+  else
+    let Ok(dir) = path(directory) else exit(inconclusive)
+    let payload = pack_case(
+        Fixture { relation = "optimizer", reason = reason, source = source },
+      )
+    let Ok((digest, _)) = run_filesystem(\() -> insert_case(dir, payload))
+    else
+      exit(inconclusive)
+    println(digest)
+
+fn main() =
+  match args() of
+    [file, digest] =>
+      let payload = read_file(file)
+      let Ok(fixture) = unpack_case(payload) else exit(inconclusive)
+      if (blake3(payload) /= digest || fixture.relation /= "optimizer") then
+        exit(inconclusive)
+      else
+        print(fixture.source)
+    _ => reduce_input()

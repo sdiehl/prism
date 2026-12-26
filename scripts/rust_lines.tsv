@@ -13,8 +13,8 @@ crates/prism-cli/src/repl	1802
 crates/prism-cli/src/testing	2544
 crates/prism-common	1772
 crates/prism-compiler	87632
-crates/prism-core	95140
-crates/prism-core/src/core/typed/effect_lower	32125
+crates/prism-core	95237
+crates/prism-core/src/core/typed/effect_lower	32205
 crates/prism-lineage	3936
 crates/prism-native	8845
 crates/prism-store	3859
@@ -42,5 +42,5 @@ src/types	20
 src/verify	6799
 src/wasm	847
 src/wired	228
-tests	53478
+tests	53495
 tools/prismup	542

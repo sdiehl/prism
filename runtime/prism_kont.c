@@ -11,11 +11,17 @@
 
 #if defined(__APPLE__) || defined(__linux__)
 #include <dlfcn.h>
-#include <execinfo.h>
 #define PRISM_KONT_HAVE_DLADDR 1
-#define PRISM_KONT_HAVE_BACKTRACE 1
 #else
 #define PRISM_KONT_HAVE_DLADDR 0
+#endif
+
+/* musl has no execinfo.h and defines no macro naming itself, so ask for glibc.
+ * Without backtrace a capture holds only the shadow frames. */
+#if defined(__APPLE__) || defined(__GLIBC__)
+#include <execinfo.h>
+#define PRISM_KONT_HAVE_BACKTRACE 1
+#else
 #define PRISM_KONT_HAVE_BACKTRACE 0
 #endif
 

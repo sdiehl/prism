@@ -31,6 +31,13 @@ verify_module() {
 
 printf '42\n' > "$tmp/expected"
 verify_module Emit
+
+cp "$root/tests/Cleanup.pr" "$tmp/"
+"$prism" "$tmp/Cleanup.pr" -o "$tmp/cleanup"
+"$tmp/cleanup" > "$tmp/actual"
+printf 'cleanup\nbuilt\n' > "$tmp/expected"
+cmp "$tmp/expected" "$tmp/actual"
+
 case "$(uname -s)" in
     Darwin) section=__DATA,__llvm_test ;;
     *) section=.llvm_test ;;

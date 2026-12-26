@@ -1,0 +1,18 @@
+effect Ask
+  ask() : Int
+
+type Answer = Miss(Int) | Hit(Int)
+
+fn apply(k) = k(42)
+
+fn main() =
+  let r =
+    handle (handle ask() with {
+        return y => y,
+        finally => println(1)
+      }) with
+      ask() resume k => apply(k)
+      return x => Hit(x)
+  match r of
+    Miss(_) => println(0)
+    Hit(x) => println(x)

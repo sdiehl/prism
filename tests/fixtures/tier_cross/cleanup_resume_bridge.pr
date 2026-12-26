@@ -1,0 +1,33 @@
+effect Build
+  put() : Unit
+  get() : Int
+
+type Step = More((Int) -> (Int, Step)) | Done(Int)
+
+fn run(s : Int, step : Step) : Int =
+  match step of
+    Done(n) => n
+    More(k) =>
+      let (next, rest) = k(s)
+      run(next, rest)
+
+fn record(s, value, k) =
+  if s < 0 then
+    (s, Done(0))
+  else
+    (s + 1, k(value))
+
+fn build(body : () -> Int ! {Build}) =
+  let first =
+    handle body() with
+      put() resume k => More(\(s) -> record(s, (), k))
+      get() resume k => More(\(s) -> record(s, s, k))
+      return n => Done(n)
+  run(41, first)
+
+fn main() =
+  let n =
+    handle build(\() -> let _ = put() in get()) with
+      return r => r
+      finally => println(1)
+  println(n)

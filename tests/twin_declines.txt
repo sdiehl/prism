@@ -1,6 +1,5 @@
 # Runnable corpus path, configuration and reason, separated by tabs.
 # Only explicit unsupported lowering shapes qualify. Interpreter exclusions
 # and platform requirements live in CORPUS_SKIPS in tests/support/mod.rs.
-examples/life.pr	cells	`step`: an argument the callee's parameter does not accept (Thunk((Int) -> Int ! {IO} ! {}) at Thunk((Int) -> Int ! {} ! {}))
 tests/cases/run/cleanup_parameter.pr	selective	`main`: cannot thread handler (Int ! {IO, Read})
 tests/cases/run/cleanup_parameter_once.pr	selective	`main`: cannot thread handler (Int ! {IO, Read})

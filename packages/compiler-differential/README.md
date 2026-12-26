@@ -39,3 +39,22 @@ From this package in the Prism checkout, run `./tests/dogfood.sh "$left" "$right
 Each `.case` file contains the relation, failure class and reduced source. Replay validates all digests before running the cases and reports each as fixed, reproduced, changed or blocked. An empty or corrupt corpus returns 2.
 
 Use trusted inputs only. Each invocation gets a fresh directory, a clean environment with inherited PATH, 30 seconds per compiler, 3 seconds per program and 64 MiB per output stream. Programs can still access the host.
+
+## Optimizer qualification
+
+From the sibling `prism-in-prism` checkout, use a fresh output directory and set `PRISM_HOST` to the installed self-hosted compiler if it lives outside `target/standalone/bin`.
+
+```sh
+just optimizer-lab target/lab --suite
+just optimizer-lab target/resumptions --resumptions --budget 4
+just optimizer-replay path/to/receipt.case
+just optimizer-replay path/to/receipt.case --repair
+```
+
+Execution disagreement and invalid LLVM fail qualification. LLVM text differences are diagnostic. Inspect per-program counters in `scoreboard.json` and totals in `summary.json`. Use `--baseline OLD/scoreboard.json --guard-costs` to reject allocation or RC growth against a previous Prism run on the same inputs.
+
+Add `--runs 5` on an idle host for alternating native builds and runs. Budgets are advisory unless you pass `--enforce-budgets`. Both the lab and `just scoreboard` accept `--budgets limits.json` with overrides such as `{"clean":0.4,"run":0.9,"rss":2,"size":1.25}`. Time ratios are minimum Rust seconds divided by Prism seconds. Memory and size ratios are maximum Prism usage divided by Rust usage.
+
+For a reproducible execution disagreement it reduces the original comparison, then replays the reduction before storing the case. Replay requires the original compiler fingerprints. Use `--repair` with the replacement tools to require successful agreement. Only replay trusted cases.
+
+For a multi-module lowering refusal, run `python3 scripts/qualification.py REF HOST OUT Input.pr --keys accept lowered-0 --imports Test/Bench.pr`. Supply import paths relative to the entry directory. A different diagnostic or effect row does not count as reproducing the refusal.
