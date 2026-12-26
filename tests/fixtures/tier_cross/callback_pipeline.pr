@@ -1,0 +1,20 @@
+import Control.Rewrite (rw_pipeline)
+
+effect Pick
+  pick() : Bool
+
+fn add(x : Int) : Option(Int) ! {Pick} = Some(if pick() then x + 1 else x + 2)
+
+fn visit(x : Int) : Option(Int) ! {IO} =
+  println(x)
+  Some(x)
+
+fn main() =
+  let answers =
+    handle rw_pipeline([add])(3) with
+      pick() resume k => k(true) + k(false)
+      return x =>
+        match x of
+          Some(n) => n
+          None => 0
+  println(show(rw_pipeline([visit, visit])(answers)))

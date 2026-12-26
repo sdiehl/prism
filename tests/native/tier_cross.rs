@@ -50,6 +50,9 @@ const FIXTURE_CASES: &[&str] = &[
     "tests/fixtures/tier_cross/masked_resume.pr",
     "tests/fixtures/tier_cross/paired_fold_take.pr",
     "tests/fixtures/tier_cross/recursive_mapper_handlers.pr",
+    "tests/fixtures/tier_cross/recursive_callback_row.pr",
+    "tests/fixtures/tier_cross/callback_pipeline.pr",
+    "tests/fixtures/tier_cross/hoisted_handler_return.pr",
     "tests/fixtures/tier_cross/branch_forwarded_resume.pr",
     "tests/fixtures/tier_cross/reified_branch_answers.pr",
     "tests/fixtures/tier_cross/abort_split_handlers.pr",
@@ -689,6 +692,10 @@ fn erasure_preserves_hidden_resumptions_and_cleanup_order() {
         ("cleanup_cell", "0\n"),
         ("cleanup_driver", "0\n"),
         ("cleanup_callback", "0\n1\n"),
+        ("cleanup_resume_argument", "1\n42\n"),
+        ("cleanup_resume_bridge", "1\n42\n"),
+        ("cleanup_resume_stored", "0\n1\n42\n"),
+        ("cleanup_resume_tuple", "0\n1\n42\n"),
     ] {
         let case = PathBuf::from(format!("tests/fixtures/tier_cross/{file}.pr"));
         let full = source(&case);

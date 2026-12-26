@@ -17,6 +17,7 @@ use super::{
     CoreType, EffRow, FoldAKind, Loc, Sig, Sym, Threader, Type, TypedBinder, TypedComp,
     TypedCompKind, TypedPattern, TypedValue, TypedValueKind, STATE_ACC,
 };
+use crate::core::typed::LoweredType;
 use prism_common::worklist::{self, Descend, Stack, Stk};
 
 impl Threader<'_> {
@@ -618,6 +619,27 @@ impl Threader<'_> {
         Some(out)
     }
 
+    // Rewriting the last call can close a continuation's answer row.
+    // Keep its declared cell type by widening the result inside the lambda.
+    // The queue and the callback itself retain their original witnesses.
+    fn continuation_body(&mut self, body: TypedComp, declared: &CoreType) -> TypedComp {
+        let CoreType::Lowered(LoweredType::Eff(row)) = declared else {
+            return body;
+        };
+        if body.sig().result() == declared || !abi::is_eff(body.sig().result()) {
+            return body;
+        }
+        let cell = TypedBinder::new(self.mint("i"), body.sig().result().clone());
+        let Some(read) = abi::try_widen_cell(binder_var(&cell), row.clone()) else {
+            return body;
+        };
+        let tail = TypedComp::new(
+            CompSig::new(declared.clone(), EffRow::Empty),
+            TypedCompKind::Return(read),
+        );
+        Self::bind(body, cell, tail)
+    }
+
     /// The half of [`call_args`](Self::call_args) that only judges, for the
     /// sites that settle the callee's instantiation after rewriting the
     /// arguments.
@@ -1010,6 +1032,7 @@ impl Threader<'_> {
                     let Ok(lam_row) = union_rows(fun.body().effects(), body.sig().effects()) else {
                         return self.bail("a callback whose body and declared rows do not union");
                     };
+                    let body = self.continuation_body(body, fun.body().result());
                     let sig = CoreFnSig::new(
                         fun.quantifiers().to_vec(),
                         types,

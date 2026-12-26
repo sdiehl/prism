@@ -173,6 +173,12 @@ pub fn representation_preserving(actual: &CoreType, expected: &CoreType) -> bool
 #[must_use]
 pub fn representation_preserving_stable(actual: &CoreType, expected: &CoreType) -> bool {
     representation_preserving_by(actual, expected, |actual, expected| {
+        // A forwarded callback constrains the fresh row at a call site.
+        // Casting here skips subsumption, so the flexible row can default
+        // to pure before the caller's rigid tail acquires concrete labels.
+        if matches!(actual.tail(), EffRow::Var(_)) && matches!(expected.tail(), EffRow::Exist(_)) {
+            return false;
+        }
         let closed = EffRow::canonical(actual.labels().into_iter().cloned(), EffRow::Empty);
         row_included(&closed, expected)
     })

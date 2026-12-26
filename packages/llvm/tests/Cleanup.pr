@@ -1,0 +1,19 @@
+-- Building a function must work in a program with pending cleanup.
+import LLVM (..)
+
+fn body() =
+  let base = 40
+  let offset = 2
+  let x = add(Integer(i32, base), Integer(i32, offset))
+  let p = build(Alloca(i32))
+  store(x, p)
+  ret(x)
+
+fn main() =
+  let built =
+    handle define("answer", i32, [], body) with
+      return result => result
+      finally => println("cleanup")
+  match built of
+    Ok(_) => println("built")
+    Err(msg) => println(msg)

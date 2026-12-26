@@ -538,11 +538,11 @@ fn reified_program(
         .iter()
         .map(|f| (f.name(), f.sig().clone()))
         .collect();
-    let widened_tails: BTreeSet<Sym> = fns
+    let widened_tails: BTreeMap<Sym, CoreFnSig> = fns
         .iter()
         .zip(&extended)
         .filter(|(before, after)| before.sig() != after.sig())
-        .map(|(_, after)| after.name())
+        .map(|(before, _)| (before.name(), before.sig().clone()))
         .collect();
     let mut reifier = reify::Reifier {
         row: EffRow::Empty,

@@ -354,6 +354,17 @@ mod tests {
     }
 
     #[test]
+    fn forwarded_callback_informs_the_callers_row() {
+        let mut solver = Solver::default();
+        let row = EffRow::Var(Sym::from("e"));
+        let actual = unary_thunk(row.clone());
+        let expected = unary_thunk(EffRow::Exist(0));
+        assert!(!env::representation_preserving(&actual, &expected));
+        solver.subsume_core(&actual, &expected).unwrap();
+        assert_eq!(solver.final_row(&EffRow::Exist(0)), row);
+    }
+
+    #[test]
     fn representation_coercion_keeps_closure_shape_fixed() {
         let actual = unary_thunk(EffRow::Var(Sym::from("e")));
         let expected = unary_thunk(EffRow::Empty);

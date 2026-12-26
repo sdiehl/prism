@@ -1,0 +1,29 @@
+import Data.List (reverse, foldl)
+
+effect Choose
+  choose() : Bool
+
+fn branch(x, y) =
+  if choose() then
+    x + y
+  else
+    x - y
+
+fn branch_sum() =
+  handle foldl(branch, 0, [2, 1]) with
+    choose() resume k => k(true) + k(false)
+    return x => x
+
+effect Read
+  read() : Int
+
+fn collect_trace(action : () -> Int ! {Read}) =
+  let result =
+    handle action() with
+      read() resume k => \(xs) -> k(3)(Cons(3, xs))
+      return n => \(xs) -> (n, reverse(xs))
+  result([9])
+
+fn main() =
+  println(branch_sum())
+  println(show(collect_trace(\() -> read() + 1)))

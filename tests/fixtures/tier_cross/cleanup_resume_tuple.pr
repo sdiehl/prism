@@ -1,0 +1,21 @@
+effect Read
+  ask() : Int
+
+type Step = More(((Int) -> Step, Int)) | Done(Int)
+
+fn run(step : Step) : Int =
+  match step of
+    Done(n) => n
+    More(pair) =>
+      let (k, n) = pair
+      run(k(n))
+
+fn main() =
+  handle println(0) with
+    return x => x
+    finally => println(1)
+  let step =
+    handle ask() with
+      ask() resume k => More((k, 42))
+      return n => Done(n)
+  println(run(step))

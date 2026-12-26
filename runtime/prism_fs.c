@@ -37,6 +37,12 @@
 #include <string.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#if defined(__linux__) && !defined(__GLIBC__)
+#include <sys/syscall.h>
+#ifndef RENAME_NOREPLACE
+#define RENAME_NOREPLACE 1u /* the kernel's value, from linux/fs.h */
+#endif
+#endif
 
 #define PRISM_FS_OK 0
 #define PRISM_FS_REFUSED 1
@@ -352,8 +358,11 @@ static int prism_fs_rename(const char *from, const char *to, int directory) {
     if (!directory) return renameat(AT_FDCWD, from, AT_FDCWD, to);
 #if defined(__APPLE__)
     return renameatx_np(AT_FDCWD, from, AT_FDCWD, to, RENAME_EXCL);
-#elif defined(__linux__)
+#elif defined(__GLIBC__)
     return renameat2(AT_FDCWD, from, AT_FDCWD, to, RENAME_NOREPLACE);
+#elif defined(__linux__)
+    /* Not every musl release wraps this call, so make it directly. */
+    return (int)syscall(SYS_renameat2, AT_FDCWD, from, AT_FDCWD, to, RENAME_NOREPLACE);
 #else
     errno = ENOTSUP;
     return -1;

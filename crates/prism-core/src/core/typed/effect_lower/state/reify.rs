@@ -19,6 +19,8 @@
 
 pub(super) mod analysis;
 
+use std::cell::Cell;
+
 use prism_common::fresh::Fresh;
 use prism_common::sym::Sym;
 use prism_common::worklist::{self, Descend, Stack, Stk};
@@ -37,7 +39,7 @@ use super::super::cleanup::{self, ExitDrivers};
 use super::super::flow::ThunkFlow;
 use super::super::latent::{self, Latent};
 use super::super::ops::OpIds;
-use super::super::{peel, walk};
+use super::super::{as_var, peel, walk};
 use super::{
     generic_quantifiers, instantiate_constructor, instantiate_fn, residual_row, union_rows,
     BTreeMap, BTreeSet, CompSig, CoreFnSig, CoreQuantifier, CoreType, EffRow, Type, TypedBinder,
@@ -97,7 +99,7 @@ pub(super) struct Reifier<'a> {
     pub(super) sigs: &'a BTreeMap<Sym, CoreFnSig>,
     /// The functions whose tails the island's row was spelled under: a call
     /// to one hands its tail a row less the labels the extension added.
-    pub(super) extended: &'a BTreeSet<Sym>,
+    pub(super) extended: &'a BTreeMap<Sym, CoreFnSig>,
     /// Members and direct callers whose signatures inherit the island row.
     pub(super) extending: &'a BTreeSet<Sym>,
     /// What every function still performs: a thunk written here reads the
@@ -424,7 +426,9 @@ impl Reifier<'_> {
 
     /// Whether a value is a name that carries a reified operation.
     fn carrier(&self, value: &TypedValue) -> bool {
-        matches!(&value.kind, TypedValueKind::Var { name, .. } if self.reading(*name) == Reading::Cells)
+        // A representation bridge at a polymorphic call preserves the
+        // resumption's calling convention, just like a direct parameter's.
+        as_var(value).is_some_and(|name| self.reading(name) == Reading::Cells)
     }
 
     /// Whether a value is a parameter forced as direct code.
@@ -606,7 +610,7 @@ impl Reifier<'_> {
         callee: Sym,
         instantiation: &[CoreInstantiation],
     ) -> Vec<CoreInstantiation> {
-        if self.members.contains(&callee) || self.extended.contains(&callee) {
+        if self.members.contains(&callee) || self.extended.contains_key(&callee) {
             self.island_instantiation(callee, instantiation)
         } else {
             instantiation.to_vec()
@@ -682,7 +686,7 @@ impl Reifier<'_> {
         if self.ambients.contains_key(&owner) {
             return None;
         }
-        if !self.members.contains(&owner) && !self.extended.contains(&owner) {
+        if !self.members.contains(&owner) && !self.extended.contains_key(&owner) {
             return None;
         }
         match self.sigs.get(&owner)?.body().effects().tail() {
@@ -804,6 +808,34 @@ impl Reifier<'_> {
         self.carried(value, want)
     }
 
+    /// A caller can capture data at its lexical row and pass it into a
+    /// function whose ambient row was extended. Only adapt a plain argument
+    /// that still has the original parameter type at this very instance.
+    /// The extension changed rows alone and the data still holds the same
+    /// callbacks. Carrying parameters have their own convention adapter.
+    fn extended_argument(
+        &mut self,
+        callee: Sym,
+        instantiation: &[CoreInstantiation],
+        index: usize,
+        value: TypedValue,
+        want: Option<&CoreType>,
+    ) -> Option<TypedValue> {
+        let Some(target @ CoreType::Source(_)) = want else {
+            return Some(value);
+        };
+        if value.ty() != target
+            && self
+                .extended
+                .get(&callee)
+                .and_then(|original| instantiate_fn(original, instantiation).ok())
+                .is_some_and(|applied| applied.params().get(index) == Some(value.ty()))
+        {
+            return self.bridge(value, target.clone());
+        }
+        Some(value)
+    }
+
     async fn call_args_step(
         &mut self,
         stk: &mut Stk,
@@ -823,7 +855,8 @@ impl Reifier<'_> {
                 self.cells_argument_step(stk, callee, arg, existing, want)
                     .await
             } else {
-                self.plain_argument_step(stk, arg, want).await
+                let value = self.plain_argument_step(stk, arg, want).await?;
+                self.extended_argument(callee, instantiation, i, value, want)
             }
         })
         .await
@@ -837,10 +870,27 @@ impl Reifier<'_> {
         arg: &TypedValue,
         want: Option<&CoreType>,
     ) -> Option<TypedValue> {
-        let value = stk.descend(|stk| self.value_step(stk, arg)).await?;
+        let value = self.plain_value_step(stk, arg).await?;
         match want {
             Some(ty) if phantom_rows_apart(value.ty(), ty) => self.bridge(value, ty.clone()),
             _ => Some(value),
+        }
+    }
+
+    // A direct reader expects the declared answer even when cleanup made
+    // the captured resumption answer with a cell. A field widened to a
+    // reified row, however, already has a reader that consumes cells.
+    fn needs_settling(&self, value: &TypedValue) -> bool {
+        self.carrier(value) && self.reified_thunk_type(value.ty()).is_none()
+    }
+
+    async fn plain_value_step(&mut self, stk: &mut Stk, value: &TypedValue) -> Option<TypedValue> {
+        let settle = self.needs_settling(value);
+        let value = stk.descend(|stk| self.value_step(stk, value)).await?;
+        if settle {
+            self.settle(&value)
+        } else {
+            Some(value)
         }
     }
 
@@ -1108,10 +1158,11 @@ impl Reifier<'_> {
             return self.refuse(&format!("cannot instantiate the fields of `{name}`"));
         };
         for ((field, store), expected) in fields.iter().zip(stores).zip(&declared.fields) {
-            if self.reified_thunk_type(expected).is_some()
-                && self.reified_thunk_type(field.ty()).is_none()
-                && !self.cells_value(field)
-            {
+            if self.reified_thunk_type(expected).is_none() {
+                if self.needs_settling(field) {
+                    *store = self.settle(store)?;
+                }
+            } else if self.reified_thunk_type(field.ty()).is_none() && !self.cells_value(field) {
                 let Some(callback) = self.eta_cells_step(stk, field).await else {
                     return self.refuse(&format!("cannot lift a callback stored in `{name}`"));
                 };
@@ -1173,7 +1224,7 @@ impl Reifier<'_> {
                 let body = stk.descend(|stk| self.direct_step(stk, body)).await?;
                 // A direct callback inside a cells producer still expects
                 // plain answers from the island members it calls.
-                let body = Runners { reifier: self }.comp(&body, &());
+                let body = Runners { reifier: self }.comp(&body, &Cell::default());
                 Some(TypedValue::new(ty, TypedValueKind::Thunk(Box::new(body))))
             }
             TypedValueKind::Ctor {
@@ -1201,7 +1252,7 @@ impl Reifier<'_> {
             }
             TypedValueKind::Tuple(fields) => {
                 let fields = worklist::collect_some(fields.iter(), async |field| {
-                    stk.descend(|stk| self.value_step(stk, field)).await
+                    self.plain_value_step(stk, field).await
                 })
                 .await?;
                 Some(TypedValue::new(ty, TypedValueKind::Tuple(fields)))
@@ -1245,20 +1296,28 @@ impl Reifier<'_> {
             }
             TypedValueKind::UnboxedTuple(fields) => {
                 let fields = worklist::collect_some(fields.iter(), async |field| {
-                    stk.descend(|stk| self.value_step(stk, field)).await
+                    self.plain_value_step(stk, field).await
                 })
                 .await?;
                 Some(TypedValue::new(ty, TypedValueKind::UnboxedTuple(fields)))
             }
             TypedValueKind::UnboxedRecord(fields) => {
                 let fields = worklist::collect_some(fields.iter(), async |(name, field)| {
-                    Some((*name, stk.descend(|stk| self.value_step(stk, field)).await?))
+                    Some((*name, self.plain_value_step(stk, field).await?))
                 })
                 .await?;
                 Some(TypedValue::new(ty, TypedValueKind::UnboxedRecord(fields)))
             }
             _ => Some(value.clone()),
         }
+    }
+
+    /// Settle island calls in a hoisted operation clause.
+    fn direct_clause(&mut self, body: &TypedComp) -> Option<TypedComp> {
+        let open = std::mem::replace(&mut self.open, true);
+        let rebuilt = self.direct(body);
+        self.open = open;
+        Some(Runners { reifier: self }.comp(&rebuilt?, &Cell::default()))
     }
 
     /// A computation that performs nothing reified, rebuilt so its uses of
@@ -1327,12 +1386,7 @@ impl Reifier<'_> {
                 self.settled_call(call, *callee)?.kind().clone()
             }
             TypedCompKind::Force(value) => {
-                // A pure thunk can close over a queue-backed resumption.
-                // Its caller expects the declared answer, not the cell the
-                // captured resumption returns inside the reified island.
-                let settle = self.carrier(value) && self.reified_thunk_type(value.ty()).is_none();
-                let value = stk.descend(|stk| self.value_step(stk, value)).await?;
-                let value = if settle { self.settle(&value)? } else { value };
+                let value = self.plain_value_step(stk, value).await?;
                 TypedCompKind::Force(value)
             }
             TypedCompKind::Lam(params, body) => {
@@ -2003,26 +2057,21 @@ fn cells_tail(
 /// declares.
 fn clause_body(
     arm: &TypedHandleOp,
-    cells: bool,
+    cell_clause: Option<Reading>,
     row: &EffRow,
     answered: &CoreType,
     reifier: &mut Reifier<'_>,
 ) -> Option<TypedComp> {
     reifier.hoisted(|this| {
-        if cells {
+        if let Some(reading) = cell_clause {
             let site = std::mem::replace(&mut this.row, row.clone());
             this.names
-                .insert(arm.resume().name(), Carrier::own(Reading::Cells));
+                .insert(arm.resume().name(), Carrier::own(reading));
             let rebuilt = this.comp_at(arm.body(), Some(answered));
             this.row = site;
             rebuilt
         } else {
-            let open = std::mem::replace(&mut this.open, true);
-            let rebuilt = this.direct(arm.body());
-            this.open = open;
-            // The clause is hoisted out of the enclosing function before
-            // its direct calls are settled. Read their pure answers here.
-            Some(Runners { reifier: this }.comp(&rebuilt?, &()))
+            this.direct_clause(arm.body())
         }
     })
 }
@@ -2127,7 +2176,9 @@ fn driver(
             let body = if nested {
                 reifier.hoisted(|this| this.comp_at(body, Some(&answered)))?
             } else {
-                (**body).clone()
+                // A returned thunk escapes to a direct caller even when it
+                // shares the island row. Only island calls need a runner.
+                Runners { reifier }.comp(body, &Cell::default())
             };
             TypedComp::new(
                 body.sig().clone(),
@@ -2184,16 +2235,8 @@ fn driver(
         redrive.sig().clone(),
     );
 
-    // The callable convention is decided by the type: a resumption whose
-    // declared row reifies answers with a cell, and everything reading such a
-    // value applies it as cells code. A top-level driver whose clauses
-    // declare their resumption at a reifying row therefore lowers those
-    // clauses as cells code around a cell-answering resumption, and drives
-    // the clause's cell to the answer it returns itself. A driver whose
-    // clauses declare a row that does not reify keeps them direct unless
-    // it must drain pending cleanups after the clause answers.
-    let reifying =
-        !nested && (reifier.cleanups || clauses_resume_at_a_reifying_row(ops.arms(), reifier));
+    let cell_clause = cell_clause_reading(ops.arms(), nested, reifier);
+    let reifying = !nested && cell_clause.is_some();
     // A top-level driver's clause cells are driven here and never queued, so
     // they run at the driver's own row: what a clause performs directly while
     // it builds them is part of that row. A nested driver's clause cells are
@@ -2214,7 +2257,7 @@ fn driver(
         .as_ref()
         .map_or_else(|| argument.clone(), |p| p.carried.clone());
 
-    let cells_resume = if reifying {
+    let cells_resume = if !nested && cell_clause == Some(Reading::Cells) {
         let Some(lambda) = cell_answering_resume(
             &result,
             &ambient,
@@ -2253,7 +2296,7 @@ fn driver(
         let Some(arm_id) = reifier.ids.id(arm.name()) else {
             return reifier.refuse("a clause for an operation without an id");
         };
-        let mut handled = clause_body(arm, nested || reifying, &clause_row, &answered, reifier)?;
+        let mut handled = clause_body(arm, cell_clause, &clause_row, &answered, reifier)?;
         // A local operation returns a state transformer that resumes when
         // applied. Draining here would also run its cleanup on that return.
         if let Some(pending) = pending
@@ -2262,7 +2305,7 @@ fn driver(
         {
             handled = pending.wrap(&mut reifier.exits_at(&clause_row), handled)?;
         }
-        if cells_resume.is_some() {
+        if reifying {
             handled = driven_clause(handled, &result, &ambient, &clause_row, reifier);
         }
         // The clause's own resumption binder stands for the queue-backed
@@ -2384,15 +2427,27 @@ fn row_vars(ty: &CoreType, out: &mut BTreeSet<Sym>) {
     }
 }
 
-/// Whether any clause declares its resumption at a row that reifies.
-fn clauses_resume_at_a_reifying_row(arms: &[TypedHandleOp], reifier: &Reifier<'_>) -> bool {
-    arms.iter().any(|arm| match arm.resume().ty() {
-        CoreType::Thunk(outer) => match outer.result() {
-            CoreType::Function(fun) => reifier.reifying_row(fun.body().effects()),
+/// A nested driver returns cells. At top level the resumption follows its
+/// declared row. Cleanup alone needs a cell for the clause exit, while the
+/// resumption still returns a plain answer. None means a direct clause.
+fn cell_clause_reading(
+    arms: &[TypedHandleOp],
+    nested: bool,
+    reifier: &Reifier<'_>,
+) -> Option<Reading> {
+    if nested
+        || arms.iter().any(|arm| match arm.resume().ty() {
+            CoreType::Thunk(outer) => match outer.result() {
+                CoreType::Function(fun) => reifier.reifying_row(fun.body().effects()),
+                _ => false,
+            },
             _ => false,
-        },
-        _ => false,
-    })
+        })
+    {
+        Some(Reading::Cells)
+    } else {
+        reifier.cleanups.then_some(Reading::Direct)
+    }
 }
 
 /// The queue-backed resumption of a top-level driver whose clauses read it
@@ -2642,7 +2697,7 @@ pub(super) fn reify_handles(
     let body = Runners {
         reifier: sites.reifier,
     }
-    .comp(&body, &());
+    .comp(&body, &Cell::default());
     if sites.reifier.why.is_some() {
         return None;
     }
@@ -2690,32 +2745,27 @@ impl Runners<'_, '_> {
 }
 
 impl Rewrite for Runners<'_, '_> {
-    type Ctx = ();
+    // Track calls that inherit the island row in this thunk only. A bind
+    // or branch may hide the call, and constructing a nested thunk does
+    // not execute its body.
+    type Ctx = Cell<bool>;
 
-    // A direct method or function stored as a callback is an eta expansion.
-    // Its call now drives a cell at the island's ambient row. As in settle,
-    // give the implementation that row but keep the verified callback type
-    // at the boundary. The island may also serve unrelated IO callers.
     async fn value_step(
         &mut self,
         stk: &mut Stk,
         value: &TypedValue,
         cx: &Self::Ctx,
     ) -> TypedValue {
-        let mut rebuilt = self.descend_value_step(stk, value, cx).await;
-        let TypedValueKind::Thunk(original) = value.kind() else {
-            return rebuilt;
-        };
-        let TypedCompKind::Lam(_, call) = original.kind() else {
-            return rebuilt;
-        };
-        // A direct caller can inherit the same ambient row without
-        // answering with cells itself.
-        if !matches!(call.kind(), TypedCompKind::Call {callee, ..}
-            if self.reifier.extending.contains(callee))
-        {
+        if !matches!(value.kind(), TypedValueKind::Thunk(_)) {
+            return self.descend_value_step(stk, value, cx).await;
+        }
+        let extends = Cell::default();
+        let mut rebuilt = self.descend_value_step(stk, value, &extends).await;
+        if !extends.get() {
             return rebuilt;
         }
+        // Give the implementation the ambient row while preserving the
+        // callback's verified lexical type at the boundary, as in settle.
         let TypedValueKind::Thunk(lambda) = &mut rebuilt.kind else {
             return rebuilt;
         };
@@ -2752,6 +2802,9 @@ impl Rewrite for Runners<'_, '_> {
         else {
             return self.descend_comp_step(stk, comp, cx).await;
         };
+        if self.reifier.extending.contains(callee) {
+            cx.set(true);
+        }
         if !self.needs_driver(comp) {
             return self.descend_comp_step(stk, comp, cx).await;
         }
@@ -2829,15 +2882,19 @@ impl Rewrite for Sites<'_, '_> {
             let instantiation = self.reifier.site_instantiation(*callee, instantiation);
             let wanted = self.reifier.wanted(*callee, &instantiation);
             let args = worklist::map(args.iter().enumerate(), async |(i, arg)| {
+                let want = wanted.as_ref().and_then(|params| params.get(i));
                 if !self.reifier.carries(*callee, i) {
-                    return self.value_child(stk, arg, cx).await;
+                    let value = self.value_child(stk, arg, cx).await;
+                    return self
+                        .reifier
+                        .extended_argument(*callee, &instantiation, i, value, want)
+                        .unwrap_or_else(|| arg.clone());
                 }
                 let existing = if self.reifier.cells_value(arg) {
                     Some(self.value_child(stk, arg, cx).await)
                 } else {
                     None
                 };
-                let want = wanted.as_ref().and_then(|params| params.get(i));
                 self.reifier
                     .cells_argument(*callee, arg, existing, want)
                     .unwrap_or_else(|| arg.clone())
@@ -3616,7 +3673,7 @@ mod tests {
         let sigs: BTreeMap<Sym, CoreFnSig> =
             fns.iter().map(|f| (f.name(), f.sig().clone())).collect();
         let sites = analysis::DriverSites::collect(&fns, &cells, flow);
-        let extended = BTreeSet::new();
+        let extended = BTreeMap::new();
         let latent = Latent::new();
         let row = EffRow::singleton("Tick");
         let mut fresh = Fresh::new();
@@ -3686,7 +3743,7 @@ mod tests {
                     CompSig::new(declared.clone(), EffRow::Empty),
                     TypedCompKind::Return(callback),
                 );
-                let out = Runners { reifier }.comp(&ret, &());
+                let out = Runners { reifier }.comp(&ret, &Cell::default());
                 let TypedCompKind::Return(value) = out.kind() else {
                     panic!()
                 };

@@ -2038,3 +2038,13 @@ fn returned_masking_lambda_keeps_both_evidence_arguments() {
         "../fixtures/language/soundness/returned_mask.pr"
     ));
 }
+
+#[test]
+fn shared_cell_producer_preserves_lexical_callback_rows() {
+    for source in [
+        include_str!("../fixtures/programs/effect_lower/shared_cell_pure.pr"),
+        include_str!("../fixtures/programs/effect_lower/shared_cell_delayed.pr"),
+    ] {
+        assert_source_lowering(source);
+    }
+}
