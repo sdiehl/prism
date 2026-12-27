@@ -630,7 +630,7 @@ pub fn fmt_param(cx : Cx, p : Param) : String =
       ""
   let head =
     match p.pat of
-      Some(pt) => fmt_pat_inline(pt)
+      Some(pt) => fmt_pat_inline(cx, pt)
       None => p.name
   let base =
     match p.ty of
@@ -716,7 +716,7 @@ fn inline_call(
         None
 
 fn inline_arm(cx : Cx, a : Arm, mode : Mode) : Option(String) =
-  let p = fmt_pat_inline(a.pat)
+  let p = fmt_pat_inline(cx, a.pat)
   with b <- need(inline(cx, a.body, mode))
   match a.guard of
     Some(g) =>
@@ -919,7 +919,7 @@ fn inline_let_pat(
       if (is_bare(cx) && not(is_layout(mode)) && not(is_some(a.guard))) then
         with sv <- need(inline(cx, s, mode))
         with sb <- need(inline(cx, a.body, mode))
-        Some("let {fmt_pat_inline(a.pat)} = {sv} in {sb}")
+        Some("let {fmt_pat_inline(cx, a.pat)} = {sv} in {sb}")
       else
         None
     _ => None
@@ -1565,7 +1565,7 @@ fn match_step(
   match arms of
     [only] =>
       let line =
-        fmt_let_line(cx, fmt_pat_inline(only.pat), s, indent, start_of(cur))
+        fmt_let_line(cx, fmt_pat_inline(cx, only.pat), s, indent, start_of(cur))
       Some(
           Step {
             rendered = line,
@@ -1575,8 +1575,13 @@ fn match_step(
         )
     [first, second] =>
       if is_wild(second.pat) then
-        let head =
-          fmt_let_line(cx, fmt_pat_inline(first.pat), s, indent, start_of(cur))
+        let head = fmt_let_line(
+            cx,
+            fmt_pat_inline(cx, first.pat),
+            s,
+            indent,
+            start_of(cur),
+          )
         let line = fmt_let_else_line(cx, head, s, second.body, indent)
         Some(
             Step {
@@ -1589,7 +1594,7 @@ fn match_step(
         let v = fmt_expr(cx, s, indent, Flat)
         let line =
           match first_binder(first.pat) of
-            Some(p) => "{pad}let {fmt_pat_inline(p)} = {v}?"
+            Some(p) => "{pad}let {fmt_pat_inline(cx, p)} = {v}?"
             None => "{pad}{v}?"
         Some(
             Step {
@@ -2007,7 +2012,7 @@ fn match_arm_lines(
     a :: rest =>
       let lead = lead_comments(cx, prev, span_of(a.pat).lo, indent)
       let head =
-        "{ind(indent)}{fmt_pat(a.pat, indent)}{fmt_guard(cx, a, indent)} =>"
+        "{ind(indent)}{fmt_pat(cx, a.pat, indent)}{fmt_guard(cx, a, indent)} =>"
       let from =
         match a.guard of
           Some(g) => end_of(g)
@@ -2037,7 +2042,7 @@ fn flat_arm(
 ) : String =
   let ind1 = ind(indent + 1)
   let ind2 = ind(indent + body_depth)
-  let p = concat(fmt_pat(a.pat, indent + 1), fmt_guard(cx, a, indent + 1))
+  let p = concat(fmt_pat(cx, a.pat, indent + 1), fmt_guard(cx, a, indent + 1))
   let body = inline(cx, a.body, mode)
   let reserve = text_width(trail)
   let one =

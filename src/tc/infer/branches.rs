@@ -81,7 +81,18 @@ impl Tc<'_> {
                             steps.push(Step::Synth(t));
                             steps.push(Step::Check(c, Rc::clone(&boolean)));
                         } else {
-                            types.push(self.synth_child(stk, env, node).await?);
+                            let mut ty = self.synth_child(stk, env, node).await?;
+                            // A bare nullary constructor is polymorphic. The
+                            // sibling must constrain its fresh arguments, not
+                            // check against a universally quantified result.
+                            if let Expr::Var(name) = &node.node {
+                                if let Some(info) = self.session.ctors.get(name).cloned() {
+                                    if info.args.is_empty() && !info.params.is_empty() {
+                                        ty = self.open_ctor(&info).0;
+                                    }
+                                }
+                            }
+                            types.push(ty);
                         }
                     }
                     Step::Expect(node) => {

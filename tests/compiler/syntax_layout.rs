@@ -18,13 +18,14 @@ const HARNESS: &str = "consumers/layout_check.pr";
 // Every committed syntax-tokens stem: the layout pass must reproduce the
 // post-layout stream of all of them, interpolation and declaration bodies
 // included.
-const STEMS: [&str; 10] = [
+const STEMS: [&str; 11] = [
     "classes",
     "contracts",
     "decls",
     "effects",
     "exprs",
     "interp",
+    "numerals",
     "patterns",
     "roundtrip",
     "stable",
@@ -55,6 +56,7 @@ layout_gate! {
     layout_effects => "effects",
     layout_exprs => "exprs",
     layout_interp => "interp",
+    layout_numerals => "numerals",
     layout_patterns => "patterns",
     layout_roundtrip => "roundtrip",
     layout_stable => "stable",

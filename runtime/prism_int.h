@@ -28,6 +28,7 @@ long prism_show_int(long w);
 
 long prism_to_i64(long w);
 long prism_to_u64(long w);
+long prism_int_to_float(long w);
 long prism_int_of_long(long v);
 long prism_int_of_i64(long p);
 long prism_int_of_u64(long p);

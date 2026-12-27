@@ -1772,6 +1772,20 @@ impl Tc<'_> {
                 }
             }
         }
+        // When forwarding an input through an open callback, align the
+        // entire rows. Linking just the tails would make a label supplied
+        // by the callback prefix appear again in the shared residual.
+        if let Some(scope) = &self.expr.cur_row {
+            if !scope.prefix.is_empty() && matches!(scope.expected.tail(), EffRow::Exist(_)) {
+                let actual = self.apply_row(eff);
+                let expected = self.apply_row(&scope.expected);
+                if let (EffRow::Exist(a), EffRow::Exist(b)) = (actual.tail(), expected.tail()) {
+                    if a != b && self.input_action(*a) && self.only_an_input(*a) {
+                        return self.unify_row(&actual, &expected).map_err(|e| e.at(span));
+                    }
+                }
+            }
+        }
         self.absorb_row(eff).map_err(|e| e.at(span))
     }
 

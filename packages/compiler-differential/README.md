@@ -10,6 +10,7 @@ right=/absolute/path/to/standalone/bin/prism
 ./compare check "$left" "$right" Input.pr
 ./compare generate "$left" "$right" 10
 ./compare run "$left" "$right" Input.pr 20 > reduced.pr
+./compare routes "$left" "$right" Input.pr > reduced.pr
 ./tests/smoke.sh "$PWD/compare" "$left" "$right"
 ```
 
@@ -17,15 +18,36 @@ In the sibling `prism-in-prism` checkout, run `just standalone` once or set `PRI
 
 - `check` compares compiler exit statuses. Two rejections are inconclusive.
 - `generate` executes seeded programs with shadowed bindings and handlers that resume zero, one or two times.
-- `run` compares execution status, stdout and stderr. A failed build is inconclusive.
-- `routes` compares reference execution with the installed compiler, then compares its default and general effect routes directly. Run `just routes` in the sibling checkout for the full non-filesystem corpus.
+- `run` compares execution status, stdout and stderr between a reference build and an installed build. A one-sided build failure is a difference.
+- `routes` compares the reference interpreter with LLVM, native stack slots and native linear scan from the installed driver. The route name `native` selects `--backend native-stack` so recorded cases keep their original allocator. Run `just routes` in the sibling checkout for the tracked non-filesystem corpus.
+- `effects` runs the previous three-build comparison of reference execution, installed default lowering and installed general effect lowering. Existing cases stored under the old `routes` name still replay this comparison.
 - `llvm` compares raw IR, including headers and target metadata.
 - `mutate` replaces integer literals with zero and one, skipping duplicate sources.
 - `meta-ref` and `meta-host` check whether adding parentheses around a literal preserves execution on one compiler.
 
-Exit 0 means agreement, 1 a reproduced difference and 2 an inconclusive trial or invalid input. The optional final argument bounds reduction proposals. It defaults to zero, or 12 for mutation where it also bounds the mutation search. Generation takes a count and optional starting seed (default 1), with a fixed reduction budget.
+Exit 0 means agreement, 1 a reproduced difference and 2 an inconclusive trial or invalid input. The optional final argument bounds reduction proposals. The default is 12 for `routes` and `mutate`, and zero for the other file comparisons. For mutation the same budget also bounds the mutation search. Generation takes a count and optional starting seed (default 1), with a fixed reduction budget.
 
 The runner deletes line chunks and edits tokens, then replays the selected path. It prints the reduced source to stdout and reports the two BLAKE3 keys, path and failure class on stderr. The same failure class can have multiple causes.
+
+## Route selection
+
+With no options, `routes` runs all four routes. To choose a subset or pass flags, list at least two different names. Each `--route NAME` starts a group. All arguments up to the next group are literal argv entries for that route. The first selected route is the baseline. The runner supplies the source, output path and backend.
+
+```sh
+./compare routes "$left" "$right" Input.pr 40 \
+  --route interpreter -O0 \
+  --route llvm -O2 --backend-opt 2 \
+  --route native -O1 --general \
+  --route native-scan -O2
+
+DIFF_CORPUS=cases ./compare routes "$left" "$right" Input.pr \
+  --route llvm --route native-scan -O2 > small.pr
+./compare replay "$left" "$right" cases
+```
+
+`generate` and `mutate` also accept these groups after their positional arguments. Without groups they retain the reference-versus-installed comparison. The reference CLI uses `check` and `run --record` in a private directory. Recording avoids printing the interpreter's return value on stdout. The runner removes the final recording report and matching check diagnostics from stderr, preserving program bytes and explicit exit codes.
+
+If some routes build and others reject the source, the runner shrinks the source while preserving the failing route names and compiler statuses. Shared rejection, timeouts, output limits and unavailable tools are inconclusive. Runtime differences preserve the route pair and the exit statuses or first differing stream byte. A zero budget skips shrinking but still verifies the witness. New route cases store the ordered names and flags, so replay only needs the two tool paths and the corpus directory.
 
 ## Regression cases
 

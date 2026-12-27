@@ -1,5 +1,5 @@
 import Syntax.Ast (..)
-import Syntax.Format.Pat (fmt_pat_inline)
+import Syntax.Format (unparse_pat)
 import Syntax.Format.Type (fmt_ty)
 import Data.List (map, concat_map)
 import Fingerprint (frame)
@@ -30,10 +30,10 @@ pub fn pattern_info(env : LexicalScope, p : Sp(Pat)) : Binders =
     POr(first :: _) =>
       let b = pattern_info(env, first)
       Binders {
-        label = frame(["or", env.origin, fmt_pat_inline(p)]),
+        label = frame(["or", env.origin, unparse_pat(p)]),
         names = b.names
       }
-    _ => Binders { label = "literal {fmt_pat_inline(p)}", names = [] }
+    _ => Binders { label = "literal {unparse_pat(p)}", names = [] }
 
 -- | Include calling convention, pattern, default presence and annotation.
 pub fn parameter(env : LexicalScope, p : Param) : Binders =

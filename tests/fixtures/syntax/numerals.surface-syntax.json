@@ -1,0 +1,258 @@
+{
+  "schema": "prism-surface-syntax-v2",
+  "compiler": "<version>",
+  "source": {
+    "digest": "71d4d6bb8bb23fea0805d0a7503765730cea59fc1cc39b1056336416ca4bb359",
+    "text": "-- Numeric literals keep the base, separators and exponent they were written in.\nfn opcode(n : Int) : Int =\n  match n of\n    0x23 => 0b1010\n    1_000 | 0b11 => 0xff + 0x7e\n    -0x1F => 1_000_000\n    _ => 42\n\nfn suffixed() : (U64, I64, U64) = (0xffu64, 0x10i64, 1_000u64)\n\nfn floats() : List(Float) = [1e3, 2.5E-4, 1.5]\n"
+  },
+  "items": [
+    {
+      "body": {
+        "arms": [
+          {
+            "body": {
+              "kind": "int",
+              "span": [
+                133,
+                139
+              ],
+              "value": "10"
+            },
+            "pat": {
+              "kind": "int",
+              "span": [
+                125,
+                129
+              ],
+              "value": "35"
+            }
+          },
+          {
+            "body": {
+              "kind": "bin",
+              "lhs": {
+                "kind": "int",
+                "span": [
+                  160,
+                  164
+                ],
+                "value": "255"
+              },
+              "op": "+",
+              "rhs": {
+                "kind": "int",
+                "span": [
+                  167,
+                  171
+                ],
+                "value": "126"
+              },
+              "span": [
+                160,
+                171
+              ]
+            },
+            "pat": {
+              "alts": [
+                {
+                  "kind": "int",
+                  "span": [
+                    144,
+                    149
+                  ],
+                  "value": "1000"
+                },
+                {
+                  "kind": "int",
+                  "span": [
+                    152,
+                    156
+                  ],
+                  "value": "3"
+                }
+              ],
+              "kind": "or",
+              "span": [
+                144,
+                156
+              ]
+            }
+          },
+          {
+            "body": {
+              "kind": "int",
+              "span": [
+                185,
+                194
+              ],
+              "value": "1000000"
+            },
+            "pat": {
+              "kind": "int",
+              "span": [
+                176,
+                181
+              ],
+              "value": "-31"
+            }
+          },
+          {
+            "body": {
+              "kind": "int",
+              "span": [
+                204,
+                206
+              ],
+              "value": "42"
+            },
+            "pat": {
+              "kind": "wild",
+              "span": [
+                199,
+                200
+              ]
+            }
+          }
+        ],
+        "kind": "match",
+        "scrutinee": {
+          "kind": "var",
+          "name": "n",
+          "span": [
+            116,
+            117
+          ]
+        },
+        "span": [
+          110,
+          206
+        ]
+      },
+      "kind": "fn",
+      "name": "opcode",
+      "params": [
+        {
+          "name": "n",
+          "ty": {
+            "kind": "int"
+          }
+        }
+      ],
+      "ret": {
+        "kind": "int"
+      },
+      "span": [
+        81,
+        206
+      ]
+    },
+    {
+      "body": {
+        "items": [
+          {
+            "kind": "int",
+            "span": [
+              243,
+              250
+            ],
+            "suffix": "u64",
+            "value": "255"
+          },
+          {
+            "kind": "int",
+            "span": [
+              252,
+              259
+            ],
+            "suffix": "i64",
+            "value": "16"
+          },
+          {
+            "kind": "int",
+            "span": [
+              261,
+              269
+            ],
+            "suffix": "u64",
+            "value": "1000"
+          }
+        ],
+        "kind": "tuple",
+        "span": [
+          242,
+          270
+        ]
+      },
+      "kind": "fn",
+      "name": "suffixed",
+      "ret": {
+        "items": [
+          {
+            "kind": "u64"
+          },
+          {
+            "kind": "i64"
+          },
+          {
+            "kind": "u64"
+          }
+        ],
+        "kind": "tuple"
+      },
+      "span": [
+        208,
+        270
+      ]
+    },
+    {
+      "body": {
+        "items": [
+          {
+            "kind": "float",
+            "span": [
+              301,
+              304
+            ],
+            "value": "1000.0"
+          },
+          {
+            "kind": "float",
+            "span": [
+              306,
+              312
+            ],
+            "value": "0.00025"
+          },
+          {
+            "kind": "float",
+            "span": [
+              314,
+              317
+            ],
+            "value": "1.5"
+          }
+        ],
+        "kind": "list",
+        "span": [
+          300,
+          318
+        ]
+      },
+      "kind": "fn",
+      "name": "floats",
+      "ret": {
+        "args": [
+          {
+            "kind": "float"
+          }
+        ],
+        "kind": "con",
+        "name": "List"
+      },
+      "span": [
+        272,
+        318
+      ]
+    }
+  ]
+}

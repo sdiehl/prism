@@ -59,3 +59,22 @@ fn a_root_error_names_no_module() {
     .expect_err("the root does not check");
     assert!(err.origin().is_none());
 }
+
+#[test]
+fn interface_preserves_a_private_nominal_without_exporting_it() {
+    let util = "type Hidden = Hidden { n: Int }
+pub fn make(n : Int) : Hidden = Hidden { n = n }
+pub fn size(h : Hidden) : Int = h.n";
+    let src = "import Util (make, size)\nfn main() = println(size(make(42)))";
+    check_modules_on(&with_prelude(src), &roots(util), &Config::default()).unwrap();
+    let invalid = "import Util (make, size)\nfn main() = size(Hidden { n = 0 })";
+    assert!(check_modules_on(&with_prelude(invalid), &roots(util), &Config::default()).is_err());
+}
+
+#[test]
+fn checked_prelude_still_supplies_the_world_handler() {
+    let src = with_prelude("fn main() : Unit ! {IO} = println(arg(0))");
+    let roots = default_roots(Path::new("."));
+    check_validated_on_in(&src, &roots, &Config::default()).unwrap();
+    check_modules_on(&src, &roots, &Config::default()).unwrap();
+}

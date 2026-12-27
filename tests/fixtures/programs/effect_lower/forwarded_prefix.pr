@@ -1,0 +1,16 @@
+fn forward(f) =
+  println("ok")
+  f()
+
+fn bracket(f) =
+  let a = getenv("X")
+  println(a)
+  f()
+
+fn combine(first, second) =
+  let _a = first()
+  bracket(\() -> forward(second))
+
+fn use_two() = combine(\() -> getenv("X"), \() -> getenv("Y"))
+
+fn main() = println(use_two())

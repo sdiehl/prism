@@ -1,0 +1,11 @@
+-- Numeric literals keep the base, separators and exponent they were written in.
+fn opcode(n : Int) : Int =
+  match n of
+    0x23 => 0b1010
+    1_000 | 0b11 => 0xff + 0x7e
+    -0x1F => 1_000_000
+    _ => 42
+
+fn suffixed() : (U64, I64, U64) = (0xffu64, 0x10i64, 1_000u64)
+
+fn floats() : List(Float) = [1e3, 2.5E-4, 1.5]

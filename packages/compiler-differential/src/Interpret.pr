@@ -1,0 +1,51 @@
+-- | Run the reference interpreter without its displayed return value.
+-- Recording keeps stdout byte-exact even for value-returning main, explicit
+-- exit, and programs that print text resembling the CLI's result marker.
+import Proc (Outcome)
+import Test.Observation (completed)
+
+-- | Written in the same private directory as the source.
+pub let recording = "trial.replay"
+
+fn matches(bs : Buf, at : Int, marker : Buf) =
+  at >= 0
+    && at + buf_len(marker) <= buf_len(bs)
+    && buf_eq(buf_slice(bs, at, buf_len(marker)), marker)
+
+let ascii_zero = 48
+
+let ascii_nine = 57
+
+fn digits(bs : Buf, end : Int) : Int =
+  if (end > 0
+      && buf_get(bs, end - 1) >= ascii_zero
+      && buf_get(bs, end - 1) <= ascii_nine) then
+    digits(bs, end - 1)
+  else
+    end
+
+fn without_report(bs : Buf) =
+  let suffix = buf_of_string(" observations to {recording}\n")
+  let prefix = buf_of_string("recorded ")
+  let end = buf_len(bs) - buf_len(suffix)
+  let first = digits(bs, end)
+  let start = first - buf_len(prefix)
+  if (first < end && matches(bs, end, suffix) && matches(bs, start, prefix)) then
+    Some(buf_slice(bs, 0, start))
+  else
+    None
+
+-- | Only strip the exact diagnostics from an independent successful check
+-- and the final recording report. Preserve program stderr including NULs.
+pub fn observation(checked : Outcome, ran : Outcome) : Result(Outcome, String) =
+  if not(completed(ran)) then
+    Err(show(ran.status))
+  else
+    let n = buf_len(checked.err)
+    if not(matches(ran.err, 0, checked.err)) then
+      Err("inconsistent interpreter diagnostics")
+    else
+      let bs = buf_slice(ran.err, n, buf_len(ran.err) - n)
+      match without_report(bs) of
+        Some(err) => Ok({ ran | err = err })
+        None => Err("missing interpreter recording report {show(ran.status)}")

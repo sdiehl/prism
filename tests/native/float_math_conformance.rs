@@ -351,3 +351,18 @@ fn lu_factors_match_on_hard_inputs() {
     fs::remove_file(path).unwrap();
     result.unwrap();
 }
+
+#[test]
+fn promoted_integers_round_once() {
+    require_cc();
+    let input = Path::new("tests/fixtures/programs/float_math_conformance/promoted.pr");
+    check_native_parity(input, "promoted", |full, bin| {
+        prism::build_on(
+            full,
+            &prism::default_roots(Path::new(".")),
+            bin,
+            &crate::configured(prism::OptLevel::O2, true),
+        )
+    })
+    .unwrap();
+}

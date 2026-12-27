@@ -1,0 +1,65 @@
+import Test (expect_equal)
+import Data.Result (is_err)
+import Data.List (map)
+import Proc (Outcome, Exited, DeadlineExceeded)
+import Routes (defaults, relation, selection, restore)
+import Interpret (observation)
+
+test fn default_route_order() =
+  expect_equal(map(\(r) -> r.name, defaults()), [
+      "interpreter",
+      "llvm",
+      "native",
+      "native-scan",
+    ])
+
+test fn route_arguments_round_trip_as_words() =
+  let args = [
+      "--route",
+      "native-scan",
+      "-O2",
+      "--general",
+      "--route",
+      "llvm",
+      "--backend-opt",
+      "0",
+      "a b",
+    ]
+  let parsed = selection(args)
+  expect_equal(is_err(parsed), false)
+  match parsed of
+    Ok(routes) => expect_equal(restore(relation(routes)), parsed)
+    Err(_) => ()
+
+test fn invalid_selections_cannot_be_replayed_as_agreement() =
+  expect_equal(is_err(selection(["--route", "llvm"])), true)
+  expect_equal(is_err(selection(["--route", "llvm", "--route", "llvm"])), true)
+  expect_equal(
+      is_err(selection(["--route", "llvm", "--route", "missing"])),
+      true,
+    )
+  expect_equal(is_err(restore("[\"routes-v1\"]")), true)
+  expect_equal(is_err(restore("[\"routes-v1\",7]")), true)
+
+fn outcome(err : String) =
+  Outcome {
+    status = Exited(0),
+    out = buf_of_string("=> ()\n"),
+    err = buf_of_string(err)
+  }
+
+test fn only_remove_the_interpreter_diagnostics() =
+  let report = "recorded 12 observations to trial.replay\n"
+  let checked = outcome("warning\n")
+  let ran = outcome("warning\n{report}{report}")
+  match observation(checked, ran) of
+    Ok(value) =>
+      expect_equal(buf_eq(value.out, ran.out), true)
+      expect_equal(buf_eq(value.err, buf_of_string(report)), true)
+    Err(_) => expect_equal(false, true)
+  expect_equal(is_err(observation(checked, outcome(report))), true)
+  expect_equal(is_err(observation(checked, outcome("warning\n"))), true)
+  expect_equal(
+      is_err(observation(checked, { ran | status = DeadlineExceeded })),
+      true,
+    )

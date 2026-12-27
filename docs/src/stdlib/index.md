@@ -5,8 +5,8 @@ Prism's standard library is ordinary Prism source, not compiler built-ins. A sma
 ## Merkle root
 
 - **Scheme**: `prism-core-hash-v2`
-- **Hash**: `9a8c02f9b9a063c9ac1d86d960e3b515d1dc9d4b27267611f1d26b05182d939d`
-- **Compiler version**: Prism v0.38.0
+- **Hash**: `66386c40e7bccbe5838b68726b91afe2eb7416edb1d68ca76b3794b4c78e4a50`
+- **Compiler version**: Prism v0.39.0
 
 ## Modules
 

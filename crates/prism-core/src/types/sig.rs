@@ -15,7 +15,8 @@ use prism_common::worklist::{Descend, Stack, Stk};
 use prism_syntax::ast;
 use prism_syntax::error::TypeError;
 use prism_syntax::kw;
-use prism_syntax::lex::lex_raw;
+use prism_syntax::lex::{lex_raw, LexSpanned, Token};
+use prism_syntax::names;
 use prism_syntax::TypeSigParser;
 
 use crate::types::ty::{EffRow, Label};
@@ -190,6 +191,11 @@ pub fn parse_sig(name: &str, sig: &str) -> Result<(Type, Vec<String>), TypeError
     let (tokens, _) = lex_raw(sig).map_err(|e| TypeError::InternalInvariant {
         msg: format!("builtin `{name}` signature `{sig}`: {e}"),
     })?;
+    let tokens = if names::is_private(sig) {
+        interface_names(&tokens)
+    } else {
+        tokens
+    };
     let ty = TypeSigParser::new()
         .parse(tokens)
         .map_err(|e| TypeError::InternalInvariant {
@@ -197,6 +203,28 @@ pub fn parse_sig(name: &str, sig: &str) -> Result<(Type, Vec<String>), TypeError
         })?;
     let effs = sig_row(&ty);
     Ok((convert_data(&ty), effs))
+}
+
+// Interfaces can mention a module-private nominal without exporting its
+// constructor. Recover the canonical symbol only in serialized signatures.
+// Whitespace around a usage annotation keeps its @ a separate token.
+fn interface_names(tokens: &[LexSpanned]) -> Vec<LexSpanned> {
+    let mut out = Vec::with_capacity(tokens.len());
+    let mut rest = tokens;
+    while let Some((token, tail)) = rest.split_first() {
+        if let [(lo, Token::UIdent(module) | Token::QualName(module), end), (at, Token::At, after), (start, Token::UIdent(ty), hi), more @ ..] =
+            rest
+        {
+            if end == at && after == start {
+                out.push((*lo, Token::QualName(names::private(module, ty)), *hi));
+                rest = more;
+                continue;
+            }
+        }
+        out.push(token.clone());
+        rest = tail;
+    }
+    out
 }
 
 fn sig_row(mut t: &ast::Ty) -> Vec<String> {

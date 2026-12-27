@@ -3,7 +3,8 @@ import Test.Mutation (mutate)
 import Variants (mutate_literal)
 import Filesystem (run_filesystem, read_text, explain)
 import Path (path)
-import Compare (Tools, CheckOnly, Execute, compare_source)
+import Compare (Tools, CheckOnly, Execute, Effects, Backends, compare_source)
+import Routes (selection)
 import Generate (programs)
 import Shrink (shrink_source)
 import Test.Differential (Agree, Different, Inconclusive)
@@ -25,7 +26,7 @@ fn stop(code, message) =
 fn usage() =
   stop(
       inconclusive_exit,
-      "usage: compare MODE LEFT RIGHT INPUT [budget-or-seed] (check, llvm, run, routes, generate, mutate, meta-ref, meta-host, replay)",
+      "usage: compare MODE LEFT RIGHT INPUT [budget-or-seed] [--route NAME [flags...]]... (check, llvm, run, routes, effects, generate, mutate, meta-ref, meta-host, replay)",
     )
 
 fn byte_count(s) = bytes_length(string_to_bytes(s))
@@ -116,7 +117,18 @@ fn generate_cases(t, count, start) =
         Different(reason) => reduce_failure(t, input, reason, default_budget)
         _ => stop(inconclusive_exit, show(outcome))
 
-fn dispatch(mode, left, right, file, budget) =
+fn execution_mode(mode : String, options) =
+  if (options /= [] && mode /= "routes" && mode /= "generate" && mode /= "mutate") then
+    usage()
+  if mode == "routes" || options /= [] then
+    match selection(options) of
+      Ok(rs) => Backends(rs)
+      Err(e) => stop(inconclusive_exit, e)
+  else
+    Execute
+
+fn dispatch(mode, paths, file, budget, options) =
+  let (left, right) = paths
   if (not(starts_with("/", left) && starts_with("/", right)) || budget < 0) then
     usage()
   else
@@ -128,33 +140,42 @@ fn dispatch(mode, left, right, file, budget) =
         search = getenv("PATH"),
         corpus = getenv("DIFF_CORPUS")
       }
-    if mode == "generate" then
-      match parse_int(file) of
-        Some(n) if n > 0 => generate_cases({ t | mode = Execute }, n, budget)
-        _ => usage()
-    elif mode == "replay" then
-      match replay_suite(t, file) of
-        Err(e) => stop(inconclusive_exit, e)
-        Ok(code) => exit(code)
-    elif mode == "mutate" then
-      compare_file({ t | mode = Execute }, file, budget, true)
-    else
-      match mode_of(mode) of
-        None => usage()
-        Some(m) => compare_file({ t | mode = m }, file, budget, false)
+    let execution = execution_mode(mode, options)
+    match mode of
+      m if m == "routes" || m == "mutate" =>
+        compare_file({ t | mode = execution }, file, budget, m == "mutate")
+      m if m == "effects" =>
+        compare_file({ t | mode = Effects }, file, budget, false)
+      m if m == "generate" =>
+        match parse_int(file) of
+          Some(n) if n > 0 =>
+            generate_cases({ t | mode = execution }, n, budget)
+          _ => usage()
+      m if m == "replay" =>
+        match replay_suite(t, file) of
+          Err(e) => stop(inconclusive_exit, e)
+          Ok(code) => exit(code)
+      _ =>
+        match mode_of(mode) of
+          None => usage()
+          Some(m) => compare_file({ t | mode = m }, file, budget, false)
 
 fn main() =
   match args() of
-    [mode, left, right, file] =>
-      dispatch(
-          mode,
-          left,
-          right,
-          file,
-          if mode == "mutate" then default_budget elif mode == "generate" then 1 else 0,
-        )
-    [mode, left, right, file, n] =>
-      match parse_int(n) of
-        Some(budget) => dispatch(mode, left, right, file, budget)
-        None => usage()
+    mode :: left :: right :: file :: rest =>
+      let fallback =
+        if mode == "mutate" || mode == "routes" then
+          default_budget
+        elif mode == "generate" then
+          1
+        else
+          0
+      match rest of
+        [] => dispatch(mode, (left, right), file, fallback, [])
+        flag :: _ if flag == "--route" =>
+          dispatch(mode, (left, right), file, fallback, rest)
+        n :: options =>
+          match parse_int(n) of
+            Some(budget) => dispatch(mode, (left, right), file, budget, options)
+            None => usage()
     _ => usage()

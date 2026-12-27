@@ -1,0 +1,14 @@
+effect Tick
+  tick() : Int
+
+fn invoke_x(f) = f()
+
+fn wrapped(f) = invoke_x(f)
+
+fn clock() = invoke_x(\() -> tick())
+
+fn log(f : () -> Int ! {Tick, IO}) = invoke_x(f)
+
+fn use_pure(f : () -> Int) = f()
+
+fn caller() = use_pure(\() -> wrapped(\() -> 0))

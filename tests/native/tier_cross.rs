@@ -688,6 +688,7 @@ fn erasure_preserves_hidden_resumptions_and_cleanup_order() {
     }
     for (file, output) in [
         ("opaque_choice", "[2, 1]\n"),
+        ("direct_callback_alias", "[12]\n[2]\n"),
         ("tuple_choice", "[12, 11]\n"),
         ("cleanup_cell", "0\n"),
         ("cleanup_driver", "0\n"),
@@ -742,6 +743,7 @@ fn callback_scopes_and_match_instantiations_agree_across_tiers() {
     let roots = default_roots(Path::new("."));
     for (fixture, output) in [
         ("generic_match.pr", "ok\n"),
+        ("nested_newtype.pr", "42\n0\n0\n4\n5\n-6\n7\n9\n"),
         ("private_loop.pr", "3\n"),
         ("scoped_callbacks.pr", "(25, 12, Ok(8))\n"),
     ] {

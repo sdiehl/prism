@@ -23,11 +23,12 @@ use super::fixture_stems;
 const HARNESS: &str = "consumers/lex_check.pr";
 
 // Stems whose raw stream is interpolation-free.
-const CLEAN_STEMS: [&str; 7] = [
+const CLEAN_STEMS: [&str; 8] = [
     "classes",
     "contracts",
     "decls",
     "effects",
+    "numerals",
     "patterns",
     "stable",
     "types",
@@ -59,6 +60,7 @@ lex_gate! {
     lex_contracts => "contracts",
     lex_decls => "decls",
     lex_effects => "effects",
+    lex_numerals => "numerals",
     lex_patterns => "patterns",
     lex_stable => "stable",
     lex_types => "types",

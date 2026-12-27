@@ -54,9 +54,6 @@ impl Isa for PseudoAsm {
     fn zext(&self, b: &mut Buf, dst: &str, c: &str) {
         op(b, &format!("{dst} = zext {c}"));
     }
-    fn sitofp(&self, b: &mut Buf, dst: &str, v: &str) {
-        op(b, &format!("{dst} = sitofp {v}"));
-    }
     fn fptosi_sat(&self, b: &mut Buf, dst: &str, v: &str) {
         op(b, &format!("{dst} = fptosi_sat {v}"));
     }

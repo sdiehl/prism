@@ -20,6 +20,7 @@ expect_code() {
     exit 1
   fi
 }
+sh "$(dirname "$0")/routes.sh" "$runner"
 trial check "$sample" 0
 trial run "$sample" 0
 trial routes "$sample" 0
@@ -40,7 +41,7 @@ else
 fi
 SH
   chmod +x "$tmp/host"
-  expect_code 1 "$runner" routes "$left" "$tmp/host" "$sample" 0 > /dev/null
+  expect_code 1 "$runner" effects "$left" "$tmp/host" "$sample" 0 > /dev/null
   grep -q 'general .*byte 1 50/51' "$DIFF_CORPUS"/*.case
   expect_code 1 "$runner" replay "$left" "$tmp/host" "$DIFF_CORPUS"
   sed 's/echo 43/echo 44/' "$tmp/host" > "$tmp/changed"

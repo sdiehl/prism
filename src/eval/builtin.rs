@@ -162,6 +162,11 @@ pub(super) fn float_builtin(op: FloatOp, rv: Rv) -> Result<Rv, String> {
     let Rv::Float(f) = rv else {
         // The one non-float input is the int->float conversion.
         return match (op, rv) {
+            (F::ToFloat, Rv::Big(n)) => n
+                .to_string()
+                .parse::<f64>()
+                .map(Rv::Float)
+                .map_err(|e| e.to_string()),
             (F::ToFloat, Rv::Int(n)) => Ok(Rv::Float(n as f64)),
             (o, _) => Err(format!("float builtin {}: wrong argument type", o.name())),
         };

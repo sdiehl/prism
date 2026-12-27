@@ -239,6 +239,15 @@ fn callback_conventions_survive_unspecialized_calls() {
 }
 
 #[test]
+fn bare_operations_can_be_passed_as_callbacks() {
+    require_cc();
+    let path = Path::new("tests/fixtures/programs/direct_operation.pr");
+    for opt in [OptLevel::O0, OptLevel::O2] {
+        check_state_tiers(path, opt, BackendOpt::O0);
+    }
+}
+
+#[test]
 fn direct_rewrite_callbacks_keep_the_enclosing_row() {
     require_cc();
     let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/cases/run/rewrite_strategies.pr");

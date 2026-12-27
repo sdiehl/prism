@@ -23,13 +23,14 @@ use super::fixture_stems;
 const FIXTURE_DIR: &str = "tests/fixtures/syntax";
 
 // Every corpus stem with committed artifact goldens, kept sorted.
-const STEMS: [&str; 10] = [
+const STEMS: [&str; 11] = [
     "classes",
     "contracts",
     "decls",
     "effects",
     "exprs",
     "interp",
+    "numerals",
     "patterns",
     "roundtrip",
     "stable",
@@ -93,6 +94,7 @@ stem_roundtrip! {
     roundtrip_effects => "effects",
     roundtrip_exprs => "exprs",
     roundtrip_interp => "interp",
+    roundtrip_numerals => "numerals",
     roundtrip_patterns => "patterns",
     roundtrip_roundtrip => "roundtrip",
     roundtrip_stable => "stable",

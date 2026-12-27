@@ -101,7 +101,6 @@ fn inline_functions<P>(core: TypedCore<P>) -> (UncheckedTypedCore<P>, InlineStat
     let summaries = summarize(core.functions());
     let entry = Sym::new(ENTRY_POINT);
     let mut inlinable: BTreeSet<Sym> = BTreeSet::new();
-    let mut multi_site: BTreeSet<Sym> = BTreeSet::new();
     for function in core.functions() {
         if function.name == entry
             || recursive.contains(&function.name)
@@ -109,13 +108,11 @@ fn inline_functions<P>(core: TypedCore<P>) -> (UncheckedTypedCore<P>, InlineStat
         {
             continue;
         }
-        if call_count.get(&function.name).copied() == Some(1) {
-            inlinable.insert(function.name);
-        } else if body_stats(&function.body).bounded_access()
+        if call_count.get(&function.name).copied() == Some(1)
+            || body_stats(&function.body).bounded_access()
             || cheap_at_every_site(function, &summaries)
         {
             inlinable.insert(function.name);
-            multi_site.insert(function.name);
         }
     }
     if inlinable.is_empty() {
@@ -133,7 +130,6 @@ fn inline_functions<P>(core: TypedCore<P>) -> (UncheckedTypedCore<P>, InlineStat
             .filter(|f| inlinable.contains(&f.name))
             .map(|f| (f.name, f))
             .collect(),
-        multi_site,
         ticks: 0,
         counter: supply.0,
     };
@@ -278,10 +274,6 @@ impl Visit for CallCollector {
 
 struct Inliner<'a> {
     fns: BTreeMap<Sym, &'a TypedCoreFn>,
-    // A splice must preserve the row stamped at that site. A narrower
-    // row would invalidate enclosing case witnesses. Compare only after
-    // substituting the callee's explicit type and row arguments.
-    multi_site: BTreeSet<Sym>,
     ticks: u64,
     // Per-compilation freshening counter, threaded across every inlined site so
     // each freshened binder gets a distinct deterministic `%i{n}` name.
@@ -305,13 +297,12 @@ impl Rewrite for Inliner<'_> {
                     })
                     .await;
                     if arguments_admissible(function, instantiation, &args) {
+                        // Even a single-use callee may declare more effects than
+                        // its body performs. Enclosing branches need the exact
+                        // call row after type and row substitution.
                         if let Some(spliced) =
-                            inline_call(function, instantiation, &args, &mut self.counter).filter(
-                                |body| {
-                                    !self.multi_site.contains(callee)
-                                        || body.sig.effects() == comp.sig.effects()
-                                },
-                            )
+                            inline_call(function, instantiation, &args, &mut self.counter)
+                                .filter(|body| body.sig.effects() == comp.sig.effects())
                         {
                             self.ticks += 1;
                             // Recurse into the spliced body: a single-call-site
@@ -514,6 +505,39 @@ mod tests {
         let actual = verify(actual, env)
             .unwrap_or_else(|violations| panic!("inlined typed Core is invalid: {violations:#?}"));
         (actual, stats.ticks())
+    }
+
+    #[test]
+    fn single_use_call_preserves_the_enclosing_branch_row() {
+        let sig = CompSig::new(source(Type::Int), EffRow::singleton(sym("IO")));
+        let signature = CoreFnSig::new(Vec::new(), Vec::new(), sig.clone());
+        let value = TypedValue::new(source(Type::Int), TypedValueKind::Int(1));
+        let leaf = TypedCoreFn::new(
+            sym("leaf"),
+            Vec::new(),
+            ret(value.clone()),
+            signature.clone(),
+            0,
+        );
+        let call = TypedComp::new(
+            sig.clone(),
+            TypedCompKind::Call {
+                callee: leaf.name(),
+                instantiation: Vec::new(),
+                args: Vec::new(),
+            },
+        );
+        let branch = TypedComp::new(
+            sig,
+            TypedCompKind::If(
+                TypedValue::new(source(Type::Bool), TypedValueKind::Bool(true)),
+                Box::new(call),
+                Box::new(ret(value)),
+            ),
+        );
+        let main = TypedCoreFn::new(sym("main"), Vec::new(), branch, signature, 0);
+        let (_, ticks) = run_inline(vec![main, leaf], &VerifyEnv::new());
+        assert_eq!(ticks, 0);
     }
 
     fn lowered_inline_fixture() -> (TypedCore<EffectLowered>, VerifyEnv) {

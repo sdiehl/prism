@@ -1,0 +1,17 @@
+import Data.List (map)
+
+effect Tick
+  tick() : Int
+
+fn add_one(x : Int) = x + 1
+
+fn map_after(f : (Int) -> Int ! {| e}, g : (Int) -> Int ! {| e}) =
+  let n = g(1)
+  map(f, [n])
+
+fn main() =
+  let result =
+    handle map_after(add_one, \(x) -> x + tick()) with
+      tick() resume k => k(10)
+  println(result)
+  println(map(add_one, [1]))

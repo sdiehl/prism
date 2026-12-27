@@ -1,0 +1,27 @@
+type Priority = Normal | Urgent
+
+type Message(a) = Empty | Send(a, Priority) | Stop
+
+opaque newtype Job = Job(Message(Int)) deriving (Portable)
+
+fn step(j : Job) : Int =
+  match j of
+    Job(Send(p, Urgent)) => p
+    _ => 0
+
+fn ordered(j : Job) : Int =
+  match j of
+    Job(Send(p, Urgent)) if p > 0 => p
+    Job(Send(p, _)) => 0 - p
+    Job(Stop) => 7
+    _ => 9
+
+fn main() =
+  println(step(Job(Send(42, Urgent))))
+  println(step(Job(Send(42, Normal))))
+  println(step(Job(Empty)))
+  println(ordered(Job(Send(4, Urgent))))
+  println(ordered(Job(Send(-5, Urgent))))
+  println(ordered(Job(Send(6, Normal))))
+  println(ordered(Job(Stop)))
+  println(ordered(Job(Empty)))

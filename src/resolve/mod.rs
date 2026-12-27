@@ -29,6 +29,7 @@ use crate::syntax::ast::{
     SugarArm, Surface, Ty, S,
 };
 use crate::syntax::desugar::routes_to_current;
+use crate::tc::builtin_sigs;
 use crate::{kw, names};
 
 mod identity;
@@ -581,14 +582,30 @@ fn root_owns(p: &Program) -> (Own, Own) {
         .filter(|c| c.span.start < p.prelude_end)
         .map(|c| c.name.as_str())
         .collect();
-    let own_user = user
+    // Builtin calls and generated list operations use the bare ABI names.
+    // Qualify only the colliding entry bindings, never the library's uses.
+    let builtins: BTreeSet<_> = builtin_sigs().map(|(name, _)| name).collect();
+    let moves = |name: &str| {
+        builtins.contains(name)
+            || (prelude.contains(name) && matches!(name, names::LIST | names::NIL | names::CONS))
+    };
+    let own_user: Own = user
         .iter()
-        .map(|n| (n.clone(), CanonicalName::new(n.clone())))
+        .map(|n| {
+            let canonical = if moves(n) {
+                names::private(names::ENTRY_MODULE, n)
+            } else {
+                n.clone()
+            };
+            (n.clone(), CanonicalName::new(canonical))
+        })
         .collect();
     let own_prelude = prelude
         .into_iter()
         .map(|n| {
-            let canon = if user.contains(&n) && !prelude_classes.contains(n.as_str()) {
+            let canon = if own_user.get(&n).is_some_and(|c| c.as_str() == n)
+                && !prelude_classes.contains(n.as_str())
+            {
                 names::prelude_private(&n)
             } else {
                 n.clone()
@@ -1830,31 +1847,22 @@ impl<'a> Rw<'a> {
             .map(|c| c.as_str().to_string())
     }
 
-    /// Spell list sugar out as constructor calls where the bare spelling would
-    /// no longer mean the prelude's list.
-    ///
-    /// `a :: b` and `[a, b]` carry no name for resolution to rewrite, and later
-    /// phases read them as the bare `List`, `Cons` and `Nil`. Those names are the
-    /// user's once the user's file defines them, which is right in the user's own
-    /// code and wrong everywhere else: the prelude and every library module would
-    /// build the user's type and hand it to functions that take the prelude's. So
-    /// outside the user's region the sugar becomes the calls an explicit spelling
-    /// already resolves to. Nothing is rewritten unless one of the three names
-    /// was displaced, so a program that shadows none resolves byte-identically.
-    ///
-    /// A literal rewritten this way is a list and nothing else, so it no longer
-    /// takes a shape-indexed type from its context.
+    /// Only the entry can shadow the wired list constructors. Preserve
+    /// literal syntax in every other module so expected vector shapes still
+    /// reach the checker. Explicit constructor calls already use this scope.
     fn list_sugar(&self, e: &mut S<Expr>) {
-        if !matches!(e.node, Expr::List(_) | Expr::Sugar(Sugar::Cons(..))) {
+        if !self.module.is_empty()
+            || self.in_prelude
+            || !matches!(e.node, Expr::List(_) | Expr::Sugar(Sugar::Cons(..)))
+        {
             return;
         }
-        let moved = self.s.moved_prelude;
-        let user_region = self.module.is_empty() && !self.in_prelude;
-        if user_region
-            || ![names::LIST, names::CONS, names::NIL]
-                .iter()
-                .any(|name| moved.contains_key(*name))
-        {
+        let moved = self.s.own;
+        if ![names::LIST, names::CONS, names::NIL].iter().any(|&name| {
+            moved
+                .get(name)
+                .is_some_and(|canonical| canonical.as_str() != name)
+        }) {
             return;
         }
         let span = e.span;

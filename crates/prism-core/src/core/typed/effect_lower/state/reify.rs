@@ -246,22 +246,29 @@ impl Reifier<'_> {
         result
     }
 
-    /// Whether a callee's parameter is cells: the flow says it carries a
-    /// reified operation and the callee's declared type for it does not
-    /// read it plain, or a driver in the callee forces it.
-    ///
-    /// The flow joins by name, so a thunk built where something reified
-    /// reaches it still reaches a callee instantiated where nothing does.
-    /// That callee forces the parameter as its type says, plain, and the
-    /// caller settles the thunk before handing it over.
+    /// Pick one convention for the definition and every call. A shared
+    /// row can reify through a sibling callback even when this parameter
+    /// itself carries no operations. Its wider callers already pass cells,
+    /// so pure callers must adapt to the same convention.
     pub(super) fn carries(&self, callee: Sym, position: usize) -> bool {
-        self.sites.may_carry(callee, position)
-            && (self
-                .sites
-                .driven
-                .get(&callee)
-                .is_some_and(|positions| positions.contains(&position))
-                || !self.reads_plain(callee, position))
+        if self
+            .sites
+            .driven
+            .get(&callee)
+            .is_some_and(|positions| positions.contains(&position))
+        {
+            return true;
+        }
+        match self
+            .sigs
+            .get(&callee)
+            .and_then(|sig| sig.params().get(position))
+        {
+            Some(CoreType::Thunk(sig)) => self.row_reifies_for(callee, Self::thunk_body_row(sig)),
+            // An abstract store position cannot force its argument.
+            Some(CoreType::Source(Type::Var(_))) => false,
+            _ => self.sites.may_carry(callee, position),
+        }
     }
 
     /// Whether a row reifies as `owner` reads it: it spells a reified
@@ -272,23 +279,6 @@ impl Reifier<'_> {
                 .reifying_quantifiers
                 .get(&owner)
                 .is_some_and(|quantifiers| quantifiers.contains(v)))
-    }
-
-    /// Whether a callee declares a parameter as a thunk whose row reifies
-    /// nothing for it: such a parameter is forced plain in its body.
-    fn reads_plain(&self, callee: Sym, position: usize) -> bool {
-        match self
-            .sigs
-            .get(&callee)
-            .and_then(|sig| sig.params().get(position))
-        {
-            Some(CoreType::Thunk(sig)) => !self.row_reifies_for(callee, Self::thunk_body_row(sig)),
-            // A polymorphic slot cannot force its argument. Preserve each
-            // caller's representation through the store: a different caller
-            // passing a cells thunk cannot change a pure reader's result.
-            Some(CoreType::Source(Type::Var(_))) => true,
-            _ => false,
-        }
     }
 
     /// Whether a callee answers a thunk it built as cells, at a site whose
@@ -415,6 +405,17 @@ impl Reifier<'_> {
         self.names
             .get(&name)
             .map_or(Reading::ByType, |carrier| carrier.reading)
+    }
+
+    /// A lexical alias keeps its calling convention, even if the shared
+    /// row quantifier can also be instantiated with a reified effect.
+    fn alias_reading(&self, head: &TypedComp) -> Reading {
+        match head.kind() {
+            TypedCompKind::Return(value) => {
+                as_var(value).map_or(Reading::ByType, |name| self.reading(name))
+            }
+            _ => Reading::ByType,
+        }
     }
 
     /// The type a name bound at word width was bound at.
@@ -994,9 +995,7 @@ impl Reifier<'_> {
             // function's row even when building the stream itself is pure.
             let row = Self::thunk_body_row(sig);
             match row.tail() {
-                EffRow::Var(v)
-                    if self.reifies(row) && self.quantifiers.contains(&CoreQuantifier::Row(*v)) =>
-                {
+                EffRow::Var(v) if self.quantifiers.contains(&CoreQuantifier::Row(*v)) => {
                     EffRow::canonical(
                         self.island.labels().into_iter().cloned(),
                         row.tail().clone(),
@@ -1354,10 +1353,7 @@ impl Reifier<'_> {
                 stk.descend(|stk| self.value_step(stk, b)).await?,
             ),
             TypedCompKind::Bind(head, binder, tail) => {
-                let reading = match head.kind() {
-                    TypedCompKind::Return(value) if self.carrier(value) => Reading::Cells,
-                    _ => Reading::ByType,
-                };
+                let reading = self.alias_reading(head);
                 let head = stk.descend(|stk| self.direct_step(stk, head)).await?;
                 let tail = self
                     .with_carrier(binder.name(), Carrier::own(reading), async |this| {
@@ -1702,12 +1698,10 @@ impl Reifier<'_> {
                     TypedCompKind::Return(value) => self.bound_literal(value, tail, binder.name()),
                     _ => None,
                 };
-                let reading = if literal.is_some()
-                    || matches!(head.kind(), TypedCompKind::Return(value) if self.carrier(value))
-                {
+                let reading = if literal.is_some() {
                     Reading::Cells
                 } else {
-                    Reading::ByType
+                    self.alias_reading(head)
                 };
                 // A member's result the binder's type reads plain is settled
                 // ahead of the rest, which then reads the name at its type.
@@ -3776,29 +3770,17 @@ mod tests {
         }
     }
 
-    // The parameter over the reifying quantifier that nothing reaches reads
-    // direct, whatever row its type spells; the one over the quantifier no
-    // caller instantiates at a reified effect has no descriptor.
+    // A shared quantifier fixes one calling convention even at sites
+    // where no reified operation reaches this particular argument.
     #[test]
-    fn a_parameter_over_a_reifying_quantifier_nothing_reaches_reads_direct() {
-        let names = descriptors_under(&flow_with(BTreeMap::new()));
-        assert_eq!(
-            names.get(&Sym::new("a")),
-            Some(&Carrier::own(Reading::Direct))
-        );
-        assert_eq!(names.get(&Sym::new("b")), None);
-    }
-
-    // The same parameter reads cells once the flow says the reified
-    // operation reaches it: the flow's answer wins over the type's.
-    #[test]
-    fn a_parameter_a_reified_operation_reaches_reads_cells() {
+    fn reifying_parameters_agree_across_pure_and_effectful_sites() {
         let reaching = Sig::from([MaskOp {
             id: Sym::new(TICK),
             depth: 0,
         }]);
         let param = BTreeMap::from([(Sym::new("f"), vec![reaching, Sig::new()])]);
         let names = descriptors_under(&flow_with(param));
+        assert_eq!(names, descriptors_under(&flow_with(BTreeMap::new())));
         assert_eq!(
             names.get(&Sym::new("a")),
             Some(&Carrier::own(Reading::Cells))

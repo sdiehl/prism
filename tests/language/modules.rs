@@ -362,3 +362,38 @@ fn main() = print(0)",
     );
     assert!(!ws.iter().any(|w| w.contains("instances for")), "{ws:?}");
 }
+
+#[test]
+fn entry_bindings_do_not_replace_wired_operations() {
+    assert_eq!(
+        out("import Data.String (chars)
+fn chr(x : Int) = x + 1
+fn print(n : Int) = n + 100
+fn main() = println(print(chr(0)))"),
+        "101\n"
+    );
+}
+
+#[test]
+fn entry_list_does_not_capture_derived_or_shaped_lists() {
+    assert_eq!(
+        out("import Project
+import Shapes (first)
+type List(a) = Nil | Cons(a, List(a))
+fn main() = print(first())"),
+        "7\n"
+    );
+}
+
+#[test]
+fn bare_constructor_branch_can_take_its_parameter_from_its_sibling() {
+    assert_eq!(
+        out("fn pick(t : Int) =
+  let choice = if t > 0 then None else Some(t)
+  match choice of
+    Some(n) => n
+    None => 42
+fn main() = print(pick(1))"),
+        "42\n"
+    );
+}
