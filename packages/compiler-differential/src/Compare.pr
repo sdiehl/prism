@@ -1,4 +1,8 @@
 -- | Execute two installed toolchains in fresh project directories.
+import Routes (Route)
+import Interpret (observation, recording)
+import Data.List (append, reverse)
+import Data.String (str_join)
 import Variants (group_literal)
 import Test.Metamorphic (check_law)
 import Test.Observation (observe, compare_output, completed, first_byte)
@@ -13,7 +17,8 @@ pub type Mode
   = CheckOnly
   | LLVM
   | Execute
-  | Routes
+  | Effects
+  | Backends(List(Route))
   | GroupRef
   | GroupHost
   deriving (Eq, Show)
@@ -27,7 +32,12 @@ pub type Tools = Tools {
   corpus: String
 } deriving (Eq, Show)
 
-type Run = Finished(Outcome) | Failed(String)
+type Run = Finished(Outcome) | Rejected(String) | Failed(String)
+
+type Action
+  = Inspect(List(String))
+  | Build(List(String))
+  | Interpret(List(String))
 
 let kibibyte = 1024
 
@@ -57,21 +67,41 @@ fn invoke(dir, search, program, argv, timeout) =
       output_limit,
     )
 
-fn run_one(t : Tools, compiler, dir, reference) =
-  match t.mode of
-    CheckOnly =>
-      invoke(dir, t.search, compiler, ["check", "Input.pr"], compile_ms)
-    LLVM =>
-      invoke(dir, t.search, compiler, ["dump", "llvm", "Input.pr"], compile_ms)
-    Execute | Routes | GroupRef | GroupHost =>
-      let args = ["Input.pr", "-o", "program"]
-      invoke(
-          dir,
-          t.search,
-          compiler,
-          if reference then args elif t.mode == Routes then "build" :: "--general" :: args else Cons("build", args),
-          compile_ms,
-        )
+fn action(mode, reference) =
+  let args = ["Input.pr", "-o", "program"]
+  match mode of
+    CheckOnly => Inspect(["check", "Input.pr"])
+    LLVM => Inspect(["dump", "llvm", "Input.pr"])
+    Effects => Build("build" :: "--general" :: args)
+    _ => Build(if reference then args else "build" :: args)
+
+fn rejection(o : Outcome) =
+  if completed(o) then
+    Rejected(show(o.status))
+  else
+    Failed("build {show(o.status)}")
+
+fn run_one(t : Tools, compiler, dir, task) =
+  match task of
+    Inspect(argv) => Finished(invoke(dir, t.search, compiler, argv, compile_ms))
+    Build(argv) =>
+      let built = invoke(dir, t.search, compiler, argv, compile_ms)
+      if built.status == Exited(0) then
+        Finished(invoke(dir, t.search, "./program", [], execution_ms))
+      else
+        rejection(built)
+    Interpret(flags) =>
+      let checked =
+        invoke(dir, t.search, compiler, ["check", "Input.pr"], compile_ms)
+      if checked.status /= Exited(0) then
+        rejection(checked)
+      else
+        let argv =
+          "run" :: "--record" :: recording :: append(flags, ["Input.pr"])
+        let ran = invoke(dir, t.search, compiler, argv, compile_ms)
+        match observation(checked, ran) of
+          Ok(o) => Finished(o)
+          Err(e) => Failed(e)
 
 -- Preserve the first observable difference across shrinking. In particular,
 -- two unrelated successful exits with different stdout are distinct witnesses.
@@ -116,40 +146,101 @@ fn compare_ir(a : Outcome, b : Outcome) =
   else
     Different("LLVM")
 
-fn run_in(t : Tools, compiler, dir, input, reference) =
+fn run_in(t : Tools, compiler, dir, input, task) =
   let file = join(dir, relative(["Input.pr"]))
   match write_text(file, input) of
     Err(e) => Failed(explain(e))
-    Ok(_) =>
-      let built = run_one(t, compiler, dir, reference)
-      if t.mode /= Execute && t.mode /= Routes then
-        Finished(built)
-      elif built.status == Exited(0) then
-        Finished(invoke(dir, t.search, "./program", [], execution_ms))
-      else
-        Failed("build {show(built.status)}")
+    Ok(_) => run_one(t, compiler, dir, task)
 
 fn isolated(t, compiler, input, reference) =
+  trial(t, compiler, input, action(t.mode, reference))
+
+fn trial(t, compiler, input, task) =
   match path("/tmp") of
     Err(_) => Failed("temporary root")
     Ok(parent) =>
       let attempt = run_filesystem(
-          \() -> with_temp_dir(parent, "diff", \(dir) -> run_in(t, compiler, dir, input, reference)),
+          \() -> with_temp_dir(parent, "diff", \(dir) -> run_in(t, compiler, dir, input, task)),
         )
       match attempt of
         Ok(v) => v
         Err(e) => Failed(explain(e))
+
+fn build_difference(side : String, status : String, o : Outcome) =
+  if completed(o) then
+    Different("{side} build {status}")
+  else
+    Inconclusive(show(o.status))
 
 fn judge(mode, x, y) =
   match (x, y) of
     (Finished(a), Finished(b)) => compare_pair(mode, a, b)
     (Failed(s), _) => Inconclusive("left {s}")
     (_, Failed(s)) => Inconclusive("right {s}")
+    (Rejected(a), Rejected(b)) => Inconclusive("both builds failed {a} / {b}")
+    (Rejected(a), Finished(o)) => build_difference("left", a, o)
+    (Finished(o), Rejected(b)) => build_difference("right", b, o)
+
+fn run_route(t : Tools, input, r : Route) =
+  if r.name == "interpreter" then
+    trial(t, t.left, input, Interpret(r.flags))
+  else
+    -- Keep the stack allocator for the native route in recorded cases.
+    let backend =
+      if r.name == "native" then
+        "native-stack"
+      else
+        r.name
+    let argv = "build" :: "--backend" :: backend :: append(r.flags, ["Input.pr", "-o", "program"])
+    trial(t, t.right, input, Build(argv))
+
+-- Compare the first successful execution with each other route. Retain
+-- the pair as well as the observed byte or exit status during reduction.
+fn compare_runs(
+  name : String,
+  baseline : Outcome,
+  rest : List((String, Outcome))
+) =
+  match rest of
+    [] => Agree
+    (label, other) :: more =>
+      match compare_pair(Execute, baseline, other) of
+        Agree => compare_runs(name, baseline, more)
+        Different(s) => Different("{name} / {label} {s}")
+        Inconclusive(s) => Inconclusive("{name} / {label} {s}")
+
+fn verdict(runs, rejected) =
+  let failures = str_join(", ", reverse(rejected))
+  match reverse(runs) of
+    [] => Inconclusive("all builds failed {failures}")
+    (name, baseline) :: rest =>
+      if failures /= "" then
+        Different("build failed {failures}")
+      else
+        compare_runs(name, baseline, rest)
+
+-- Visit every route, even when the interpreter or first build rejects.
+-- Preserve the entire set of rejections so invalid shrink candidates
+-- cannot turn a one-sided refusal into a shared parse error.
+fn matrix(t, input, routes : List(Route), runs, rejected) =
+  match routes of
+    [] => verdict(runs, rejected)
+    r :: rest =>
+      match run_route(t, input, r) of
+        Finished(o) =>
+          if completed(o) then
+            matrix(t, input, rest, (r.name, o) :: runs, rejected)
+          else
+            Inconclusive("{r.name} {show(o.status)}")
+        Rejected(status) =>
+          matrix(t, input, rest, runs, "{r.name} {status}" :: rejected)
+        Failed(s) => Inconclusive("{r.name} {s}")
 
 -- | Each side uses a fresh directory with the same relative entry name.
 pub fn compare_source(t : Tools, input : String) : Verdict ! {IO} =
   match t.mode of
-    Routes =>
+    Backends(routes) => matrix(t, input, routes, [], [])
+    Effects =>
       let fast = { t | mode = Execute }
       let reference = isolated(fast, t.left, input, true)
       let normal = isolated(fast, t.right, input, false)

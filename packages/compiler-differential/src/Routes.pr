@@ -1,0 +1,68 @@
+-- | A comparison is an ordered list of named routes and literal argv words.
+-- Keep the configuration in the case relation so replay needs no shell or
+-- ambient configuration beyond the two installed tools.
+import Data.List (map, take_while, drop_while, append)
+import Data.Foldable (elem)
+import Json (Json, JArr, JStr, encode, decode)
+
+-- | The name fixes the tool, entry point and backend.
+pub type Route = Route { name: String, flags: List(String) } deriving (Eq, Show)
+
+let names = ["interpreter", "llvm", "native", "native-scan"]
+
+-- | The interpreter is the independent oracle for both native allocators.
+pub fn defaults() : List(Route) =
+  map(\(name) -> Route { name = name, flags = [] }, names)
+
+fn option_word(word : String) = word /= "--route"
+
+fn parse(xs, seen) =
+  match xs of
+    [] => Ok([])
+    flag :: name :: rest if flag == "--route" =>
+      if not(elem(name, names)) then
+        Err("unknown route {name}")
+      elif elem(name, seen) then
+        Err("duplicate route {name}")
+      else
+        let words = take_while(option_word, rest)
+        let more = parse(drop_while(option_word, rest), name :: seen)?
+        Ok(Route { name = name, flags = words } :: more)
+    _ => Err("expected --route NAME [flags...]")
+
+fn explicit(xs) =
+  let routes = parse(xs, [])?
+  match routes of
+    _ :: _ :: _ => Ok(routes)
+    _ => Err("select at least two routes")
+
+-- | Each --route begins another argv group.
+pub fn selection(xs : List(String)) : Result(List(Route), String) =
+  match xs of
+    [] => Ok(defaults())
+    _ => explicit(xs)
+
+fn arguments(routes : List(Route)) : List(String) =
+  match routes of
+    [] => []
+    r :: rest => "--route" :: r.name :: append(r.flags, arguments(rest))
+
+-- | Store a versioned argv array without encoding compiler paths.
+pub fn relation(routes : List(Route)) =
+  encode(JArr(JStr("routes-v1") :: map(JStr, arguments(routes))))
+
+fn strings(xs : List(Json)) : Result(List(String), String) =
+  match xs of
+    [] => Ok([])
+    JStr(s) :: rest =>
+      let more = strings(rest)?
+      Ok(s :: more)
+    _ => Err("invalid route arguments")
+
+-- | Apply the same validation to stored and interactive routes.
+pub fn restore(name : String) : Result(List(Route), String) =
+  match decode(name) of
+    Ok(JArr(JStr(tag) :: xs)) if tag == "routes-v1" =>
+      let argv = strings(xs)?
+      explicit(argv)
+    _ => Err("unknown comparison relation")

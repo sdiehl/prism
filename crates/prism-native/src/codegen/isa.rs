@@ -209,7 +209,6 @@ pub trait Isa {
     fn icmp(&self, b: &mut Buf, dst: &str, pred: Cmp, x: &str, y: &str);
     fn fcmp(&self, b: &mut Buf, dst: &str, pred: Cmp, x: &str, y: &str);
     fn zext(&self, b: &mut Buf, dst: &str, c: &str);
-    fn sitofp(&self, b: &mut Buf, dst: &str, v: &str);
     // Saturating float -> signed i64 (clamps to i64::MIN/MAX, NaN -> 0). The
     // pinned float-to-int semantics, matching the interpreter's `f as i64`; plain
     // `fptosi` is undefined out of range and would diverge the backends.

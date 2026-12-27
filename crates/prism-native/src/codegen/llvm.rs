@@ -869,14 +869,6 @@ impl Isa for Inkwell<'_> {
         self.set(dst, r.into());
     }
 
-    fn sitofp(&self, _b: &mut Buf, dst: &str, v: &str) {
-        let r = self
-            .builder
-            .build_signed_int_to_float(self.int(v), self.ctx.f64_type(), nm(dst))
-            .unwrap_or_else(|e| self.pflt("sitofp", &e));
-        self.set(dst, r.into());
-    }
-
     fn fptosi_sat(&self, _b: &mut Buf, dst: &str, v: &str) {
         // `llvm.fptosi.sat` is the saturating conversion (clamp to i64::MIN/MAX,
         // NaN -> 0), matching Rust's `f as i64` in the interpreter. inkwell has no

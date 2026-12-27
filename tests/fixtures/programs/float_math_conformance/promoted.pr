@@ -1,0 +1,8 @@
+fn main() =
+  let n = 10 ^ 25
+  println(to_float(n) == 1.0e25)
+  println(to_float(0 - n) == -1.0e25)
+  let base = 2 ^ 130
+  let half = 2 ^ 77
+  println(to_float(base + half) == to_float(base))
+  println(to_float(base + half + 1) > to_float(base))

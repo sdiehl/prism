@@ -153,9 +153,9 @@ checksum = "b4388bee8683e3d04af747c73422af53102d2bd24d9eadb6cbc100baef4b43f8"
 
 [[package]]
 name = "blake3"
-version = "1.8.7"
+version = "1.8.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6d9e454fc11f76977dc803893aff6304ed33d6a26efae8696573bea74baa27ae"
+checksum = "68fe79e887dd9b3d00ffb29973ff39df3d99b81e6fefbde49636989bd56264d6"
 dependencies = [
  "arrayvec",
  "cc",
@@ -333,9 +333,12 @@ checksum = "a6ef517f0926dd24a1582492c791b6a4818a4d94e789a334894aa15b0d12f55c"
 
 [[package]]
 name = "constant_time_eq"
-version = "0.4.2"
+version = "0.6.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3d52eff69cd5e647efe296129160853a42795992097e8af39800e1060caeea9b"
+checksum = "144e7f1de087984240b7816d47f698b414979faa6f40839c5b86d6bd47db57b7"
+dependencies = [
+ "rustversion",
+]
 
 [[package]]
 name = "cpufeatures"
@@ -795,9 +798,9 @@ dependencies = [
 
 [[package]]
 name = "lalrpop-util"
-version = "0.23.1"
+version = "0.23.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "884f3e747ed2dcee867cda1b0c31a048f9e20de2d916a248949319921a2e666e"
+checksum = "364b49d1c98c07972e16fe1346463becc08bcd663da04e6e37ab1bea068dce6a"
 dependencies = [
  "regex-automata",
 ]
@@ -1096,7 +1099,7 @@ dependencies = [
 
 [[package]]
 name = "prism"
-version = "0.38.0"
+version = "0.39.0"
 dependencies = [
  "blake3",
  "criterion",
@@ -1118,7 +1121,7 @@ dependencies = [
 
 [[package]]
 name = "prism-cli"
-version = "0.38.0"
+version = "0.39.0"
 dependencies = [
  "anstyle",
  "blake3",
@@ -1138,7 +1141,7 @@ dependencies = [
 
 [[package]]
 name = "prism-common"
-version = "0.38.0"
+version = "0.39.0"
 dependencies = [
  "reblessive",
  "serde",
@@ -1148,7 +1151,7 @@ dependencies = [
 
 [[package]]
 name = "prism-compiler"
-version = "0.38.0"
+version = "0.39.0"
 dependencies = [
  "blake3",
  "imbl",
@@ -1173,7 +1176,7 @@ dependencies = [
 
 [[package]]
 name = "prism-core"
-version = "0.38.0"
+version = "0.39.0"
 dependencies = [
  "blake3",
  "imbl",
@@ -1189,7 +1192,7 @@ dependencies = [
 
 [[package]]
 name = "prism-lineage"
-version = "0.38.0"
+version = "0.39.0"
 dependencies = [
  "blake3",
  "prism-common",
@@ -1202,7 +1205,7 @@ dependencies = [
 
 [[package]]
 name = "prism-native"
-version = "0.38.0"
+version = "0.39.0"
 dependencies = [
  "blake3",
  "cc",
@@ -1216,7 +1219,7 @@ dependencies = [
 
 [[package]]
 name = "prism-store"
-version = "0.38.0"
+version = "0.39.0"
 dependencies = [
  "blake3",
  "prism-common",
@@ -1227,7 +1230,7 @@ dependencies = [
 
 [[package]]
 name = "prism-syntax"
-version = "0.38.0"
+version = "0.39.0"
 dependencies = [
  "ariadne",
  "lalrpop",
@@ -1562,9 +1565,9 @@ checksum = "0c790de23124f9ab44544d7ac05d60440adc586479ce501c1d6d7da3cd8c9cf5"
 
 [[package]]
 name = "smallvec"
-version = "1.15.2"
+version = "1.16.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8ed6a63f02c8539c91a8685a86f4099661ba3da017932f6ebbea6de3f0fa7c90"
+checksum = "a45c9b37f353e2af7d6d19bee9af91fb0c46dec0cdf92fa014e882ee916cb56b"
 
 [[package]]
 name = "string_cache"

@@ -655,7 +655,7 @@ fn reified_program(
             ));
         };
         // Call sites must see the widened row through intermediate callers too.
-        if lowered.sig() != f.sig() || !minted.is_empty() {
+        if widened_tails.contains_key(&f.name()) || lowered.sig() != f.sig() || !minted.is_empty() {
             widened.insert(lowered.name(), lowered.sig().clone());
         }
         generated.append(&mut minted);

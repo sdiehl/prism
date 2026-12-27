@@ -495,4 +495,4 @@ pub fn unparse_expr(e : Sp(Expr)) : String = fmt_expr(bare_cx(), e, 0, Layout)
 pub fn unparse_ty(t : Ty) : String = fmt_ty(t)
 
 -- | Print one pattern on a single line.
-pub fn unparse_pat(p : Sp(Pat)) : String = fmt_pat_inline(p)
+pub fn unparse_pat(p : Sp(Pat)) : String = fmt_pat_inline(bare_cx(), p)

@@ -1,6 +1,7 @@
 -- | What every printer reads: the source text and the comments and blank
 -- lines the lexer set aside, indexed so a range query costs a binary search.
 
+import Data.Foldable (elem)
 import Data.String (..)
 import Syntax.Format.Text (byte_lf, ind, escape_str)
 import Syntax.Token (..)
@@ -28,13 +29,9 @@ pub fn make_cx(src : String, trivia : List(Trivia)) : Cx =
 -- A binary search halves its range.
 let halves : Int = 2
 
--- The bytes that mark a numeric spelling worth keeping: a digit separator
--- and either case of the exponent letter.
-let byte_underscore : Int = 95
-
-let byte_lower_e : Int = 101
-
-let byte_upper_e : Int = 69
+-- The letters that mark a numeric spelling worth keeping: a digit separator,
+-- a base prefix, and either case of the exponent.
+let kept_marks : List(Char) = ['_', 'x', 'b', 'e', 'E']
 
 fn lower(cx : Cx, pos : Int, lo : Int, hi : Int) : Int =
   if lo >= hi then
@@ -199,14 +196,10 @@ fn keeps_spelling(s : String, i : Int) : Bool =
   if i >= byte_len(s) then
     false
   else
-    let b = byte_at(s, i)
-    b == byte_underscore
-      || b == byte_lower_e
-      || b == byte_upper_e
-      || keeps_spelling(s, i + 1)
+    elem(chr(byte_at(s, i)), kept_marks) || keeps_spelling(s, i + 1)
 
--- | A numeric literal: the authored spelling when it carries digit separators
--- or an exponent, the plain one otherwise.
+-- | A numeric literal: the authored spelling when it carries digit separators,
+-- a base prefix or an exponent, the plain one otherwise.
 pub fn lit_text(cx : Cx, span : Span, plain : String) : String =
   let written = verbatim(cx, span.lo, span.hi)
   if keeps_spelling(written, 0) then

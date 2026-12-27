@@ -1074,9 +1074,8 @@ impl<'a, I: Isa> Cg<'a, I> {
                 let out = match op {
                     // int -> float.
                     FloatOp::ToFloat => {
-                        let ua = self.untag(&a);
-                        let rf = self.dst(|i, b, d| i.sitofp(b, d, &ua));
-                        self.f_out(&rf)
+                        self.used_rt.insert(rt::INT_TO_FLOAT.into());
+                        self.dst(|i, b, d| i.call(b, d, rt::INT_TO_FLOAT, slice::from_ref(&a)))
                     }
                     // float -> int, saturating (NaN -> 0). `fptosi_sat` matches the
                     // interpreter's `f as i64`, pinning identical out-of-range

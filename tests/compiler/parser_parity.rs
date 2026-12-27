@@ -33,22 +33,6 @@ const SELF_PARSE: &str = "self_parse.pr";
 const SURFACE_PHASE: DumpPhase = DumpPhase::SurfaceSyntax;
 const OK: &str = "ok";
 
-// Every syntax-fixture stem whose source the Prism parser is expected to accept
-// whole, kept sorted. `parity_covers_every_stem` pins this against the fixture
-// directory so a new corpus file cannot silently skip the gate.
-const STEMS: [&str; 10] = [
-    "classes",
-    "contracts",
-    "decls",
-    "effects",
-    "exprs",
-    "interp",
-    "patterns",
-    "roundtrip",
-    "stable",
-    "types",
-];
-
 fn root() -> &'static Path {
     Path::new(env!("CARGO_MANIFEST_DIR"))
 }
@@ -144,6 +128,7 @@ fn assert_stem_parses_identically(stem: &str) {
 
 macro_rules! stem_parity {
     ($($name:ident => $stem:literal),+ $(,)?) => {
+        const STEMS: &[&str] = &[$($stem),+];
         $(#[test]
         fn $name() {
             assert_stem_parses_identically($stem);
@@ -151,6 +136,7 @@ macro_rules! stem_parity {
     };
 }
 
+// Keep sorted. The coverage check compares these cases with the fixture directory.
 stem_parity! {
     parity_classes => "classes",
     parity_contracts => "contracts",
@@ -158,6 +144,7 @@ stem_parity! {
     parity_effects => "effects",
     parity_exprs => "exprs",
     parity_interp => "interp",
+    parity_numerals => "numerals",
     parity_patterns => "patterns",
     parity_roundtrip => "roundtrip",
     parity_stable => "stable",

@@ -1,7 +1,8 @@
 import Compare (
-  Tools, Mode, CheckOnly, LLVM, Execute, Routes, GroupRef, GroupHost,
+  Tools, Mode, CheckOnly, LLVM, Execute, Effects, Backends, GroupRef, GroupHost,
   compare_source
 )
+import Routes as Config
 import Test.Corpus (insert_case, load_cases)
 import Test.Regression (
   Fixture, pack_case, unpack_case, regression, Fixed, Blocked
@@ -20,7 +21,7 @@ pub fn mode_of(s : String) : Option(Mode) =
   elif s == "run" then
     Some(Execute)
   elif s == "routes" then
-    Some(Routes)
+    Some(Effects)
   elif s == "llvm" then
     Some(LLVM)
   elif s == "meta-ref" then
@@ -34,7 +35,8 @@ fn relation(m) =
   match m of
     CheckOnly => "check"
     Execute => "run"
-    Routes => "routes"
+    Effects => "routes"
+    Backends(rs) => Config.relation(rs)
     LLVM => "llvm"
     GroupRef => "meta-ref"
     GroupHost => "meta-host"
@@ -50,7 +52,10 @@ pub fn record_failure(dir, t : Tools, reason, source) =
 fn retry(t : Tools, name, src) =
   match mode_of(name) of
     Some(m) => compare_source({ t | mode = m }, src)
-    None => Inconclusive("unknown relation {name}")
+    None =>
+      match Config.restore(name) of
+        Ok(rs) => compare_source({ t | mode = Backends(rs) }, src)
+        Err(e) => Inconclusive(e)
 
 fn visit(t : Tools, cases : List((String, String)), code : Int) =
   match cases of

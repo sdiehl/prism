@@ -5,6 +5,7 @@
 import Data.String (..)
 import Data.List (append, map)
 import Syntax.Ast (..)
+import Syntax.Format.Context (Cx, lit_text)
 import Syntax.Format.Doc (
   Doc, LGroup, LCat, unbounded_width, ltext, block, braced, render_at
 )
@@ -63,19 +64,20 @@ fn open_spine(p : Sp(Pat)) : (List(Sp(Pat)), Sp(Pat)) =
         match open_spine(t) of
           (heads, last) => (Cons(h, heads), last)
 
-fn cons_items(heads : List(Sp(Pat)), last : Sp(Pat)) : List(Doc) =
+fn cons_items(cx : Cx, heads : List(Sp(Pat)), last : Sp(Pat)) : List(Doc) =
   match heads of
-    [] => [pat_doc(last)]
-    h :: rest => Cons(pat_doc(h), Cons(ltext(" :: "), cons_items(rest, last)))
+    [] => [pat_doc(cx, last)]
+    h :: rest =>
+      Cons(pat_doc(cx, h), Cons(ltext(" :: "), cons_items(cx, rest, last)))
 
-fn or_items(alts : List(Sp(Pat)), first : Bool) : List(Doc) =
+fn or_items(cx : Cx, alts : List(Sp(Pat)), first : Bool) : List(Doc) =
   match alts of
     [] => []
     a :: rest =>
       if first then
-        Cons(pat_doc(a), or_items(rest, false))
+        Cons(pat_doc(cx, a), or_items(cx, rest, false))
       else
-        Cons(ltext(" | "), Cons(pat_doc(a), or_items(rest, false)))
+        Cons(ltext(" | "), Cons(pat_doc(cx, a), or_items(cx, rest, false)))
 
 fn suffix_text(s : Suffix) : String @ bounded_stack =
   match s of
@@ -89,13 +91,14 @@ fn tuple_docs(items : List(Doc)) : List(Doc) @ bounded_stack =
     [only] => [LCat([only, ltext(",")])]
     _ => items
 
-fn field_doc(f : PatField) : Doc = LCat([ltext("{f.name} = "), pat_doc(f.pat)])
+fn field_doc(cx : Cx, f : PatField) : Doc =
+  LCat([ltext("{f.name} = "), pat_doc(cx, f.pat)])
 
-fn plain_doc(p : Sp(Pat)) : Doc =
+fn plain_doc(cx : Cx, p : Sp(Pat)) : Doc =
   match node_of(p) of
     PWild => ltext("_")
     PVar(x) => ltext(x)
-    PInt(n, suf) => ltext(concat(n, suffix_text(suf)))
+    PInt(n, suf) => ltext(lit_text(cx, p.span, concat(n, suffix_text(suf))))
     PFloat(f) => ltext(fmt_float(f))
     PChar(c) => ltext(fmt_char(c))
     PBool(b) =>
@@ -106,32 +109,37 @@ fn plain_doc(p : Sp(Pat)) : Doc =
     PCtor(name, subs) =>
       match subs of
         [] => ltext(name)
-        _ => LCat([ltext(name), block("(", ")", map(pat_doc, subs))])
-    PTuple(subs) => block("(", ")", tuple_docs(map(pat_doc, subs)))
+        _ =>
+          LCat([
+              ltext(name),
+              block("(", ")", map(\(x) -> pat_doc(cx, x), subs)),
+            ])
+    PTuple(subs) =>
+      block("(", ")", tuple_docs(map(\(x) -> pat_doc(cx, x), subs)))
     PRecord(name, fields, spread) =>
-      let items = map(field_doc, fields)
+      let items = map(\(x) -> field_doc(cx, x), fields)
       if spread then
         LCat([ltext("{name} "), braced(false, append(items, [ltext("..")]))])
       else
         LCat([ltext("{name} "), braced(true, items)])
-    POr(alts) => LCat(or_items(alts, true))
+    POr(alts) => LCat(or_items(cx, alts, true))
 
-fn pat_doc(p : Sp(Pat)) : Doc =
+fn pat_doc(cx : Cx, p : Sp(Pat)) : Doc =
   if is_nil(node_of(p)) then
     ltext("[]")
   else
     match closed_list(p) of
-      Some(elems) => block("[", "]", map(pat_doc, elems))
+      Some(elems) => block("[", "]", map(\(x) -> pat_doc(cx, x), elems))
       None =>
         match open_spine(p) of
-          ([], _) => plain_doc(p)
-          (heads, last) => LCat(cons_items(heads, last))
+          ([], _) => plain_doc(cx, p)
+          (heads, last) => LCat(cons_items(cx, heads, last))
 
 -- | A pattern on one line, however long.
-pub fn fmt_pat_inline(p : Sp(Pat)) : String =
-  render_at(LGroup(pat_doc(p)), unbounded_width, 0)
+pub fn fmt_pat_inline(cx : Cx, p : Sp(Pat)) : String =
+  render_at(LGroup(pat_doc(cx, p)), unbounded_width, 0)
 
 -- | A pattern that opens at indentation level `indent` and breaks its
 -- delimited lists when it would run past the line.
-pub fn fmt_pat(p : Sp(Pat), indent : Int) : String =
-  render_at(pat_doc(p), line_width, indent_col(indent))
+pub fn fmt_pat(cx : Cx, p : Sp(Pat), indent : Int) : String =
+  render_at(pat_doc(cx, p), line_width, indent_col(indent))

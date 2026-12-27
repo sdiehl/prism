@@ -8,16 +8,16 @@ Patterns. A pattern lays out through the document engine, so a long constructor 
 
 ### `fmt_pat_inline`
 
-```prism,sig,h-37e0cbb33c833553662a50c2e752edec096210277bdb36f8d0b3f768416a3f73
-fmt_pat_inline : (Syntax.Ast.Sp(Syntax.Ast.Pat)) -> String
+```prism,sig,h-614630790a59770fade004aa7a2bf8df8cf15ced94d70bad7bec30265a726759
+fmt_pat_inline : (Syntax.Format.Context.Cx, Syntax.Ast.Sp(Syntax.Ast.Pat)) -> String
 ```
 
 A pattern on one line, however long.
 
 ### `fmt_pat`
 
-```prism,sig,h-9c1c92fd1cdfbaa1e504b7733964c75fd8ae187bccd05fcbfccba30dbae2db30
-fmt_pat : (Syntax.Ast.Sp(Syntax.Ast.Pat), Int) -> String
+```prism,sig,h-b7b5d3a9beac3f2f901e0b18fa0c045c8b31df287718655e0ead219499be3a87
+fmt_pat : (Syntax.Format.Context.Cx, Syntax.Ast.Sp(Syntax.Ast.Pat), Int) -> String
 ```
 
 A pattern that opens at indentation level `indent` and breaks its delimited lists when it would run past the line.

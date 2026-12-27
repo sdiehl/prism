@@ -380,6 +380,7 @@ pub const INT_MUL: &str = "prism_rt_int_mul";
 pub const INT_DIV: &str = "prism_rt_int_div";
 pub const INT_REM: &str = "prism_rt_int_rem";
 pub const INT_CMP: &str = "prism_rt_int_cmp";
+pub const INT_TO_FLOAT: &str = "prism_int_to_float";
 
 // Canonicalize a raw i64 into an `Int`: a tagged immediate when it fits 63 bits,
 // a bignum cell otherwise. The float->int conversions saturate to the full i64
@@ -485,6 +486,7 @@ const INTRINSICS: &[(&str, &[AbiType], AbiType)] = &[
     (INT_DIV, &[Word, Word], Word),
     (INT_REM, &[Word, Word], Word),
     (INT_CMP, &[Word, Word], Word),
+    (INT_TO_FLOAT, &[Word], Word),
     (INT_OF_LONG, &[Word], Word),
     (EFFOP_ALLOC, &[Word], Void),
     (DRIVE_STEP, &[], Void),

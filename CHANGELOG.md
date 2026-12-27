@@ -1,5 +1,31 @@
 # Changelog
 
+## 0.39.0 - Tinsel
+
+- Prism no longer needs Rust to build itself: the self-hosted 0.38 compiler builds 0.39.
+- Self-hosted stages 2 and 3 match byte for byte at O0, O1 and O2 on macOS and Linux.
+- Its native backend now writes Linux arm64 and x86-64 objects directly, bypassing LLVM.
+- Clean builds of small projects run 2.2× faster than with the Rust compiler and use 93% less memory.
+- The native backend uses linear scan to allocate registers.
+- `--backend native-stack` keeps values in stack slots.
+- Copies of the same program can exchange `portable` closures over TCP.
+- The self-hosted CLI adds `run`, `repl`, `fmt`, `lint`, `clean` and `docs`.
+- It also adds `report`, `config`, `lineage` and the first `pkg` commands.
+- The REPL supports line editing, history and Tab completion.
+- Native builds reproduce the compiler byte for byte on macOS and Linux arm64.
+- Prism can rebuild itself with a modified standard library.
+- Semantic patches recheck the current namespace before commit.
+- A journal recovers interrupted patch commits.
+- Core rejects forged contracts, incomplete switches and conflicting joins.
+- `compiler-differential routes` compares interpreter, LLVM and native runs.
+- Large integers now convert correctly to floats across backends.
+- Effect operations such as `tell` work as callbacks.
+- Local names can shadow built-ins such as `chr`, `print` and `List`.
+- Forwarded and aliased callbacks keep their effect rows.
+- `fmt` preserves binary and hex literals, including in patterns.
+- Experimental `--backend wasm` runs small console examples in Node and Chrome.
+- `run --record` and `exec replay` reproduce runs without repeating writes.
+
 ## 0.38.0 - Mistletoe
 
 - Prism's recursive improvement loop sped up its own compiler and shrank the frontend executable by 23.5%.

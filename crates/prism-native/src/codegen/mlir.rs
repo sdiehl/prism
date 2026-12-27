@@ -108,10 +108,6 @@ impl Isa for MlirText {
         b.line(&format!("{dst} = llvm.zext {c} : i1 to i64"));
     }
 
-    fn sitofp(&self, b: &mut Buf, dst: &str, v: &str) {
-        b.line(&format!("{dst} = llvm.sitofp {v} : i64 to f64"));
-    }
-
     fn fptosi_sat(&self, b: &mut Buf, dst: &str, v: &str) {
         // Saturating fp->int, bit-identical to the LLVM backend's `llvm.fptosi.sat`
         // (NaN -> 0, out-of-range -> i64::MIN/MAX). The MLIR LLVM dialect has no

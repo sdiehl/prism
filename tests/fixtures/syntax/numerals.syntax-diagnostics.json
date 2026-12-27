@@ -1,0 +1,9 @@
+{
+  "schema": "prism-syntax-diagnostics-v1",
+  "compiler": "<version>",
+  "source": {
+    "digest": "71d4d6bb8bb23fea0805d0a7503765730cea59fc1cc39b1056336416ca4bb359",
+    "text": "-- Numeric literals keep the base, separators and exponent they were written in.\nfn opcode(n : Int) : Int =\n  match n of\n    0x23 => 0b1010\n    1_000 | 0b11 => 0xff + 0x7e\n    -0x1F => 1_000_000\n    _ => 42\n\nfn suffixed() : (U64, I64, U64) = (0xffu64, 0x10i64, 1_000u64)\n\nfn floats() : List(Float) = [1e3, 2.5E-4, 1.5]\n"
+  },
+  "diagnostics": []
+}

@@ -683,6 +683,10 @@ pub fn traversal_helper(ty: &str, index: usize) -> String {
     )
 }
 
+// A root declaration that shadows a compiler-wired symbol needs a
+// distinct identity. Generated references keep using the wired symbol.
+pub const ENTRY_MODULE: &str = "@entry";
+
 // The module a prepended prelude's definitions belong to. The prelude arrives as
 // a text prefix rather than an imported file, so it has no dotted path of its
 // own; this stands in as one. A module path is a dotted run of capitalized

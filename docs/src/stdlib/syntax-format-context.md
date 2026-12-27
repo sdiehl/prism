@@ -98,11 +98,11 @@ Everything the lexer set aside from `pos` to the end of the source.
 
 ### `lit_text`
 
-```prism,sig,h-a1f8251204fb72e4a94ade768e615706acdc980d06cabcabe29230180b4a352c
+```prism,sig,h-c8506298a7c0b8e7df05ead088f5a4cef411e367484429695ecb41f9d7857bb4
 lit_text : (Syntax.Format.Context.Cx, Syntax.Source.Span, String) -> String
 ```
 
-A numeric literal: the authored spelling when it carries digit separators or an exponent, the plain one otherwise.
+A numeric literal: the authored spelling when it carries digit separators, a base prefix or an exponent, the plain one otherwise.
 
 ### `is_bare`
 
@@ -114,7 +114,7 @@ Whether the context has no source text behind it, as when a tree is printed with
 
 ### `float_text`
 
-```prism,sig,h-831ba9b5b4a84552315a3079390342de420a77573196ece5632c8d25877d71e7
+```prism,sig,h-29b1bc2032e97c9f6a5276e8321cc79a3527d2a2a8e76caf62788fcc572eb5cb
 float_text : (Syntax.Format.Context.Cx, Syntax.Source.Span, String, String) -> String
 ```
 

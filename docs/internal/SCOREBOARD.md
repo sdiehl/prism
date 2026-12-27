@@ -29,7 +29,7 @@ compaction, above it is not.
 | surface AST      |    2,153 |     1,493 |       366 |        208 |  0.14 |
 | syntax codecs    |     none |      none |     3,072 |      2,528 |   n/a |
 | lint             |     none |      none |     1,227 |        893 |   n/a |
-| checker          |   14,182 |    11,291 |     6,841 |      5,742 |  0.51 |
+| checker          |   14,207 |    11,310 |     6,841 |      5,742 |  0.51 |
 
 What each row counts:
 

@@ -1225,7 +1225,7 @@ fn lower_program(
         fold_wheres(&mut d);
         fns.push(core_decl(d, &mut cx)?);
     }
-    let handler = wrap_main_world(&mut fns);
+    let handler = wrap_main_world(&mut fns, seed);
     let mut instances = Vec::with_capacity(prog.instances.len());
     for i in prog.instances {
         let mut methods = Vec::with_capacity(i.methods.len());
@@ -1287,9 +1287,18 @@ fn lower_program(
 // installs its own handler (`run_io(\() -> rng_rand())`) is left unwrapped. The
 // wrapper names and the Replay/output names are single-sourced in `names`/
 // `builtins`, and a drift guard test checks each to its prelude definition.
-fn wrap_main_world(fns: &mut [Decl<Core>]) -> Option<&'static str> {
-    let names: BTreeSet<&str> = fns.iter().map(|d| d.name.as_str()).collect();
-    if !names.contains(names::RUN_IO) || !names.contains(names::ENTRY_POINT) {
+fn wrap_main_world(fns: &mut [Decl<Core>], seed: &TypecheckSeed) -> Option<&'static str> {
+    if !fns.iter().any(|d| d.name == names::ENTRY_POINT) {
+        return None;
+    }
+    // Project checking replaces the prelude declarations with their
+    // checked interfaces. Their wrappers are still reachable from main.
+    let names: BTreeSet<&str> = fns
+        .iter()
+        .map(|d| d.name.as_str())
+        .chain(seed.environment().keys().map(|name| name.as_str()))
+        .collect();
+    if !names.contains(names::RUN_IO) {
         return None;
     }
     let mut edges: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();

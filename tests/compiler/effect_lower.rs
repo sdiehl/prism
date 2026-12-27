@@ -2044,7 +2044,15 @@ fn shared_cell_producer_preserves_lexical_callback_rows() {
     for source in [
         include_str!("../fixtures/programs/effect_lower/shared_cell_pure.pr"),
         include_str!("../fixtures/programs/effect_lower/shared_cell_delayed.pr"),
+        include_str!("../fixtures/programs/effect_lower/shared_cell_wrapped.pr"),
     ] {
         assert_source_lowering(source);
     }
+}
+
+#[test]
+fn forwarded_callback_shares_the_expected_prefix() {
+    assert_program_lowering(include_str!(
+        "../fixtures/programs/effect_lower/forwarded_prefix.pr"
+    ));
 }

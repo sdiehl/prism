@@ -98,6 +98,9 @@ impl Rewrite for Erase<'_> {
         let TypedCompKind::Case(_, arms) = comp.kind() else {
             return comp;
         };
+        // Match compilation can leave a fallback after the newtype arm.
+        // The outer constructor always matches. Tests on its field and
+        // their fallbacks live inside that first arm.
         let [(
             TypedPattern::Ctor {
                 name,
@@ -105,7 +108,7 @@ impl Rewrite for Erase<'_> {
                 fields,
             },
             _,
-        )] = arms.as_slice()
+        ), ..] = arms.as_slice()
         else {
             return comp;
         };
@@ -123,7 +126,7 @@ impl Rewrite for Erase<'_> {
         let (sig, TypedCompKind::Case(scrutinee, mut arms)) = comp.into_parts() else {
             unreachable!("checked case")
         };
-        let (_, body) = arms.pop().expect("one irrefutable arm");
+        let (_, body) = arms.swap_remove(0);
         let projected = TypedValue::new(
             field_ty.clone(),
             TypedValueKind::NewtypeRepr {

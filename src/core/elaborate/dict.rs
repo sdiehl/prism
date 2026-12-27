@@ -29,14 +29,18 @@ impl Elab<'_> {
                 Box::new(body),
             )))));
         }
-        let n = self
-            .arity
-            .get(name)
-            .copied()
+        let operation = self.checked.defs.eff_ops.get(name);
+        let n = operation
+            .map(|op| op.params.len())
+            .or_else(|| self.arity.get(name).copied())
             .ok_or_else(|| Error::InternalInvariant(format!("no arity for global `{name}`")))?;
         let ps: Vec<String> = (0..n).map(names::generated_param).collect();
-        let vals: Vec<Value> = ps.iter().map(|p| Value::Var(p.clone().into())).collect();
-        let body = Self::head_call(name, vals)?;
+        let vals = ps.iter().map(|p| Value::Var(p.clone().into())).collect();
+        let body = if operation.is_some() {
+            Comp::Do(name.into(), vals)
+        } else {
+            Self::head_call(name, vals)?
+        };
         Ok(Comp::Return(Value::Thunk(Box::new(Comp::Lam(
             ps.into_iter().map(Sym::from).collect(),
             Box::new(body),

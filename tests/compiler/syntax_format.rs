@@ -14,13 +14,14 @@ const HARNESS: &str = "consumers/format_check.pr";
 const UNPARSE_OK: &str = "unparse: ok";
 
 // Every well-formed syntax fixture source.
-const STEMS: [&str; 10] = [
+const STEMS: [&str; 11] = [
     "classes",
     "contracts",
     "decls",
     "effects",
     "exprs",
     "interp",
+    "numerals",
     "patterns",
     "roundtrip",
     "stable",
@@ -56,6 +57,7 @@ format_gate! {
     format_effects => "effects",
     format_exprs => "exprs",
     format_interp => "interp",
+    format_numerals => "numerals",
     format_patterns => "patterns",
     format_roundtrip => "roundtrip",
     format_stable => "stable",
