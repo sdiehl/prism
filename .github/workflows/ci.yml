@@ -600,6 +600,10 @@ jobs:
             just matrix target/native-matrix
             just llvm-audit target/native-matrix
             just campaign "$GITHUB_RUN_ID"
+          else
+            # Exercise the legacy native mobility boundary before release qualification.
+            just matrix target/native-matrix teleport
+            just llvm-audit target/native-matrix
           fi
 
       - name: Retain minimized disagreements

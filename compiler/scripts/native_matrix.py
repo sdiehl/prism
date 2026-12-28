@@ -20,6 +20,15 @@ TRACE = Path(__file__).resolve().parents[1] / "tests/differential/traces/ResumeO
 EXPECTED_EVENTS = b"enter\nleft\nbranch 2\nright\nbranch 1\ncleanup\n"
 ROUTES = ("rust", "cells", "prism", "general")
 
+# v0.39 runtime/prism_mobility.c always returns Teleport.Unsupported.
+# This fixture ignores those results. Its interpreter actually lands the
+# closures. Pin both contracts to the exact input and run the interpreter
+# at every level alongside the compiled routes.
+REFERENCE_ERRATA = {
+    "c07e125f8d36067d259f0e3c535dea16b3ee3dd9f49ed8b824129e52bdc18c3b":
+        {"expected": b"40\n11\n", "reference": b""},
+}
+
 
 def digest(data):
     return hashlib.sha256(data).hexdigest()
@@ -156,17 +165,25 @@ def observe(args, path, key, imports=()):
                 "blocked": str(e)}
 
 
+def routes_for(routes, source):
+    if source in REFERENCE_ERRATA and "interp" not in routes:
+        return (*routes, "interp")
+    return routes
+
+
 def case(args, path, imports=()):
+    source = digest(path.read_bytes())
+    routes = routes_for(args.routes, source)
     observations = {}
     for level in args.levels:
-        for route in args.routes:
+        for route in routes:
             key = f"{route}-{level}"
             observations[key] = observe(args, path, key, imports)
-    failures = classify(observations)
+    failures = classify(observations, source)
     if path == TRACE:
         failures.extend(key for key, value in observations.items()
                         if key not in failures and value.get("events") != EXPECTED_EVENTS.hex())
-    data = dict(source=digest(path.read_bytes()), observations=observations, failures=failures)
+    data = dict(source=source, observations=observations, failures=failures)
     if imports:
         data["imports"] = {n: digest((path.parent / n).read_bytes()) for n in imports}
     for level in getattr(args, "ir_levels", (1,)):
@@ -176,14 +193,14 @@ def case(args, path, imports=()):
             for route in ("rust", "prism") if "status" in observations[f"{route}-{level}"]
         }
         (directory / (path.stem + ".json")).write_text(json.dumps(data, sort_keys=True) + "\n")
-    print(path.stem, failures or "agree", flush=True)
+    print(path.stem, failures or ("known reference difference" if source in REFERENCE_ERRATA else "agree"), flush=True)
     return len(failures)
 
 
 def checked_pair(directory, name):
     """Never measure stale LLVM after a failed or interrupted collection."""
     row = json.loads((directory / f"{name}.json").read_text())
-    if row["failures"] or classify(row["observations"]):
+    if row["failures"] or classify(row["observations"], row.get("source")):
         raise ValueError(f"{name}: failed observation")
     for side in ("rust", "prism"):
         if digest((directory / f"{name}.{side}.ll").read_bytes()) != row.get("llvm", {}).get(side):
@@ -191,7 +208,15 @@ def checked_pair(directory, name):
     return row
 
 
-def classify(observations):
+def classify(observations, source=None):
+    if source in REFERENCE_ERRATA:
+        errata = REFERENCE_ERRATA[source]
+
+        def expected(key):
+            side = "reference" if key.split("-")[0] in ("rust", "cells") else "expected"
+            return dict(events=None, status=0, stdout=errata[side].hex(), stderr="", files={})
+
+        return [key for key, value in observations.items() if value != expected(key)]
     baseline = observations["interp-0"] if "interp-0" in observations else observations["rust-1"]
     return [key for key, value in observations.items()
             if "status" not in value or value != baseline]
@@ -282,7 +307,8 @@ def main():
     with ThreadPoolExecutor(args.jobs) as pool:
         results = list(pool.map(lambda path: case(args, path), paths))
     failed = sum(results)
-    total = len(paths) * len(args.routes) * len(args.levels)
+    total = sum(len(routes_for(args.routes, digest(p.read_bytes())))
+                for p in paths) * len(args.levels)
     print(f"{len(paths)} programs, {total} trials, {failed} unexpected")
     if failed:
         raise SystemExit(1)

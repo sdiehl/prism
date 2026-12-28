@@ -9,7 +9,8 @@ import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 from llvm_audit import compare, module
-from native_matrix import case, ir_directory, checked_pair, digest, classify, files, prepare
+from native_matrix import (REFERENCE_ERRATA, routes_for, case, ir_directory, checked_pair, digest, classify,
+                           files, prepare)
 
 
 class Comparison(unittest.TestCase):
@@ -118,6 +119,25 @@ class Qualification(unittest.TestCase):
         ok = {"status": 0, "stdout": "31"}
         wrong = {"status": 0, "stdout": "30"}
         self.assertEqual(classify({"rust-1": wrong, "interp-0": ok, "general-2": ok}), ["rust-1"])
+
+    def test_reference_errata_pin_both_sides(self):
+        def observed(data):
+            return dict(events=None, status=0, stdout=data.hex(), stderr="", files={})
+        for source, errata in REFERENCE_ERRATA.items():
+            right, wrong = observed(errata["expected"]), observed(errata["reference"])
+            self.assertEqual(routes_for(("rust", "prism"), source), ("rust", "prism", "interp"))
+            self.assertEqual(routes_for(("rust", "interp"), source), ("rust", "interp"))
+            self.assertEqual(routes_for(("rust", "prism"), "edited"), ("rust", "prism"))
+            row = {"rust-1": wrong, "cells-0": wrong, "prism-1": right, "scan-2": right}
+            self.assertEqual(classify({**row, "interp-1": wrong}, source), ["interp-1"])
+            self.assertEqual(classify({**row, "interp-1": right}, source), [])
+            self.assertEqual(classify({**row, "prism-1": dict(right, stderr="ff")}, source), ["prism-1"])
+            self.assertEqual(classify(row, source), [])
+            self.assertEqual(classify(row), ["prism-1", "scan-2"])
+            self.assertEqual(classify(row, "edited"), ["prism-1", "scan-2"])
+            self.assertEqual(classify({**row, "prism-1": wrong}, source), ["prism-1"])
+            self.assertEqual(classify({**row, "rust-1": right}, source), ["rust-1"])
+            self.assertEqual(classify({**row, "scan-2": {"kind": "timeout"}}, source), ["scan-2"])
 
     def test_refusal_must_keep_the_same_callback_and_rows(self):
         from qualification import difference
