@@ -1,0 +1,8 @@
+-- expect: 500000500000
+fn sum_to(n : Int) : Int =
+  if n == 0 then
+    0
+  else
+    n + sum_to(n - 1)
+
+fn main() = println(show(sum_to(1000000)))

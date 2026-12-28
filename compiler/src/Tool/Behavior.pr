@@ -1,0 +1,270 @@
+-- | Compare exact Core observations on explicit inputs. Never dispatch
+-- an ambient guest operation to the host during a patch judgment.
+import Common.Refusal (attempt, or_reject, reject, Refusal)
+import Driver.Worker (candidate_artifact)
+import Semantic.Patch (preview, address)
+import Tool.Atomic (publish_text)
+import Tool.Execution (scratch)
+import Tool.Evidence (field, packet)
+import Filesystem (run_filesystem)
+import Tool.OrderedJson (ordered)
+import Json (Json, JObj, JArr, JStr, JNull, JInt, encode)
+import Data.List (map, reverse, nth, append, is_nil, range, concat_map)
+import Data.Sha256 (sha256_text)
+import Data.Foldable (length)
+import Data.Set (set_from_list, set_size)
+import Data.String (str_join, split, trim, str_of_char)
+
+let newline = 10
+
+let input_budget = 256
+
+type Case = Case {
+  name: String,
+  lines: List(String),
+  argv: List(String),
+  wire: String
+}
+
+type Run = Run {
+  worker: String,
+  input: (String, String, List(String)),
+  temp: String,
+  raw: String
+}
+
+fn quoted(s) = encode(JStr(s))
+
+fn required(value) =
+  let JStr(s) = value else reject("expected text in behavior corpus")
+  s
+
+fn input_case(doc) =
+  let name = required(field(doc, "name"))
+  if name == "" then
+    reject("empty behavior case name")
+  let stdin =
+    match field(doc, "stdin") of
+      JNull => ""
+      v => required(v)
+  let argv =
+    match field(doc, "args") of
+      JNull => []
+      JArr(xs) => map(required, xs)
+      _ => reject("expected args array")
+  let args_text = encode(JArr(map(JStr, argv)))
+  let wire =
+    "\{\"name\":{quoted(name)},\"stdin\":{quoted(stdin)},\"args\":{args_text}\}"
+  Case {
+    name = name,
+    lines = if stdin == "" then [] else split(newline, stdin),
+    argv = argv,
+    wire = wire
+  }
+
+fn corpus(doc) =
+  let tag = required(field(doc, "format"))
+  if tag /= "prism-patch-behavior-corpus-v1" then
+    reject("foreign behavior corpus")
+  let JArr(entries) = field(doc, "cases") else reject("missing behavior cases")
+  let cases = map(input_case, entries)
+  if (is_nil(cases)
+      || set_size(set_from_list(map(\(c) -> c.name, cases))) /= length(cases)) then
+    reject("expected nonempty cases with unique names")
+  let rows = str_join(",", map(\(c) -> c.wire, cases))
+  let body = "\{\"format\":{quoted(tag)},\"cases\":[{rows}]\}"
+  let digest = address("prism-patch-behavior-corpus-address-v1", body)
+  match field(doc, "digest") of
+    JNull => ()
+    JStr(found) if found == digest => ()
+    _ => reject("invalid behavior corpus digest")
+  (digest, cases)
+
+fn guest_argument(request, argv) =
+  match request of
+    JArr([JStr(op), JArr([])]) if op == "Env.args_count" => show(length(argv))
+    JArr([JStr(op), JArr([JStr(index)])]) if op == "Env.arg" =>
+      let Some(i) = parse_int(index) else reject("invalid argument index")
+      match nth(i, argv) of
+        Some(s) => s
+        None => ""
+    _ =>
+      reject("ambient-behavior-input: only stdin and arguments are available")
+
+fn numeric(s) =
+  let Some(n) = parse_int(s) else reject("invalid integer observation")
+  JObj([("Int", JInt(n))])
+
+fn observation(row) =
+  let op = required(field(row, "op"))
+  let s = required(field(row, "preview"))
+  if (op == "Console.print" || op == "Console.newline" || op == "Console.eprint") then
+    let channel =
+      if op == "Console.eprint" then
+        "Stderr"
+      else
+        "Stdout"
+    JObj([
+        (
+            channel,
+            JArr(map(\(i) -> JInt(byte_at(s, i)), range(0, byte_len(s)))),
+          ),
+      ])
+  else
+    capability(row, op, s)
+
+fn capability(row, op, s) =
+  let text = JObj([("Str", JStr(s))])
+  let (name, arguments, result) =
+    if op == "Console.read_int" then
+      ("ConsoleReadInt", [], numeric(s))
+    elif op == "Console.read_line" then
+      ("ConsoleReadLine", [], text)
+    elif op == "Env.args_count" then
+      ("EnvArgsCount", [], numeric(s))
+    elif op == "Env.arg" then
+      let JArr([JStr(i)]) = field(row, "arguments") else reject("missing index")
+      ("EnvArg", [numeric(i)], text)
+    else
+      reject("unsupported observation {op}")
+  JObj([
+      (
+          "Capability",
+          JObj([
+              ("op", JStr(name)),
+              ("args", JArr(arguments)),
+              ("result", result),
+            ]),
+        ),
+    ])
+
+fn completion(report) =
+  match field(report, "exit") of
+    JInt(n) => JObj([("Exit", JInt(n))])
+    _ =>
+      let result = required(field(report, "returned"))
+      if result == "<opaque>" then
+        reject("unrepresentable return value")
+      JObj([("Return", JStr(result))])
+
+fn trace_hash(events) =
+  sha256_text(
+      concat(
+          "prism-observation-trace-v1",
+          concat(str_of_char(chr(0)), ordered(JArr(events))),
+        ),
+    )
+
+fn candidate_report(run : Run, inputs) =
+  let request =
+    encode(JArr([JStr("end"), JStr(""), JInt(0), JArr(reverse(inputs))]))
+  let data = encode(JArr([JStr(run.raw), JStr(request)]))
+  or_reject(publish_text(run.temp, data))
+  let response = or_reject(
+      candidate_artifact(run.worker, run.input, run.temp, "behavior-candidate"),
+    )
+  or_reject(packet(response))
+
+fn execute(
+  run : Run,
+  c : Case,
+  lines : List(String),
+  inputs : List(Json)
+) : List(Json) ! {Refusal, IO, FileSystem, Env} =
+  if length(inputs) > input_budget then
+    reject("behavior input budget exceeded")
+  let report = candidate_report(run, inputs)
+  match field(report, "state") of
+    JStr(state) if state == "done" =>
+      let JArr(events) = field(report, "rows")
+      else
+        reject("missing observations")
+      append(map(observation, events), [completion(report)])
+    JStr(state) if state == "line" || state == "integer" =>
+      let s :: rest = lines else reject("missing input for {c.name}")
+      let next =
+        if state == "line" then
+          JStr(s)
+        else
+          let Some(i) = parse_int(trim(s)) else reject("invalid integer input")
+          JInt(i)
+      execute(run, c, rest, next :: inputs)
+    JStr(state) if state == "host" =>
+      let value = guest_argument(field(report, "request"), c.argv)
+      execute(run, c, lines, JArr([JStr(value)]) :: inputs)
+    _ => reject("behavior run did not finish")
+
+fn first(rows) =
+  match rows of
+    [] => JNull
+    x :: _ => x
+
+fn difference(
+  name : String,
+  before : List(Json),
+  after : List(Json),
+  i : Int
+) : List(Json) =
+  match (before, after) of
+    ([], []) => []
+    (a :: xs, b :: ys) if encode(a) == encode(b) =>
+      difference(name, xs, ys, i + 1)
+    _ =>
+      [
+          JObj([
+              ("case", JStr(name)),
+              ("index", JInt(i)),
+              ("before", first(before)),
+              ("after", first(after)),
+            ]),
+        ]
+
+fn compare_case(run : Run, replacement, c : Case) =
+  let before = execute(run, c, c.lines, [])
+  let after = execute({ run | raw = replacement }, c, c.lines, [])
+  let a = trace_hash(before)
+  let b = trace_hash(after)
+  let wire = "\{\"name\":{quoted(c.name)},\"before_trace\":{quoted(a)},\"after_trace\":{quoted(b)},\"before_observations\":{length(before)},\"after_observations\":{length(after)}\}"
+  (wire, difference(c.name, before, after, 0))
+
+fn pin(doc) =
+  let s = required(field(doc, "scheme"))
+  let h = required(field(doc, "digest"))
+  "\{\"scheme\":{quoted(s)},\"digest\":{quoted(h)}\}"
+
+fn compare_all(run : Run, replacement, judgment, spec) =
+  let (digest, cases) = corpus(spec)
+  let results = map(\(c) -> compare_case(run, replacement, c), cases)
+  let changes = concat_map(snd, results)
+  let relation =
+    if is_nil(changes) then
+      "equivalent-on-corpus"
+    else
+      "behavior-changing"
+  let patch = encode(field(judgment, "patch"))
+  let verdict = encode(field(judgment, "digest"))
+  let base_pin = pin(field(judgment, "base_namespace"))
+  let result_pin = pin(field(judgment, "result_namespace"))
+  let rows = str_join(",", map(fst, results))
+  let divergence = ordered(first(changes))
+  let payload = "\"patch\":{patch},\"judgment\":{verdict},\"base_namespace\":{base_pin},\"result_namespace\":{result_pin},\"corpus\":{quoted(digest)},\"relation\":{quoted(relation)},\"cases\":[{rows}],\"first_divergence\":{divergence}"
+  let tag = "\"format\":\"prism-patch-behavior-v1\""
+  let h = address("prism-patch-behavior-address-v1", "\{{tag},{payload}\}")
+  "\{{tag},\"digest\":{quoted(h)},{payload}\}"
+
+-- | Neither the original nor its replacement is staged by this command.
+pub fn behavior(worker, input, artifact, spec) =
+  let (entry, _, _) = input
+  let (original, replacement, judgment) = attempt(\() -> run_filesystem(\() -> preview(entry, artifact)))?
+  scratch() fn(dir)
+    let run = Run {
+      worker = worker,
+      input = input,
+      temp = "{dir}/request",
+      raw = original
+    }
+    let result = attempt(\() -> compare_all(run, replacement, judgment, spec))?
+    if read_file(entry) /= original then
+      Err("source changed during comparison")
+    else
+      Ok(result)

@@ -1,0 +1,6 @@
+fn step(a : Int) =
+  let a = a + 1
+  let q = a + 1
+  a * 100 + q
+
+fn main() = println(step(8))

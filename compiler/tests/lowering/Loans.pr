@@ -1,0 +1,73 @@
+-- Independent schedules must select identical parameter conventions.
+import Lowered (..)
+import Ownership.Pipeline (own_native)
+import Ownership.Borrow (infer, infer_rounds)
+import Ownership.Calls (eligible)
+import Runtime.Layout (runtime_layout)
+import Data.Set (set_to_list, set_from_list)
+
+fn unit_program(entries, lambdas) =
+  Program {
+    entries = entries,
+    lambdas = lambdas,
+    strings = [],
+    applications = [],
+    layout = runtime_layout()
+  }
+
+fn function(name, x, body) = Entry { name = name, params = [x], body = body }
+
+fn forward(name, x, target) = function(name, x, Direct(target, [NamedLocal(x)]))
+
+fn expect(ok) =
+  if not(ok) then
+    exit(1)
+
+fn solve(p, wanted) =
+  let names = eligible(p)
+  let found = set_to_list(infer(p, names).borrowed)
+  expect(found == set_to_list(infer_rounds(p, names).borrowed))
+  expect(found == set_to_list(set_from_list(wanted)))
+
+fn refused(p) =
+  match own_native("reuse", p) of
+    Err(_) => true
+    Ok(_) => false
+
+fn main() =
+  let done = Yield(Immediate(1))
+  let cycle = forward("left", "l", "right")
+  let back = forward("right", "r", "left")
+  let read = function("read", "arg", done)
+  let first = forward("first", "a", "second")
+  let second = forward("second", "b", "read")
+  let calls = [first, second, read, cycle, back]
+  solve(unit_program(calls, []), ["a", "b", "arg", "l", "r"])
+  -- A lifted tail call invalidates the callee. Loss propagates upstream.
+  let callback = Lifted {
+    id = 0,
+    captures = [],
+    params = ["z"],
+    body = Direct("read", [NamedLocal("z")])
+  }
+  solve(unit_program(calls, [callback]), ["l", "r"])
+  let temporary =
+    function("tmp", "unused", Direct("first", [Product(1, None, [])]))
+  -- A lost caller loan also invalidates the next callee on a tail edge.
+  solve(unit_program(temporary :: calls, []), ["unused", "l", "r"])
+  let x = Owned(NamedLocal("x"))
+  let twice = function("twice", "x", BinaryOp("Add", x, x))
+  solve(unit_program([twice], []), ["x"])
+  let write =
+    function("write", "v", Primitive("RefSet", [NamedLocal("v"), Immediate(1)]))
+  let unknown = forward("missing", "u", "external")
+  let hidden = function("opaque", "t", Apply(Yield(NamedLocal("t")), []))
+  let depends = function("depends", "d", Choose(Immediate(1), done, Direct("write", [
+      NamedLocal("d"),
+    ])))
+  let blocked = unit_program([write, unknown, hidden, depends], [])
+  expect(eligible(blocked) == [])
+  expect(refused(unit_program([read, read], [])))
+  let invalid = function("bad", "bad_arg", Direct("read", []))
+  expect(refused(unit_program([read, invalid], [])))
+  println("loan schedules agree")

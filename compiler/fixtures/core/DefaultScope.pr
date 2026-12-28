@@ -1,0 +1,13 @@
+fn bump(n : Int, by := 10) : Int = n + by
+
+fn twice(bump : (Int) -> Int, n : Int) : Int = bump(bump(n))
+
+fn pick(x : Option((Int) -> Int)) : Int =
+  match x of
+    Some(bump) => bump(1)
+    None => 0
+
+fn main() =
+  println(twice(\(x) -> x + 1, 1))
+  println(pick(Some(\(x) -> x + 5)))
+  println(bump(1))

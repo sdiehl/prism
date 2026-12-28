@@ -1,0 +1,18 @@
+import Quickcheck (..)
+
+fn mk(size : Int) : Int ! {Random} = gen_run(gen_int, size)
+
+fn apply(f : (Int) -> a ! {Random}, x : Int) : a ! {Random} = f(x)
+
+fn arb(m : (Int) -> a ! {Random}) : Gen(a) = Gen(\(size) -> apply(m, size))
+
+fn caught(d : Bool, action : () -> Bool ! {Fail | e}) : Bool =
+  handle action() with
+    never fail() => d
+    return r => r
+
+fn rt(x : Int) : Bool = caught(false, \() -> x == x)
+
+fn body() = println(show(passed(quickcheck(arb(\(s) -> mk(s)), rt))))
+
+fn main() = default(body, ())

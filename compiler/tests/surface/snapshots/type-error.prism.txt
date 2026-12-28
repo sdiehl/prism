@@ -1,0 +1,16 @@
+$ compiler check Mismatch.pr
+status Proc.Exited(1)
+balance leaked
+stdout:
+
+stderr:
+Mismatch.pr: error[E1022]: Mismatch.main: type mismatch: expected Int, got Bool
+  ╭─[ Mismatch.pr:1:19 ]
+1 │ fn main() : Int = true
+  │                   ──┬─
+  │                     ╰─ here
+  │             ─┬─
+  │              ╰─ expected here
+──╯
+note: The return annotation fixes the type of this expression.
+help: Change the expression or update the return type.

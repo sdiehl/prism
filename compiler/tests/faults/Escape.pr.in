@@ -1,0 +1,9 @@
+type Token = Token(Int)
+
+fn scoped(f : (Token @ noescape) -> Int ! {| e}) : Int ! {| e} = f(Token(42))
+
+fn main() =
+  var saved := Token(0)
+  let _n = scoped(\(token) -> let _ = saved := token in 1)
+  match saved of
+    Token(x) => println(x)

@@ -1,0 +1,9 @@
+fn make() =
+  println("make")
+  \(x : Int, y : Int) -> let _ = println("apply") in x + y
+
+fn main() =
+  let f = make()(1)
+  println("bound")
+  println(f(2))
+  println(f(3))

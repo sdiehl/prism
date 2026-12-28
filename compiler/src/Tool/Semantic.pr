@@ -1,0 +1,30 @@
+-- | Consume the checked semantic bundle without consulting a reference store.
+import Semantic.Namespace (namespace_root, query, artifacts)
+import Store.Project (refresh)
+import Filesystem (run_filesystem)
+import Common.Refusal (attempt, reject)
+import Semantic.Patch (semantic_proposal)
+import Data.List (filter)
+
+-- | Read or publish a complete checked project.
+pub fn store_action(text, verb : String, operand : String, name : String) =
+  attempt() fn
+    let project = artifacts(text)
+    if verb == "query" then
+      query(project.definitions, operand, name)
+    elif verb == "namespace" then
+      "{namespace_root(project)}\n"
+    else
+      let base = namespace_root(project)
+      let path =
+        run_filesystem(\() -> refresh(operand, project.definitions, base))
+      "{path}\n"
+
+-- | Select the project target and pin the replacement to its namespace.
+pub fn author(text, name : String, replacement : String) =
+  attempt() fn
+    let project = artifacts(text)
+    let [a] = filter(\(item) -> item.name == name, project.definitions)
+    else
+      reject("unknown definition {name}")
+    semantic_proposal(name, replacement, namespace_root(project), a.address)

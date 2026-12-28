@@ -1,0 +1,8 @@
+class Size(a)
+  size_of : (a) -> Int
+type T = One | Two
+instance sizeT : Size(T)
+  fn size_of(t) =
+    match t of
+      One => 1
+fn main() = println(size_of(Two))

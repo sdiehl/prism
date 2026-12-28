@@ -1,0 +1,3 @@
+import Even (even)
+
+fn parity(n : Int) = even(n)

@@ -1,0 +1,46 @@
+-- | Diagnostics only. Preserve the order of checked revisions, including
+-- repeated passes and workers introduced part way through a pipeline.
+import Core (CoreFn)
+import Optimize.Facts (inspect)
+import Optimize.Substitute (Pass, Simplify, Inline, Specialize, Share)
+import Optimize.Graph (Decision, Allowed, Missing, LocalBarrier, Depends)
+import Data.List (map)
+import Data.Map (map_size)
+import Json (JArr, JObj, JInt, JStr, JBool)
+
+-- | Stable pass labels within a trace.
+pub fn pass_label(pass : Pass) =
+  match pass of
+    Simplify => "simplify"
+    Inline => "inline"
+    Specialize => "specialize"
+    Share => "share"
+
+fn summary(f : CoreFn) =
+  let s = inspect(f.body)
+  (
+      f.name,
+      JObj([
+          ("size", JInt(s.cost)),
+          ("locals", JInt(map_size(s.uses))),
+          ("cleanup", JBool(s.finalizes)),
+          ("local", JBool(s.execution.local)),
+          ("strict_calls", JArr(map(JStr, s.execution.calls))),
+          ("calls", JArr(map(\(c) -> JStr(c.target), s.calls))),
+        ]),
+    )
+
+-- | Include the definition identity separately from its changing facts.
+pub fn snapshot(enabled, history, label, entries) =
+  if enabled then
+    JObj([("pass", JStr(label)), ("definitions", JObj(map(\(pair) -> summary(fst(pair)), entries)))]) :: history
+  else
+    history
+
+-- | Preserve one edge of a failed proof, without expanding the call tree.
+pub fn reason(d : Decision) =
+  match d of
+    Allowed => JStr("proved")
+    LocalBarrier => JStr("local barrier")
+    Missing => JStr("missing definition")
+    Depends(name) => JObj([("depends", JStr(name))])

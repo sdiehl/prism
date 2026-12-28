@@ -1,0 +1,15 @@
+import Syntax.Ast (Sp)
+import Syntax.Source (Span, span_len)
+
+fn measure(item : Sp(Int)) = item.node + span_len(item.span)
+
+fn main() =
+  println(
+      measure(
+          Sp {
+            node = 40,
+            span = Span { lo = 2, hi = 4 },
+            synth = false
+          },
+        ),
+    )

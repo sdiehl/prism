@@ -1,0 +1,15 @@
+-- | Describe a failed child process at the CLI boundary.
+import Proc (
+  ExitStatus, Exited, Signaled, SpawnFailed, OutputLimit, DeadlineExceeded,
+  Aborted
+)
+
+-- | Describe the exit status of a failed command.
+pub fn failure(name : String, status : ExitStatus) =
+  match status of
+    Exited(code) => "{name} exited with status {code}"
+    Signaled(n) => "{name} stopped by signal {n}"
+    SpawnFailed(_) => "could not start {name}"
+    OutputLimit(_) => "{name} exceeded the output limit"
+    DeadlineExceeded => "{name} timed out"
+    Aborted(_) => "{name} was interrupted"

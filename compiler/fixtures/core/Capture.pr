@@ -1,0 +1,7 @@
+fn twice_with(f : (Int) -> Int, n : Int) : Int = f(f(n))
+
+fn main() =
+  let offset = 11
+  let increase = \(x : Int) -> x + offset
+  let offset = 1
+  println(twice_with(increase, offset))

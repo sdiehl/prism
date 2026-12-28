@@ -1,0 +1,413 @@
+-- | A64 instruction words for the subset the word ABI needs.
+-- Fields occupy disjoint bit ranges, so placing one is a multiplication
+-- and combining them is a sum. Every register operand is 64 bits wide.
+
+-- | The zero register and the stack pointer share one register number.
+pub let zr = 31
+
+-- | The stack pointer in addressing and immediate arithmetic.
+pub let sp = 31
+
+-- | Base of the current frame.
+pub let frame_pointer = 29
+
+-- | Return address of the current call.
+pub let link_register = 30
+
+-- Each opcode is the instruction word with every operand field zero.
+
+-- Wide moves.
+let movz_op = 3531603968
+
+let movk_op = 4068474880
+
+let movn_op = 2457862144
+
+-- Register arithmetic and logic.
+let add_op = 2332033024
+
+let sub_op = 3405774848
+
+let and_op = 2315255808
+
+let orr_op = 2852126720
+
+let eor_op = 3388997632
+
+let asr_op = 2596284416
+
+let lsl_op = 2596282368
+
+let cmp_op = 3942645760
+
+-- Immediate arithmetic.
+let add_imm_op = 2432696320
+
+let sub_imm_op = 3506438144
+
+let cmp_imm_op = 4043309056
+
+let word_width = 64
+
+let top_bit = word_width - 1
+
+let asr_imm_op = 2470445056
+
+let lsl_imm_op = 3544186880
+
+-- Conditional set.
+let cset_op = 2594113504
+
+-- Memory.
+let ldr_op = 4181721088
+
+let str_op = 4177526784
+
+let push_frame_op = 2847898621
+
+let pop_frame_op = 2831252477
+
+-- Control.
+let ret_op = 3596551104
+
+let brk_op = 3558866944
+
+let b_op = 335544320
+
+let bl_op = 2483027968
+
+let b_cond_op = 1409286144
+
+let cbnz_op = 3036676096
+
+let cbz_op = 3019898880
+
+let tbnz_high_op = 3070230528
+
+let high_half = 32
+
+let test_bit_shift = 19
+
+let tbnz_low_op = 922746880
+
+let adr_op = 268435456
+
+let ldrsw_indexed_op = 3097524224
+
+let br_op = 3592355840
+
+let adrp_op = 2415919104
+
+-- Floating point.
+let fmov_to_float_op = 2657550336
+
+let fmov_to_word_op = 2657484800
+
+let fadd_op = 509618176
+
+let fsub_op = 509622272
+
+let fmul_op = 509609984
+
+let fdiv_op = 509614080
+
+let fcmp_op = 509616128
+
+let fabs_op = 509657088
+
+let fneg_op = 509689856
+
+let fsqrt_op = 509722624
+
+let frintm_op = 509952000
+
+let frintp_op = 509919232
+
+let frinta_op = 510017536
+
+let frintz_op = 509984768
+
+let scvtf_op = 2657222656
+
+let fcvtzs_op = 2658664448
+
+-- Bit positions of the operand fields.
+let rn_shift = 5
+
+let imm12_shift = 10
+
+let condition_shift = 12
+
+let rm_shift = 16
+
+let chunk_index_shift = 21
+
+let scaled_shift = 22
+
+-- Widths of the branch displacement fields.
+let near_bits = 19
+
+let far_bits = 26
+
+-- Condition codes.
+let eq_code = 0
+
+let ne_code = 1
+
+let hs_code = 2
+
+let mi_code = 4
+
+let vs_code = 6
+
+let ge_code = 10
+
+let lt_code = 11
+
+let gt_code = 12
+
+let le_code = 13
+
+let radix = 2
+
+-- | Conditions the selector tests after a comparison.
+pub type Condition
+  = Equal
+  | NotEqual
+  | Less
+  | LessEqual
+  | Greater
+  | GreaterEqual
+  | UnsignedAtLeast
+  | Minus
+  | Unordered
+
+fn code(c : Condition) : Int =
+  match c of
+    Equal => eq_code
+    NotEqual => ne_code
+    UnsignedAtLeast => hs_code
+    Minus => mi_code
+    Unordered => vs_code
+    GreaterEqual => ge_code
+    Less => lt_code
+    Greater => gt_code
+    LessEqual => le_code
+
+-- Adjacent codes are complements.
+fn inverse(c : Condition) : Int =
+  let n = code(c)
+  if n % radix == 0 then
+    n + 1
+  else
+    n - 1
+
+-- | Scale for a nonnegative bit offset.
+pub fn pow2(n : Int) : Int =
+  if n == 0 then
+    1
+  else
+    radix * pow2(n - 1)
+
+-- | Reduce a signed value to an unsigned field of the given width.
+pub fn field(value : Int, bits : Int) : Int =
+  let m = pow2(bits)
+  (value % m + m) % m
+
+fn at(value : Int, shift : Int) : Int = value * pow2(shift)
+
+fn two(op : Int, rd : Int, rn : Int) : Int = op + at(rn, rn_shift) + rd
+
+fn three(op : Int, rd : Int, rn : Int, rm : Int) : Int =
+  two(op, rd, rn) + at(rm, rm_shift)
+
+fn wide(op : Int, rd : Int, chunk : Int, index : Int) : Int =
+  op + at(index, chunk_index_shift) + at(chunk, rn_shift) + rd
+
+fn near(op : Int, distance : Int, low : Int) : Int =
+  op + at(field(distance, near_bits), rn_shift) + low
+
+-- | Move a 16 bit chunk into place and clear the other bits.
+pub fn movz(rd : Int, chunk : Int, index : Int) : Int =
+  wide(movz_op, rd, chunk, index)
+
+-- | Replace one 16 bit chunk and keep the other bits.
+pub fn movk(rd : Int, chunk : Int, index : Int) : Int =
+  wide(movk_op, rd, chunk, index)
+
+-- | Move the complement of a positioned chunk.
+pub fn movn(rd : Int, chunk : Int, index : Int) : Int =
+  wide(movn_op, rd, chunk, index)
+
+-- | Add two registers.
+pub fn add(rd : Int, rn : Int, rm : Int) : Int = three(add_op, rd, rn, rm)
+
+-- | Subtract the second register from the first.
+pub fn sub(rd : Int, rn : Int, rm : Int) : Int = three(sub_op, rd, rn, rm)
+
+-- | Bitwise and of two registers.
+pub fn bit_and(rd : Int, rn : Int, rm : Int) : Int = three(and_op, rd, rn, rm)
+
+-- | Bitwise or of two registers.
+pub fn orr(rd : Int, rn : Int, rm : Int) : Int = three(orr_op, rd, rn, rm)
+
+-- | Bitwise exclusive or of two registers.
+pub fn eor(rd : Int, rn : Int, rm : Int) : Int = three(eor_op, rd, rn, rm)
+
+-- | Shift by the amount in a register.
+pub fn asr(rd : Int, rn : Int, rm : Int) : Int = three(asr_op, rd, rn, rm)
+
+-- | Shift left by the amount in a register.
+pub fn lsl(rd : Int, rn : Int, rm : Int) : Int = three(lsl_op, rd, rn, rm)
+
+-- | Set the flags from a subtraction and discard the difference.
+pub fn compare_registers(rn : Int, rm : Int) : Int = three(cmp_op, zr, rn, rm)
+
+-- | Copy between general registers. Register 31 reads as zero here.
+pub fn mov(rd : Int, rm : Int) : Int = orr(rd, zr, rm)
+
+-- | Add an unsigned 12 bit immediate. Register 31 is the stack pointer.
+pub fn add_imm(rd : Int, rn : Int, imm : Int) : Int =
+  two(add_imm_op, rd, rn) + at(imm, imm12_shift)
+
+-- | Subtract an unsigned 12 bit immediate. Register 31 is the stack pointer.
+pub fn sub_imm(rd : Int, rn : Int, imm : Int) : Int =
+  two(sub_imm_op, rd, rn) + at(imm, imm12_shift)
+
+-- | The same addition with the immediate scaled by 4096.
+pub fn add_imm_high(rd : Int, rn : Int, imm : Int) : Int =
+  add_imm(rd, rn, imm) + at(1, scaled_shift)
+
+-- | The same subtraction with the immediate scaled by 4096.
+pub fn sub_imm_high(rd : Int, rn : Int, imm : Int) : Int =
+  sub_imm(rd, rn, imm) + at(1, scaled_shift)
+
+-- | Subtract a small unsigned constant for its flags.
+pub fn compare_imm(rn : Int, imm : Int) : Int =
+  two(cmp_imm_op, zr, rn) + at(imm, imm12_shift)
+
+-- | Bitfield aliases for shifts by a constant in 0..63.
+pub fn shift_left(rd : Int, rn : Int, bits : Int) : Int =
+  three(lsl_imm_op, rd, rn, (word_width - bits) % word_width)
+    + at(top_bit - bits, imm12_shift)
+
+-- | Sign-extend the field above the low bits.
+pub fn shift_right(rd : Int, rn : Int, bits : Int) : Int =
+  three(asr_imm_op, rd, rn, bits) + at(top_bit, imm12_shift)
+
+-- | Materialize a condition as one or zero.
+pub fn cset(rd : Int, c : Condition) : Int =
+  cset_op + at(inverse(c), condition_shift) + rd
+
+-- | Load a word at an unsigned offset counted in words.
+pub fn ldr(rt : Int, rn : Int, words : Int) : Int =
+  two(ldr_op, rt, rn) + at(words, imm12_shift)
+
+-- | Store a word at an unsigned offset counted in words.
+pub fn str(rt : Int, rn : Int, words : Int) : Int =
+  two(str_op, rt, rn) + at(words, imm12_shift)
+
+-- | Push the frame pointer and return address.
+pub let push_frame = push_frame_op
+
+-- | Pop the frame pointer and return address.
+pub let pop_frame = pop_frame_op
+
+-- | Return through the link register.
+pub let ret = ret_op
+
+-- | Trap with a 16 bit payload.
+pub fn brk(payload : Int) : Int = brk_op + at(payload, rn_shift)
+
+-- | Branch displacements count instructions from the branch itself.
+pub fn b(distance : Int) : Int = b_op + field(distance, far_bits)
+
+-- | Call. The return address goes to the link register.
+pub fn bl(distance : Int) : Int = bl_op + field(distance, far_bits)
+
+-- | Branch when the condition holds. The reach is one megabyte.
+pub fn b_cond(c : Condition, distance : Int) : Int =
+  near(b_cond_op, distance, code(c))
+
+-- | Branch on the complement, including unordered float outcomes.
+pub fn b_inverse(c : Condition, distance : Int) : Int =
+  near(b_cond_op, distance, inverse(c))
+
+-- | Branch when the register is not zero.
+pub fn cbnz(rt : Int, distance : Int) : Int = near(cbnz_op, distance, rt)
+
+-- | Branch when the register is zero.
+pub fn cbz(rt : Int, distance : Int) : Int = near(cbz_op, distance, rt)
+
+-- | Branch a short way forward when the lowest bit of the register is set.
+pub fn tbnz_low(rt : Int, distance : Int) : Int =
+  tbnz_low_op + at(distance, rn_shift) + rt
+
+-- | Test a bit in the upper half of a word and skip forward if set.
+pub fn tbnz_high(rt : Int, bit : Int, distance : Int) : Int =
+  tbnz_high_op
+    + at(bit - high_half, test_bit_shift)
+    + at(distance, rn_shift)
+    + rt
+
+-- | ADR of a nearby word-aligned target, measured in instructions.
+-- The low two displacement bits are zero for an aligned table.
+pub fn adr_words(rd : Int, distance : Int) : Int = near(adr_op, distance, rd)
+
+-- | Load a signed table displacement, indexed in four-byte entries.
+pub fn ldrsw_indexed(rt : Int, base : Int, index : Int) : Int =
+  three(ldrsw_indexed_op, rt, base, index)
+
+-- | Jump to a computed address without changing the link register.
+pub fn br(rn : Int) : Int = two(br_op, 0, rn)
+
+-- | Address of a page. The linker supplies the displacement.
+pub fn adrp(rd : Int) : Int = adrp_op + rd
+
+-- | Copy raw bits from a general register to a floating point one.
+pub fn fmov_to_float(dd : Int, xn : Int) : Int = two(fmov_to_float_op, dd, xn)
+
+-- | Copy raw bits from a floating point register to a general one.
+pub fn fmov_to_word(xd : Int, dn : Int) : Int = two(fmov_to_word_op, xd, dn)
+
+-- | Add two doubles.
+pub fn fadd(rd : Int, rn : Int, rm : Int) : Int = three(fadd_op, rd, rn, rm)
+
+-- | Subtract two doubles.
+pub fn fsub(rd : Int, rn : Int, rm : Int) : Int = three(fsub_op, rd, rn, rm)
+
+-- | Multiply two doubles.
+pub fn fmul(rd : Int, rn : Int, rm : Int) : Int = three(fmul_op, rd, rn, rm)
+
+-- | Divide two doubles.
+pub fn fdiv(rd : Int, rn : Int, rm : Int) : Int = three(fdiv_op, rd, rn, rm)
+
+-- | Set the flags from two doubles. An unordered pair sets overflow.
+pub fn fcmp(rn : Int, rm : Int) : Int = three(fcmp_op, 0, rn, rm)
+
+-- | Absolute value of a double.
+pub fn fabs(rd : Int, rn : Int) : Int = two(fabs_op, rd, rn)
+
+-- | Negate a double.
+pub fn fneg(rd : Int, rn : Int) : Int = two(fneg_op, rd, rn)
+
+-- | Square root of a double.
+pub fn fsqrt(rd : Int, rn : Int) : Int = two(fsqrt_op, rd, rn)
+
+-- | Round toward minus infinity.
+pub fn frintm(rd : Int, rn : Int) : Int = two(frintm_op, rd, rn)
+
+-- | Round toward plus infinity.
+pub fn frintp(rd : Int, rn : Int) : Int = two(frintp_op, rd, rn)
+
+-- | Round to nearest with ties away from zero.
+pub fn frinta(rd : Int, rn : Int) : Int = two(frinta_op, rd, rn)
+
+-- | Round toward zero.
+pub fn frintz(rd : Int, rn : Int) : Int = two(frintz_op, rd, rn)
+
+-- | Convert a signed word to a double.
+pub fn scvtf(dd : Int, xn : Int) : Int = two(scvtf_op, dd, xn)
+
+-- | Convert toward zero. Out of range inputs saturate and NaN gives zero.
+pub fn fcvtzs(xd : Int, dn : Int) : Int = two(fcvtzs_op, xd, dn)

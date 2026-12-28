@@ -1,0 +1,16 @@
+-- Interleave unary and binary closures. Keep both alternatives live.
+type Functions = Functions((Int) -> Int, (Int, Int) -> Int)
+
+fn choose(n : Int) =
+  if n > 0 then
+    Functions(\(x) -> x + n, \(x, y) -> x * y - n)
+  else
+    Functions(\(x) -> x - n, \(x, y) -> x + y + n)
+
+fn apply_both(fs : Functions) =
+  match fs of
+    Functions(f, g) => g(f(3), f(5))
+
+fn main() =
+  println(apply_both(choose(2)))
+  println(apply_both(choose(-1)))

@@ -1,0 +1,168 @@
+-- | Follow values backwards from the checked sealing primitive. Only the
+-- source lambdas that reach it can be entries in the landing table.
+import Core (..)
+import Core.Wire (checked_document)
+import Data.Traversal (collect_map)
+import Data.Name (bound_name, name_id)
+import Data.List (map, append, concat_map, flatten, zip, is_nil)
+import Data.Map (
+  map_lookup, map_empty, map_keys, map_lookup_default, map_from_list
+)
+import Data.Set (set_member, set_insert, set_empty, set_from_list)
+import Data.Index (group_by)
+import Data.Foldable (any, length)
+import Data.String (str_join)
+import Common.Refusal (Refusal, attempt, reject)
+import Data.Maybe (option_to_list)
+
+-- | Source binders are scoped to one definition, even after specialization.
+pub type Mobility = Mobility {
+  bundle: String,
+  targets: Map((String, String), Unit),
+  owners: Map(String, Unit),
+  definitions: Map(String, DataDef)
+}
+
+fn variable(key) = "v{name_id(key)}"
+
+fn binder(x : Local) = variable(bound_name(x.binder))
+
+fn boundary(c : Comp) =
+  match c.node of
+    BuiltinCall(op, _) if op.name == "KontEncode" || op.name == "KontResume" =>
+      Some(())
+    _ => None
+
+fn edge(owner, name, pair) =
+  match snd(pair) of
+    Var(x, _, _) => [((name, fst(pair)), (owner, variable(x)))]
+    _ => []
+
+fn flows(params, owner, c : Comp) =
+  match c.node of
+    BuiltinCall(op, [Var(x, _, _)]) if op.name == "KontEncode" =>
+      Some([(("", ""), (owner, variable(x)))])
+    Direct(name, _, _, vs, _) =>
+      let pairs = zip(map_lookup_default(name, [], params), vs)
+      Some(concat_map(\(pair) -> edge(owner, name, pair), pairs))
+    Bind(a, x, _) =>
+      match a.node of
+        Return(Var(y, _, _)) =>
+          Some([((owner, binder(x)), (owner, variable(y)))])
+        _ => None
+    _ => None
+
+fn follow(
+  edges,
+  todo : List((String, String)),
+  seen : Map((String, String), Unit)
+) : Map((String, String), Unit) =
+  match todo of
+    [] => seen
+    x :: xs =>
+      if set_member(x, seen) then
+        follow(edges, xs, seen)
+      else
+        let more = map(snd, map_lookup_default(x, [], edges))
+        follow(edges, append(more, xs), set_insert(x, seen))
+
+-- | Bind the table to the exact selected Core and lowering mode.
+pub fn analyze_mobility(fs : List(CoreFn), data, ops, verified, fast : Bool) =
+  if (not(any(\(f) -> not(is_nil(collect_map(boundary, f.body))), fs))) then
+    Mobility {
+      bundle = "",
+      targets = set_empty,
+      owners = set_empty,
+      definitions = map_empty
+    }
+  else
+    let params = map_from_list(map(\(f) -> (f.name, map(binder, f.params)), fs))
+    let links = concat_map(
+        \(f) -> flatten(collect_map(\(c) -> flows(params, f.name, c), f.body)),
+        fs,
+      )
+    let selected = follow(group_by(fst, links), [("", "")], set_empty)
+    let program = checked_document(ops, data, verified)
+    let stamp = blake3("mobility-2/{fast}/{program}")
+    Mobility {
+      bundle = stamp,
+      targets = selected,
+      owners = set_from_list(map(fst, map_keys(selected))),
+      definitions = map_from_list(map(\(d : DataDef) -> (d.name, d), data))
+    }
+
+fn locals(c : Comp) =
+  match c.node of
+    Bind(_, x, _) => Some([x])
+    Lam(_, xs, _) => Some(xs)
+    Switch(_, arms) => Some(concat_map(\(a) -> pattern_slots(fst(a)), arms))
+    Handle(_, x, _, _, arms, _, _) =>
+      Some(x :: concat_map(\(a) -> a.params, arms))
+    _ => None
+
+fn pattern_slots(p : Branch) =
+  match p of
+    Whole(x) => [x]
+    Split(xs) => xs
+    Unpack(_, _, xs) => concat_map(option_to_list, xs)
+    Otherwise => []
+
+-- Parentheses delimit a product. Alternatives are in runtime tag order.
+-- A tuple has one tag and an enum has empty products, e.g. (||).
+-- Resolve arguments in the caller's environment before descending into
+-- the declaration. Option(Option(Int)) is finite, List(Int) is recursive.
+fn shape(
+  m : Mobility,
+  env : Map(Int, String),
+  seen : Map(String, Unit),
+  t : CoreType
+) : String ! {Refusal} =
+  match t of
+    TInt => "i"
+    TBool => "b"
+    TUnit => "u"
+    TString => "s"
+    TFloat => "f"
+    TData(name, []) if name == "I64" => "l"
+    TData(name, []) if name == "U64" => "q"
+    TData(name, []) if name == "Buf" => "y"
+    TData(name, []) if name == "Char" => "c"
+    TParam(key) =>
+      match map_lookup(key, env) of
+        Some(value) => value
+        None => reject("unresolved capture parameter")
+    TTuple(parts) => product([fields(m, env, seen, parts)])
+    TData(name, actuals) =>
+      if name == "OrNull" || set_member(name, seen) then
+        reject("unsupported capture layout")
+      let Some(d) = map_lookup(name, m.definitions)
+      else
+        reject("unknown capture layout")
+      if is_nil(d.variants) || length(actuals) /= length(d.params) then
+        reject("incomplete capture layout")
+      let actual = map(\(a) -> shape(m, env, seen, a), actuals)
+      let path = set_insert(name, seen)
+      product(map(\(v) -> variant_shape(m, path, actual, v), d.variants))
+    _ => reject("unsupported capture type")
+
+fn variant_shape(m, seen, actual, v : Variant) =
+  let env = map_from_list(zip(v.params, actual))
+  fields(m, env, seen, v.fields)
+
+fn fields(m, env, seen, parts) =
+  str_join("", map(\(part) -> shape(m, env, seen, part), parts))
+
+fn product(variants) = concat("(", concat(str_join("|", variants), ")"))
+
+fn kind(m, ty) =
+  match attempt(\() -> shape(m, map_empty, set_empty, ty)) of
+    Ok(schema) => schema
+    Err(_) => "?"
+
+-- | The lifter selects the free names in the physical capture order.
+pub fn slots(m : Mobility, f : CoreFn) =
+  if not(set_member(f.name, m.owners)) then
+    []
+  else
+    let xs = append(f.params, flatten(collect_map(locals, f.body)))
+    map(\(x) -> (binder(x), kind(m, x.ty)), xs)

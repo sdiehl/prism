@@ -1,0 +1,295 @@
+-- | Inherited switches are independent of the command tree. Stop at the
+-- guest argument delimiter and forward numbered policies only to producers.
+import Path (path, stem)
+import Data.String (ends_with, starts_with, str_join, split, contains, trim)
+import Data.List (append, foldl, map, filter, concat_map, is_nil)
+import Data.Foldable (elem, all)
+import Driver.Policy (valid_pass)
+
+-- | Inherited compiler settings and the arguments left for the command.
+pub type Globals = Globals {
+  args_left: List(String),
+  flags: List(String),
+  core: String,
+  backend: String,
+  passes: String,
+  sink: String
+}
+
+let equals_byte = 61
+
+let colon = 58
+
+let comma = 44
+
+let semicolon = 59
+
+let switches =
+  [
+      "--no-erase-newtypes",
+      "--no-specialize",
+      "--no-ho-spec",
+      "--no-simplify",
+      "--no-inline",
+      "--no-cse",
+      "--fuse",
+      "--no-fuse",
+      "--core-lint",
+      "--direct-object",
+      "--verify-opt",
+      "--opt-stats",
+      "--compiler-stats",
+      "--explain-cache",
+      "--time-compile",
+      "--verbose",
+      "--deny-warnings",
+      "--no-warn-shadowing",
+      "--no-compiler-cache",
+    ]
+
+let values =
+  [
+      "--opt",
+      "-O",
+      "--backend-opt",
+      "--passes",
+      "--dump-core",
+      "--scheduler",
+      "--query-threads",
+    ]
+
+let warnings = ["--warn-dupes", "--warn-stdlib-dupes", "--warn-prelude-capture"]
+
+fn add_value(g : Globals, key : String, value : String) =
+  if value == "" then
+    Err("missing value for {key}")
+  elif key == "--opt" || key == "-O" then
+    if elem(value, ["0", "1", "2"]) then
+      Ok({ g | core = value })
+    else
+      Err("expected -O 0, 1 or 2")
+  elif key == "--backend-opt" then
+    if elem(value, ["0", "1", "2", "3", "s", "z"]) then
+      Ok({ g | backend = value })
+    else
+      Err("invalid --backend-opt")
+  elif key == "--passes" then
+    Ok({ g | passes = value })
+  elif key == "--dump-core" then
+    Ok({ g | sink = value })
+  else
+    add_policy(g, key, value)
+
+fn add_policy(g : Globals, key : String, value : String) =
+  if key == "--query-threads" then
+    match parse_int(value) of
+      Some(n) if n > 0 => Ok(g)
+      _ => Err("expected a positive query worker limit")
+  elif key == "--scheduler" then
+    if value == "cooperative" then
+      Ok(g)
+    else
+      Err("only cooperative scheduling is available")
+  elif elem(value, ["warn", "strict", "off"]) then
+    Ok({ g | flags = "{key}={value}" :: g.flags })
+  else
+    Err("expected warn, strict or off for {key}")
+
+fn finish_args(g : Globals, rest) =
+  let forwarded = foldl(\(tail, word) -> word :: tail, rest, g.args_left)
+  Ok({ g | args_left = forwarded })
+
+fn scan(g : Globals, words : List(String)) : Result(Globals, String) =
+  match words of
+    [] => finish_args(g, [])
+    word :: rest if word == "--" => finish_args(g, words)
+    word :: rest if elem(word, switches) =>
+      scan({ g | flags = word :: g.flags }, rest)
+    word :: rest if elem(word, values) =>
+      let value :: tail = rest else Err("missing value for {word}")
+      let next = add_value(g, word, value)?
+      scan(next, tail)
+    word :: rest =>
+      match split(equals_byte, word) of
+        [name] if elem(name, warnings) =>
+          let next = add_value(g, name, "warn")?
+          scan(next, rest)
+        name :: v :: tail if elem(name, values) || elem(name, warnings) =>
+          let next = add_value(g, name, str_join("=", v :: tail))?
+          scan(next, rest)
+        _ => scan({ g | args_left = word :: g.args_left }, rest)
+
+fn names(group) =
+  match split(colon, group) of
+    [stage, text] if stage == "pre" || stage == "late" =>
+      if text == "" then
+        []
+      else
+        split(comma, text)
+    _ => split(comma, group)
+
+fn pass_key(raw) =
+  let s = trim(raw)
+  match s of
+    _ if s == "Simplify" => "simplify"
+    _ if s == "Specialize" => "specialize"
+    _ if s == "Inline" => "inline"
+    _ if s == "Cse" || s == "share" => "cse"
+    _ if s == "HoSpecialize" => "callbacks"
+    _ if s == "Fusion" || s == "Fuse" => "fusion"
+    _ => s
+
+fn chosen(g : Globals) =
+  let switches_used = g.flags
+  let custom = g.passes /= ""
+  let defaults =
+    if g.core == "2" then
+      [
+          "simplify",
+          "specialize",
+          "inline",
+          "simplify",
+          "simplify",
+          "cse",
+          "callbacks",
+          "fusion",
+        ]
+    elif g.core == "0" then
+      []
+    else
+      ["simplify", "callbacks", "fusion"]
+  let steps =
+    if custom then
+      map(pass_key, concat_map(names, split(semicolon, g.passes)))
+    else
+      defaults
+  let active = \(name) -> not(elem("--no-{name}", switches_used))
+  let selected = filter(active, steps)
+  let removed = elem("--no-ho-spec", switches_used)
+  let fuse = elem("--fuse", switches_used)
+  let callbacks = not(removed) && (elem("callbacks", steps) || fuse)
+  let early = filter(\(s) -> s /= "callbacks" && s /= "fusion", selected)
+  let late =
+    if g.core == "2" then
+      "full"
+    else
+      "early"
+  let suffix =
+    if not(callbacks) then
+      []
+    elif ((fuse || elem("fusion", steps)) && not(elem("--no-fuse", switches_used))) then
+      ["callbacks", "fusion"]
+    else
+      ["callbacks"]
+  if not(all(valid_pass, steps)) then
+    Err("unsupported optimizer pass in {g.passes}")
+  elif fuse && (removed || elem("--no-fuse", switches_used)) then
+    Err("conflicting fusion options")
+  elif not(custom) && append(early, suffix) == defaults then
+    Ok(g.core)
+  else
+    Ok(str_join(",", late :: append(early, suffix)))
+
+fn attach(words : List(String), flags : List(String)) =
+  match words of
+    [] => flags
+    s :: rest if s == "--" => append(flags, words)
+    s :: rest => s :: attach(rest, flags)
+
+-- The v39 root form writes the input stem in the current directory.
+-- Restrict the rewrite to a source operand so guest arguments stay opaque.
+fn source_operand(file) = ends_with(".pr", file) && not(starts_with("-", file))
+
+fn direct_build(words : List(String)) =
+  match words of
+    [file] if source_operand(file) =>
+      let Ok(p) = path(file) else words
+      let Some(name) = stem(p) else words
+      ["build", file, "--out", name]
+    file :: _ if source_operand(file) => "build" :: words
+    [flag, dest, file] if elem(flag, ["-o", "--out", "--output"]) && source_operand(file) =>
+      ["build", file, flag, dest]
+    [flag, file] if starts_with("--out=", flag) && source_operand(file) =>
+      ["build", file, flag]
+    _ => words
+
+-- | Validate inherited options and forward them to the selected command.
+pub fn global_args(words) =
+  let g = scan(
+      Globals {
+        args_left = [],
+        flags = [],
+        core = "",
+        backend = "",
+        passes = "",
+        sink = ""
+      },
+      words,
+    )?
+  let g = { g | args_left = direct_build(g.args_left) }
+  let core = chosen(g)?
+  let cmd :: rest = g.args_left else Ok(g)
+  let verb =
+    match rest of
+      name :: _ => name
+      [] => ""
+  -- The launcher chooses the store lock using the original argument positions.
+  let protected = cmd == "pkg" && verb == "publish"
+    || cmd == "store" && verb == "gc"
+    || cmd == "patch" && elem(verb, ["serve", "apply", "commit", "discard"])
+  if cmd == "help" then
+    -- The help path consists only of command names. Never forward a
+    -- delimiter that could turn --help into a guest argument.
+    if all(\(word) -> not(starts_with("-", word)), rest) then
+      Ok({ g | args_left = append(rest, ["--help"]) })
+    else
+      Err("expected a command after help")
+  elif (protected && words /= g.args_left && not(elem("--help", g.args_left))) then
+    Err("omit compiler options on store mutations to preserve the store lock")
+  else
+    forward(g, cmd, verb, core)
+
+fn forward(g : Globals, cmd : String, verb : String, core : String) =
+  let accepts = elem(cmd, ["build", "dump", "test", "run", "why-alloc"])
+    || cmd == "bootstrap" && verb /= "check"
+    || cmd == "exec" && elem(verb, ["debug", "replay"])
+  let level =
+    if accepts && core /= "" then
+      ["--opt", core]
+    else
+      []
+  let backend =
+    if (accepts && g.backend /= "" && cmd /= "dump" && cmd /= "why-alloc") then
+      ["--backend-opt", g.backend]
+    else
+      []
+  let checks =
+    if cmd == "check" then
+      let aliases =
+        if (elem("--explain-cache", g.flags)
+            && not(elem("--compiler-stats", g.flags))) then
+          ["--compiler-stats"]
+        else
+          []
+      append(
+          aliases,
+          filter(
+              \(s) -> elem(s, ["--no-compiler-cache", "--compiler-stats", "--no-warn-shadowing"]),
+              g.flags,
+            ),
+        )
+    else
+      []
+  let args_left = attach(g.args_left, append(level, append(backend, checks)))
+  Ok({ g | args_left = args_left })
+
+-- | Append help for inherited options absent from the command help.
+pub fn inherited_help(text) =
+  let inherited =
+    append(switches, append(filter(\(s) -> s /= "-O", values), warnings))
+  let visible = filter(\(s) -> not(contains(" {s} ", text)), inherited)
+  let describe = \(s) -> match s of { _ if s == "--verify-opt" => "      {s}     Compare bounded Core observations after each pass", _ if s == "--direct-object" => "      {s}  Direct host object compilation (already the default, no ThinLTO)", _ if s == "--no-erase-newtypes" => "      {s}  Keep wrappers (no separate erasure pass)", _ if s == "--core-lint" => "      {s}      Recheck Core after every pass (always enabled)", _ if s == "--query-threads" => "      {s} N  Upper bound on query workers (currently serial)", _ if s == "--passes" => "      {s} SPEC  Select simplify,specialize,inline,cse,callbacks,fusion", _ if s == "--scheduler" => "      {s} POLICY  Cooperative scheduling only", _ if elem(s, values) => "      {s} VALUE", _ if elem(s, warnings) => "      {s}[=warn|strict|off]", _ => "      {s}" }
+  if is_nil(visible) then
+    text
+  else
+    "{text}\n\nInherited options (where applicable):\n{str_join("\n", map(describe, visible))}"

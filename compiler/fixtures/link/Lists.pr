@@ -1,0 +1,7 @@
+import Data.List (map, filter, concat_map, append, foldl, reverse)
+
+fn main() =
+  let a = map(\(x) -> x + 1, [1, 2, 3])
+  let b = filter(\(x) -> x > 2, a)
+  let c = concat_map(\(x) -> [x, x], b)
+  println(foldl(\(a, x) -> a + x, 0, reverse(append(c, [28]))))

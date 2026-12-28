@@ -1,0 +1,10 @@
+let _ = write_file("sample.txt", "abc") in read_file("sample.txt")
+it
+file_exists("sample.txt")
+let n = 20
+let n = n + 1
+n + n
+:set +h
+fn choose(x : Int) : Int = if x == 0 then 5 else ?missing
+choose(0)
+:q

@@ -1,0 +1,1 @@
+fn main() = println(show([(1, "a\n"), (3, "λ")]))

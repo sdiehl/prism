@@ -1,0 +1,168 @@
+-- | Little-endian AArch64 and x86-64 ELF64 relocatable objects.
+-- lint: allow-file(L0108)
+import Machine.Object (
+  Object, Reloc, Fixup, CallSite, JumpSite, AddressSite, PageOffset12,
+  LoadOffset64, put32, put64, pad, zeros, copy, align, number, undefined, count
+)
+import Data.List (map, foldl, append, reverse)
+import Data.Map (map_from_list, map_lookup, map_to_list)
+import Data.Set (set_empty, set_to_list)
+
+-- | Select e_machine and the corresponding relocation ABI.
+pub type ISA = AArch64 | X86_64 deriving (Eq)
+
+let header_size = 64
+
+let word = 8
+
+let entry_size = 24
+
+-- Section indices. The string table holds both symbol and section names.
+let text_index = 1
+
+let data_index = 2
+
+let symbols_index = 4
+
+let strings_index = 5
+
+let sections = 7
+
+-- R_AARCH64_CALL26 and JUMP26 have different linker semantics even
+-- though both instructions carry the same signed displacement.
+fn relocation(kind : Fixup) : Int =
+  match kind of
+    CallSite => 283
+    JumpSite => 282
+    AddressSite => 275
+    PageOffset12 => 277
+    LoadOffset64 => 286
+
+fn relocations(
+  isa : ISA,
+  numbers : Map(String, Int),
+  out : Buf,
+  rs : List(Reloc)
+) : Buf =
+  match rs of
+    [] => out
+    r :: rest =>
+      -- Keep the growing text buffer out of a generic lookup continuation.
+      let index =
+        match map_lookup(r.symbol, numbers) of
+          Some(n) => n
+          None => 0
+      let at = put64(out, r.offset)
+      -- PLT32 for calls and tail jumps, PC32 for RIP-relative addresses.
+      -- x86 measures from the following instruction, ELF from the field.
+      let (kind, addend) =
+        match isa of
+          AArch64 => (relocation(r.kind), 0)
+          X86_64 =>
+            (if r.kind == AddressSite then 2 else 4, 18446744073709551612)
+      let info = put32(put32(at, kind), index)
+      relocations(isa, numbers, put64(info, addend), rest)
+
+fn symbols(
+  table : Buf,
+  strings : Buf,
+  rows : List((String, Int, Int, Int))
+) : (Buf, Buf) =
+  match rows of
+    [] => (table, strings)
+    (name, info, index, value) :: rest =>
+      let start = put32(table, buf_len(strings))
+      let typed = put32(start, info + index * 65536)
+      let entry = put64(put64(typed, value), 0)
+      symbols(entry, buf_push(buf_append_str(strings, name), 0), rest)
+
+-- name, type, flags, file offset, size, link, info, alignment, entry size
+fn section(
+  out : Buf,
+  name : Int,
+  shape : (Int, Int),
+  span : (Int, Int),
+  layout : (Int, Int, Int, Int)
+) : Buf =
+  let (kind, flags) = shape
+  let (link, info, alignment, size) = layout
+  let (start, bytes) = span
+  let base = put32(put32(out, name), kind)
+  let placed = foldl(put64, base, [flags, 0, start, bytes])
+  put64(put64(put32(put32(placed, link), info), alignment), size)
+
+fn named(strings : Buf, name : String) : Buf =
+  buf_push(buf_append_str(strings, name), 0)
+
+fn header(isa : ISA, offset : Int) : Buf =
+  -- ELF identification, ELFCLASS64, ELFDATA2LSB, EV_CURRENT, System V.
+  let ident = foldl(buf_push, buf_empty(), [127, 69, 76, 70, 2, 1, 1])
+  -- ET_REL, target machine, version, entry point, program and section tables.
+  let machine =
+    put32(zeros(ident, 9), 1 + (if isa == AArch64 then 183 else 62) * 65536)
+  let tables = put64(zeros(put32(machine, 1), 16), offset)
+  let sizes = put32(put32(tables, 0), header_size)
+  put32(put32(sizes, header_size * 65536), sections + strings_index * 65536)
+
+-- | Place locals before globals and reserve symbol and section zero.
+pub fn object_file(isa : ISA, o : Object) : Buf =
+  let locals = map(
+      \(p) -> (fst(p), 1, data_index, snd(p)),
+      map_to_list(map_from_list(o.data)),
+    )
+  let globals = map(
+      \(p) -> (fst(p), 18, text_index, snd(p)),
+      map_to_list(map_from_list(o.functions)),
+    )
+  let defined = map_from_list(append(o.data, o.functions))
+  let missing = map(
+      \(name) -> (name, 16, 0, 0),
+      set_to_list(undefined(defined, o.relocs, set_empty)),
+    )
+  let rows = append(locals, append(globals, missing))
+  let numbers = map_from_list(number(rows, 1, []))
+  let (table, names) =
+    symbols(zeros(buf_empty(), entry_size), buf_push(buf_empty(), 0), rows)
+  let a = named(names, ".text")
+  let b = named(a, ".rodata")
+  let c = named(b, ".rela.text")
+  let d = named(c, ".symtab")
+  let e = named(d, ".strtab")
+  let strings = named(e, ".note.GNU-stack")
+  let data = align(header_size + buf_len(o.text), word)
+  let rela = align(data + buf_len(o.constants), word)
+  let syms = rela + count(o.relocs, 0) * entry_size
+  let strs = syms + buf_len(table)
+  let offset = align(strs + buf_len(strings), word)
+  let text = pad(copy(header(isa, offset), o.text, 0), word)
+  let content = pad(copy(text, o.constants, 0), word)
+  let linked = relocations(isa, numbers, content, reverse(o.relocs))
+  let body = pad(copy(copy(linked, table, 0), strings, 0), word)
+  let null = zeros(body, header_size)
+  let code = section(null, buf_len(names), (1, 6), (header_size, buf_len(o.text)), (
+      0,
+      0,
+      4,
+      0,
+    ))
+  let constants = section(code, buf_len(a), (1, 2), (data, buf_len(o.constants)), (
+      0,
+      0,
+      word,
+      0,
+    ))
+  let refs = section(constants, buf_len(b), (4, 64), (rela, syms - rela), (
+      symbols_index,
+      text_index,
+      word,
+      entry_size,
+    ))
+  let entries = section(refs, buf_len(c), (2, 0), (syms, buf_len(table)), (
+      strings_index,
+      count(locals, 1),
+      word,
+      entry_size,
+    ))
+  let pool =
+    section(entries, buf_len(d), (3, 0), (strs, buf_len(strings)), (0, 0, 1, 0))
+  section(pool, buf_len(e), (1, 0), (offset, 0), (0, 0, 1, 0))

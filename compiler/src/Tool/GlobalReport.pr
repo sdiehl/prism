@@ -1,0 +1,124 @@
+-- | Optional reports run before the command creates an executable.
+import Tool.Global (Globals)
+import Tool.Host (ensure_dir)
+import Tool.Atomic (publish_text)
+import Data.List (filter, map, filter_map, foldl, append)
+import Data.Foldable (elem, any)
+import Data.Map (map_from_list, map_lookup, map_insert, map_empty)
+import Data.String (split, starts_with)
+import Semantic.Namespace (artifacts, ambient, Artifact)
+import Common.Refusal (attempt)
+
+let tab = 9
+
+let newline = 10
+
+fn save_stage(sink : String, name : String, i : Int, doc : String) =
+  if sink == "" then
+    Ok(())
+  elif sink == "stdout" then
+    Ok(println(doc))
+  elif sink == "stderr" then
+    Ok(eprintln(doc))
+  else
+    ensure_dir(sink)?
+    publish_text("{sink}/{i}-{name}.json", doc)
+
+fn report(rows : List(String), sink, stats, last, i : Int) =
+  match rows of
+    [] => Ok(())
+    line :: rest if starts_with("verify-opt ", line) =>
+      eprintln(line)
+      report(rest, sink, stats, last, i)
+    line :: rest =>
+      let [name, doc] = split(tab, line) else Err("invalid checked Core report")
+      if stats then
+        let delta = byte_len(doc) - last
+        eprintln("opt {name} core_bytes={byte_len(doc)} delta={delta}")
+      save_stage(sink, name, i, doc)?
+      report(rest, sink, stats, byte_len(doc), i + 1)
+
+-- | Emit pass statistics and save each requested Core dump.
+pub fn pass_report(g : Globals, text) =
+  report(
+      filter(\(s) -> s /= "", split(newline, text)),
+      g.sink,
+      elem("--opt-stats", g.flags),
+      0,
+      0,
+    )
+
+fn severity(flags : List(String), key : String) =
+  if elem("{key}=strict", flags) then
+    "strict"
+  elif elem("{key}=warn", flags) then
+    "warn"
+  else
+    "off"
+
+-- | Return whether an enabled warning needs definition identities.
+pub fn needs_names(flags : List(String)) =
+  any(\(k) -> severity(flags, k) /= "off", [
+      "--warn-dupes",
+      "--warn-stdlib-dupes",
+      "--warn-prelude-capture",
+    ])
+
+fn warning(rule : String, text : String) =
+  if rule == "off" then
+    []
+  else
+    [(rule, text)]
+
+fn known(row : List(String)) =
+  match row of
+    name :: digest :: _ => Some((name, digest))
+    _ => None
+
+-- | Report duplicate definitions and prelude captures at the configured severity.
+pub fn name_report(flags : List(String), text) =
+  let project = attempt(\() -> artifacts(text))?
+  let library = filter_map(known, ambient())
+  let names = map_from_list(library)
+  let hashes = map_from_list(map(\(p) -> (snd(p), fst(p)), library))
+  let visit = \(state, a) -> visit_in(flags, names, hashes, state, a)
+  let (_, findings) = foldl(visit, (map_empty, []), project.definitions)
+  let _shown = map(\(p) -> eprintln("warning: {snd(p)}"), findings)
+  if (any(\(p) -> fst(p) == "strict" || elem("--deny-warnings", flags), findings)) then
+    Err("warnings denied")
+  else
+    Ok(())
+
+fn visit_in(
+  flags : List(String),
+  names : Map(String, String),
+  hashes : Map(String, String),
+  state : (Map(String, String), List((String, String))),
+  a : Artifact
+) =
+  let (seen, findings) = state
+  let local =
+    match map_lookup(a.address, seen) of
+      Some(n) =>
+        warning(severity(flags, "--warn-dupes"), "{a.name} duplicates {n}")
+      None => []
+  let shared =
+    match map_lookup(a.address, hashes) of
+      Some(n) =>
+        warning(
+            severity(flags, "--warn-stdlib-dupes"),
+            "{a.name} duplicates library definition {n}",
+          )
+      None => []
+  let capture =
+    match map_lookup(a.name, names) of
+      Some(_) =>
+        warning(
+            severity(flags, "--warn-prelude-capture"),
+            "{a.name} shadows a prelude definition",
+          )
+      None => []
+  (
+      map_insert(a.address, a.name, seen),
+      append(capture, append(shared, append(local, findings))),
+    )

@@ -1,0 +1,98 @@
+-- | Turn validated post-effect captures into explicit ownership operations.
+import Lowered (..)
+import Lowered.Verify (verify)
+import Ownership.Names (unique)
+import Ownership.Balance (balanced)
+import Ownership.Borrow (infer_with)
+import Ownership.Calls (call_graph)
+import Optimize.Late (simplify_program)
+import Optimize.Graph (solve_graph, accepted)
+import Ownership.Insert (own_entry, own_lambda, Policy)
+import Ownership.Reuse (reuse)
+import Data.List (map)
+import Data.Set (set_size, set_from_list)
+import Data.Foldable (length)
+import Common.Refusal (attempt, reject, or_reject)
+
+-- | Each direct symbol must have exactly one calling convention.
+pub fn prepare(raw : Program) =
+  let names = map(\(f : Entry) -> f.name, raw.entries)
+  if not(set_size(set_from_list(names)) == length(names)) then
+    reject("duplicate direct entry")
+  unique(raw)
+
+-- | Insert explicit transfers using the same convention at calls and definitions.
+pub fn insert_program(info, p : Program) =
+  let entries =
+    map(\(f : Entry) -> { f | body = own_entry(info, f) }, p.entries)
+  let lifted =
+    map(\(f : Lifted) -> { f | body = own_lambda(info, f) }, p.lambdas)
+  { p | entries = entries, lambdas = lifted }
+
+-- | Recycle compatible shells after the last use of their previous contents.
+pub fn reuse_program(p : Program) = map_bodies(reuse, p)
+
+fn check_entry(info, f : Entry) =
+  balanced(info, f.params, [], f.body)
+  f
+
+fn check_lambda(info, f : Lifted) =
+  balanced(info, f.params, f.captures, f.body)
+  f
+
+-- | Check the finished program independently of insertion and reuse.
+pub fn verify_program(info, p : Program) =
+  let entries = map(\(f) -> check_entry(info, f), p.entries)
+  let lifted = map(\(f) -> check_lambda(info, f), p.lambdas)
+  { p | entries = entries, lambdas = lifted }
+
+fn transform(mode, raw, evidence, late) =
+  if (not(mode == "reuse" || mode == "borrow" || mode == "conservative")) then
+    reject("unknown ownership mode {mode}")
+  or_reject(verify(raw))
+  let scoped = prepare(raw)
+  let p =
+    if late then
+      -- Validate every rewritten reference, including capture slots, and
+      -- collapse aliases from sharing before inferring the last use.
+      let rewritten = unique(simplify_program(scoped))
+      or_reject(verify(rewritten))
+      rewritten
+    else
+      scoped
+  let g = call_graph(p)
+  let proof = solve_graph(g)
+  let candidates =
+    match evidence of
+      _ if mode == "conservative" => []
+      Some(names) => names
+      None => accepted(proof)
+  let info = infer_with(p, candidates, g)
+  let owned = insert_program(
+      Policy { calls = info, arithmetic = not(mode == "conservative") },
+      p,
+    )
+  or_reject(verify(owned))
+  let result =
+    if mode == "reuse" then
+      let reused = reuse_program(owned)
+      or_reject(verify(reused))
+      reused
+    else
+      owned
+  (verify_program(info, result), (proof, info))
+
+-- | Use the trusted facts bundled with a reference capture.
+pub fn own(mode, raw, pure) =
+  attempt(\() -> fst(transform(mode, raw, Some(pure), false)))
+
+-- | Derive eligibility from the actual operations after lowering.
+pub fn own_native(mode, raw) = own_selected(mode, raw, false)
+
+-- | Recompute proofs on the selected revision before inserting transfers.
+pub fn own_selected(mode, raw, late) =
+  attempt(\() -> fst(transform(mode, raw, None, late)))
+
+-- | Retain the exact proof and parameter convention used for this revision.
+pub fn with_conventions(mode, raw, late) =
+  attempt(\() -> transform(mode, raw, None, late))

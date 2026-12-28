@@ -1,0 +1,107 @@
+-- | Search the checked environment. Only the offered type may instantiate
+-- its variables. Repeated occurrences must agree, including nested ones.
+import Syntax.Ast (..)
+import Runtime.Primitives (primitive_types, primitive_signatures)
+import Data.String (index_of, str_slice, split, trim)
+import Data.List (..)
+import Tool.OrderedJson (ordered)
+import Json (JObj, JArr, JStr)
+
+fn matches(
+  actual : Ty,
+  required : Ty,
+  bindings : List((String, Ty))
+) : Option(List((String, Ty))) =
+  match (actual, required) of
+    (TyForall(_, t), _) => matches(t, required, bindings)
+    (_, TyForall(_, t)) => matches(actual, t, bindings)
+    (TyVar(x), t) =>
+      match assoc_get(bindings, x) of
+        None => Some((x, t) :: bindings)
+        Some(bound) if bound == t => Some(bindings)
+        _ => None
+    (TyCon(x, xs), TyCon(y, ys)) if x == y => arguments(xs, ys, bindings)
+    (TyTuple(xs), TyTuple(ys)) => arguments(xs, ys, bindings)
+    (TyFun(xs, r, x), TyFun(ys, s, y)) if r.labels == s.labels =>
+      arguments(x :: xs, y :: ys, bindings)
+    _ if actual == required => Some(bindings)
+    _ => None
+
+fn arguments(
+  xs : List(Ty),
+  ys : List(Ty),
+  bindings : List((String, Ty))
+) : Option(List((String, Ty))) =
+  match (xs, ys) of
+    ([], []) => Some(bindings)
+    (x :: more, y :: rest) =>
+      match matches(x, y, bindings) of
+        Some(next) => arguments(more, rest, next)
+        None => None
+    _ => None
+
+type Hit = Hit { name: String, ty: String, origin: String, home: String }
+
+fn interface_line(line) =
+  let (origin, home, row) =
+    match split(ord('\t'), line) of
+      [m, s] => ("stdlib", m, s)
+      _ => ("project", "root", line)
+  let separator = " : "
+  let n = index_of(separator, row)
+  if n < 1 then
+    []
+  else
+    let name = str_slice(row, 0, n)
+    let ty = str_slice(row, n + byte_len(separator), byte_len(row))
+    [Hit { name = name, ty = ty, origin = origin, home = home }]
+
+fn hit_key(h : Hit) = "{h.origin}\t{h.home}\t{h.name}\t{h.ty}"
+
+fn accepts(wanted, h : Hit) =
+  match primitive_types([(h.name, h.ty)]) of
+    Ok([(_, offered)]) =>
+      match matches(offered, wanted, []) of
+        Some(_) => true
+        None => false
+    _ => false
+
+fn as_json(h : Hit) =
+  JObj([
+      ("name", JStr(h.name)),
+      ("ty", JStr(h.ty)),
+      ("source", JStr(h.origin)),
+      ("module", JStr(h.home)),
+    ])
+
+let max_hits = 500
+
+-- | Candidate order is stable across filesystem enumeration order.
+pub fn type_search(query : String, limit : Int, json : Bool, interfaces : String) =
+  if limit < 1 || limit > max_hits then
+    Err("search limit must be between 1 and {max_hits}")
+  else
+    let Ok([(_, wanted)]) = primitive_types([("query", query)])
+    else
+      Err("invalid type '{query}'")
+    let base = map(
+        \(p) -> Hit { name = fst(p), ty = snd(p), origin = "stdlib", home = "Base" },
+        primitive_signatures(),
+      )
+    let entries = append(
+        concat_map(interface_line, split(ord('\n'), trim(interfaces))),
+        base,
+      )
+    let found = filter(\(h) -> accepts(wanted, h), entries)
+    let ranked = sort_by(\(a, b) -> cmp(hit_key(a), hit_key(b)), found)
+    let hits =
+      take(limit, dedup_by(\(a, b) -> hit_key(a) == hit_key(b), ranked))
+    if json then
+      println(ordered(JArr(map(as_json, hits))))
+    elif is_nil(hits) then
+      println("no results for {query}")
+    else
+      let _shown =
+        map(\(h) -> println("{h.name} : {h.ty}  [{h.origin}:{h.home}]"), hits)
+      ()
+    Ok(())

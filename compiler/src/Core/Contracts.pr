@@ -1,0 +1,100 @@
+-- | The verifier instantiates the declared primitive types independently
+-- of the arguments supplied by a call site.
+import Core (..)
+import Runtime.Primitives (primitive_types, primitive_signatures)
+import Syntax.Ast (..)
+import Data.Foldable (elem)
+import Data.Map (map_empty, map_from_list, map_lookup)
+import Data.List (..)
+import Common.Refusal (reject, Refusal, or_reject)
+import Runtime.Calls (
+  pure_calls, effect_calls, float_calls, port_calls, generic_calls, mobile_calls
+)
+
+-- | The surface to runtime calling convention table.
+pub fn runtime_index() : Map(String, (String, Convention, Bool)) =
+  let rows =
+    \(c, generic, table) -> map(\(r) -> (fst(r), (snd(r), c, generic)), table)
+  map_from_list(flatten([
+      rows(Call, false, pure_calls()),
+      rows(Effect, false, effect_calls()),
+      rows(Unary, false, float_calls()),
+      rows(Port, false, port_calls()),
+      rows(Call, true, generic_calls()),
+      rows(Effect, true, mobile_calls()),
+    ]))
+
+let parameter = 0
+
+fn translate(t : Ty) : CoreType ! {Refusal} =
+  match t of
+    TyBool => TBool
+    TyInt => TInt
+    TyI64 => long_type
+    TyU64 => word_type
+    TyUnit => TUnit
+    TyChar => char_type
+    TyFloat => TFloat
+    TyStr => TString
+    TyVar(_) => TParam(parameter)
+    TyCon(name, inputs) => TData(name, map(translate, inputs))
+    TyUsage(body, _) => translate(body)
+    TyTuple(ts) => TTuple(map(translate, ts))
+    TyFun(xs, row, result) =>
+      TThunk(
+          TFunction(
+              [],
+              map(translate, xs),
+              translate(result),
+              map(
+                  \(l) -> NamedEffect(l.name, map(translate, l.args)),
+                  row.labels,
+                ),
+            ),
+        )
+    _ => reject("unsupported primitive type")
+
+fn signature(names, pair : (String, Ty)) =
+  let (key, ty) = pair
+  let Some((name, convention, generic)) = map_lookup(key, names) else []
+  let body =
+    match ty of
+      TyForall([_], inner) if generic => inner
+      _ => ty
+  let TyFun(inputs, _, result) = body
+  else
+    reject("invalid primitive contract {key}")
+  let types =
+    if generic then
+      [TParam(parameter)]
+    else
+      []
+  [
+      (
+          name,
+          BuiltinOp {
+            name = name,
+            convention = convention,
+            params = map(translate, inputs),
+            result = translate(result),
+            types = types
+          },
+        ),
+    ]
+
+-- | Include internal operations which have no user-callable declaration.
+pub fn contracts(required : Option(List(String))) =
+  match required of
+    Some([]) => map_empty
+    _ => declared_contracts(required)
+
+fn declared_contracts(required : Option(List(String))) =
+  let selected =
+    match required of
+      None => primitive_signatures()
+      Some(keys) => filter(\(p) -> elem(fst(p), keys), primitive_signatures())
+  let names = runtime_index()
+  let declared = or_reject(primitive_types(selected))
+  let rows = concat_map(\(pair) -> signature(names, pair), declared)
+  let big = runtime("BigLit", [TString], TInt)
+  map_from_list(Cons((big.name, big), rows))

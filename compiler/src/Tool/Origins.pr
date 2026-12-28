@@ -1,0 +1,97 @@
+-- | Allocation coordinates are carried by the diagnostic copy alone. Follow
+-- the explanation path through that tree, including any ownership rewrites.
+import Data.List (map, nth)
+import Data.String (split, starts_with, str_slice)
+import Json (
+  Json, JInt, JStr, JObj, JArr, JNull, json_children, json_rebuild, encode
+)
+import Common.Content (digest)
+import Tool.Evidence (field)
+
+let slash_byte = 47
+
+-- | Remove diagnostic wrappers before taking a semantic or profile digest.
+pub fn without_origins(tree : Json) : Json =
+  match tree of
+    JObj([(k, JArr([JStr(_), JInt(_), JInt(_), inner]))]) if k == "Located" =>
+      without_origins(inner)
+    _ => json_rebuild(tree, map(without_origins, json_children(tree)))
+
+fn child_at(xs, s) =
+  match parse_int(s) of
+    Some(i) if i >= 0 =>
+      match nth(i, xs) of
+        Some(x) => x
+        None => JNull
+    _ => JNull
+
+fn edge(tree, part) =
+  match tree of
+    JObj([(k, JArr([a, _, b]))]) if k == "Bind" =>
+      if part == "first" then
+        a
+      elif part == "rest" then
+        b
+      else
+        JNull
+    JObj([(k, JArr([a, JArr(arms)]))]) if k == "Case" =>
+      if part == "scrutinee" then
+        a
+      elif starts_with("arm", part) then
+        match (child_at(arms, str_slice(part, byte_len("arm"), byte_len(part)))) of
+          JArr([_, body]) => body
+          _ => JNull
+      else
+        JNull
+    JObj([(k, JArr([c, y, n]))]) if k == "If" =>
+      if part == "then" then
+        y
+      elif part == "else" then
+        n
+      elif part == "condition" then
+        c
+      else
+        JNull
+    JObj([(k, props)]) if k == "WithReuse" && part == "body" =>
+      field(props, "body")
+    JObj([(k, JArr([_, value]))]) if k == "Reuse" && part == "reuse" => value
+    JObj([(k, JArr([_, _, JArr(xs)]))]) if k == "Ctor" => child_at(xs, part)
+    _ => child_at(json_children(tree), part)
+
+fn locate(tree : Json, parts : List(String)) : Json =
+  match (tree, parts) of
+    (JObj([(k, JArr([JStr(owner), JInt(lo), JInt(hi), inner]))]), _) if k == "Located" =>
+      match parts of
+        [] => JArr([JStr(owner), JInt(lo), JInt(hi)])
+        _ => locate(inner, parts)
+    (_, p :: rest) => locate(edge(tree, p), rest)
+    _ => JNull
+
+fn coordinate(tree, subject, site) =
+  let path = field(site, "site")
+  let origin =
+    match path of
+      JStr(s) =>
+        match split(slash_byte, s) of
+          root :: rest if root == "root" => locate(tree, rest)
+          _ => JNull
+      _ => JNull
+  let id =
+    match origin of
+      JNull => JNull
+      _ => JStr(digest(encode(JArr([subject, origin]))))
+  JObj([
+      ("site", path),
+      ("origin", origin),
+      ("origin_id", id),
+      ("outcome", field(site, "outcome")),
+    ])
+
+-- | Each site path is scoped to one pass. A source expression may have
+-- multiple descendants. Generated products have no source identity.
+pub fn decisions(tree, subject, report) =
+  let rows =
+    match field(report, "sites") of
+      JArr(xs) => map(\(site) -> coordinate(tree, subject, site), xs)
+      _ => []
+  JObj([("sites", JArr(rows)), ("truncated", field(report, "truncated"))])

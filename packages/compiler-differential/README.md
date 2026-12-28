@@ -49,6 +49,16 @@ DIFF_CORPUS=cases ./compare routes "$left" "$right" Input.pr \
 
 If some routes build and others reject the source, the runner shrinks the source while preserving the failing route names and compiler statuses. Shared rejection, timeouts, output limits and unavailable tools are inconclusive. Runtime differences preserve the route pair and the exit statuses or first differing stream byte. A zero budget skips shrinking but still verifies the witness. New route cases store the ordered names and flags, so replay only needs the two tool paths and the corpus directory.
 
+For a self-hosted comparison, build this package with the installed driver and use its bounded Core evaluator. Supply the same absolute driver path in both slots.
+
+```sh
+"$right" build src/Main.pr -o compare
+./compare routes "$right" "$right" Input.pr \
+  --route evaluator --route llvm --route native --route native-scan
+```
+
+The evaluator uses `exec interpret --live` for trusted programs. It serves console input and host operations, including filesystem access, in the trial directory. Programs can still access absolute paths. Local teleport uses single-use handles within one evaluation. Wire compatibility requires separate transport tests. A check failure participates in the build comparison. A stopped evaluation, including an unsupported host operation, is inconclusive. Include both `--route interpreter` and `--route evaluator` with separate tool paths to qualify the evaluator against the reference.
+
 ## Regression cases
 
 ```sh

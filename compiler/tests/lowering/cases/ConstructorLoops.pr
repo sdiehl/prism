@@ -1,0 +1,38 @@
+import Data.List (filter, map)
+
+fn climb(xs : List(Int)) : List(Int) =
+  match xs of
+    [] => []
+    x :: rest => x + 1 :: climb(rest)
+
+fn labels(xs : List(Int)) = map(\(x) -> show(x), xs)
+
+fn select(xs : List(Int)) = filter(\(x) -> x > 0, xs)
+
+-- The tail is observed as data and cannot be replaced by a pending spine.
+fn repeated(xs : List(Int)) : List(Int) =
+  match xs of
+    [] => []
+    x :: rest =>
+      let ys = repeated(rest)
+      x + length(ys) :: ys
+
+effect Pick
+  pick() : Int
+
+fn suspended(xs : List(Int)) = map(\(x) -> x + pick(), xs)
+
+fn main() =
+  let xs = [3, 0, -1, 7]
+  let ys = 9 :: xs
+  println(show(climb(ys)))
+  println(show(select(ys)))
+  println(show(labels(xs)))
+  println(show(xs))
+  println(show(repeated(xs)))
+  println(show(climb([])))
+  let paths =
+    handle suspended([1, 2]) with
+      pick() resume k => append(k(10), k(20))
+      return r => [r]
+  println(show(paths))

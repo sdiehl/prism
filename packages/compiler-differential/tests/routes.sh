@@ -17,6 +17,14 @@ SH
 cat >"$tmp/host" <<'SH'
 #!/bin/sh
 grep -q 'fn main' Input.pr || exit 1
+if [ "$1" = check ]; then exit 0; fi
+if [ "$1" = exec ]; then
+  test "$2" = interpret || exit 9
+  if [ "$3" = "--unsupported" ]; then exit 1; fi
+  printf 'ok\000=> ()\n'
+  printf 'error\000' >&2
+  exit 0
+fi
 test "$1" = build && test "$2" = --backend || exit 8
 case "$3" in
   native-scan)
@@ -59,6 +67,8 @@ routes() {
   expect "$code" routes "$tmp/ref" "$tmp/host" "$src" "$@"
 }
 routes 0
+routes 0 --route evaluator --route llvm --route native --route native-scan
+routes 2 --route evaluator --unsupported --route llvm
 routes 2 --route native --route native
 routes 2 --route llvm
 routes 2 --route llvm --route unknown

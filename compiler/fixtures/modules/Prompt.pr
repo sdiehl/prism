@@ -1,0 +1,2 @@
+pub effect Prompt
+  query() : Int

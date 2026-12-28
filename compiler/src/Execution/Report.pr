@@ -1,0 +1,209 @@
+-- | Observe a verified entry before native lowering discards its result.
+import Core.Wire (Verified, verified_entries)
+import Common.Content (digest)
+import Execution.Machine (execute, prepare)
+import Core.Evaluate (
+  Datum, MInt, MFloat, MBool, MText, MUnit, MTuple, MData, stuck_message,
+  function_table, run_until, Exhausted, TraceMismatch, BeforeCall, BeforeOp,
+  Controlled, Interpreting, Playground, Exited
+)
+import Execution.Trace (
+  PrintedBreak, HostRequest, HostInput, Answered, Written, Diagnostic, Consumed,
+  LineInput, IntegerInput, Missing, NextLine, NextInteger
+)
+import Data.List (foldl, map, concat_map, zip, reverse, is_nil)
+import Json (JObj, JStr, JInt, JNull, JArr, encode, decode)
+import Data.String (str_join)
+import Data.Foldable (elem)
+
+let report_steps = 1000000
+
+fn printed(d : Datum) : String =
+  match d of
+    MInt(n) => show(n)
+    MFloat(x) => show(x)
+    MBool(b) => show(b)
+    MText(s) => show(s)
+    MUnit => "()"
+    MTuple(items) => "({str_join(", ", map(printed, items))})"
+    _ => "<opaque>"
+
+fn output(event) =
+  match event of
+    Written(s) if s /= "\n" => [s]
+    Diagnostic(s) => [s]
+    PrintedBreak | Written(_) | Consumed(_) | Answered(_, _, _) => []
+
+-- | Preserve the observed prefix and distinguish a refusal from a value.
+pub fn observation(program : Verified) =
+  let report = execute(prepare(program), "main", [], report_steps)
+  let seen = str_join(", ", concat_map(output, report.events))
+  let outcome =
+    match report.result of
+      Ok((d, _)) => "result: {printed(d)}"
+      Err(why) => "stopped: {stuck_message(why)}"
+  "output: [{seen}]\n{outcome}"
+
+-- | Preserve the exact console stream, including blank lines. A stopped
+-- evaluator is a failed example, never a successful partial transcript.
+pub fn run_example(program : Verified, transparent : List(String)) =
+  -- Numerical playground examples perform millions of small Core steps.
+  -- Keep the separate observation, timeline and stepping budgets unchanged.
+  let functions = function_table(map(fst, verified_entries(program)))
+  let example_budget = 50000000
+  let report =
+    run_until(functions, ("main", []), example_budget, [], Playground)
+  match report.result of
+    Ok((value, _)) =>
+      match concat_map(console_text, report.events) of
+        [] => Ok("{example_value(value, transparent)}\n")
+        parts => Ok(str_join("", parts))
+    Err(why) => Err(stuck_message(why))
+
+-- An example with no console effects shows its value. The documentation
+-- convention displays text literally even inside constructors and lists.
+fn example_value(value : Datum, transparent : List(String)) : String =
+  match value of
+    MText(s) => s
+    MTuple(items) =>
+      "({str_join(", ", map(\(x) -> example_value(x, transparent), items))})"
+    MData(_, name, []) if name == "Nil" => "[]"
+    MData(_, name, [x, xs]) if name == "Cons" =>
+      list_text(xs, [example_value(x, transparent)], transparent)
+    MData(_, name, [x]) if elem(name, transparent) =>
+      example_value(x, transparent)
+    MData(_, name, []) => name
+    MData(_, name, fields) =>
+      "{name}({str_join(", ", map(\(x) -> example_value(x, transparent), fields))})"
+    _ => printed(value)
+
+fn list_text(
+  xs : Datum,
+  acc : List(String),
+  transparent : List(String)
+) : String =
+  match xs of
+    MData(_, name, [x, rest]) if name == "Cons" =>
+      list_text(rest, example_value(x, transparent) :: acc, transparent)
+    MData(_, name, []) if name == "Nil" => render_elements(acc)
+    _ => "<invalid list>"
+
+fn render_elements(reversed) = "[{str_join(", ", reverse(reversed))}]"
+
+fn console_text(event) =
+  match event of
+    PrintedBreak => ["\n"]
+    Written(text) | Diagnostic(text) => [text]
+    Consumed(_) | Answered(_, _, _) => []
+
+fn observation_row(pair) =
+  let (step, event) = pair
+  let (op, preview) =
+    match event of
+      PrintedBreak => ("Console.print", "\n")
+      Written(s) if s == "\n" => ("Console.newline", s)
+      Written(s) => ("Console.print", s)
+      Diagnostic(s) => ("Console.eprint", s)
+      Consumed(HostInput(_)) => ("invalid", "")
+      Answered(name, _, value) => (name, value)
+      Consumed(LineInput(s)) => ("Console.read_line", s)
+      Consumed(IntegerInput(n)) => ("Console.read_int", show(n))
+  let fields =
+    [("step", JInt(step)), ("op", JStr(op)), ("preview", JStr(preview))]
+  match event of
+    Answered(_, arguments, _) =>
+      JObj(("arguments", JArr(map(JStr, arguments))) :: fields)
+    _ => JObj(fields)
+
+-- | Positions are counted by the Core machine, including silent transitions.
+pub fn step_ruler(program : Verified) =
+  let report = execute(prepare(program), "main", [], report_steps)
+  match report.result of
+    Err(why) => Err(stuck_message(why))
+    Ok((_, total)) =>
+      let rows = map(observation_row, zip(report.event_steps, report.events))
+      Ok(encode(JObj([
+          ("format", JStr("prism-step-ruler-v1")),
+          ("total_steps", JInt(total)),
+          ("exit", JNull),
+          ("rows", JArr(rows)),
+        ])))
+
+fn pinned_input(acc, value) =
+  let rest = acc?
+  match value of
+    JStr(s) => Ok(LineInput(s) :: rest)
+    JArr([JStr(reply)]) => Ok(HostInput(reply) :: rest)
+    JInt(n) => Ok(IntegerInput(n) :: rest)
+    _ => Err("invalid pinned input")
+
+-- | A checkpoint is a verified replay prefix. A missing input is a request
+-- to the driver, which alone can read stdin. No guest resumption owns it.
+pub fn timeline(program : Verified, core : String, request : String) =
+  let pin = digest(core)
+  let decoded =
+    match decode(request) of
+      Ok(JArr([JStr(kind), JStr(label), JInt(n), JArr(values)])) =>
+        Ok((kind, label, n, values))
+      Ok(JArr([JStr(kind), JStr(label), JInt(n), JArr(values), JStr(expected)])) =>
+        if pin == expected then
+          Ok((kind, label, n, values))
+        else
+          Err("checkpoint program mismatch")
+      _ => Err("invalid timeline request")
+  let (kind, label, n, values) = decoded?
+  let inputs = foldl(pinned_input, Ok([]), reverse(values))?
+  let cut =
+    if kind == "interpret" then
+      Interpreting
+    elif kind == "call" then
+      BeforeCall(label, n)
+    elif kind == "op" then
+      BeforeOp(label, n)
+    else
+      Controlled
+  let interpreter_budget = 100000000
+  let budget =
+    if kind == "interpret" then
+      interpreter_budget
+    elif kind == "step" then
+      n
+    else
+      report_steps
+  let functions = function_table(map(fst, verified_entries(program)))
+  let report = run_until(functions, ("main", []), budget, inputs, cut)
+  if not(is_nil(report.remaining)) then
+    Err("unused recorded inputs")
+  else
+    let status =
+      match report.result of
+        Ok((_, total)) => Ok(("done", total, []))
+        Err(Exhausted(total, names)) if kind == "step" || total < report_steps =>
+          Ok(("paused", total, names))
+        Err(TraceMismatch(Missing(NextLine))) => Ok(("line", 0, []))
+        Err(TraceMismatch(Missing(NextInteger))) => Ok(("integer", 0, []))
+        Err(TraceMismatch(Missing(HostRequest(_, _)))) => Ok(("host", 0, []))
+        Err(Exited(_, total)) => Ok(("done", total, []))
+        Err(why) => Err(stuck_message(why))
+    let (state, count, stack) = status?
+    let rows = map(observation_row, zip(report.event_steps, report.events))
+    Ok(encode(JObj([
+        ("format", JStr("prism-step-ruler-v1")),
+        (
+            "request",
+            match report.result of { Err(TraceMismatch(Missing(HostRequest(name, arguments)))) => JArr([JStr(name), JArr(map(JStr, arguments))]), _ => JNull },
+          ),
+        ("program", JStr(pin)),
+        ("state", JStr(state)),
+        (
+            "returned",
+            match report.result of { Ok((v, _)) => JStr(printed(v)), _ => JNull },
+          ),
+        ("stack", JArr(map(JStr, stack))),
+        ("total_steps", JInt(count)),
+        (
+            "exit",
+            match report.result of { Err(Exited(code, _)) => JInt(code), _ => JNull },
+          ),
+        ("rows", JArr(rows)),
+      ])))

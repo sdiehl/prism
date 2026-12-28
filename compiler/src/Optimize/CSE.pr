@@ -1,0 +1,76 @@
+-- | Dominating total integer expressions. Entries are local to the
+-- continuation of a bind. Neither a call nor a read can enter this table.
+import Core (..)
+import Optimize.Facts (discardable)
+
+-- | Bindings are compared by identity, including both operands of the key.
+pub type Available = Available(IntOp, Value, Value, Local)
+
+fn same_op(a : IntOp, b : IntOp) =
+  match (a, b) of
+    (
+      IntAdd,
+      IntAdd
+    ) | (
+      IntSub,
+      IntSub
+    ) | (
+      IntMul,
+      IntMul
+    ) | (
+      IntEq,
+      IntEq
+    ) | (
+      IntNe,
+      IntNe
+    ) | (IntLt, IntLt) | (IntLe, IntLe) | (IntGe, IntGe) | (IntGt, IntGt) =>
+      true
+    _ => false
+
+fn same_value(a : Value, b : Value) =
+  match (a, b) of
+    (Var(x, _, []), Var(y, _, [])) => x == y
+    (IntVal(x), IntVal(y)) => x == y
+    _ => false
+
+fn commutes(op : IntOp) =
+  match op of
+    IntAdd | IntMul | IntEq | IntNe => true
+    _ => false
+
+fn matches(op, pair, left, right) =
+  same_value(fst(pair), left) && same_value(snd(pair), right)
+    || commutes(op)
+      && same_value(fst(pair), right)
+      && same_value(snd(pair), left)
+
+-- | Only a successfully computed expression becomes available.
+pub fn remember(table : List(Available), c : Comp, x : Local) =
+  match c.node of
+    IntPrim(op, a, b) if discardable(c) => Cons(Available(op, a, b, x), table)
+    _ => table
+
+-- | Bound the search even for very long straight-line numeric programs.
+pub fn reuse(table : List(Available), c : Comp) =
+  match c.node of
+    IntPrim(op, a, b) => search(table, op, (a, b), c, search_limit)
+    _ => c
+
+let search_limit = 32
+
+fn search(
+  table : List(Available),
+  op : IntOp,
+  operands : (Value, Value),
+  c : Comp,
+  fuel : Int
+) : Comp =
+  match table of
+    [] => c
+    Available(other, left, right, x) :: rest =>
+      if same_op(op, other) && matches(op, operands, left, right) then
+        { c | node = Return(use_local(x)) }
+      elif fuel <= 1 then
+        c
+      else
+        search(rest, op, operands, c, fuel - 1)

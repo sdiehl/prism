@@ -1,0 +1,249 @@
+-- | The single scope-aware rewrite over Core. Every copy draws from
+-- the same supply, including nested closures, clause bodies and patterns.
+import Core (..)
+import Control.Fresh (Fresh)
+import Data.List (..)
+import Data.Map (map_lookup, map_empty, map_lookup_default)
+import Data.Maybe (map_option)
+import Data.Name (bound_name)
+import Optimize.CSE (reuse)
+import Optimize.Facts (cheap, Instance, discardable, uses)
+import Optimize.Inline (affordable)
+import Optimize.Simplify (contract, apply_values)
+import Optimize.Specialize (worker_for)
+import Data.Foldable (all)
+import Optimize.Substitute (
+  Scope, Simplify, Share, Inline, Specialize, scope, inst, row_in, types_in,
+  introduce, introduce_all, record_rhs, reference, replace, assume
+)
+
+fn value(s : Scope, v : Value) : Value ! {Fresh} =
+  match v of
+    Var(key, ty, args) => reference(s, key, ty, args)
+    AsChar(x) => AsChar(value(s, x))
+    AsInt(x) => AsInt(value(s, x))
+    Thunk(c) => Thunk(rewrite(s, c))
+    Packed(variant, args, xs) =>
+      Packed(variant, types_in(s, args), values(s, xs))
+    Product(ts, xs) => Product(types_in(s, ts), values(s, xs))
+    Unboxed(t, xs) => Unboxed(inst(s, t), values(s, xs))
+    UnitVal | IntVal(_) | BoolVal(_) | TextVal(_) | WordVal(_) | LongVal(_) => v
+
+fn values(s : Scope, xs : List(Value)) : List(Value) ! {Fresh} =
+  map(\(x) -> value(s, x), xs)
+
+fn request(s : Scope, r : Request) = { r | types = types_in(s, r.types) }
+
+fn clause(s : Scope, arm : ClauseBody) : ClauseBody ! {Fresh} =
+  let (inner, params) = introduce_all(s, arm.params)
+  let (body, k) = introduce(inner, arm.resume)
+  ClauseBody {
+    request = request(s, arm.request),
+    params = params,
+    resume = k,
+    body = rewrite(body, arm.body)
+  }
+
+fn slots(
+  s : Scope,
+  xs : List(Option(Local))
+) : (Scope, List(Option(Local))) ! {Fresh} =
+  match xs of
+    [] => (s, [])
+    None :: rest =>
+      let (after, ys) = slots(s, rest)
+      (after, Cons(None, ys))
+    Some(x) :: rest =>
+      let (inner, y) = introduce(s, x)
+      let (after, ys) = slots(inner, rest)
+      (after, Cons(Some(y), ys))
+
+fn branch(s : Scope, arm : (Branch, Comp)) : (Branch, Comp) ! {Fresh} =
+  let (pat, body) = arm
+  match pat of
+    Otherwise => (Otherwise, rewrite(s, body))
+    Whole(x) =>
+      let (inner, y) = introduce(s, x)
+      (Whole(y), rewrite(inner, body))
+    Split(xs) =>
+      let (inner, ys) = introduce_all(s, xs)
+      (Split(ys), rewrite(inner, body))
+    Unpack(v, ts, xs) =>
+      let (inner, ys) = slots(s, xs)
+      (Unpack(v, types_in(s, ts), ys), rewrite(inner, body))
+
+-- Repeated projections may copy references, never allocated payloads
+-- or a closure body with its own binders.
+fn propagates(s : Scope, x : Local, v : Value, count : Int) =
+  match x.ty of
+    TThunk(TFunction(_ :: _, _, _, _)) => false
+    _ =>
+      match v of
+        Var(_, _, _) | IntVal(_) | BoolVal(_) | UnitVal => true
+        Thunk(_) =>
+          count == 1
+            && map_lookup_default(bound_name(x.binder), 0, s.facts.inspected)
+              == 1
+        Packed(_, _, fields) | Product(_, fields) | Unboxed(_, fields) =>
+          count > 0
+            && count
+              == map_lookup_default(bound_name(x.binder), 0, s.facts.inspected)
+            && (count == 1 || all(cheap, fields))
+        _ => count == 1
+
+fn binding(s : Scope, a : Comp, x : Local, b : Comp) : Comp ! {Fresh} =
+  let first = rewrite(s, a)
+  let count = uses(s.facts, bound_name(x.binder))
+  let reduce = s.pass == Simplify || s.pass == Share
+  if reduce && count == 0 && discardable(first) then
+    rewrite(s, b)
+  else
+    match first.node of
+      Return(v) if reduce && propagates(s, x, v, count) =>
+        rewrite(replace(s, x, v), b)
+      _ =>
+        let (inner, y) = introduce(s, x)
+        let body = rewrite(record_rhs(inner, y, first), b)
+        Comp { result = body.result, node = Bind(first, y, body) }
+
+fn call(
+  s : Scope,
+  result : CoreType,
+  key : Instance,
+  vs : List(Value),
+  row : List(CoreEffect)
+) : Comp ! {Fresh} =
+  let original = Comp {
+    result = result,
+    node = Direct(key.target, key.types, key.rows, vs, row)
+  }
+  match s.pass of
+    Specialize =>
+      match worker_for(s.workers, key) of
+        None => original
+        Some(w) => { original | node = Direct(w.name, [], [], vs, row) }
+    Inline =>
+      match map_lookup(key.target, s.index) of
+        Some(d) if affordable(d, vs, s.callbacks) =>
+          let copy = rewrite_fn(scope(Simplify, d, map_empty, []), d.fn_body)
+          apply_values(copy.params, vs, copy.body)
+        _ => original
+    Simplify | Share =>
+      match ((key.types, key.rows, vs, row, map_lookup(key.target, s.index))) of
+        ([], [], [], [], Some(d)) =>
+          let f = d.fn_body
+          match (f.variables, f.rows, f.params, f.row, f.body.node) of
+            (
+              [],
+              [],
+              [],
+              [],
+              Return(IntVal(_))
+            ) | (
+              [],
+              [],
+              [],
+              [],
+              Return(BoolVal(_))
+            ) | ([], [], [], [], Return(UnitVal)) =>
+              if f.body.result == result then
+                f.body
+              else
+                original
+            _ => original
+        _ => original
+
+fn known_method(s : Scope, f : CompNode) =
+  match f of
+    Force(Var(k, _, [TRow(row)])) =>
+      match map_lookup(k, s.methods) of
+        Some((name, ts, active)) => Some((name, ts, row_in(s, row), active))
+        None => None
+    _ => None
+
+fn conditional(s : Scope, v : Value, a : Comp, b : Comp) : CompNode ! {Fresh} =
+  let test_value = value(s, v)
+  if s.pass == Simplify || s.pass == Share then
+    match (v, test_value) of
+      (_, BoolVal(t)) => rewrite(s, if t then a else b).node
+      (Var(key, _, []), Var(_, _, [])) =>
+        IfThenElse(
+            test_value,
+            rewrite(assume(s, key, true), a),
+            rewrite(assume(s, key, false), b),
+          )
+      _ => IfThenElse(test_value, rewrite(s, a), rewrite(s, b))
+  else
+    IfThenElse(test_value, rewrite(s, a), rewrite(s, b))
+
+fn node(s : Scope, n : CompNode, result : CoreType) : Comp ! {Fresh} =
+  let make = \(op) -> Comp { result = result, node = op }
+  match n of
+    Bind(a, x, b) => binding(s, a, x, b)
+    Return(v) => make(Return(value(s, v)))
+    Force(v) => make(Force(value(s, v)))
+    Lam(ids, params, body) =>
+      let (inner, xs) = introduce_all(s, params)
+      let nested =
+        match body.node of
+          Direct(_, _, _, _, _) if s.pass == Inline =>
+            { inner | index = map_empty }
+          _ => inner
+      make(Lam(ids, xs, rewrite({ nested | available = [] }, body)))
+    App(f, vs) =>
+      let args = values(s, vs)
+      match known_method(s, f.node) of
+        Some((name, ts, row, active)) =>
+          make(Direct(name, ts, [row], args, if active then row else []))
+        None => make(App(rewrite(s, f), args))
+    Direct(target, ts, rs, vs, row) =>
+      let key = Instance {
+        target = target,
+        types = types_in(s, ts),
+        rows = map(\(r) -> row_in(s, r), rs)
+      }
+      call(s, result, key, values(s, vs), row_in(s, row))
+    Perform(r, vs) => make(Perform(request(s, r), values(s, vs)))
+    Handle(action, x, ret, cleanup, arms, left, row) =>
+      let (inner, y) = introduce(s, x)
+      let done = map_option(\(c) -> rewrite(s, c), cleanup)
+      let handlers = map(\(arm) -> clause(s, arm), arms)
+      let remaining = map(\(r) -> request(s, r), left)
+      make(
+          Handle(
+              rewrite(s, action),
+              y,
+              rewrite(inner, ret),
+              done,
+              handlers,
+              remaining,
+              row_in(s, row),
+            ),
+        )
+    Mask(names, body) => make(Mask(names, rewrite(s, body)))
+    Switch(v, arms) =>
+      make(Switch(value(s, v), map(\(a) -> branch(s, a), arms)))
+    IfThenElse(v, a, b) => make(conditional(s, v, a, b))
+    IntPrim(op, a, b) => make(IntPrim(op, value(s, a), value(s, b)))
+    FloatPrim(op, a, b) => make(FloatPrim(op, value(s, a), value(s, b)))
+    Negate(v) => make(Negate(value(s, v)))
+    BuiltinCall(op, vs) =>
+      let actual = { op | types = types_in(s, op.types), params = types_in(s, op.params), result = inst(s, op.result) }
+      make(BuiltinCall(actual, values(s, vs)))
+    PrintInt(v) => make(PrintInt(value(s, v)))
+    PrintText(v) => make(PrintText(value(s, v)))
+    Trap(v) => make(Trap(value(s, v)))
+    DeferredFault(msg) => make(DeferredFault(msg))
+    Newline => make(Newline)
+
+fn rewrite(s : Scope, c : Comp) : Comp ! {Fresh} =
+  let out = node(s, c.node, inst(s, c.result))
+  match s.pass of
+    Simplify => contract(out)
+    Share => reuse(s.available, contract(out))
+    _ => out
+
+-- | Rewrite a function, keeping its advertised effect row.
+pub fn rewrite_fn(s : Scope, f : CoreFn) : CoreFn ! {Fresh} =
+  let (inner, xs) = introduce_all(s, f.params)
+  { f | params = xs, row = row_in(s, f.row), body = rewrite(inner, f.body) }

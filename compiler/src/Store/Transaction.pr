@@ -1,0 +1,295 @@
+-- | Immutable shards precede the atomic ref index. Patch writers hold the
+-- reference-compatible index lock across judgment and publication.
+import Path (Path, path, join, relative, path_str, parent)
+import Filesystem (
+  Fs, FsError, inspect, read_at, write_at, make_dir, remove_all, move_over,
+  fresh_dir, read_text, write_text, explain
+)
+import Tool.Host (utility)
+import Store.Object (valid_digest, scheme)
+import Common.Refusal (Refusal, reject, attempt, or_reject)
+import Data.Map (map_empty, map_insert, map_delete, map_lookup, map_to_list)
+import Data.List (map, foldl, filter, reverse, is_nil, append)
+import Data.String (split, str_slice, str_join)
+
+let newline = 10
+
+let tab = 9
+
+let shard_width = 2
+
+let stage_prefix = ".tmp.txn."
+
+let refs_header = "prism-store-refs\tv1"
+
+-- | One pending change to the mutable ref index.
+pub type RefEdit = Point(String, String) | Forget(String)
+
+-- | Pending writes against one store root. Objects are listed newest first.
+pub type Txn = Txn {
+  root: Path,
+  stage: Path,
+  objects: List(String),
+  edits: List(RefEdit)
+}
+
+fn sure(r : Result(a, FsError)) : a ! {Refusal} =
+  match r of
+    Ok(v) => v
+    Err(e) => reject(explain(e))
+
+fn at(dir : Path, names : List(String)) : Path = join(dir, relative(names))
+
+fn store_root(root : String) : Path ! {Refusal} =
+  match path(root) of
+    Ok(p) => p
+    Err(_) => reject("invalid store root {root}")
+
+fn object_dir(root : Path, h : String) : Path =
+  at(root, ["objects", str_slice(h, 0, shard_width)])
+
+fn object_path_parts(h : String) =
+  [
+      "objects",
+      str_slice(h, 0, shard_width),
+      str_slice(h, shard_width, byte_len(h)),
+    ]
+
+fn object_file(root : Path, h : String) : Path = at(root, object_path_parts(h))
+
+fn refs_file(root : Path) : Path = at(root, ["index", "refs"])
+
+fn discard(p : Path) : Unit ! {Fs} =
+  match remove_all(p) of
+    _ => ()
+
+fn add_ref(m : Map(String, String), line : String) =
+  match split(tab, line) of
+    [name, h] if valid_digest(h) => map_insert(name, h, m)
+    _ => reject("invalid ref binding")
+
+fn load_refs(root : Path) : Map(String, String) ! {Refusal, Fs} =
+  match inspect(refs_file(root)) of
+    None => map_empty
+    Some(_) =>
+      match split(newline, sure(read_text(refs_file(root)))) of
+        header :: rest if header == refs_header =>
+          foldl(add_ref, map_empty, filter(\(s) -> s /= "", rest))
+        _ => reject("unknown refs index version")
+
+fn render_refs(refs : Map(String, String)) : String =
+  let rows = map(\((name, h)) -> "{name}\t{h}\n", map_to_list(refs))
+  "{refs_header}\n{str_join("", rows)}"
+
+fn edit(refs : Map(String, String), change : RefEdit) =
+  match change of
+    Point(name, h) => map_insert(name, h, refs)
+    Forget(name) => map_delete(name, refs)
+
+-- | The object a ref names, read without a claim.
+pub fn get_ref(root : String, name : String) =
+  map_lookup(name, load_refs(store_root(root)))
+
+-- | The bytes published at an address.
+pub fn get_object(root : String, h : String) =
+  if not(valid_digest(h)) then
+    reject("invalid object address")
+  sure(read_at(object_file(store_root(root), h)))
+
+-- | Open a private stage inside an existing store.
+pub fn begin(root : String) =
+  let dir = store_root(root)
+  if (sure(read_text(at(dir, ["VERSION"]))) /= "{scheme}\nprism-store-v1\n") then
+    reject("unknown store version")
+  Txn {
+    root = dir,
+    stage = sure(fresh_dir(dir, stage_prefix)),
+    objects = [],
+    edits = []
+  }
+
+-- | Stage one immutable object under its address.
+pub fn put(txn : Txn, h : String, bytes : Buf) =
+  if not(valid_digest(h)) then
+    reject("invalid object address")
+  sure(write_at(at(txn.stage, [h]), bytes))
+  Txn {
+    root = txn.root,
+    stage = txn.stage,
+    objects = Cons(h, txn.objects),
+    edits = txn.edits
+  }
+
+fn amend(txn : Txn, change : RefEdit) =
+  Txn {
+    root = txn.root,
+    stage = txn.stage,
+    objects = txn.objects,
+    edits = Cons(change, txn.edits)
+  }
+
+fn plain(name : String) : Bool =
+  match (split(tab, name), split(newline, name)) of
+    ([_], [_]) => name /= ""
+    _ => false
+
+-- | Stage a ref that names one object.
+pub fn set_ref(txn : Txn, name : String, h : String) =
+  if not(plain(name)) || not(valid_digest(h)) then
+    reject("invalid ref binding")
+  amend(txn, Point(name, h))
+
+-- | Stage the removal of a ref. A ref that is not there is not an error.
+pub fn remove_ref(txn : Txn, name : String) = amend(txn, Forget(name))
+
+-- An object already there must hold the same bytes.
+fn install(txn : Txn, h : String) =
+  let staged = at(txn.stage, [h])
+  let home = object_file(txn.root, h)
+  match inspect(home) of
+    None =>
+      sure(make_dir(object_dir(txn.root, h)))
+      sure(move_over(staged, home))
+    Some(_) =>
+      if not(buf_eq(sure(read_at(home)), sure(read_at(staged)))) then
+        reject("content-hash collision at {h}")
+
+fn host(argv) =
+  let home = getenv("PRISM_HOME")
+  let _result = or_reject(utility("{home}/bin/store-host", argv))
+  ()
+
+-- | Flush the whole generation before a ref can mention it.
+pub fn flush_generation(dir : String) = host(["sync", dir])
+
+-- | Flush a same-filesystem temporary before rename, then its parent.
+pub fn replace_durable(dest : Path, text : String) =
+  let Some(dir) = parent(dest) else reject("missing destination directory")
+  let stage = sure(fresh_dir(dir, stage_prefix))
+  let file = at(stage, ["value"])
+  let result = attempt(
+      \() -> let _ = sure(write_text(file, text)) in host(["replace", path_str(file), path_str(dest)]),
+    )
+  discard(stage)
+  or_reject(result)
+
+-- | Remove the recovery record only once both names are durable.
+pub fn forget_journal(file : String) = host(["forget", file])
+
+fn publish(txn : Txn) =
+  let _objects = map(\(h) -> install(txn, h), reverse(txn.objects))
+  if not(is_nil(txn.objects)) then
+    host(
+        Cons(
+            "sync",
+            map(\(h) -> path_str(object_file(txn.root, h)), txn.objects),
+          ),
+      )
+  if not(is_nil(txn.edits)) then
+    let refs = foldl(edit, load_refs(txn.root), reverse(txn.edits))
+    replace_durable(refs_file(txn.root), render_refs(refs))
+
+-- | Drop the stage. The store is untouched.
+pub fn abort(txn : Txn) = discard(txn.stage)
+
+-- | Publish every staged object, then the ref index, under one claim. A
+-- refusal part way leaves published objects in place, which is harmless
+-- because they are immutable and unreferenced, and leaves the refs as found.
+pub fn commit(txn : Txn) =
+  let outcome = attempt(\() -> publish(txn))
+  abort(txn)
+  match outcome of
+    Ok(_) => ()
+    Err(msg) => reject(msg)
+
+-- | Run `body` against a fresh stage and commit what it returns. A refusal
+-- inside the body aborts.
+pub fn within(root : String, body) =
+  let txn = begin(root)
+  match attempt(\() -> body(txn)) of
+    Ok(staged) => commit(staged)
+    Err(msg) =>
+      abort(txn)
+      reject(msg)
+
+-- | Publish a complete, immutable project index by one directory rename.
+-- Old roots remain usable. The caller supplies only rehashed definitions.
+pub fn snapshot(
+  container : String,
+  namespace : String,
+  names : String,
+  deps : String,
+  objects : List((String, Buf))
+) =
+  generation(
+      container,
+      namespace,
+      Generation {
+        version = "{scheme}\nprism-store-v1\n",
+        names = "prism-store-names\tv1\n{names}",
+        deps = "prism-store-deps\tv1\n{deps}",
+        seal = "prism-store-canonical\tv1\n"
+      },
+      objects,
+    )
+
+-- | All indexes in a generation share one publication boundary.
+pub type Generation = Generation {
+  version: String,
+  names: String,
+  deps: String,
+  seal: String
+}
+
+-- | Install one complete generation or verify an identical prior publication.
+pub fn generation(
+  container : String,
+  namespace : String,
+  files : Generation,
+  objects : List((String, Buf))
+) =
+  if not(valid_digest(namespace)) then
+    reject("invalid namespace")
+  let dir = store_root(container)
+  sure(make_dir(dir))
+  let dest = at(dir, [namespace])
+  let stage = sure(fresh_dir(dir, stage_prefix))
+  let done = attempt(\() -> write_snapshot(stage, dest, files, objects))
+  discard(stage)
+  match done of
+    Ok(_) => path_str(dest)
+    Err(msg) => reject(msg)
+
+fn write_snapshot(stage, dest, contents : Generation, objects) =
+  let index = at(stage, ["index"])
+  sure(make_dir(index))
+  sure(write_text(at(stage, ["VERSION"]), contents.version))
+  let _writes = map(\((h, bytes)) -> write_shard(stage, h, bytes), objects)
+  sure(write_text(at(index, ["names"]), contents.names))
+  sure(write_text(at(index, ["deps"]), contents.deps))
+  sure(write_text(at(index, ["canonical"]), contents.seal))
+  match inspect(dest) of
+    None => sure(move_over(stage, dest))
+    Some(_) =>
+      let checks = map(\((h, _)) -> object_path_parts(h), objects)
+      let files = [
+          ["VERSION"],
+          ["index", "names"],
+          ["index", "deps"],
+          ["index", "canonical"],
+        ]
+      let _same = map(
+          \(parts) -> compare_snapshot(stage, dest, parts),
+          append(files, checks),
+        )
+      ()
+
+fn compare_snapshot(stage, dest, parts) =
+  if (not(buf_eq(sure(read_at(at(stage, parts))), sure(read_at(at(dest, parts)))))) then
+    reject("existing namespace snapshot differs")
+
+fn write_shard(stage, h, bytes) =
+  if not(valid_digest(h)) then
+    reject("invalid object digest")
+  sure(make_dir(object_dir(stage, h)))
+  sure(write_at(object_file(stage, h), bytes))

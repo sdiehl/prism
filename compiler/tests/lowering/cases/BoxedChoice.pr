@@ -1,0 +1,19 @@
+effect Choose
+  choose() : Bool
+
+type Box = Box(() -> Bool ! {Choose})
+
+fn scoped(b : Box) : List(Int) ! {Choose} =
+  var x := 1
+  match b of
+    Box(g) =>
+      if g() then
+        x := x + 1
+  [x]
+
+fn inside() : List(Int) =
+  handle scoped(Box(\() -> choose())) with
+    choose() resume k => append(k(true), k(false))
+    return r => r
+
+fn main() = println(inside())

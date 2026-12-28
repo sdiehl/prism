@@ -1,0 +1,74 @@
+-- | Nest the acyclic blocks of a function. Each block ends one enclosing
+-- wasm block, so a forward branch leaves as many as separate it from its
+-- target. The only backward transfer is Recur, to a loop around them all.
+-- lint: allow(L0106)
+import Machine.IR (..)
+import Common.Refusal (Refusal, reject)
+import Data.List (foldl, map, filter, zip, range)
+import Data.Foldable (length)
+import Data.Map (map_from_list, map_lookup)
+import Data.Set (set_empty, set_insert, set_member, set_from_list)
+
+-- | The branch targets that need a wasm block, numbered innermost first,
+-- and how many of them have ended.
+pub type Scope = Scope { ranks: Map(String, Int), size: Int, ended: Int }
+
+type Visit = Visit { seen: Map(String, Unit), order: List(Block) }
+
+fn visit(table : Map(String, Block), state : Visit, label : String) : Visit =
+  match (set_member(label, state.seen), map_lookup(label, table)) of
+    (false, Some(b)) =>
+      let start = { state | seen = set_insert(label, state.seen) }
+      let done = foldl(\(s, l) -> visit(table, s, l), start, successors(b.term))
+      { done | order = b :: done.order }
+    _ => state
+
+-- | The reachable blocks, each before its successors. The second target of
+-- a branch follows it directly unless the first also reaches that block.
+pub fn order(f : Function) : List(Block) =
+  match f.blocks of
+    [] => []
+    entry :: _ =>
+      let table = map_from_list(map(\(b : Block) -> (b.label, b), f.blocks))
+      let start = Visit { seen = set_empty, order = [] }
+      visit(table, start, entry.label).order
+
+-- | The block that control falls into.
+pub fn following(bs : List(Block)) : Option(String) =
+  match bs of
+    [] => None
+    b :: _ => Some(b.label)
+
+fn jumps(bs : List(Block), acc : List(String)) : List(String) =
+  match bs of
+    [] => acc
+    b :: rest =>
+      let next = following(rest)
+      let falls = \(l) -> match b.term of { Switch(_, _, _) => false, _ => next == Some(l) }
+      let far = filter(\(l) -> not(falls(l)), successors(b.term))
+      jumps(rest, foldl(\(xs, l) -> l :: xs, acc, far))
+
+-- | Number the targets of the ordered blocks.
+pub fn scope(bs : List(Block)) : Scope =
+  let wanted = set_from_list(jumps(bs, []))
+  let labels = map(\(b : Block) -> b.label, bs)
+  let targets = filter(\(l) -> set_member(l, wanted), labels)
+  let size = length(targets)
+  Scope {
+    ranks = map_from_list(zip(targets, range(0, size))),
+    size = size,
+    ended = 0
+  }
+
+-- | Whether a wasm block ends where this one begins.
+pub fn ends(s : Scope, label : String) : Bool =
+  map_lookup(label, s.ranks) == Some(s.ended)
+
+-- | How many enclosing blocks a branch to the label leaves.
+pub fn distance(s : Scope, label : String) : Int ! {Refusal} =
+  match map_lookup(label, s.ranks) of
+    Some(rank) if rank >= s.ended => rank - s.ended
+    _ => reject("the branch to {label} is not forward")
+
+-- | How many enclosing blocks a branch to the outer loop leaves.
+pub fn outermost(s : Scope) : Int = s.size - s.ended

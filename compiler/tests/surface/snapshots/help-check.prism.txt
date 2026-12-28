@@ -1,0 +1,54 @@
+$ compiler check --help
+status Proc.Exited(0)
+balance clean
+stdout:
+Usage: prism check [--no-cache] [--no-compiler-cache] [--stats] [--compiler-stats] [--json] [--no-warn-shadowing] [--at-hole] [--fill] [--licenses] [--watch] [<FILE>] [--help]
+
+Check a module and its imports
+
+Arguments:
+  FILE                  Prism entry file or package directory (default the package here, else src/Main.pr)
+
+Options:
+      --no-cache        Ignore saved checks
+      --no-compiler-cacheIgnore saved checks
+      --stats           Report check reuse
+      --compiler-stats  Report check reuse
+      --json            Emit diagnostics from a clean check
+      --no-warn-shadowingSuppress global shadowing warnings
+      --at-hole         Report typed holes
+      --fill            Fill unambiguous typed holes
+      --licenses        List transitive dependency licenses
+      --watch           Repeat when project sources change
+  -h, --help            show this help and exit
+
+Inherited options (where applicable):
+      --no-erase-newtypes  Keep wrappers (no separate erasure pass)
+      --no-specialize
+      --no-ho-spec
+      --no-simplify
+      --no-inline
+      --no-cse
+      --fuse
+      --no-fuse
+      --core-lint      Recheck Core after every pass (always enabled)
+      --direct-object  Direct host object compilation (already the default, no ThinLTO)
+      --verify-opt     Compare bounded Core observations after each pass
+      --opt-stats
+      --explain-cache
+      --time-compile
+      --verbose
+      --deny-warnings
+      --no-warn-shadowing
+      --no-compiler-cache
+      --opt VALUE
+      --backend-opt VALUE
+      --passes SPEC  Select simplify,specialize,inline,cse,callbacks,fusion
+      --dump-core VALUE
+      --scheduler POLICY  Cooperative scheduling only
+      --query-threads N  Upper bound on query workers (currently serial)
+      --warn-dupes[=warn|strict|off]
+      --warn-stdlib-dupes[=warn|strict|off]
+      --warn-prelude-capture[=warn|strict|off]
+
+stderr:

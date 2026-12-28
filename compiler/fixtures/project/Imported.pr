@@ -1,0 +1,7 @@
+import Arena (with_arena)
+import Json as J
+import Data.List (concat_map)
+
+fn main() =
+  println(J.encode(J.JInt(with_arena(\() -> 42))))
+  println(concat_map(\(x) -> [x, x], [1, 2]))

@@ -1,0 +1,8 @@
+type Tree = Leaf(Int) | Fork(Tree, Tree) deriving (Traverse)
+
+fn visit(t : a, f : (a) -> a ! {| e}) : a ! { | e} given Traverse(a) =
+  traverse_children(t, f)
+
+fn main() =
+  let t = visit(Fork(Leaf(1), Leaf(2)), \(_) -> Leaf(21))
+  println(match t of { Fork(Leaf(a), Leaf(b)) => a + b, _ => 0 })

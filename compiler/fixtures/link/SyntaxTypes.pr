@@ -1,0 +1,8 @@
+import Syntax.Ast (Ty, TyTuple, TyNat)
+
+fn first(t : Ty) =
+  match t of
+    TyTuple(TyNat(n) :: _) => n
+    _ => 0
+
+fn main() = println(first(TyTuple([TyNat(42)])))

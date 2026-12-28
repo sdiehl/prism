@@ -1,0 +1,28 @@
+-- Read a live spine, reverse it under unique ownership, then consume it.
+fn build(n, acc) =
+  if n == 0 then
+    acc
+  else
+    build(n - 1, Cons(n, acc))
+
+fn spine_length(xs, n) =
+  match xs of
+    [] => n
+    _ :: rest => spine_length(rest, n + 1)
+
+fn reverse_onto(xs, acc) =
+  match xs of
+    [] => acc
+    h :: rest => reverse_onto(rest, Cons(h, acc))
+
+fn spine_total(xs, acc) =
+  match xs of
+    [] => acc
+    h :: rest => spine_total(rest, h + acc)
+
+let spine_size = 100_000
+
+fn main() =
+  let xs = build(spine_size, Nil)
+  println(spine_length(xs, 0))
+  println(spine_total(reverse_onto(xs, Nil), 0))

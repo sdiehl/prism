@@ -1,0 +1,22 @@
+fn display_int(x : Int) = __display(x)
+
+fn failed() : Int = fail()
+
+fn empty_lengths() =
+  let xs = array_push(array_empty(), 2)
+  let ys = array_push(array_empty(), true)
+  array_len(xs) + array_len(ys)
+
+fn read_args() = prim_args_count()
+
+fn raise_error() : Int = error(1)
+
+fn append_text(x : String) = concat(x, x)
+
+fn count_simd(x : F64x2) = simd_fextract(x, 0)
+
+fn sine(x : Float) = sin(x)
+
+fn buffer_size(text : String) = buf_len(buf_append_str(buf_empty(), text))
+
+fn float_total(xs : FloatBuf) = tbuf_sum(xs)

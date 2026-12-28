@@ -1,0 +1,122 @@
+-- | Check linked Core and an independent integer oracle at every pass boundary.
+import Control.Fresh (Fresh, run_fresh)
+import Core (..)
+import Core.Wire (verify_declarations)
+import Data.List (map, foldl)
+import Data.Foldable (length)
+import Core.Evaluate (MInt, function_table, run_function, stuck_message)
+import Optimize (pipeline, run_pass)
+import Optimize.Substitute (Pass, Share, Specialize)
+import Quickcheck (gen_int)
+import Common.Refusal (attempt)
+import Syntax.Source (Span)
+import Test (expect_equal)
+import Test.Differential (Verdict, Agree, Different)
+import Test.Generator (campaign, Complete)
+import Test.Metamorphic (check_law)
+
+type VariantCase = Plain | Renamed | Delayed deriving (Eq)
+
+fn int(node) = Comp { result = TInt, node = node }
+
+fn definition(name, params, variables, body) =
+  let f =
+    CoreFn {
+      name = name,
+      params = params,
+      variables = variables,
+      rows = [],
+      row = [],
+      body = body
+    }
+  (f, Span { lo = 0, hi = 0 })
+
+-- Two identical RHSs, a polymorphic call, then an ordinary call.
+-- Reusing the display name for every local must preserve lexical identity.
+fn build(style : VariantCase) : List((CoreFn, Span)) ! {Fresh} =
+  if style == Renamed then
+    let _shift = local("unused", TInt)
+    ()
+  let bind_name = \(s) -> local(if style == Renamed then "x" else s, TInt)
+  let x = bind_name("input")
+  let a = bind_name("left")
+  let b = bind_name("right")
+  let y = bind_name("sum")
+  let z = bind_name("output")
+  let p = local("value", TParam(0))
+  let identity = definition(
+      "id",
+      [p],
+      [0],
+      Comp { result = p.ty, node = Return(use_local(p)) },
+    )
+  let q = bind_name("arg")
+  let inc =
+    definition("inc", [q], [], int(IntPrim(IntAdd, use_local(q), IntVal(1))))
+  let twice = int(IntPrim(IntMul, use_local(x), IntVal(2)))
+  let add = int(IntPrim(IntAdd, use_local(a), use_local(b)))
+  let pass_id = int(Direct("id", [TInt], [], [use_local(y)], []))
+  let call = int(Direct("inc", [], [], [use_local(z)], []))
+  let tail = int(Bind(add, y, int(Bind(pass_id, z, call))))
+  let rhs =
+    if style == Delayed then
+      int(Force(Thunk(twice)))
+    else
+      twice
+  let body = int(Bind(twice, a, int(Bind(rhs, b, tail))))
+  [definition("entry", [x], [], body), identity, inc]
+
+fn observe(entries, n) =
+  match attempt(\() -> verify_declarations([], Some([]), entries)) of
+    Err(msg) => Err(msg)
+    Ok(_) =>
+      let table = function_table(map(fst, entries))
+      match run_function(table, "entry", [MInt(n)], 256) of
+        Err(stuck) => Err(stuck_message(stuck))
+        Ok((MInt(i), _)) => Ok(i)
+        Ok(_) => Err("non-integer answer")
+
+fn stages(
+  entries : List((CoreFn, Span)),
+  passes : List(Pass),
+  n : Int
+) : List(Result(Int, String)) ! {Fresh} =
+  let here = observe(entries, n)
+  match passes of
+    [] => [here]
+    pass :: rest => here :: stages(run_pass(entries, pass), rest, n)
+
+fn trace(style, n) = run_fresh(\() -> stages(build(style), pipeline, n))
+
+fn law(style, n) =
+  let expected = Ok(4 * n + 1)
+  let answers = expected :: map(\(_) -> expected, pipeline)
+  let judge = \(a, b) -> if a == answers && b == answers then Agree else Different("expected {answers}, got {a} and {b}")
+  check_law("optimizer", Plain, \(_) -> Some(style), \(s) -> trace(s, n), judge)
+
+fn trial(raw : Int) : Verdict =
+  let n = raw % 1024
+  match law(Renamed, n) of
+    Agree => law(Delayed, n)
+    other => other
+
+test fn transformations_preserve_every_stage() =
+  expect_equal(Complete(8), campaign(gen_int, 42u64, 32, 8, trial))
+
+fn mul_count(c : Comp) : Int =
+  let below = foldl(\(n, b) -> n + mul_count(b), 0, nested_comps(c))
+  match c.node of
+    IntPrim(IntMul, _, _) => below + 1
+    _ => below
+
+fn firings() =
+  let fs = build(Plain)
+  let shared = run_pass(fs, Share)
+  let specialized = run_pass(fs, Specialize)
+  match (fs, shared) of
+    ((f, _) :: _, (g, _) :: _) =>
+      (mul_count(f.body), mul_count(g.body), length(specialized) - length(fs))
+    _ => (0, 0, 0)
+
+test fn fixture_exercises_sharing_and_specialization() =
+  expect_equal((2, 1, 1), run_fresh(firings))

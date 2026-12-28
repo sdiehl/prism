@@ -1,0 +1,11 @@
+List : * -> *
+Option : * -> *
+type List(a) = Nil | Cons
+constructor of List: (a, List(a)) -> List(a)
+constructor of Option: Option(a)
+constructor of Option: (a) -> Option(a)
+constructor of Result: (a) -> Result(a, e)
+class Ord(a) given Eq(a)
+  cmp : (a, a) -> Int
+class Show(a)
+  show : (a) -> String

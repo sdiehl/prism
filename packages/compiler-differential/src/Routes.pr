@@ -20,7 +20,7 @@ fn parse(xs, seen) =
   match xs of
     [] => Ok([])
     flag :: name :: rest if flag == "--route" =>
-      if not(elem(name, names)) then
+      if name /= "evaluator" && not(elem(name, names)) then
         Err("unknown route {name}")
       elif elem(name, seen) then
         Err("duplicate route {name}")
@@ -29,6 +29,12 @@ fn parse(xs, seen) =
         let more = parse(drop_while(option_word, rest), name :: seen)?
         Ok(Route { name = name, flags = words } :: more)
     _ => Err("expected --route NAME [flags...]")
+
+-- | One route suffices when comparing with an independent golden.
+pub fn single(name, flags) =
+  match parse("--route" :: name :: flags, []) of
+    Ok([route]) => Ok(route)
+    _ => Err("expected one route")
 
 fn explicit(xs) =
   let routes = parse(xs, [])?

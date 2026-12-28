@@ -1,0 +1,2 @@
+pub class Rank(a)
+  rank : (a) -> Int

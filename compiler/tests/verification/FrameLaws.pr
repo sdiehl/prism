@@ -1,0 +1,45 @@
+-- | A driver frame may disappear only if its scheduling duty survives.
+import Lower.Terms (
+  Issue, TailTransfer, WithNext, WithConsumer, NamedCall, SequenceTerm, Give,
+  ref, unit, number, call, tuple, closure
+)
+import Lower.Drive (done, jump, chain, push, pending)
+import Lower.Reduce (reduce)
+import Test (expect_equal)
+
+test fn tail_calls_keep_one_bounce() =
+  let action = call("worker", [])
+  let result = reduce(chain(action, "x", done(ref("x"))))
+  let safe =
+    match result of
+      Issue(TailTransfer(NamedCall(n, []))) => n == "worker"
+      _ => false
+  expect_equal(true, safe)
+  let distinct =
+    match reduce(chain(action, "x", done(ref("outer")))) of
+      Issue(WithNext(_, _, _)) => true
+      _ => false
+  expect_equal(true, distinct)
+
+test fn handler_schedules_transfer() =
+  let action = jump(call("worker", []))
+  let consumer = closure(["packet"], done(unit))
+  let one =
+    match reduce(push(action, consumer)) of
+      Issue(WithConsumer(NamedCall(n, []), _)) => n == "worker"
+      _ => false
+  expect_equal(true, one)
+
+test fn deliver_known_packets() =
+  let step = pending(number(0), tuple([unit]), number(0), unit, unit)
+  let consumer = closure(["packet"], done(unit))
+  let delivered =
+    match reduce(push(step, consumer)) of
+      SequenceTerm(_, n, _) => n == "packet"
+      _ => false
+  expect_equal(true, delivered)
+  let complete =
+    match reduce(chain(done(unit), "x", done(number(42)))) of
+      SequenceTerm(Give(_), n, _) => n == "x"
+      _ => false
+  expect_equal(true, complete)

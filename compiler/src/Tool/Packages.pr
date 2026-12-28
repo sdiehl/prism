@@ -1,0 +1,171 @@
+-- | Project creation and read-only explanations of locked dependencies.
+import Data.Char (is_alnum)
+import Data.Foldable (elem, find)
+import Data.List (map)
+import Data.Worklist (work_empty, work_extend, work_pop)
+import Data.Map (map_empty, map_lookup, map_member, map_insert)
+import Data.String (split, str_join, str_slice, trim)
+import Filesystem (write_text, run_filesystem, explain)
+import Json (encode, JStr)
+import Path (path)
+import Project (project_licenses)
+import Project.Vendor (lock_of_text, Locked)
+import Store.Index (Index, Entry, open_index, lookup_entry)
+import Store.Object (valid_digest)
+import Tool.Host (setting, utility, ensure_dir)
+import Tool.Package (on_disk, package_root, folder)
+
+fn ask(label : String) =
+  print("{label}: ")
+  trim(read_line())
+
+let underscore = 95
+
+let hyphen = 45
+
+let brace = 123
+
+fn valid_name(name : String, i : Int) =
+  if i == byte_len(name) then
+    true
+  else
+    let c = byte_at(name, i)
+    if is_alnum(c) || c == underscore || c == hyphen then
+      valid_name(name, i + 1)
+    else
+      false
+
+-- An opening brace in metadata must remain literal in the generated source.
+fn quoted(text) = str_join("\\\{", split(brace, encode(JStr(text))))
+
+fn save(file : String, text) =
+  let Ok(p) = path(file) else Err("invalid output path {file}")
+  match run_filesystem(\() -> write_text(p, text)) of
+    Ok(_) => Ok(())
+    Err(e) => Err(explain(e))
+
+-- | Reserve the final directory exclusively before writing either file.
+pub fn init_package() =
+  let name = ask("package name")
+  let dir = ask("directory name")
+  let version = ask("version")
+  let author = ask("author")
+  let maintainer = ask("maintainer")
+  let license = ask("license")
+  if name == "" || not(valid_name(name, 0)) then
+    Err("invalid package name")
+  elif dir == "" || version == "" || author == "" || maintainer == "" then
+    Err("package metadata cannot be empty")
+  elif not(elem(license, project_licenses())) then
+    Err("unknown package license {license}")
+  else
+    let manifest = str_join("\n", [
+        "import Project (..)",
+        "",
+        "fn config() : Project =",
+        "  \{ project({quoted(name)}, {quoted(version)})",
+        "  | authors = [{quoted(author)}]",
+        "  , maintainers = [{quoted(maintainer)}]",
+        "  , license = {quoted(license)}",
+        "  \}",
+        "",
+      ])
+    create_package(dir, name, manifest)
+
+let prefix_width = 16
+
+let newline = 10
+
+let tab = 9
+
+fn display(entry : Entry) =
+  let fallback = str_slice(entry.address, 0, prefix_width)
+  match entry.metadata of
+    None => fallback
+    Some(text) =>
+      match split(newline, text) of
+        _ :: row :: _ =>
+          match split(tab, row) of
+            [_, name] => name
+            _ => fallback
+        _ => fallback
+
+-- Walk all roots before answering, even for a direct pin. An incomplete
+-- closure cannot establish a dependency explanation.
+fn closure(index : Index, pending, seen) =
+  match work_pop(pending) of
+    None => Ok(seen)
+    Some(((h, via), rest)) =>
+      if map_member(h, seen) then
+        closure(index, rest, seen)
+      else
+        let entry = lookup_entry(index, h)?
+        let next = map(\(dep) -> (dep, h), entry.definition.outgoing)
+        closure(
+            index,
+            work_extend(rest, next),
+            map_insert(h, (via, display(entry)), seen),
+          )
+
+fn chain(seen : Map(String, (String, String)), h : String, lines) =
+  let Some((via, label)) = map_lookup(h, seen)
+  else
+    Err("{h} is not in the closure of the locked roots")
+  if via == "" then
+    Ok(Cons("  root {label} ({h})", lines))
+  else
+    chain(seen, via, Cons("  -> {label} ({h})", lines))
+
+fn address(index : Index, rows : List(Locked), target) =
+  if valid_digest(target) then
+    Ok(target)
+  else
+    match find(\(row : Locked) -> row.name == target, rows) of
+      Some(row) => Ok(row.digest)
+      None =>
+        match map_lookup(target, index.names) of
+          Some(h) => Ok(h)
+          None => Err("unknown dependency or definition {target}")
+
+-- | Resolve names against the lock before consulting the store.
+pub fn why_package(target : String) =
+  let dir = on_disk("", "", \() -> package_root("."))?
+  let file = "{dir}/prism.lock"
+  if not(file_exists(file)) then
+    Err("missing prism.lock")
+  else
+    let lock = lock_of_text(read_file(file))?
+    match lock.rows of
+      [] => Err("prism.lock pins no dependencies")
+      rows => explain_pin(rows, target)
+
+fn create_package(dir : String, name : String, manifest) =
+  ensure_dir(folder(dir))?
+  let place =
+    if char_at(dir, 0) == hyphen then
+      "./{dir}"
+    else
+      dir
+  let _made = utility("/bin/mkdir", [place])?
+  ensure_dir("{dir}/src")?
+  save("{dir}/prism.pr", manifest)?
+  save(
+      "{dir}/src/main.pr",
+      "fn main() = println(\"Hello World from Prism! Taste the rainbow.\")\n",
+    )?
+  println("created package `{name}` at {dir}")
+  Ok(())
+
+-- | The cache shared by package and store commands.
+pub fn store_path() =
+  let cache = setting("XDG_CACHE_HOME", "{getenv("HOME")}/.cache")
+  setting("PRISM_STORE_PATH", "{cache}/prism/store")
+
+fn explain_pin(rows : List(Locked), target : String) =
+  let index = open_index(store_path())?
+  let h = address(index, rows, target)?
+  let roots = map(\(r : Locked) -> (r.digest, ""), rows)
+  let seen = closure(index, work_extend(work_empty(), roots), map_empty)?
+  let lines = chain(seen, h, [])?
+  println("why {target} ({h}):\n{str_join("\n", lines)}")
+  Ok(())

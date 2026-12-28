@@ -1,0 +1,71 @@
+-- | Lexical resumption sites. Counts describe syntax, never dynamic
+-- multiplicity: a suspended prefix can replay even a single site.
+import Core (..)
+import Data.Name (Name, bound_name)
+import Data.List (foldl, is_nil)
+import Lower.Analysis (Analysis, direct)
+import Optimize.Facts (inspect, uses, immediate_node)
+
+-- | Bind the word directly only when the right hand side cannot suspend.
+pub fn strict(facts : Analysis, node : CompNode) =
+  match node of
+    Direct(name, _, _, _, _) => direct(facts, name)
+    _ => immediate_node(node)
+
+-- | Only the exact unary application of this binder is a known resume.
+pub fn invokes(key : Name(LocalSpace), g : Comp) =
+  match g.node of
+    Force(Var(n, _, [])) => n == key
+    _ => false
+
+-- | Unaccounted uses include storage, capture and crossing another prompt.
+pub type Usage = Usage { sites: Int, tails: Int, escapes: Int }
+
+fn sites(key, tail, c : Comp) : (Int, Int) =
+  match c.node of
+    App(g, [_]) if invokes(key, g) => (1, if tail then 1 else 0)
+    Bind(a, _, b) => sum_sites(sites(key, false, a), sites(key, tail, b))
+    IfThenElse(_, y, n) => sum_sites(sites(key, tail, y), sites(key, tail, n))
+    Switch(_, arms) =>
+      foldl(
+          \(acc, arm) -> sum_sites(acc, sites(key, tail, snd(arm))),
+          (0, 0),
+          arms,
+        )
+    _ => (0, 0)
+
+fn sum_sites(a, b) = (fst(a) + fst(b), snd(a) + snd(b))
+
+-- | The lexical scan also visits latent bodies excluded from direct sites.
+pub fn usage(arm : ClauseBody) =
+  let key = bound_name(arm.resume.binder)
+  let (calls, tails) = sites(key, true, arm.body)
+  Usage {
+    sites = calls,
+    tails = tails,
+    escapes = uses(inspect(arm.body), key) - calls
+  }
+
+-- A strict prefix cannot abandon the segment through a suspension.
+-- Each branch must itself resume before we omit the cleanup guard.
+fn guaranteed(facts : Analysis, key : Name(LocalSpace), c : Comp) : Bool =
+  match c.node of
+    App(g, [_]) => invokes(key, g)
+    Bind(a, _, b) => strict(facts, a.node) && guaranteed(facts, key, b)
+    IfThenElse(_, y, n) =>
+      guaranteed(facts, key, y) && guaranteed(facts, key, n)
+    Switch(_, arms) if not(is_nil(arms)) =>
+      foldl(\(ok, a) -> ok && guaranteed(facts, key, snd(a)), true, arms)
+    _ => false
+
+-- | Only sites that cannot discard a pending finalizer can skip its guard.
+pub type Strategy = DirectResume | KeepClosure | KeepGuard deriving (Eq, Show)
+
+-- | Share the exact decision with the explanation query.
+pub fn strategy(facts : Analysis, guarded : Bool, arm : ClauseBody, u : Usage) =
+  if u.escapes /= 0 then
+    KeepClosure
+  elif (guarded && not(guaranteed(facts, bound_name(arm.resume.binder), arm.body))) then
+    KeepGuard
+  else
+    DirectResume

@@ -1,0 +1,228 @@
+-- | A target independent machine program over 64 bit words.
+-- Registers are virtual and unlimited. A register may be assigned on
+-- several paths, so a merge needs no special instruction. Doubles travel
+-- as bit patterns in ordinary registers.
+
+import Data.List (append, concat_map, replicate)
+
+-- | An instruction input.
+pub type Value = Reg(Int) | Imm(Int) | Symbol(String) deriving (Eq, Show)
+
+-- | How a word crosses a call boundary.
+pub type Class = Word | Double | Void deriving (Eq, Show)
+
+-- | Integer arithmetic on words.
+pub type BinOp
+  = Add
+  | Sub
+  | BitAnd
+  | BitOr
+  | BitXor
+  | ShiftLeft
+  | ShiftRight
+  | FloatAdd
+  | FloatSub
+  | FloatMul
+  | FloatDiv
+  deriving (Eq, Show)
+
+-- | Operations on one double, and the conversions to and from integers.
+pub type UnOp
+  = FloatNeg
+  | FloatAbs
+  | FloatSqrt
+  | FloatFloor
+  | FloatCeil
+  | FloatRound
+  | FloatTrunc
+  | IntToFloat
+  | FloatToInt
+  deriving (Eq, Show)
+
+-- | Signed integer tests and ordered float tests. Only the float
+-- inequality holds for an unordered pair.
+pub type Test
+  = Equal
+  | NotEqual
+  | Less
+  | LessEqual
+  | Greater
+  | GreaterEqual
+  | FloatEqual
+  | FloatNotEqual
+  | FloatLess
+  | FloatLessEqual
+  | FloatGreater
+  | FloatGreaterEqual
+  deriving (Eq, Show)
+
+-- | A caller lends a word for the dynamic extent of the call or transfers
+-- one ownership credit. Lifted functions borrow their captured prefix.
+pub type Passing = Loan | Transfer deriving (Eq, Show)
+
+-- | Only a closed proof from the ownership graph warrants NoSuspend.
+pub type Suspension = UnknownEffects | NoSuspend deriving (Eq, Show)
+
+-- | Captures are present only on lifted bodies, including zero-capture ones.
+pub type Convention = Convention {
+  passing: List(Passing),
+  suspension: Suspension,
+  captures: Option(Int)
+} deriving (Eq, Show)
+
+-- | The conservative convention for generated functions.
+pub fn ordinary(arity : Int) : Convention =
+  Convention {
+    passing = replicate(arity, Transfer),
+    suspension = UnknownEffects,
+    captures = None
+  }
+
+-- | A known closure is applied immediately, so its environment never escapes.
+-- A saved closure keeps its lifted target even when passed to the driver as
+-- a continuation. Reuse operations are independent of symbol spelling.
+pub type Callee
+  = Internal(String)
+  | External(String)
+  | KnownClosure(String, Int)
+  | AllocateClosure(String)
+  | TakeStorage
+  | ReuseStorage
+  deriving (Eq, Show)
+
+-- | Resolve a typed target only at an ABI boundary.
+pub fn callee_name(c : Callee) : String =
+  match c of
+    Internal(n) | External(n) | KnownClosure(n, _) => n
+    AllocateClosure(_) => "prism_alloc_closure"
+    TakeStorage => "prism_reuse_token"
+    ReuseStorage => "prism_reuse_alloc"
+
+-- | Straight line code. A load or store addresses a base plus a constant
+-- byte offset. A comparison produces one or zero. A guard calls a runtime
+-- counter on a word only when that word is a heap cell, which a set low
+-- bit or a zero rules out.
+pub type Inst
+  = Copy(Int, Value)
+  | Binary(Int, BinOp, Value, Value)
+  | Unary(Int, UnOp, Value)
+  | Compare(Int, Test, Value, Value)
+  | Load(Int, Value, Int)
+  | Store(Value, Value, Int)
+  | Call(Option(Int), Callee, List((Class, Value)), Class)
+  | Guard(String, Value)
+
+-- | How firmly a tail call is promised. A guaranteed call reuses the
+-- caller's frame on every target, so a chain of them runs in constant
+-- stack. A permitted call may become a call followed by a return.
+pub type Tail = MayTail | MustTail deriving (Eq, Show)
+
+-- | The end of a block. A branch takes its first target on a nonzero word.
+-- A tail call passes one word per argument and returns the callee's result.
+pub type Term
+  = Return(Value)
+  | Jump(String)
+  | Branch(Value, String, String)
+  | Switch(Value, String, List((Int, String)))
+  | TailCall(Tail, String, List(Value))
+  | Recur(List(Value))
+  | Unreachable
+
+-- | A labelled run of instructions with one exit.
+pub type Block = Block { label: String, body: List(Inst), term: Term }
+
+-- | Parameters are the registers that hold the incoming words. Control
+-- enters at the first block.
+pub type Function = Function {
+  name: String,
+  params: List(Int),
+  convention: Convention,
+  blocks: List(Block)
+}
+
+-- | One piece of a constant. Text is followed by a zero byte.
+pub type Datum = WordDatum(Int) | TextDatum(String)
+
+-- | A word aligned constant.
+pub type Data = Data { name: String, items: List(Datum) }
+
+-- | A symbol defined elsewhere, with the classes it takes and returns.
+pub type Extern = Extern { name: String, result: Class, params: List(Class) }
+
+-- | One closed unit. Every symbol it mentions is a function, a constant
+-- or a declared external.
+pub type Module = Module {
+  functions: List(Function),
+  constants: List(Data),
+  externs: List(Extern)
+}
+
+-- | The register an instruction assigns, if any.
+pub fn defined(i : Inst) : Option(Int) =
+  match i of
+    Copy(d, _) | Binary(d, _, _, _) | Unary(d, _, _) => Some(d)
+    Compare(d, _, _, _) | Load(d, _, _) => Some(d)
+    Store(_, _, _) | Guard(_, _) => None
+    Call(d, _, _, _) => d
+
+-- | The values an instruction reads.
+pub fn inputs(i : Inst) : List(Value) =
+  match i of
+    Copy(_, a) | Unary(_, _, a) | Load(_, a, _) | Guard(_, a) => [a]
+    Binary(_, _, a, b) | Compare(_, _, a, b) | Store(a, b, _) => [a, b]
+    Call(_, _, xs, _) => values(xs)
+
+fn values(xs : List((Class, Value))) : List(Value) =
+  match xs of
+    [] => []
+    (_, v) :: rest => v :: values(rest)
+
+-- | The values a terminator reads.
+pub fn term_inputs(t : Term) : List(Value) =
+  match t of
+    Return(a) | Branch(a, _, _) | Switch(a, _, _) => [a]
+    TailCall(_, _, xs) | Recur(xs) => xs
+    Jump(_) | Unreachable => []
+
+fn case_labels(cases : List((Int, String))) : List(String) =
+  match cases of
+    [] => []
+    (_, l) :: rest => l :: case_labels(rest)
+
+-- | The labels a terminator can reach. Recur transfers to a fresh parameter
+-- binding, not a block that can read any previous iteration's registers.
+pub fn successors(t : Term) : List(String) =
+  match t of
+    Jump(l) => [l]
+    Branch(_, yes, no) => [yes, no]
+    Switch(_, other, cases) => other :: case_labels(cases)
+    Return(_) | TailCall(_, _, _) | Recur(_) | Unreachable => []
+
+fn symbols(vs : List(Value)) : List(String) =
+  match vs of
+    [] => []
+    Symbol(s) :: rest => s :: symbols(rest)
+    _ :: rest => symbols(rest)
+
+fn inst_names(i : Inst) : List(String) =
+  match i of
+    Call(_, target, _, _) => callee_name(target) :: symbols(inputs(i))
+    Guard(name, _) => name :: symbols(inputs(i))
+    _ => symbols(inputs(i))
+
+fn term_names(t : Term) : List(String) =
+  match t of
+    TailCall(_, name, xs) => name :: symbols(xs)
+    _ => symbols(term_inputs(t))
+
+fn block_names(b : Block) : List(String) =
+  append(concat_map(inst_names, b.body), term_names(b.term))
+
+-- | Every symbol a function calls or takes the address of.
+pub fn mentions(f : Function) : List(String) = concat_map(block_names, f.blocks)
+
+-- | Can these sorted switch arms use a dense table starting at the given key?
+pub fn consecutive(cases : List((Int, String)), expected : Int) : Bool =
+  match cases of
+    [] => true
+    (key, _) :: rest => key == expected && consecutive(rest, expected + 1)

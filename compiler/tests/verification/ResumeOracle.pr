@@ -1,0 +1,207 @@
+-- | Generate typed clauses together with their lexical use counts.
+-- No traversal of the completed Core contributes to the expected result.
+import Core (..)
+import Control.Fresh (Fresh, run_fresh)
+import Lower.Analysis (unknown)
+import Lower.Resume (usage, strategy, KeepClosure, KeepGuard, DirectResume)
+import Data.Foldable (length)
+import Data.List (map)
+import Quickcheck (gen_one_of, gen_list)
+import Test (expect_equal)
+import Test.Differential (Verdict, Agree, Different, Inconclusive)
+import Test.Generator (campaign, Complete, Stopped)
+import Test.Reduce (Strategy, reduce_case_by, delete_chunk)
+
+type Layer
+  = Strict
+  | MatchArm
+  | Interrupt
+  | Earlier
+  | Branching
+  | Discard
+  | Store
+  | Capture
+  | Delay
+  | Shadow
+  deriving (Eq, Show)
+
+type Spec = Spec {
+  body: Comp,
+  calls: Int,
+  tails: Int,
+  escapes: Int,
+  certain: Bool
+}
+
+let op =
+  Operation {
+    name = "pick",
+    local_name = "pick",
+    owner = "Pick",
+    variables = [],
+    rows = [],
+    arity = 1,
+    inputs = [TBool],
+    answer = TInt,
+    grade = None
+  }
+
+let request = Request { op = op, types = [] }
+
+let arrow = TFunction([], [TInt], TInt, [])
+
+let callback = TThunk(arrow)
+
+fn int(node) = Comp { result = TInt, node = node }
+
+let zero = int(Return(IntVal(0)))
+
+fn invoke(k) =
+  let f = Comp { result = arrow, node = Force(use_local(k)) }
+  int(App(f, [IntVal(1)]))
+
+fn prepend(a : Comp, s : Spec) =
+  let x = local("k", a.result)
+  { s | body = int(Bind(a, x, s.body)) }
+
+fn generate(k, flag, layers : List(Layer)) : Spec ! {Fresh} =
+  match layers of
+    [] =>
+      Spec {
+        body = invoke(k),
+        calls = 1,
+        tails = 1,
+        escapes = 0,
+        certain = true
+      }
+    op :: rest =>
+      let s = generate(k, flag, rest)
+      match op of
+        Strict => prepend(zero, s)
+        MatchArm =>
+          { s | body = int(Switch(use_local(flag), [(Otherwise, s.body)])) }
+        Interrupt =>
+          let action = int(Perform(request, [use_local(flag)]))
+          prepend(action, { s | certain = false })
+        Earlier =>
+          prepend(invoke(k), { s | calls = s.calls + 1, certain = false })
+        Branching =>
+          { s
+          | body = int(IfThenElse(use_local(flag), invoke(k), s.body))
+          , calls = s.calls + 1
+          , tails = s.tails + 1
+          }
+        Discard =>
+          { s
+          | body = int(IfThenElse(use_local(flag), s.body, zero))
+          , certain = false
+          }
+        Store =>
+          let fields = [callback, callback]
+          let pair = Comp {
+            result = TTuple(fields),
+            node = Return(Product(fields, [use_local(k), use_local(k)]))
+          }
+          prepend(pair, { s | escapes = s.escapes + length(fields) })
+        Capture =>
+          let arg = local("k", TInt)
+          let lam = Comp { result = arrow, node = Lam([], [arg], invoke(k)) }
+          prepend(
+              Comp { result = callback, node = Return(Thunk(lam)) },
+              { s | escapes = s.escapes + 1 },
+            )
+        Delay =>
+          let thunk = Comp { result = TInt, node = Force(Thunk(zero)) }
+          prepend(thunk, { s | certain = false })
+        Shadow =>
+          let arg = local("k", TInt)
+          let lam = Comp { result = arrow, node = Lam([], [arg], zero) }
+          let other = local("k", callback)
+          let prefix = Comp { result = callback, node = Return(Thunk(lam)) }
+          let nested = prepend(invoke(other), { s | certain = false })
+          { nested | body = int(Bind(prefix, other, nested.body)) }
+
+fn build(layers) =
+  let k = local("k", callback)
+  let flag = local("flag", TBool)
+  let s = generate(k, flag, layers)
+  let arm =
+    ClauseBody { request = request, params = [flag], resume = k, body = s.body }
+  let f =
+    CoreFn {
+      name = "clause",
+      variables = [],
+      rows = [],
+      params = [k, flag],
+      row = [request_label(request)],
+      body = s.body
+    }
+  (s, arm, f)
+
+fn judge(layers) : Verdict =
+  let (s, arm, f) = run_fresh(\() -> build(layers))
+  match verify_function(f) of
+    Err(e) => Inconclusive("bad generated Core {e}")
+    Ok(_) => compare_usage(s, arm)
+
+fn compare_usage(s : Spec, arm) =
+  let u = usage(arm)
+  let plain =
+    if s.escapes > 0 then
+      KeepClosure
+    else
+      DirectResume
+  let protected =
+    if s.escapes > 0 || s.certain then
+      plain
+    else
+      KeepGuard
+  if u.sites /= s.calls then
+    Different("direct")
+  elif u.tails /= s.tails then
+    Different("tail")
+  elif u.escapes /= s.escapes then
+    Different("escapes")
+  elif strategy(unknown(), false, arm, u) /= plain then
+    Different("plain")
+  elif strategy(unknown(), true, arm, u) /= protected then
+    Different("guard")
+  else
+    Agree
+
+let layers =
+  [
+      Strict,
+      MatchArm,
+      Interrupt,
+      Earlier,
+      Branching,
+      Discard,
+      Store,
+      Capture,
+      Delay,
+      Shadow,
+    ]
+
+let trials = 128
+
+let depth = 8
+
+let budget = 64
+
+test fn generated_resume_decisions() =
+  let g = gen_list(gen_one_of(Strict, layers))
+  match campaign(g, 38u64, depth, trials, judge) of
+    Complete(n) => expect_equal(trials, n)
+    Stopped(seed, _, xs, Different(reason)) =>
+      let plan = Strategy {
+        key = \(x) -> "{x}",
+        size = \(x) -> length(x),
+        child = \(x, i) -> delete_chunk(x, length(x), i)
+      }
+      let r = reduce_case_by(xs, reason, budget, plan, judge)
+      expect_equal("ok", "{seed} {reason} {r.value}")
+    Stopped(seed, _, xs, result) => expect_equal("ok", "{seed} {xs} {result}")
+
+test fn every_layer_has_a_control() =
+  expect_equal(map(\(_) -> Agree, layers), map(\(op) -> judge([op]), layers))

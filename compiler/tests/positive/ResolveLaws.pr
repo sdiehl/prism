@@ -1,0 +1,40 @@
+import Control.Fresh (run_fresh)
+import Frontend.Parser (parse_source_items)
+import Frontend.Resolve (module_scope, resolve_one)
+import Syntax.Ast (..)
+import Test (expect_equal)
+
+test fn refused_declaration_does_not_leak_a_parameter() =
+  let source = "fn bad(x) = missing\nfn good() = x"
+  match parse_source_items(source) of
+    Ok([IDecl { decl = bad, .. }, IDecl { decl = good, .. }]) =>
+      let env = module_scope([], [[("x", "Module.x")]], ["bad", "good"])
+      let results = run_fresh(
+          \() -> (resolve_one((bad, false), env), resolve_one((good, false), env)),
+        )
+      match results of
+        (Err(_), Ok((d, _))) =>
+          match d.body.node of
+            EVar(name) => expect_equal("Module.x", name)
+            _ => fail()
+        _ => fail()
+    _ => fail()
+
+test fn handler_bindings_shadow_only_inside_their_arm() =
+  let source =
+    "fn f(x) =\n  handle x with\n    op(x) resume k => x\n    return y => x"
+  match parse_source_items(source) of
+    Ok([IDecl { decl = f, .. }]) =>
+      let env = module_scope([], [], ["f", "op"])
+      match run_fresh(\() -> resolve_one((f, false), env)) of
+        Ok((d, _)) =>
+          match (d.params, d.body.node) of
+            ([p], EHandle(body, [HOp(_, [arg], _, arm), HReturn(_, ret)], _)) =>
+              match (body.node, arm.node, ret.node) of
+                (EVar(x), EVar(inner), EVar(outer)) =>
+                  expect_equal((p.name, arg, p.name), (x, inner, outer))
+                  expect_equal(false, p.name == arg)
+                _ => fail()
+            _ => fail()
+        _ => fail()
+    _ => fail()

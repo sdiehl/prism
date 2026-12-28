@@ -1,0 +1,10 @@
+type Color = Red | Blue | Green
+
+fn color(c : Color) =
+  match c of
+    Red | Blue => 42
+    Green => 0
+
+fn main() =
+  let x = "value"
+  println("{x} {color(Blue)}")

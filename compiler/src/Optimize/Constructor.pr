@@ -1,0 +1,277 @@
+-- | Stack-bounded recursion under a binary list constructor. Accumulate
+-- the completed heads in visitation order, then reverse the private spine.
+-- Both loops use ordinary owned products so reuse needs no writable holes.
+import Control.Fresh (Fresh, fresh)
+import Core (..)
+import Core.Wire (Verified, verified_entries, reverify)
+import Data.Foldable (elem, length)
+import Data.List (..)
+import Data.Name (bound_name)
+import Lower.Analysis (Analysis, analyze_with, non_suspending)
+import Optimize.Facts (refers, inspect, uses)
+import Common.Refusal (Refusal)
+import Syntax.Source (Span)
+
+type Spine = Spine {
+  original: String,
+  worker: String,
+  acc: Local,
+  tail: Local,
+  cons: Variant,
+  types: List(CoreType)
+}
+
+fn call(ty, name, vs) =
+  Comp { result = ty, node = Direct(name, [], [], vs, []) }
+
+-- Only the second field can depend on the recursive answer. In particular
+-- do not lift a delayed reference to the answer into the next iteration.
+fn push(s : Spine, x : Local, done : Comp) =
+  let Return(Packed(tag, ts, [head, tail])) = done.node else None
+  if (tag.parent == s.cons.parent
+      && tag.tag == s.cons.tag
+      && ts == s.types
+      && refers(tail, x)
+      && uses(inspect(done), bound_name(x.binder)) == 1) then
+    Some(Packed(tag, ts, [head, use_local(s.acc)]))
+  else
+    None
+
+fn recur(s : Spine, c : Comp, next) =
+  let Direct(name, [], [], vs, []) = c.node else None
+  let Some(v) = last(vs) else None
+  if name == s.original && refers(v, s.tail) then
+    Some(call(c.result, s.worker, next :: vs))
+  else
+    None
+
+-- Every path must advance on the matched tail. A filter may skip a head.
+-- The prefix is strict and cannot suspend with the accumulator pending.
+fn advance(proof : Analysis, s : Spine, c : Comp) : Option((Comp, Bool)) =
+  match c.node of
+    Bind(first, x, rest) =>
+      match push(s, x, rest) of
+        Some(next) =>
+          let Some(edge) = recur(s, first, next) else None
+          Some((edge, true))
+        None =>
+          if non_suspending(proof, first) then
+            let Some((body, builds)) = advance(proof, s, rest) else None
+            Some(({ c | node = Bind(first, x, body) }, builds))
+          else
+            None
+    IfThenElse(v, y, n) =>
+      let Some((yes, a)) = advance(proof, s, y) else None
+      let Some((no, b)) = advance(proof, s, n) else None
+      Some(({ c | node = IfThenElse(v, yes, no) }, a || b))
+    _ =>
+      let Some(edge) = recur(s, c, use_local(s.acc)) else None
+      Some((edge, false))
+
+fn finish(s : Spine, nil : Variant, name : String) : CoreFn ! {Fresh} =
+  let ty = s.acc.ty
+  let xs = local("xs", ty)
+  let out = local("out", ty)
+  let h = local("head", fst_type(s))
+  let t = local("tail", ty)
+  let node = Packed(s.cons, s.types, [use_local(h), use_local(out)])
+  let empty = (
+      Unpack(nil, s.types, []),
+      Comp { result = ty, node = Return(use_local(out)) },
+    )
+  let more = (
+      Unpack(s.cons, s.types, [Some(h), Some(t)]),
+      call(ty, name, [use_local(t), node]),
+    )
+  let body = Comp { result = ty, node = Switch(use_local(xs), [empty, more]) }
+  CoreFn {
+    name = name,
+    params = [xs, out],
+    variables = [],
+    rows = [],
+    row = [],
+    body = body
+  }
+
+fn fst_type(s : Spine) =
+  match field_types(s.cons, s.types) of
+    [h, _] => h
+    _ => TUnit
+
+fn shape(f : CoreFn) =
+  let Switch(v, [(Unpack(z, _, []), empty), (Unpack(tag, _, [_, Some(t)]), body)]) =
+    f.body.node
+  else
+    None
+  let Return(Packed(nil, ts, [])) = empty.node else None
+  let Some(input) = last(f.params) else None
+  if (refers(v, input)
+      && nil.parent == tag.parent
+      && nil.tag == z.tag
+      && t.ty == input.ty
+      && nil.tag /= tag.tag) then
+    Some((v, empty, nil, ts, t, body, tag))
+  else
+    None
+
+fn transform(proof : Analysis, f : CoreFn) =
+  let Some((_, empty, nil, ts, t, body, tag)) = shape(f) else None
+  let Return(seed) = empty.node else None
+  let ty = f.body.result
+  let acc = local("pending", ty)
+  let s =
+    Spine {
+      original = f.name,
+      worker = "$collect.{fresh()}",
+      acc = acc,
+      tail = t,
+      cons = tag,
+      types = ts
+    }
+  let Some((step, true)) = advance(proof, s, body) else None
+  let rev = finish(s, nil, "$restore.{fresh()}")
+  let stop = call(ty, rev.name, [use_local(acc), seed])
+  loops(f, s, step, rev, (seed, stop))
+
+fn loops(f : CoreFn, s : Spine, step, rev, initial) =
+  let (seed, stop) = initial
+  let Switch(v, [(zero, _), (more, _)]) = f.body.node else None
+  let code = { f.body | node = Switch(v, [(zero, stop), (more, step)]) }
+  let worker = { f | name = s.worker, params = s.acc :: f.params, body = code }
+  let ps = map(\(p : Local) -> local(p.binder.hint, p.ty), f.params)
+  let wrapper = { f | params = ps, body = call(f.body.result, s.worker, seed :: map(use_local, ps)) }
+  Some([wrapper, worker, rev])
+
+-- A right-associated text fold has one pending string per element.
+-- Keep the strict prefixes on a private spine and concatenate on the way
+-- back, in exactly the original order, including the empty case.
+fn join_loop(s : Spine, nil : Variant) =
+  let ty = s.acc.ty
+  let xs = local("pending", ty)
+  let out = local("out", TString)
+  let h = local("piece", TString)
+  let t = local("rest", ty)
+  let next = local("joined", TString)
+  let name = "$join.{fresh()}"
+  let combine = Comp {
+    result = TString,
+    node = BuiltinCall(join_text(), [use_local(h), use_local(out)])
+  }
+  let loop_call = call(TString, name, [use_local(t), use_local(next)])
+  let stop = Comp { result = TString, node = Return(use_local(out)) }
+  let step = Comp { result = TString, node = Bind(combine, next, loop_call) }
+  let arms = [
+      (Unpack(nil, s.types, []), stop),
+      (Unpack(s.cons, s.types, [Some(h), Some(t)]), step),
+    ]
+  CoreFn {
+    name = name,
+    variables = [],
+    rows = [],
+    row = [],
+    params = [xs, out],
+    body = Comp { result = TString, node = Switch(use_local(xs), arms) }
+  }
+
+fn gather(proof : Analysis, s : Spine, body : Comp, slot : Int) : Option(Comp) =
+  let Bind(a, x, b) = body.node else None
+  match a.node of
+    Direct(target, [], [], operands, []) if target == s.original =>
+      let BuiltinCall(op, [piece, suffix]) = b.node else None
+      let Var(_, TString, []) = piece else None
+      let Some(operand) = nth(slot, operands) else None
+      if (op == join_text()
+          && refers(suffix, x)
+          && not(refers(piece, x))
+          && refers(operand, s.tail)) then
+        let pushed = Packed(s.cons, s.types, [piece, use_local(s.acc)])
+        Some(call(TString, s.worker, pushed :: operands))
+      else
+        None
+    _ =>
+      if non_suspending(proof, a) then
+        let Some(rest) = gather(proof, s, b, slot) else None
+        Some({ body | node = Bind(a, x, rest) })
+      else
+        None
+
+fn input_slot(v, ps : List(Local), i : Int) =
+  match ps of
+    [] => None
+    p :: rest =>
+      if refers(v, p) then
+        Some(i)
+      else
+        input_slot(v, rest, i + 1)
+
+fn text_fold(proof : Analysis, f : CoreFn) =
+  let Switch(v, [(Unpack(nil, ns, []), empty), (Unpack(tag, ts, [_, Some(t)]), body)]) =
+    f.body.node
+  else
+    None
+  let Some(slot) = input_slot(v, f.params, 0) else None
+  let Return(TextVal(seed)) = empty.node else None
+  let ty = TData(tag.parent, [TString])
+  if (nil.parent /= tag.parent
+      || nil.tag == tag.tag
+      || ns /= ts
+      || length(tag.params) /= 1
+      || length(nil.params) /= 1
+      || field_types(tag, [TString]) /= [TString, ty]) then
+    None
+  else
+    let acc = local("pieces", ty)
+    let s =
+      Spine {
+        original = f.name,
+        worker = "$pieces.{fresh()}",
+        acc = acc,
+        tail = t,
+        cons = tag,
+        types = [TString]
+      }
+    let Some(step) = gather(proof, s, body, slot) else None
+    let rev = join_loop(s, nil)
+    let stop = call(TString, rev.name, [use_local(acc), TextVal(seed)])
+    loops(f, s, step, rev, (Packed(nil, [TString], []), stop))
+
+fn possible(f : CoreFn) =
+  match f.body.node of
+    Switch(_, [_, _]) => is_nil(f.row) && is_nil(f.variables) && is_nil(f.rows)
+    _ => false
+
+fn rewrite(proof, stepped : List(String), pair : (CoreFn, Span)) =
+  let (f, span) = pair
+  if possible(f) then
+    let found =
+      if f.body.result == TString then
+        if elem(f.name, stepped) then
+          text_fold(proof, f)
+        else
+          None
+      else
+        transform(proof, f)
+    match found of
+      Some(group) => (map(\(g) -> (g, span), group), [f.name])
+      None => ([pair], [])
+  else
+    ([pair], [])
+
+-- | Preserve the public entry signature and recompute the call convention
+-- from the verified output, including the two tail-recursive workers.
+pub fn constructors(
+  program : Verified,
+  stepped : List(String)
+) : (Verified, List(String)) ! {Fresh, Refusal} =
+  let entries = verified_entries(program)
+  let fs = map(fst, entries)
+  let proof = analyze_with(fs, stepped)
+  let results = map(\(pair) -> rewrite(proof, stepped, pair), entries)
+  let changed = concat_map(snd, results)
+  if is_nil(changed) then
+    (program, stepped)
+  else
+    (
+        reverify(program, concat_map(fst, results)),
+        filter(\(n) -> not(elem(n, changed)), stepped),
+      )

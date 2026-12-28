@@ -1,0 +1,10 @@
+-- A handler whose body performs nothing still declares the operation it answers.
+effect Cfg
+  ask() : Int
+
+fn fixed(n : Int) : Int =
+  handle n + 1 with
+    once ask() => 21
+    return r => r
+
+fn main() = println(fixed(4))

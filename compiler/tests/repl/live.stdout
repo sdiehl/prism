@@ -1,0 +1,19 @@
+foo
+() : Unit ! {IO}
+foo
+() : Unit ! {IO}
+effect
+21 : Int ! {IO}
+42 : Int
+binding
+10 : Int ! {IO}
+20 : Int
+"hello" : String ! {Console}
+"hello" : String
+ok
+ok
+decorative : Custom
+43 : Int
+None : forall a. Option(a)
+Ok(3) : forall a. Result(Int, a)
+5 : Int

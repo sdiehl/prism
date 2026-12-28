@@ -1,0 +1,11 @@
+type Res(a, b) = Bad(a) | Good(b)
+
+instance mapRes : Functor(Res(a))
+  fn fmap(g, x) =
+    match x of
+      Bad(err) => Bad(err)
+      Good(v) => Good(g(v))
+
+fn inc(x : Int) = x + 1
+
+fn increment_ok(x : Res(String, Int)) = fmap(inc, x)

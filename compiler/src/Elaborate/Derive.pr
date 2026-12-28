@@ -1,0 +1,311 @@
+-- | Generate one ordinary Core function per derived method. Recursive
+-- fields call the same function with their own instantiated evidence.
+import Control.Fresh (Fresh)
+import Core (..)
+import Elaborate.Traverse (Traversal, traversal)
+import Data.List (..)
+import Data.Foldable (any, elem, length)
+import Frontend.Deriving (display_span)
+import Elaborate.Build (
+  comp, bind_result, operands, pure_bool, pure_int, pure_text
+)
+import Elaborate.Dictionary (
+  DictMethod, EqualTo, CompareTo, Display, Custom, Need, Rule, RuleIndex,
+  EvidenceScope, builtin_method, class_variable, method_type, evidence_param,
+  join_parts, delimited, invoke
+)
+import Infer.Module (derive_classes)
+import Common.Refusal (Refusal, reject)
+import Syntax.Ast (..)
+import Syntax.Source (Span)
+
+-- | Pair a derived method rule with its constructor layout and source span.
+pub type Spec = Spec { rule: Rule, layout: DataDef, span: Span }
+
+fn uses(id : Int, t : CoreType) : Bool =
+  match t of
+    TParam(n) => n == id
+    TData(_, args) | TTuple(args) => any(\(a) -> uses(id, a), args)
+    _ => false
+
+let digest_class : String = "Hash"
+
+-- The content address of a value, as the prelude class declares it.
+let digest_method : DictMethod =
+  Custom(digest_class, "hash", [class_variable], TString, [])
+
+let field_derived : List(String) = ["Eq", "Ord", "Show", digest_class]
+
+fn derive_one(d : DataDef, s : Span, cls : String) : List(Spec) ! {Refusal} =
+  let spec = \(m) -> [method_spec(d, s, m, "$derive.{cls}.{d.name}")]
+  match builtin_method(cls) of
+    Some(m) => spec(m)
+    None if cls == digest_class => spec(digest_method)
+    None => reject("unsupported derive {cls} for {d.name}")
+
+fn method_spec(d : DataDef, s : Span, m : DictMethod, name : String) : Spec =
+  let fields = concat_map(\(v) -> v.fields, d.variants)
+  let used = filter(\(id) -> any(\(t) -> uses(id, t), fields), d.params)
+  let rule =
+    Rule {
+      method = m,
+      receiver = TData(d.name, map(TParam, d.params)),
+      name = name,
+      owner = "",
+      standby = false,
+      vars = d.params,
+      needs = map(\(n) -> Need(m, TParam(n)), used),
+      shape = None
+    }
+  Spec { rule = rule, layout = d, span = s }
+
+-- | Plan the printer of every data type that can reach the console.
+-- A list prints through its Show instance with printed elements.
+pub fn display_specs(data : List(DataDef)) : List(Spec) =
+  let shown = filter(\(d) -> not(d.name == "List" || is_nil(d.variants)), data)
+  zip_with(
+      \(d, index) -> method_spec(d, display_span(index), Display, "$display.{d.name}"),
+      shown,
+      range(0, length(shown)),
+    )
+
+-- | A generated class method or recursive visitor.
+pub type Derived = Ordinary(Spec) | Visitor(Traversal)
+
+-- | Select ordinary derived methods.
+pub fn methods_of(ds : List(Derived)) =
+  concat_map(\(d) -> match d of { Ordinary(s) => [s], _ => [] }, ds)
+
+-- | Select recursive visitors.
+pub fn visitors_of(ds : List(Derived)) =
+  concat_map(\(d) -> match d of { Visitor(v) => [v], _ => [] }, ds)
+
+-- | Recover the derived methods available through imports.
+pub fn imported_specs(
+  declarations : List((String, Item)),
+  data : List(DataDef)
+) : List(Spec) ! {Refusal} =
+  concat_map(\(p) -> imported(fst(p), snd(p), data), declarations)
+
+fn imported(
+  owner : String,
+  i : Item,
+  data : List(DataDef)
+) : List(Spec) ! {Refusal} =
+  match i of
+    IData { name = name, derivs = ds, span = s, .. } if not(is_nil(ds)) =>
+      match filter(\(d) -> declares(owner, name, d), data) of
+        [d] =>
+          concat_map(
+              \(der) -> if elem(der.name, field_derived) then derive_one(d, s, der.name) else [],
+              derive_classes(ds),
+            )
+        _ => []
+    _ => []
+
+-- Whether a layout is the one a module's declaration of a type produces.
+-- The entry file keeps the name it writes and a module qualifies it.
+fn declares(owner : String, name : String, d : DataDef) : Bool =
+  if owner == "" then
+    d.name == name
+  else
+    d.name == "{owner}.{name}" || d.name == "{owner}@{name}"
+
+fn specs(
+  site : (String, Item),
+  data : List(DataDef)
+) : List(Derived) ! {Refusal} =
+  let (owner, i) = site
+  match i of
+    IData { name = n, ctors = c :: _, derivs = ds, span = s, .. } if not(is_nil(ds)) =>
+      let [d] = filter(
+          \(d) -> declares(owner, n, d) && any(\(v) -> v.name == c.name, d.variants),
+          data,
+        )
+      else
+        reject("ambiguous derived type {n}")
+      concat_map(
+          \(der) -> if der.name == "Traverse" then [Visitor(traversal(d, data, s))] else map(Ordinary, derive_one(d, s, der.name)),
+          derive_classes(ds),
+        )
+    _ => []
+
+-- | Plan the instances requested by deriving clauses, each read against
+-- the layout of the type its own module declares.
+pub fn derive_specs(
+  items : List((String, Item)),
+  data : List(DataDef)
+) : List(Derived) ! {Refusal} =
+  concat_map(\(site) -> specs(site, data), items)
+
+-- A constructor renders under its full name, which carries the module
+-- of an imported type.
+fn render_fields(
+  env : EvidenceScope,
+  m : DictMethod,
+  v : Variant,
+  xs : List(Local)
+) : Comp ! {Fresh, Refusal} =
+  let record = not(is_nil(v.labels))
+  let start =
+    if record then
+      " \{ "
+    else
+      "("
+  let stop =
+    if record then
+      " \}"
+    else
+      ")"
+  if is_nil(xs) then
+    pure_text(v.symbol)
+  else
+    let tags =
+      if record then
+        map(\(l) -> "{l} = ", v.labels)
+      else
+        map(\(_) -> "", xs)
+    let bits = map(
+        \(p) -> join_parts(pure_text(fst(p)), invoke(env, Need(m, snd(p).ty), [use_local(snd(p))])),
+        zip(tags, xs),
+      )
+    delimited(concat(v.symbol, start), bits, stop)
+
+-- A value folds to the digest of its constructor token followed by the
+-- digests of its fields. The token carries the length of the name, so
+-- two constructors sharing a prefix cannot collide, and the tag.
+fn digest_fields(
+  env : EvidenceScope,
+  m : DictMethod,
+  v : Variant,
+  xs : List(Local)
+) : Comp ! {Fresh, Refusal} =
+  let token = pure_text("c{byte_len(v.name)}:{v.name}/{v.tag}")
+  let encoded = foldl(
+      \(acc, x) -> join_parts(acc, invoke(env, Need(m, x.ty), [use_local(x)])),
+      token,
+      xs,
+    )
+  operands([encoded]) fn(vs)
+    comp(TString, BuiltinCall(runtime("Blake3", [TString], TString), vs))
+
+fn compare_fields(
+  env : EvidenceScope,
+  m : DictMethod,
+  pairs : List((Local, Local))
+) : Comp ! {Fresh, Refusal} =
+  match pairs of
+    [] =>
+      if m == EqualTo then
+        pure_bool(true)
+      else
+        pure_int(0)
+    (x, y) :: rest =>
+      let first = invoke(env, Need(m, x.ty), [use_local(x), use_local(y)])
+      let next = compare_fields(env, m, rest)
+      let test = local("answer", first.result)
+      let same = use_local(test)
+      if m == EqualTo then
+        bind_result(
+            first,
+            test,
+            comp(TBool, IfThenElse(same, next, comp(TBool, Return(same)))),
+          )
+      else
+        let zero = local("equal", TBool)
+        let branch = comp(
+            TInt,
+            IfThenElse(use_local(zero), next, comp(TInt, Return(same))),
+          )
+        bind_result(
+            first,
+            test,
+            bind_result(
+                comp(TBool, IntPrim(IntEq, same, IntVal(0))),
+                zero,
+                branch,
+              ),
+          )
+
+fn unpack(v : Variant) : (Branch, List(Local)) ! {Fresh} =
+  let xs = map(\(t) -> local("field", t), v.fields)
+  (Unpack(v, map(TParam, v.params), map(Some, xs)), xs)
+
+-- Compute the right tag once. Every left constructor then needs just
+-- its matching field pattern and a default for all other constructors.
+fn tag_arm(v : Variant) : (Branch, Comp) =
+  let pat = Unpack(v, map(TParam, v.params), map(\(_) -> None, v.fields))
+  (pat, pure_int(v.tag))
+
+fn left_arm(
+  env : EvidenceScope,
+  m : DictMethod,
+  others : List(Local),
+  tag : Option(Local),
+  v : Variant
+) : (Branch, Comp) ! {Fresh, Refusal} =
+  let (pat, xs) = unpack(v)
+  match others of
+    [] =>
+      if m == digest_method then
+        (pat, digest_fields(env, m, v, xs))
+      else
+        (pat, render_fields(env, m, v, xs))
+    [y] =>
+      let (same, ys) = unpack(v)
+      let fields = compare_fields(env, m, zip(xs, ys))
+      let different =
+        match tag of
+          None => pure_bool(false)
+          Some(n) =>
+            invoke(env, Need(CompareTo, TInt), [IntVal(v.tag), use_local(n)])
+      (
+          pat,
+          comp(fields.result, Switch(use_local(y), [
+              (same, fields),
+              (Otherwise, different),
+            ])),
+        )
+    _ => reject("invalid derived signature")
+
+-- | Generate the implementation of a derived method.
+pub fn derive_body(
+  s : Spec,
+  rules : RuleIndex
+) : (CoreFn, Span) ! {Fresh, Refusal} =
+  let r = s.rule
+  let ds = map(evidence_param, r.needs)
+  let env = EvidenceScope { params = ds, rules = rules, picks = [] }
+  let TFunction(_, args, ret, []) = method_type(r.method, r.receiver)
+  else
+    reject("invalid method")
+  let xs = map(\(t) -> local("input", t), args)
+  let x :: rest = xs else reject("missing receiver")
+  let tag =
+    if r.method == CompareTo then
+      Some(local("tag", TInt))
+    else
+      None
+  let arms =
+    map(\(v) -> left_arm(env, r.method, rest, tag, v), s.layout.variants)
+  let compare = comp(ret, Switch(use_local(x), arms))
+  let body =
+    match (tag, rest) of
+      (Some(n), [y]) =>
+        bind_result(
+            comp(TInt, Switch(use_local(y), map(tag_arm, s.layout.variants))),
+            n,
+            compare,
+          )
+      _ => compare
+  (
+      CoreFn {
+        rows = [],
+        name = r.name,
+        variables = r.vars,
+        params = append(map(snd, ds), xs),
+        row = effects_of(body),
+        body = body
+      },
+      s.span,
+    )

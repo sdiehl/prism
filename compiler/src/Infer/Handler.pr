@@ -1,0 +1,594 @@
+-- | Track operation use, handler coverage and effect arguments.
+
+import Control.Fresh (Fresh, gensym)
+import Control.Solve (Solve)
+import Data.Foldable (any, length)
+import Data.List (..)
+import Data.Name (Binder, bound_name, name_id)
+import Syntax.Ast (..)
+import Solve (..)
+import Infer.Environment (
+  want_t1_binding, want_t1_operation, want_unapplied_operation, InstanceInfo,
+  EnvEntry, lookup_scheme, operation_get, string_member, type_scope
+)
+import Infer.Annotation (nominal_name)
+import Infer.Eligibility (qual_value, field_writes)
+
+-- A partial handler can discharge a label only when it covers every
+-- operation the body may call. An opaque call marks the label OAll.
+-- An open row prevents partial discharge of any label.
+type OpSet = OKnown(List(String)) | OAll
+
+-- Each mask bypasses one enclosing handler for its own effect. Remember
+-- these uses independently of ordinary calls in the same expression.
+type Bypass = Bypass { name: String, ops: OpSet, depth: Int }
+
+type OpUses = OpUses {
+  skipped: List(Bypass),
+  known: List((String, OpSet)),
+  open_row: Bool
+}
+
+let uses_none : OpUses = OpUses { skipped = [], known = [], open_row = false }
+
+let uses_open : OpUses = OpUses { skipped = [], known = [], open_row = true }
+
+fn uses_op(effect_name : String, op : String) : OpUses =
+  OpUses {
+    skipped = [],
+    known = [(effect_name, OKnown([op]))],
+    open_row = false
+  }
+
+fn uses_all(effect_name : String) : OpUses =
+  OpUses { skipped = [], known = [(effect_name, OAll)], open_row = false }
+
+-- Joining evidence for one effect: anything joined with opaque is opaque,
+-- and two known sets union.
+fn opset_join(a : OpSet, b : OpSet) : OpSet =
+  match (a, b) of
+    (OKnown(xs), OKnown(ys)) => OKnown(op_names_union(xs, ys))
+    _ => OAll
+
+fn op_names_union(xs : List(String), ys : List(String)) : List(String) =
+  match ys of
+    [] => xs
+    y :: rest =>
+      if string_member(y, xs) then
+        op_names_union(xs, rest)
+      else
+        op_names_union(append(xs, [y]), rest)
+
+fn opset_put(
+  effect_name : String,
+  ops : OpSet,
+  known : List((String, OpSet))
+) : List((String, OpSet)) =
+  match known of
+    [] => [(effect_name, ops)]
+    (name, prior) :: rest =>
+      if name == effect_name then
+        Cons((name, opset_join(prior, ops)), rest)
+      else
+        Cons((name, prior), opset_put(effect_name, ops, rest))
+
+fn known_merge(
+  a : List((String, OpSet)),
+  b : List((String, OpSet))
+) : List((String, OpSet)) =
+  match b of
+    [] => a
+    (name, ops) :: rest => known_merge(opset_put(name, ops, a), rest)
+
+fn uses_merge(a : OpUses, b : OpUses) : OpUses =
+  OpUses {
+    skipped = append(a.skipped, b.skipped),
+    known = known_merge(a.known, b.known),
+    open_row = a.open_row || b.open_row
+  }
+
+-- What a nested handler discharges no longer escapes to the enclosing
+-- handler's dynamic extent, so its effects leave the evidence. Openness stays:
+-- an unclassifiable call is unclassifiable at every depth.
+fn uses_minus(u : OpUses, discharged : List(String)) : OpUses =
+  { u | known = known_minus(u.known, discharged) }
+
+fn known_minus(
+  known : List((String, OpSet)),
+  discharged : List(String)
+) : List((String, OpSet)) =
+  match known of
+    [] => []
+    (name, ops) :: rest =>
+      if string_member(name, discharged) then
+        known_minus(rest, discharged)
+      else
+        Cons((name, ops), known_minus(rest, discharged))
+
+-- The effects a declared row contributes when a call runs behind it: each
+-- label is opaque, and an open tail admits operations no label names, which
+-- opens the whole evidence.
+fn row_uses_of(row : Solve.Row) : OpUses =
+  let labeled = row_labels_uses(row.labels)
+  match row.tail of
+    TailClosed => labeled
+    _ => uses_merge(uses_open, labeled)
+
+fn row_labels_uses(labels : List(Label)) : OpUses =
+  match labels of
+    [] => uses_none
+    label :: rest => uses_merge(uses_all(label.name), row_labels_uses(rest))
+
+-- A callee bound as an ordinary value contributes the row its entry declares.
+-- Zonking first lets a monomorphic binding solved during inference of the
+-- handled body speak with its solved row rather than its metavariables.
+fn scheme_row_uses(scheme : Scheme) : OpUses ! {Solve(Sol)} =
+  match zonk_v(scheme.body) of
+    VThunk(CFun(_params, CRet(_ret, row))) => row_uses_of(zonk_row(row))
+    _ => uses_open
+
+-- | Collect operations used by the handler body.
+pub fn body_op_uses(
+  sp : Sp(Expr),
+  env : List(EnvEntry)
+) : OpUses ! {Solve(Sol), TcFail} =
+  match sp.node of
+    EFor(_, seq, quals, body) =>
+      exprs_op_uses(Cons(seq, Cons(body, map(qual_value, quals))), env)
+    EIndex(
+      left,
+      right
+    ) | EWhile(left, right) | EBin(_, left, right) | ECons(left, right) =>
+      uses_merge(body_op_uses(left, env), body_op_uses(right, env))
+    EIndexSet(base, key, value) | EIndexAssign(base, key, value) =>
+      exprs_op_uses([base, key, value], env)
+    ELoop(value) | ENeg(value) | EField(value, _) => body_op_uses(value, env)
+    EMask(written, value) =>
+      let effect_name = nominal_name(written, type_scope(env))
+      let uses = body_op_uses(value, env)
+      let moved = map(
+          \(b : Bypass) -> if b.name == effect_name then { b | depth = b.depth + 1 } else b,
+          uses.skipped,
+        )
+      let bypass =
+        match assoc_get(uses.known, effect_name) of
+          Some(ops) => ops
+          None => OAll
+      OpUses {
+        known = known_minus(uses.known, [effect_name]),
+        skipped = Cons(Bypass { name = effect_name, ops = bypass, depth = 1 }, moved),
+        open_row = uses.open_row
+      }
+    EIf(cond, yes, no) =>
+      uses_merge(
+          body_op_uses(cond, env),
+          uses_merge(body_op_uses(yes, env), body_op_uses(no, env)),
+        )
+    EAssign(_, value) => body_op_uses(value, env)
+    ELet(_name, value, body) | EVarDecl(_name, value, body) =>
+      uses_merge(body_op_uses(value, env), body_op_uses(body, env))
+    ELam(_params, _body) => uses_none
+    ECall(Sp { node = EMarker(_), .. }, args) => exprs_op_uses(args, env)
+    ECall(callee, args) => call_op_uses(callee, args, env)
+    EPipe(value, callee) => call_op_uses(callee, [value], env)
+    EMatch(scrutinee, arms) =>
+      uses_merge(body_op_uses(scrutinee, env), arms_op_uses(arms, env))
+    ETuple(items) | EList(items) | EUnboxedTuple(items) =>
+      exprs_op_uses(items, env)
+    ERecord(_, fields) | EUnboxedRecord(fields) => fields_op_uses(fields, env)
+    EUnboxedField(value, _) => body_op_uses(value, env)
+    ERecordUpdate(base, _, fields) =>
+      uses_merge(body_op_uses(base, env), fields_op_uses(fields, env))
+    EPathUpdate(base, updates) =>
+      match field_writes(updates) of
+        Some(fields) =>
+          uses_merge(body_op_uses(base, env), fields_op_uses(fields, env))
+        None => uses_open
+    EAnn(value, _ty) => body_op_uses(value, env)
+    EHandle(body, arms, partial) => handled_op_uses(body, arms, partial, env)
+    ENamedHandle(_name, body, arms) =>
+      uses_merge(body_op_uses(body, env), handler_arms_op_uses(arms, env))
+    EInt(_, _) | EFloat(_) | EBool(_) | EUnit | EStr(_) | EVar(_) => uses_none
+    _ => uses_open
+
+-- A call is the only expression that performs. A direct operation call is the
+-- one form that yields a known operation. Everything else speaks through a
+-- declared row or not at all.
+fn call_op_uses(
+  callee : Sp(Expr),
+  args : List(Sp(Expr)),
+  env : List(EnvEntry)
+) : OpUses ! {Solve(Sol), TcFail} =
+  let from_args = exprs_op_uses(args, env)
+  match callee.node of
+    EVar(name) =>
+      match operation_get(name, env) of
+        Some(scheme) =>
+          match op_label_of(scheme) of
+            Some(label) => uses_merge(uses_op(label.name, name), from_args)
+            None => uses_merge(uses_open, from_args)
+        None =>
+          match lookup_scheme(name, env) of
+            Some(scheme) => uses_merge(scheme_row_uses(scheme), from_args)
+            None => uses_merge(uses_open, from_args)
+    _ => uses_merge(uses_open, uses_merge(body_op_uses(callee, env), from_args))
+
+-- A nested handler's clause bodies run in the enclosing dynamic extent, so
+-- their uses stay. The handled body's uses lose what the nested handler
+-- itself discharges.
+fn handled_op_uses(
+  body : Sp(Expr),
+  arms : List(HandlerArm),
+  partial : Bool,
+  env : List(EnvEntry)
+) : OpUses ! {Solve(Sol), TcFail} =
+  let inner = body_op_uses(body, env)
+  let remaining =
+    if partial then
+      let covered = covered_by_effect(arms, env)
+      let residual = map(\(p) -> subtract_ops(p, covered), inner.known)
+      { inner | known = residual }
+    else
+      uses_minus(inner, handled_effects(arms, env))
+  let handled = handled_effects(arms, env)
+  let escaped = foldl(
+      \(acc, b) -> restore_mask(acc, b, handled),
+      { remaining | skipped = [] },
+      inner.skipped,
+    )
+  uses_merge(escaped, handler_arms_op_uses(arms, env))
+
+fn restore_mask(acc : OpUses, b : Bypass, handled) =
+  if not(string_member(b.name, handled)) then
+    { acc | skipped = Cons(b, acc.skipped) }
+  elif b.depth > 1 then
+    { acc | skipped = Cons({ b | depth = b.depth - 1 }, acc.skipped) }
+  else
+    { acc | known = opset_put(b.name, b.ops, acc.known) }
+
+fn subtract_ops(
+  pair : (String, OpSet),
+  covered : List((String, List(String)))
+) =
+  let (name, ops) = pair
+  match (ops, filter(\(p) -> fst(p) == name, covered)) of
+    (OKnown(used), [(_, handled)]) =>
+      (name, OKnown(filter(\(op) -> not(string_member(op, handled)), used)))
+    _ => pair
+
+fn exprs_op_uses(
+  xs : List(Sp(Expr)),
+  env : List(EnvEntry)
+) : OpUses ! {Solve(Sol), TcFail} =
+  match xs of
+    [] => uses_none
+    x :: rest => uses_merge(body_op_uses(x, env), exprs_op_uses(rest, env))
+
+fn arms_op_uses(
+  arms : List(Arm),
+  env : List(EnvEntry)
+) : OpUses ! {Solve(Sol), TcFail} =
+  match arms of
+    [] => uses_none
+    arm :: rest =>
+      let guarded =
+        match arm.guard of
+          Some(guard) => body_op_uses(guard, env)
+          None => uses_none
+      uses_merge(
+          guarded,
+          uses_merge(body_op_uses(arm.body, env), arms_op_uses(rest, env)),
+        )
+
+fn fields_op_uses(
+  fields : List(NamedExpr),
+  env : List(EnvEntry)
+) : OpUses ! {Solve(Sol), TcFail} =
+  match fields of
+    [] => uses_none
+    field :: rest =>
+      uses_merge(body_op_uses(field.value, env), fields_op_uses(rest, env))
+
+fn handler_arms_op_uses(
+  arms : List(HandlerArm),
+  env : List(EnvEntry)
+) : OpUses ! {Solve(Sol), TcFail} =
+  match arms of
+    [] => uses_none
+    arm :: rest =>
+      let own =
+        match arm of
+          HReturn(_name, body) => body_op_uses(body, env)
+          HOp(_, _, k, Sp { node = ECall(Sp { node = EVar(f), .. }, args), .. }) if k == f =>
+            exprs_op_uses(args, env)
+          HOp(_op, _params, _resume, body) => body_op_uses(body, env)
+          HOnce(_op, _params, body) => body_op_uses(body, env)
+          HVal(_op, init) => body_op_uses(init, env)
+          HNever(_op, _params, body) => body_op_uses(body, env)
+          HFinally(body) => body_op_uses(body, env)
+      uses_merge(own, handler_arms_op_uses(rest, env))
+
+-- | The effects a partial handler discharges: none when the evidence is open,
+-- and otherwise each covered effect whose known used operations all have
+-- clauses. An effect the body never reaches discharges vacuously.
+pub fn partial_discharged(
+  arms : List(HandlerArm),
+  uses : OpUses,
+  env : List(EnvEntry)
+) : List(String) ! {TcFail} =
+  if uses.open_row then
+    []
+  else
+    covered_discharged(covered_by_effect(arms, env), uses.known)
+
+fn covered_by_effect(
+  arms : List(HandlerArm),
+  env : List(EnvEntry)
+) : List((String, List(String))) ! {TcFail} =
+  match arms of
+    [] => []
+    arm :: rest =>
+      let prior = covered_by_effect(rest, env)
+      match arm_op(arm) of
+        None => prior
+        Some(op) =>
+          match op_scheme_label(op, env) of
+            (_scheme, label) => covered_add(label.name, op, prior)
+
+fn covered_add(
+  effect_name : String,
+  op : String,
+  table : List((String, List(String)))
+) : List((String, List(String))) =
+  match table of
+    [] => [(effect_name, [op])]
+    (name, ops) :: rest =>
+      if name == effect_name then
+        Cons((name, Cons(op, ops)), rest)
+      else
+        Cons((name, ops), covered_add(effect_name, op, rest))
+
+fn covered_discharged(
+  covered : List((String, List(String))),
+  known : List((String, OpSet))
+) : List(String) =
+  match covered of
+    [] => []
+    (name, ops) :: rest =>
+      match assoc_get(known, name) of
+        None => Cons(name, covered_discharged(rest, known))
+        Some(OKnown(used)) =>
+          if ops_subset(used, ops) then
+            Cons(name, covered_discharged(rest, known))
+          else
+            covered_discharged(rest, known)
+        Some(OAll) => covered_discharged(rest, known)
+
+fn ops_subset(used : List(String), covered : List(String)) : Bool =
+  match used of
+    [] => true
+    op :: rest => string_member(op, covered) && ops_subset(rest, covered)
+
+-- | Check whether the handler passes an effect outward.
+pub fn forwards_effect(
+  name : String,
+  effects : List(String),
+  env : List(EnvEntry)
+) : Bool ! {Solve(Sol)} =
+  match lookup_scheme(name, env) of
+    None => false
+    Some(scheme) =>
+      any(\(p) -> string_member(fst(p), effects), scheme_row_uses(scheme).known)
+
+-- | Detect an explicit handler return clause.
+pub fn has_return_arm(arms : List(HandlerArm)) : Bool @ {bounded_stack, noalloc} =
+  match arms of
+    [] => false
+    arm :: rest =>
+      match arm of
+        HReturn(_name, _body) => true
+        _ => has_return_arm(rest)
+
+fn arm_op(arm : HandlerArm) : Option(String) @ bounded_stack =
+  match arm of
+    HReturn(_name, _body) => None
+    HOp(op, _params, _resume, _body) => Some(op)
+    HOnce(op, _params, _body) => Some(op)
+    HVal(op, _init) => Some(op)
+    HNever(op, _params, _body) => Some(op)
+    HFinally(_body) => None
+
+-- | The operations a handler's clauses answer, in clause order.
+pub fn handler_ops(arms : List(HandlerArm)) : List(String) =
+  match arms of
+    [] => []
+    arm :: rest =>
+      match arm_op(arm) of
+        Some(op) => Cons(op, handler_ops(rest))
+        None => handler_ops(rest)
+
+-- | Build the environment shared by a handler’s clauses.
+pub fn handler_frame(
+  arms : List(HandlerArm),
+  env : List(EnvEntry)
+) : List((String, List(VTy))) ! {Solve(Sol), TcFail} =
+  foldl(\(frame, arm) -> extend_frame(frame, arm, env), [], arms)
+
+-- All clauses for an effect share one fresh argument vector.
+fn extend_frame(
+  frame : List((String, List(VTy))),
+  arm : HandlerArm,
+  env : List(EnvEntry)
+) : List((String, List(VTy))) ! {Solve(Sol), TcFail} =
+  match arm_op(arm) of
+    None => frame
+    Some(op) =>
+      let (scheme, label) = op_scheme_label(op, env)
+      match (label.args, assoc_get(frame, label.name)) of
+        ([], _) | (_, Some(_)) => frame
+        -- Private cells already carry the shared monomorphic payload.
+        (args, None) if is_nil(scheme.tyvars) => Cons((label.name, args), frame)
+        (args, None) => Cons((label.name, fresh_effect_args(args)), frame)
+
+-- | Allocate type arguments for a fresh effect instance.
+pub fn fresh_effect_args(args : List(VTy)) : List(VTy) ! {Solve(Sol)} =
+  match args of
+    [] => []
+    _arg :: rest => Cons(fresh_ty_meta(), fresh_effect_args(rest))
+
+-- | Recover the effect and operations of a named instance.
+pub fn named_instance_info(
+  arms : List(HandlerArm),
+  env : List(EnvEntry)
+) : InstanceInfo ! {Solve(Sol), TcFail, Fresh} =
+  let op_names = handler_ops(arms)
+  match op_names of
+    [] =>
+      tc_fail(Mismatch(want_t1_operation, "named handler without operations"))
+    first :: rest =>
+      match op_scheme_label(first, env) of
+        (_scheme, label) =>
+          require_same_effect(rest, label.name, env)
+          InstanceInfo {
+            source_effect = label.name,
+            private_effect = gensym("@handler"),
+            args = fresh_effect_args(label.args),
+            ops = capture_op_schemes(op_names, env)
+          }
+
+fn capture_op_schemes(
+  names : List(String),
+  env : List(EnvEntry)
+) : List((String, Scheme)) ! {TcFail} =
+  match names of
+    [] => []
+    name :: rest =>
+      match op_scheme_label(name, env) of
+        (scheme, _label) => Cons((name, scheme), capture_op_schemes(rest, env))
+
+fn require_same_effect(
+  ops : List(String),
+  effect_name : String,
+  env : List(EnvEntry)
+) : Unit @ bounded_stack ! {TcFail} =
+  match ops of
+    [] => ()
+    op :: rest =>
+      match op_scheme_label(op, env) of
+        (_scheme, label) =>
+          if label.name == effect_name then
+            require_same_effect(rest, effect_name, env)
+          else
+            tc_fail(Mismatch("single-effect named handler", label.name))
+
+-- | Identify the labels discharged by a handler.
+pub fn handled_effects(
+  arms : List(HandlerArm),
+  env : List(EnvEntry)
+) : List(String) ! {TcFail} =
+  match arms of
+    [] => []
+    arm :: rest =>
+      match arm_op(arm) of
+        None => handled_effects(rest, env)
+        Some(op) =>
+          match op_scheme_label(op, env) of
+            (_scheme, label) => Cons(label.name, handled_effects(rest, env))
+
+-- An operation's entry says everything a clause needs: what it takes, what it
+-- answers with, and which effect it belongs to. The effect is read off the row
+-- the entry performs, so the clause never has to name it.
+fn op_scheme_label(
+  name : String,
+  env : List(EnvEntry)
+) : (Scheme, Label) @ bounded_stack ! {TcFail} =
+  match operation_get(name, env) of
+    None => tc_fail(Mismatch(want_t1_binding, name))
+    Some(scheme) => (scheme, op_scheme_label_of(name, scheme))
+
+-- | Instantiate a handler operation with the vector minted at its handler
+-- boundary. Ground effects retain ordinary instantiation. An applied effect
+-- without matching frame evidence still fails closed.
+pub fn op_parts_in(
+  name : String,
+  frame : List((String, List(VTy))),
+  env : List(EnvEntry)
+) : (List(VTy), VTy, List(Int)) ! {Solve(Sol), TcFail} =
+  match op_scheme_label(name, env) of
+    (scheme, label) =>
+      -- Only the owner's parameters come from the handler frame. Each
+      -- clause must work for every instantiation chosen by callers.
+      let (owner, locals) = split_at(length(label.args), scheme.tyvars)
+      let (inputs, output, _) =
+        op_parts_with(name, { scheme | tyvars = owner }, frame)
+      (inputs, output, map(\(b) -> name_id(bound_name(b)), locals))
+
+-- | Instantiate operation parameters and result in the given frame.
+pub fn op_parts_with(
+  name : String,
+  scheme : Scheme,
+  frame : List((String, List(VTy)))
+) : (List(VTy), VTy, String) ! {Solve(Sol), TcFail} =
+  match op_scheme_label_of(name, scheme) of
+    label =>
+      match label.args of
+        [] => op_parts_of(name, instantiate(scheme))
+        _ =>
+          match assoc_get(frame, label.name) of
+            Some(args) if is_nil(scheme.tyvars) && args == label.args =>
+              op_parts_of(name, instantiate(scheme))
+            Some(args) => op_parts_of(name, instantiate_effect(scheme, args))
+            None => tc_fail(Mismatch(want_unapplied_operation, name))
+
+-- | The single effect label an operation's entry performs, read without
+-- refusing, so the evidence walk can also classify a callee that turns out
+-- not to be an operation at all.
+pub fn op_label_of(scheme : Scheme) : Option(Label) @ bounded_stack =
+  match scheme.body of
+    VThunk(CFun(_params, CRet(_ret, row))) =>
+      match row.labels of
+        [label] => Some(label)
+        _ => None
+    _ => None
+
+fn op_scheme_label_of(
+  name : String,
+  scheme : Scheme
+) : Label @ bounded_stack ! {TcFail} =
+  match op_label_of(scheme) of
+    Some(label) => label
+    None => tc_fail(Mismatch(want_t1_operation, name))
+
+fn instantiate_effect(
+  scheme : Scheme,
+  args : List(VTy)
+) : VTy ! {Solve(Sol), TcFail} =
+  instantiate_effect_go(scheme.tyvars, args, subst_empty, scheme)
+
+fn instantiate_effect_go(
+  binders : List(Binder(TyVarSpace)),
+  args : List(VTy),
+  subst : Subst,
+  scheme : Scheme
+) : VTy ! {Solve(Sol), TcFail} =
+  match (binders, args) of
+    (remaining, []) =>
+      instantiate(
+          { scheme | tyvars = remaining, body = apply_v(subst, scheme.body) },
+        )
+    (binder :: brest, arg :: arest) =>
+      instantiate_effect_go(
+          brest,
+          arest,
+          subst_ty(subst, bound_name(binder), arg),
+          scheme,
+        )
+    _ => tc_fail(Mismatch("effect argument arity", "handler argument arity"))
+
+fn op_parts_of(name : String, ty : VTy) : (List(VTy), VTy, String) ! {TcFail} =
+  match ty of
+    VThunk(CFun(params, CRet(ret, row))) =>
+      match row.labels of
+        [label] => (params, ret, label.name)
+        _ => tc_fail(Mismatch(want_t1_operation, name))
+    _ => tc_fail(Mismatch(want_t1_operation, name))

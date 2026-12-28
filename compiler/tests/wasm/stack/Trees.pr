@@ -1,0 +1,44 @@
+-- expect: 500000500000 5000004 500001500000 1 500000500000
+type Tree = Leaf | Node(Tree, Int, Tree)
+
+fn spine(n : Int, t : Tree) : Tree =
+  if n == 0 then
+    t
+  else
+    spine(n - 1, Node(t, n, Leaf))
+
+fn total(t : Tree) : Int =
+  match t of
+    Leaf => 0
+    Node(l, x, r) => total(l) + x + total(r)
+
+-- The list is lent all the way down.
+fn label(xs : List(Int), t : Tree) : Int =
+  match t of
+    Leaf => length(xs)
+    Node(l, x, _) => label(xs, l) + length(xs) + x % 3
+
+fn copy(t : Tree) : Tree =
+  match t of
+    Leaf => Leaf
+    Node(l, x, r) => Node(copy(l), x + 1, copy(r))
+
+fn even(n : Int) : Int =
+  if n == 0 then
+    1
+  else
+    1 - odd(n - 1)
+
+fn odd(n : Int) : Int =
+  if n == 0 then
+    0
+  else
+    1 - even(n - 1)
+
+fn main() =
+  let t = spine(1000000, Leaf)
+  let a = total(t)
+  let b = label([1, 2, 3, 4], t)
+  let c = total(copy(t))
+  let d = even(1000000)
+  println("{a} {b} {c} {d} {total(t)}")

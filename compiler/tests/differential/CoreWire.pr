@@ -1,0 +1,2 @@
+-- Root entry for standalone import resolution in staged source trees.
+import Core.Wire (..)

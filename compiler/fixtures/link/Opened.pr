@@ -1,0 +1,6 @@
+fn sum(xs : List(Int)) : Int = 27 + length(xs)
+
+fn main() =
+  let xs = reverse(append([1, 2], [3]))
+  let size = Map.map_size(map_from_list([("a", 1), ("b", 2)]))
+  println(sum(xs) + length(xs) + size + str_len(str_join("", ["seven", "ch"])))

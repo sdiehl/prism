@@ -1,0 +1,1 @@
+fn broken(b : Bool) : Int = if b then 1 else false

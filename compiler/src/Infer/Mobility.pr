@@ -1,0 +1,374 @@
+-- | The mobility contract of a portable parameter. A closure handed to one
+-- | may capture only what travels to a fresh runtime: code named at the top
+-- | level, a relayed portable parameter, and parameters or `let` bindings
+-- | holding plain data.
+import Control.Writer (Writer, tells)
+import Control.Solve (Solve)
+import Data.Map (map_lookup)
+import Data.Set (set_member)
+import Data.Name (bound_name)
+import Data.Foldable (length, any, all, find)
+import Data.List (map, filter, concat_map, append, zip, foldl)
+import Syntax.Ast (..)
+import Syntax.Walk (expr_children)
+import Solve (..)
+import Infer.Environment (
+  CtorInfo, EnvEntry, BValue, BOperation, BInstance, BGlobals, BPublished,
+  BPending, Global, Bound, Mutable, string_member, cell_ops, scope_items
+)
+import Infer.Annotation (nominal_name)
+import Infer.Instance (Evidence, Carried)
+import Infer.Scoped (pattern_binders)
+
+let portable_fact : String = "portable"
+
+let portable_class : String = "Portable"
+
+let opaque_word : String = "opaque"
+
+let stray_capture : String = "a capture that travels with a portable closure"
+
+let written_closure : String = "a closure written where it is handed over"
+
+-- The types with no declaration that travel as plain bytes.
+let plain_natives : List(String) = ["I64", "U64", "Char", "Buf"]
+
+let array_type : String = "Array"
+
+-- How often one data type may recur at new arguments before the judgment
+-- takes the rest on trust.
+let regress_limit : Int = 8
+
+type Held = HeldLocal(VTy) | HeldCode | HeldStray
+
+-- Where a name resolves at a call site: a local with its type, code named
+-- at the top level, or something that is neither.
+fn held_source(name : String, env : List(EnvEntry)) : Held =
+  match env of
+    [] => HeldStray
+    BValue(key, scheme, origin, _) :: rest =>
+      if key == name then
+        match origin of
+          Bound(_) => HeldLocal(scheme.body)
+          Global(_) => HeldCode
+          Mutable(_, _) => HeldStray
+      else
+        held_source(name, rest)
+    BOperation(key, _, _) :: rest =>
+      if key == name then
+        HeldStray
+      else
+        held_source(name, rest)
+    BInstance(key, _) :: rest =>
+      if key == name then
+        HeldStray
+      else
+        held_source(name, rest)
+    BPending(pending) :: rest =>
+      if set_member(name, pending) then
+        HeldCode
+      else
+        held_source(name, rest)
+    BPublished(values) :: rest =>
+      match map_lookup(name, values) of
+        Some(_) => HeldCode
+        None => held_source(name, rest)
+    BGlobals(index) :: _ =>
+      match map_lookup(name, index) of
+        Some(BValue(_, _, _, _)) => HeldCode
+        _ => HeldStray
+    _ :: rest => held_source(name, rest)
+
+fn param_binds(p : Param) : List(String) =
+  match p.pat of
+    Some(pat) => Cons(p.name, pattern_binders(pat))
+    None => [p.name]
+
+fn qual_binds(q : Qual) : List(String) =
+  match q of
+    QBind(name, _) => [name]
+    QGuard(_) => []
+
+fn loose_name(bound : List(String), name : String) : List(String) =
+  if string_member(name, bound) then
+    []
+  else
+    [name]
+
+fn loose_all(bound : List(String), es : List(Sp(Expr))) : List(String) =
+  concat_map(\(e) -> loose(bound, e), es)
+
+fn loose_arm(bound : List(String), arm : Arm) : List(String) =
+  let inner = append(pattern_binders(arm.pat), bound)
+  match arm.guard of
+    Some(guard) => append(loose(inner, guard), loose(inner, arm.body))
+    None => loose(inner, arm.body)
+
+fn loose_clause(bound : List(String), arm : HandlerArm) : List(String) =
+  match arm of
+    HReturn(x, body) => loose(Cons(x, bound), body)
+    HOp(_, params, k, body) => loose(Cons(k, append(params, bound)), body)
+    HOnce(_, params, body) => loose(append(params, bound), body)
+    HVal(_, body) => loose(bound, body)
+    HNever(_, params, body) => loose(append(params, bound), body)
+    HFinally(body) => loose(bound, body)
+
+-- The names an expression reads from outside itself.
+fn loose(bound : List(String), e : Sp(Expr)) : List(String) =
+  match e.node of
+    EVar(name) => loose_name(bound, name)
+    EAssign(name, value) => append(loose_name(bound, name), loose(bound, value))
+    ELam(params, _) =>
+      loose_all(
+          append(concat_map(param_binds, params), bound),
+          expr_children(e),
+        )
+    ELet(name, value, body) =>
+      append(loose(bound, value), loose(Cons(name, bound), body))
+    EVarDecl(name, value, body) =>
+      append(loose(bound, value), loose(Cons(name, bound), body))
+    EMatch(scrutinee, arms) =>
+      append(
+          loose(bound, scrutinee),
+          concat_map(\(arm) -> loose_arm(bound, arm), arms),
+        )
+    EFor(name, _, quals, _) =>
+      loose_all(
+          Cons(name, append(concat_map(qual_binds, quals), bound)),
+          expr_children(e),
+        )
+    EComp(_, name, _, quals) =>
+      loose_all(
+          Cons(name, append(concat_map(qual_binds, quals), bound)),
+          expr_children(e),
+        )
+    EHandle(body, arms, _) =>
+      append(
+          loose(bound, body),
+          concat_map(\(arm) -> loose_clause(bound, arm), arms),
+        )
+    ENamedHandle(name, body, arms) =>
+      append(
+          loose(Cons(name, bound), body),
+          concat_map(\(arm) -> loose_clause(bound, arm), arms),
+        )
+    ETryCatch(body, arms) =>
+      append(
+          loose(bound, body),
+          concat_map(
+              \(arm : CatchArm) -> loose(append(arm.binders, bound), arm.body),
+              arms,
+            ),
+        )
+    _ => loose_all(bound, expr_children(e))
+
+fn slot_travels(ty : VTy) : Bool =
+  match ty of
+    VUsage(_, facts) => string_member(portable_fact, facts)
+    _ => false
+
+fn travel_slots(ty : VTy) : List(Bool) =
+  match ty of
+    VUsage(body, _) => travel_slots(body)
+    VForall(_, body) | VRowForall(_, body) => travel_slots(body)
+    VThunk(CFun(domains, _)) => map(slot_travels, domains)
+    _ => []
+
+fn held_local(
+  name : String,
+  env : List(EnvEntry)
+) : List((String, VTy)) ! {TcFail} =
+  match (cell_ops(name, env), held_source(name, env)) of
+    (None, HeldLocal(ty)) => [(name, ty)]
+    (None, HeldCode) => []
+    _ => tc_fail(Mismatch(stray_capture, name))
+
+fn carried(arg : Sp(Expr), env : List(EnvEntry)) : Evidence ! {TcFail} =
+  let names =
+    match arg.node of
+      ELam(_, _) => loose([], arg)
+      EVar(name) => [name]
+      _ => []
+  Carried(arg, concat_map(\(name) -> held_local(name, env), names))
+
+-- | Record each argument a named function receives at a portable parameter,
+-- with the locals it captures typed as the call site sees them.
+pub fn mobility_note(
+  callee : Sp(Expr),
+  ty : VTy,
+  args : List(Sp(Expr)),
+  env : List(EnvEntry)
+) : Unit ! {Writer(Evidence), TcFail} =
+  match callee.node of
+    EVar(name) =>
+      match map(fst, filter(snd, zip(args, travel_slots(ty)))) of
+        [] => ()
+        sent =>
+          match held_source(name, env) of
+            HeldCode => tells(map(\(arg) -> carried(arg, env), sent))
+            _ => ()
+    _ => ()
+
+type Travel = Travel { ctors: List(CtorInfo), sealed: List(String) }
+
+fn revisited(seen : List(VTy), ty : VTy, name : String) : Bool =
+  let again =
+    filter(\(s) -> match s of { VCon(n, _) => n == name, _ => false }, seen)
+  any(\(s) -> s == ty, seen) || length(again) >= regress_limit
+
+fn fields_plain(
+  world : Travel,
+  seen : List(VTy),
+  c : CtorInfo,
+  args : List(VTy)
+) : Bool =
+  let binders = c.scheme.tyvars
+  if not(length(binders) == length(args)) then
+    false
+  else
+    let s = foldl(
+        \(acc, pair) -> subst_ty(acc, bound_name(fst(pair)), snd(pair)),
+        subst_empty,
+        zip(binders, args),
+      )
+    match apply_v(s, c.scheme.body) of
+      VThunk(CFun(fields, _)) => all(\(f) -> plain(world, seen, f), fields)
+      _ => true
+
+fn plain_native(world : Travel, seen : List(VTy), ty : VTy) : Bool =
+  match ty of
+    VCon(name, []) => string_member(name, plain_natives)
+    VCon(name, [item]) => name == array_type && plain(world, seen, item)
+    _ => false
+
+-- Whether every value of the type travels: scalars and strings do, a
+-- function never does, and a data type does when it is open to view and
+-- each field does at the arguments given.
+fn plain(world : Travel, seen : List(VTy), ty : VTy) : Bool =
+  match ty of
+    VInt | VFloat | VBool | VUnit | VString => true
+    VTuple(parts) => all(\(t) -> plain(world, seen, t), parts)
+    VCon(name, args) =>
+      match filter(\(c : CtorInfo) -> c.parent == name, world.ctors) of
+        [] => plain_native(world, seen, ty)
+        made =>
+          if string_member(name, world.sealed) then
+            false
+          elif revisited(seen, ty, name) then
+            true
+          else
+            all(\(c) -> fields_plain(world, Cons(ty, seen), c, args), made)
+    _ => false
+
+fn sealed_type(i : Item, names : List((String, VTy))) : List(String) =
+  match i of
+    IData { name = name, vis = Some(vis), derivs = ds, .. } =>
+      if (vis == opaque_word
+          && not(any(\(d : Deriving) -> d.name == portable_class, ds))) then
+        [nominal_name(name, names)]
+      else
+        []
+    _ => []
+
+fn relayed(p : Param) : Bool =
+  match p.ty of
+    Some(TyUsage(TyFun(_, _, _), facts)) => string_member(portable_fact, facts)
+    _ => false
+
+fn immediate(v : Sp(Expr)) : Bool @ noalloc =
+  match v.node of
+    EInt(_, _) | EFloat(_) | EChar(_) | EBool(_) | EUnit | EStr(_) => true
+    _ => false
+
+fn same_form(a : Sp(Expr), b : Sp(Expr)) : Bool =
+  match (a.node, b.node) of
+    (ELam(_, _), ELam(_, _)) => true
+    (EVar(x), EVar(y)) => x == y
+    _ => false
+
+fn admitted_in(
+  ok : List((String, Bool)),
+  es : List(Sp(Expr)),
+  arg : Sp(Expr)
+) : Option(List((String, Bool))) =
+  match es of
+    [] => None
+    e :: rest =>
+      match admitted_at(ok, e, arg) of
+        Some(found) => Some(found)
+        None => admitted_in(ok, rest, arg)
+
+-- The parameters and `let` bindings in scope where an argument is written.
+-- Each is marked when it travels on its face, a relayed portable parameter
+-- or a literal, and is otherwise judged by its type.
+fn admitted_at(
+  ok : List((String, Bool)),
+  e : Sp(Expr),
+  arg : Sp(Expr)
+) : Option(List((String, Bool))) =
+  if e.span == arg.span && same_form(e, arg) then
+    Some(ok)
+  else
+    match e.node of
+      ELet(name, value, body) =>
+        match admitted_at(ok, value, arg) of
+          Some(found) => Some(found)
+          None => admitted_at(Cons((name, immediate(value)), ok), body, arg)
+      _ => admitted_in(ok, expr_children(e), arg)
+
+fn judge_held(
+  world : Travel,
+  ok : List((String, Bool)),
+  held : (String, VTy)
+) : Unit ! {Solve(Sol), TcFail} =
+  let (name, ty) = held
+  match find(\(p) -> fst(p) == name, ok) of
+    Some((_, true)) => ()
+    Some((_, false)) =>
+      let settled = zonk_v(ty)
+      if plain(world, [], settled) then
+        ()
+      else
+        tc_fail(Mismatch("portable data in `{name}`", show_vty(settled)))
+    None => tc_fail(Mismatch(stray_capture, name))
+
+fn judge_sent(
+  world : Travel,
+  granted : List((String, Bool)),
+  body : Sp(Expr),
+  sent : (Sp(Expr), List((String, VTy)))
+) : Unit ! {Solve(Sol), TcFail} =
+  let (arg, locals) = sent
+  match arg.node of
+    ELam(_, _) | EVar(_) =>
+      let ok =
+        match admitted_at(granted, body, arg) of
+          Some(found) => found
+          None => granted
+      handle map(\(held) -> judge_held(world, ok, held), locals) with
+        never tc_abort(err) => fail_at("E6060", arg.span, show(err))
+        return _ => ()
+    _ => tc_fail(Mismatch(written_closure, "a computed closure"))
+
+fn carried_item(ev : Evidence) : List((Sp(Expr), List((String, VTy)))) =
+  match ev of
+    Carried(arg, locals) => [(arg, locals)]
+    _ => []
+
+-- | Judge the recorded arguments once the declaration's types are settled.
+pub fn mobility_check(
+  decl : Decl,
+  evidence : List(Evidence),
+  ctors : List(CtorInfo),
+  env : List(EnvEntry),
+  names : List((String, VTy))
+) : Unit ! {Solve(Sol), TcFail} =
+  match concat_map(carried_item, evidence) of
+    [] => ()
+    sent =>
+      let sealed = concat_map(\(i) -> sealed_type(i, names), scope_items(env))
+      let world = Travel { ctors = ctors, sealed = sealed }
+      let granted = map(\(p : Param) -> (p.name, relayed(p)), decl.params)
+      let _judged =
+        map(\(item) -> judge_sent(world, granted, decl.body, item), sent)
+      ()

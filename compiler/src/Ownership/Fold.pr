@@ -1,0 +1,5 @@
+-- | A pure fold for recursive analyses.
+pub fn reduce(f : (b, a) -> b, z : b, xs : List(a)) : b =
+  match xs of
+    [] => z
+    x :: rest => reduce(f, f(z, x), rest)

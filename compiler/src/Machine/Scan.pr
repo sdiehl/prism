@@ -1,0 +1,128 @@
+-- | Linear scan for the forward control flow produced by Machine.Lower.
+-- A single interval covers every definition of a join register. Including
+-- intervening blocks costs some registers but works across diamonds without
+-- edge copies. For a back edge the stack route remains valid.
+-- lint: allow(L0106)
+import Machine.IR (..)
+import Data.List (foldl, sort_by, map)
+import Data.Foldable (any)
+import Data.Map (map_empty, map_insert, map_lookup, map_values, map_member)
+
+-- | Saved registers form a contiguous range. Temporaries are caller-saved
+-- and exclude argument registers and selector scratch space.
+pub type Bank = Bank { first: Int, last: Int, temporaries: List(Int) }
+
+-- | Spill indices are relative to the end of the outgoing argument area.
+pub type Home = Hardware(Int) | Spill(Int) deriving (Eq, Show)
+
+-- | Only the prefix of callee-saved registers actually used needs saving.
+pub type Plan = Plan { homes: Map(Int, Home), spills: Int, saved: Int }
+
+-- | The reference allocation indexes the frame by virtual register number.
+pub fn stack(slots : Int) : Plan =
+  Plan { homes = map_empty, spills = slots, saved = 0 }
+
+-- | Where the value lives between instructions.
+pub fn home(plan : Plan, r : Int) : Home =
+  match map_lookup(r, plan.homes) of
+    Some(h) => h
+    None => Spill(r)
+
+type Interval = Interval { reg: Int, start: Int, stop: Int, crosses: Bool }
+
+type Walk = Walk { pos: Int, last_call: Int, intervals: Map(Int, Interval) }
+
+fn touch(w : Walk, r : Int) : Walk =
+  let point = Interval { reg = r, start = w.pos, stop = w.pos, crosses = false }
+  let old =
+    match map_lookup(r, w.intervals) of
+      Some(interval) => interval
+      None => point
+  let crosses = old.crosses || old.start <= w.last_call
+  let updated = { old | stop = w.pos, crosses = crosses }
+  { w | intervals = map_insert(r, updated, w.intervals) }
+
+fn read_value(w : Walk, v : Value) =
+  match v of
+    Reg(r) => touch(w, r)
+    _ => w
+
+fn advance(w : Walk) = { w | pos = w.pos + 1 }
+
+fn instruction(w : Walk, i : Inst) =
+  -- The selector consumes both inputs before writing the result.
+  let reads = foldl(read_value, w, inputs(i))
+  -- Inputs dying here and results born after the call can both use
+  -- temporaries. A guard may take its slow path and clobber them too.
+  let next =
+    match i of
+      Call(_, _, _, _) | Guard(_, _) => advance({ reads | last_call = w.pos })
+      _ => advance(reads)
+  match defined(i) of
+    None => next
+    Some(d) => touch(next, d)
+
+fn walk(bs : List(Block), seen : Map(String, Unit), w : Walk) =
+  match bs of
+    [] => Some(w)
+    b :: rest =>
+      let visited = map_insert(b.label, (), seen)
+      if any(\(l) -> map_member(l, visited), successors(b.term)) then
+        None
+      else
+        let body = foldl(instruction, w, b.body)
+        let done = foldl(read_value, body, term_inputs(b.term))
+        walk(rest, visited, advance(done))
+
+-- Reuse expired registers before spilling the incoming interval.
+fn assign(active : List((Int, Int)), x : Interval, next : Int, bank : Bank) =
+  match active of
+    [] =>
+      if next > bank.last then
+        None
+      else
+        Some((next, [(next, x.stop)]))
+    (r, stop) :: rest if stop < x.start && (not(x.crosses) || r >= bank.first && r <= bank.last) =>
+      Some((r, (r, x.stop) :: rest))
+    pair :: rest =>
+      match assign(rest, x, next, bank) of
+        None => None
+        Some((r, updated)) => Some((r, pair :: updated))
+
+fn scan(xs : List(Interval), active, plan : Plan, bank : Bank) : Plan =
+  match xs of
+    [] => plan
+    x :: rest =>
+      match assign(active, x, bank.first + plan.saved, bank) of
+        None =>
+          let homes = map_insert(x.reg, Spill(plan.spills), plan.homes)
+          scan(
+              rest,
+              active,
+              { plan | homes = homes, spills = plan.spills + 1 },
+              bank,
+            )
+        Some((r, updated)) =>
+          let homes = map_insert(x.reg, Hardware(r), plan.homes)
+          let saved =
+            if r >= bank.first && r <= bank.last then
+              max(plan.saved, r - bank.first + 1)
+            else
+              plan.saved
+          scan(rest, updated, { plan | homes = homes, saved = saved }, bank)
+
+fn order(a : Interval, b : Interval) =
+  if a.start == b.start then
+    cmp(a.reg, b.reg)
+  else
+    cmp(a.start, b.start)
+
+-- | Parameter moves are simultaneous for interval purposes.
+pub fn allocate(f : Function, slots : Int, bank : Bank) : Plan =
+  let start = Walk { pos = 0, last_call = 0 - 1, intervals = map_empty }
+  let params = foldl(touch, start, f.params)
+  match walk(f.blocks, map_empty, advance(params)) of
+    None => stack(slots)
+    Some(w) =>
+      let free = map(\(r) -> (r, 0 - 1), bank.temporaries)
+      scan(sort_by(order, map_values(w.intervals)), free, stack(0), bank)

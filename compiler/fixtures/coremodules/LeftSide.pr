@@ -1,0 +1,5 @@
+pub type Pair = Pair { left: Int, right: Int }
+
+fn helper(x : Int) = x + 2
+
+pub fn make_pair(n : Int) = Pair { right = helper(n), left = n }

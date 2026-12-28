@@ -1,0 +1,33 @@
+type Shape
+  = Dot
+  | Line(Int)
+  | Box(Int, Int)
+  | Ring(Int)
+  | Star(Int)
+  | Arc(Int, Int)
+  | Blob
+
+-- Most pairs fall to a row that names no constructor, and a guard that
+-- fails falls through to the rows after it.
+fn score(a : Shape, b : Shape) : Int =
+  match (a, b) of
+    (Line(x), Line(y)) => x + y
+    (Box(w, h), _) if w > h => w
+    (_, Ring(r)) => r * 2
+    (first, Blob) => weight(first)
+    (_, other) => weight(other) + 1
+
+fn weight(s : Shape) : Int =
+  match s of
+    Dot => 0
+    Box(w, h) => w * h
+    Arc(_, n) | Star(n) => n
+    _ => 1
+
+fn main() =
+  println(score(Line(1), Line(2)))
+  println(score(Box(5, 2), Dot))
+  println(score(Box(2, 5), Ring(4)))
+  println(score(Box(2, 5), Blob))
+  println(score(Blob, Star(7)))
+  println(score(Dot, Dot) + score(Ring(3), Arc(1, 9)) + score(Star(6), Blob))

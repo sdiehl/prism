@@ -1,0 +1,9 @@
+-- Two calls observe the same spine. Neither consumes it.
+fn count_spine(xs : List(Int)) =
+  match xs of
+    [] => 0
+    _ :: rest => 1 + count_spine(rest)
+
+fn main() =
+  let xs = [1, 0, 1]
+  println(count_spine(xs) + count_spine(xs))

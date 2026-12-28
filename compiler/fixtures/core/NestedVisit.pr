@@ -1,0 +1,24 @@
+type Arm = Arm { tag: Int, body: Expr }
+
+type Expr
+  = Lit(Int)
+  | Pair(Expr, Expr)
+  | Block(List(Arm), Option((Expr, Expr)))
+  deriving (Traverse)
+
+fn bump(t : Expr) : Expr ! {IO} =
+  match t of
+    Lit(n) =>
+      println(n)
+      Lit(n + 10)
+    _ => t
+
+fn main() =
+  let t = Block([Arm(8, Lit(1)), Arm(9, Pair(Lit(2), Lit(3)))], Some((
+      Lit(4),
+      Lit(5),
+    )))
+  let u = traverse_children(t, bump)
+  println(
+      match u of { Block(Arm(i, Lit(x)) :: _, Some((Lit(y), Lit(z)))) => i + x + y + z, _ => 0 },
+    )

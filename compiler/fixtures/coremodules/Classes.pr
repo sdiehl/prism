@@ -1,0 +1,29 @@
+import Weights (Box, Base, Sub, Tare, both, scaled, tared)
+import Scales (tare)
+
+class Scale(a)
+  grow : (a) -> Int
+
+instance boxBase : Base(Box)
+  fn base(b) =
+    match b of
+      Box(n) => n
+
+instance boxSub : Sub(Box)
+  fn sub(b) =
+    match b of
+      Box(n) => n + n
+
+instance boxScale : Scale(Box)
+  fn grow(b) =
+    match b of
+      Box(n) => n * 3
+
+fn mine(x : a) : Int given Sub(a), Scale(a) = base(x) + sub(x) + grow(x)
+
+fn main() =
+  println(both(4))
+  println(both(Box(5)))
+  println(scaled(2))
+  println(mine(Box(7)))
+  println(tared(5) + tare("pan"))

@@ -1,0 +1,234 @@
+-- | Solve read-only parameter conventions together with their call sites.
+import Lowered (..)
+import Ownership.Calls (summary, call_graph)
+import Optimize.Graph (facts_at)
+import Data.Worklist (Worklist, work_empty, work_extend, work_pop)
+import Data.MultiMap (multi_keys, multi_empty, multi_insert, multi_lookup)
+import Ownership.Fold (reduce)
+import Data.Foldable (length)
+import Ownership.Reuse (rebuilds)
+import Ownership.Names (bindings)
+import Data.List (map, zip, filter, concat_map, replicate, append, range)
+import Data.Set (
+  set_insert, set_empty, set_member, set_size, set_from_list, set_difference,
+  set_union, set_to_list, set_delete
+)
+import Data.Map (map_lookup, map_from_list)
+
+-- | The unique formal names index both the caller and callee conventions.
+pub type Loans = Loans {
+  formals: Map(String, List(String)),
+  borrowed: Map(String, Unit)
+}
+
+fn formals(info : Loans, name, xs : List(Atom)) =
+  match map_lookup(name, info.formals) of
+    Some(params) => params
+    None => replicate(length(xs), "")
+
+-- | Unknown callees take ownership.
+pub fn arguments(info : Loans, name, xs) =
+  zip(xs, map(\(x) -> set_member(x, info.borrowed), formals(info, name, xs)))
+
+fn consume(bad, a : Atom) : Map(String, Unit) =
+  match a of
+    NamedLocal(x) => set_insert(x, bad)
+    Product(_, _, xs) => reduce(consume, bad, xs)
+    Closure(_, xs) => reduce(\(s, x) -> set_insert(x, s), bad, xs)
+    _ => bad
+
+-- | Field loans last for the arm if the parent outlives the entire call.
+pub fn lent(loans, a) =
+  match a of
+    NamedLocal(x) => set_member(x, loans)
+    _ => false
+
+fn constrain(info : Loans, loans, tail, bad, pair) =
+  let (a, param) = pair
+  if not(set_member(param, info.borrowed)) then
+    consume(bad, a)
+  else
+    match a of
+      NamedLocal(x) =>
+        if tail && not(set_member(x, loans)) then
+          set_insert(param, bad)
+        else
+          bad
+      _ =>
+        if permanent(a) then
+          bad
+        else
+          set_insert(param, bad)
+
+-- An arithmetic read never transfers a local to the result. Constructing
+-- a temporary can still consume the values it contains.
+fn arithmetic_use(bad, input) =
+  match operand_atom(input) of
+    NamedLocal(_) => bad
+    a => consume(bad, a)
+
+fn scan(
+  info : Loans,
+  loans : Map(String, Unit),
+  tail : Bool,
+  bad : Map(String, Unit),
+  b : Action
+) : Map(String, Unit) =
+  match b of
+    Yield(a) => consume(bad, a)
+    Primitive(_, xs) => reduce(consume, bad, xs)
+    BuiltinCall(_, xs) => reduce(consume, bad, xs)
+    Initialize(a, z) => consume(consume(bad, a), z)
+    BinaryOp(_, a, z) => arithmetic_use(arithmetic_use(bad, a), z)
+    Apply(f, xs) => scan(info, loans, false, reduce(consume, bad, xs), f)
+    Direct(name, xs) =>
+      reduce(
+          \(s, pair) -> constrain(info, loans, tail, s, pair),
+          bad,
+          zip(xs, formals(info, name, xs)),
+        )
+    Bind(first, _, rest) =>
+      scan(info, loans, tail, scan(info, loans, false, bad, first), rest)
+    Choose(_, y, n) =>
+      scan(info, loans, tail, scan(info, loans, tail, bad, y), n)
+    Inspect(a, arms) =>
+      reduce(\(s, arm) -> scan_arm(info, loans, (tail, a), s, arm), bad, arms)
+    _ => bad
+
+fn scan_arm(info, loans, context, s, arm) =
+  let (tail, a) = context
+  let (pat, body) = arm
+  let inner =
+    if lent(loans, a) then
+      set_union(loans, set_from_list(bindings(pat)))
+    else
+      loans
+  let bad =
+    if lent(loans, a) && rebuilds(pat, body) then
+      consume(s, a)
+    else
+      s
+  scan(info, inner, tail, bad, body)
+
+fn solve(p : Program, info : Loans) : Loans =
+  let bad = reduce(
+      \(s, f : Entry) -> scan(info, param_loans(info, f.params), true, s, f.body),
+      set_empty,
+      p.entries,
+    )
+  let all_bad = reduce(
+      \(s, f : Lifted) -> scan(info, set_from_list(f.captures), true, s, f.body),
+      bad,
+      p.lambdas,
+    )
+  let keep = set_difference(info.borrowed, all_bad)
+  if set_size(keep) == set_size(info.borrowed) then
+    info
+  else
+    solve(p, Loans { formals = info.formals, borrowed = keep })
+
+-- | Start with pure entries. Each iteration can only remove loans.
+fn initial(p : Program, pure) =
+  let allowed = set_from_list(pure)
+  let candidates =
+    filter(\(f : Entry) -> set_member(f.name, allowed), p.entries)
+  Loans {
+    formals = map_from_list(map(\(f : Entry) -> (f.name, f.params), p.entries)),
+    borrowed = set_from_list(concat_map(\(f : Entry) -> f.params, candidates))
+  }
+
+-- | Full rounds remain the independent scheduling oracle.
+pub fn infer_rounds(p : Program, pure) =
+  let info = initial(p, pure)
+  if set_size(info.borrowed) == 0 then
+    info
+  else
+    solve(p, info)
+
+-- | Restrict the convention to one lexical scope.
+pub fn param_loans(info : Loans, params) =
+  set_from_list(filter(\(x) -> set_member(x, info.borrowed), params))
+
+type Job = Job {
+  calls: List(String),
+  params: List(String),
+  captures: List(String),
+  body: Action
+}
+
+fn watchers(info : Loans, users, pair : (Int, Job)) =
+  let (id, job) = pair
+  let reads =
+    reduce(\(acc, name) -> watch_call(info, acc, name), job.params, job.calls)
+  let active = filter(\(x) -> set_member(x, info.borrowed), reads)
+  reduce(\(m, x) -> multi_insert(x, id, m), users, active)
+
+fn watch_call(info : Loans, reads, name) =
+  match map_lookup(name, info.formals) of
+    None => reads
+    Some(xs) => append(xs, reads)
+
+fn check_job(info, jobs : Map(Int, Job), bad, id) =
+  match map_lookup(id, jobs) of
+    None => bad
+    Some(job) =>
+      let loans =
+        set_union(param_loans(info, job.params), set_from_list(job.captures))
+      let local_bad = scan(info, loans, true, set_empty, job.body)
+      let lost =
+        filter(\(x) -> set_member(x, info.borrowed), set_to_list(local_bad))
+      reduce(\(s, x) -> set_insert(x, s), bad, lost)
+
+fn drain(info, jobs, queue : Worklist(Int), bad) =
+  match work_pop(queue) of
+    None => bad
+    Some((id, rest)) => drain(info, jobs, rest, check_job(info, jobs, bad, id))
+
+-- Every job in a round sees the same conventions. A removed loan affects
+-- its defining body and every direct caller, including lifted callbacks.
+fn propagate(info : Loans, jobs, users, queue) : Loans =
+  let bad = drain(info, jobs, queue, set_empty)
+  let removed = set_to_list(bad)
+  match removed of
+    [] => info
+    _ =>
+      let keep = reduce(\(s, x) -> set_delete(x, s), info.borrowed, removed)
+      let next = reduce(
+          \(q, x) -> work_extend(q, multi_lookup(x, users)),
+          work_empty(),
+          removed,
+        )
+      propagate({ info | borrowed = keep }, jobs, users, next)
+
+-- | Rescan only jobs whose input conventions changed.
+pub fn infer(p : Program, pure) = infer_with(p, pure, call_graph(p))
+
+fn outgoing(g, f : Entry) =
+  match facts_at(g, f.name) of
+    Some(s) => s.calls
+    None => summary(f.body).calls
+
+-- | The graph describes exactly the renamed bodies about to receive loans.
+pub fn infer_with(p : Program, pure, g) =
+  let info = initial(p, pure)
+  if set_size(info.borrowed) == 0 then
+    info
+  else
+    let entries = map(
+        \(f : Entry) -> Job { calls = outgoing(g, f), params = f.params, captures = [], body = f.body },
+        p.entries,
+      )
+    let lifted = map(
+        \(f : Lifted) -> Job { calls = summary(f.body).calls, params = [], captures = f.captures, body = f.body },
+        p.lambdas,
+      )
+    let jobs = append(entries, lifted)
+    let ids = range(0, length(jobs))
+    let rows = zip(ids, jobs)
+    let users = reduce(\(m, row) -> watchers(info, m, row), multi_empty, rows)
+    let queue = reduce(
+        \(q, x) -> work_extend(q, multi_lookup(x, users)),
+        work_empty(),
+        multi_keys(users),
+      )
+    propagate(info, map_from_list(rows), users, queue)

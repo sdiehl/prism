@@ -4,9 +4,10 @@ import Data.SourceMap (
   SourceSpan, span_source, source_path, line_column, source_line, span_start,
   span_end
 )
-import Data.Pretty (text, pretty, join_docs, hardline)
-import Data.String (str_slice, split, str_join)
-import Data.List (map, reverse, range)
+import Data.String (str_slice, chars, str_join, str_of_char)
+import Data.List (
+  map, reverse, range, foldl, sort_by, partition, concat_map, append
+)
 import Terminal (Mode, Plain, Ansi, paint, Bold, Foreground, Red, Cyan, Yellow)
 import Json (JStr, JInt, JArr, JObj, encode)
 
@@ -45,55 +46,179 @@ pub fn help(msg, report) = add_detail(Help(msg), report)
 pub fn suggest(span, replacement, report) =
   add_detail(Edit(span, replacement), report)
 
--- Tabs occupy four columns. Count one column per other Unicode scalar.
-fn expand(s) = str_join("    ", split(ord('\t'), s))
+-- Keep byte offsets for interchange. Only the terminal layout uses cell widths.
+fn between(x, lo, hi) = x >= lo && x <= hi
+
+fn cells(c, column) =
+  let n = ord(c)
+  if n == 9 then
+    4 - column % 4
+  elif (between(n, 0x300, 0x36f)
+      || between(n, 0x1ab0, 0x1aff)
+      || between(n, 0x1dc0, 0x1dff)
+      || between(n, 0x200b, 0x200f)
+      || between(n, 0x20d0, 0x20ff)
+      || between(n, 0xfe00, 0xfe0f)
+      || between(n, 0xfe20, 0xfe2f)) then
+    0
+  elif (between(n, 0x1100, 0x115f)
+      || between(n, 0x2e80, 0xa4cf)
+      || between(n, 0xac00, 0xd7a3)
+      || between(n, 0xf900, 0xfaff)
+      || between(n, 0xfe30, 0xfe6f)
+      || between(n, 0xff01, 0xff60)
+      || between(n, 0x1f300, 0x1faff)
+      || between(n, 0x20000, 0x3fffd)) then
+    2
+  else
+    1
+
+fn repeat_text(s, n) = concat_all(map(\(_) -> s, range(0, n)))
+
+fn add_char(state, c) =
+  let (acc, column) = state
+  let width = cells(c, column)
+  let chunk =
+    if ord(c) == 9 then
+      repeat_text(" ", width)
+    elif ord(c) < 32 || between(ord(c), 127, 159) then
+      "�"
+    else
+      str_of_char(c)
+  (chunk :: acc, column + width)
+
+fn expand(body) =
+  let (parts, _) = foldl(add_char, ([], 0), chars(body))
+  concat_all(reverse(parts))
+
+fn column_at(body, offset) =
+  let prefix = str_slice(body, 0, min(offset, byte_len(body)))
+  foldl(\(col, c) -> col + cells(c, col), 0, chars(prefix))
+
+fn line_text(file, line) =
+  match source_line(file, line) of
+    None => ""
+    Some(s) => s
 
 fn address(span) =
   let file = span_source(span)
   let (line, col) = line_column(file, span_start(span))
-  "{source_path(file)}:{line}:{col}"
+  "{source_path(file)}:{line}:{column_at(line_text(file, line), col - 1) + 1}"
 
-fn repeat_text(s, n) = concat_all(map(\(_) -> s, range(0, n)))
+type Mark = Mark { line: Int, lo: Int, hi: Int, main: Bool, msg: String }
 
-fn label_text(mode, main, span, msg : String) =
+fn marks(span, main, msg) =
   let file = span_source(span)
-  let (line, col) = line_column(file, span_start(span))
-  let body =
-    match source_line(file, line) of
-      None => ""
-      Some(s) => s
-  let start = min(col - 1, byte_len(body))
-  let end = min(byte_len(body), start + span_end(span) - span_start(span))
-  let pad = repeat_text(" ", str_len(expand(str_slice(body, 0, start))))
-  let width = max(1, str_len(expand(str_slice(body, start, end))))
-  let marker =
-    if main then
-      "^"
+  let (first, col) = line_column(file, span_start(span))
+  let last_byte = max(span_start(span), span_end(span) - 1)
+  let (end_line, stop) = line_column(file, last_byte)
+  let finish =
+    if span_start(span) == span_end(span) then
+      col - 1
     else
-      "-"
-  let style =
-    if main then
-      Red
-    else
-      Cyan
-  let mark = paint(mode, [Foreground(style)], repeat_text(marker, width))
-  let gutter = repeat_text(" ", str_len(show(line)))
-  let more =
-    if span_end(span) - span_start(span) > end - start then
-      " …"
-    else
-      ""
-  "  --> {address(span)}\n{line} | {expand(body)}\n{gutter} | {pad}{mark} {msg}{more}"
+      stop
+  let start =
+    Mark {
+      line = first,
+      lo = col - 1,
+      hi = finish,
+      main = main,
+      msg = msg
+    }
+  if first == end_line then
+    [start]
+  else
+    [
+        { start | hi = byte_len(line_text(file, first)), msg = "" },
+        { start | line = end_line, lo = 0 },
+      ]
 
-fn detail_text(mode, d) =
-  match d of
-    Label(main, span, msg) => label_text(mode, main, span, msg)
-    Note(msg) => "note: {msg}"
-    Help(msg) => "help: {msg}"
-    Edit(span, replacement) => "suggestion at {address(span)}: {replacement}"
+fn underline(mode, color, body, mark : Mark) =
+  let left = column_at(body, mark.lo)
+  let width = max(1, column_at(body, mark.hi) - left)
+  let mid = width / 2
+  let style = [Foreground(if mark.main then color else Cyan)]
+  let pad = repeat_text(" ", left)
+  if mark.msg == "" then
+    [concat(pad, paint(mode, style, repeat_text("─", width)))]
+  else
+    let bar = "{repeat_text("─", mid)}┬{repeat_text("─", width - mid - 1)}"
+    [
+        concat(pad, paint(mode, style, bar)),
+        concat(
+            repeat_text(" ", left + mid),
+            paint(mode, style, "╰─ {mark.msg}"),
+          ),
+      ]
 
--- | Print the first line of each label with a continuation mark when
--- the range spans multiple lines. Locations use one-based byte columns.
+fn add_line(
+  mode,
+  color,
+  file,
+  margin : String,
+  rule : String,
+  digits,
+  state,
+  mark : Mark
+) =
+  let (acc, prev) = state
+  let body = line_text(file, mark.line)
+  let gap =
+    if prev > 0 && mark.line > prev + 1 then
+      "{margin}⋮" :: acc
+    else
+      acc
+  let num = show(mark.line)
+  let pad = repeat_text(" ", digits - str_len(num))
+  let source =
+    if prev == mark.line then
+      gap
+    else
+      "{pad}{num} {rule} {expand(body)}" :: gap
+  let annotated = foldl(
+      \(out, s) -> "{margin}{rule} {s}" :: out,
+      source,
+      underline(mode, color, body, mark),
+    )
+  (annotated, mark.line)
+
+fn frame(mode, color, anchor, labels : List(Mark)) =
+  let file = span_source(anchor)
+  let rows = sort_by(\(a, b) -> cmp(a.line, b.line), labels)
+  let digits = str_len(show(foldl(\(n, r) -> max(n, r.line), 0, rows)))
+  let margin = repeat_text(" ", digits + 1)
+  let rule = paint(mode, [Foreground(Cyan)], "│")
+  let (lines, _) = foldl(
+      \(state, row) -> add_line(mode, color, file, margin, rule, digits, state, row),
+      ([], 0),
+      rows,
+    )
+  let top = paint(mode, [Foreground(Cyan)], "╭─[ {address(anchor)} ]")
+  let bottom =
+    paint(mode, [Foreground(Cyan)], "{repeat_text("─", digits + 1)}╯")
+  "{margin}{top}\n{str_join("\n", reverse(lines))}\n{bottom}"
+
+fn details(mode, color, ds) =
+  match ds of
+    [] => []
+    Label(main, span, msg) :: rest =>
+      let path = source_path(span_source(span))
+      let (same, other) = partition(
+          \(d) -> match d of { Label(_, at, _) => source_path(span_source(at)) == path, _ => false },
+          rest,
+        )
+      let rows = concat_map(
+          \(d) -> match d of { Label(pri, at, message) => marks(at, pri, message), _ => [] },
+          same,
+        )
+      frame(mode, color, span, append(marks(span, main, msg), rows)) :: details(mode, color, other)
+    Note(msg) :: rest => "note: {msg}" :: details(mode, color, rest)
+    Help(msg) :: rest => "help: {msg}" :: details(mode, color, rest)
+    Edit(span, replacement) :: rest =>
+      "suggestion at {address(span)}: {replacement}" :: details(mode, color, rest)
+
+-- | Group labels by file and show the endpoints of multiline ranges.
+-- Terminal locations count display cells. Tabs advance to four-column stops.
 pub fn render_report(mode : Mode, report : Report) : String =
   match report of
     Report(level, code, msg, ds) =>
@@ -102,9 +227,13 @@ pub fn render_report(mode : Mode, report : Report) : String =
           Red
         else
           Yellow
-      let heading = paint(mode, [Bold, Foreground(color)], "{level}[{code}]")
-      let details = map(\(d) -> text(detail_text(mode, d)), reverse(ds))
-      pretty(join_docs(hardline(), Cons(text("{heading}: {msg}"), details)))
+      let title =
+        if code == "" then
+          level
+        else
+          "{level}[{code}]"
+      let heading = paint(mode, [Bold, Foreground(color)], title)
+      str_join("\n", "{heading}: {msg}" :: details(mode, color, reverse(ds)))
 
 -- | Plain output suitable for redirected streams.
 pub fn plain_report(report) = render_report(Plain, report)

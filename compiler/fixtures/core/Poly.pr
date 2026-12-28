@@ -1,0 +1,13 @@
+effect Ask
+  ask() : Int
+
+fn apply(f : (Int) -> Int ! {| e}, x : Int) : Int ! { | e} = f(x)
+
+fn again(f : (Int) -> Int ! {| e}) : Int ! { | e} = apply(f, 20)
+
+fn main() =
+  let n =
+    handle again(\(x) -> x + ask()) with
+      ask() resume k => k(1)
+      return x => x
+  println(n + apply(\(x) -> x + 1, 20))

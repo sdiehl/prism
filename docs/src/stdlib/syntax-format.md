@@ -10,7 +10,7 @@ The source formatter.
 
 ### `format`
 
-```prism,sig,h-ff79591c4ce57a5cafbfc5491356d5a4127d2820ce3cf3f305d6b33f010f334a
+```prism,sig,h-cf4f4a34403734dd74635112c57aee882a8d8cb2d8ce26005e73f76c2862a6b2
 format : (String) -> Result(String, Syntax.Parse.ParseFailure)
 ```
 
@@ -18,7 +18,7 @@ Format a source file. Formatting is idempotent, keeps every comment, and moves i
 
 ### `unparse`
 
-```prism,sig,h-84ecb38cc35e98498582d49667a4c5a8e55cf64cb3ad91dc7f57438346f0e7f3
+```prism,sig,h-4de7bf7fddcbd959cddf98e5d67b9ddd0478810b9db86a543a84a2ad126e8695
 unparse : (List(Syntax.Ast.Item)) -> String
 ```
 
@@ -26,7 +26,7 @@ Print a list of items as a source file: each item in the canonical layout, conse
 
 ### `unparse_item`
 
-```prism,sig,h-7cea2c21f27636b3b6c845d015bd980d6421c9fb98be2e17d48935d08a74fcf8
+```prism,sig,h-2a17962f5feea5d04e73af3c5903727c4fa1f0d0985230bbc3a4a5b2580d5d76
 unparse_item : (Syntax.Ast.Item) -> String
 ```
 
@@ -34,7 +34,7 @@ Print one item, with no trailing newline.
 
 ### `unparse_expr`
 
-```prism,sig,h-ef1aa64cacf8a42bfbe51ad66cf8ae84be2ddd8d6b061ca461a1e6ac15b650fb
+```prism,sig,h-b88a76dc6284134a66cbb52447304ea21bb1f03e4aefaec275a2e8d2d899ea7a
 unparse_expr : (Syntax.Ast.Sp(Syntax.Ast.Expr)) -> String
 ```
 
@@ -50,7 +50,7 @@ Print one type.
 
 ### `unparse_pat`
 
-```prism,sig,h-bfcf43858f2e2ca493cb0c09b1782046683dfe00f326dc4be920a0234263ed4b
+```prism,sig,h-9ec37d4d5a9c2896a479428ab540f76d3ae4760e86c4b7c97f50ac273d85c9d9
 unparse_pat : (Syntax.Ast.Sp(Syntax.Ast.Pat)) -> String
 ```
 

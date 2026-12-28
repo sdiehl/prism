@@ -1,0 +1,12 @@
+fn gated(flag : Bool, n : Int) =
+  if flag then
+    n + 1
+  else
+    let a = n * n
+    let b = a + n
+    let c = b * a
+    c - n
+
+fn main() =
+  println(gated(true, 6))
+  println(gated(false, 6))

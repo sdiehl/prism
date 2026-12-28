@@ -1,0 +1,192 @@
+-- | Builders that preserve source evaluation order.
+import Core (..)
+import Infer.IntegerRange (fits_immediate)
+import Control.Fresh (Fresh)
+import Data.List (..)
+import Elaborate.Types (bound_at)
+import Common.Refusal (Refusal, reject)
+
+-- | Attach a result type to a Core node.
+pub fn comp(ty : CoreType, node : CompNode) = Comp { result = ty, node = node }
+
+-- | A computation that only returns a string.
+pub fn pure_text(s : String) : Comp = comp(TString, Return(TextVal(s)))
+
+-- | A computation that only returns a boolean.
+pub fn pure_bool(b : Bool) : Comp = comp(TBool, Return(BoolVal(b)))
+
+-- | Materialize an exact integer. Only tagged immediates fit in IntVal.
+pub fn pure_int(n : Int) : Comp =
+  if fits_immediate(n) then
+    comp(TInt, Return(IntVal(n)))
+  else
+    comp(TInt, BuiltinCall(runtime("BigLit", [TString], TInt), [
+        TextVal(show(n)),
+      ]))
+
+-- | A computation that only returns unit.
+pub let pure_unit : Comp = comp(TUnit, Return(UnitVal))
+
+-- | Name the first result for use in the remaining computation.
+pub fn bind_result(first : Comp, x : Local, rest : Comp) =
+  comp(rest.result, Bind(first, x, rest))
+
+-- | Evaluate operands once in source order, then pass values to the node.
+pub fn operands(
+  args : List(Comp),
+  finish : (List(Value)) -> Comp ! {Refusal}
+) : Comp ! {Fresh, Refusal} =
+  let slots = map(\(arg) -> local("arg", arg.result), args)
+  let body = finish(map(use_local, slots))
+  bind_operands(args, slots, body)
+
+-- | Bind already allocated slots in source order, including partially applied calls.
+pub fn bind_operands(args : List(Comp), slots : List(Local), body : Comp) =
+  foldr(
+      \(pair, rest) -> bind_result(fst(pair), snd(pair), rest),
+      body,
+      zip(args, slots),
+    )
+
+-- | Delay a computation behind a thunk.
+pub fn suspend(ids : List(Int), params : List(Local), body : Comp) : Comp =
+  let fn_ty =
+    TFunction(ids, map(\(x) -> x.ty, params), body.result, effects_of(body))
+  comp(TThunk(fn_ty), Return(Thunk(comp(fn_ty, Lam(ids, params, body)))))
+
+-- | Both closures capture the same lexical cells. Instantiate one recursive
+-- worker at the union of their effects, keeping the condition inside it.
+pub let while_name = "$while"
+
+fn loop_thunk(body : Comp, row : List(CoreEffect)) =
+  let f = TFunction([], [], body.result, row)
+  Thunk(comp(f, Lam([], [], body)))
+
+-- | Call the loop worker with the condition and body closures.
+pub fn while_call(test : Comp, body : Comp) =
+  let row = merge_rows(effects_of(test), effects_of(body))
+  comp(
+      TUnit,
+      Direct(
+          while_name,
+          [],
+          [row],
+          [loop_thunk(test, row), loop_thunk(body, row)],
+          row,
+        ),
+    )
+
+-- | Build the recursive function shared by loop sites.
+pub fn while_worker() : CoreFn ! {Fresh} =
+  let row = [OpenTail(0)]
+  let condition = TFunction([], [], TBool, row)
+  let action = TFunction([], [], TUnit, row)
+  let test = local("test", TThunk(condition))
+  let body = local("body", TThunk(action))
+  let flag = local("again", TBool)
+  let done = local("done", TUnit)
+  let check = comp(TBool, App(comp(condition, Force(use_local(test))), []))
+  let run = comp(TUnit, App(comp(action, Force(use_local(body))), []))
+  let recur = comp(
+      TUnit,
+      Direct(while_name, [], [row], [use_local(test), use_local(body)], row),
+    )
+  let branch =
+    IfThenElse(use_local(flag), bind_result(run, done, recur), pure_unit)
+  CoreFn {
+    name = while_name,
+    rows = [0],
+    variables = [],
+    params = [test, body],
+    row = row,
+    body = bind_result(check, flag, comp(TUnit, branch))
+  }
+
+-- | The function a loop with no exit continues into. Control never reaches
+-- it, and it stands for a result of whatever type the loop is used at.
+pub let never_name = "$never"
+
+-- | A result of the given type after a loop that does not end.
+pub fn never_call(ty : CoreType) : Comp =
+  comp(ty, Direct(never_name, [ty], [], [], []))
+
+-- | Build the function that follows a loop with no exit.
+pub fn never_worker() : CoreFn =
+  CoreFn {
+    name = never_name,
+    rows = [],
+    variables = [0],
+    params = [],
+    row = [],
+    body = never_call(TParam(0))
+  }
+
+-- | A parameter that quantifies variables of its own takes a closure that
+-- binds them. The operand was checked with each one held rigid, and the
+-- closure built from it binds those rigid names.
+pub fn generalized(want : CoreType, c : Comp) : Comp ! {Fresh, Refusal} =
+  match (want, c.result) of
+    (TThunk(TFunction(ids, args, _, _)), TThunk(TFunction([], held, _, _))) if not(is_nil(ids)) =>
+      let names = map(\(id) -> rigid_name(id, zip(args, held)), ids)
+      match c.node of
+        Return(Thunk(inner)) =>
+          match inner.node of
+            Lam([], params, body) => suspend(names, params, body)
+            _ => reject("unsupported polymorphic argument")
+        Return(v) =>
+          let xs = map(\(t) -> local("arg", t), held)
+          let TThunk(fn_ty) = c.result
+          else
+            reject("unsupported polymorphic argument")
+          suspend(
+              names,
+              xs,
+              comp(
+                  result_of(fn_ty),
+                  App(comp(fn_ty, Force(v)), map(use_local, xs)),
+                ),
+            )
+        _ => reject("unsupported polymorphic argument")
+    _ => c
+
+fn result_of(fn_ty : CoreType) : CoreType @ noalloc =
+  match fn_ty of
+    TFunction(_, _, answer, _) => answer
+    _ => fn_ty
+
+fn rigid_name(id : Int, pairs : List((CoreType, CoreType))) : Int ! {Refusal} =
+  match bound_at(id, pairs) of
+    Some(TParam(name)) => name
+    Some(_) => reject("unsupported polymorphic argument")
+    None => id
+
+-- Whether one row declares every effect of another and more.
+fn strictly_wider(wide : List(CoreEffect), narrow : List(CoreEffect)) : Bool =
+  not(wide == narrow) && is_nil(residual(narrow, wide))
+
+-- | A closure may perform fewer effects than the position that holds it
+-- declares. A lambda takes the declared row directly, and any other
+-- closure is wrapped in a lambda that does.
+pub fn widen_closure(want : CoreType, c : Comp) : Comp ! {Fresh} =
+  match (want, c.result) of
+    (TThunk(TFunction([], ps, r, wide)), TThunk(TFunction([], qs, q, narrow))) if ps == qs && r == q && strictly_wider(wide, narrow) =>
+      let wider = TFunction([], ps, r, wide)
+      match c.node of
+        Return(Thunk(Comp { node = Lam(ids, xs, body), .. })) =>
+          comp(want, Return(Thunk(comp(wider, Lam(ids, xs, body)))))
+        _ =>
+          let f = local("closure", c.result)
+          let xs = map(\(t) -> local("arg", t), ps)
+          let call = comp(
+              r,
+              App(
+                  comp(TFunction([], qs, q, narrow), Force(use_local(f))),
+                  map(use_local, xs),
+                ),
+            )
+          bind_result(
+              c,
+              f,
+              comp(want, Return(Thunk(comp(wider, Lam([], xs, call))))),
+            )
+    _ => c

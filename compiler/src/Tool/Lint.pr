@@ -1,0 +1,136 @@
+-- | Run the same syntax rules as the reference against parsed sources.
+import Semantic.Namespace (ambient)
+import Syntax.Parse (parse_source)
+import Syntax.Source (SourceFile)
+import Syntax.Codec (SurfaceDoc, surface_schema)
+import Stage0 (compiler_version)
+import Syntax.Format.Text (escape_str)
+import Syntax.Source (Span)
+import Tool.Execution (scratch)
+import Tool.Host (setting)
+import Driver.Worker (artifact)
+import Tool.Evidence (packet, field)
+import Json (JStr, JInt, JArr)
+import Findings (Finding, LintReport, fd_render, fd_render_json)
+import Rules (lint_report)
+import Data.List (reverse, map, filter, concat_map, append)
+import Data.Foldable (length, find)
+import Data.String (split, str_join, starts_with, contains, str_slice)
+import Data.Blake3 (hash_text, digest_hex)
+import Project (Lint, Allow, Warn, Deny)
+import Tool.Sources (source_files)
+
+fn level_of(levels : List(Lint), f : Finding) =
+  match find(\(l : Lint) -> l.rule == f.code, levels) of
+    Some(l) => l.level
+    None => Deny
+
+fn quoted(text) = "\"{escape_str(text)}\""
+
+-- Interpret the same installed rules. Only data crosses the expression
+-- boundary and both modes apply the package policy and renderer below.
+fn interpreted(raw, known) =
+  let home = getenv("PRISM_HOME")
+  let worker = setting("PRISM_FRONTEND", "{home}/bin/frontend")
+  let lib = setting("PRISM_LIB", "{home}/lib")
+  let names = str_join(",", map(quoted, known))
+  let source = "import Rules (lint_report)\nimport Syntax.Parse (parse_source)\nimport Syntax.Source (SourceFile)\nimport Syntax.Codec (SurfaceDoc,surface_schema)\nimport Findings (fd_render_json)\nimport Data.List (map)\nfn main() =\n  let raw = {quoted(raw)}\n  let Ok(items) = parse_source(raw) else ()\n  let r = lint_report([{names}], SurfaceDoc \{schema = surface_schema(), compiler = {quoted(compiler_version)}, source = SourceFile \{digest = \"\", text = raw\}, items = items\})\n  let _rows = map(\\(f) -> println(fd_render_json(\"\",raw,f)),r.findings)\n  println(r.suppressed)\n"
+  scratch() fn(dir)
+    let file = "{dir}/RulesCheck.pr"
+    write_file(file, source)?
+    let result = artifact(worker, "doc-run", file, lib)?
+    let doc = packet(result)?
+    let JStr(output) = field(doc, "output")
+    else
+      Err("missing interpreted findings")
+    let (backwards, count) = read_report(split(ord('\n'), output), [])?
+    Ok(LintReport { findings = reverse(backwards), suppressed = count })
+
+fn read_report(
+  rows : List(String),
+  acc
+) : Result((List(Finding), Int), String) =
+  match rows of
+    [n, blank] if blank == "" =>
+      let Some(count) = parse_int(n) else Err("invalid suppression count")
+      Ok((acc, count))
+    line :: rest =>
+      let doc = packet(line)?
+      let JStr(code) = field(doc, "code") else Err("invalid rule")
+      let JStr(message) = field(doc, "message") else Err("invalid finding")
+      let JArr([JInt(lo), JInt(hi)]) = field(doc, "span")
+      else
+        Err("invalid finding span")
+      read_report(
+          rest,
+          Finding { code = code, message = message, span = Span { lo = lo, hi = hi } } :: acc,
+        )
+    [] => Err("incomplete lint report")
+
+fn scan(name, known, levels, options) =
+  let (json, interpret) = options
+  let raw = read_file(name)
+  let Ok(items) = parse_source(raw) else Err("{name}: does not parse")
+  let doc =
+    SurfaceDoc {
+      schema = surface_schema(),
+      compiler = compiler_version,
+      source = SourceFile { digest = digest_hex(hash_text(raw)), text = raw },
+      items = items
+    }
+  let result =
+    if interpret then
+      interpreted(raw, known)
+    else
+      Ok(lint_report(known, doc))
+  let report = result?
+  let kept = filter(\(f) -> level_of(levels, f) /= Allow, report.findings)
+  let denied = filter(\(f) -> level_of(levels, f) /= Warn, kept)
+  let lines = map(
+      \(f) -> if json then fd_render_json(name, raw, f) else fd_render(name, raw, f),
+      kept,
+    )
+  Ok((
+      lines,
+      report.suppressed + length(report.findings) - length(kept),
+      length(denied),
+    ))
+
+fn scans(
+  files : List(String),
+  known : List(String),
+  levels : List(Lint),
+  json : (Bool, Bool)
+) : Result((List(String), Int, Int), String) ! {FileSystem, Env, IO} =
+  match files of
+    [] => Ok(([], 0, 0))
+    file :: rest =>
+      let (first, suppressed, denied) = scan(file, known, levels, json)?
+      let (other, hidden, errors) = scans(rest, known, levels, json)?
+      Ok((append(first, other), suppressed + hidden, denied + errors))
+
+fn flat_name(row : List(String)) =
+  match row of
+    key :: _ if starts_with("def ", key) && not(contains(".", key)) =>
+      [str_slice(key, byte_len("def "), byte_len(key))]
+    _ => []
+
+-- | Print every finding, then apply the requested exit policy.
+pub fn lint_files(names, levels, json, advisory, interpret) =
+  let files = source_files(names)?
+  let (lines, hidden, denied) = scans(files, concat_map(flat_name, ambient()), levels, (json, interpret))?
+  let count = length(lines)
+  let total = length(files)
+  if json then
+    let values = str_join(",", lines)
+    println(
+        "\{\"schema\":\"prism-lint-v1\",\"files\":{total},\"suppressed\":{hidden},\"findings\":[{values}]\}",
+      )
+  else
+    if count > 0 then
+      println(str_join("\n", lines))
+    println("{total} files, {count} findings, {hidden} suppressed")
+  if advisory || denied == 0 then
+    Ok(())
+  else
+    Err("Module Error[E7204]: {denied} lint findings")

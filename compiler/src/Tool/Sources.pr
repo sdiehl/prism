@@ -1,0 +1,43 @@
+-- | Deterministic source selection shared by the installed source tools.
+import Data.List (append, map)
+import Data.Set (set_from_list, set_to_list)
+import Filesystem (run_filesystem, is_file_at, is_dir_at, discover, explain)
+import Path (path, path_str, join)
+import Glob (glob)
+
+fn directory_files(p) =
+  let Ok(want) = glob("**/*.pr") else Err("invalid source glob")
+  let Ok(skip) = glob("**/target") else Err("invalid exclusion glob")
+  let Ok(hidden) = glob("**/.git") else Err("invalid exclusion glob")
+  match run_filesystem(\() -> discover(p, [want], [skip, hidden])) of
+    Err(e) => Err(explain(e))
+    Ok(found) => Ok(map(\(file) -> path_str(join(p, file)), found))
+
+fn collect_files(
+  names : List(String),
+  acc : List(String)
+) : Result(List(String), String) =
+  match names of
+    [] => Ok(set_to_list(set_from_list(acc)))
+    name :: rest =>
+      let Ok(p) = path(name) else Err("invalid path {name}")
+      if run_filesystem(\() -> is_file_at(p)) then
+        collect_files(rest, Cons(name, acc))
+      elif run_filesystem(\() -> is_dir_at(p)) then
+        let files = directory_files(p)?
+        collect_files(rest, append(files, acc))
+      else
+        Err("expected file or directory: {name}")
+
+-- | Default to package sources and tests, never generated files in target.
+pub fn source_files(names : List(String)) =
+  match names of
+    [] =>
+      if file_exists("src") then
+        collect_files(
+            if file_exists("tests") then ["src", "tests"] else ["src"],
+            [],
+          )
+      else
+        collect_files(["."], [])
+    _ => collect_files(names, [])

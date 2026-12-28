@@ -1,0 +1,5 @@
+$ reference check Good.pr
+status Proc.Exited(0)
+stdout:
+
+stderr:

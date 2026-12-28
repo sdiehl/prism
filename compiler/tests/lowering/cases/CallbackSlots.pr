@@ -1,0 +1,35 @@
+type Stored = Stored((Int) -> Int)
+
+fn walk(xs : List(Int), f : (Int) -> Int) : Int =
+  match xs of
+    [] => 0
+    x :: rest => f(x) + walk(rest, f)
+
+fn repeated(xs : List(Int), delta : Int) =
+  let bump = \(x : Int) -> x + delta
+  let copy = bump
+  let a = walk(xs, copy)
+  let b = walk(xs, bump)
+  a + b
+
+fn local_calls(delta : Int) =
+  let bump = \(x : Int) -> x + delta
+  bump(1) + bump(2)
+
+fn escaping(xs : List(Int), delta : Int) =
+  let bump = \(x : Int) -> x + delta
+  (walk(xs, bump), Stored(bump))
+
+fn keep(xs : List(Int)) =
+  match xs of
+    [] => []
+    other => other
+
+fn main() =
+  let xs = keep([1, 2, 3])
+  println(repeated(xs, 4))
+  println(local_calls(4))
+  match escaping(xs, 4) of
+    (n, box) =>
+      match box of
+        Stored(g) => println(n + g(1))

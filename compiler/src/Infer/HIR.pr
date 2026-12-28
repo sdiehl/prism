@@ -1,0 +1,179 @@
+-- | Checked source between inference and Core elaboration.
+-- Resolved declarations carry their lexical scope. Inference supplies node
+-- types, schemes and dictionary proofs. Elaboration specializes the typed
+-- tree for the Core calling convention.
+import Core (Operation)
+import Reports.Problem (Site, owner_of)
+import Data.List (map, foldl, reverse, split_at)
+import Data.Map (map_empty, map_lookup, map_insert, map_member)
+import Data.Foldable (length)
+import Infer.Declaration (SourceDecl)
+import Infer.Environment (CtorInfo)
+import Infer.Instance (Inferred)
+import Infer.Module (Implementation)
+import Common.Refusal (Refusal, invariant, unsupported_at, attempt)
+import Solve (..)
+import Syntax.Ast (..)
+import Syntax.Walk (expr_children)
+
+-- | A source expression paired with its inferred type and checked children.
+pub type Term = Term {
+  expr: Sp(Expr),
+  ty: VTy,
+  scheme: Option(Scheme),
+  children: List(Term)
+}
+
+-- | A function or constant with its resolved scope, scheme, evidence and typed body.
+pub type CheckedBody = CheckedBody {
+  source: SourceDecl,
+  info: Inferred,
+  name: String,
+  args: List(VTy),
+  result: VTy,
+  row: Solve.Row,
+  body: Term
+}
+
+-- | Checked declarations and their imported evidence for one Core program.
+pub type ModuleInput = ModuleInput {
+  ops: List(Operation),
+  wired: List(CtorInfo),
+  items: List((String, Item)),
+  inputs: List(SourceDecl),
+  library: List(SourceDecl),
+  checked: List((String, Inferred)),
+  owned: List(CtorInfo),
+  implementations: List(Implementation),
+  helpers: List((SourceDecl, Inferred)),
+  methods: List(Implementation),
+  declarations: List((String, Item))
+}
+
+-- | Coverage keeps each refusal in declaration order. Normal builds fail fast.
+pub type HirDecl = HirDecl {
+  site: Site,
+  key: String,
+  checked: Result(CheckedBody, String)
+}
+
+-- | A checked module includes dependencies and all layout and dictionary evidence.
+pub type CheckedHir = CheckedHir {
+  module: ModuleInput,
+  inputs: List(HirDecl),
+  library: List(HirDecl)
+}
+
+-- Evidence is buffered in syntax order even for deferred callback checks.
+-- Each node consumes its own children, including repeated synthetic nodes.
+fn assemble(
+  site : Site,
+  schemes : Map(Int, Scheme),
+  state : (Int, List(Term)),
+  pair : (Sp(Expr), VTy)
+) : (Int, List(Term)) ! {Refusal} =
+  let (index, stack) = state
+  let n = length(expr_children(fst(pair)))
+  let (children, rest) = split_at(n, stack)
+  if not(length(children) == n) then
+    invariant({ site | range = fst(pair).span }, "incomplete Core evidence")
+  let term = Term {
+    expr = fst(pair),
+    ty = snd(pair),
+    scheme = map_lookup(index, schemes),
+    children = reverse(children)
+  }
+  (index + 1, Cons(term, rest))
+
+-- | Rewrite the inferred type at every node.
+pub fn retyped(f : (VTy) -> VTy, t : Term) : Term =
+  Term {
+    expr = t.expr,
+    ty = f(t.ty),
+    scheme = t.scheme,
+    children = map(\(c) -> retyped(f, c), t.children)
+  }
+
+fn display_name(source : SourceDecl) =
+  match source.display of
+    Some(n) => n
+    None => source.decl.name
+
+fn declaration_site(source : SourceDecl) =
+  Site { owner = owner_of(source.decl), range = source.decl.span }
+
+-- | Validate the signature and reconstruct the expression tree once.
+pub fn checked_body(
+  source : SourceDecl,
+  info : Inferred
+) : CheckedBody ! {Refusal} =
+  let d = source.decl
+  let site = declaration_site(source)
+  let name = display_name(source)
+  let signature =
+    if source.constant then
+      VThunk(CFun([], CRet(info.scheme.body, row_closed([]))))
+    else
+      info.scheme.body
+  let VThunk(CFun(args, CRet(result, row))) = signature
+  else
+    unsupported_at(site, "unsupported function {name}")
+  if not(length(args) == length(d.params)) then
+    unsupported_at(site, "unsupported signature for {name}")
+  let (_, [body]) =
+    foldl(\(s, p) -> assemble(site, info.lets, s, p), (1, []), info.nodes)
+  else
+    invariant(site, "unsupported Core evidence")
+  CheckedBody {
+    source = source,
+    info = info,
+    name = name,
+    args = args,
+    result = result,
+    row = row,
+    body = body
+  }
+
+-- A duplicate is ambiguous even if the two schemes happen to agree.
+type BodyEntry = OneBody(Inferred) | DuplicateBody
+
+fn index_fact(index : Map(String, BodyEntry), pair : (String, Inferred)) =
+  let (key, info) = pair
+  let value =
+    if map_member(key, index) then
+      DuplicateBody
+    else
+      OneBody(info)
+  map_insert(key, value, index)
+
+fn resolve_body(index, source : SourceDecl) =
+  let key = source.decl.name
+  match map_lookup(key, index) of
+    Some(OneBody(info)) => checked_body(source, info)
+    Some(DuplicateBody) =>
+      invariant(declaration_site(source), "ambiguous checked body {key}")
+    None =>
+      let name = display_name(source)
+      invariant(declaration_site(source), "missing checked body {name}")
+
+fn declaration(index, coverage, source : SourceDecl) =
+  let checked =
+    if coverage then
+      attempt(\() -> resolve_body(index, source))
+    else
+      Ok(resolve_body(index, source))
+  HirDecl {
+    site = declaration_site(source),
+    key = source.decl.name,
+    checked = checked
+  }
+
+-- | Join inference results by resolved declaration key before lowering begins.
+pub fn build_hir(input : ModuleInput, coverage : Bool) : CheckedHir ! {Refusal} =
+  let index = foldl(index_fact, map_empty, input.checked)
+  let build = \(source) -> declaration(index, coverage, source)
+  CheckedHir {
+    module = input,
+    inputs = map(build, input.inputs),
+    library = map(build, input.library)
+  }

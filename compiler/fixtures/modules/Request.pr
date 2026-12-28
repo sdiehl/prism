@@ -1,0 +1,3 @@
+import Prompt (query)
+
+fn request() = query()

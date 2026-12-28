@@ -1,0 +1,3 @@
+import Base (step)
+
+pub fn twice(x : Int) = step(step(x))

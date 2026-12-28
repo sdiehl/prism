@@ -1,0 +1,78 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Prism playground</title>
+<style>
+  :root { color-scheme: light dark; font: 16px system-ui; }
+  body { max-width: 64rem; margin: 4vh auto; padding: 0 1rem; }
+  header { display:flex; align-items:center; gap: .75rem; }
+  h1 { margin-right:auto; font-size:1.4rem; }
+  button { padding:.5rem 1rem; font:inherit; border-radius:.5rem; border:1px solid #888; cursor:pointer; }
+  #run { background:#4039a8; color:white; }
+  textarea, pre { width:100%; box-sizing:border-box; padding:1rem; font:1rem/1.5 monospace;
+    border:1px solid #888; border-radius:.5rem; tab-size:4; overflow:auto; }
+  textarea { height:45vh; resize:vertical; }
+  pre { min-height:7rem; }
+  pre.error { border-color:#d95142; }
+</style>
+<header><h1>Prism playground</h1><button id="stop" disabled>Stop</button><button id="run">Run</button></header>
+<textarea aria-label="Prism source" spellcheck="false" id="source">fn main() = println("Hello, Prism!")</textarea>
+<pre aria-live="polite" id="output">Press Run or Ctrl + Enter.</pre>
+<script type="module">
+import {createRunner} from "../pkg/runner.mjs";
+const runner = createRunner();
+const byId = id => document.getElementById(id);
+const source = byId("source"), output = byId("output"), stop = byId("stop");
+const params = new URLSearchParams(location.hash.slice(1));
+const code = params.get("code");
+const packageName = params.get("package");
+let modules;
+async function packageSources() {
+  if (!packageName) return {};
+  if (!/^[\w-]+$/.test(packageName)) throw new Error("Invalid package name");
+  const response = await fetch("../pkg/modules/" + packageName + ".json");
+  if (!response.ok) throw new Error("Missing package " + packageName);
+  return response.json();
+}
+if (code) {
+  try { source.value = new TextDecoder().decode(Uint8Array.from(atob(code), c => c.charCodeAt(0))); }
+  catch { output.textContent = "Invalid source link."; }
+}
+let revision = 0;
+async function execute() {
+  const id = ++revision;
+  stop.disabled = false;
+  output.className = "";
+  output.textContent = "Running…";
+  const submitted = source.value;
+  let result;
+  try {
+    modules ??= await packageSources();
+    if (revision !== id) return;
+    result = await runner.run(submitted, modules);
+  } catch (error) {
+    result = {code: 1, stderr: error.message, stdout: ""};
+  }
+  if (revision !== id) return;
+  output.className = result.code ? "error" : "";
+  output.textContent = result.stdout + result.stderr || "(no output)";
+  stop.disabled = true;
+}
+byId("run").onclick = execute;
+function cancel() {
+  revision++;
+  runner.stop();
+  stop.disabled = true;
+  output.textContent = "Cancelled";
+}
+stop.onclick = cancel;
+source.oninput = () => { if (!stop.disabled) cancel(); };
+source.onkeydown = event => {
+  if ((event.ctrlKey || event.metaKey) && event.key === "Enter") {
+    event.preventDefault();
+    execute();
+  }
+};
+</script>
+</html>

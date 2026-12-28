@@ -1,0 +1,9 @@
+effect Abort
+  never stop(Int) : a
+
+fn main() =
+  let n =
+    handle 1 + stop(42) with
+      never stop(x) => x
+      return v => v
+  println(n)

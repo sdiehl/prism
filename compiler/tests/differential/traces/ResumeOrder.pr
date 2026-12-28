@@ -1,0 +1,32 @@
+effect Choose
+  choose() : Int
+
+fn branch() =
+  var state := 0
+  append_file("events", "enter\n")
+  let x = choose()
+  state := state + x
+  append_file("events", "branch {state}\n")
+  state
+
+fn branches() =
+  write_file("events", "")
+  let answer =
+    handle branch() with
+      choose() resume k =>
+        append_file("events", "left\n")
+        let left = k(2)
+        append_file("events", "right\n")
+        let right = k(1)
+        left + right
+      return result => result
+  answer
+
+fn main() =
+  let answer =
+    handle branches() with
+      return result => result
+      finally =>
+        append_file("events", "cleanup\n")
+        ()
+  println(answer)

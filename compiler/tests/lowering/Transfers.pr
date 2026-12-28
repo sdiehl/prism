@@ -1,0 +1,76 @@
+-- Check the final credit schedule as well as its independent verifier.
+import Lowered (..)
+import Ownership.Pipeline (own_native)
+import Runtime.Layout (runtime_layout)
+
+fn owned(body) =
+  let f = Entry { name = "identity", params = ["a"], body = body }
+  let lam = Lifted {
+    id = 0,
+    captures = ["a"],
+    params = [],
+    body = Yield(NamedLocal("a"))
+  }
+  let p =
+    Program {
+      entries = [f],
+      lambdas = [lam],
+      strings = [],
+      applications = [],
+      layout = runtime_layout()
+    }
+  match own_native("reuse", p) of
+    Ok(result) =>
+      match result.entries of
+        [entry] => entry.body
+        _ => Yield(Immediate(0))
+    Err(e) =>
+      println(e)
+      Yield(Immediate(0))
+
+fn check_arm(pat) =
+  let body = Inspect(NamedLocal("a"), [(pat, Yield(NamedLocal("b")))])
+  match owned(body) of
+    Inspect(NamedLocal(x), [(_, Yield(NamedLocal(y)))]) if x == y => ()
+    _ => exit(1)
+
+-- Retaining a shell on the rejecting path would leak it. The token
+-- must be introduced only after choosing the allocating branch.
+fn conditional_reuse() =
+  let parent = NamedLocal("a")
+  let keep = Yield(Product(1, None, [NamedLocal("head"), NamedLocal("tail")]))
+  let skip = Yield(NamedLocal("tail"))
+  let test = Choose(NamedLocal("head"), keep, skip)
+  let pat = Fields(Some(1), [Some("head"), Some("tail")])
+  match owned(Inspect(parent, [(pat, test)])) of
+    Inspect(_, [(_, body)]) => check_choice(body)
+    _ => exit(1)
+
+fn check_choice(body) =
+  match body of
+    Bind(Primitive(op, _), _, rest) if op == "Dup" => check_choice(rest)
+    Choose(_, Recycle(token, _, Rebuild(slot, _)), Bind(Primitive(op, _), _, _)) if token == slot && op == "Drop" =>
+      ()
+    _ => exit(1)
+
+fn main() =
+  conditional_reuse()
+  check_arm(VariableArm("b"))
+  check_arm(Nullable(true, Some("b")))
+  let read = Yield(NamedLocal("a"))
+  let dead = Product(1, None, [Closure(0, ["a"]), NamedLocal("a")])
+  match owned(Bind(Yield(dead), "unused", read)) of
+    Yield(NamedLocal(_)) => ()
+    _ => exit(1)
+  -- An unused result cannot erase an earlier write.
+  let write = Primitive("RefSet", [NamedLocal("a"), Immediate(tagged(1))])
+  match owned(Bind(write, "unused", Yield(Immediate(tagged(0))))) of
+    Bind(Primitive(op, _), _, _) if op == "RefSet" => ()
+    _ => exit(1)
+  -- Returning the parent and the alias still needs two credits.
+  let pair = Yield(Product(1, None, [NamedLocal("a"), NamedLocal("b")]))
+  match owned(Inspect(NamedLocal("a"), [(VariableArm("b"), pair)])) of
+    Inspect(_, [(_, Bind(Primitive(op, _), _, Yield(Product(_, _, _))))]) if op == "Dup" =>
+      ()
+    _ => exit(1)
+  println("ownership transfers agree")

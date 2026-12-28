@@ -1,0 +1,272 @@
+-- | Static explanations consume verified program artifacts. Profile queries
+-- consume saved observations and never execute the program under inspection.
+import Compiler.Explain (
+  SelfHosted, explain, report_text, report_json, with_profile
+)
+import Compiler.Compare (compare_runs, comparison_text, comparison_json)
+import Tool.Origins (without_origins, decisions)
+import Tool.Evidence (packet, field, evidence, site_change, first_change)
+import Store.Index (open_index, lookup_entry)
+import Backend.Pipeline (analyzed_program)
+import Optimize.Graph (decision)
+import Optimize.Evidence (reason)
+import Data.Set (set_member)
+import Backend.Capture (unpack_report)
+import Lowered.AllocationBody (action_body)
+import Lowered (
+  Entry, Action, Yield, Bind, Recycle, representation, UnknownWord
+)
+import Driver.Policy (Policy, level_name)
+import Data.List (map, map_accum, filter)
+import Data.Foldable (find)
+import Data.String (str_join)
+import Json (encode, JStr, JInt, JNull, JArr, JObj, JBool)
+import Common.Content (digest)
+
+fn read_profile(path) =
+  if path == "" || not(file_exists(path)) then
+    Err("missing profile {path}")
+  else
+    Ok(read_file(path))
+
+fn attach_profile(report, profile) =
+  if profile == "" then
+    Ok(report)
+  else
+    let text = read_profile(profile)?
+    with_profile(report, text)
+
+fn named(row, name) =
+  match field(row, "tokens") of
+    JArr(JStr(n) :: _) => n == name
+    _ => false
+
+fn location(core, name) =
+  match field(core, "functions") of
+    JArr(fs) =>
+      match find(\(f) -> named(f, name), fs) of
+        None => JNull
+        Some(f) => field(f, "span")
+    _ => JNull
+
+-- | Use the very same ownership analysis as native emission.
+pub fn allocation(name, source, capture, opts : Policy, args) =
+  let (profile, json) = args
+  let (report, subject, span, passes) = allocation_report(name, source, capture)?
+  let result = attach_profile(report, profile)?
+  if json then
+    allocation_record(
+        result,
+        source,
+        opts,
+        (subject, span, passes),
+        profile /= "",
+      )
+  else
+    Ok(report_text(result))
+
+fn result_word(b : Action) =
+  match b of
+    Bind(_, _, rest) | Recycle(_, _, rest) => result_word(rest)
+    Yield(a) => representation(a)
+    _ => UnknownWord
+
+fn phase_body(name : String, mode, lowered) =
+  let (p, (proof, loans)) = analyzed_program(mode, lowered)?
+  let Some(f) = find(\(entry : Entry) -> entry.name == name, p.entries)
+  else
+    Err("missing lowered entry {name}")
+  let params = map(\(x) -> JBool(set_member(x, loans.borrowed)), f.params)
+  Ok((
+      action_body(f.body),
+      JObj([
+          ("eligibility", reason(decision(proof, name))),
+          ("borrowed", JArr(params)),
+          ("result", JStr(show(result_word(f.body)))),
+        ]),
+    ))
+
+-- Lookup by explicit source identity, including the renamed entry under
+-- the generated launcher. Do not infer identity from a mangled spelling.
+fn entry_for(doc, name) =
+  match field(doc, "routes") of
+    JObj(pairs) =>
+      match (find(\(pair) -> word(snd(pair), "definition") == name, pairs)) of
+        Some(pair) => fst(pair)
+        None => name
+    _ => name
+
+fn analysis_steps(doc, name, convention) =
+  let route = field(field(doc, "routes"), name)
+  let rows =
+    match field(doc, "analysis") of
+      JArr(xs) => xs
+      _ => []
+  let key =
+    match field(route, "definition") of
+      JStr(s) => s
+      _ => name
+  let (_, history) =
+    map_accum(\(before, row) -> fact_step(before, row, key), JNull, rows)
+  JObj([
+      ("definition", JStr(key)),
+      ("history", JArr(history)),
+      ("lowering", route),
+      ("ownership", convention),
+    ])
+
+fn fact_step(before, row, key) =
+  let after = field(field(row, "definitions"), key)
+  (
+      after,
+      JObj([
+          ("pass", field(row, "pass")),
+          ("facts", after),
+          (
+              "first_change",
+              if word(row, "pass") == "linked" then JNull else first_change(before, after),
+            ),
+        ]),
+    )
+
+-- Preserve the same profile identity with and without diagnostic metadata.
+fn program_subject(doc) =
+  let fields =
+    match doc of
+      JObj(xs) => xs
+      _ => []
+  let program = JObj(
+      filter(
+          \(pair) -> fst(pair) /= "analysis" && fst(pair) /= "routes",
+          fields,
+        ),
+    )
+  digest(encode(without_origins(program)))
+
+fn allocation_report(name : String, source : String, capture) =
+  let (core, lowered) = unpack_report(capture)?
+  let header = packet(core)?
+  let span = location(header, name)
+  let origin =
+    match span of
+      JArr([JInt(lo), JInt(hi)]) => "{source} bytes {lo}..{hi}"
+      _ => "no source declaration"
+  let doc = packet(lowered)?
+  let subject = program_subject(doc)
+  let entry = entry_for(doc, name)
+  let (inserted, convention) = phase_body(entry, "borrow", lowered)?
+  let (reused, _) = phase_body(entry, "reuse", lowered)?
+  let before =
+    explain(SelfHosted, name, origin, without_origins(inserted), subject)
+  let report =
+    explain(SelfHosted, name, origin, without_origins(reused), subject)
+  let passes = ownership_steps((inserted, before), (reused, report), JStr(digest(core)))?
+  Ok((report, subject, span, (passes, analysis_steps(doc, entry, convention))))
+
+fn ownership_steps(first, second, linked) =
+  let (inserted, before) = first
+  let (reused, report) = second
+  let left = packet(report_json(before))?
+  let right = packet(report_json(report))?
+  let passes = JObj([
+      ("insert", decisions(inserted, linked, left)),
+      ("reuse", decisions(reused, linked, right)),
+    ])
+  Ok(passes)
+
+fn allocation_record(result, source, opts : Policy, facts, measured) =
+  let (subject, span, passes) = facts
+  let doc = packet(report_json(result))?
+  let flags = JObj([
+      ("opt", JStr(level_name(opts.level))),
+      ("general", JBool(opts.general)),
+    ])
+  evidence(doc, source, flags, [
+      ("lowered", JStr(subject)),
+      ("span", span),
+      ("ownership", fst(passes)),
+      ("analysis", snd(passes)),
+      ("cached", JBool(false)),
+      ("profiled", JBool(measured)),
+    ])
+
+fn word(doc, k) =
+  match field(doc, k) of
+    JStr(s) => s
+    _ => "?"
+
+fn line(step) =
+  let name = word(step, "function")
+  let kind = word(step, "kind")
+  let detail = word(step, "detail")
+  "{name}  {kind}  {detail}"
+
+-- | A callback with an open tail is not a concrete effect requirement.
+pub fn effect_report(source, text, json) =
+  let doc = packet(text)?
+  if json then
+    evidence(doc, source, JStr("checked"), [
+        ("declaration", field(doc, "span")),
+      ])
+  else
+    let JArr(steps) = field(doc, "steps") else Err("missing effect trace")
+    let rows = str_join("\n", map(line, steps))
+    let suffix =
+      match field(doc, "truncated") of
+        JBool(true) => "\ntruncated"
+        _ => ""
+    Ok("{word(doc, "function")} ! {word(doc, "effect")}\n{rows}{suffix}")
+
+-- Store identity is additional evidence, never inferred from a matching name.
+fn resolved(profile, root, name) =
+  if root == "" then
+    Ok(JNull)
+  else
+    let JStr(hash) = field(profile, "definition")
+    else
+      Err("profile lacks a definition hash")
+    let index = open_index(root)?
+    let entry = lookup_entry(index, name)?
+    if entry.address /= hash then
+      Err("definition mismatch")
+    else
+      Ok(JObj([
+          ("address", JStr(hash)),
+          ("callers", JArr(map(JStr, entry.dependants))),
+        ]))
+
+fn profile_entry(text, root, name) =
+  let doc = packet(text)?
+  let entry = resolved(doc, root, name)?
+  Ok((doc, entry))
+
+fn profile_texts(files) =
+  let a = read_profile(fst(files))?
+  let b = read_profile(snd(files))?
+  Ok((a, b))
+
+-- | Resolve only explicitly supplied frozen roots. A profile cannot direct
+-- the reader to an arbitrary path.
+pub fn slower(name, files, roots, json) =
+  let (a, b) = profile_texts(files)?
+  let comparison = compare_runs(name, a, b)?
+  let (left, old) = profile_entry(a, fst(roots), name)?
+  let (right, new) = profile_entry(b, snd(roots), name)?
+  if json then
+    comparison_record(comparison, (a, b), (left, old), (right, new))
+  else
+    Ok(comparison_text(comparison))
+
+fn comparison_record(comparison, texts, baseline, current) =
+  let (a, b) = texts
+  let (left, old) = baseline
+  let (right, new) = current
+  let doc = packet(comparison_json(comparison))?
+  evidence(doc, "", field(right, "opt"), [
+      ("baseline_profile", JStr(digest(a))),
+      ("current_profile", JStr(digest(b))),
+      ("baseline_definition", old),
+      ("current_definition", new),
+      ("target", field(right, "target")),
+      ("first_site_change", site_change(left, right)),
+    ])

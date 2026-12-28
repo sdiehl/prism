@@ -1,0 +1,8 @@
+fn pair(x : Int, y : Int) =
+  let a = x + y
+  let b = y + x
+  let c = x - y
+  let d = y - x
+  a * b + (c - d)
+
+fn main() = println(pair(2, 5))

@@ -1,0 +1,8 @@
+fn main() =
+  let a = array_push(array_empty(), 42)
+  let m = hm_insert(hm_new(), "answer", array_get(a, 0))
+  let b = buf_append_str(buf_empty(), "answer")
+  let v = hm_lookup(m, string_of_buf(b))
+  match v of
+    Some(x) => println(x)
+    None => println(0)

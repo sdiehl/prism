@@ -1,0 +1,34 @@
+-- | The runner retains the source and both toolchains. Only ordered
+-- indices and classified observations cross this boundary.
+import Test.Reduce (Strategy, reduce_case_by, delete_chunk)
+import Test.Differential (Agree, Different, Inconclusive)
+import Data.List (range, map)
+import Data.Foldable (length)
+import Data.String (str_join)
+
+let witness = "same failure"
+
+fn indices(xs : List(Int)) = str_join(",", map(\(i) -> show(i), xs))
+
+fn trial(xs : List(Int)) =
+  println("try {indices(xs)}")
+  let verdict = read_line()
+  if verdict == "keep" then
+    Different(witness)
+  elif verdict == "drop" then
+    Agree
+  else
+    Inconclusive("unconfirmed")
+
+fn main() =
+  let Some(count) = parse_int(read_line()) else exit(1)
+  let Some(budget) = parse_int(read_line()) else exit(1)
+  let plan = Strategy {
+    key = indices,
+    size = \(xs) -> length(xs),
+    child = \(xs, i) -> delete_chunk(xs, length(xs), i)
+  }
+  let r = reduce_case_by(range(0, count), witness, budget, plan, trial)
+  println(
+      "done {indices(r.value)} {r.attempts} {r.probes} {r.unknown} {r.exhausted}",
+    )

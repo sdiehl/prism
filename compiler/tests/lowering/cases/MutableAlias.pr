@@ -1,0 +1,6 @@
+fn main() =
+  var state := 10
+  let bump = \(n : Int) -> let _ = state := state + n in state
+  let update = bump
+  println(update(2))
+  println(bump(3))

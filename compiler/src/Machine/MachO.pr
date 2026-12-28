@@ -1,0 +1,240 @@
+-- | Write a relocatable Mach-O object for arm64.
+-- lint: allow-file(L0108)
+import Machine.Object (
+  Object, Reloc, Fixup, CallSite, JumpSite, AddressSite, PageOffset12,
+  LoadOffset64, put32, put64, pad, zeros, copy, align, number, undefined, count
+)
+import Data.List (map, foldl, append)
+import Data.Map (map_from_list, map_lookup, map_to_list)
+import Data.Set (set_empty, set_to_list)
+
+let magic = 4277009103
+
+let cpu_arm64 = 16777228
+
+let file_object = 1
+
+let lc_segment = 25
+
+let lc_symtab = 2
+
+let lc_dysymtab = 11
+
+let lc_build_version = 50
+
+let platform_macos = 1
+
+-- Version 11.0, the first release for this processor.
+let minimum_os = 720896
+
+let header_bytes = 32
+
+let segment_bytes = 72
+
+let section_bytes = 80
+
+let build_version_bytes = 24
+
+let symtab_bytes = 24
+
+let dysymtab_bytes = 80
+
+let dysymtab_unused = 12
+
+let command_count = 4
+
+let section_count = 2
+
+let name_bytes = 16
+
+let reloc_bytes = 8
+
+let symbol_bytes = 16
+
+let all_access = 7
+
+let text_alignment = 2
+
+let word_alignment = 3
+
+let word_bytes = 8
+
+let underscore = 95
+
+-- The section holds only instructions.
+let text_flags = 2147484672
+
+let text_section = 1
+
+let const_section = 2
+
+-- Symbol kinds: defined in a section, visible to other objects, or both.
+let defined_local = 14
+
+let defined_external = 15
+
+let undefined_external = 1
+
+-- Relocation fields above the 24 bit symbol number.
+let pc_relative = 16777216
+
+let four_bytes = 67108864
+
+let by_symbol = 134217728
+
+let type_shift = 268435456
+
+let branch_type = 2
+
+let page_type = 3
+
+let page_offset_type = 4
+
+fn fixed_name(out : Buf, s : String) : Buf =
+  zeros(buf_append_str(out, s), name_bytes - byte_len(s))
+
+fn section(
+  out : Buf,
+  name : String,
+  place : (Int, Int, Int),
+  relocs : (Int, Int),
+  shape : (Int, Int)
+) : Buf =
+  let (align, flags) = shape
+  let (address, size, offset) = place
+  let (reloc_offset, reloc_count) = relocs
+  let named = fixed_name(fixed_name(out, name), "__TEXT")
+  let placed = put32(put32(put64(put64(named, address), size), offset), align)
+  zeros(put32(put32(put32(placed, reloc_offset), reloc_count), flags), 12)
+
+fn reloc_word(kind : Fixup) : Int =
+  match kind of
+    CallSite | JumpSite => pc_relative + branch_type * type_shift
+    AddressSite => pc_relative + page_type * type_shift
+    PageOffset12 | LoadOffset64 => page_offset_type * type_shift
+
+fn reloc(numbers : Map(String, Int), out : Buf, r : Reloc) : Buf =
+  let n =
+    match map_lookup(r.symbol, numbers) of
+      Some(i) => i
+      None => 0
+  put32(put32(out, r.offset), n + four_bytes + by_symbol + reloc_word(r.kind))
+
+fn relocs(numbers : Map(String, Int), out : Buf, rs : List(Reloc)) : Buf =
+  match rs of
+    [] => out
+    r :: rest => relocs(numbers, reloc(numbers, out, r), rest)
+
+-- One table entry and its name. Names carry the platform underscore.
+fn symbol(state : (Buf, Buf), row : (String, Int, Int, Int)) : (Buf, Buf) =
+  let (table, strings) = state
+  let (name, kind, sect, value) = row
+  let entry = put32(table, buf_len(strings))
+  let typed = buf_push(buf_push(buf_push(buf_push(entry, kind), sect), 0), 0)
+  let named = buf_append_str(buf_push(strings, underscore), name)
+  (put64(typed, value), buf_push(named, 0))
+
+fn symbols(
+  state : (Buf, Buf),
+  rows : List((String, Int, Int, Int))
+) : (Buf, Buf) =
+  match rows of
+    [] => state
+    row :: rest => symbols(symbol(state, row), rest)
+
+-- | The bytes of an object file with a text and a constant section.
+-- Constants are local. Functions are visible to the linker.
+pub fn object_file(o : Object) : Buf =
+  let text_size = buf_len(o.text)
+  let const_address = align(text_size, word_bytes)
+  let const_size = buf_len(o.constants)
+  let commands = segment_bytes
+    + section_count * section_bytes
+    + build_version_bytes
+    + symtab_bytes
+    + dysymtab_bytes
+  let start = header_bytes + commands
+  let content = const_address + const_size
+  let reloc_offset = align(start + content, word_bytes)
+  let reloc_count = count(o.relocs, 0)
+  let symbol_offset = reloc_offset + reloc_count * reloc_bytes
+  let locals = map(
+      \(pair) -> (fst(pair), defined_local, const_section, const_address + snd(pair)),
+      map_to_list(map_from_list(o.data)),
+    )
+  let globals = map(
+      \(pair) -> (fst(pair), defined_external, text_section, snd(pair)),
+      map_to_list(map_from_list(o.functions)),
+    )
+  let defined = map_from_list(append(o.data, o.functions))
+  let missing = map(
+      \(name) -> (name, undefined_external, 0, 0),
+      set_to_list(undefined(defined, o.relocs, set_empty)),
+    )
+  let rows = append(locals, append(globals, missing))
+  let numbers = map_from_list(number(rows, 0, []))
+  let (table, strings) = symbols((buf_empty(), buf_push(buf_empty(), 0)), rows)
+  let local_count = count(locals, 0)
+  let global_count = count(globals, 0)
+  let missing_count = count(missing, 0)
+  let symbol_count = local_count + global_count + missing_count
+  let string_offset = symbol_offset + symbol_count * symbol_bytes
+  let header = foldl(put32, buf_empty(), [
+      magic,
+      cpu_arm64,
+      0,
+      file_object,
+      command_count,
+      commands,
+      0,
+      0,
+    ])
+  let segment_head = fixed_name(
+      put32(
+          put32(header, lc_segment),
+          segment_bytes + section_count * section_bytes,
+        ),
+      "",
+    )
+  let segment_place = foldl(put64, segment_head, [0, content, start, content])
+  let segment =
+    foldl(put32, segment_place, [all_access, all_access, section_count, 0])
+  let text_header = section(segment, "__text", (0, text_size, start), (reloc_offset, reloc_count), (
+      text_alignment,
+      text_flags,
+    ))
+  let const_header = section(text_header, "__const", (const_address, const_size, start + const_address), (0, 0), (
+      word_alignment,
+      0,
+    ))
+  let build = foldl(put32, const_header, [
+      lc_build_version,
+      build_version_bytes,
+      platform_macos,
+      minimum_os,
+      0,
+      0,
+    ])
+  let symtab = foldl(put32, build, [
+      lc_symtab,
+      symtab_bytes,
+      symbol_offset,
+      symbol_count,
+      string_offset,
+      buf_len(strings),
+    ])
+  let dysymtab = foldl(put32, symtab, [
+      lc_dysymtab,
+      dysymtab_bytes,
+      0,
+      local_count,
+      local_count,
+      global_count,
+      local_count + global_count,
+      missing_count,
+    ])
+  let loaded = zeros(dysymtab, dysymtab_unused * 4)
+  let with_text = pad(copy(loaded, o.text, 0), word_bytes)
+  let with_const = pad(copy(with_text, o.constants, 0), word_bytes)
+  let with_relocs = relocs(numbers, with_const, o.relocs)
+  copy(copy(with_relocs, table, 0), strings, 0)

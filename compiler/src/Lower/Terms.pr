@@ -1,0 +1,138 @@
+-- | Post-effect terms before closure conversion. A suspension, transfer
+-- or handler is now ordinary data. Only actions can be sequenced.
+import Data.List (map)
+
+-- | An evaluated operand. Lambda bodies remain open until lifting.
+pub type WordValue
+  = WUnit
+  | WLocal(String)
+  | WStack(SavedFrame)
+  | WInt(Int)
+  | WBool(Bool)
+  | WText(String)
+  | WLong(Int)
+  | WUnsigned(Int)
+  | WTuple(List(WordValue))
+  | WConstructor(String, Int, List(WordValue), Option((String, Int, Int)))
+  | WLambda(List(String), Term)
+  | WMobile(List((String, String)), Term)
+
+-- | Commands are computations. A completed answer can never contain
+-- another command directly. Bound words are checked by Lower.Verify.
+pub type Instruction
+  = Complete(WordValue)
+  | RequestStep(Packet)
+  | TailTransfer(Term)
+  | WithConsumer(Term, WordValue)
+  | WithNext(Term, String, Term)
+  | RunArrow(WordValue, WordValue, WordValue)
+
+-- | A request retains its queue and abandonment obligation when forwarded.
+pub type Packet = Packet {
+  operation: WordValue,
+  arguments: WordValue,
+  skip: WordValue,
+  queue: WordValue,
+  abort: WordValue
+}
+
+-- | Driver frames are saved data. They cannot be executed as commands.
+pub type SavedFrame
+  = HandlerFrame(WordValue, WordValue)
+  | NextFrame(WordValue, WordValue)
+  | SuffixFrame(WordValue, WordValue)
+  | StopFrame
+
+-- | A constructor may ignore fields without changing the block layout.
+pub type ArmPattern
+  = IgnoreWord
+  | BindWord(String)
+  | SplitWords(List(String))
+  | MatchWords(String, List(Option(String)))
+
+-- | A closed set of computations. Reuse and ownership operations enter
+-- only after the lifted program passes verification.
+pub type Term
+  = Give(WordValue)
+  | Issue(Instruction)
+  | SequenceTerm(Term, String, Term)
+  | NamedCall(String, List(WordValue))
+  | ForceWord(WordValue)
+  | ApplyTerm(Term, List(WordValue))
+  | Decide(WordValue, Term, Term)
+  | BranchOn(WordValue, List((ArmPattern, Term)))
+  | Arithmetic(String, WordValue, WordValue)
+  | NegInt(WordValue)
+  | NegLong(WordValue)
+  | NegReal(WordValue)
+  | MathOp(String, WordValue)
+  | PortOp(String, List(WordValue))
+  | RuntimeOp(String, List(WordValue))
+  | MakeCell(WordValue)
+  | ReadCell(WordValue)
+  | WriteCell(WordValue, WordValue)
+  | FailWith(WordValue)
+
+-- | Top-level definitions have no free variables.
+pub type Definition = Definition(String, List(String), Term)
+
+-- | The constructor inventory records both tag and arity.
+pub type ModuleBody = ModuleBody(List((String, Int, Int)), List(Definition))
+
+-- | Read an already evaluated local.
+pub fn ref(x) = WLocal(x)
+
+-- | Integer tagging happens at closure conversion.
+pub fn number(n) = WInt(n)
+
+-- | Boolean operand.
+pub fn flag(b) = WBool(b)
+
+-- | Unit has no payload.
+pub let unit = WUnit
+
+-- | Return an operand without evaluating it again.
+pub fn ret(v) = Give(v)
+
+-- | Pack a positional product.
+pub fn tuple(xs) = WTuple(xs)
+
+-- | Evaluate the first computation once before its continuation.
+pub fn bound(a, x, b) = SequenceTerm(a, x, b)
+
+-- | Apply a closure at its exact arity.
+pub fn invoke(f, xs) = ApplyTerm(ForceWord(f), xs)
+
+-- | Closure conversion collects free names from the body.
+pub fn closure(xs, b) = WLambda(xs, b)
+
+-- | Call a top-level entry.
+pub fn call(f, xs) = NamedCall(f, xs)
+
+-- | Evaluate exactly one branch.
+pub fn cond(v, a, b) = Decide(v, a, b)
+
+-- | Select a primitive binary operation.
+pub fn binary(op, x, y) = Arithmetic(op, x, y)
+
+-- | Dispatch in source arm order.
+pub fn select(v, arms) = BranchOn(v, arms)
+
+-- | Pair an ABI pattern with its branch.
+pub fn alternative(p : ArmPattern, b : Term) = (p, b)
+
+-- | Destructure a product known to have this layout.
+pub fn unpack(v, xs, b) = select(v, [alternative(SplitWords(xs), b)])
+
+-- | Require a binding for each constructor field.
+pub fn fields_named(name, names) = MatchWords(name, map(Some, names))
+
+-- | One closed function with explicit word parameters.
+pub fn entry(name, params, body) = Definition(name, params, body)
+
+-- | Reserve the external main symbol for the trampoline entry.
+pub fn target(name : String) =
+  if name == "main" then
+    "$lower.main"
+  else
+    name

@@ -1,0 +1,19 @@
+type Box(a) = Box(a) | Empty
+
+instance foldableBox : Foldable(Box)
+  fn fold_r(g, z, o) =
+    match o of
+      Box(x) => g(x, z)
+      Empty => z
+  fn fold_l(g, z, o) =
+    match o of
+      Box(x) => g(z, x)
+      Empty => z
+
+fn main() =
+  println(length(Box(7)))
+  println(length([1, 2, 3]))
+  println(length(Some(1)))
+  println(sum(Some(10)))
+  println(sum(Box(4)) + sum([1, 2]))
+  println(any(\(x) -> x > 3, Box(4)))

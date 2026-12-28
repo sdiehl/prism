@@ -1,0 +1,41 @@
+-- | Display the actual artifacts of one compiler run in pipeline order.
+import Syntax.Lex (lex_raw)
+import Syntax.Parse (parse_source)
+import Syntax.Format (unparse)
+import Syntax.Token (kind_name)
+import Data.List (map)
+import Data.String (str_join, trim)
+import Tool.Execution (scratch)
+import Backend.Capture (save_machine)
+
+fn section(title : String, body : String) =
+  println("== {title} ==\n{trim(body)}\n")
+
+fn run_capture(dir : String, packet, observe) =
+  let binary = "{dir}/report"
+  save_machine(packet, binary)?
+  section("core (cbpv)", read_file("{binary}.core"))
+  section("fbip (rc)", read_file("{binary}.lowered"))
+  section("llvm", read_file("{binary}.ll"))
+  let result = observe()?
+  section("run", result)
+  Ok(())
+
+-- | A failing typecheck ends the report at the type section.
+pub fn pipeline_report(file, types, capture, observe) =
+  let raw = read_file(file)
+  let Ok(stream) = lex_raw(raw) else Err("cannot lex source")
+  section(
+      "tokens",
+      str_join(" ", map(\(tok) -> kind_name(tok.kind), stream.tokens)),
+    )
+  let Ok(items) = parse_source(raw) else Err("cannot parse source")
+  section("ast", unparse(items))
+  match types of
+    Err(reason) =>
+      section("types", reason)
+      Ok(())
+    Ok(text) =>
+      section("types", text)
+      let packet = capture()?
+      scratch(\(dir) -> run_capture(dir, packet, observe))

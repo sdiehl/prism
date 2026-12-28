@@ -1,0 +1,7 @@
+fn read_result(x : Result(Int, Bool)) : Int =
+  match x of
+    Ok(n) => n
+    Err(true) => 100
+    Err(false) => 0
+
+fn main() = println(read_result(Ok(10)) + read_result(Err(true)))

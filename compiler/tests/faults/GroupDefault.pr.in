@@ -1,0 +1,3 @@
+fn f(x) = g(x)
+fn g(y) = if true then y + y else f(y)
+fn main() = println(f("oops"))

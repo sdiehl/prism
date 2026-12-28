@@ -1,0 +1,270 @@
+-- | Freeze the inputs once, then build in separate clean working directories.
+import Data.List (append)
+-- A package is frozen whole: its manifest, its sources, its lock, the bundles
+-- its pins name and every package it reaches through local paths, laid out so
+-- those paths still hold. The builds then resolve the copy and nothing outside
+-- it.
+import Driver.Policy (Policy, level_name)
+import Data.String (str_slice, str_join)
+import Tool.Host (setting, utility, run, fresh, c_compiler, ensure_dir)
+import Tool.Package (Kept, kept, on_disk, folder)
+import Proc (command, Clean, SetVar)
+import Path (path)
+import Data.Bytes (read_bytes, bytes_eq)
+
+fn within(top : String, place : String) : String =
+  if place == "" then
+    top
+  else
+    "{top}/{place}"
+
+-- Where the package being built sits below the top of a copy.
+fn seat(packages : List(Kept)) : String =
+  match packages of
+    [] => ""
+    first :: _ => first.place
+
+-- Copy the named files of the package in `from` to the same places in `dest`.
+fn carry(from : String, dest : String, files : List(String)) =
+  match files of
+    [] => Ok(())
+    file :: rest =>
+      let _dir = ensure_dir(folder("{dest}/{file}"))?
+      let _file = utility("/bin/cp", ["{from}/{file}", "{dest}/{file}"])?
+      carry(from, dest, rest)
+
+fn freeze(tree : String, packages : List(Kept)) =
+  match packages of
+    [] => Ok(())
+    k :: rest =>
+      if k.sources == "." || k.sources == "" then
+        Err(
+            "bootstrap needs the sources of {k.dir} in a directory of their own",
+          )
+      else
+        let dest = within(tree, k.place)
+        let _dir = ensure_dir("{dest}/{k.sources}")?
+        let _manifest = utility("/bin/cp", [k.manifest, dest])?
+        let _src = utility("/bin/cp", [
+            "-R",
+            "{k.dir}/{k.sources}/.",
+            "{dest}/{k.sources}",
+          ])?
+        carry(k.dir, dest, k.extras)?
+        freeze(tree, rest)
+
+-- Outside a package the sources are the `src` directory alone.
+fn sources(tree : String, packages : List(Kept)) =
+  match packages of
+    [] =>
+      let _src = utility("/bin/cp", ["-R", "src", "{tree}/src"])?
+      Ok(())
+    _ => freeze(tree, packages)
+
+-- The installed compiler owns its multishot state probe. Bootstrap can
+-- run from a source distribution without the regression suite.
+fn choice_probe() =
+  str_join("\n", [
+      "effect Choose",
+      "  choose() : Bool",
+      "",
+      "type Box = Box(() -> Bool ! \{Choose\})",
+      "",
+      "fn scoped(b : Box) : List(Int) ! \{Choose\} =",
+      "  var x := 1",
+      "  match b of",
+      "    Box(g) =>",
+      "      if g() then",
+      "        x := x + 1",
+      "  [x]",
+      "",
+      "fn inside() : List(Int) =",
+      "  handle scoped(Box(\\() -> choose())) with",
+      "    choose() resume k => append(k(true), k(false))",
+      "    return r => r",
+      "",
+      "fn main() = println(inside())",
+      "",
+    ])
+
+fn prepare(home : String, tree : String, packages : List(Kept)) =
+  let base = within(tree, seat(packages))
+  let lib = setting("PRISM_LIB", "{home}/lib")
+  let runtime = setting("PRISM_RUNTIME", "{home}/runtime")
+  let _home = ensure_dir("{base}/home")?
+  let _tmp = ensure_dir("{base}/tmp")?
+  sources(tree, packages)?
+  let _lib = utility("/bin/cp", ["-R", lib, "{base}/lib"])?
+  let _rt = utility("/bin/cp", ["-R", runtime, "{base}/runtime"])?
+  write_file("{base}/Choice.pr", choice_probe())?
+  Ok(())
+
+fn invoke(dir : String, worker, program, argv) =
+  let cmd = command(program, argv)
+  let cc = c_compiler()?
+  let env = [
+      SetVar("HOME", "{dir}/home"),
+      SetVar("TMPDIR", "{dir}/tmp"),
+      SetVar("LC_ALL", "C"),
+      SetVar("TZ", "UTC"),
+      SetVar("PATH", getenv("PATH")),
+      SetVar("PRISM_CC", cc),
+      SetVar("PRISM_HOME", dir),
+      SetVar("PRISM_FRONTEND", worker),
+    ]
+  match path(dir) of
+    Err(_) => Err("invalid build directory {dir}")
+    Ok(p) =>
+      run({ cmd | directory = Some(p), base_env = Clean, env_edits = env })
+
+fn compare(a : String, b : String, phases : List((String, String))) =
+  match phases of
+    [] => Ok(())
+    (ext, label) :: rest =>
+      let left = "{a}{ext}"
+      let right = "{b}{ext}"
+      if not(file_exists(left) && file_exists(right)) then
+        Err("missing {label} for {a} or {b}")
+      elif not(bytes_eq(read_bytes(left), read_bytes(right))) then
+        Err("first difference at {label} between {left} and {right}")
+      else
+        println("identical {label} {b}")
+        compare(a, b, rest)
+
+-- | Build both compiler tools in the frozen tree of the current stage.
+pub let bootstrap_tools : String = "--bootstrap-tools"
+
+fn compare_unit(
+  previous : String,
+  dir : String,
+  name : String,
+  backend : String
+) =
+  if previous == "" then
+    Ok(())
+  elif backend /= "llvm" then
+    compare("{previous}/{name}", "{dir}/{name}", [
+        (".o", "object"),
+        ("", "executable"),
+      ])
+  else
+    compare("{previous}/{name}", "{dir}/{name}", [
+        (".core", "Typed Core"),
+        (".lowered", "lowered Core"),
+        (".ll", "LLVM"),
+        ("", "executable"),
+      ])
+
+type Settings = Settings { policy: Policy, backend: String, smoke: Bool }
+
+fn build_unit(dir : String, tools, settings : Settings, source, name : String) =
+  let opts = settings.policy
+  let (compiler, worker) = tools
+  eprintln("building {dir}/{name}")
+  let _built = invoke(
+      dir,
+      worker,
+      compiler,
+      append(
+          [
+              "build",
+              "--save-temps",
+              "--backend",
+              settings.backend,
+              source,
+              "-o",
+              name,
+              "-O",
+              level_name(opts.level),
+              "--backend-opt",
+              opts.backend,
+            ],
+          if opts.general then ["--general"] else [],
+        ),
+    )?
+  Ok(())
+
+fn check_choice(dir, tools, settings) =
+  build_unit(dir, tools, settings, "Choice.pr", "choice")?
+  let output = invoke(dir, snd(tools), "./choice", [])?
+  if output /= "[2, 1]\n" then
+    Err("incorrect multishot state")
+  else
+    Ok(())
+
+fn build_pair(dir : String, tools, settings : Settings) =
+  let (compiler, worker) = tools
+  let opts = settings.policy
+  if settings.backend == "llvm" then
+    eprintln("building {dir}/frontend and {dir}/compiler")
+    let _tools = invoke(dir, worker, compiler, [
+        bootstrap_tools,
+        level_name(opts.level),
+        opts.backend,
+        if opts.general then "general" else "auto",
+      ])?
+    Ok(())
+  else
+    build_unit(dir, tools, settings, "src/Main.pr", "frontend")?
+    build_unit(dir, tools, settings, "src/Compiler.pr", "compiler")
+
+fn units(dir : String, tools, previous : String, settings : Settings) =
+  check_choice(dir, tools, settings)?
+  compare_unit(previous, dir, "choice", settings.backend)?
+  if settings.smoke then
+    Ok(())
+  else
+    build_pair(dir, tools, settings)?
+    compare_unit(previous, dir, "frontend", settings.backend)?
+    compare_unit(previous, dir, "compiler", settings.backend)
+
+-- Freeze the inputs once and lay them down for each rebuilt stage. The answer
+-- is the directory each stage builds in.
+fn stages(home, root : String, packages : List(Kept)) =
+  prepare(home, "{root}/inputs", packages)?
+  let second = "{root}/stage2"
+  let third = "{root}/stage3"
+  let _first = utility("/bin/cp", ["-R", "{root}/inputs", second])?
+  let _second = utility("/bin/cp", ["-R", "{root}/inputs", third])?
+  let place = seat(packages)
+  Ok((within(second, place), within(third, place)))
+
+-- | Compare clean builds of the fixture and both compiler tools.
+pub fn bootstrap(smoke, opts, backend) =
+  let home = getenv("PRISM_HOME")
+  let worker = setting("PRISM_FRONTEND", "{home}/bin/frontend")
+  let compiler = "{home}/bin/compiler"
+  let lib = setting("PRISM_LIB", "{home}/lib")
+  let packages = on_disk(worker, lib, \() -> kept("."))?
+  let _target = ensure_dir("target")?
+  let rel = fresh("target/prism-bootstrap")?
+  let cwd = utility("/bin/pwd", ["-P"])?
+  let root = "{str_slice(cwd, 0, byte_len(cwd) - 1)}/{rel}"
+  eprintln("bootstrap artifacts {root}")
+  let (second, third) = stages(home, root, packages)?
+  restage(
+      Settings { smoke = smoke, policy = opts, backend = backend },
+      (compiler, worker),
+      second,
+      third,
+    )
+
+fn restage(settings : Settings, tools, second : String, third) =
+  let smoke = settings.smoke
+  let (compiler, worker) = tools
+  units(second, tools, "", settings)?
+  let next =
+    if smoke then
+      compiler
+    else
+      "{second}/compiler"
+  let front =
+    if smoke then
+      worker
+    else
+      "{second}/frontend"
+  units(third, (next, front), second, settings)?
+  println(
+      if smoke then "fixture repeatability passed" else "native fixed point passed",
+    )
+  Ok(())

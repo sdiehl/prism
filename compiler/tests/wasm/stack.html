@@ -1,0 +1,19 @@
+<!DOCTYPE html>
+<meta charset="utf-8" />
+<title>Prism stack programs</title>
+<pre id="log"></pre>
+<script type="module">
+  const names = await (await fetch("programs.json")).json();
+  for (const name of names) {
+    const worker = new Worker("worker.mjs", { type: "module" });
+    const result = await new Promise((done) => {
+      worker.onmessage = (e) => done(e.data);
+      worker.onerror = (e) => done({ name, output: e.message });
+      worker.postMessage(name);
+    });
+    worker.terminate();
+    log.textContent += `${result.name}: exit ${result.code}, ${result.ms} ms, ${result.output}\n`;
+    await fetch("result", { method: "POST", body: JSON.stringify(result) });
+  }
+  await fetch("result", { method: "POST", body: "null" });
+</script>

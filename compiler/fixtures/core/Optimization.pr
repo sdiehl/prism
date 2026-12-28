@@ -1,0 +1,8 @@
+fn inc(x : Int) : Int = x + 1
+
+fn double(x : Int) : Int =
+  let unused = 4
+  let y = x
+  inc(y) + inc(y)
+
+fn main() = println(double(20))

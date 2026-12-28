@@ -1,0 +1,24 @@
+import Data.Grid (..)
+
+opaque newtype Tag = Tag(Int) deriving (Portable)
+
+fn filled(edge : Float) : Tensor(Float, {y: 2, x: 3}) =
+  var g := grid(2, 3, 0.0)
+  var j := 0
+  while j < 3 do
+    g[0, j] := edge
+    j += 1
+  g[5, 0] := 9.0
+  g
+
+fn read(g : Tensor(Float, {y: 2, x: 3}), key : List(Int)) : Float =
+  default(\() -> g[key], 0.0 - 1.0)
+
+fn main() =
+  let g = filled(1.5)
+  println(show(read(g, [0, 2])))
+  println(show(read(g, [1, 2])))
+  println(show(read(g, [2, 0])))
+  println(show(default(\() -> g[0, 1] + g[1, 1], 0.0)))
+  match Tag(7) of
+    Tag(n) => println(show(n))

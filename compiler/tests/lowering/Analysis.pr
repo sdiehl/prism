@@ -1,0 +1,44 @@
+import Core (..)
+import Lower.Analysis (analyze, direct, unknown)
+
+fn unit_body(n) = Comp { node = n, result = TUnit }
+
+fn definition(name, node) =
+  CoreFn {
+    name = name,
+    params = [],
+    variables = [],
+    rows = [],
+    row = [],
+    body = unit_body(node)
+  }
+
+fn call(name) = Direct(name, [], [], [], [])
+
+fn expect(b) =
+  if not(b) then
+    exit(1)
+
+fn main() =
+  let facts = analyze([
+      definition("loop", call("again")),
+      definition("again", call("loop")),
+      definition("write", Newline),
+      definition("late", Return(Thunk(unit_body(call("outside"))))),
+      definition(
+          "branch",
+          IfThenElse(
+              BoolVal(true),
+              unit_body(call("branch")),
+              unit_body(call("callback")),
+            ),
+        ),
+      definition("callback", App(unit_body(Return(UnitVal)), [])),
+      definition("missing", call("outside")),
+      definition("transitive", call("missing")),
+    ])
+  expect(direct(facts, "loop") && direct(facts, "again"))
+  expect(direct(facts, "write") && direct(facts, "late"))
+  expect(not(direct(facts, "branch") || direct(facts, "callback")))
+  expect(not(direct(facts, "outside") || direct(facts, "transitive")))
+  expect(not(direct(unknown(), "write")))

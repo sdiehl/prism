@@ -1,0 +1,15 @@
+ok
+5 : Int
+9 : Int
+once
+Some(7) : Option(Int) ! {IO}
+saved : Option(Int)
+saved : Option(Int)
+saved()
+ok
+(6, Some(7)) : (Int, Option(Int))
+(10, Some(7)) : (Int, Option(Int))
+None : forall a. Option(a)
+true : Bool
+42 : Int
+44 : Int

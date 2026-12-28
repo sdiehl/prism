@@ -18,17 +18,9 @@ The [`examples/`](./examples) directory contains a tour of most advanced feature
 
 ## Install
 
-### Nix
-
-```shell
-nix build github:sdiehl/prism        # binary at ./result/bin/prism
-nix run github:sdiehl/prism          # or run it directly
-nix develop                          # dev shell: LLVM, cargo, just, target/release on PATH
-```
-
 ### macOS / Linux
 
-Native codegen needs LLVM 22 at runtime, so install it first:
+The default LLVM backend requires Clang 22.
 
 ```shell
 brew install llvm@22                                          # macOS
@@ -41,7 +33,7 @@ Then install prism (macOS Apple Silicon, Linux x86_64 and aarch64):
 curl --proto '=https' --tlsv1.2 -fsSL https://sdiehl.github.io/prism/install.sh | sh
 ```
 
-The installer verifies release checksums and installs under `~/.prismup` with no sudo.
+The installer and `prismup --upgrade` select the newest self-hosted release. Use `prismup --versions-list` to see available versions. Legacy Rust releases require an explicit version and opt-in, even when already installed. Use `prismup -s 0.39.0 --allow-legacy` or end the installer pipeline with `sh -s -- 0.39.0 --allow-legacy`. If only legacy releases are available, the default command leaves your installation unchanged.
 
 Also available via a variety of other package managers:
 
@@ -54,33 +46,26 @@ docker run ghcr.io/sdiehl/prism --version
 
 # Debian / Ubuntu (LLVM repository, then package)
 curl -fsSL https://apt.llvm.org/llvm.sh | sudo bash -s 22
-curl -fLO https://github.com/sdiehl/prism/releases/download/v0.39.0/prism_0.39.0_amd64.deb && sudo apt install ./prism_0.39.0_amd64.deb
+curl -fLO https://github.com/sdiehl/prism/releases/download/v0.40.0/prism_0.40.0_amd64.deb && sudo apt install ./prism_0.40.0_amd64.deb
 
 # Fedora / RHEL
-sudo dnf install https://github.com/sdiehl/prism/releases/download/v0.39.0/prism-0.39.0-1.x86_64.rpm
+sudo dnf install https://github.com/sdiehl/prism/releases/download/v0.40.0/prism-0.40.0-1.x86_64.rpm
 
 # Arch (prebuilt package or local PKGBUILD)
-sudo pacman -U https://github.com/sdiehl/prism/releases/download/v0.39.0/prism-0.39.0-1-x86_64.pkg.tar.zst
-curl -fLO https://github.com/sdiehl/prism/releases/download/v0.39.0/PKGBUILD && makepkg -si
+sudo pacman -U https://github.com/sdiehl/prism/releases/download/v0.40.0/prism-0.40.0-1-x86_64.pkg.tar.zst
+curl -fLO https://github.com/sdiehl/prism/releases/download/v0.40.0/PKGBUILD && makepkg -si
 ```
 
 ### From Source
 
-You need the standard Rust toolchain installed. Native codegen also needs `clang` on `PATH` (override with `PRISM_CC`).
+Install Clang 22, ar, Python 3.11+ and just. With a self-hosted Prism binary on `PATH`, run
 
 ```shell
-# macOS
-brew install llvm@22
-LLVM_SYS_221_PREFIX="$(brew --prefix llvm@22)" \
-  PRISM_CC="$(brew --prefix llvm@22)/bin/clang" \
-  cargo install --git https://github.com/sdiehl/prism
-
-# Debian/Ubuntu (after enabling apt.llvm.org as above)
-sudo apt install llvm-22-dev libpolly-22-dev clang-22 lld-22
-LLVM_SYS_221_PREFIX=/usr/lib/llvm-22 \
-  PRISM_CC=/usr/lib/llvm-22/bin/clang \
-  cargo install --git https://github.com/sdiehl/prism
+just build "$(command -v prism)"
+target/standalone/bin/prism --version
 ```
+
+With the published Rust-based Prism 0.39.0 on `PATH`, run `cd compiler && just standalone` instead. See [compiler bootstrap](compiler/README.md) for the stages.
 
 ## Usage
 
@@ -89,7 +74,7 @@ prism                                # interactive shell
 prism program.pr                     # compile to a native binary named `program`
 prism program.pr -o out              # ...with a custom output path
 prism program.pr -O2                 # ...at optimization level 2
-prism run program.pr                 # interpret instead of compiling
+prism run program.pr                 # build and run
 prism build                          # compile the enclosing project (needs a prism.pr or prism.toml), into target/
 prism build --watch --verbose        # rebuild on edits, show unit/Merkle impact and timing
 prism clean                          # remove the project's target/ directory

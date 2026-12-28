@@ -1,0 +1,9 @@
+{"case":"ShadowFacts","replace":"a :: t => a * 1000 + length(t)","with":"a :: _ => a * 1000 + length(xs)","wrong":"7003\n"}
+{"case":"ShadowCse","replace":"let q = a + 1","with":"let q = a","wrong":"909\n"}
+{"case":"multishot_thunk_param","replace":"k(i), range","with":"map(\\(n) -> n + i, k(i)), range","wrong":"[1, 2]\n"}
+{"case":"cleanup_outer_abort","replace":"cleanup {counter}","with":"cleanup 0","wrong":"clause 1\ncleanup 0\n17\n"}
+{"case":"nul_byte","replace":"println(concat_all(log))","with":"println(\"a\")","wrong":"a\n10\n"}
+{"case":"default_lambda","replace":"x := undefined_name","with":"x"}
+{"case":"duplicate","replace":"fn f() = 0","with":"fn g() = 0"}
+{"case":"i64_lower","replace":"5809i64","with":"5808i64"}
+{"case":"instance_capture","replace":"Bad(e) => Fine(g(e))","with":"Bad(e) => Bad(e)"}

@@ -48,7 +48,7 @@ A data declaration: on one line when short, otherwise one constructor per line.
 
 ### `fmt_fn`
 
-```prism,sig,h-07dacebf071f220bab499c54b5466e97740ee2992dcd5a01a0dc444c4ceaa085
+```prism,sig,h-7d6f807095f57c45f6412099518e59fb30be341422cfd17ebb32772c0feb7029
 fmt_fn : (Syntax.Format.Context.Cx, Syntax.Ast.Decl, Bool, Syntax.Format.Context.Mode) -> String
 ```
 
@@ -56,7 +56,7 @@ A function or constant declaration. `is_const` selects the `let` form.
 
 ### `fmt_instance`
 
-```prism,sig,h-5d2a62e8498c88060904dcaf6d519083bf4377bcda514227b325fc58834c5d0d
+```prism,sig,h-1fc79d58fb8efd1aa4f1d14f2c30e8f15a3980d8bcfa30c921106a3060ae0d31
 fmt_instance : (Syntax.Format.Context.Cx, Syntax.Ast.Item) -> String
 ```
 
@@ -64,7 +64,7 @@ An instance declaration: the head, then each method indented.
 
 ### `fmt_pattern_decl`
 
-```prism,sig,h-22db3998c827b9be94b3cdc3a6be50678ed9d3191399bd3d0dda7401f8f33590
+```prism,sig,h-475422dcdbc48ada9052b5467a5d1be045deda5ae5a83d05cce01e535cb717de
 fmt_pattern_decl : (Syntax.Format.Context.Cx, Syntax.Ast.Item) -> String
 ```
 
@@ -72,7 +72,7 @@ A pattern synonym: the head, the `view` clause, and the `make` clause when there
 
 ### `fmt_stable`
 
-```prism,sig,h-b1a3fc9c01419ef8048679ad90f08b7e459b72e832e3751e0f5c417ca75f1b9f
+```prism,sig,h-85ea08d28c0d5e769d9632725023020dc8f075480f99449cf8d81b41344d5fce
 fmt_stable : (Syntax.Format.Context.Cx, Syntax.Ast.Item) -> String
 ```
 

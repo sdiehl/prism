@@ -1,0 +1,7 @@
+import Wire (..)
+
+type Shape = Circle(Int) | Rect(Int, Int) deriving (Show, Serialize)
+
+fn roundtrip(x : Shape) : Shape =
+  match decode(encode(x)) of
+    (v, _rest) => v

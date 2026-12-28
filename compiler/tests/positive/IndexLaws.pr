@@ -1,0 +1,50 @@
+import Core (TInt)
+import Elaborate.Dictionary (Rule, Custom, method_index, named_method)
+import Infer.Environment (CtorInfo, mono, index_ctors, visible_ctor, family)
+import Solve (VUnit)
+import Data.List (map)
+import Test (expect, expect_equal)
+
+fn rule(cls : String) =
+  Rule {
+    method = Custom(cls, "run", [], TInt, []),
+    receiver = TInt,
+    name = "example",
+    owner = cls,
+    standby = false,
+    vars = [],
+    needs = [],
+    shape = None
+  }
+
+test fn method_precedence_is_per_spelling() =
+  let first = rule("Lib.Sub@Runner")
+  let second = rule("Other.Runner")
+  let index = method_index([first, second])
+  expect(named_method(index, "run") == Some(first.method), "run")
+  expect(named_method(index, "Lib.run") == Some(first.method), "Lib.run")
+  expect(
+      named_method(index, "Lib.Sub.run") == Some(first.method),
+      "Lib.Sub.run",
+    )
+  expect(named_method(index, "Other.run") == Some(second.method), "Other.run")
+  expect(named_method(index, "Li.run") == None, "Li.run")
+
+test fn refused_constructor_shadows_visible_alias() =
+  let old =
+    CtorInfo {
+      name = "C",
+      symbol = "Outer.C",
+      parent = "Outer.T",
+      fields = [],
+      scheme = mono(VUnit),
+      refusal = None
+    }
+  let newer = { old | symbol = "C", parent = "T", refusal = Some(("type", "unsupported")) }
+  let renamed = { old | name = "Alias" }
+  let index = index_ctors([newer, old, renamed])
+  expect_equal(
+      true,
+      match visible_ctor("C", index) of { None => true, _ => false },
+    )
+  expect_equal(["C", "Alias"], map(\(c) -> c.name, family(index, "Outer.T")))

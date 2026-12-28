@@ -1,0 +1,8 @@
+-- expect: 1250000025000000
+fn count(n : Int, a : Int) : Int =
+  if n == 0 then
+    a
+  else
+    count(n - 1, a + n)
+
+fn main() = println(show(count(50000000, 0)))

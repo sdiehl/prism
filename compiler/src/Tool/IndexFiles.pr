@@ -1,0 +1,300 @@
+-- | Work on immutable viewer artifacts without invoking the compiler.
+import Json (Json, JObj, JStr, JArr, JInt, JNull, encode)
+import Tool.Evidence (field, packet)
+import Data.Map (
+  map_lookup, map_from_list, map_size, map_to_list, map_from_list_with,
+  map_lookup_default
+)
+import Data.List (
+  map, append, filter, filter_map, concat_map, foldl, is_nil, reverse
+)
+import Data.Foldable (length, all)
+import Data.String (str_join, split)
+import Common.Refusal (Refusal, attempt, reject, or_reject)
+import Stage0 (compiler_version)
+
+fn string(obj, key) =
+  let JStr(s) = field(obj, key) else reject("missing index field {key}")
+  s
+
+fn array(obj, key) =
+  let JArr(rows) = field(obj, key) else reject("missing index array {key}")
+  rows
+
+fn envelope(doc) = field(doc, "envelope")
+
+fn unique(rows, key) =
+  let pairs = map(\(row) -> (string(row, key), row), rows)
+  let table = map_from_list(pairs)
+  if map_size(table) /= length(rows) then
+    reject("duplicate {key} in index; use --as-library for qualified names")
+  table
+
+fn read_index(file : String) =
+  if not(file_exists(file)) then
+    reject("missing index {file}")
+  let doc = or_reject(packet(read_file(file)))
+  if string(envelope(doc), "format") /= "prism-index-v1" then
+    reject("expected prism-index-v1")
+  let _mods = unique(array(doc, "modules"), "dotted")
+  let _defs = unique(array(doc, "defs"), "id")
+  doc
+
+let space = 32
+
+fn rebase_spans(
+  words : List(String),
+  base : Int,
+  size : Int,
+  out : Buf
+) : String ! {Refusal} =
+  match words of
+    [] => string_of_buf(out)
+    gap :: width :: index :: rest =>
+      let Some(i) = parse_int(index) else reject("invalid index span")
+      let Some(g) = parse_int(gap) else reject("invalid span gap")
+      let Some(w) = parse_int(width) else reject("invalid span width")
+      if i < 0 || i >= size || w < 0 || g < 0 then
+        reject("invalid packed index span")
+      let prefix =
+        if buf_len(out) == 0 then
+          out
+        else
+          buf_push(out, space)
+      let next = buf_append_str(prefix, "{gap} {width} {i + base}")
+      rebase_spans(rest, base, size, next)
+    _ => reject("expected packed span triples")
+
+fn update(row, bases, sizes, hide, pair) =
+  let (k, _v) = pair
+  if hide && k == "source" then
+    (k, JNull)
+  elif (k == "tokens" || k == "ty_tokens" || k == "eff_tokens" || k == "types") then
+    let slot = \(p) -> if k == "types" then snd(p) else fst(p)
+    let parts = filter(\(s) -> s /= "", split(space, string(row, k)))
+    (k, JStr(rebase_spans(parts, slot(bases), slot(sizes), buf_empty())))
+  else
+    pair
+
+fn rebase(row, bases, sizes, hide) =
+  let JObj(fields) = row else reject("invalid definition")
+  JObj(map(\(p) -> update(row, bases, sizes, hide, p), fields))
+
+let byte_base = 256
+
+let length_bytes = 4
+
+-- The index contract stores a little-endian length with a zero high word.
+
+fn write_length(out : Buf, n : Int, left : Int) : Buf =
+  if left == 0 then
+    buf_cat(out, buf_new(length_bytes, 0))
+  else
+    write_length(buf_push(out, n % byte_base), n / byte_base, left - 1)
+
+fn sized(bytes, word : String) =
+  buf_append_str(write_length(bytes, byte_len(word), length_bytes), word)
+
+fn step(hide, state, doc) =
+  let (bases, groups) = state
+  let sizes =
+    (length(array(doc, "token_classes")), length(array(doc, "type_table")))
+  let group = map(\(row) -> rebase(row, bases, sizes, hide), array(doc, "defs"))
+  ((fst(bases) + fst(sizes), snd(bases) + snd(sizes)), group :: groups)
+
+fn joined(title : String, docs, hide) =
+  let first :: _ = docs else reject("--merge requires at least one index")
+  let common = \(k) -> string(envelope(first), k)
+  let format = common("format")
+  let same = \(d) -> string(envelope(d), "scheme") == common("scheme") && string(envelope(d), "compiler") == common("compiler")
+  let compatible = map(same, docs)
+  if not(all(\(x) -> x, compatible)) then
+    reject("incompatible compiler or hash scheme")
+  let combine = \(k) -> concat_map(\(d) -> array(d, k), docs)
+  let modules = map(\(m) -> rebase(m, (0, 0), (0, 0), hide), combine("modules"))
+  let _modules = unique(modules, "dotted")
+  let (_, groups) = foldl(\(s, d) -> step(hide, s, d), ((0, 0), []), docs)
+  let defs = concat_map(\(x) -> x, reverse(groups))
+  let _defs = unique(defs, "id")
+  let headers = concat_map(
+      \(d) -> [string(envelope(d), "title"), string(envelope(d), "contract")],
+      docs,
+    )
+  let contract = buf_hash(foldl(sized, buf_empty(), format :: title :: headers))
+  let layers = map(\(d) -> field(envelope(d), "tests"), docs)
+  let tests =
+    match filter(\(t) -> encode(t) /= "\"empty\"", layers) of
+      [] => JStr("empty")
+      t :: _ => t
+  let env = JObj([
+      ("format", JStr(format)),
+      ("scheme", JStr(common("scheme"))),
+      ("compiler", JStr(common("compiler"))),
+      ("contract", JStr(contract)),
+      ("title", JStr(title)),
+      ("tests", tests),
+    ])
+  let edges = map_from_list(map(\(e) -> (encode(e), e), combine("edges")))
+  let primitives = combine("builtins")
+  let builtins = map_from_list(map(\(b) -> (string(b, "name"), b), primitives))
+  let distinct = map_from_list(map(\(b) -> (encode(b), b), primitives))
+  if map_size(distinct) /= map_size(builtins) then
+    reject("conflicting primitive definitions")
+  encode(JObj([
+      ("envelope", env),
+      ("modules", JArr(modules)),
+      ("defs", JArr(defs)),
+      ("edges", JArr(map(snd, map_to_list(edges)))),
+      ("builtins", JArr(map(snd, map_to_list(builtins)))),
+      ("token_classes", JArr(combine("token_classes"))),
+      ("type_table", JArr(combine("type_table"))),
+    ]))
+
+-- | Merge compatible indexes and rebase their token and type references.
+pub fn merge_indexes(files, title, hide) =
+  attempt(\() -> joined(title, map(read_index, files), hide))
+
+fn side(doc) =
+  JObj([
+      ("title", field(envelope(doc), "title")),
+      ("contract", field(envelope(doc), "contract")),
+      ("token_classes", field(doc, "token_classes")),
+      ("type_table", field(doc, "type_table")),
+    ])
+
+fn status(old, new) =
+  let same = \(k) -> encode(field(old, k)) == encode(field(new, k))
+  let metadata = all(same, ["claims", "vis", "doc", "deprecated"])
+  if not(metadata) then
+    "changed"
+  elif (encode(field(old, "hash")) == "null" || encode(field(new, "hash")) == "null") then
+    if same("hash") && same("source") then
+      "unchanged"
+    else
+      "changed"
+  elif same("hash") then
+    if same("source") then
+      "unchanged"
+    else
+      "cosmetic"
+  elif same("source") && encode(field(old, "source")) /= "null" then
+    "cone"
+  else
+    "changed"
+
+fn delta(xs, ys) =
+  let known = map_from_list(map(\(e) -> (encode(e), true), ys))
+  filter(\(e) -> map_lookup(encode(e), known) == None, xs)
+
+fn keyed(ps : List((String, Json))) =
+  map(\(p) -> (encode(field(snd(p), "hash")), p), ps)
+
+fn frequencies(rows : List((String, (String, Json)))) =
+  map_from_list_with(\(a, b) -> a + b, map(\(p) -> (fst(p), 1), rows))
+
+fn unique_move(left, right, h : String) =
+  h /= "null"
+    && map_lookup_default(h, 0, left) == 1
+    && map_lookup_default(h, 0, right) == 1
+
+fn classify(old, moves, left, right, p : (String, Json)) =
+  let (name, row) = p
+  match map_lookup(name, old) of
+    Some(prior) => (status(prior, row), name, [("old", prior), ("new", row)])
+    None =>
+      let h = encode(field(row, "hash"))
+      match map_lookup(h, moves) of
+        Some((old_name, prior)) if unique_move(left, right, h) =>
+          (
+              "moved",
+              name,
+              [("old_id", JStr(old_name)), ("old", prior), ("new", row)],
+            )
+        _ => ("added", name, [("new", row)])
+
+fn missing(table : Map(String, Json), from) =
+  filter(
+      \(p) -> match map_lookup(fst(p), table) of { None => true, _ => false },
+      map_to_list(from),
+    )
+
+fn summary_line(row) =
+  let label =
+    match string(row, "status") of
+      status_name if status_name == "added" => "Added   "
+      status_name if status_name == "removed" => "Removed "
+      status_name if status_name == "changed" => "Changed "
+      status_name if status_name == "moved" => "Moved   "
+      status_name if status_name == "cone" => "Cone    "
+      _ => "Cosmetic"
+  let prior =
+    match field(row, "old_id") of
+      JStr(name) => "  (was {name})"
+      _ => ""
+  "  {label}  {string(row, "id")}{prior}"
+
+fn compared(before, after, summary) =
+  if (string(envelope(before), "scheme") /= string(envelope(after), "scheme")) then
+    reject("cannot compare different index schemes")
+  let old = unique(array(before, "defs"), "id")
+  let new = unique(array(after, "defs"), "id")
+  let gone = missing(new, old)
+  let added = missing(old, new)
+  let gone_keys = keyed(gone)
+  let left = frequencies(gone_keys)
+  let right = frequencies(keyed(added))
+  let moves = map_from_list(gone_keys)
+  let removed = filter_map(
+      \(p) -> if unique_move(left, right, fst(p)) then None else Some(("removed", fst(snd(p)), [("old", snd(snd(p)))])),
+      gone_keys,
+    )
+  let rows = append(
+      removed,
+      map(\(p) -> classify(old, moves, left, right, p), map_to_list(new)),
+    )
+  let categories =
+    ["added", "removed", "moved", "changed", "cone", "cosmetic", "unchanged"]
+  let group =
+    \(k) -> filter(\(r) -> let (s,_,_) = r in s == k,rows)
+  let counts = map(\(k) -> (k, JInt(length(group(k)))), categories)
+  let render =
+    \(r) -> let (s,name,fields) = r in JObj(("status",JStr(s)) :: ("id",JStr(name)) :: fields)
+  let entries = concat_map(
+      \(k) -> if k == "unchanged" then [] else map(render, group(k)),
+      categories,
+    )
+  let env = JObj([
+      ("format", JStr("prism-index-diff-v1")),
+      ("compiler", JStr(compiler_version)),
+      ("old", side(before)),
+      ("new", side(after)),
+      ("counts", JObj(counts)),
+    ])
+  let a = array(before, "edges")
+  let b = array(after, "edges")
+  let changes = filter_map(\(p) -> if is_nil(snd(p)) then None else Some((fst(p), JArr(snd(p)))), [
+      ("removed", delta(a, b)),
+      ("added", delta(b, a)),
+    ])
+  if summary then
+    let count = \(k) -> length(group(k))
+    let line = "{count("changed")} changed, {count("added")} added, {count("removed")} removed, {count("moved")} moved, {count("cone")} in the cone, {count("cosmetic")} cosmetic, {count("unchanged")} unchanged"
+    str_join("\n", line :: map(summary_line, entries))
+  else
+    encode(JObj([
+        ("envelope", env),
+        ("entries", JArr(entries)),
+        ("edges", JObj(changes)),
+      ]))
+
+-- | Compare two saved indexes and return a text summary or a JSON diff.
+pub fn diff_indexes(files, summary) =
+  attempt() fn
+    let [before, after] = files else reject("--diff requires OLD NEW")
+    compared(read_index(before), read_index(after), summary)
+
+-- | Source comparisons and comparisons of saved indexes share one classifier.
+pub fn source_impact(before, after) =
+  let a = packet(before)?
+  let b = packet(after)?
+  attempt(\() -> compared(a, b, false))

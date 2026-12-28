@@ -1,0 +1,125 @@
+-- | Edit only a literal dependency declaration. Computed projects retain
+-- their source and get an explicit instruction for consuming the lock.
+import Syntax.Ast (
+  IDecl, PathUpdate, POSet, PSField, Sp, Expr, EPathUpdate, EList, ECall, EVar,
+  EStr
+)
+import Frontend.Parser (parse_written)
+import Data.List (map, filter, reverse)
+import Data.Foldable (elem)
+import Data.String (split, str_join, starts_with, trim, slice_bytes)
+import Project.Toml (project_of_toml)
+import Project (Dependency, Pinned, pin_scheme, pin_digest)
+import Json (JStr, encode)
+
+let newline = 10
+
+let equals = 61
+
+-- | Replace an exact byte interval in the parsed source.
+pub fn splice(text, lo, hi, replacement) =
+  let left = slice_bytes(text, 0, lo, buf_empty())
+  string_of_buf(
+      slice_bytes(text, hi, byte_len(text), buf_append_str(left, replacement)),
+    )
+
+fn named(expr : Sp(Expr), name) =
+  match expr.node of
+    ECall(Sp { node = EVar(f), .. }, Sp { node = EStr(n), .. } :: _) =>
+      elem(f, ["path_dependency", "pinned_dependency", "git_dependency"])
+        && name == n
+    _ => false
+
+fn literal(text, name, pin) =
+  let Ok(items) = parse_written(text) else None
+  let configs = filter(
+      \(i) -> match i of { IDecl { decl = d, .. } => d.name == "config", _ => false },
+      items,
+    )
+  let [IDecl { decl = d, .. }] = configs else None
+  let EPathUpdate(_, fields) = d.body.node else None
+  let call = "pinned_dependency({encode(JStr(name))}, {encode(JStr(pin))})"
+  let Some(out) = literal_in((fields, d.body.span.hi), text, name, call)
+  else
+    None
+  let Ok(_) = parse_written(out) else None
+  Some(out)
+
+fn literal_in(info, text, name, call : String) =
+  let (fields, end) = info
+  let deps = filter(
+      \(f : PathUpdate) -> match f.path of { [PSField(k)] => k == "dependencies", _ => false },
+      fields,
+    )
+  match deps of
+    [] => Some(splice(text, end - 1, end - 1, ", dependencies = [{call}] "))
+    [PathUpdate { op = POSet(xs), .. }] =>
+      let EList(values) = xs.node else None
+      match filter(\(v) -> named(v, name), values) of
+        [expr] => Some(splice(text, expr.span.lo, expr.span.hi, call))
+        [] =>
+          let insertion =
+            match values of
+              [] => call
+              _ => "{call}, "
+          Some(splice(text, xs.span.lo + 1, xs.span.lo + 1, insertion))
+        _ => None
+    _ => None
+
+fn lines_of(lines, name, pin, inside, acc) =
+  match lines of
+    [] => acc
+    line :: rest =>
+      let s = trim(line)
+      let table =
+        if starts_with("[", s) then
+          s == "[dependencies]"
+        else
+          inside
+      let edited =
+        match split(equals, s) of
+          k :: _ if inside && trim(k) == name => "{name} = {encode(JStr(pin))}"
+          _ => line
+      lines_of(rest, name, pin, table, Cons(edited, acc))
+
+-- | Reparse the candidate before installing a pin.
+pub fn edit_pin(typed, text, name, h) =
+  let pin = "{pin_scheme()}:{h}"
+  if typed then
+    literal(text, name, pin)
+  else
+    let base = toml_base(text, name, pin)
+    let out = str_join(
+        "\n",
+        reverse(lines_of(split(newline, base), name, pin, false, [])),
+      )
+    let Ok(p) = project_of_toml(out) else None
+    let [Dependency { source = Pinned { pin = got }, .. }] =
+      filter(\(d : Dependency) -> d.name == name, p.dependencies)
+    else
+      None
+    if pin_digest(got) == Some(h) then
+      Some(out)
+    else
+      None
+
+fn toml_base(text, name : String, pin) =
+  match project_of_toml(text) of
+    Err(_) => text
+    Ok(p) =>
+      let has = filter(\(d : Dependency) -> d.name == name, p.dependencies)
+      match has of
+        [] =>
+          let rows = split(newline, text)
+          let pair = "{name} = {encode(JStr(pin))}"
+          if elem("[dependencies]", rows) then
+            str_join(
+                "\n",
+                map(
+                    \(s) -> if s == "[dependencies]" then "{s}\n{pair}" else s,
+                    rows,
+                  ),
+              )
+          else
+            "{text}\n[dependencies]\n{pair}\n"
+        _ => text

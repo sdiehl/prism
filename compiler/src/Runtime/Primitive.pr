@@ -1,0 +1,49 @@
+-- | The two native emitters agree on the word ABI and ownership. Only
+-- instruction selection depends on the target.
+pub type Rounding = TowardZero | Downward | Upward
+
+-- | A primitive on already evaluated operands.
+pub type Step(a)
+  = CallWords(String, List(a))
+  | CallSmall(String, a)
+  | CallDouble(String, a)
+  | RandomWord
+  | NegDouble(a)
+  | ToInteger(Rounding, a)
+  | MathFunction(String, a)
+  | CountWord(String, a)
+  | Unsupported
+
+-- | Return the instruction and the operand to release after it succeeds.
+pub fn select_primitive(op : String, xs : List(a)) : (Step(a), Option(a)) =
+  match xs of
+    [_] if op == "Fatal" => (CallWords("prism_fatal", xs), None)
+    [n] if op == "ErrorInt" => (CallSmall("prism_error_int", n), None)
+    [] if op == "Rand" => (RandomWord, None)
+    [n] if op == "Srand" => (CallSmall("prism_srand", n), None)
+    [] if op == "PrintNl" => (CallWords("prism_print_nl", xs), None)
+    [] if op == "ReadInt" => (CallWords("prism_prim_read_int", xs), None)
+    [] if op == "ReadLine" => (CallWords("prism_prim_read_line", xs), None)
+    _ => output_primitive(op, xs)
+
+fn output_primitive(op : String, xs : List(a)) : (Step(a), Option(a)) =
+  match xs of
+    [x] if op == "Print" || op == "PrintS" =>
+      (CallWords("prism_print_int", xs), Some(x))
+    [x] if op == "PrintF" => (CallDouble("prism_print_float", x), Some(x))
+    [x] if op == "NegFloat" => (NegDouble(x), Some(x))
+    [x] if op == "Dup" => (CountWord("prism_rc_inc", x), None)
+    [x] if op == "Drop" => (CountWord("prism_rc_dec", x), None)
+    [_] if op == "RefNew" => (CallWords("prism_ref_new", xs), None)
+    [x] if op == "RefGet" => (CallWords("prism_ref_get", xs), Some(x))
+    [cell, _] if op == "RefSet" => (CallWords("prism_ref_set", xs), Some(cell))
+    _ => numeric_primitive(op, xs)
+
+fn numeric_primitive(op : String, xs : List(a)) : (Step(a), Option(a)) =
+  match xs of
+    [x] if op == "ToFloat" => (CallWords("prism_int_to_float", xs), Some(x))
+    [x] if op == "Truncate" => (ToInteger(TowardZero, x), Some(x))
+    [x] if op == "FloorToInt" => (ToInteger(Downward, x), Some(x))
+    [x] if op == "CeilToInt" => (ToInteger(Upward, x), Some(x))
+    [x] => (MathFunction(op, x), Some(x))
+    _ => (Unsupported, None)

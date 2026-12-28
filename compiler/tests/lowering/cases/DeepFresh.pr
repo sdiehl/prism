@@ -1,0 +1,12 @@
+import Control.Fresh (Fresh, fresh, run_fresh)
+
+fn draw_last(n : Int) : Int ! {Fresh} =
+  let value = fresh()
+  if n == 0 then
+    value
+  else
+    draw_last(n - 1)
+
+let draw_depth = 100000
+
+fn main() = println(run_fresh(\() -> draw_last(draw_depth)))

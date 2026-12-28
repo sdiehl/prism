@@ -1,0 +1,32 @@
+import Data.Map (map_lookup, map_insert, map_empty)
+import Control.Fresh (run_fresh)
+import Data.Name (Name, bound_name, fresh_binder)
+
+type Space = SpaceTag
+
+fn lookup_number(key : Name(Space), tree : Map(Name(Space), Int)) =
+  map_lookup(key, tree)
+
+fn lookup_text(key : Name(Space), tree : Map(Name(Space), String)) =
+  map_lookup(key, tree)
+
+fn find_key(key : String, keys : List(String)) =
+  match keys of
+    [] => false
+    x :: rest =>
+      if str_eq(key, x) then
+        true
+      else
+        find_key(key, rest)
+
+fn same_word(key : String) = str_cmp(key, key)
+
+fn main() =
+  let number = 42
+  let key = run_fresh(\() -> bound_name(fresh_binder("x")))
+  println(show(lookup_number(key, map_insert(key, number, map_empty))))
+  let text = concat("a", show(number))
+  println(show(lookup_text(key, map_insert(key, text, map_empty))))
+  println(show(find_key(text, ["other", text])))
+  println(same_word(text))
+  println(text)

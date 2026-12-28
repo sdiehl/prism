@@ -1,0 +1,5 @@
+type Box(a) = Empty | Full(a)
+
+fn main() =
+  let box = Full(40)
+  println(match box of { Empty => 0, Full(n) => n + 2 })

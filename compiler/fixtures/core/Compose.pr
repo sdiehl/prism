@@ -1,0 +1,7 @@
+fn increment(x : Int) = x + 1
+
+fn compose(f : (b) -> c, g : (a) -> b) : (a) -> c = \(x) -> f(g(x))
+
+fn main() =
+  let step = compose(increment, increment)
+  println(step(40))

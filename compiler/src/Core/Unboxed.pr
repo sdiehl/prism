@@ -1,0 +1,32 @@
+-- | The nominal spellings that carry unboxed products through checking and
+-- Core. A record's field names, in written order, are part of its spelling.
+import Data.String (str_join, starts_with, str_slice, split)
+
+let unboxed_record_prefix : String = "#Record:"
+
+-- | The spelling of an unboxed tuple.
+pub let unboxed_tuple : String = "#Tuple"
+
+-- | The spelling of an unboxed record with these fields in written order.
+pub fn unboxed_record(fields : List(String)) : String =
+  "{unboxed_record_prefix}{str_join(",", fields)}"
+
+-- | The field names of an unboxed record spelling, in written order.
+pub fn unboxed_fields(name : String) : Option(List(String)) =
+  let from = str_len(unboxed_record_prefix)
+  if not(starts_with(unboxed_record_prefix, name)) then
+    None
+  elif str_len(name) == from then
+    Some([])
+  else
+    Some(split(ord(','), str_slice(name, from, str_len(name))))
+
+-- | Whether a nominal spelling is an unboxed product.
+pub fn unboxed_product(name : String) : Bool =
+  name == unboxed_tuple || starts_with(unboxed_record_prefix, name)
+
+-- | The field names of an unboxed record spelling, or none for any other.
+pub fn unboxed_labels(name : String) : List(String) =
+  match unboxed_fields(name) of
+    Some(names) => names
+    None => []

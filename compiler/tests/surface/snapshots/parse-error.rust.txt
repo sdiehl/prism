@@ -1,0 +1,12 @@
+$ reference check Broken.pr
+status Proc.Exited(1)
+stdout:
+
+stderr:
+[E7100] Parse Error: unexpected '=' at line 1:10, expected 'borrow', 'true', 'false', '-', '(', ')', '[', identifier, ...
+   ╭─[ Broken.pr:1:10 ]
+   │
+ 1 │ fn main( = 1
+   │          ┬  
+   │          ╰── here
+───╯

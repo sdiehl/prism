@@ -1,0 +1,65 @@
+-- | Optimise checked Typed Core between linking and serialization.
+-- The caller owns the Fresh supply. Each pass gives every output binding
+-- a fresh identity, including copies of the same definition.
+import Core (CoreFn)
+import Control.Fresh (Fresh)
+import Data.List (map, foldl, append, zip)
+import Data.Index (index_by)
+import Data.Map (map_empty)
+import Optimize.Facts (inspect)
+import Optimize.Specialize (Definition, Worker, discover)
+import Optimize.Substitute (Pass, Simplify, Share, Specialize, Inline, scope)
+import Optimize.Traverse (rewrite_fn)
+import Syntax.Source (Span)
+
+-- | Expose known arguments, specialize once, then clean up beta redexes
+-- and expressions shared by their dominating bindings.
+pub let pipeline : List(Pass) =
+  [Simplify, Specialize, Inline, Simplify, Simplify, Share]
+
+-- | Pair a function with its original span and budget information.
+pub fn describe(pair : (CoreFn, Span)) =
+  let (f, span) = pair
+  Definition { fn_body = f, facts = inspect(f.body), span = span }
+
+-- | A new lexical use table and cost summary accompany each rewritten body.
+-- Duplicate definitions are refused by the linked verifier. Decline all
+-- cross-definition optimizations if the index is requested before that.
+pub fn definition_index(ds : List(Definition)) =
+  match index_by(\(d : Definition) -> d.fn_body.name, ds) of
+    Ok(index) => index
+    Err(_) => map_empty
+
+fn instantiate(
+  w : Worker,
+  workers : List(Worker),
+  index : Map(String, Definition)
+) : (CoreFn, Span) ! {Fresh} =
+  let d = w.source
+  let f = d.fn_body
+  let s = scope(Specialize, d, index, workers)
+  let env = { s | types = zip(f.variables, w.key.types), rows = zip(f.rows, w.key.rows) }
+  let body = rewrite_fn(env, f)
+  ({ body | name = w.name, variables = [], rows = [] }, d.span)
+
+-- | Independently runnable for differential checking of intermediate results.
+pub fn run_pass(
+  entries : List((CoreFn, Span)),
+  pass : Pass
+) : List((CoreFn, Span)) ! {Fresh} =
+  let ds = map(describe, entries)
+  let index = definition_index(ds)
+  let workers =
+    if pass == Specialize then
+      discover(ds, index)
+    else
+      []
+  let bodies = map(
+      \(d) -> (rewrite_fn(scope(pass, d, index, workers), d.fn_body), d.span),
+      ds,
+    )
+  append(bodies, map(\(w) -> instantiate(w, workers, index), workers))
+
+-- | Run the bounded pipeline with no dependency on the native backend.
+pub fn optimize(entries : List((CoreFn, Span))) : List((CoreFn, Span)) ! {Fresh} =
+  foldl(run_pass, entries, pipeline)

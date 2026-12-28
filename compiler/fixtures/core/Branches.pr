@@ -1,0 +1,18 @@
+effect Branch
+  branch() : Bool
+
+fn test() : Int ! {Branch} =
+  var x := 1
+  let flag = branch()
+  if flag then
+    x := 2
+    x
+  else
+    x
+
+fn main() =
+  let n =
+    handle test() with
+      branch() resume k => k(true) * 10 + k(false)
+      return x => x
+  println(n)

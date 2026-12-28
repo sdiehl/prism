@@ -1,0 +1,33 @@
+import Project (..)
+
+fn config() : Project =
+  { project("prism-in-prism", "0.1.0")
+  | authors = ["Stephen Diehl <stephen.m.diehl@gmail.com>"]
+  , maintainers = ["stephen.m.diehl@gmail.com"]
+  , license = "MIT"
+  , description = Some("A Prism compiler written in Prism.")
+  , entry = "compiler/src/Main.pr"
+  , dependencies = [
+        pinned_dependency(
+            "compiler-explain",
+            "prism-core-hash-v2:bf6503df91bbb4e504fc533b0fff9a5ad41dbcc57e5def1de7163210c96eb7a5",
+          ),
+        pinned_dependency(
+            "lint",
+            "prism-core-hash-v2:75c2081688fdee707885f1c631cecd903e5ae0ed6798dac37476477d08533a7e",
+          ),
+        pinned_dependency(
+            "llvm",
+            "prism-core-hash-v2:a0d1b35fe2c2d4f8ebb0ee517745566e88f2a14547dc417a337e7f74d95dfdc3",
+          ),
+        pinned_dependency(
+            "diagnostic",
+            "prism-core-hash-v2:7161108817e2f684ea0557588f60f04cee656f0101583e6693dece724580b6b1",
+          ),
+        pinned_dependency(
+            "terminal",
+            "prism-core-hash-v2:af842880368c8bddfa47b958541cc5b1d3ff0a7614b7c6b62131623f876477d1",
+          ),
+      ]
+  , lints = [lint_allow("L0203")]
+  }

@@ -1,0 +1,307 @@
+-- | Checked package surfaces and the usage summary share one semantic input.
+import Tool.Package (members, vendored, folder, package_root, target, on_disk)
+import Tool.Host (matching)
+import Tool.Atomic (publish_text)
+import Tool.Evidence (field, packet)
+import Store.Object (scheme)
+import Semantic.Namespace (Project, artifacts, namespace_root, Artifact)
+import Semantic.Interface (contract_parts)
+import Common.Refusal (reject, attempt, or_reject)
+import Driver.Worker (artifact_within)
+import Syntax.Ast (..)
+import Syntax.Parse (parse_source)
+import Syntax.Walk (expr_universe)
+import Data.Foldable (length, elem, any)
+import Data.String (str_join, split, str_repeat, pad_right, ends_with)
+import Data.List (..)
+import Data.Set (set_from_list, set_to_list)
+import Json (Json, JObj, JArr, JStr, JInt, JBool, encode)
+
+let version = "prism-usage-summary-v1"
+
+let columns = ["name", "noalloc", "discipline", "borrow", "row"]
+
+fn ground(file) =
+  if ends_with(".pr", file) || ends_with(".toml", file) then
+    folder(file)
+  elif file == "" then
+    "."
+  else
+    file
+
+fn has_state(d : Decl) =
+  any(
+      \(e) -> match e.node of { EVarDecl(_, _, _) => true, _ => false },
+      expr_universe(d.body),
+    )
+
+fn definition(item) =
+  match item of
+    IDecl { decl = d, .. } => [d]
+    _ => []
+
+fn usage_line(decls : List(Decl), a : Artifact) =
+  let (row, discipline, loan_bits) = contract_parts(a)
+  let name = a.name
+  let [d] = filter(\(item) -> item.name == name, decls)
+  else
+    reject("missing source declaration for {name}")
+  let loans =
+    if loan_bits == "" then
+      str_repeat("-", max(1, length(d.params)))
+    else
+      str_join("-", split(ord('.'), loan_bits))
+  [
+      name,
+      if d.is_no_alloc then "yes" else "no",
+      if discipline == "" then "-" else discipline,
+      loans,
+      row,
+    ]
+
+fn markdown(tier : String, rows) =
+  let base = map(\(s) -> max(byte_len("---"), byte_len(s)), columns)
+  let widths = foldl(
+      \(ws, row) -> zip_with(\(w, s) -> max(w, byte_len(s)), ws, row),
+      base,
+      rows,
+    )
+  let line = \(r) -> "| {str_join(" | ", zip_with(pad_right, r, widths))} |"
+  let bars = map(\(w) -> str_repeat("-", w), widths)
+  let table = str_join("\n", map(line, columns :: bars :: rows))
+  "# {version} (tier={tier})\n\n{table}\n"
+
+fn projection(raw, project : Project, format) =
+  let Ok(items) = parse_source(raw) else reject("invalid usage source")
+  let decls = concat_map(definition, items)
+  let tier =
+    if any(has_state, decls) then
+      "state-fusion"
+    else
+      "pure"
+  let defs = sort_by(\(a, b) -> cmp(a.name, b.name), project.definitions)
+  let rows = map(\(a) -> usage_line(decls, a), defs)
+  if format == "usage-summary-md" then
+    markdown(tier, rows)
+  elif format == "usage-summary-json" then
+    let definitions = map(\(r) -> JObj(zip(columns, map(JStr, r))), rows)
+    "{encode(JObj([("format", JStr(version)), ("tier", JStr(tier)), ("definitions", JArr(definitions))]))}\n"
+  else
+    let data = str_join("", map(\(r) -> "{str_join("\t", r)}\n", rows))
+    "# {version}\ttier={tier}\n# {str_join("\t", columns)}\n{data}"
+
+-- | Only publish after checking the exact source being summarized.
+pub fn summary(worker, lib, entry, roots, format) =
+  let raw = read_file(entry)
+  let text = artifact_within(worker, "semantic-bundle", entry, lib, roots)?
+  if raw /= read_file(entry) then
+    Err("usage source changed during check")
+  else
+    attempt(\() -> projection(raw, artifacts(text), format))
+
+-- | Write one checked usage golden through an atomic sibling replacement.
+pub fn accept_usage(worker, lib, source) =
+  let root = ground(source)
+  let aim = on_disk(
+      worker,
+      lib,
+      \() -> target(if ends_with(".pr", source) && not(ends_with("prism.pr", source)) then source else root),
+    )?
+  let output = summary(worker, lib, aim.entry, aim.roots, "usage-summary-md")?
+  let file = "{root}/usage-summary.md"
+  publish_text(file, output)?
+  println("wrote {file}")
+  Ok(())
+
+-- | Resolve the complete path and pinned dependency closure before reporting.
+pub fn licenses(worker, lib, source) =
+  let root = on_disk(worker, lib, \() -> package_root(ground(source)))?
+  let local = on_disk(worker, lib, \() -> members(root))?
+  let pinned = on_disk(worker, lib, \() -> vendored(root))?
+  let paths =
+    map(\(m) -> "{m.project.name}  {m.project.license}", drop(1, local))
+  let bundles = map(\(m) -> "{m.bundle.name}  {m.bundle.license}", pinned)
+  let rows = set_to_list(set_from_list(append(paths, bundles)))
+  println("Dependency licenses:")
+  if is_nil(rows) then
+    println("  (none)")
+  else
+    println("  {str_join("\n  ", rows)}")
+  Ok(())
+
+fn roots_at(root : String) =
+  if (file_exists("{root}/prism.pr") || file_exists("{root}/prism.toml")) then
+    Ok([root])
+  else
+    let first = matching(root, "*/prism.pr")?
+    let second = matching(root, "*/prism.toml")?
+    let dirs = set_to_list(set_from_list(map(folder, append(first, second))))
+    if is_nil(dirs) then
+      Err("no packages in {root}")
+    else
+      Ok(dirs)
+
+fn api_row(a : Artifact) =
+  JObj([
+      ("name", JStr(a.name)),
+      ("hash", JStr(a.address)),
+      ("scheme", JStr(scheme)),
+    ])
+
+fn pair(row) =
+  let JStr(name) = field(row, "name") else reject("missing public name")
+  let JStr(h) = field(row, "hash") else reject("missing public hash")
+  (name, h)
+
+fn moved(previous, entry) =
+  let (name, h) = entry
+  match assoc_get(previous, name) of
+    Some(old) if old /= h =>
+      [JObj([("name", JStr(name)), ("old", JStr(old)), ("new", JStr(h))])]
+    _ => []
+
+fn additional(before : List((String, String)), after : List((String, String))) =
+  map(
+      \(p) -> JStr(fst(p)),
+      filter(\(p) -> assoc_get(before, fst(p)) == None, after),
+    )
+
+fn changes(baseline, name, api) =
+  match baseline of
+    None => []
+    Some(rows) =>
+      let matches = filter(
+          \(p) -> match field(snd(p), "name") of { JStr(n) => n == name, _ => false },
+          rows,
+        )
+      let previous =
+        match matches of
+          [] => []
+          [(_, doc)] =>
+            let JArr(old) = field(doc, "public_api")
+            else
+              reject("missing baseline public_api")
+            map(pair, old)
+          _ => reject("ambiguous baseline package {name}")
+      let current = map(pair, api)
+      let added = additional(previous, current)
+      let removed = additional(current, previous)
+      let edits = concat_map(\(p) -> moved(previous, p), current)
+      let changed = not(is_nil(added) && is_nil(removed) && is_nil(edits))
+      [
+          (
+              "public_api_changes",
+              JObj([
+                  ("added", JArr(added)),
+                  ("removed", JArr(removed)),
+                  ("moved", JArr(edits)),
+                  ("changed", JBool(changed)),
+                ]),
+            ),
+        ]
+
+type Checked = Checked { name: String, root: String, drift: Bool, doc: Json }
+
+fn inspect_package(worker, lib, dir : String, baseline) =
+  let local = or_reject(on_disk(worker, lib, \() -> members(dir)))
+  let m :: _ = local else reject("missing project in {dir}")
+  let name = m.project.name
+  let aim = or_reject(on_disk(worker, lib, \() -> target(dir)))
+  let bundle = or_reject(
+      artifact_within(worker, "semantic-bundle", aim.entry, lib, aim.roots),
+    )
+  let project = artifacts(bundle)
+  let root = namespace_root(project)
+  let api = map(
+      api_row,
+      filter(\(a) -> elem(a.name, project.exports), project.definitions),
+    )
+  let file = "{dir}/usage-summary.md"
+  let usage =
+    if not(file_exists(file)) then
+      "not-run"
+    elif (read_file(file)
+        == projection(read_file(aim.entry), project, "usage-summary-md")) then
+      "passed"
+    else
+      "failed"
+  let gates = JObj([
+      ("check", JStr("passed")),
+      ("root", JStr("passed")),
+      ("dependency", JStr("passed")),
+      ("usage", JStr(usage)),
+      ("usage_format", JStr("usage-summary-md")),
+      ("docs", JStr("not-run")),
+      ("doctests", JStr("not-run")),
+      ("replay", JStr("not-run")),
+      ("example", JStr("not-run")),
+    ])
+  let doc = JObj(
+      append(
+          [("name", JStr(name)), ("gates", gates), ("public_api", JArr(api))],
+          changes(baseline, name, api),
+        ),
+    )
+  Checked { name = name, root = root, drift = usage == "failed", doc = doc }
+
+fn prior(file : String) =
+  if file == "" then
+    Ok(None)
+  elif not(file_exists(file)) then
+    Err("missing baseline {file}")
+  else
+    let doc = packet(read_file(file))?
+    let JStr(tag) = field(doc, "format") else Err("missing report format")
+    let JObj(rows) = field(doc, "packages")
+    else
+      Err("missing baseline packages")
+    if tag == "prism-check-world-v1" then
+      Ok(Some(rows))
+    else
+      Err("unexpected baseline format")
+
+-- | Compatibility is independent of usage drift unless both strict flags are set.
+pub fn check_world(worker, lib, source, opts) =
+  let (json, strict, usage, file) = opts
+  let root = ground(source)
+  let baseline = prior(file)?
+  let dirs = roots_at(root)?
+  let checked = attempt(
+      \() -> map(\(dir) -> inspect_package(worker, lib, dir, baseline), dirs),
+    )?
+  let names = set_to_list(set_from_list(map(\(p) -> p.name, checked)))
+  let roots = set_to_list(set_from_list(map(\(p) -> p.root, checked)))
+  if length(roots) /= length(checked) then
+    Err("duplicate package namespace")
+  else
+    let compatible = length(names) == length(checked)
+    let drift = any(\(p) -> p.drift, checked)
+    let verdict =
+      if compatible then
+        "compatible"
+      else
+        "incompatible"
+    let compatibility = JObj([
+        ("package_count", JInt(length(checked))),
+        ("unique_package_names", JInt(length(names))),
+        ("verdict", JStr(verdict)),
+      ])
+    let packages = JObj(map(\(p) -> (p.root, p.doc), checked))
+    if json then
+      println(encode(JObj([
+          ("format", JStr("prism-check-world-v1")),
+          ("root", JStr(root)),
+          ("packages", packages),
+          ("compatibility", compatibility),
+          ("validation", JObj([("scope", JStr("typecheck-only"))])),
+        ])))
+    else
+      let _shown = map(
+          \(p) -> println("{p.name}  {p.root}  usage drift: {p.drift}"),
+          checked,
+        )
+      println("{verdict}")
+    if strict && (not(compatible) || usage && drift) then
+      Err("package compatibility checks failed")
+    else
+      Ok(())

@@ -1,0 +1,9 @@
+import Data.List (map)
+
+fn log(x : Int) =
+  println(x)
+  x + 1
+
+fn main() =
+  let ys = map(log, [20, 20])
+  println(match ys of { x :: y :: _ => x + y, _ => 0 })

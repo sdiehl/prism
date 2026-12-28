@@ -1,0 +1,3 @@
+fn add_offset(n : Int) : (Int) -> Int = \(x) -> x + n
+
+fn main() = println(add_offset(15)(27))

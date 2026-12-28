@@ -1,0 +1,230 @@
+-- | Read a frozen store without creating a lock, shard or VERSION file.
+-- Reverse edges are an index, not proof of a complete transitive closure.
+import Store.Object (Definition, valid_digest, decode_definition, scheme)
+import Data.Bytes (bytes_to_string, read_bytes)
+import Data.List (flatten, map, filter, foldl, is_nil)
+import Data.Foldable (all, elem)
+import Data.String (str_slice, split, starts_with, str_join)
+import Data.Map (
+  map_keys, map_values, map_empty, map_insert, map_member, map_lookup,
+  map_lookup_default
+)
+import Common.Refusal (Refusal, reject, attempt, or_reject)
+import Json (JObj, JStr, JInt, JArr, JNull, encode)
+
+let newline = 10
+
+let tab = 9
+
+let space = 32
+
+let shard_width = 2
+
+let index_limit = 33554432
+
+-- | Validated names, reverse edges and class instances from a frozen root.
+pub type Index = Index {
+  root: String,
+  names: Map(String, String),
+  reverse_edges: Map(String, List(String)),
+  instances: Map((String, String), String)
+}
+
+-- | A rehashed object with its immediate neighbours and optional metadata.
+pub type Entry = Entry {
+  address: String,
+  definition: Definition,
+  dependants: List(String),
+  missing: List(String),
+  metadata: Option(String)
+}
+
+-- | Read a bounded UTF-8 store file or refuse an incomplete generation.
+pub fn store_text(file : String) =
+  if not(file_exists(file)) then
+    reject("incomplete store: missing {file}")
+  let Some(s) = bytes_to_string(read_bytes(file))
+  else
+    reject("invalid UTF-8 in {file}")
+  if byte_len(s) > index_limit then
+    reject("oversized store index")
+  s
+
+fn rows(root : String, kind : String) =
+  let content = store_text("{root}/index/{kind}")
+  match split(newline, content) of
+    header :: rest if header == "prism-store-{kind}\tv1" =>
+      map(\(s) -> split(tab, s), filter(\(s) -> s /= "", rest))
+    _ => reject("unknown {kind} index version")
+
+fn unique(
+  m : Map(k, a),
+  key : k,
+  value : a
+) : Map(k, a) ! {Refusal} given Ord(k) =
+  if map_member(key, m) then
+    reject("duplicate index key")
+  map_insert(key, value, m)
+
+fn add_name(m, fields) =
+  match fields of
+    [name, h] if name /= "" && valid_digest(h) => unique(m, name, h)
+    _ => reject("invalid name binding")
+
+fn add_edge(m, fields) =
+  match fields of
+    [h, refs] if valid_digest(h) =>
+      let uses =
+        if refs == "" then
+          []
+        else
+          split(space, refs)
+      if not(all(valid_digest, uses)) then
+        reject("invalid dependant address")
+      unique(m, h, uses)
+    _ => reject("invalid dependency index")
+
+fn add_instance(m, fields) =
+  match fields of
+    [cls, ty, h] if valid_digest(h) => unique(m, (cls, ty), h)
+    _ => reject("invalid canonical instance")
+
+fn present_rows(root, files : List(String), k) =
+  if elem("index/{k}", files) then
+    rows(root, k)
+  else
+    []
+
+-- | A cache may have no named definitions yet. Validate each present
+-- index with the same decoders used by semantic queries.
+pub fn retained(root, files : List(String)) =
+  attempt() fn
+    if store_text("{root}/VERSION") /= "{scheme}\nprism-store-v1\n" then
+      reject("unknown store version")
+    let edges = foldl(add_edge, map_empty, present_rows(root, files, "deps"))
+    flatten([
+        map_values(
+            foldl(add_name, map_empty, present_rows(root, files, "names")),
+          ),
+        map_keys(edges),
+        flatten(map_values(edges)),
+        map_values(
+            foldl(
+                add_instance,
+                map_empty,
+                present_rows(root, files, "canonical"),
+              ),
+          ),
+        map_values(
+            foldl(add_name, map_empty, present_rows(root, files, "refs")),
+          ),
+      ])
+
+fn load(root : String) =
+  if store_text("{root}/VERSION") /= "{scheme}\nprism-store-v1\n" then
+    reject("unknown store version")
+  let names = foldl(add_name, map_empty, rows(root, "names"))
+  let reverse_edges = foldl(add_edge, map_empty, rows(root, "deps"))
+  let instances = foldl(add_instance, map_empty, rows(root, "canonical"))
+  Index {
+    root = root,
+    names = names,
+    reverse_edges = reverse_edges,
+    instances = instances
+  }
+
+-- | Validate all path-bearing fields before reading any objects.
+pub fn open_index(root) = attempt(\() -> load(root))
+
+fn shard(root : String, kind : String, h : String) =
+  let prefix = str_slice(h, 0, shard_width)
+  let suffix = str_slice(h, shard_width, byte_len(h))
+  "{root}/{kind}/{prefix}/{suffix}"
+
+-- | Validate a package pin before using it as a store path.
+pub fn object_path(root, h) =
+  if not(valid_digest(h)) then
+    reject("invalid object digest")
+  shard(root, "objects", h)
+
+-- | Read a text object only after checking the address used for sharding.
+pub fn text_object(root, h) = store_text(object_path(root, h))
+
+fn metadata(path) =
+  if not(file_exists(path)) then
+    None
+  else
+    let text = store_text(path)
+    match split(newline, text) of
+      h :: name :: ty :: doc :: _ if h == "prism-store-meta\tv1" && starts_with("name\t", name) && starts_with("type\t", ty) && starts_with("doc\t", doc) =>
+        Some(text)
+      _ => reject("invalid metadata record")
+
+fn check_reverse(index : Index, caller, h) =
+  let uses = map_lookup_default(h, [], index.reverse_edges)
+  if not(elem(caller, uses)) then
+    reject("incomplete reverse edge {h} -> {caller}")
+
+fn read_entry(index : Index, h : String) =
+  if not(valid_digest(h)) then
+    reject("invalid object address")
+  let file = shard(index.root, "objects", h)
+  if not(file_exists(file)) then
+    reject("missing cache entry {h}")
+  let d = or_reject(decode_definition(h, read_bytes(file)))
+  -- Recursive calls appear in the body, but the name graph omits self edges.
+  let _checks = map(
+      \(dep) -> check_reverse(index, h, dep),
+      filter(\(dep) -> dep /= h, d.outgoing),
+    )
+  let unavailable = filter(
+      \(dep) -> not(file_exists(shard(index.root, "objects", dep))),
+      d.outgoing,
+    )
+  let meta = metadata(shard(index.root, "meta", h))
+  Entry {
+    address = h,
+    definition = d,
+    dependants = map_lookup_default(h, [], index.reverse_edges),
+    missing = unavailable,
+    metadata = meta
+  }
+
+-- | Resolve an indexed name or an explicit digest. Absence never triggers a build.
+pub fn lookup_entry(index : Index, name : String) =
+  let address = map_lookup_default(name, name, index.names)
+  if valid_digest(address) then
+    attempt(\() -> read_entry(index, address))
+  else
+    Err("unknown definition {name}")
+
+-- | Canonical instance addresses belong to the instance index. They do
+-- not necessarily have a corresponding definition in the object cache.
+pub fn instance_address(index : Index, cls, ty) =
+  map_lookup((cls, ty), index.instances)
+
+-- | Render one query without traversing its transitive closure.
+pub fn describe(entry : Entry, json) =
+  let d = entry.definition
+  if json then
+    encode(JObj([
+        ("schema", JStr("prism.store-definition/1")),
+        ("address", JStr(entry.address)),
+        ("target", JInt(d.target)),
+        ("members", JArr(map(JStr, d.members))),
+        ("contracts", JArr(map(JStr, d.contracts))),
+        ("dependencies", JArr(map(JStr, d.outgoing))),
+        ("dependants", JArr(map(JStr, entry.dependants))),
+        ("missing", JArr(map(JStr, entry.missing))),
+        (
+            "metadata",
+            match entry.metadata of { Some(s) => JStr(s), None => JNull },
+          ),
+      ]))
+  else
+    let warning =
+      if is_nil(entry.missing) then
+        ""
+      else
+        "\nmissing {str_join(", ", entry.missing)}"
+    "{entry.address} member {d.target}\ngroup {str_join(", ", d.members)}\ndependencies {str_join(", ", d.outgoing)}\ndependants {str_join(", ", entry.dependants)}{warning}"

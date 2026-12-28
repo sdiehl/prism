@@ -1,0 +1,48 @@
+#!/usr/bin/env bash
+# Compile the worker once, then use the same image for the book's typed examples.
+set -euo pipefail
+root=$(cd "$(dirname "$0")/../.." && pwd)
+cd "$root"
+export PRISM_DOC_COMPILER="${PRISM_DOC_COMPILER:-$root/compiler}"
+export PRISM_DOC_IMAGE="${PRISM_DOC_IMAGE:-$PRISM_DOC_COMPILER/target/standalone}"
+export PRISM_MDBOOK_STRICT=1
+if [[ ! -x "$PRISM_DOC_IMAGE/bin/frontend" ]]; then
+    echo "Build the docs compiler with just standalone in $PRISM_DOC_COMPILER or set PRISM_DOC_IMAGE." >&2
+    exit 1
+fi
+export PRISM_DOC_REFERENCE="$root/target/reference"
+reference=(python3 "$PRISM_DOC_COMPILER/scripts/reference.py" --frontend "$PRISM_DOC_IMAGE/bin/frontend" --lib lib)
+case ${1:-build} in
+    index) exec "${reference[@]}" --index web/public/stdlib-index.json ;;
+    check) "${reference[@]}" --out "$PRISM_DOC_REFERENCE/stdlib"
+           exec mdbook build docs ;;
+    serve|build|web) ;;
+    *) echo "usage: $0 [build|serve|check|index|web]" >&2; exit 2 ;;
+esac
+"${reference[@]}" --out "$PRISM_DOC_REFERENCE/stdlib" --index web/public/stdlib-index.json
+python3 "$PRISM_DOC_COMPILER/scripts/browser.py" "$PRISM_DOC_IMAGE" docs/src --packages packages --lib lib
+(cd web && pnpm install --frozen-lockfile && pnpm run build)
+# Remove legacy worker files and stale hashed chunks from previous builds.
+rm -f docs/src/pkg/{prism.js,prism_bg.wasm,warm.js,worker.js}
+if [[ ${1:-build} == web ]]; then
+    cp -R docs/src/pkg web/dist/
+    # The standalone preview serves both entry points from the same directory.
+    for page in index.html viewer.html; do
+        sed 's|href="../play/"|href="./"|g; s|href="../viewer/"|href="./viewer.html"|g' \
+            "web/dist/$page" > "web/dist/$page.tmp"
+        mv "web/dist/$page.tmp" "web/dist/$page"
+    done
+    exit 0
+fi
+rm -rf docs/src/play/assets
+mkdir -p docs/src/play
+cp web/dist/index.html web/dist/prism.png docs/src/play/
+cp -R web/dist/assets docs/src/play/
+# The viewer and playground share the Vite bundle in both serve and Pages builds.
+mkdir -p docs/src/viewer
+sed 's|\./assets/|../play/assets/|g' web/dist/viewer.html > docs/src/viewer/index.html
+cp web/dist/prism.png web/dist/stdlib-index.json docs/src/viewer/
+if [[ ${1:-build} == serve ]]; then
+    exec mdbook serve docs --open
+fi
+mdbook build docs

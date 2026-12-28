@@ -1,0 +1,8 @@
+"abc" : String ! {IO, FileSystem}
+"abc" : String
+true : Bool ! {FileSystem}
+20 : Int
+21 : Int
+42 : Int
+ok
+5 : Int

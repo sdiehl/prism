@@ -1,0 +1,137 @@
+import Ownership.Names (unique)
+import Common.Refusal (attempt)
+import Data.Map (map_empty)
+import Lowered (..)
+import Optimize.Graph (graph, Summary, proven, callers)
+import Optimize.Constants (Number, fold_int)
+import Optimize.Late (simplify_body)
+import Test (expect_equal)
+
+fn row(name, ok, edges) = (name, Summary { local = ok, calls = edges })
+
+test fn invalidate_recursive_component() =
+  let a = row("a", true, ["b"])
+  let b = row("b", true, ["a", "leaf"])
+  let good = graph([a, b, row("leaf", true, [])])
+  expect_equal(["a", "b", "leaf"], proven(good))
+  expect_equal(["b"], callers(good, "leaf"))
+  expect_equal([], proven(graph([a, b])))
+  expect_equal([], proven(graph([a, b, row("leaf", false, [])])))
+  expect_equal([], proven(graph([a, a])))
+
+test fn preserve_faults_and_promotion() =
+  expect_equal(None, fold_int("Div", 1, 0))
+  expect_equal(None, fold_int("Rem", 1, 0))
+  expect_equal(None, fold_int("Add", 4611686018427387903, 1))
+  expect_equal(None, fold_int("Mul", 4611686018427387903, 3))
+  expect_equal(Some(Number(-2)), fold_int("Div", -7, 3))
+  expect_equal(Some(Number(-1)), fold_int("Rem", -7, 3))
+  expect_equal(None, fold_int("Addf", 1, 1))
+
+fn increment_op(a) = BinaryOp("Add", Owned(a), Owned(Immediate(tagged(1))))
+
+test fn propagate_before_ownership() =
+  let dead = Primitive("Trap", [])
+  let test_word =
+    BinaryOp("Lt", Owned(NamedLocal("n")), Owned(Immediate(tagged(0))))
+  let branch = Choose(NamedLocal("ok"), increment_op(NamedLocal("n")), dead)
+  let body =
+    Bind(Yield(Immediate(tagged(-3))), "n", Bind(test_word, "ok", branch))
+  match simplify_body(body) of
+    Yield(Immediate(w)) => expect_equal(tagged(-2), w)
+    _ => expect_equal(true, false)
+
+test fn keep_effects_and_captures() =
+  let run = Bind(Primitive("Newline", []), "u", Yield(NamedLocal("u")))
+  let kept = Bind(Yield(Immediate(3)), "x", Yield(Closure(4, ["x"])))
+  match ((
+        simplify_body(run),
+        simplify_body(kept),
+        simplify_body(increment_op(Immediate(0))),
+      )) of
+    (Primitive(op, []), Bind(_, x, Yield(Closure(_, [y]))), BinaryOp(_, _, _)) =>
+      expect_equal(("Newline", "x", "x"), (op, x, y))
+    _ => expect_equal(true, false)
+
+test fn share_only_dominating_arithmetic() =
+  let add = increment_op(NamedLocal("arg"))
+  let branch = Choose(
+      NamedLocal("flag"),
+      Bind(add, "a", Bind(add, "b", Direct("pair", [
+          NamedLocal("a"),
+          NamedLocal("b"),
+        ]))),
+      add,
+    )
+  match simplify_body(branch) of
+    Choose(_, Bind(_, x, Bind(Yield(NamedLocal(y)), _, _)), BinaryOp(_, _, _)) =>
+      expect_equal(x, y)
+    _ => expect_equal(true, false)
+
+-- Only closed, safe immediate chains are required to normalize in one pass.
+fn closed_answer(a : Action) =
+  match a of
+    Yield(Immediate(w)) => Some(w)
+    _ => None
+
+fn check_immediate(n) =
+  let input =
+    Bind(Yield(Immediate(tagged(n))), "x", increment_op(NamedLocal("x")))
+  let once = simplify_body(input)
+  expect_equal(Some(tagged(n + 1)), closed_answer(once))
+  expect_equal(closed_answer(once), closed_answer(simplify_body(once)))
+
+test fn immediate_normal_forms_are_idempotent() =
+  check_immediate(-7)
+  check_immediate(0)
+  check_immediate(41)
+
+-- The same arithmetic expression occurs twice. Canonicalization resolves the
+-- alias introduced by CSE and rejects references to unbound local names.
+fn shared_shape(arg, x, y, capture) =
+  let add = increment_op(NamedLocal(arg))
+  let pair =
+    Direct("pair", [NamedLocal(x), NamedLocal(if capture then arg else y)])
+  let body = Bind(add, x, Bind(add, y, pair))
+  let layout =
+    Layout {
+      word = 8,
+      header = 8,
+      tag = 0,
+      static_cell = 0,
+      string_tag = 0,
+      math = map_empty,
+      builtins = map_empty,
+      runtime = []
+    }
+  let entry = Entry { name = "f", params = [arg], body = simplify_body(body) }
+  let p =
+    Program {
+      layout = layout,
+      entries = [entry],
+      lambdas = [],
+      strings = [],
+      applications = []
+    }
+  match attempt(\() -> unique(p)) of
+    Ok(q) =>
+      match q.entries of
+        [e] =>
+          match e.body of
+            Bind(
+              BinaryOp(op, Owned(NamedLocal(a)), Owned(Immediate(n))),
+              b,
+              Direct(f, [NamedLocal(l), NamedLocal(r)])
+            ) =>
+              Some((e.params, [op, a, show(n), b, f, l, r]))
+            _ => None
+        _ => None
+    Err(_) => None
+
+test fn sharing_commutes_with_alpha_renaming() =
+  let base = shared_shape("arg", "x", "y", false)
+  let fresh = shared_shape("input", "first", "second", false)
+  let changed = shared_shape("input", "first", "second", true)
+  expect_equal(true, base /= None)
+  expect_equal(base, fresh)
+  expect_equal(false, base == changed)

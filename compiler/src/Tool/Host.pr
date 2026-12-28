@@ -1,0 +1,124 @@
+-- | Host utilities are always invoked with literal argv, never a shell command.
+import Reports.Process (failure)
+import Proc (Command, command, run_proc, collect, text, check)
+import Toolchain (locate, describe)
+import Shell (search_path)
+import Path (Path, path, path_str, parent, file_name, join, relative)
+import Filesystem (
+  Fs, FsError, Entry, Directory, run_filesystem, make_dir, remove_all,
+  fresh_dir, list_dir, discover, explain
+)
+import Glob (glob)
+import Data.List (map, append)
+
+-- | Read an optional toolchain override.
+pub fn setting(name, fallback) =
+  let value = getenv(name)
+  if value == "" then
+    fallback
+  else
+    value
+
+-- | The C compiler as one absolute path, so every link in a run uses the same
+-- program. `PRISM_CC` is an absolute path or a bare name on the search path.
+pub fn c_compiler() : Result(String, String) =
+  match (locate(
+        "compiler",
+        getenv("PRISM_CC"),
+        ["clang"],
+        search_path(getenv("PATH")),
+      )) of
+    Ok(p) => Ok(path_str(p))
+    Err(e) => Err(describe(e))
+
+-- | An unconfigured program on the search path.
+pub fn search_tool(name : String) : Result(String, String) =
+  match locate(name, "", [name], search_path(getenv("PATH"))) of
+    Ok(p) => Ok(path_str(p))
+    Err(e) => Err(describe(e))
+
+-- | Run a child and retain diagnostics on failure.
+pub fn run(cmd : Command) =
+  let output = run_proc(\() -> collect(cmd))
+  match check(output) of
+    Ok(buf) =>
+      match text(buf) of
+        Some(s) => Ok(s)
+        None => Err("invalid output from {cmd.program}")
+    Err(status) =>
+      match text(output.err) of
+        Some(s) => Err("{failure(cmd.program, status)} {s}")
+        None => Err(failure(cmd.program, status))
+
+-- | Invoke a host tool by absolute path.
+pub fn utility(program, arguments) = run(command(program, arguments))
+
+fn host_path(s : String) : Result(Path, String) =
+  match path(s) of
+    Ok(p) => Ok(p)
+    Err(_) => Err("invalid path {s}")
+
+fn told(answer : Result(a, FsError)) : Result(a, String) =
+  match answer of
+    Ok(x) => Ok(x)
+    Err(e) => Err(explain(e))
+
+-- | Create `dir` and every missing parent.
+pub fn ensure_dir(dir : String) =
+  let p = host_path(dir)?
+  told(run_filesystem(\() -> make_dir(p)))
+
+-- | Remove `place` and everything under it.
+pub fn remove_tree(place : String) =
+  let p = host_path(place)?
+  told(run_filesystem(\() -> remove_all(p)))
+
+-- | Create a private working directory named `prefix` and a suffix nobody
+-- else holds.
+pub fn fresh(prefix : String) =
+  let p = host_path(prefix)?
+  match (parent(p), file_name(p)) of
+    (Some(dir), Some(name)) =>
+      match run_filesystem(\() -> fresh_dir(dir, name)) of
+        Ok(made) => Ok(path_str(made))
+        Err(e) => Err(explain(e))
+    _ => Err("invalid temporary directory")
+
+-- | The regular files below `root` that match `shape`, each with `root` in
+-- front.
+pub fn matching(root : String, shape : String) =
+  let top = host_path(root)?
+  match glob(shape) of
+    Err(_) => Err("invalid pattern {shape}")
+    Ok(wanted) =>
+      match run_filesystem(\() -> discover(top, [wanted], [])) of
+        Ok(found) => Ok(map(\(p) -> path_str(join(top, p)), found))
+        Err(e) => Err(explain(e))
+
+-- | Everything below `dir` that is not a directory, links included, as names
+-- relative to `dir`.
+pub fn holdings(dir : String) =
+  let top = host_path(dir)?
+  told(run_filesystem(\() -> held(top, "")))
+
+fn held(dir : Path, under : String) : Result(List(String), FsError) ! {Fs} =
+  match list_dir(dir) of
+    Err(e) => Err(e)
+    Ok(entries) => held_in(dir, under, entries, [])
+
+fn held_in(
+  dir : Path,
+  under : String,
+  entries : List(Entry),
+  found : List(String)
+) : Result(List(String), FsError) ! {Fs} =
+  match entries of
+    [] => Ok(found)
+    entry :: rest =>
+      let name = "{under}{entry.name}"
+      if entry.kind == Directory then
+        match held(join(dir, relative([entry.name])), "{name}/") of
+          Err(e) => Err(e)
+          Ok(inner) => held_in(dir, under, rest, append(inner, found))
+      else
+        held_in(dir, under, rest, Cons(name, found))

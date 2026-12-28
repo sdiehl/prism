@@ -1,0 +1,924 @@
+-- | Diagnostic pages keyed by their public codes.
+import Data.String (starts_with, str_slice)
+
+let digits = 4
+
+let middle_start = 6000
+
+let late_start = 7000
+
+-- | Accept a bare four-digit number or a prefixed code.
+pub fn diagnostic_page(code : String) : Option(String) =
+  let n = byte_len(code)
+  let raw =
+    if n == digits then
+      code
+    elif (n == digits + 1 && (starts_with("E", code) || starts_with("e", code))) then
+      str_slice(code, 1, n)
+    else
+      ""
+  let Some(number) = parse_int(raw) else None
+  if show(number) /= raw then
+    None
+  else
+    page(number)
+
+fn page(number : Int) : Option(String) =
+  if number < middle_start then
+    early_page(number)
+  elif number < late_start then
+    middle_page(number)
+  else
+    late_page(number)
+
+fn early_page(number : Int) : Option(String) =
+  match number of
+    1000 =>
+      Some(
+          "E1000: polymorphic recursion without a signature\n\nA recursion group is checked monomorphically: inside the group, every\nrecursive call must use the one type the checker guessed for the\ndefinition. This function calls itself at two different types, which is\npolymorphic recursion, and inference cannot discover it unaided.\n\nExample:\n\n    fn walk(x) =\n      walk(1) + walk(\"s\")\n\nFix: Give the function an explicit signature (parameter and return annotations), or make every recursive call use one type.\n",
+        )
+    1001 =>
+      Some(
+          "E1001: unknown type\n\nA type annotation names a type no declaration in scope defines. Either the\n`type` declaration is missing, the module exporting it was never\nimported, or the name is misspelled. When a declared name is close, the\ndiagnostic suggests it.\n\nExample:\n\n    fn f(x : Widget) : Int =\n      0\n\nFix: Declare the type, import the module that exports it, or correct the spelling.\n",
+        )
+    1002 =>
+      Some(
+          "E1002: too many type arguments\n\nA type constructor was applied to more arguments than it declares\nparameters. `Option` takes one parameter, so `Option(Int, Bool)` supplies\none too many. The arity comes from the `type` declaration, so this is a\ndisagreement between the annotation and that declaration.\n\nExample:\n\n    fn f(x : Option(Int, Bool)) : Int =\n      0\n\nFix: Drop the extra arguments, or nest them in a type that does take them, such as a tuple.\n",
+        )
+    1003 =>
+      Some(
+          "E1003: kind mismatch in a type argument\n\nType parameters carry kinds: `Type` for ordinary types, `Row` for effect\nrows, `Nat` for dimension literals. This argument's syntax fixes it at one\nkind while the constructor's parameter demands another, and a row literal\nsuch as `\{IO\}` has no representation where a plain type is expected. A\nbare type variable stays legal anywhere, since inference pins its kind.\n\nExample:\n\n    fn f(x : Option(\{IO\})) : Int =\n      0\n\nFix: Supply an argument of the declared kind, and write an effect row in an effect annotation (`! \{IO\}`), where a row belongs.\n",
+        )
+    1004 =>
+      Some(
+          "E1004: polymorphic type as a type argument\n\nA type parameter ranges over monomorphic types, so a `forall` cannot be\npassed as one. Prism does have higher-rank types, but only in function\nargument and result positions and in declared data fields, not underneath\nan arbitrary type constructor.\n\nExample:\n\n    fn f(x : List(forall a. a -> a)) : Int =\n      0\n\nFix: Wrap the polymorphic type in a data type with a polymorphic field, and use that data type as the argument.\n",
+        )
+    1005 =>
+      Some(
+          "E1005: integer literal out of range\n\nThe literal does not fit the fixed-width integer type its context demands.\n`I64` tops out at 2^63 - 1 and `U64` at 2^64 - 1. The check reads the\nwritten literal, before any arithmetic runs on it.\n\nExample:\n\n    fn f() : U64 =\n      99999999999999999999999\n\nFix: Use a value inside the type's range, or use `Int`, which is arbitrary precision.\n",
+        )
+    1006 =>
+      Some(
+          "E1006: unknown record constructor\n\nThe brace form `C \{ field = value \}` builds a record, and `C` must be a\nconstructor some `type` declaration in scope introduces. No declaration\nhere does.\n\nExample:\n\n    fn main() : Unit ! \{IO\} =\n      println(Point \{ x = 1, y = 2 \})\n\nFix: Declare the record type, import the module that exports it, or correct the spelling.\n",
+        )
+    1007 =>
+      Some(
+          "E1007: constructor is not a record constructor\n\nThe constructor exists but was declared positionally, as `Circle(Int)`,\nrather than with named fields, as `Circle \{ radius: Int \}`. Only a\nconstructor with named fields accepts the brace form.\n\nExample:\n\n    type Shape = Circle(Int) | Square(Int)\n    \n    fn main() : Unit ! \{IO\} =\n      println(Circle \{ radius = 1 \})\n\nFix: Apply the constructor positionally (`Circle(1)`), or redeclare it with named fields.\n",
+        )
+    1008 =>
+      Some(
+          "E1008: missing fields in record construction\n\nBuilding a record sets every field. The listed fields are fewer than the\nconstructor declares, and Prism supplies no implicit defaults: a\nhalf-built record would be readable at a field nothing ever wrote.\n\nExample:\n\n    type Point = Point \{ x: Int, y: Int \}\n    \n    fn main() : Unit ! \{IO\} =\n      println(Point \{ x = 1 \})\n\nFix: Set the missing fields, or build from an existing value with the update form `Point \{ ..p, x = 1 \}`.\n",
+        )
+    1009 =>
+      Some(
+          "E1009: field access on a non-record type\n\n`e.name` reads a field, so `e` must have a record type. The receiver's type\nhere has no fields at all. A receiver whose type is still unsolved reports\nthe same way, since the checker cannot find a field on a type it does not\nyet know.\n\nExample:\n\n    fn f(x : Int) : Int =\n      x.field\n\nFix: Access a field of a record-typed value, or annotate the receiver so its record type is known.\n",
+        )
+    1010 =>
+      Some(
+          "E1010: conflicting record update paths\n\nA record update may name several paths at once, but no path may be a prefix\nof another. Setting `pos` and `pos.x` in one update leaves the result\ndependent on which of the two runs first, and Prism will not pick an order\nfor you.\n\nExample:\n\n    type Vec2 = Vec2 \{ x: Int, y: Int \}\n    type Box = Box \{ pos: Vec2, n: Int \}\n    \n    fn main() : Unit ! \{IO\} =\n      let b = Box \{ pos = Vec2 \{ x = 1, y = 2 \}, n = 0 \}\n      println(\{ b | pos = Vec2 \{ x = 0, y = 0 \}, pos.x = 7 \})\n\nFix: Merge the overlapping updates into one path, or sequence them as two separate updates so the order is written down.\n",
+        )
+    1011 =>
+      Some(
+          "E1011: internal: optic path step survived desugaring\n\nOptic steps (`each`, `[i]`, `?Ctor`, `(each where p)`) are lowered to plain\nfield paths during desugaring, so the typechecker only ever sees `.field`\nsteps in an update path. A surviving step means the desugarer left one\nbehind, which is a compiler bug rather than anything the program did.\n\nExample:\n\n    -- Not reachable from source: a backstop asserting the desugarer lowered\n    -- every optic step before the typechecker walks the path.\n\nFix: Report the program that produced it; no change to the source is the right repair.\n",
+        )
+    1012 =>
+      Some(
+          "E1012: update path descends into a non-record\n\nA record update path walks one field at a time, and each step needs a record\nto descend into. This segment tried to continue through a value whose type\nhas no fields, so there is nothing of that name to reach.\n\nExample:\n\n    type Box = Box \{ n: Int \}\n    \n    fn main() : Unit ! \{IO\} =\n      let b = Box \{ n = 1 \}\n      println(\{ b | n.x = 7 \})\n\nFix: End the path at the last record-typed field, or give that field a record type.\n",
+        )
+    1013 =>
+      Some(
+          "E1013: update path through a multi-constructor type\n\nDescending through a field means taking a value apart and rebuilding it, so\nthe compiler must know which constructor it holds. A type with several\nconstructors gives no single answer at compile time, so a plain field path\ncannot pass through one.\n\nExample:\n\n    type Shape = Circle \{ radius: Int \} | Square \{ side: Int \}\n    \n    fn main() : Unit ! \{IO\} =\n      let s = Circle \{ radius = 1 \}\n      println(\{ s | radius = 5 \})\n\nFix: Match on the constructor first, or focus one alternative with a `?Ctor` step in the path.\n",
+        )
+    1014 =>
+      Some(
+          "E1014: type does not support indexed assignment\n\n`a[i] := v` writes through an index, supported by `Array`, `List`, `HashMap`,\n`FloatBuf`, `IntBuf`, `Matrix`, and `Tensor`. This receiver supports reading but not\nfor writing: `s[i]` on a `String` yields a byte, yet a string is an\nimmutable sequence with no in-place write.\n\nExample:\n\n    fn main() : Unit ! \{IO\} =\n      var s := \"abc\"\n      s[0] := 65\n      println(s)\n\nFix: Build a new value instead of writing in place, or hold the data in a container that supports writes, such as `Array`.\n",
+        )
+    1015 =>
+      Some(
+          "E1015: negation of an unsigned value\n\nUnary minus is defined on `Int`, `I64`, and `Float`. `U64` has no negative\nvalues, so negating one has no meaning, and wrapping around to a very\nlarge positive would be a silent wrong answer rather than a result.\n\nExample:\n\n    fn f(x : U64) : U64 =\n      -x\n\nFix: Convert to a signed type before negating, or express the intent as a subtraction from a larger value.\n",
+        )
+    1016 =>
+      Some(
+          "E1016: wrong number of arguments\n\nThe call supplies more arguments than the function takes. Supplying fewer is\nnot this error: a partial application is a value, and its function type is\nwhat a later mismatch would report. Supplying more is an error because the\nfully applied result is not itself a function.\n\nExample:\n\n    fn add(x : Int, y : Int) : Int =\n      x + y\n    \n    fn main() : Int =\n      add(1, 2, 3)\n\nFix: Pass exactly as many arguments as the signature declares.\n",
+        )
+    1017 =>
+      Some(
+          "E1017: call of a non-function\n\nThe expression in call position has a type that is not a function type, so\nthere is nothing to apply. Usually this is a stray pair of parentheses\naround a value, or a local binding shadowing the function of the same\nname.\n\nExample:\n\n    fn f(x : Int) : Int =\n      x(1)\n\nFix: Remove the call, or apply the function that was meant, checking that no local binding shadows it.\n",
+        )
+    1018 =>
+      Some(
+          "E1018: unboxed values are not lowered\n\nThe unboxed surface (`#(...)`, `#\{...\}`, `.#field`) parses and typechecks,\nbut a projection the checker could not resolve has no known layout, and\nelaboration refuses rather than guess one. The typechecker normally\nreports the underlying problem first, so this fires as a backstop.\n\nExample:\n\n    -- A backstop: an unboxed projection reached elaboration with no recorded\n    -- field resolution, so no layout is known for it.\n\nFix: Annotate the receiver so the projection resolves, or use a boxed tuple or a declared record type instead of the unboxed form.\n",
+        )
+    1019 =>
+      Some(
+          "E1019: bad `OrNull` element type\n\n`OrNull(T)` packs \"a `T` or nothing\" into one machine word by reserving the\nnull word, so `T` must never occupy that word itself. Heap types, tuples,\napplied datatypes, and the tagged scalars (`Int`, `I64`, `U64`, `Bool`,\n`String`) qualify. `Unit`, `Float`, `Char`, a function type, a nested\n`OrNull`, and an element type inference never pinned do not.\n\nExample:\n\n    fn f(x : OrNull(Float)) : Int =\n      0\n\nFix: Use `Option(T)` when the element type does not qualify, or add an `OrNull(T)` annotation so the element is a concrete qualifying type.\n",
+        )
+    1020 =>
+      Some(
+          "E1020: type variable used at two kinds\n\nOne signature is one scope, and a type variable in it has exactly one kind.\nHere the same name stands once for an ordinary type (a parameter's type)\nand once for an effect row (a row tail). Those are different kinds, so one\nvariable cannot be both.\n\nExample:\n\n    fn f(x : e, g : (Int) -> Int ! \{IO | e\}) : Int =\n      0\n\nFix: Rename one use so the type variable and the row variable are distinct names.\n",
+        )
+    1021 =>
+      Some(
+          "E1021: typed hole\n\n`?name` is a deliberate hole. The checker types the program around it and\nthen reports what would have to go there: the expected type, the effects\npermitted at that position, how many bindings are in scope, and every\nin-scope binding whose type fits (marked `exact` when it matches the\nexpected type exactly). A hole is always an error, so a program holding\none never compiles; it is a question put to the checker, not a value.\n\nExample:\n\n    fn f(x : Int) : Int =\n      ?rest\n\nFix: Replace the hole with an expression of the reported type; the listed candidates are the in-scope bindings that would typecheck there.\n",
+        )
+    1022 =>
+      Some(
+          "E1022: type mismatch\n\nThe central type error: the surrounding context demanded one type (an\nannotation, a parameter's type, the other branch of an `if`) and the\nexpression produced another. The message names both, and the `in ...`\nframes say which definition was under check when it happened.\n\nExample:\n\n    fn f() : Int =\n      true\n\nFix: Change the expression to produce the expected type, or change the annotation to the type the expression really has.\n",
+        )
+    1023 =>
+      Some(
+          "E1023: partial field projection\n\nA plain `value.field` projection carries evidence for one record constructor.\nThe receiver's datatype has several constructors, so that evidence cannot\ncover every value of the receiver type, even when every constructor declares\na same-typed field with that name.\n\nExample:\n\n    type Shape = Circle \{ size: Int \} | Square \{ size: Int \}\n    fn size(s : Shape) : Int = s.size\n\nFix: Pattern-match the receiver and read the field in each record-constructor arm. A plain projection is available only on a single-constructor record.\n",
+        )
+    1024 =>
+      Some(
+          "E1024: record spread from an unrefined sum\n\nA constructor spread such as `Circle \{ ..shape, radius = 2 \}` takes its\nunchanged fields from the named constructor. The base type has several\nconstructors, so its value is not known to have that layout.\n\nExample:\n\n    type Shape = Circle \{ radius: Int \} | Square \{ side: Int \}\n    fn resize(s : Shape) : Shape = Circle \{ ..s, radius = 2 \}\n\nFix: Use a `?Circle` optic update to leave other constructors unchanged, or match the constructor and rebuild it from the fields bound by the pattern.\n",
+        )
+    1098 =>
+      Some(
+          "E1098: type mismatch (no enclosing definition)\n\nThe same failure E1022 reports, printed from a checker path that had not\nattached a definition frame. A mismatch moves onto E1022 as it gains that\ncontext, so E1098 is what one prints when it escapes with no enclosing\ndefinition at all.\n\nExample:\n\n    -- The same mismatch E1022 describes, reported before any enclosing\n    -- definition frame is attached. See `prism explain E1022`.\n\nFix: Read it exactly as E1022: reconcile the expression with the expected type.\n",
+        )
+    1099 =>
+      Some(
+          "E1099: type is not indexable\n\n`a[i]` is defined on `Array`, `List`, `HashMap`, `String`, `FloatBuf`, `IntBuf`, `Matrix` and `Tensor`. The\nreceiver's type is none of those, so there is no indexing operation to\nreach for.\n\nExample:\n\n    fn f(x : Int) : Int =\n      x[0]\n\nFix: Index one of the container types, or replace the index with a field access or a function call that fits the receiver.\n",
+        )
+    1998 =>
+      Some(
+          "E1998: type error with no dedicated code\n\nThe catch-all for checker and elaboration failures that have not yet earned\ntheir own code; the message carries the specific complaint. The most\ncommon one is a `print`, `println`, or `\"\{x\}\"` interpolation whose\nargument type is still a rigid type variable: with no static type, no\nprinter can render the value, and guessing one would make output depend\non which backend ran the program.\n\nExample:\n\n    fn label(x : a) : String =\n      \"value: \{x\}\"\n    \n    fn main() : Unit ! \{IO\} =\n      println(label(1))\n\nFix: Follow the message. For the polymorphic-print case, take a `Show` constraint and call `show(x)`, or annotate the argument with a concrete type.\n",
+        )
+    2000 =>
+      Some(
+          "E2000: unbound variable\n\nThe name has no binder in scope: no parameter, no `let`, no top-level\ndefinition, and no import provides it. Top-level names share one flat\nnamespace, so a name defined in another module needs that module\nimported. When something in scope is spelled close by, the diagnostic\nsuggests it.\n\nExample:\n\n    fn main() : Int =\n      nope\n\nFix: Define or import the name, or correct the spelling to one already in scope.\n",
+        )
+    2099 =>
+      Some(
+          "E2099: scope error with no dedicated code\n\nResolution failures other than a plain unbound variable land here, each with\nits own message: a qualified name whose module prefix was never imported,\nor a `pub` export naming a definition the module does not actually have.\n\nExample:\n\n    fn main() : Unit ! \{IO\} =\n      println(Widget.build(1))\n\nFix: Import the module the qualifier names, drop the qualifier if the name is local, or remove the export of a definition that does not exist.\n",
+        )
+    3000 =>
+      Some(
+          "E3000: constrained function without full annotations\n\nA function with a `given` clause is resolved against its declared signature: the compiler reads the constraint off the annotation and hands the caller an instance for it. Inference cannot fill that in, because the constraint has to be checked before the body is inferred. This function carries constraints but leaves a parameter type or its return type unwritten.\n\nExample:\n\n    class Shape(a)\n      area : (a) -> Float\n    \n    fn describe(x) given Shape(a) = area(x)\n    \n    fn main() : Int = 0\n\nFix: Annotate every parameter and the return type, or drop the `given` clause.\n",
+        )
+    3001 =>
+      Some(
+          "E3001: unknown class in a constraint\n\nA `given` clause, an instance head, or an instance context named a class that no `class` declaration in scope defines. Class names resolve against the program's own declarations plus the imported prelude, and there is no implicit class.\n\nExample:\n\n    fn describe(x : a) : Int given Nope(a) = 0\n    \n    fn main() : Int = 0\n\nFix: Declare the class, fix the spelling, or import the module that declares it.\n",
+        )
+    3002 =>
+      Some(
+          "E3002: explicit instance selection without a named function\n\n`f(args, using inst)` picks by hand the instance that fills `f`'s class constraints. The compiler reads that constraint list off the name `f`, so the callee has to be a name it can look up. Here the callee was an expression (a lambda, an application, a projection), which carries no constraint list to fill.\n\nExample:\n\n    class Shape(a)\n      area : (a) -> Float\n    \n    instance shapeInt : Shape(Int)\n      fn area(_x) = 1.0\n    \n    fn main() : Float = (\\(x) -> 1.0)(2, using shapeInt)\n\nFix: Bind the function to a name and call that name with `using`, or drop the `using` and let resolution choose the instance.\n",
+        )
+    3003 =>
+      Some(
+          "E3003: wrong number of explicit instance arguments\n\n`using` supplies one instance per class constraint on the callee, in the order the constraints are declared. The compiler counted the names after `using` and found a different number than the `given` clause declares. Selection is all or nothing: there is no form that fixes some constraints by hand and resolves the rest.\n\nExample:\n\n    class Shape(a)\n      area : (a) -> Float\n    \n    instance shapeInt : Shape(Int)\n      fn area(_x) = 1.0\n    \n    fn twice(x : a) : Float given Shape(a) = area(x) + area(x)\n    \n    fn main() : Float = twice(1, using shapeInt, shapeInt)\n\nFix: Give exactly as many instance names as the function has constraints, or drop `using`.\n",
+        )
+    3004 =>
+      Some(
+          "E3004: explicit instance selection on an unconstrained function\n\n`using` names the instances that fill a function's class constraints. The function named here has none, so the instances have nothing to fill.\n\nExample:\n\n    class Shape(a)\n      area : (a) -> Float\n    \n    instance shapeInt : Shape(Int)\n      fn area(_x) = 1.0\n    \n    fn plain(x : Int) : Int = x\n    \n    fn main() : Int = plain(1, using shapeInt)\n\nFix: Drop the `using` clause, or add the constraint to the function with a `given` clause.\n",
+        )
+    3005 =>
+      Some(
+          "E3005: ambiguous class constraint\n\nA class constraint is discharged at each call site by resolving it against the types the call fixes. A constraint whose type mentions no type variable of the signature, or mentions one the signature does not quantify, is never determined by a call, so no call site could choose an instance for it.\n\nExample:\n\n    class Shape(a)\n      area : (a) -> Float\n    \n    fn constant(x : Int) : Int given Shape(a) = x\n    \n    fn main() : Int = constant(1)\n\nFix: Mention the constrained type variable in a parameter or in the return type, or drop the constraint.\n",
+        )
+    3006 =>
+      Some(
+          "E3006: instance method performs an undeclared effect\n\nA class method signature fixes the effects its implementations may perform, and a signature written without an effect row is pure. This instance's method body performs an effect the class signature does not permit. A method whose row is universally quantified obligates every implementation to be parametric in effects; it is not permission to pick a concrete one.\n\nExample:\n\n    class Loud(a)\n      loud : (a) -> Int\n    \n    instance loudInt : Loud(Int)\n      fn loud(x) =\n        println(x)\n        x\n    \n    fn main() : Int = loud(3)\n\nFix: Make the method body effect-free, or declare the effect on the class method's signature so every instance may perform it.\n",
+        )
+    3007 =>
+      Some(
+          "E3007: cyclic instance resolution\n\nInstance resolution keeps a stack of the goals it is discharging. If an identical `Class(Type)` goal reappears on that stack the search would not terminate, so the compiler reports the cycle instead of looping. The declaration-time restrictions make this unreachable in practice: an instance head is a type constructor over distinct variables, an instance context constrains only those variables, and the superclass graph is checked acyclic, so every child goal is strictly smaller than its parent.\n\nExample:\n\n    -- Not reachable from a well-formed program: the head and context\n    -- restrictions make every resolution step shrink the goal.\n\nFix: Break the loop in the instance context that reintroduces the goal already being resolved.\n",
+        )
+    3008 =>
+      Some(
+          "E3008: instance resolution too deep\n\nInstance resolution follows an instance's context into sub-goals. A search that keeps growing without ever repeating a goal exactly cannot be caught by the cycle check, so a fixed depth budget backstops it. This constraint needed more than 32 nested resolution steps.\n\nExample:\n\n    class Size(a)\n      size : (a) -> Int\n    \n    instance sizeList : Size([a]) given Size(a)\n      fn size(_xs) = 0\n    \n    alias Deep(a) = [[[[[[a]]]]]]\n    \n    fn go(x : Deep(Deep(Deep(Deep(Deep(Deep(Int))))))) : Int = size(x)\n    \n    fn main() : Int = 0\n\nFix: Resolve the constraint at a shallower type, or add a direct instance for the type in question so the search stops at the first step.\n",
+        )
+    3009 =>
+      Some(
+          "E3009: unknown instance name\n\n`using` names an instance by the name its `instance` declaration gave it. No instance with this name is in scope.\n\nExample:\n\n    class Shape(a)\n      area : (a) -> Float\n    \n    instance shapeInt : Shape(Int)\n      fn area(_x) = 1.0\n    \n    fn twice(x : a) : Float given Shape(a) = area(x) + area(x)\n    \n    fn main() : Float = twice(1, using nope)\n\nFix: Correct the name to a declared instance, or drop the `using` clause.\n",
+        )
+    3010 =>
+      Some(
+          "E3010: instance is for the wrong class\n\nThe instance named after `using` belongs to a different class than the constraint it was handed to fill. Explicit selection replaces resolution, so the named instance has to be an instance of exactly the constrained class.\n\nExample:\n\n    class Shape(a)\n      area : (a) -> Float\n    \n    class Named(a)\n      label : (a) -> String\n    \n    instance namedInt : Named(Int)\n      fn label(_x) = \"int\"\n    \n    fn twice(x : a) : Float given Shape(a) = area(x) + area(x)\n    \n    fn main() : Float = twice(1, using namedInt)\n\nFix: Name an instance of the class the function's `given` clause declares.\n",
+        )
+    3011 =>
+      Some(
+          "E3011: ambiguous instance during resolution\n\nSeveral instances share a head type and none is designated canonical, so implicit resolution has no deterministic choice. Coherence checking rejects undesignated duplicates where they are declared (E3034), so reaching this is a backstop on the instance table rather than a reachable program error.\n\nExample:\n\n    -- Not reachable from a well-formed program: duplicate undesignated\n    -- instances are rejected where they are declared, as E3034.\n\nFix: Designate one instance for the head with `canonical Class(Type) = name`.\n",
+        )
+    3012 =>
+      Some(
+          "E3012: no instance for a class constraint\n\nA class method, or a `given` constraint on a function being called, was used at a type that has no instance of the class. Resolution looks up the head of the type in the instance table and found nothing there.\n\nExample:\n\n    class Shape(a)\n      area : (a) -> Float\n    \n    instance shapeInt : Shape(Int)\n      fn area(_x) = 1.0\n    \n    fn main() : Float = area(\"square\")\n\nFix: Write an instance for the type, add the class to the type's `deriving` clause, or add the constraint to the enclosing function's `given` clause so its caller supplies the instance.\n",
+        )
+    3013 =>
+      Some(
+          "E3013: explicitly selected instance does not match the type\n\nThe instance named after `using` is for a different head type than the one the constraint is being resolved at. Explicit selection does not convert anything: the chosen instance's head still has to unify with the type at the call site.\n\nExample:\n\n    class Shape(a)\n      area : (a) -> Float\n    \n    instance shapeFloat : Shape(Float)\n      fn area(x) = x\n    \n    fn twice(x : a) : Float given Shape(a) = area(x) + area(x)\n    \n    fn main() : Float = twice(1, using shapeFloat)\n\nFix: Pass the instance whose head matches the argument type, or drop `using` and let resolution pick.\n",
+        )
+    3014 =>
+      Some(
+          "E3014: constraint type not yet inferred\n\nResolving a class constraint needs the head constructor of its type. Here the type is still an unsolved inference variable at the point the constraint has to be discharged, typically an empty literal or a value nothing in the surrounding code pins down, so no instance can be chosen.\n\nExample:\n\n    class Size(a)\n      size : (a) -> Int\n    \n    instance sizeList : Size([a]) given Size(a)\n      fn size(_xs) = 0\n    \n    fn main() : Int = size([])\n\nFix: Annotate the expression or the binding so its type is fixed before the constraint is resolved.\n",
+        )
+    3015 =>
+      Some(
+          "E3015: constraint on a rigid type variable\n\nA class method was used at a type variable of the enclosing signature. A rigid variable stands for every type its caller may pick, so no single instance can be chosen here; the instance has to arrive from the caller.\n\nExample:\n\n    class Size(a)\n      size : (a) -> Int\n    \n    fn twice(x : a) : Int = size(x) + size(x)\n    \n    fn main() : Int = 0\n\nFix: Add `given Class(var)` to the enclosing function so each call site supplies the instance.\n",
+        )
+    3016 =>
+      Some(
+          "E3016: superclass cycle\n\nA class may name superclasses, and each becomes an obligation discharged along that chain, so the superclass graph has to be acyclic. Following the edges from this class came back to the class it started from.\n\nExample:\n\n    class Up(a) given Down(a)\n      up : (a) -> Int\n    \n    class Down(a) given Up(a)\n      down : (a) -> Int\n    \n    fn main() : Int = 0\n\nFix: Remove one of the superclass edges on the cycle.\n",
+        )
+    3017 =>
+      Some(
+          "E3017: duplicate class declaration\n\nTwo `class` declarations share a name. Classes live in one flat namespace, so the second declaration has no way to be told apart from the first at a use site.\n\nExample:\n\n    class Shape(a)\n      area : (a) -> Float\n    \n    class Shape(a)\n      perimeter : (a) -> Float\n    \n    fn main() : Int = 0\n\nFix: Rename one of the classes, or delete the duplicate declaration.\n",
+        )
+    3018 =>
+      Some(
+          "E3018: class method is not a function\n\nA class method is dispatched on the class parameter, and the dispatch happens on an argument, so every method signature has to be a function type. A method declared at a plain value type gives resolution nothing to select an instance from.\n\nExample:\n\n    class Zeroed(a)\n      zero : a\n    \n    fn main() : Int = 0\n\nFix: Give the method a function type that takes the class parameter, or move the value out of the class into an ordinary definition.\n",
+        )
+    3019 =>
+      Some(
+          "E3019: class method does not mention the class parameter\n\nEvery method of a class has to mention the class parameter somewhere in its signature; that occurrence is what an instance is selected by. A method that never mentions it would be the same function for every instance, and no call site could say which one it meant.\n\nExample:\n\n    class Shape(a)\n      units : (Int) -> Int\n    \n    fn main() : Int = 0\n\nFix: Mention the class parameter in an argument type or the return type, or make the method an ordinary top-level function.\n",
+        )
+    3020 =>
+      Some(
+          "E3020: class method clashes with an existing definition\n\nClass methods live in the same flat top-level namespace as functions, so a method name may not repeat a name already defined. There is no shadowing that would let a use site pick between the two.\n\nExample:\n\n    fn area(x : Int) : Int = x\n    \n    class Shape(a)\n      area : (a) -> Float\n    \n    fn main() : Int = 0\n\nFix: Rename the class method, or rename the definition it collides with.\n",
+        )
+    3021 =>
+      Some(
+          "E3021: instance name clashes with an existing definition\n\nInstances are named values, so an instance name shares the top-level namespace with functions, constants, and other instances. This name is already taken.\n\nExample:\n\n    class Shape(a)\n      area : (a) -> Float\n    \n    instance shapeInt : Shape(Int)\n      fn area(_x) = 1.0\n    \n    instance shapeInt : Shape(Float)\n      fn area(x) = x\n    \n    fn main() : Int = 0\n\nFix: Rename the instance to a name no other top-level definition uses.\n",
+        )
+    3022 =>
+      Some(
+          "E3022: unknown superclass\n\nA class named a superclass that no `class` declaration in scope defines. The compiler reports it when it checks an instance of the class, because each superclass becomes an obligation that instance has to carry.\n\nExample:\n\n    class Shape(a) given Sized(a)\n      area : (a) -> Float\n    \n    instance shapeInt : Shape(Int)\n      fn area(_x) = 1.0\n    \n    fn main() : Int = 0\n\nFix: Declare the superclass, fix the spelling, or remove it from the class's `given` clause.\n",
+        )
+    3023 =>
+      Some(
+          "E3023: instance head is not a type constructor\n\nAn instance head has to be a primitive type or a data type constructor. Function types, tuples of non-variables, and other structural types have no nominal head for the instance table to key on, so resolution could not look them up.\n\nExample:\n\n    class Shape(a)\n      area : (a) -> Float\n    \n    instance shapeFn : Shape((Int) -> Int)\n      fn area(_f) = 1.0\n    \n    fn main() : Int = 0\n\nFix: Wrap the type in a data declaration and write the instance for that data type.\n",
+        )
+    3024 =>
+      Some(
+          "E3024: instance head arguments are not distinct variables\n\nThe arguments of an instance head must be distinct type variables: `Shape([a])`, not `Shape([Int])` and not `Shape(Pair(a, a))`. Lookup keys on the head constructor alone, so an instance written at a specialized argument could not be told apart from one for the general case, and which of the two applied would depend on declaration order.\n\nExample:\n\n    class Shape(a)\n      area : (a) -> Float\n    \n    instance shapeInts : Shape([Int])\n      fn area(_xs) = 1.0\n    \n    fn main() : Int = 0\n\nFix: Generalize the head arguments to distinct variables and put the specialization in the instance context, as in `instance i : Shape([a]) given Shape(a)`.\n",
+        )
+    3025 =>
+      Some(
+          "E3025: instance context is not over the head's variables\n\nAn instance context may constrain only the type variables of its head, each on its own. A context over a compound type or over a variable the head does not bind does not make the resolution goal smaller, so the search would have no reason to terminate.\n\nExample:\n\n    class Shape(a)\n      area : (a) -> Float\n    \n    instance shapeList : Shape([a]) given Shape([a])\n      fn area(_xs) = 1.0\n    \n    fn main() : Int = 0\n\nFix: Constrain a bare head variable, as in `given Shape(a)` for the head `Shape([a])`.\n",
+        )
+    3026 =>
+      Some(
+          "E3026: duplicate method in an instance\n\nAn instance implements each of its class's methods exactly once. Two definitions of the same method name appear in this instance block, and nothing chooses between them.\n\nExample:\n\n    class Shape(a)\n      area : (a) -> Float\n    \n    instance shapeInt : Shape(Int)\n      fn area(_x) = 1.0\n      fn area(_x) = 2.0\n    \n    fn main() : Int = 0\n\nFix: Keep one definition and delete the other.\n",
+        )
+    3027 =>
+      Some(
+          "E3027: instance defines a method the class does not declare\n\nAn instance block may only define methods its class declares. This name is not one of them, so there is no signature to check the definition against and no call site that would reach it.\n\nExample:\n\n    class Shape(a)\n      area : (a) -> Float\n    \n    instance shapeInt : Shape(Int)\n      fn area(_x) = 1.0\n      fn volume(_x) = 2.0\n    \n    fn main() : Int = 0\n\nFix: Correct the method name, add the method to the class declaration, or delete the definition.\n",
+        )
+    3028 =>
+      Some(
+          "E3028: instance method carries annotations\n\nAn instance method takes its whole signature from the class declaration, specialized at the instance head: parameter types, return type, effect row, and constraints are all fixed there. Repeating them on the instance would let the two spellings drift apart.\n\nExample:\n\n    class Shape(a)\n      area : (a) -> Float\n    \n    instance shapeInt : Shape(Int)\n      fn area(x : Int) : Float = 1.0\n    \n    fn main() : Int = 0\n\nFix: Delete the annotations and write the method's parameters bare.\n",
+        )
+    3029 =>
+      Some(
+          "E3029: instance method arity does not match the class\n\nAn instance method binds exactly as many parameters as the class method's signature takes. The definition here binds a different number, so it cannot have the type the class declared.\n\nExample:\n\n    class Shape(a)\n      area : (a) -> Float\n    \n    instance shapeInt : Shape(Int)\n      fn area(_x, _y) = 1.0\n    \n    fn main() : Int = 0\n\nFix: Bind the same number of parameters the class method's signature declares.\n",
+        )
+    3030 =>
+      Some(
+          "E3030: instance is missing class methods\n\nAn instance implements every method its class declares; a class method has no default definition to fall back on, so an omitted method would leave a call with nothing to dispatch to.\n\nExample:\n\n    class Shape(a)\n      area : (a) -> Float\n      name : (a) -> String\n    \n    instance shapeInt : Shape(Int)\n      fn area(_x) = 1.0\n    \n    fn main() : Int = 0\n\nFix: Define the listed methods in the instance block, or remove them from the class.\n",
+        )
+    3031 =>
+      Some(
+          "E3031: canonical head is not a type constructor\n\n`canonical Class(Type) = name` designates the instance implicit resolution picks for a head. The type it names is looked up in the same instance table, so like an instance head it has to be a primitive type or a data type constructor.\n\nExample:\n\n    class Shape(a)\n      area : (a) -> Float\n    \n    instance shapeInt : Shape(Int)\n      fn area(_x) = 1.0\n    \n    canonical Shape((Int) -> Int) = shapeInt\n    \n    fn main() : Int = 0\n\nFix: Name the same nominal head the instance was declared at.\n",
+        )
+    3032 =>
+      Some(
+          "E3032: canonical designation names a non-instance\n\n`canonical Class(Type) = name` has to name an instance that was declared for exactly that class and head. The name given here is not one, so there is nothing for the designation to point at.\n\nExample:\n\n    class Shape(a)\n      area : (a) -> Float\n    \n    instance shapeInt : Shape(Int)\n      fn area(_x) = 1.0\n    \n    canonical Shape(Int) = nope\n    \n    fn main() : Int = 0\n\nFix: Name one of the declared instances for that class and head.\n",
+        )
+    3033 =>
+      Some(
+          "E3033: duplicate canonical designation\n\nA head has at most one canonical instance: the designation is what makes implicit resolution deterministic, so two designations for the same class and head would reintroduce the tie they exist to break.\n\nExample:\n\n    class Shape(a)\n      area : (a) -> Float\n    \n    instance shapeInt : Shape(Int)\n      fn area(_x) = 1.0\n    \n    instance shapeAlt : Shape(Int)\n      fn area(_x) = 2.0\n    \n    canonical Shape(Int) = shapeInt\n    \n    canonical Shape(Int) = shapeAlt\n    \n    fn main() : Int = 0\n\nFix: Keep one `canonical` declaration for the class and head.\n",
+        )
+    3034 =>
+      Some(
+          "E3034: multiple instances for one head\n\nTwo or more instances are declared for the same class and head type and none is designated canonical. Implicit resolution would have to break the tie silently, which would let a program's meaning depend on declaration order.\n\nExample:\n\n    class Shape(a)\n      area : (a) -> Float\n    \n    instance shapeInt : Shape(Int)\n      fn area(_x) = 1.0\n    \n    instance shapeAlt : Shape(Int)\n      fn area(_x) = 2.0\n    \n    fn main() : Float = area(1)\n\nFix: Designate one with `canonical Class(Type) = name`; the others stay reachable through explicit selection, as in `f(x, using other)`.\n",
+        )
+    4000 =>
+      Some(
+          "E4000: unreachable match arm\n\nEarlier arms of this `match` already cover every value this arm could match, so it can never run. A wildcard, a bare variable pattern, or an arm whose guard is statically true absorbs everything written after it.\n\nExample:\n\n    fn describe(n : Int) : Int =\n      match n of\n        x => 1\n        0 => 2\n    \n    fn main() : Int = describe(5)\n\nFix: Move the more specific arm above the one that shadows it, or delete the dead arm.\n",
+        )
+    4001 =>
+      Some(
+          "E4001: non-exhaustive match\n\nThe scrutinee has values no arm covers, and the message names one of them as a witness. Matches are total in Prism: there is no implicit fallthrough that would fail at run time, so a gap is reported where it is written. A refutable pattern in a `let` is checked the same way, since a `let` has only one arm.\n\nExample:\n\n    type Color = Red | Green | Blue\n    \n    fn rank(c : Color) : Int =\n      match c of\n        Red => 1\n        Green => 2\n    \n    fn main() : Int = rank(Blue)\n\nFix: Add an arm for the missing pattern, or a `_` catchall.\n",
+        )
+    4002 =>
+      Some(
+          "E4002: suffixed literal in a pattern\n\nA suffixed integer literal such as `1i64` or `1u64` names a fixed-width value. Patterns match on `Int`, so a suffix in pattern position has no meaning and is rejected rather than silently ignored.\n\nExample:\n\n    fn rank(n : Int) : Int =\n      match n of\n        1i64 => 1\n        _ => 0\n    \n    fn main() : Int = rank(1)\n\nFix: Drop the suffix and match on `Int`, or bind the value and compare it with `==` in a guard.\n",
+        )
+    4003 =>
+      Some(
+          "E4003: unknown record constructor in a pattern\n\nA record pattern `C \{ .. \}` names a constructor that no data declaration in scope defines, so the compiler has no field list to check the pattern against.\n\nExample:\n\n    type Point = Point \{ x: Int, y: Int \}\n    \n    fn get_x(p : Point) : Int =\n      match p of\n        Pointe \{ x = a, y = _b \} => a\n    \n    fn main() : Int = get_x(Point \{ x = 1, y = 2 \})\n\nFix: Correct the constructor name, or declare the data type that provides it.\n",
+        )
+    4004 =>
+      Some(
+          "E4004: unknown field in a record pattern\n\nA record pattern named a field its constructor does not declare. Fields are matched by name against the constructor's declaration, so a name that is not there cannot bind anything.\n\nExample:\n\n    type Point = Point \{ x: Int, y: Int \}\n    \n    fn get_z(p : Point) : Int =\n      match p of\n        Point \{ x = _a, y = _b, z = c \} => c\n    \n    fn main() : Int = get_z(Point \{ x = 1, y = 2 \})\n\nFix: Correct the field name, or add the field to the constructor's declaration.\n",
+        )
+    4005 =>
+      Some(
+          "E4005: unknown constructor in a pattern\n\nA constructor pattern named a constructor that no data declaration in scope defines. An uppercase name in pattern position is looked up as a constructor; only a lowercase name binds a new variable.\n\nExample:\n\n    type Color = Red | Green\n    \n    fn rank(c : Color) : Int =\n      match c of\n        Red => 1\n        Purple => 2\n        Green => 3\n    \n    fn main() : Int = rank(Red)\n\nFix: Correct the spelling, declare the constructor, or lowercase the name if it was meant to bind a variable.\n",
+        )
+    4006 =>
+      Some(
+          "E4006: constructor pattern arity mismatch\n\nA constructor pattern binds exactly as many sub-patterns as its constructor declares fields. The pattern here binds a different number, so some field would be left with nothing to match against.\n\nExample:\n\n    type Pair = MkPair(Int, Int)\n    \n    fn first(p : Pair) : Int =\n      match p of\n        MkPair(a) => a\n    \n    fn main() : Int = first(MkPair(1, 2))\n\nFix: Bind one sub-pattern per field, using `_` for the fields the arm ignores.\n",
+        )
+    4007 =>
+      Some(
+          "E4007: no such field on the type\n\nA field read `x.f` needs the type of `x` to declare a field `f`. A bare `.name` is always a field read and never a zero-argument call: `p.norm()` calls `norm`, while `p.norm` looks for a field named `norm`.\n\nExample:\n\n    type Point = Point \{ x: Int, y: Int \}\n    \n    fn main() : Int =\n      let p = Point \{ x = 1, y = 2 \}\n      p.z\n\nFix: Correct the field name, or add the parentheses if a call was meant.\n",
+        )
+    4008 =>
+      Some(
+          "E4008: legacy conflicting field types\n\nBefore v0.20, constructors of one datatype could not reuse a field name at\ndifferent types. Constructor-refined patterns now type each field from its own\narm, while an unrefined `x.f` projection is rejected separately as E1023.\nE4008 remains reserved so its published identity is never reused.\n\nExample:\n\n    type Shape = Circle \{ size: Int \} | Square \{ size: String \}\n    \n    fn main() : Int = 0\n\nFix: Upgrade to v0.20 or later and read the field after matching on its constructor.\n",
+        )
+    4009 =>
+      Some(
+          "E4009: incomplete record pattern\n\nA record pattern without a `..` spread binds every field of its constructor. That is what makes adding a field to a data type a compile error at each pattern that reads it, rather than a silent wildcard over the new field.\n\nExample:\n\n    type Point = Point \{ x: Int, y: Int \}\n    \n    fn get_x(p : Point) : Int =\n      match p of\n        Point \{ x = a \} => a\n    \n    fn main() : Int = get_x(Point \{ x = 1, y = 2 \})\n\nFix: List the remaining fields, or add `..` to ignore the rest.\n",
+        )
+    5000 =>
+      Some(
+          "E5000: wrong number of effect type arguments\n\nA parameterized effect is applied to exactly the number of type arguments its `effect` declaration takes, everywhere it appears in a row.\n\nExample:\n\n    effect Emit(a)\n      emit(a) : Unit\n    \n    fn broadcast() : Unit ! \{Emit(Int, String)\} = emit(1)\n    \n    fn main() : Int = 0\n\nFix: Give the effect the number of type arguments its declaration takes.\n",
+        )
+    5001 =>
+      Some(
+          "E5001: unknown effect\n\nAn effect row named a label that no `effect` declaration in scope defines. Effect labels resolve against the program's declarations plus the imported standard library; there is no implicitly declared effect.\n\nExample:\n\n    fn tally(n : Int) : Int ! \{Ledger\} = n\n    \n    fn main() : Int = 0\n\nFix: Declare the effect, fix the spelling, or import the module that declares it.\n",
+        )
+    5002 =>
+      Some(
+          "E5002: top-level constant performs an effect\n\nA top-level constant is a top-level `let`, evaluated with no handler installed, so its initializer has to be effect-free. The effects reported are the body's inferred row, not a syntactic approximation.\n\nExample:\n\n    let banner = println(\"hi\")\n    \n    fn main() : Int = 0\n\nFix: Move the effectful work into a function and call it where a handler is in scope, leaving the constant pure.\n",
+        )
+    5003 =>
+      Some(
+          "E5003: borrow parameter on an effectful function\n\nA `borrow` parameter is passed without transferring ownership: the caller keeps the value alive across the call, and the callee must not extend its lifetime. That calling convention requires an effect-free body, because an effect can suspend the call and resume it after the caller has released the value.\n\nExample:\n\n    fn noisy(borrow x : Int) : Int =\n      println(x)\n      x\n    \n    fn main() : Int = noisy(3)\n\nFix: Drop `borrow` and take the parameter by ownership, or make the body effect-free.\n",
+        )
+    5004 =>
+      Some(
+          "E5004: undeclared effect\n\nThe body performs an operation of an effect the declared row does not list, and no handler inside the body discharges it. An annotated effect row is exact: it is the full set of effects the function may leave for its caller.\n\nExample:\n\n    effect Emit\n      emit(Int) : Unit\n    \n    fn broadcast() : Unit ! \{\} = emit(1)\n    \n    fn main() : Int = 0\n\nFix: Add the effect to the annotated row, or handle it inside the function.\n",
+        )
+    5005 =>
+      Some(
+          "E5005: unknown effect operation\n\nA handler clause names an operation that belongs to no effect in scope. Handler clauses are matched by operation name against the declared effects, so an unknown name has no signature to check the clause against.\n\nExample:\n\n    effect Emit\n      emit(Int) : Unit\n    \n    fn main() : Int =\n      handle 1 with \{\n        shout(n) resume k => k(()),\n        return r => r\n      \}\n\nFix: Correct the operation name, or declare the effect that owns it.\n",
+        )
+    5006 =>
+      Some(
+          "E5006: incompatible effect instantiations\n\nA parameterized effect is instantiated at one type per row. Two computations in this body demand different instantiations of the same effect, so one row cannot describe both.\n\nExample:\n\n    effect Emit(a)\n      emit(a) : Unit\n    \n    fn ints() : Unit ! \{Emit(Int)\} = emit(1)\n    \n    fn strs() : Unit ! \{Emit(String)\} = emit(\"x\")\n    \n    fn both() : Unit ! \{Emit(Int)\} =\n      ints()\n      strs()\n    \n    fn main() : Int = 0\n\nFix: Handle one of the instantiations inside the function, or widen the annotation so both appear as separate labels.\n",
+        )
+    5007 =>
+      Some(
+          "E5007: unknown effect in a mask\n\n`mask<E>(e)` hides effect `E` from the innermost enclosing handler so an outer one sees it. The label named here is not a declared effect.\n\nExample:\n\n    fn main() : Int = mask<Nope>(1)\n\nFix: Correct the label, or declare the effect being masked.\n",
+        )
+    5008 =>
+      Some(
+          "E5008: duplicate handler clause\n\nA handler binds each operation exactly once. Two clauses for one operation would have to be resolved by an order the language does not fix, and letting each consumer resolve it its own way would make the choice of lowering visible in program output.\n\nExample:\n\n    effect Pick\n      pick() : Int\n    \n    fn main() : Int =\n      handle pick() with \{\n        pick() resume k => k(11),\n        pick() resume k => k(22),\n        return r => r\n      \}\n\nFix: Merge the two clauses into one.\n",
+        )
+    5009 =>
+      Some(
+          "E5009: duplicate return clause\n\nA handler carries at most one `return` clause, the one that wraps the value the handled computation produces. A second has no defined meaning and is rejected rather than silently shadowed.\n\nExample:\n\n    effect Pick\n      pick() : Int\n    \n    fn main() : Int =\n      handle pick() with \{\n        pick() resume k => k(1),\n        return r => r,\n        return r => r + 1\n      \}\n\nFix: Keep one `return` clause.\n",
+        )
+    5010 =>
+      Some(
+          "E5010: handler clause arity mismatch\n\nA handler clause binds exactly the parameters its operation declares, plus the continuation named after `resume`. Both too few and too many are errors, checked where the clause is written rather than left to fault at run time.\n\nExample:\n\n    effect St\n      put(Int) : Unit\n    \n    fn main() : Int =\n      handle put(1) with \{\n        put(a, b) resume k => k(()),\n        return r => 9\n      \}\n\nFix: Bind one parameter per declared operation parameter, plus the continuation.\n",
+        )
+    5011 =>
+      Some(
+          "E5011: incomplete handler\n\nAn unmarked `handle` promises to discharge the whole effect, so it implements every operation the effect declares. This one omits an operation, which would leave that operation unhandled when it is performed.\n\nExample:\n\n    effect Pair\n      one() : Int\n      two() : Int\n    \n    fn main() : Int =\n      handle one() + two() with \{\n        one() resume k => k(1),\n        return r => r\n      \}\n\nFix: Add clauses for the missing operations, or write `handle e with partial \{ .. \}`, whose effect stays residual in the row for an outer handler to discharge.\n",
+        )
+    5012 =>
+      Some(
+          "E5012: borrow parameter with an open effect row\n\nA `borrow` parameter requires a body that provably performs no effects. This function's row is an open row variable shared with a parameter or with its result, so it forwards effects through its own interface. An unconstrained row tail is not a proof of purity: a forwarded effect could suspend the call and capture the borrowed value.\n\nExample:\n\n    fn invoke(borrow x : Int, f : (Unit) -> Unit ! \{| e\}) : Int =\n      f(())\n      x\n    \n    fn main() : Int = invoke(1, \\(_u) -> ())\n\nFix: Close the row by annotating the effects the function actually performs, or drop `borrow`.\n",
+        )
+    _ => None
+
+fn middle_page(number : Int) : Option(String) =
+  match number of
+    6000 =>
+      Some(
+          "E6000: declaration named twice\n\nTwo declarations of the same kind claim one name. Effects and patterns each live in a single flat namespace, so a second declaration cannot shadow the first; it would leave every use of the name ambiguous. The error points at the later declaration.\n\nExample:\n\n    effect Tick\n      tick() : Unit\n    \n    effect Tick\n      tock() : Unit\n    \n    fn main() = println(1)\n\nFix: Rename one of the two, or merge their contents into a single declaration.\n",
+        )
+    6001 =>
+      Some(
+          "E6001: cyclic type synonym or effect alias\n\nA synonym or alias expands to itself, directly or through a chain of other synonyms. Both forms are purely syntactic: they are expanded before checking, so a cycle has no finite expansion. The message prints the path that closed the loop.\n\nExample:\n\n    alias Read = \{Write\}\n    \n    alias Write = \{Read\}\n    \n    fn main() = println(1)\n\nFix: Break the cycle by inlining one side, or declare a real effect or data type where a recursive definition is genuinely wanted.\n",
+        )
+    6002 =>
+      Some(
+          "E6002: unknown type synonym\n\nSynonym expansion was asked to resolve a name that the program does not declare as a type synonym. Expansion only recurses into names it has already found in the synonym table, so this is a defensive check on the expander itself rather than something a source program reaches; an unknown type in a signature is reported as an unknown type instead.\n\nExample:\n\n    -- Not reachable from source: a guard on the synonym expander.\n\nFix: Report the program that triggered it, since it indicates a compiler bug rather than a mistake in the source.\n",
+        )
+    6003 =>
+      Some(
+          "E6003: unknown effect alias\n\nAlias expansion was asked to resolve a name that the program does not declare as an alias. As with type synonyms, expansion only recurses into names already present in the alias table, so a source program reaches the unknown-effect diagnostics instead.\n\nExample:\n\n    -- Not reachable from source: a guard on the alias expander.\n\nFix: Report the program that triggered it, since it indicates a compiler bug rather than a mistake in the source.\n",
+        )
+    6004 =>
+      Some(
+          "E6004: wrong number of type synonym arguments\n\nA parameterized type synonym was applied to a different number of arguments than it declares parameters. A synonym is expanded by substituting arguments for parameters one for one, so a partial or over-saturated application has no expansion.\n\nExample:\n\n    alias Pair(a) = (a, a)\n    \n    fn fst(p : Pair(Int, Int)) : Int = 1\n    \n    fn main() = println(1)\n\nFix: Apply the synonym to exactly as many arguments as it has parameters, or change the synonym's parameter list.\n",
+        )
+    6005 =>
+      Some(
+          "E6005: unknown effect in an alias\n\nAn effect alias lists a label that names neither a declared effect, a built-in effect, nor another alias. An alias is a name for a set of real labels, so every member must resolve before the alias can be expanded into a row.\n\nExample:\n\n    effect Tick\n      tick() : Int\n    \n    alias App = \{Tick, Missing\}\n    \n    fn main() = println(1)\n\nFix: Declare the missing effect, correct the spelling, or drop the label from the alias.\n",
+        )
+    6006 =>
+      Some(
+          "E6006: reserved effect name\n\nThe program declares an effect whose name the compiler reserves for a seam of its own, such as the concurrency preemption seam. Those names carry fixed meaning in lowering, so a user declaration cannot take them over. A reserved name leaves the set once its seam ships as an ordinary effect, as `Net` did.\n\nExample:\n\n    effect Preempt\n      yield_now() : Unit\n    \n    fn main() = println(1)\n\nFix: Rename the effect to something outside the reserved set; the message names what the reserved effect is used for.\n",
+        )
+    6007 =>
+      Some(
+          "E6007: operation declared in two effects\n\nEffect operations share one flat namespace, so a bare call like `go()` names exactly one operation. Two effects declaring an operation of the same name would make that call ambiguous, and the clash is rejected at the second declaration. The stdlib's operations count, so a user effect can collide with a library one.\n\nExample:\n\n    effect A\n      go() : Unit\n    \n    effect B\n      go() : Unit\n    \n    fn main() = println(1)\n\nFix: Rename one of the operations, or fold both effects into one declaration if they really are the same operation.\n",
+        )
+    6008 =>
+      Some(
+          "E6008: pattern name clashes with a constructor\n\nA `pattern` declaration takes a name that a data constructor already uses. A match arm cannot tell which one was meant, since both are written in constructor position, so the pattern declaration is rejected.\n\nExample:\n\n    type Box = Box \{ v : Int \}\n    \n    pattern Box(n) for Box =\n      view \\(b) -> Some(b.v)\n    \n    fn main() = println(1)\n\nFix: Give the pattern a name of its own, distinct from every constructor in scope.\n",
+        )
+    6009 =>
+      Some(
+          "E6009: class-dispatched pattern with a make clause\n\nA pattern declared `for` a class deconstructs every instance type by dispatching its view through a class method. Construction has no such method to dispatch through, so a `make` clause has nothing to build with and is rejected.\n\nExample:\n\n    class Peek(c)\n      peek : (c) -> Option(Int)\n    \n    pattern First(n) for Peek =\n      view peek\n      make \\(n) -> n\n    \n    fn main() = println(1)\n\nFix: Drop the `make` clause, or declare the pattern for a concrete type where both directions can be written.\n",
+        )
+    6010 =>
+      Some(
+          "E6010: class-dispatched pattern view is not a method name\n\nA pattern declared `for` a class must name one of that class's methods in its `view` clause; the method's signature is what types the synthesized view. Anything else, such as a lambda, gives the compiler no dictionary to dispatch through.\n\nExample:\n\n    class Peek(c)\n      peek : (c) -> Option(Int)\n    \n    pattern First(n) for Peek =\n      view \\(x) -> peek(x)\n    \n    fn main() = println(1)\n\nFix: Write the bare method name as the view, as in `view peek`.\n",
+        )
+    6011 =>
+      Some(
+          "E6011: view names a method the class does not have\n\nThe `view` clause of a class-dispatched pattern names an identifier that the named class does not declare as a method. The view is resolved against the class's method list, so an unrelated function is not a candidate even when one of that name exists.\n\nExample:\n\n    class Peek(c)\n      peek : (c) -> Option(Int)\n    \n    pattern First(n) for Peek =\n      view sniff\n    \n    fn main() = println(1)\n\nFix: Use one of the class's own method names, or add the method to the class.\n",
+        )
+    6012 =>
+      Some(
+          "E6012: view method is not a function\n\nA class method used as a pattern view must have a function type: the view is applied to the scrutinee. The named method has a non-function type, such as a plain class constant, so there is nothing to apply.\n\nExample:\n\n    class Zero(c)\n      zero : c\n    \n    pattern First(n) for Zero =\n      view zero\n    \n    fn main() = println(1)\n\nFix: Point the view at a method whose type is a one-argument function, or change the method's signature.\n",
+        )
+    6013 =>
+      Some(
+          "E6013: view method takes the wrong number of arguments\n\nA pattern view receives exactly one value, the scrutinee, so the class method behind it must take exactly one argument. The named method takes some other number, and the synthesized view could not be applied.\n\nExample:\n\n    class Cut(c)\n      cut_at : (c, Int) -> Option(Int)\n    \n    pattern First(n) for Cut =\n      view cut_at\n    \n    fn main() = println(1)\n\nFix: Use a one-argument method as the view, or curry the extra arguments away in a dedicated method.\n",
+        )
+    6014 =>
+      Some(
+          "E6014: pattern declared for an unknown type or class\n\nThe `for` clause of a `pattern` names neither a declared data type nor a declared class. That name decides whether the view is a plain lambda over one concrete type or a method dispatched through a class dictionary, so an unknown name leaves the pattern untypeable.\n\nExample:\n\n    pattern First(n) for Nowhere =\n      view \\(x) -> Some(x)\n    \n    fn main() = println(1)\n\nFix: Declare the type or class, or correct the name in the `for` clause.\n",
+        )
+    6015 =>
+      Some(
+          "E6015: pattern clause is not a lambda\n\nThe `view` and `make` clauses of a pattern declared for a concrete type are lambdas: the view binds the scrutinee, and the make binds the pattern's arguments. A bare reference to an existing function has no binder for the desugarer to lower against.\n\nExample:\n\n    type Point = Point \{ x : Int, y : Int \}\n    \n    fn diag(p : Point) : Option(Int) =\n      if p.x == p.y then Some(p.x) else None\n    \n    pattern Diag(n) for Point =\n      view diag\n    \n    fn main() = println(1)\n\nFix: Wrap the function in a lambda, as in `view \\(p) -> diag(p)`.\n",
+        )
+    6016 =>
+      Some(
+          "E6016: hand-written Stable instance\n\n`Stable` carries a compiler-computed shape digest that pins a type's wire layout. A hand-written instance could claim a digest that does not describe the type, which would silently break compatibility checking, so only the derived instance is accepted.\n\nExample:\n\n    import Wire (..)\n    \n    type Point = Point \{ x : Int \}\n    \n    instance stablePoint : Stable(Point)\n      fn shape_digest(p) = 0\n    \n    fn main() = println(1)\n\nFix: Delete the instance and write `deriving (Stable)` on the type.\n",
+        )
+    6017 =>
+      Some(
+          "E6017: unknown class in a deriving clause\n\nA `deriving` clause names a class the program does not declare and the prelude does not provide. Deriving resolves the name before it decides whether an instance can be generated, so an unknown class fails first.\n\nExample:\n\n    type Point = Point \{ x : Int \} deriving (Bogus)\n    \n    fn main() = println(1)\n\nFix: Correct the class name, or import the module that declares it.\n",
+        )
+    6018 =>
+      Some(
+          "E6018: class cannot be derived\n\nThe named class exists but has no derivation rule. Deriving is a closed set: the compiler knows how to generate Eq, Ord, Show, Hash, Serialize, Stable, Arbitrary, ToJson, FromJson, Plate, Traverse, and Lens, and nothing else. Any other class needs an instance written by hand.\n\nExample:\n\n    class Nudge(c)\n      nudge : (c) -> c\n    \n    type Point = Point \{ x : Int \} deriving (Nudge)\n    \n    fn main() = println(1)\n\nFix: Remove the class from the `deriving` clause and write an `instance` for it.\n",
+        )
+    6019 =>
+      Some(
+          "E6019: Lens needs a single record constructor\n\nA derived lens focuses a field that is present in every value of the type. With more than one constructor there is no such field, so the derivation is refused rather than generating a partial accessor.\n\nExample:\n\n    type Shape = Circle \{ r : Int \} | Square \{ s : Int \} deriving (Lens)\n    \n    fn main() = println(1)\n\nFix: Derive Lens only for single-constructor records, and reach into a multi-constructor type with a `?Ctor.field` path instead.\n",
+        )
+    6020 =>
+      Some(
+          "E6020: Lens needs named fields\n\nThe type has one constructor, but that constructor's arguments are positional rather than named. A derived lens is named after the field it focuses, so there is nothing to generate for a positional constructor.\n\nExample:\n\n    type Wrap = Wrap(Int) deriving (Lens)\n    \n    fn main() = println(1)\n\nFix: Give the constructor named fields, as in `Wrap \{ value : Int \}`.\n",
+        )
+    6021 =>
+      Some(
+          "E6021: Stable field is not itself Stable\n\nA derived `Stable` instance serializes every field, so each field's type must be Stable too. A field holding a function, or any other value with no wire representation, cannot appear in a frozen format.\n\nExample:\n\n    import Wire (..)\n    \n    type Config = Config \{ retry : Int, on_fail : (Unit) -> Unit \} deriving (Stable)\n    \n    fn main() = println(1)\n\nFix: Drop the offending field from the serialized type, or replace it with data that is itself Stable.\n",
+        )
+    6022 =>
+      Some(
+          "E6022: empty string interpolation\n\nAn interpolated string literal reached desugaring with no pieces to concatenate. The lexer already rejects an empty hole `\{\}` in a string, so this is a guard on the desugarer rather than a state a source program reaches.\n\nExample:\n\n    -- Not reachable from source: the lexer rejects an empty `\{\}` hole first.\n\nFix: Report the program that triggered it, since it indicates a compiler bug rather than a mistake in the source.\n",
+        )
+    6023 =>
+      Some(
+          "E6023: stable block needs the wire classes in scope\n\nA `stable` block generates encoders, decoders, and migrations that are typed against the wire classes. Those classes are not in the default prelude, so the block cannot be lowered until the module that declares them is imported.\n\nExample:\n\n    stable Doc \{\n      V1 = \{ title : String \}\n    \}\n    \n    fn main() = println(1)\n\nFix: Add `import Wire (..)` at the top of the file.\n",
+        )
+    6024 =>
+      Some(
+          "E6024: rung extends a non-adjacent rung\n\nRungs in a `stable` block form a ladder: each one extends the rung directly above it, so the shipped history is a single chain. A rung that reaches back past its predecessor would fork the history into two branches with no defined order.\n\nExample:\n\n    import Wire (..)\n    \n    stable Doc \{\n      V1 = \{ title : String \},\n      V2 = \{ ..V1, tag : Int = 0 \},\n      V3 = \{ ..V1, note : String = \"\" \}\n    \}\n    \n    fn main() = println(1)\n\nFix: Extend the immediately preceding rung, restating any field the intermediate rung added if you meant to drop it.\n",
+        )
+    6025 =>
+      Some(
+          "E6025: new rung field needs a default\n\nUpgrading an older value to a newer rung has to produce a value of every field the newer rung declares. A field the previous rung did not carry has no source value, so the rung must say what to fill it with.\n\nExample:\n\n    import Wire (..)\n    \n    stable Doc \{\n      V1 = \{ title : String \},\n      V2 = \{ ..V1, tag : Int \}\n    \}\n    \n    fn main() = println(1)\n\nFix: Give the new field a default, as in `tag : Int = 0`.\n",
+        )
+    6026 =>
+      Some(
+          "E6026: frozen rung changed shape\n\nA rung marked `frozen` carries a committed shape digest, and the digest the compiler recomputed from the current fields no longer matches. A shipped version is immutable: values encoded by an earlier build are still out there, and editing the rung would silently change how they decode.\n\nExample:\n\n    import Wire (..)\n    \n    stable Doc \{\n      V1 = \{ title : String \} frozen \"0000000000000000\",\n      V2 = \{ ..V1, tag : Int = 0 \}\n    \}\n    \n    fn main() = println(1)\n\nFix: Add a new rung instead of editing the frozen one; if the rung never shipped, reseat its digest with `prism wire --accept`.\n",
+        )
+    6027 =>
+      Some(
+          "E6027: rung retypes a field without a converter\n\nThe newer rung gives an inherited field a different type. That is a mutation rather than an addition, and no correspondence between the old and new values can be inferred from the shapes alone, so the block must supply the conversion itself.\n\nExample:\n\n    import Wire (..)\n    \n    stable Doc \{\n      V1 = \{ title : String \},\n      V2 = \{ ..V1, title : Int = 0 \}\n    \}\n    \n    fn main() = println(1)\n\nFix: Add the converter the message names to the block's `migrations` table, or keep the field's original type and add a new field instead.\n",
+        )
+    6028 =>
+      Some(
+          "E6028: handler clause exceeds the operation's grade\n\nAn operation declared with a resumption grade promises how its continuation is used: `once` resumes exactly once, in tail position, and `never` does not resume at all. The clause here uses the continuation in a way the grade forbids, such as resuming twice or resuming outside tail position. The grade is what lets the fastest lowering avoid capturing a continuation, so it is enforced, not advisory.\n\nExample:\n\n    effect Poll\n      once poll() : Int\n    \n    fn use_it() : Int ! \{Poll\} = poll()\n    \n    fn main() =\n      let v =\n        handle use_it() with\n          poll() resume k => k(1) + k(2)\n          return r => r\n      println(v)\n\nFix: Resume within the declared grade, or relax the operation's declaration to a grade that admits what the handler does.\n",
+        )
+    6029 =>
+      Some(
+          "E6029: operation with a polymorphic return type\n\nThe operation's result type is a bare type variable, so its continuation would have to produce a value at a type only the call site knows. No handler can invent such a value, which leaves aborting as the only sound interpretation.\n\nExample:\n\n    effect Bail\n      bail(String) : a\n    \n    fn main() =\n      let r =\n        handle bail(\"nope\") with\n          bail(m) resume k => k(0)\n          return v => v\n      println(r)\n\nFix: Handle the operation with a `never` clause, or give it a concrete return type so a resuming handler can be written.\n",
+        )
+    6030 =>
+      Some(
+          "E6030: never clause resumes\n\nA clause written `never` declares that the operation does not return to its call site: the handler consumes the computation and produces the block's result directly. The body mentions `resume`, contradicting the declaration it was written under.\n\nExample:\n\n    effect Abort\n      abort(Int) : Int\n    \n    fn main() =\n      let v =\n        handle abort(7) with\n          never abort(code) => resume(code)\n          return r => r\n      println(v)\n\nFix: Drop the `resume` call, or write the clause as a resuming clause with `resume k => ...`.\n",
+        )
+    6031 =>
+      Some(
+          "E6031: unknown operation in a handler\n\nA clause of a named handler names an operation that no declared effect provides. Every clause has to resolve to a real operation before the handler's effect can be determined.\n\nExample:\n\n    effect Ask\n      ask() : Int\n    \n    fn main() =\n      with h <- handler\n        tell(n) resume k => k(())\n        return r => r\n      println(0)\n\nFix: Correct the operation name, or declare the effect that provides it.\n",
+        )
+    6032 =>
+      Some(
+          "E6032: named handler mixes two effects\n\nA named handler is bound as a first-class instance and dispatched through as `h.op(...)`, so it stands for exactly one effect. Clauses drawn from two different effects give the instance no single effect to represent.\n\nExample:\n\n    effect Ask\n      ask() : Int\n    \n    effect Tell\n      tell(Int) : Unit\n    \n    fn main() =\n      with h <- handler\n        ask() resume k => k(1)\n        tell(n) resume k => k(())\n        return r => r\n      println(h.ask())\n\nFix: Split the clauses into one named handler per effect, or use a plain `handle` block, which may discharge several effects at once.\n",
+        )
+    6033 =>
+      Some(
+          "E6033: handler with no operation clauses\n\nA handler carrying only a `return` clause handles nothing: there is no effect for it to discharge and no instance operation to call through it. The empty handler is almost always an unfinished edit.\n\nExample:\n\n    effect Ask\n      ask() : Int\n    \n    fn main() =\n      with h <- handler\n        return r => r\n      println(0)\n\nFix: Add a clause for at least one operation, or delete the handler and keep the expression it wrapped.\n",
+        )
+    6034 =>
+      Some(
+          "E6034: handler instance escapes its block\n\nA named handler instance is live only inside the `with` block that installs it. The value produced here is a closure that still performs the instance's operations, so calling it later would dispatch to a handler that is already gone. Escape analysis rejects that at the binding rather than letting it fail at run time.\n\nExample:\n\n    effect Ask\n      ask() : Int\n    \n    fn leak() : (Unit) -> Int =\n      with f <- handler\n        ask() resume k => k(5)\n        return r => r\n      \\(u) -> f.ask()\n    \n    fn main() = println(leak()(()))\n\nFix: Do the work that needs the instance inside the `with` block and return its result, not a closure that captures the instance.\n",
+        )
+    6035 =>
+      Some(
+          "E6035: unknown constructor in a path step\n\nA `?Ctor` step in an optic path focuses values built by that constructor. The name here is not a constructor of any declared type, so the step has no shape to match against.\n\nExample:\n\n    type Shape = Circle \{ radius : Int \} | Square \{ side : Int \}\n    \n    fn main() = println(\{ Circle \{ radius = 10 \} | ?Blob.radius = 0 \})\n\nFix: Correct the constructor name, or import the module that declares it.\n",
+        )
+    6036 =>
+      Some(
+          "E6036: constructor path step needs a field\n\nA `?Ctor` step selects one alternative of a sum type. What follows it must be one of that constructor's own fields, since the path continues from inside the matched value. An index or traversal step directly after `?Ctor` has no field to apply itself to.\n\nExample:\n\n    type Shape = Circle \{ radius : List(Int) \} | Square \{ side : Int \}\n    \n    fn main() = println(\{ Circle \{ radius = [1, 2] \} | ?Circle[0] = 0 \})\n\nFix: Name a field after the constructor, as in `?Circle.radius[0]`.\n",
+        )
+    6037 =>
+      Some(
+          "E6037: var cell escapes its block\n\nA `var` binding is a mutable cell whose lifetime is the block that declares it. The value produced here is a closure that still reads or writes the cell, so calling it later would touch storage that no longer exists.\n\nExample:\n\n    fn leak() : (Unit) -> Int =\n      var x := 0\n      \\(u) -> x + 1\n    \n    fn main() = println(leak()(()))\n\nFix: Return the cell's value rather than a closure over it, or thread the state explicitly through a parameter or a State effect.\n",
+        )
+    6038 =>
+      Some(
+          "E6038: view pattern nested inside another pattern\n\nA view pattern runs a function on the scrutinee and matches the result, so it compiles to its own scrutinee test. It appears at the top of a match arm, never inside another pattern where there is no separate value to run the view against.\n\nExample:\n\n    type Box = Box \{ v : Int \}\n    \n    pattern Pos(n) for Box =\n      view \\(b) -> if b.v > 0 then Some(b.v) else None\n    \n    fn f(o : Option(Box)) : Int =\n      match o of\n        Some(Pos(n)) => n\n        _ => 0\n    \n    fn main() = println(f(None))\n\nFix: Match the outer constructor first, then apply the view pattern in a nested `match` on the extracted value.\n",
+        )
+    6039 =>
+      Some(
+          "E6039: pattern applied to the wrong number of arguments\n\nA `pattern` declaration fixes how many values it binds, and a use site must bind exactly that many. The arm here supplies a different count, so the view's result cannot be destructured against it.\n\nExample:\n\n    type Box = Box \{ v : Int \}\n    \n    pattern Pos(n) for Box =\n      view \\(b) -> if b.v > 0 then Some(b.v) else None\n    \n    fn f(b : Box) : Int =\n      match b of\n        Pos(n, m) => n\n        _ => 0\n    \n    fn main() = println(f(Box \{ v = 1 \}))\n\nFix: Bind as many names as the pattern declares, or change the declaration to bind the number you want.\n",
+        )
+    6040 =>
+      Some(
+          "E6040: match through a view pattern is not exhaustive\n\nA view pattern matches whatever its view function chooses to return, and the compiler cannot see inside that function to know when it succeeds. A match built only from view patterns therefore has no proof of coverage and could fall off the end at run time.\n\nExample:\n\n    type Point = Point \{ x : Int, y : Int \}\n    \n    pattern Diag(n) for Point =\n      view \\(p) -> if p.x == p.y then Some(p.x) else None\n    \n    fn f(p : Point) : Int =\n      match p of\n        Diag(n) => n\n    \n    fn main() = println(f(Point \{ x = 1, y = 1 \}))\n\nFix: Add a catchall `_` arm giving the result for the values the view rejects.\n",
+        )
+    6041 =>
+      Some(
+          "E6041: with is the last statement of a block\n\n`with x <- f(..)` takes the rest of the block as its continuation: the statements after it become the function passed to `f`. As the final statement it has an empty continuation, which is almost certainly not what was meant.\n\nExample:\n\n    fn cps(v, k) = k(v)\n    \n    fn main() =\n      println(0)\n      with x <- cps(1)\n\nFix: Move the statements the `with` should wrap below it, or call the function directly if nothing follows.\n",
+        )
+    6042 =>
+      Some(
+          "E6042: handler instance used as a value\n\nThe name bound by `with h <- handler` denotes an installed handler, not an ordinary value. It exists only to address operations, so it cannot be returned, stored, or passed on; allowing that would let it outlive the block that installed it.\n\nExample:\n\n    effect Ask\n      ask() : Int\n    \n    fn use_h() =\n      with h <- handler\n        ask() resume k => k(5)\n        return r => r\n      h\n    \n    fn main() = println(0)\n\nFix: Call the instance's operations as `h.op(...)` inside the block, and return the result of that work.\n",
+        )
+    6043 =>
+      Some(
+          "E6043: pattern used as a bare value\n\nA `pattern` declaration names a matcher, and with a `make` clause it can also be applied to build a value. It is not a first-class function, so mentioning its name without applying it has no meaning.\n\nExample:\n\n    type Box = Box \{ v : Int \}\n    \n    pattern Pos(n) for Box =\n      view \\(b) -> if b.v > 0 then Some(b.v) else None\n      make \\(n) -> Box \{ v = n \}\n    \n    fn main() = println(Pos)\n\nFix: Apply the pattern to its arguments, as in `Pos(3)`, or wrap it in a lambda if a function value is wanted.\n",
+        )
+    6044 =>
+      Some(
+          "E6044: `?` used inside a larger expression\n\nThe `?` operator propagates a failure by returning early from the enclosing function, so it governs the whole statement it appears in. Buried inside a larger expression, the early exit would skip part of an expression that has already begun to evaluate, so the form is restricted to statement position.\n\nExample:\n\n    fn half(n) =\n      if n % 2 == 0 then Ok(n / 2) else Err(\"odd\")\n    \n    fn bad(n) = Ok(half(n)? + 1)\n    \n    fn main() = println(0)\n\nFix: Bind the result first, as in `let h = half(n)?`, then use `h` in the larger expression.\n",
+        )
+    6045 =>
+      Some(
+          "E6045: pattern has no make clause\n\nA pattern with only a `view` clause can deconstruct a value but not build one. Using it in expression position asks for the construction direction, which the declaration never defined.\n\nExample:\n\n    type Box = Box \{ v : Int \}\n    \n    pattern Pos(n) for Box =\n      view \\(b) -> if b.v > 0 then Some(b.v) else None\n    \n    fn main() = println(Pos(3).v)\n\nFix: Add a `make` clause to the pattern, or build the value with its constructor directly.\n",
+        )
+    6046 =>
+      Some(
+          "E6046: handler instance has no such operation\n\nA named handler instance answers exactly the operations its clauses cover. The call addresses an operation the instance does not handle, so there is nothing for the dot form to dispatch to.\n\nExample:\n\n    effect Ask\n      ask() : Int\n    \n    fn main() =\n      with h <- handler\n        ask() resume k => k(1)\n        return r => r\n      println(h.tell(1))\n\nFix: Call one of the operations the instance handles, or add a clause for this one.\n",
+        )
+    6047 =>
+      Some(
+          "E6047: indexed assignment to a non-variable\n\n`a[i] := v` updates an element in place, so its base has to name storage that can be written. A literal or a computed expression has no location to update, and the assignment would be lost.\n\nExample:\n\n    fn main() =\n      var xs := [1, 2, 3]\n      [1, 2][0] := 9\n      println(0)\n\nFix: Bind the collection to a `var` first, then index-assign through that name.\n",
+        )
+    6048 =>
+      Some(
+          "E6048: assignment to an immutable binding\n\n`let` introduces an immutable binding, and `:=` writes to a mutable cell. Assigning to a `let` name would silently rebind what other code has already read, so mutability is declared up front instead.\n\nExample:\n\n    fn main() =\n      let x = 1\n      x := 2\n      println(x)\n\nFix: Declare the binding with `var x := ...`, or compute a new value under a new `let` name.\n",
+        )
+    6049 =>
+      Some(
+          "E6049: catch arm names an undeclared error\n\nA `catch` arm matches a declared error by name. The name here has no `error` declaration, so there is no payload shape to bind and no throw site it could ever match.\n\nExample:\n\n    fn main() = println(try 1 catch \{ Malformed(m) => 2 \})\n\nFix: Declare the error, as in `error Malformed(String)`, or correct the name in the arm.\n",
+        )
+    6050 =>
+      Some(
+          "E6050: catch arm binds the wrong number of values\n\nAn `error` declaration fixes the payload a throw carries, and a catch arm destructures exactly that payload. Binding a different number of names leaves values unaccounted for or invents ones that were never thrown.\n\nExample:\n\n    error Malformed(String)\n    \n    fn main() =\n      println(try 1 catch \{ Malformed(a, b) => 2 \})\n\nFix: Bind one name per declared payload value, or change the `error` declaration to carry what the arm expects.\n",
+        )
+    6051 =>
+      Some(
+          "E6051: invalid probe name\n\nA probe is enabled by naming it in an environment variable, which is read as a comma-separated list. Its name is therefore restricted to letters, digits, underscore, dot, colon, and hyphen, so that every declared probe stays addressable from the outside.\n\nExample:\n\n    fn main() : Unit ! \{IO\} =\n      probe \"bad name!\" do println(\"x\")\n      println(0)\n\nFix: Rename the probe using only the permitted characters, as in `\"parse.tokens\"`.\n",
+        )
+    6052 =>
+      Some(
+          "E6052: reserved usage fact\n\nUsage facts are written `@ fact` on a type. The name here parses as a reserved fact that has no checker behind it yet. Accepting it would let a program claim a contract nothing enforces, so the reserved names are rejected rather than ignored.\n\nExample:\n\n    fn apply(f : ((Int) -> Int) @ unique, x : Int) : Int = f(x)\n    \n    fn main() = println(apply(\\(y) -> y + 1, 1))\n\nFix: Drop the annotation, or use one of the checked facts: `noalloc`, `once`, `portable`, or `noescape`.\n",
+        )
+    6053 =>
+      Some(
+          "E6053: misplaced allocation certificate\n\n`@ noalloc` certifies a whole function: it promises that calling it allocates nothing. It is therefore written at the root of a function's return annotation, not on a parameter or an inner type, where there would be no call to certify.\n\nExample:\n\n    fn f(x : Int @ noalloc) : Int = x\n    \n    fn main() = println(f(1))\n\nFix: Move the annotation after the function's return type, as in `fn f(x : Int) : Int @ noalloc = x`.\n",
+        )
+    6054 =>
+      Some(
+          "E6054: call names a parameter the function does not have\n\nA named argument `p := e` is matched against the callee's parameter list by name. No parameter of that function is called `p`, so the argument has no slot to fill; a misspelled name is the usual cause.\n\nExample:\n\n    fn f(a, b := 0) = a + b\n    \n    fn main() = println(f(a := 1, z := 2))\n\nFix: Use one of the declared parameter names, or add the parameter to the function.\n",
+        )
+    6055 =>
+      Some(
+          "E6055: argument given twice\n\nEach parameter is filled once per call. The call supplies the same parameter twice, whether by naming it twice or by naming a parameter that a positional argument already filled, and the compiler will not pick a winner.\n\nExample:\n\n    fn f(a, b := 0) = a + b\n    \n    fn main() = println(f(a := 1, a := 2))\n\nFix: Remove the duplicate argument, keeping the one you meant.\n",
+        )
+    6056 =>
+      Some(
+          "E6056: positional argument after a named argument\n\nPositional arguments are matched by their place in the argument list, which stops being meaningful once names have started reordering the call. All positional arguments therefore come first.\n\nExample:\n\n    fn f(a, b := 0) = a + b\n    \n    fn main() = println(f(a := 1, 2))\n\nFix: Move the positional arguments before the named ones, or name them too.\n",
+        )
+    6057 =>
+      Some(
+          "E6057: too many arguments in a named call\n\nA call that uses any named argument is a complete call, so its argument count is checked against the parameter list exactly. More positional arguments were supplied than the function has parameters.\n\nExample:\n\n    fn f(a, b := 0) = a + b\n    \n    fn main() = println(f(1, 2, 3, b := 4))\n\nFix: Drop the extra arguments, or add the parameters they were meant for.\n",
+        )
+    6058 =>
+      Some(
+          "E6058: call is missing a required argument\n\nNaming any argument signals that the call is complete rather than a partial application. A parameter with no default and no supplied argument therefore has nothing to fill it, and the call cannot be read as currying.\n\nExample:\n\n    fn f(a, b := 0) = a + b\n    \n    fn main() = println(f(b := 5))\n\nFix: Supply the missing argument, or give the parameter a default in the declaration.\n",
+        )
+    6059 =>
+      Some(
+          "E6059: once parameter used more than once\n\nA parameter marked `@ once` promises the value is called or passed on at most once, and only directly. Using it twice, aliasing it through a `let`, or capturing it under a lambda all count as further use, since each of those makes a second call possible.\n\nExample:\n\n    fn twice(f : ((Int) -> Int) @ once, x : Int) : Int = f(f(x))\n    \n    fn main() = println(twice(\\(y) -> y + 1, 1))\n\nFix: Use the parameter exactly once, or drop the `@ once` annotation if the contract is not really wanted.\n",
+        )
+    6060 =>
+      Some(
+          "E6060: portable closure captures a non-portable value\n\nA `@ portable` closure may be moved to a fresh runtime, so everything it captures has to travel with it: top-level functions, constructors, portable-typed parameters, and portable scalar data. A captured local closure, mutable cell, or handler operation is bound to the runtime it was created in and is rejected by name.\n\nExample:\n\n    fn spawn_it(f : (() -> Int) @ portable) : Int = f()\n    \n    fn main() =\n      let n = 3\n      println(spawn_it(\\() -> n))\n\nFix: Pass the captured value in as an argument instead of closing over it, or lift the computation to a top-level function.\n",
+        )
+    6061 =>
+      Some(
+          "E6061: scoped callback can lose its token\n\nA local alias can be consumed inside a callback. Returning the alias, storing it in a result, passing it to a child fiber or saving a resumption can extend its lifetime beyond cleanup. A call to an unknown helper also fails when the compiler cannot prove it consumes the token.\n\nExample:\n\n    fn with_tok(f : (Int @ noescape) -> Int) : Int = f(1)\n    \n    fn main() = println(with_tok(\\(t) -> t))\n\nFix: Return ordinary data. Resume inside the callback, give a child its own resource or use a helper whose body shows how it consumes the token.\n",
+        )
+    6062 =>
+      Some(
+          "E6062: scoped callback contract cannot be checked\n\nLocal aliases and known partial applications preserve the remaining callback requirements. Returning an unchecked partial application or passing a bracket to an unrestricted higher-order function loses those requirements. A computed callback may also hide the body needed for checking.\n\nExample:\n\n    fn with_tok(f : (Int @ noescape) -> Int) : Int = f(1)\n    \n    fn pick(b : Bool) : (Int) -> Int =\n      if b then \\(t) -> t + 1 else \\(t) -> t + 2\n    \n    fn main() = println(with_tok(pick(true)))\n\nFix: Supply the callback before returning the result. Pass a lambda or a known function, or forward a parameter with the same @ noescape domain.\n",
+        )
+    6063 =>
+      Some(
+          "E6063: definitions identical in behavior\n\nTwo or more definitions elaborate to the same content hash, so they compute exactly the same function under different names. This is reported when duplicate detection is enabled, and becomes an error under its strict setting.\n\nExample:\n\n    fn bump_a(x : Int) : Int = x + 1\n    \n    fn bump_b(x : Int) : Int = x + 1\n    \n    fn main() = println(bump_a(0) + bump_b(0))\n\nFix: Keep one definition and have the others call it.\n",
+        )
+    6064 =>
+      Some(
+          "E6064: definition reimplements a standard library function\n\nA definition has the same behavior hash as a function the standard library already provides. The library version is tested, documented, and shared across programs, so the local copy is flagged; under the strict setting the reimplementation is an error.\n\nExample:\n\n    fn my_identity(x) = x\n    \n    fn main() = println(my_identity(1))\n\nFix: Delete the local definition and call the library function the message names.\n",
+        )
+    6065 =>
+      Some(
+          "E6065: auto migration cannot be derived\n\n`auto` derives a migration from the two rungs' shapes, which works for purely additive steps. The edge here involves a field whose type changed, and a rename, split, merge, or retype has no correspondence the compiler can read off the shapes. It names the fields that need a decision rather than guessing one.\n\nExample:\n\n    import Wire (..)\n    \n    stable Doc \{\n      V1 = \{ title : String \},\n      V2 = \{ ..V1, title : Int = 0 \},\n      migrations \{\n        V1 -> V2 = auto\n      \}\n    \}\n    \n    fn main() = println(1)\n\nFix: Replace `auto` on that edge with an explicit `version(upgrade = <fn>, downgrade = <fn>)`.\n",
+        )
+    6066 =>
+      Some(
+          "E6066: invalid migration edge\n\nAn edge in a `migrations` table names a pair of rungs the block does not support: a rung it never declares, or a direction running from a newer rung to an older one. Edges are declared in the upgrade direction, and the reverse route is generated from them.\n\nExample:\n\n    import Wire (..)\n    \n    stable Doc \{\n      V1 = \{ title : String \},\n      V2 = \{ ..V1, tag : Int = 0 \},\n      migrations \{\n        V1 -> V9 = auto\n      \}\n    \}\n    \n    fn main() = println(1)\n\nFix: Name two declared rungs, oldest first; the message says which part of the edge is wrong.\n",
+        )
+    6067 =>
+      Some(
+          "E6067: locked migration drifted\n\nThe family has a committed lock manifest, and a re-derived migration no longer matches the identity recorded in it. Once a migration is locked, other builds and stored data depend on exactly that behavior, so the compiler will not rewrite it implicitly. The message names the changed direction, the old and new hashes, and the derived loss paths.\n\nExample:\n\n    -- With a committed `.stable-lock` beside the file, editing a rung\n    -- default changes the derived migration and `prism store lock` reports it.\n\nFix: Inspect the diff, then relock an unpublished family with `prism store lock --accept`, or add a new rung or route so the old behavior stays addressable.\n",
+        )
+    6068 =>
+      Some(
+          "E6068: or-pattern alternatives bind different names\n\nThe arm body runs whichever alternative matched, so every binder it mentions has to be bound by all of them. An alternative missing one of the names would leave that binder undefined in exactly the case it matched.\n\nExample:\n\n    type Shape = Circle(Int) | Square(Int) | Dot\n    \n    fn area(s : Shape) : Int =\n      match s of\n        Circle(n) | Dot => n\n        Square(n) => n\n    \n    fn main() = println(area(Dot))\n\nFix: Bind the same names in every alternative, or split the odd alternative into its own arm.\n",
+        )
+    6069 =>
+      Some(
+          "E6069: or-pattern expands to too many arms\n\nAlternation is compiled by expanding an arm into one arm per combination, so alternations in several argument positions multiply. This arm crosses the expansion bound, and compiling it would produce an arm list out of proportion to the source.\n\nExample:\n\n    type Bits = Bits(Int, Int, Int, Int, Int, Int, Int, Int, Int)\n    \n    fn low(b : Bits) : Int =\n      match b of\n        Bits(0 | 1, 0 | 1, 0 | 1, 0 | 1, 0 | 1, 0 | 1, 0 | 1, 0 | 1, 0 | 1) => 1\n        _ => 0\n    \n    fn main() = println(low(Bits(0, 0, 0, 0, 0, 0, 0, 0, 0)))\n\nFix: Split the nested alternations into separate arms, or match the positions one at a time with a guard.\n",
+        )
+    6070 =>
+      Some(
+          "E6070: Cannot traverse a field\n\n`Plate` and `Traverse` walk lists, optionals, tuples, and the data types declared alongside the type being derived. The field here reaches something outside that set, such as a function, a built-in container, or a recursive occurrence at different type arguments, so no traversal can be generated for it.\n\nExample:\n\n    type Node = Leaf(Int) | Thunk((Int) -> Node) deriving (Plate)\n    \n    fn main() = println(1)\n\nFix: Remove the untraversable field from the derived type, or write the instance by hand and choose what the traversal visits.\n",
+        )
+    6071 =>
+      Some(
+          "E6071: reflect names an unknown declaration\n\n`reflect fn f` and `reflect type T` render the source of a declaration in the same file. The target here is not declared there, so there is nothing to quote; reflection does not reach into imported modules.\n\nExample:\n\n    fn main() : Unit ! \{IO\} =\n      println(reflect fn absent)\n\nFix: Name a `fn` or `type` declared in the same file, spelled as its author wrote it.\n",
+        )
+    6072 =>
+      Some(
+          "E6072: two derived lenses claim one accessor name\n\nA derived lens synthesizes `<field>_of` and `with_<field>`, named after the field alone. Top-level names share one flat namespace that holds one definition per name, so two record types deriving Lens over a field of the same name would define each accessor twice, at two unrelated types. The second derivation is refused here, where both types can be named. The lens values are named after their type, so those do not collide and that half of the derivation is unaffected.\n\nExample:\n\n    type Point = Point \{ x : Int \} deriving (Lens)\n    type Vec = Vec \{ x : String \} deriving (Lens)\n    \n    fn main() = println(1)\n\nFix: Rename the field on one of the two types, or drop `Lens` from one `deriving` clause and write that type's accessors by hand under names of your own.\n",
+        )
+    6073 =>
+      Some(
+          "E6073: definition takes a name the prelude already opened\n\nThe prelude opens a set of library names into unqualified scope, and a top-level definition of one of those names wins it for the whole file. Every unqualified use then reaches the local definition, including uses written before it and uses that meant the library one. The message names the library symbol that was displaced, so the module it came from is visible. Under the strict setting the capture is an error.\n\nExample:\n\n    fn count(xs) = 0\n    \n    fn main() = println(count([1, 2]))\n\nFix: Rename the local definition, or keep the name and call the library function by its qualified name where you meant it.\n",
+        )
+    6074 =>
+      Some(
+          "E6074: a derived lens accessor takes an existing top-level name\n\nA derived lens synthesizes `<field>_of` and `with_<field>` (and, when the optic library is in scope, a lens value named for its type). Top-level names share one flat namespace that holds one definition per name, so a synthesized accessor whose name is already bound, by a function you wrote or one a module opened, would define that name twice. The derivation is refused here rather than reaching Core as two definitions of one name, or silently resolving to whichever the merge kept.\n\nExample:\n\n    fn x_of(p) = 0\n    \n    type Point = Point \{ x : Int \} deriving (Lens)\n    \n    fn main() = println(1)\n\nFix: Rename the field, or drop `Lens` from the `deriving` clause and write that field's accessor by hand under a name of your own.\n",
+        )
+    6075 =>
+      Some(
+          "E6075: a `fip` or `fbip` function allocates past its budget\n\n`fip` and `fbip` declare an allocation budget per call: the bare keyword declares zero, and a parenthesized grade (`fip(2)`) allows that many fresh heap cells. The check walks the body after reuse lowering. Constructors, tuples, closures, and boxed scalar literals cost cells; a reuse token can be empty for a shared input, so its fresh-allocation fallback counts too. It charges every call the callee's own declared budget in full, recursive calls included, so the per-call figure holds over the whole dynamic extent. A call to a function carrying no zero-allocation certificate, or an indirect call through a function value, has no budget to charge and leaves the total unbounded. The message lists the witness sites that add up past the declaration.\n\nExample:\n\n    type Lst = Nil | Cons(Int, Lst)\n    \n    fip fn wrap(xs) = Cons(0, xs)\n\nFix: Avoid the reported allocations, certify the callees the message names, raise the budget for sites with a known cell count, or drop the annotation. An unknown runtime cost cannot satisfy any finite budget, and reuse alone does not prove zero allocation.\n",
+        )
+    6076 =>
+      Some(
+          "E6076: a `@ noalloc` function allocates\n\n`@ noalloc` claims the allocation half of `fip` on its own: this call, and everything it reaches, runs without taking a fresh heap cell. It is checked by the same walk as the keyword form at a budget of zero, so fresh constructors, tuples, closures, boxed scalars, and shared-input reuse fallbacks count. Primitives without a proven allocation bound and every call to a function carrying no zero-allocation certificate of its own are rejected. `alloc` counts too: carving a cell from an arena is cheaper than the heap, not free.\n\nExample:\n\n    type Box = Box(Int)\n    \n    fn boxit(x : Int) : Box @ noalloc = Box(x)\n\nFix: Return existing values, avoid the reported allocation sites, certify the callees the message names (`@ noalloc`, `fip`, or `fbip`), or drop the claim. Integer arithmetic can allocate bignums and machine-word results can require fresh boxes.\n",
+        )
+    6077 =>
+      Some(
+          "E6077: a linear function borrows a parameter\n\nThe linearity fact, claimed by `@ linear` or as one third of `fip`, says the function owns each parameter and consumes it exactly once. A borrowed parameter is the opposite arrangement: the caller keeps the reference and the callee only reads through it, so the cells behind it are not the callee's to consume or to hand to a `reuse`. The borrow is refused at the signature, before the body is looked at, because no body can repair it.\n\nExample:\n\n    fip fn keep(borrow x) = x\n\nFix: Take the parameter by value, or drop the linearity claim; `fbip` keeps the allocation budget without it.\n",
+        )
+    6078 =>
+      Some(
+          "E6078: a linear function uses one value twice\n\nLinearity is a fact about heap references: each owned one is consumed at most once, which is what lets the compiler hand its cell straight to a `reuse`. A second use needs a `dup`, which retains the cell and defeats that. The check runs over raw Core, before reference counting, so it sees the uses as written. Scalars are exempt, since duplicating an immediate is a runtime no-op and `x + x` on an `Int` stays linear; this rejection is always about a heap value.\n\nExample:\n\n    type Lst = Nil | Cons(Int, Lst)\n    \n    fip fn use_twice(xs) =\n      match xs of\n        Nil => xs\n        Cons(h, t) => xs\n\nFix: Use each owned reference once, returning the value the match rebuilt rather than the one it consumed, or drop the linearity claim.\n",
+        )
+    6079 =>
+      Some(
+          "E6079: a linear function calls one that is not linear\n\nEach claimed fact closes over the call tree on its own. A function claiming linearity may only call functions that carry linearity themselves, since an uncertified callee is free to duplicate the owned value it is handed and the caller's proof would say nothing about what happened to it. `fbip` certifies the allocation budget alone and says nothing about ownership, so an `fbip` callee does not discharge a `fip` caller's linearity. The closure runs per fact, which is why an `fbip` caller may call either discipline.\n\nExample:\n\n    fip fn use_it(x) = helper(x)\n    \n    fbip fn helper(x) = x\n\nFix: Certify the callee the message names (`@ linear` or `fip`), or weaken the caller to `fbip`.\n",
+        )
+    6080 =>
+      Some(
+          "E6080: a bounded-stack function recurses in non-tail position\n\nBounded stack, claimed by `@ bounded_stack` or as one third of `fip`, says the function runs in constant stack. Codegen delivers that by turning recursion into a loop, which it can do for a tail call, for a tail call under a single constructor, and for a tail call under an associative addition. A recursive call anywhere else keeps one live frame per element, so the claim is false however small the inputs happen to be in practice.\n\nExample:\n\n    fip fn wrap(x) = x\n    \n    fip fn relay(x) = wrap(relay(x))\n\nFix: Move the recursive call into tail position, with an accumulator if the result has to be built up on the way, or drop to `fbip`, which keeps the allocation budget without the stack bound.\n",
+        )
+    6081 =>
+      Some(
+          "E6081: one function mixes the two loopable recursion shapes\n\nCodegen turns recursion under a single constructor and recursion under an associative addition into loops, but by two different rewrites, and it applies one of them per function. A body whose recursive call sites use both shapes has no single rewrite to pick, so the bounded-stack claim cannot be discharged even though each site on its own would be fine.\n\nExample:\n\n    -- The two shapes, one per function:\n    --   Cons(h, go(t))   tail modulo constructor\n    --   h + go(t)        tail modulo addition\n\nFix: Split the function so each half uses one shape, or drop to `fbip`.\n",
+        )
+    6082 =>
+      Some(
+          "E6082: loopable recursion paired with a mutual call\n\nRecursion under a single constructor or an associative addition becomes a loop only for a direct self-call: the rewrite threads the hole through the frame it is already standing in. A mutually recursive call leaves that frame, so the shape has no loop to become and the bounded-stack claim fails. A plain tail call is a different case, and mutual tail calls remain fine, because the ABI lets one frame be reused by another function of the same arity.\n\nExample:\n\n    type Lst = Nil | Cons(Int, Lst)\n    \n    fip fn evens(xs) =\n      match xs of\n        Nil => Nil\n        Cons(h, t) => Cons(h, odds(t))\n    \n    fip fn odds(xs) =\n      match xs of\n        Nil => Nil\n        Cons(_, t) => evens(t)\n\nFix: Make the mutual call a plain tail call, inline the partner so the recursion is direct, or drop to `fbip`.\n",
+        )
+    6083 =>
+      Some(
+          "E6083: a mutually recursive partner carries no stack certificate\n\nBounded stack is a property of a recursion group, not of one function: every member of a cycle runs inside every other member's stack. Certifying one entry point therefore proves nothing while a partner it calls back into is unconstrained, since the uncertified member can recurse to whatever depth it likes and its frames are the caller's frames. The message names the member that is missing a certificate.\n\nExample:\n\n    fn even(n : Int) : Int @ bounded_stack =\n      if n == 0 then 1 else odd(n - 1)\n    \n    fn odd(n : Int) : Int =\n      if n == 0 then 0 else even(n - 1)\n\nFix: Give every member of the cycle the same certificate (`@ bounded_stack` or `fip`), or drop the claim from the group.\n",
+        )
+    6084 =>
+      Some(
+          "E6084: a bounded-stack function calls outside the certified tree\n\nThe stack bound closes over the call tree. An uncertified callee may recurse to any depth, and its frames sit on top of the caller's, so the caller's constant-stack claim would be false whatever its own shape. Every function the body reaches therefore needs a bounded-stack certificate of its own, or has to be a primitive that runs in constant stack. The message gives the reason the tree is left open.\n\nExample:\n\n    fn helper(n : Int) : Int = n + 1\n    \n    fn count(n : Int, acc : Int) : Int @ bounded_stack =\n      if n == 0 then helper(acc) else count(n - 1, acc + 1)\n\nFix: Certify the callee (`@ bounded_stack` or `fip`), inline it, or drop the claim.\n",
+        )
+    6085 =>
+      Some(
+          "E6085: a closure contract sits on a type that is not a function\n\n`@ once`, `@ many`, and `@ portable` constrain how a closure is used: how many times it may be called, and what it may capture. They are read at a closure boundary, so they attach to a function type and to nothing else. On any other type there is no boundary to constrain and the row would be inert, so it is refused where it was written rather than quietly ignored. The declaration claims (`@ noalloc`, `@ linear`, `@ bounded_stack`) are a different family and belong on a declaration's return type.\n\nExample:\n\n    fn run_once(x : Int @ once) : Int = x\n\nFix: Move the row onto the function type it constrains, as in `f : (() -> Int) @ once`, or drop it.\n",
+        )
+    6086 =>
+      Some(
+          "E6086: a callable argument is not certified allocation-free\n\nA parameter whose function type carries `@ noalloc` is a demand on the caller: whatever is passed there will be invoked inside an allocation-free region, so it has to carry a zero-allocation certificate before the call is admitted. The check traces the supplied callable back to its definition and asks for that certificate. A plain function has none, and a graded one (`fip(1)`) has a budget above zero, which is also a rejection. The demand is settled at the call site, where the callable still has a name, rather than at the indirect call inside the callee, where it no longer does.\n\nExample:\n\n    type Box = Box(Int)\n    \n    fn boxit(x : Int) : Box = Box(x)\n    \n    fn apply(f : ((Int) -> Box) @ noalloc, x : Int) : Box = f(x)\n    \n    fn drive(x : Int) : Box = apply(boxit, x)\n\nFix: Certify the function being passed (`@ noalloc`, `fip`, or `fbip` at budget zero) and make its body allocation-free, or drop `@ noalloc` from the parameter's type.\n",
+        )
+    6087 =>
+      Some(
+          "E6087: a callable argument cannot be traced to a certificate\n\nThe `@ noalloc` demand on a parameter's function type is discharged by finding the certificate of whatever is passed, which means the argument has to be traceable: a named top-level function, or a parameter whose own type carries the same demand. A literal lambda written at the call site, or a function value pulled back out of a data structure, has no name to look up and no signature to read, so there is nothing to check and the call is refused rather than admitted on trust.\n\nExample:\n\n    fn apply(f : ((Int) -> Int) @ noalloc, x : Int) : Int = f(x)\n    \n    fn drive(x : Int) : Int = apply(\\(y) -> y + x, x)\n\nFix: Lift the callable to a top-level function and certify it, or thread it through a parameter whose type already carries `@ noalloc`.\n",
+        )
+    6088 =>
+      Some(
+          "E6088: a handler with a `finally` clause has a clause that may resume more than once\n\nA `finally` clause runs when its handler is left, after `return` on the normal path and in place of the rest of the handler when an operation clause drops its continuation, and it runs exactly once. That promise holds only when the handler is left exactly once, so every operation clause of such a handler resumes at most once. A clause that calls its continuation twice, stores it, or resumes under a lambda whose call count is unknown could re-enter a scope whose cleanup has already run, and for a closed socket or a released resource there is no correct meaning for that.\n\nExample:\n\n    effect Ask\n      ask() : Int\n    \n    fn go() =\n      handle ask() with\n        finally => println(\"done\")\n        ask() resume k => k(1) + k(2)\n\nFix: Resume exactly once in tail position (or mark the clause `once`), handle the operation with `never`, or drop the `finally` clause and release the resource by hand on each path.\n",
+        )
+    6089 =>
+      Some(
+          "E6089: a `finally` clause performs an operation that never resumes\n\nA `finally` clause runs while its scope is being torn down, possibly with other cleanups still pending behind it. An operation declared `never` abandons the rest of its computation, so performing one from the cleanup would leave those pending cleanups unrun. The restriction falls on the cleanup clause alone: the handled body may still perform such an operation, and the cleanup is exactly what runs when it does.\n\nExample:\n\n    effect Ask\n      ask() : Int\n    \n    effect Quit\n      never quit(Unit) : Unit\n    \n    fn go() =\n      handle ask() with\n        finally => quit(())\n        ask() resume k => k(1)\n\nFix: Make the cleanup total: report a failure through a value or a resumable operation rather than one that never resumes.\n",
+        )
+    6090 =>
+      Some(
+          "E6090: a handler has more than one `finally` clause\n\nA handler runs its cleanup exactly once when it is left, so it carries at most one `finally` clause. A second clause would have no defined order against the first and would run twice what the clause promises to run once.\n\nExample:\n\n    effect Ask\n      ask() : Int\n    \n    fn go() =\n      handle ask() with\n        finally => println(\"a\")\n        finally => println(\"b\")\n        ask() resume k => k(1)\n\nFix: Merge the two bodies into one `finally` clause.\n",
+        )
+    6091 =>
+      Some(
+          "E6091: a default argument depends on itself\n\nThe compiler fills omitted arguments at the call site. Expanding this default leads back to the same missing argument, so expansion cannot finish.\n\nExample:\n\n    fn f(x, y := f(0)) = y\n    \n    fn main() = println(f(1))\n\nFix: Supply the missing argument in the nested call or use a nonrecursive default.\n",
+        )
+    _ => None
+
+fn late_page(number : Int) : Option(String) =
+  match number of
+    7000 =>
+      Some(
+          "E7000: unrecognized character\n\nThe lexer reached a character that begins no token in the language. Outside a string literal, a comment, or a raw literal, every character must start a fixed token, an identifier, or a numeric literal. Characters that read naturally in prose, such as a backtick or a typographic quote, are not Prism tokens, so text pasted from a document often lands here.\n\nExample:\n\n    fn main() : Int =\n      `1`\n\nFix: Delete the character, or replace it with the token you meant.\n",
+        )
+    7001 =>
+      Some(
+          "E7001: empty interpolation hole\n\nA string literal contains `\{\}` with nothing between the braces. An interpolation hole is lexed as an expression and spliced into the string, so an empty hole has nothing to splice. The check happens on the literal itself, before any name resolution or typing.\n\nExample:\n\n    fn main() : Int =\n      println(\"value: \{\}\")\n      0\n\nFix: Put an expression between the braces, or write the text as a raw literal (`r\"\"\"value: \{\}\"\"\"`), where braces carry no meaning.\n",
+        )
+    7002 =>
+      Some(
+          "E7002: unterminated interpolation hole\n\nA string literal opened an interpolation hole with `\{` and the source ended before the matching `\}`. The scanner tracks nested strings and brace depth together, so it reports the outermost brace that was never closed rather than the last one it saw. An unfinished hole leaves the whole literal unfinished.\n\nExample:\n\n    fn main() : Int =\n      let s = \"a \{x\n\nFix: Close the hole with `\}` and then close the string, or write the text as a raw literal (`r\"\"\"...\"\"\"`) if the brace was meant literally.\n",
+        )
+    7003 =>
+      Some(
+          "E7003: unterminated string literal\n\nA string literal opened with `\"` and the source ended before a closing quote. A newline does not close a string. Because the scanner also counts quotes that appear inside interpolation holes, one unbalanced quote inside a hole can swallow the rest of the file and be reported here at the opening quote.\n\nExample:\n\n    fn main() : Int =\n      let s = \"unterminated\n      0\n\nFix: Add the closing quote.\n",
+        )
+    7004 =>
+      Some(
+          "E7004: malformed numeric literal separator\n\nA `_` digit separator in a numeric literal was not flanked by two digits. Prism accepts `_` only between digits, so a leading, trailing, or doubled separator, or one adjacent to `.` or an exponent marker, is rejected. Nothing else about the literal is wrong; only the separator placement is.\n\nExample:\n\n    fn main() : Int =\n      1_000_\n\nFix: Move or delete the separator so every `_` sits between two digits, as in `1_000_000`.\n",
+        )
+    7100 =>
+      Some(
+          "E7100: syntax error\n\nThe parser reached a token that no production admits at that point. The diagnostic names the token it found and the canonical set of tokens it could have accepted there, sorted so the set does not depend on grammar order. This is the general parse failure, and it rejects the whole file, so no later phase runs. A block that ends earlier than expected is reported here too, at the zero-width closer the layout pass inserted.\n\nExample:\n\n    fn main() : Int =\n      )\n\nFix: Supply one of the tokens in the expected list at the caret; a missing closer, `=`, or `,` is the usual cause.\n",
+        )
+    7101 =>
+      Some(
+          "E7101: unexpected end of input\n\nThe token stream itself ran out while the parser still wanted more. This is a separate code from E7100 so an interactive caller can distinguish `incomplete, read another line` from `wrong token` without matching on message text. Only the expression entry reaches it: for a whole program the layout pass closes every open block before the stream ends, so a file that stops early fails as E7100 at the virtual closer.\n\nExample:\n\n    -- The expression entry, as used by the REPL and by `Syntax.Cursor`:\n    [1 + 2\n\nFix: Finish the expression: supply the closing bracket or the missing operand.\n",
+        )
+    7102 =>
+      Some(
+          "E7102: parse depth budget exhausted\n\nNesting in the input ran past the parser's depth budget. The budget is spent one level at a time and refused structurally at the current token, so deeply nested or adversarial input yields an ordinary diagnostic instead of exhausting the stack. Both parsers issue it: the compiler refuses token-stream nesting past its budget before building any tree, and the Prism-language parser written in Prism spends the same budget one `descend` at a time.\n\nExample:\n\n    import Syntax.Cursor (cursor_of)\n    import Syntax.Parse.Support (..)\n    \n    fn main() : Int =\n      match descend(0, cursor_of(Nil, 0)) of\n        PFault(d) => println(d.code)\n        _ => println(\"budget left\")\n      0\n\nFix: Flatten the input so it nests less deeply, or start the parse with a larger depth budget.\n",
+        )
+    7200 =>
+      Some(
+          "E7200: module could not be resolved\n\nAn `import` named a module that is not on the search path. Modules resolve from the entry file's directory, then any path dependencies, then the embedded standard library, and the diagnostic lists the roots that were searched. A module that is found but fails to load, and one whose name collides with the importing module's own, are reported here as well.\n\nExample:\n\n    import No.Such.Module (thing)\n    \n    fn main() : Int =\n      0\n\nFix: Correct the module path, or add the directory or dependency that provides it.\n",
+        )
+    7201 =>
+      Some(
+          "E7201: project manifest error\n\nThe package manifest is malformed or missing a required field. A package is described by `prism.pr`, whose pure `config()` returns a `Project`, or by `prism.toml`. When both exist `prism.pr` is the manifest and `prism.toml` is not read, so an error in `prism.pr` is never papered over. Either form must carry package name, version, authors, maintainers, and a supported SPDX license identifier, plus an entry file. Optional URLs are strings and metadata files are string arrays. Each dependency names a path, a git source with a version, or a hash pin. A missing dependency path is also a manifest error.\n\nExample:\n\n    -- A `prism.toml` with no `[package]` table, then `prism check .`:\n    --   Module Error[E7201]: prism.toml: missing [package] table\n    fn main() : Int =\n      0\n\nFix: Repair the field the message names in the manifest the message names.\n",
+        )
+    7202 =>
+      Some(
+          "E7202: package or lockfile error\n\nA package verb could not resolve the package universe. The lockfile pins nothing, pins a root the store does not hold, or the store holds a bundle whose hash does not match its pin. Package resolution is content addressed and fails closed: it never substitutes a different root for the one that was pinned.\n\nExample:\n\n    -- `prism pkg why <hash>` in a project whose lockfile pins nothing:\n    --   Module Error[E7202]: prism.lock pins no dependencies; run `prism add` first\n\nFix: Pin the dependency with `prism pkg add`, or restore the store entry the lockfile names.\n",
+        )
+    7203 =>
+      Some(
+          "E7203: lineage sidecar error\n\nA lineage verb could not read or verify a `.prl` sidecar. Either the file is not a well-formed sidecar, or it names artifacts that no longer hash to their recorded digests, or the verb was given arguments it does not accept. A sidecar is the provenance record for one build or run, so a malformed one is refused rather than partially trusted.\n\nExample:\n\n    -- `prism lineage show bogus.prl` on a file that is not a sidecar:\n    --   Module Error[E7203]: expected ident at line 1 column 2\n\nFix: Point the verb at the sidecar the build actually wrote, or rebuild to regenerate it.\n",
+        )
+    7204 =>
+      Some(
+          "E7204: command or argument could not be resolved\n\nThe CLI could not make sense of what it was asked to do. Typical causes are an unknown diagnostic code, two flags that cannot be combined, a test filter that matched nothing, and a field name that no record declares when the REPL re-elaborates an expression. The request is rejected before any compilation happens.\n\nExample:\n\n    -- `prism explain E9123`, a code the catalogue does not assign:\n    --   Module Error[E7204]: unknown diagnostic code `E9123`\n\nFix: Check the spelling of the argument, and check the flag combination against `--help` for that subcommand.\n",
+        )
+    7205 =>
+      Some(
+          "E7205: semantic patch refused\n\n`prism patch apply` or `prism patch commit` judged a digest-pinned patch and refused it. The CLI prints the canonical `prism-patch-refusal-v1` JSON payload directly instead of a human diagnostic: its `judgment` field names the stage that refused, and its `code` field carries the underlying diagnostic. Source files are left untouched by a refusal.\n\nExample:\n\n    -- base.pr\n    pub fn inc(x : Int) : Int = x + 1\n    \n    fn main() : Int = inc(1)\n    \n    -- The replacement changes the type, so `prism patch apply` refuses at\n    -- the `elaborate` judgment:\n    pub fn inc(x : Int) : String = \"no\"\n\nFix: Read the refusal's `judgment` and `code`, repair the replacement declaration, and recreate the patch.\n",
+        )
+    7400 =>
+      Some(
+          "E7400: backend or codegen failure\n\nNative code generation or linking failed for a reason outside the language proper: the C compiler could not be run, linking produced no artifact, or a compiler query named a definition that does not exist or is ambiguous. The program itself already type-checked, so the fault is in the toolchain or in the request, not in the source.\n\nExample:\n\n    -- `prism prog.pr -o prog` with no working C compiler:\n    --   Codegen Error[E7400]: codegen: running clang: No such file or directory (is clang installed?)\n    fn main() : Int =\n      0\n\nFix: Install a working clang or point `PRISM_CC` at one, or qualify the ambiguous name the query reported.\n",
+        )
+    7401 =>
+      Some(
+          "E7401: documentation generation failure\n\n`prism docs` could not produce or confirm the documentation. Under `--check` the committed pages are out of date, under `--verify-manifest` the manifest does not match the pages on disk, or a documented code block failed to type-check. A failing check writes nothing, so the committed pages are never left half updated.\n\nExample:\n\n    -- `prism docs --check lib.pr` with stale committed pages:\n    --   Codegen Error[E7401]: documentation: docs are out of date; run `prism docs`\n    -- | Adds one.\n    pub fn inc(x : Int) : Int = x + 1\n\nFix: Run `prism docs` to regenerate and commit the pages, or fix the doc block the warning named.\n",
+        )
+    7402 =>
+      Some(
+          "E7402: file is not canonically formatted\n\n`prism fmt --check` found at least one file whose text differs from what the formatter would write. Each offending file is named on its own line and nothing is written to disk. The formatter is idempotent, so the canonical form is exactly whatever a plain `prism fmt` produces.\n\nExample:\n\n    -- `prism fmt --check unfmt.pr`:\n    --   unfmt.pr: not formatted\n    fn main( ) : Int   =\n          1+2\n\nFix: Run `prism fmt` on the named files.\n",
+        )
+    7403 =>
+      Some(
+          "E7403: unknown or unavailable dump phase\n\n`prism dump` was asked for a pipeline artifact it cannot produce: an unrecognized phase name, or an artifact this program does not have. Serialization failures while writing an artifact report here as well.\n\nExample:\n\n    -- `prism dump bogus prog.pr`:\n    --   Codegen Error[E7403]: dump: unknown phase bogus\n    fn main() : Int =\n      0\n\nFix: Pass one of the documented phase names (`tokens`, `ast`, `types`, `core`, `lowered`, `llvm`, `mlir`, and the rest listed by `prism dump --help`).\n",
+        )
+    7404 =>
+      Some(
+          "E7404: contracts or obligations not discharged\n\n`prism verify` put the program's obligations to the solver and at least one came back unproved: a contract with a counterexample, a termination obligation that did not close, or a proof the build's verification step rejected. The summary counts the contracts and terminations that failed. This is a verdict about the program, not a tool failure.\n\nExample:\n\n    fn dec(x : Int) : Int\n      ensures |r| r > x\n      =\n        x - 1\n\nFix: Weaken the `ensures`, strengthen the `requires`, or fix the body so the obligation actually holds.\n",
+        )
+    7405 =>
+      Some(
+          "E7405: unsupported effect handler or callback shape\n\nThe program passed type checking, but the compiler could not represent a handler or callback even with continuation cells. The diagnostic names the construction that failed.\n\nExample:\n\n    -- A callback stored in data may need a different calling convention at its reader.\n\nFix: Give the callback an explicit effect row or move the handler closer to the operation. Report the program and the named shape if the error persists.\n",
+        )
+    7500 =>
+      Some(
+          "E7500: runtime fault\n\nThe program type-checked but faulted while running: division by zero, an explicit abort, an unhandled error, or a continuation the interpreter could not encode. The CLI prints these as `fatal: <message>` and does not repeat the code, because a runtime fault has no source span to underline.\n\nExample:\n\n    fn main() : Int =\n      let d = 0\n      10 / d\n\nFix: Guard the operation that faulted, for instance by testing the divisor or handling the error, so the fault cannot arise.\n",
+        )
+    7501 =>
+      Some(
+          "E7501: replay could not reproduce the run\n\n`prism exec replay` or `prism exec resume` could not consume the recording it was given. Either the `.replay` trace or the `kont` snapshot is malformed, or it does not match the program: the recorded observation at some event is not the one the program performs there. Replay is exact by construction, so a mismatch is refused rather than approximated.\n\nExample:\n\n    -- Recorded from a program that reads one Int, then replayed against this one:\n    --   fatal: replay: trace does not match program at event 1\n    fn main() : Int =\n      let a = read_int()\n      let b = read_int()\n      println(\"\{a\} \{b\}\")\n      0\n\nFix: Replay against the exact program the trace was recorded from, or re-record with `prism run --record`.\n",
+        )
+    7502 =>
+      Some(
+          "E7502: debugger session fault\n\nThe reverse-step debugger (`prism exec debug`) could not continue. Replaying the trace prefix up to the requested observation failed, or the session could not read a command or write its output. The trace decoded successfully; the fault happens while stepping through it.\n\nExample:\n\n    -- `prism exec debug other.pr t.replay`, then `g 2` and `p`, where the trace\n    -- was recorded from a different program:\n    --   fatal: replay: trace does not match program at event 1\n\nFix: Attach the debugger to the program the trace was recorded against, and re-record if that program has since changed.\n",
+        )
+    7600 =>
+      Some(
+          "E7600: input or output error\n\nAn operating-system file operation failed: the path does not exist, is not readable, or a write could not complete. The message is the underlying OS error verbatim. Nothing is compiled, since the compiler never saw the source.\n\nExample:\n\n    -- `prism check /nonexistent/nope.pr`:\n    --   IO Error[E7600]: No such file or directory (os error 2)\n\nFix: Check the path and the permissions on it.\n",
+        )
+    8000 =>
+      Some(
+          "E8000: unsupported in a logical context\n\nA `requires` clause, an `ensures` clause, or a `logic fn` body used a construct outside the supported logical fragment. A contract is a total first-order proposition over `Bool` and `Int`: no effects, no data beyond those two sorts, no indirect or higher-order calls, no fixed-width (`I64`/`U64`) literals, and no nonlinear arithmetic (`*`, `/`, `%`, `**`). The diagnostic names the smallest offending subexpression. The check runs during ordinary compilation and never needs a solver.\n\nExample:\n\n    fn f(x : Int) : Int\n      requires x * x >= 0\n      =\n        x\n\nFix: Rewrite the clause inside the fragment, or move the computation into the body and constrain its result instead.\n",
+        )
+    8001 =>
+      Some(
+          "E8001: name unresolved in a contract\n\nA contract or `logic fn` body mentioned a name that is not one of its parameters, not the result binder introduced by `ensures |r|`, and not a visible logical declaration. Logical scope is deliberately narrow, and it is not the enclosing term scope: a `let` in the body is invisible to a clause, and so is any name from elsewhere in the module.\n\nExample:\n\n    fn f(x : Int) : Int\n      requires y >= 0\n      =\n        x\n\nFix: Use a parameter or the result binder, or declare the value as a `logic fn` and call that.\n",
+        )
+    8002 =>
+      Some(
+          "E8002: runtime definition used in a contract\n\nA contract named an ordinary `fn`. Runtime definitions are not in logical scope, because they may be partial, effectful, or nonterminating, and a proposition may be none of those. The name did resolve, which is what separates this from E8001; it simply is not a logical declaration.\n\nExample:\n\n    fn g(x : Int) : Int = x\n    \n    fn f(x : Int) : Int\n      requires g(x) >= 0\n      =\n        x\n\nFix: Declare the predicate as a `logic fn` and call that from the contract, keeping the runtime function separate.\n",
+        )
+    8003 =>
+      Some(
+          "E8003: logical sort error\n\nA logical term had the wrong sort. Every `requires` and `ensures` clause must be `Bool`; each operand must have the sort its operator takes, `Int` for arithmetic and comparison and `Bool` for the connectives; and a `logic fn` body must match its declared result. The message names the position and the sort that was found there.\n\nExample:\n\n    fn f(x : Int) : Int\n      ensures |r| r + 1\n      =\n        x\n\nFix: Make the clause a proposition rather than a value, for instance by comparing the term: `ensures |r| r + 1 > x`.\n",
+        )
+    8004 =>
+      Some(
+          "E8004: wrong argument count for a logical declaration\n\nA use of a `logic fn` inside a contract passed the wrong number of arguments. Naming a declaration that takes parameters without applying it counts as zero arguments and is reported here too. Logical declarations are inlined at their use sites, so the arity must match exactly and there is no partial application.\n\nExample:\n\n    logic fn p(a : Int) : Bool = a >= 0\n    \n    fn f(x : Int) : Int\n      requires p(x, x)\n      =\n        x\n\nFix: Pass exactly as many arguments as the declaration has parameters.\n",
+        )
+    8005 =>
+      Some(
+          "E8005: duplicate logical declaration\n\nTwo `logic fn` declarations share a name. The logical environment is a flat map from name to definition, built once before any contract is checked, so a second declaration would silently shadow the first and change what every contract that mentions the name means.\n\nExample:\n\n    logic fn p(a : Int) : Bool = a >= 0\n    logic fn p(a : Int) : Bool = a <= 0\n    \n    fn f(x : Int) : Int = x\n\nFix: Rename one declaration, or delete the redundant one.\n",
+        )
+    9990 =>
+      Some(
+          "E9990: internal: logical IR was not well-sorted\n\nThe internal representation a contract compiles into failed its own well-formedness check. That representation has no surface syntax, and the elaborator already sorted every node before this check ran, so no source program can produce an ill-sorted term directly. Reaching this means the compiler built a malformed obligation.\n\nExample:\n\n    -- Internal compiler invariant, not reachable from any well-formed program.\n    -- Hitting it is a compiler bug and warrants a report.\n\nFix: Report the bug with the source that triggered it. Removing or simplifying the `requires`/`ensures` clause on the named function works around it meanwhile.\n",
+        )
+    9991 =>
+      Some(
+          "E9991: internal: typed effect lowering failed\n\nEffect lowering could not produce a program that its independent verifier accepts, or an internal table broke mid-lowering. The phase marker is never forged around an unverified tree, so the compiler stops here rather than emitting code whose effect behavior it cannot vouch for.\n\nExample:\n\n    -- Internal compiler invariant, not reachable from any well-formed program.\n    -- Hitting it is a compiler bug and warrants a report.\n\nFix: Report the bug with the source that triggered it. Narrowing the handler or effect row on the function named in the message often sidesteps it meanwhile.\n",
+        )
+    9992 =>
+      Some(
+          "E9992: internal: typed simplification did not converge\n\nThe typed Core simplifier kept rewriting past its runaway bound instead of reaching a fixed point. Simplification is meant to be terminating, so exceeding the bound means two rewrites are undoing each other rather than that the program is large.\n\nExample:\n\n    -- Internal compiler invariant, not reachable from any well-formed program.\n    -- Hitting it is a compiler bug and warrants a report.\n\nFix: Report the bug with the source that triggered it. Building with `--no-simplify`, or at a lower `-O` level, works around it meanwhile.\n",
+        )
+    9993 =>
+      Some(
+          "E9993: internal: typed specialization could not preserve its scheme\n\nDictionary specialization could not build a plan that preserves the typed witness: a dictionary arity disagreed with the Core signature, a builder was incompatible with the parameter it would fill, or the erased result drifted from the unspecialized tree. Specialization must be observationally invisible, so a plan it cannot justify is refused rather than applied.\n\nExample:\n\n    -- Internal compiler invariant, not reachable from any well-formed program.\n    -- Hitting it is a compiler bug and warrants a report.\n\nFix: Report the bug with the source that triggered it. Building with `--no-specialize` works around it meanwhile.\n",
+        )
+    9994 =>
+      Some(
+          "E9994: internal: erasure changed the program\n\nErasing the type information from verified typed Core did not reproduce the compatibility tree it was built from. Erasure is required to be the identity on the underlying program, so any difference means the typed and untyped views have diverged and neither can be trusted.\n\nExample:\n\n    -- Internal compiler invariant, not reachable from any well-formed program.\n    -- Hitting it is a compiler bug and warrants a report.\n\nFix: Report the bug with the source that triggered it, ideally with the smallest program that reproduces it.\n",
+        )
+    9995 =>
+      Some(
+          "E9995: internal: typed Core environment could not be built\n\nThe checked declarations could not be translated into the environment that typed Core construction and verification run against, usually because a signature it was handed is not one that environment can express. The declarations passed the type checker, so the disagreement is between two compiler phases, not in the source.\n\nExample:\n\n    -- Internal compiler invariant, not reachable from any well-formed program.\n    -- Hitting it is a compiler bug and warrants a report.\n\nFix: Report the bug with the source that triggered it, including the item named in the message.\n",
+        )
+    9996 =>
+      Some(
+          "E9996: internal: typed Core witness could not be constructed\n\nThe elaborator could not build the typed witness for a declaration: a function had no declared Core signature, its parameter count disagreed with that signature, or a subterm could not be given a well-typed witness. The program already type-checked, so this is a gap between the checker and the elaborator.\n\nExample:\n\n    -- Internal compiler invariant, not reachable from any well-formed program.\n    -- Hitting it is a compiler bug and warrants a report.\n\nFix: Report the bug with the source that triggered it; the message names the function and the path within it.\n",
+        )
+    9997 =>
+      Some(
+          "E9997: internal: typed Core witness was rejected\n\nThe independent typed-Core checker rejected a witness the elaborator had built, and lists each violated judgment with the function and path it occurred at. The second checker exists precisely to catch this, so a rejection is a real disagreement inside the compiler, never a diagnosis of the source program.\n\nExample:\n\n    -- Internal compiler invariant, not reachable from any well-formed program.\n    -- Hitting it is a compiler bug and warrants a report.\n\nFix: Report the bug with the source that triggered it and the full list of violations.\n",
+        )
+    9998 =>
+      Some(
+          "E9998: internal: type-checker invariant violated\n\nThe type checker or elaborator broke one of its own invariants, so it stopped instead of continuing on state it no longer trusts. This has no span, because the fault is in the compiler's bookkeeping rather than at a place in the source.\n\nExample:\n\n    -- Internal compiler invariant, not reachable from any well-formed program.\n    -- Hitting it is a compiler bug and warrants a report.\n\nFix: Report the bug with the source that triggered it. Shrinking the program until the message disappears usually isolates the declaration to include in the report.\n",
+        )
+    9999 =>
+      Some(
+          "E9999: internal compiler error\n\nAn invariant broke while crossing a compiler API boundary, in a phase with no more specific internal code of its own. The compiler stops and asks for a report rather than producing an artifact it cannot justify.\n\nExample:\n\n    -- Internal compiler invariant, not reachable from any well-formed program.\n    -- Hitting it is a compiler bug and warrants a report.\n\nFix: Report the bug with the source and the exact command that triggered it. Turning off individual passes (`--no-inline`, `--no-simplify`, `--no-specialize`) narrows down which phase to name in the report.\n",
+        )
+    _ => None

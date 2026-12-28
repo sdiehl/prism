@@ -26,7 +26,7 @@ A call whose last argument is a lambda with a statement body: it prints as a tra
 
 ### `fmt_param`
 
-```prism,sig,h-47bfea84b6013d8bcaee515cfee539a90fca93fbf09dd66e94c0c09bd86d942b
+```prism,sig,h-87b74ae8fac40779f5f3e1ac5d12a70b527110df6bbae8d01c977e4459be2bda
 fmt_param : (Syntax.Format.Context.Cx, Syntax.Ast.Param) -> String
 ```
 
@@ -34,7 +34,7 @@ A parameter as written: an optional `borrow`, the name or pattern, the annotatio
 
 ### `inline`
 
-```prism,sig,h-21ad9dacf56f955a096494d1273a0734d57107f6d70dc5e5a0f0da2495ed27aa
+```prism,sig,h-a085ad22b946e983f0d1bc877f2f63ff56ab1dd2674bbb0d47aa3a630e8429e0
 inline : (Syntax.Format.Context.Cx, Syntax.Ast.Sp(Syntax.Ast.Expr), Syntax.Format.Context.Mode) -> Option(String)
 ```
 
@@ -42,7 +42,7 @@ The expression on one line, or `None` when it has no one-line form.
 
 ### `fmt_stmt`
 
-```prism,sig,h-f44cb640fdd7cb2331026c7311cecbf952a5d41bffe090070289c5537b3ed7c2
+```prism,sig,h-3dbddd8b2f4c7cb55b751b73a3533d2d143fb2185c4d25fa8fe004baf65047f8
 fmt_stmt : (Syntax.Format.Context.Cx, Syntax.Ast.Sp(Syntax.Ast.Expr), Int) -> String
 ```
 
@@ -50,7 +50,7 @@ An expression in statement position, its first line unindented.
 
 ### `fmt_block`
 
-```prism,sig,h-2606b1f69b1e9946afa725a1aa4d75e341261321668268cb1bd6d2e5e2106591
+```prism,sig,h-f9024dbd0f707526ecbcfcfd17c29d832cc3242afe4b87bdf3b5aa7624079952
 fmt_block : (Syntax.Format.Context.Cx, Syntax.Ast.Sp(Syntax.Ast.Expr), Int, Int) -> String
 ```
 
@@ -58,7 +58,7 @@ A block body: one statement per line at `indent`, comments from `from` onward ca
 
 ### `fmt_handler_arms`
 
-```prism,sig,h-7d4ad9d8bee3d802712a2d210d222c9862818b275da988ef3cd9fb93435f7c7a
+```prism,sig,h-d3debee2ce5d2abebf731eb51273ed2c37e29cf3d111480e76eecb5edef36bff
 fmt_handler_arms : (Syntax.Format.Context.Cx, List(Syntax.Ast.HandlerArm), Int, Int) -> String
 ```
 
@@ -66,7 +66,7 @@ The arms of a handler, one per line, with any `finally` arm last.
 
 ### `fmt_expr`
 
-```prism,sig,h-822fef2bea1017439b831b9d6bcde6fd527da39a29fe2a91c2c8bef9258019cd
+```prism,sig,h-4eb3f29b97f5c546b1ed80b92e5c94a00b7dc28817006b1da2a3feb5305cea8d
 fmt_expr : (Syntax.Format.Context.Cx, Syntax.Ast.Sp(Syntax.Ast.Expr), Int, Syntax.Format.Context.Mode) -> String
 ```
 
@@ -74,7 +74,7 @@ An expression whose first line starts at indentation level `indent`: on one line
 
 ### `fmt_expr_break`
 
-```prism,sig,h-150223ede6e6cf027ac93fd524f5dcaadc4c28c0a3d8f2f5ef3af9c52f0ec802
+```prism,sig,h-7dbca50900e52fc439d475dc00ed4c5020b6251c38a73307f38f484526fc1583
 fmt_expr_break : (Syntax.Format.Context.Cx, Syntax.Ast.Sp(Syntax.Ast.Expr), Int, Syntax.Format.Context.Mode) -> String
 ```
 

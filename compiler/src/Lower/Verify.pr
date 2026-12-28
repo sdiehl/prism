@@ -1,0 +1,338 @@
+-- | Check the effect machine while closures and commands are still visible.
+-- Local shape information propagates through strict binds. Opaque arguments
+-- remain unknown. Verification rejects contradictions without guessing types.
+import Data.Maybe (option_to_list)
+import Lower.Terms (
+  WordValue, WUnit, WLocal, WStack, WInt, WBool, WText, WLong, WUnsigned,
+  WTuple, WConstructor, WMobile, WLambda, Instruction, Complete, RequestStep,
+  TailTransfer, WithConsumer, WithNext, RunArrow, SavedFrame, HandlerFrame,
+  NextFrame, SuffixFrame, StopFrame, IgnoreWord, BindWord, SplitWords,
+  MatchWords, Term, Give, Issue, SequenceTerm, NamedCall, ForceWord, ApplyTerm,
+  Decide, BranchOn, Arithmetic, NegInt, NegLong, NegReal, MathOp, PortOp,
+  RuntimeOp, MakeCell, ReadCell, WriteCell, FailWith, Definition, ModuleBody
+)
+import Lower.Drive (layouts, is_driver)
+import Lower.Steps (
+  helper, Sequence, ResumeQueue, AppendQueue, Ensure, Guard, builds_queue
+)
+import Data.List (map, foldl, concat_map)
+import Data.Map (map_empty, map_lookup, map_insert, map_member)
+import Data.Set (set_from_list, set_member)
+import Data.Index (index_by)
+import Data.Foldable (length)
+import Common.Refusal (Refusal, reject)
+
+type Shape
+  = Unknown
+  | Answer
+  | Scalar
+  | Count
+  | Payload
+  | Empty
+  | Queue
+  | Function(Int)
+  | Command
+  | Stack
+  | Bottom
+  deriving (Eq)
+
+type Env = Env {
+  scope: Map(String, Shape),
+  calls: Map(String, (String, Int, Shape)),
+  blocks: Map(String, (String, Int, Int)),
+  machine: Map(String, (String, Int, Int))
+}
+
+-- | Only a verified module may cross the machine boundary.
+opaque type Checked = Checked(ModuleBody)
+
+-- | Expose the immutable tree for projection or lifting.
+pub fn contents(checked : Checked) =
+  let Checked(body) = checked
+  body
+
+fn key(row : (String, Int, Int)) =
+  let (name, _, _) = row
+  name
+
+fn bind_local(env : Env, name, kind) =
+  { env | scope = map_insert(name, kind, env.scope) }
+
+fn parameters(env : Env, names : List(String)) = bind_all(env, names, Unknown)
+
+fn bind_all(env : Env, names : List(String), shape : Shape) =
+  match index_by(\(x) -> x, names) of
+    Err(_) => reject("duplicate machine binder")
+    Ok(_) => foldl(\(s, x) -> bind_local(s, x, shape), env, names)
+
+fn expect_step(s : Shape) =
+  match s of
+    Command | Bottom | Unknown => ()
+    _ => reject("expected a driver command")
+
+fn expect_answer(s : Shape) =
+  match s of
+    Command => reject("command used as a source answer")
+    Stack => reject("stack used as a source answer")
+    _ => ()
+
+fn callable(s : Shape, arity : Int) =
+  match s of
+    Unknown | Answer | Bottom => ()
+    Function(n) if n == arity => ()
+    _ => reject("expected a callback of arity {arity}")
+
+-- Opaque machine parameters can carry commands. A source answer cannot.
+-- Preserve the evidence from the known arm through subsequent binds.
+fn join(a : Shape, b : Shape) =
+  match (a, b) of
+    (Bottom, _) | (Unknown, _) => b
+    (_, Bottom) | (_, Unknown) => a
+    _ if a == b => a
+    (Command, _) | (_, Command) | (Stack, _) | (_, Stack) =>
+      reject("incompatible machine branches")
+    (Answer, _) => b
+    (_, Answer) => a
+    (Empty, Queue) | (Queue, Empty) => Queue
+    _ => Scalar
+
+fn layout(env : Env, name : String, n : Int) : Int ! {Refusal} =
+  match map_lookup(name, env.blocks) of
+    Some((_, tag, count)) if n == count => tag
+    None if name == "Null" && n == 0 => 0
+    None if name == "This" && n == 1 => 1
+    _ => reject("invalid layout of {name}")
+
+fn word(env : Env, w : WordValue) : Shape ! {Refusal} =
+  match w of
+    WLocal(x) =>
+      match map_lookup(x, env.scope) of
+        None => reject("unbound machine local {x}")
+        Some(s) => s
+    WMobile(_, body) =>
+      expect_step(check(env, body))
+      Function(0)
+    WLambda(xs, body) =>
+      expect_step(check(bind_all(env, xs, Answer), body))
+      Function(length(xs))
+    WStack(frame) =>
+      check_frame(env, frame)
+      Stack
+    WTuple(xs) =>
+      let _fields = map(\(v) -> expect_answer(word(env, v)), xs)
+      match xs of
+        WUnit :: _ => Payload
+        _ => Scalar
+    WConstructor(name, tag, xs, origin) =>
+      match origin of
+        Some((_, lo, hi)) if lo < 0 || hi <= lo =>
+          reject("invalid constructor origin")
+        _ => ()
+      if map_member(name, env.machine) then
+        reject("machine constructor used as data")
+      if not(layout(env, name, length(xs)) == tag) then
+        reject("incorrect tag for {name}")
+      let _fields = map(\(v) -> expect_answer(word(env, v)), xs)
+      Scalar
+    WUnit => Empty
+    WInt(n) if n >= 0 => Count
+    WInt(_) | WBool(_) | WText(_) | WLong(_) | WUnsigned(_) => Scalar
+
+fn check_frame(env : Env, frame : SavedFrame) : Unit ! {Refusal} =
+  match frame of
+    StopFrame => ()
+    HandlerFrame(f, rest) | NextFrame(f, rest) =>
+      callable(word(env, f), 1)
+      check_stack(word(env, rest))
+    SuffixFrame(q, rest) =>
+      check_queue(word(env, q))
+      check_stack(word(env, rest))
+
+fn check_stack(s : Shape) =
+  match s of
+    Stack | Unknown => ()
+    _ => reject("invalid driver stack")
+
+fn check_queue(s) =
+  match s of
+    Empty | Queue | Unknown | Bottom => ()
+    _ => reject("invalid continuation queue")
+
+fn require(s, kind, message) =
+  if s /= Unknown && s /= Bottom && s /= kind then
+    reject(message)
+
+fn arguments(name, args) =
+  if is_driver(name) then
+    match args of
+      [cmd, stack] =>
+        expect_step(cmd)
+        check_stack(stack)
+      _ => reject("invalid driver arguments")
+  else
+    match (helper(name), args) of
+      (Some(Sequence), [step, next]) =>
+        expect_step(step)
+        callable(next, 1)
+      (Some(ResumeQueue), [answer, queue]) =>
+        expect_answer(answer)
+        check_queue(queue)
+      (Some(AppendQueue), [step, queue]) =>
+        expect_step(step)
+        check_queue(queue)
+      (Some(Ensure), [step, finish]) =>
+        expect_step(step)
+        callable(finish, 0)
+      (Some(Guard), [step, armed, finish]) =>
+        expect_step(step)
+        expect_answer(armed)
+        callable(finish, 0)
+      (None, _) =>
+        let _checks = map(expect_answer, args)
+        ()
+      _ => reject("invalid helper arguments")
+
+fn instruction(env : Env, cmd : Instruction) : Unit ! {Refusal} =
+  match cmd of
+    Complete(v) => expect_answer(word(env, v))
+    RequestStep(p) =>
+      require(word(env, p.operation), Count, "invalid operation number")
+      require(word(env, p.arguments), Payload, "missing packet padding")
+      require(word(env, p.skip), Count, "invalid skip count")
+      check_queue(word(env, p.queue))
+      match p.abort of
+        WUnit => ()
+        _ => callable(word(env, p.abort), 0)
+    TailTransfer(a) => expect_step(check(env, a))
+    WithConsumer(a, f) =>
+      expect_step(check(env, a))
+      match f of
+        WLambda([x], body) =>
+          expect_step(check(bind_local(env, x, Unknown), body))
+        _ => callable(word(env, f), 1)
+    WithNext(a, x, b) =>
+      expect_step(check(env, a))
+      expect_step(check(bind_local(env, x, Answer), b))
+    RunArrow(f, answer, rest) =>
+      callable(word(env, f), 1)
+      expect_answer(word(env, answer))
+      check_queue(word(env, rest))
+
+fn branch_env(env : Env, s, pat) =
+  match pat of
+    IgnoreWord => env
+    BindWord(x) => bind_local(env, x, s)
+    SplitWords(xs) => parameters(env, xs)
+    MatchWords(name, xs) =>
+      let _tag = layout(env, name, length(xs))
+      parameters(env, concat_map(option_to_list, xs))
+
+fn check(env : Env, t : Term) : Shape ! {Refusal} =
+  match t of
+    Issue(cmd) =>
+      instruction(env, cmd)
+      Command
+    Give(v) | ForceWord(v) => word(env, v)
+    SequenceTerm(a, x, b) => check(bind_local(env, x, check(env, a)), b)
+    NamedCall(name, xs) =>
+      let args = map(\(v) -> word(env, v), xs)
+      match map_lookup(name, env.calls) of
+        Some((_, n, result)) if n == length(xs) =>
+          arguments(name, args)
+          if result == Command then
+            Command
+          else
+            Answer
+        _ => reject("invalid machine call to {name}")
+    ApplyTerm(f, xs) =>
+      callable(check(env, f), length(xs))
+      let _args = map(\(v) -> word(env, v), xs)
+      Command
+    Decide(v, y, n) =>
+      expect_answer(word(env, v))
+      join(check(env, y), check(env, n))
+    BranchOn(v, arms) =>
+      let s = word(env, v)
+      foldl(
+          \(result, arm) -> join(result, check(branch_env(env, s, fst(arm)), snd(arm))),
+          Bottom,
+          arms,
+        )
+    Arithmetic(op, x, y) =>
+      expect_answer(word(env, x))
+      expect_answer(word(env, y))
+      if op == "Add" || op == "Sub" then
+        Count
+      else
+        Scalar
+    WriteCell(x, y) =>
+      expect_answer(word(env, x))
+      expect_answer(word(env, y))
+      Scalar
+    NegInt(
+      v
+    ) | NegReal(v) | NegLong(v) | MathOp(_, v) | ReadCell(v) | MakeCell(v) =>
+      expect_answer(word(env, v))
+      Scalar
+    RuntimeOp(op, xs) =>
+      let _args = map(\(v) -> expect_answer(word(env, v)), xs)
+      if builds_queue(op) then
+        Queue
+      else
+        Scalar
+    PortOp(_, xs) =>
+      let _args = map(\(v) -> expect_answer(word(env, v)), xs)
+      Scalar
+    FailWith(v) =>
+      expect_answer(word(env, v))
+      Bottom
+
+-- Issued instructions and saved frames acquire their tags after verification.
+-- Check the table used by both projections before issuing the token.
+fn require_layout(blocks, row : (String, Int, Int)) =
+  let name = key(row)
+  if map_lookup(name, blocks) /= Some(row) then
+    reject("invalid machine layout for {name}")
+
+fn signature(words, d) =
+  let Definition(name, xs, _) = d
+  (name, length(xs), if set_member(name, words) then Scalar else Command)
+
+fn check_definition(env : Env, d : Definition) =
+  let Definition(name, xs, body) = d
+  let local = parameters(env, xs)
+  let scope =
+    match (helper(name), xs) of
+      (_, [step, stack]) if is_driver(name) =>
+        bind_local(bind_local(local, step, Command), stack, Stack)
+      (Some(ResumeQueue), [_, queue]) => bind_local(local, queue, Queue)
+      (Some(_), step :: _) => bind_local(local, step, Command)
+      _ => local
+  let result = check(scope, body)
+  match map_lookup(name, env.calls) of
+    Some((_, _, Command)) => expect_step(result)
+    _ => expect_answer(result)
+
+-- | The entry stub and direct definitions return words. All generated
+-- driver helpers and remaining source definitions return commands.
+pub fn verify(
+  body : ModuleBody,
+  direct_names : List(String)
+) : Checked ! {Refusal} =
+  let ModuleBody(cs, ds) = body
+  let words = set_from_list("main" :: direct_names)
+  let rows = map(\(d) -> signature(words, d), ds)
+  let Ok(calls) =
+    index_by(\(row) -> let (name, _, _) = row in name, rows)
+  else
+    reject("duplicate machine entry")
+  let Ok(blocks) = index_by(key, cs) else reject("duplicate constructor")
+  let reserved = layouts()
+  let Ok(machine) = index_by(key, reserved)
+  else
+    reject("duplicate machine layout")
+  let _layouts = map(\(r) -> require_layout(blocks, r), reserved)
+  let env =
+    Env { scope = map_empty, calls = calls, blocks = blocks, machine = machine }
+  let _checks = map(\(d) -> check_definition(env, d), ds)
+  Checked(body)

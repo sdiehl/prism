@@ -1,0 +1,65 @@
+-- The closure and its original inputs die before the copied bytes land.
+import Teleport (seal, land, MoveError)
+import Wire (Bytes, bytes_buf, bytes_of_buf)
+
+let radix = 256
+
+let sample = 17
+
+fn report(n : Int, label : String, flag : Bool, payload : Buf) : String ! {IO} =
+  if flag then
+    println("{label} {n} {buf_get(payload, 0)}")
+  concat(label, "!")
+
+fn pack(
+  n : Int,
+  label : String,
+  flag : Bool,
+  payload : Buf
+) : Result(Bytes, MoveError) ! {IO} =
+  seal(\() -> report(n, label, flag, payload))
+
+fn deliver(envelope : Bytes) : Unit ! {IO} =
+  let b = bytes_buf(envelope)
+  let copied = bytes_of_buf(buf_cat(buf_empty(), b))
+  let i = buf_len(b) - 1
+  let changed = bytes_of_buf(buf_set(b, i, (buf_get(b, i) + 1) % radix))
+  println(show(land(bytes_of_buf(buf_slice(b, 0, i)))))
+  println(show(land(changed)))
+  println(show(land(copied)))
+  println(show(land(envelope)))
+
+fn plain() : Unit ! {IO} = println("plain")
+
+fn show_float(x : Float) : Unit ! {IO} = println(x)
+
+fn boxed(x : Float) : Unit ! {IO} =
+  match seal(\() -> show_float(x)) of
+    Err(e) => println(show(e))
+    Ok(b) => println(show(land(b)))
+
+-- An empty arm must still refuse if a different arm is recursive.
+type Chain = End | Link(Int, Chain)
+
+fn visit(x : Chain) : Unit ! {IO} =
+  match x of
+    End => println("end")
+    Link(n, _) => println(n)
+
+fn recursive(x : Chain) : Unit ! {IO} =
+  match seal(\() -> visit(x)) of
+    Err(e) => println(show(e))
+    Ok(_) => println("unexpected recursive seal")
+
+fn main() : Unit ! {IO} =
+  recursive(End)
+  boxed(1.0)
+  let pending = seal(plain)
+  match pack(-sample, concat("hé", "llo"), true, buf_of_string("A")) of
+    Err(e) => println(show(e))
+    Ok(envelope) =>
+      println("sealed")
+      deliver(envelope)
+  match pending of
+    Err(e) => println(show(e))
+    Ok(b) => println(show(land(b)))

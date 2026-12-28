@@ -1,0 +1,6 @@
+import LeftSide (Pair, make_pair)
+import RightSide (twice_right)
+
+fn main() =
+  let p = make_pair(19)
+  println(twice_right(p.right))

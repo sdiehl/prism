@@ -1,0 +1,238 @@
+-- | Each mutation has a checked control in exactly the same lexical context.
+import Core (..)
+import Control.Fresh (Fresh, run_fresh)
+import Data.List (foldl, map)
+import Data.Foldable (length)
+import Test (fail_with)
+import Test.Differential (Verdict, Agree, Different, Inconclusive)
+import Test.Reduce (Strategy, delete_chunk, reduce_case_by)
+
+type Fault
+  = Scope
+  | Binder
+  | Witness
+  | Callback
+  | Argument
+  | MissingRow
+  | Resume
+  | Clause
+  | Cleanup
+  | Forward
+  | ReturnRow
+  | CleanupRow
+  | ForwardTypes
+  | ClauseRow
+  | ResidualRow
+  | RepeatedForward
+  deriving (Eq, Show)
+
+fn int(node) = Comp { result = TInt, node = node }
+
+let one = int(Return(IntVal(1)))
+
+let output = Comp { result = TUnit, node = Newline }
+
+fn entry(row, body) =
+  CoreFn {
+    name = "f",
+    params = [],
+    rows = [],
+    variables = [],
+    row = row,
+    body = body
+  }
+
+fn request(name) =
+  let op =
+    Operation {
+      name = name,
+      local_name = name,
+      owner = "Counter",
+      variables = [],
+      rows = [],
+      arity = 0,
+      inputs = [],
+      answer = TInt,
+      grade = None
+    }
+  Request { op = op, types = [] }
+
+fn handled(fault, bad) =
+  let get = request("get")
+  let next = request("next")
+  let x = local("x", TInt)
+  let u = local("u", TUnit)
+  let answer =
+    if bad && fault == Resume then
+      TBool
+    else
+      TInt
+  let row =
+    if (fault == Forward || fault == ForwardTypes || fault == RepeatedForward) then
+      [request_label(get)]
+    else
+      []
+  let k = local("k", TThunk(TFunction([], [answer], TInt, row)))
+  let arm_body =
+    if bad && fault == ClauseRow then
+      int(Bind(output, u, one))
+    else
+      one
+  let clause =
+    ClauseBody { request = get, params = [], resume = k, body = arm_body }
+  let arms =
+    if bad && fault == Clause then
+      [{ clause | params = [x] }]
+    else
+      [clause]
+  let forward =
+    if fault == RepeatedForward then
+      if bad then
+        [next, next]
+      else
+        [next]
+    elif fault == ForwardTypes then
+      if bad then
+        [{ next | types = [TInt] }]
+      else
+        [next]
+    elif fault == Forward then
+      if bad then
+        [next, get]
+      else
+        [next]
+    else
+      []
+  let ret = int(Return(use_local(x)))
+  let result =
+    if bad && fault == ReturnRow then
+      int(Bind(output, u, ret))
+    else
+      ret
+  let cleanup =
+    if bad && fault == Cleanup then
+      Some(one)
+    elif bad && fault == CleanupRow then
+      Some(output)
+    else
+      Some(Comp { result = TUnit, node = Return(UnitVal) })
+  let performed = int(Perform(get, []))
+  let action =
+    if bad && fault == ResidualRow then
+      int(Bind(output, u, performed))
+    else
+      performed
+  entry(row, int(Handle(action, x, result, cleanup, arms, forward, row)))
+
+fn sample(fault : Fault, bad : Bool) : CoreFn ! {Fresh} =
+  let x = local("x", TInt)
+  let read = int(Return(use_local(x)))
+  match fault of
+    Scope => entry([], int(Bind(if bad then read else one, x, read)))
+    Binder =>
+      entry(
+          [],
+          int(
+              Bind(
+                  one,
+                  x,
+                  int(Bind(one, if bad then x else local("x", TInt), read)),
+                ),
+            ),
+        )
+    Witness => entry([], if bad then int(Return(BoolVal(true))) else one)
+    Callback | Argument =>
+      let result =
+        if bad && fault == Callback then
+          TBool
+        else
+          TInt
+      let f = Comp {
+        result = TFunction([], [TInt], result, []),
+        node = Lam([], [x], read)
+      }
+      let args =
+        if bad && fault == Argument then
+          []
+        else
+          [IntVal(0)]
+      entry([], int(App(f, args)))
+    MissingRow =>
+      let get = request("get")
+      entry(if bad then [] else [request_label(get)], int(Perform(get, [])))
+    _ => handled(fault, bad)
+
+fn wrap(body, flag) =
+  if flag then
+    int(Force(Thunk(body)))
+  else
+    int(IfThenElse(BoolVal(true), body, one))
+
+fn observe(fault, bad, context) =
+  let f = run_fresh(\() -> sample(fault, bad))
+  verify_function({ f | body = foldl(wrap, f.body, context) })
+
+fn trial(fault, context) =
+  match observe(fault, false, context) of
+    Err(e) => Inconclusive("invalid control {e}")
+    Ok(_) =>
+      match observe(fault, true, context) of
+        Ok(_) => Different("accepted")
+        Err(_) => Agree
+
+let strategy =
+  Strategy {
+    key = \(xs : List(Bool)) -> "{xs}",
+    size = length,
+    child = \(xs, i) -> delete_chunk(xs, length(xs), i)
+  }
+
+fn audit(fault, context) =
+  match trial(fault, context) of
+    Agree => ()
+    Inconclusive(msg) => fail_with("{fault} {msg}")
+    Different(reason) =>
+      let r =
+        reduce_case_by(context, reason, 32, strategy, \(xs) -> trial(fault, xs))
+      let msg = "{fault} accepted with wrappers {r.value}"
+      fail_with(msg)
+
+test fn rejected_mutants() =
+  let faults = [
+      Scope,
+      Binder,
+      Witness,
+      Callback,
+      Argument,
+      MissingRow,
+      Resume,
+      Clause,
+      Cleanup,
+    ]
+  let _checks = map(\(f) -> audit(f, []), faults)
+  let _nested = map(\(f) -> audit(f, [false, false]), faults)
+  let _delayed = map(\(f) -> audit(f, [true, false]), [
+      Scope,
+      Binder,
+      Witness,
+      Callback,
+      Argument,
+      Resume,
+      Clause,
+      Cleanup,
+    ])
+  ()
+
+test fn handler_boundary() =
+  let faults = [
+      ReturnRow,
+      CleanupRow,
+      Forward,
+      ForwardTypes,
+      ClauseRow,
+      ResidualRow,
+      RepeatedForward,
+    ]
+  let _root = map(\(f) -> audit(f, []), faults)
+  let _nested = map(\(f) -> audit(f, [false, false, false]), faults)
+  ()

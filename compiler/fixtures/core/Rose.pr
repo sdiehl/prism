@@ -1,0 +1,5 @@
+type Rose(a) = Rose(a, List(Rose(a))) deriving (Traverse)
+
+fn main() =
+  let r = traverse_children(Rose(0, [Rose(1, [])]), \(_) -> Rose(42, []))
+  println(match r of { Rose(_, Rose(x, _) :: _) => x, _ => 0 })

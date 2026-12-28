@@ -1,0 +1,9 @@
+-- | Public driver and private bootstrap entry points share one linked program.
+import Compiler (compiler_entry)
+import Main (worker_entry)
+
+fn main() =
+  if getenv("PRISM_INTERNAL_WORKER") == "1" then
+    worker_entry()
+  else
+    compiler_entry()

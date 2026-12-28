@@ -1,0 +1,118 @@
+-- | Validate the complete inventory before removing a stale query or shard.
+import Data.List (map, filter, flatten, concat_map, take, drop, foldl)
+import Data.Foldable (length)
+import Data.Set (set_from_list, set_member)
+import Data.String (split, starts_with)
+import Store.Index (retained, store_text)
+import Store.Object (valid_digest)
+import Common.Refusal (attempt, reject)
+import Tool.Host (utility)
+import Tool.Packages (store_path)
+import Proc (command, run_proc, collect, check, text, Capture, max_capture)
+
+let tab = 9
+
+let newline = 10
+
+let slash = 47
+
+let shard_width = 2
+
+let batch_size = 128
+
+type FileRow = FileRow {
+  name: String,
+  stamp: String,
+  size: Int,
+  old: Bool,
+  layer: String,
+  digest: String
+}
+
+fn row(root, line) =
+  let [name, stamp, bytes, age] = split(tab, line)
+  else
+    reject("invalid inventory")
+  let Some(size) = parse_int(bytes) else reject("invalid size")
+  let (layer, digest) = classify(root, name)
+  FileRow {
+    name = name,
+    stamp = stamp,
+    size = size,
+    old = age == "old",
+    layer = layer,
+    digest = digest
+  }
+
+fn classify(root : String, name : String) =
+  match split(slash, name) of
+    [k, f] if k == "index" =>
+      if starts_with("pending-", f) then
+        reject("pending patch recovery")
+      (k, "")
+    [k, f] if k == "queries" && f == "LAYOUT" =>
+      if store_text("{root}/{name}") /= "prism-query-layout-v2\n" then
+        reject("unknown query layout")
+      ("layout", "")
+    [k, p, s] if (k == "objects" || k == "meta") && byte_len(p) == shard_width && valid_digest("{p}{s}") =>
+      (k, "{p}{s}")
+    [k, _, p, s] if k == "queries" && byte_len(p) == shard_width && valid_digest("{p}{s}") =>
+      match split(newline, store_text("{root}/{name}")) of
+        [tag, h, last] if tag == "prism-query-index-v1" && valid_digest(h) && last == "" =>
+          (k, h)
+        _ => reject("invalid query binding {name}")
+    _ => reject("unknown store path {name}")
+
+fn inventory(host, root, days : Int) =
+  let cmd = command(host, ["inventory", root, show(days)])
+  let output =
+    run_proc(\() -> collect({ cmd | stdout_policy = Capture(max_capture) }))
+  let Ok(buf) = check(output) else Err("unsafe or unreadable store inventory")
+  let Some(s) = text(buf) else Err("invalid inventory text")
+  let lines = filter(\(l) -> l /= "", split(newline, s))
+  attempt(\() -> map(\(l) -> row(root, l), lines))
+
+fn sweep(host, root, files) =
+  match files of
+    [] => Ok(())
+    _ =>
+      let batch =
+        concat_map(\(r : FileRow) -> [r.name, r.stamp], take(batch_size, files))
+      utility(host, Cons("sweep", Cons(root, batch)))?
+      sweep(host, root, drop(batch_size, files))
+
+fn collect_at(root : String, days : Int, dry : Bool) =
+  let host = "{getenv("PRISM_HOME")}/bin/store-host"
+  let files = inventory(host, root, days)?
+  let layer = \(k) -> filter(\(r : FileRow) -> r.layer == k, files)
+  let names = retained(root, map(\(r : FileRow) -> r.name, layer("index")))?
+  let stale = filter(\(r : FileRow) -> r.old, layer("queries"))
+  let keep = filter(\(r : FileRow) -> not(r.old), layer("queries"))
+  let live =
+    set_from_list(flatten([names, map(\(r : FileRow) -> r.digest, keep)]))
+  let dead = \(k) -> filter(\(r : FileRow) -> r.old && not(set_member(r.digest, live)), layer(k))
+  let objects = dead("objects")
+  let meta = dead("meta")
+  let size = foldl(\(n, r : FileRow) -> n + r.size, 0, objects)
+  sweep(host, root, if dry then [] else flatten([stale, objects, meta]))?
+  let verb =
+    if dry then
+      "would remove"
+    else
+      "removed"
+  println(
+      "store gc ({root}): {verb} {length(stale)} query bindings, {length(objects)} objects, {length(meta)} metadata blobs, {size} bytes reclaimed",
+    )
+  Ok(())
+
+-- | Only the installed launcher holds the reference writer lock.
+pub fn collect_store(days : Int, dry) =
+  let root = store_path()
+  if days < 0 then
+    Err("negative age")
+  elif not(file_exists("{root}/VERSION")) then
+    Err("missing store version")
+  elif not(dry) && getenv("PRISM_LOCKED_INDEX") /= "{root}/index" then
+    Err("missing store writer lock")
+  else
+    collect_at(root, days, dry)

@@ -1,0 +1,28 @@
+-- | Byte offsets and reserved header values in prism_internal.h.
+import Lowered (Layout)
+import Runtime.ABI (declarations, math_symbols)
+import Runtime.Builtins (builtins)
+import Data.Map (map_from_list)
+
+let word_bytes = 8
+
+let header_bytes = 24
+
+let tag_offset = 8
+
+let static_count = 1152921504606846976
+
+let string_marker = 1398034944
+
+-- | Native code and the ownership pass use the same conventions.
+pub fn runtime_layout() : Layout =
+  Layout {
+    word = word_bytes,
+    header = header_bytes,
+    tag = tag_offset,
+    static_cell = static_count,
+    string_tag = string_marker,
+    math = map_from_list(math_symbols()),
+    builtins = map_from_list(builtins()),
+    runtime = declarations()
+  }

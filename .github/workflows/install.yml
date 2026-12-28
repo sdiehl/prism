@@ -8,11 +8,13 @@ on:
   pull_request:
     paths:
       - scripts/install.sh
+      - scripts/versions.txt
       - .github/workflows/install.yml
   push:
     branches: [main]
     paths:
       - scripts/install.sh
+      - scripts/versions.txt
       - .github/workflows/install.yml
   release:
     types: [published]
@@ -46,14 +48,20 @@ jobs:
       - name: Install LLVM runtime (macOS)
         if: runner.os == 'macOS'
         run: brew install llvm@22 || brew install llvm
-      - name: Run the installer against the latest release
-        # PRISM_NO_NIX pins the test to the tarball path; runners have no Nix,
-        # but the pin keeps the exercised path explicit either way. The token
-        # authenticates the api.github.com latest-release lookup, which is
-        # rate-limited per IP and 403s on shared macOS runners.
+      - name: Test published installer policy
         env:
-          GITHUB_TOKEN: ${{ github.token }}
-        run: PRISM_NO_NIX=1 sh scripts/install.sh
+          PRISM_NO_NIX: 1
+        run: |
+          curl -fsSL --retry 3 https://sdiehl.github.io/prism/versions.txt -o versions.txt
+          if grep -Eq '[[:space:]]self-hosted$' versions.txt; then
+            sh scripts/install.sh
+          else
+            # During handover default installation must decline. Smoke the
+            # historical tarball only after a deliberate versioned opt-in.
+            if sh scripts/install.sh 2>declined; then exit 1; fi
+            grep 'no self-hosted release' declined
+            sh scripts/install.sh "$(tail -n 1 versions.txt)" --allow-legacy
+          fi
       # The installer lands in ~/.prismup/bin when the release ships prismup
       # assets and ~/.local/bin when it predates them; resolve whichever this
       # release produced so the workflow stays green across that boundary.

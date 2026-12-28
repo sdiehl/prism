@@ -1,0 +1,23 @@
+import Safe (down)
+
+type Point = Point { x: Int, y: Int }
+
+type Box = Box { pos: Point }
+
+fn wrap(n : Int) : Int @ bounded_stack = down(n)
+
+fn count_steps() : Int ! {} =
+  var i := 0
+  loop
+    i += 1
+    if i < 3 then
+      continue
+    break
+  i
+
+fn main() =
+  let q = Box { pos = Point { x = 0, y = 0 } }
+  let r = { q | pos.x = count_steps(), pos.y = wrap(4) }
+  let f = \(v : Point) -> v
+  match f(r.pos) of
+    Point { x = n, .. } => println(n)

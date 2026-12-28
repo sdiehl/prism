@@ -1,0 +1,2 @@
+{"file": "tests/runtime/Console.pr", "stdin": "héllo\n7\n", "stdout": "héllo\n", "stderr": "read 7", "status": 7}
+{"file": "tests/cases/run/read_bad_utf8.pr", "status": 1, "stdout": "", "stderr": "prism: read_file: stream did not contain valid UTF-8: tests/cases/run/bad_utf8.bin\n"}

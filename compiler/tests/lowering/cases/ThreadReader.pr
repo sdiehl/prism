@@ -1,0 +1,17 @@
+effect Config
+  lookup() : Int
+
+fn descend(n : Int) : Int ! {Config} =
+  if n == 0 then
+    lookup()
+  else
+    descend(n - lookup())
+
+fn run(value, n) =
+  handle descend(n) with
+    lookup() resume k => k(value)
+    return x => x
+
+fn main() =
+  println(run(3, 30))
+  println(run(5, 30))

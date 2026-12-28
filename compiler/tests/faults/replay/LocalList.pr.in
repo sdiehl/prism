@@ -1,0 +1,3 @@
+import Project
+type List(a) = Nil | Cons(a, List(a))
+fn main() = println(42)

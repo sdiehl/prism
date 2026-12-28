@@ -1,0 +1,14 @@
+type Sized(a, n : Nat) = Sized(List(a))
+
+fn none() : Sized(a, 0) = Sized([])
+
+fn one(x : a) : Sized(a, 1) = Sized([x])
+
+fn items(s : Sized(a, n)) : List(a) =
+  match s of
+    Sized(xs) => xs
+
+fn main() : Unit ! {IO} =
+  let empty = (none() : Sized(Int, 0))
+  println(show(items(one(7))))
+  println(show(items(empty)))

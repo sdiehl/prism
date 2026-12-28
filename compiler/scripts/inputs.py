@@ -1,0 +1,164 @@
+"""Rebuild the pinned input set from a source distribution, without Git or Cargo."""
+import argparse
+import gzip
+from hashlib import sha256
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import tarfile
+from tempfile import TemporaryDirectory
+
+import seed
+from native_bootstrap import environment, link_tools
+from runtime import CC
+from semantic_prelude import migration, require_library, PUBLISHED_ROOT
+
+
+def archive(source, target):
+    """Normalize uid, permissions, order and timestamps across hosts."""
+    with target.open("wb") as output, gzip.GzipFile(fileobj=output, filename="", mode="wb", mtime=0) as z:
+        with tarfile.open(fileobj=z, mode="w", format=tarfile.USTAR_FORMAT) as tar:
+            for name in ("LICENSE", "lib", "runtime"):
+                root = source / name
+                for path in ([root] if root.is_file() else sorted(root.rglob("*"))):
+                    if path.is_symlink():
+                        raise ValueError(f"symlink in bootstrap inputs: {path}")
+                    if path.is_file():
+                        info = tarfile.TarInfo(path.relative_to(source).as_posix())
+                        info.size = path.stat().st_size
+                        with path.open("rb") as stream:
+                            tar.addfile(info, stream)
+
+
+def check_formatter(std):
+    """The compiler vendors the closed formatter imports until the seed catches up."""
+    if not (std / "Syntax/Format/Inferred.pr").exists():
+        return  # The published predecessor predates the corrected formatter.
+    for name in ("Format", "Format/Decl", "Format/Expr", "Format/Pat", "Format/Inferred"):
+        module = Path("Syntax") / (name + ".pr")
+        if (std / module).read_bytes() != (seed.ROOT / "src" / module).read_bytes():
+            raise ValueError(f"refresh compiler formatter from {std / module}")
+
+
+def prepare(source, work):
+    tree = work / "inputs"
+    shutil.copytree(source / "lib", tree / "lib")
+    modules = re.findall(r"^import ([\w.]+) ", (tree / "lib/prelude.pr").read_text(), re.M)
+    (tree / "imports").write_text("\n".join(sorted(modules)))
+    std = tree / "lib/std"
+    check_formatter(std)
+    files = sorted(".".join(p.relative_to(std).with_suffix("").parts)
+                   for p in std.rglob("*.pr"))
+    if not files or len(files) != len(set(files)):
+        raise ValueError("invalid standard library module inventory")
+    (tree / "modules").write_text("\n".join(files))
+    (work / "Library.pr").write_text("".join(f"import {m}\n" for m in files) + "fn main() = ()\n")
+    for name in sorted(seed.BUNDLES):
+        package = source / "packages" / name
+        dest = tree / "packages" / name
+        shutil.copytree(package / "src", dest / "src")
+        shutil.copyfile(package / "prism.toml", dest / "prism.toml")
+        names = sorted(".".join(p.relative_to(dest / "src").with_suffix("").parts)
+                       for p in (dest / "src").rglob("*.pr"))
+        (dest / "modules").write_text("\n".join(names))
+    (tree / "packages/list").write_text("\n".join(sorted(seed.BUNDLES)))
+    return tree
+
+
+def regenerate(driver, source, out, *, independent=False):
+    if not independent:
+        require_library(source / "lib")
+    out.mkdir()
+    archive(source, out / "seed.tar.gz")
+    with TemporaryDirectory() as folder:
+        work = Path(folder)
+        tree = prepare(source, work)
+        env = environment(work, link_tools(work))
+        del env["PRISM_FRONTEND"]
+        env["PRISM_CC"] = str(Path(shutil.which(CC)).absolute())
+        frontend = driver.with_name("frontend")
+        with (out / "library.schemes").open("wb") as stream:
+            subprocess.run([frontend, "schemes", "--lib", tree / "lib", "Library.pr"],
+                           stdout=stream, check=True, cwd=work, env=env)
+        shutil.copyfile(Path(__file__).with_name("BootstrapInputs.pr"), work / "Inputs.pr")
+        subprocess.run([driver, "build", "Inputs.pr", "-o", "inputs-tool", "--backend-opt", "0"],
+                       check=True, cwd=work, env=env)
+        subprocess.run([work / "inputs-tool", tree, out, "" if independent else seed.STANDARD],
+                       check=True, cwd=work, env=env)
+    schema, current = (out / "library.index").read_text().splitlines()[0].split("\t")
+    if schema != "prism.checked-library/2" or (not independent and current != PUBLISHED_ROOT):
+        raise ValueError("unexpected checked library identity")
+    report = migration(seed.ROOT / "src/Semantic/Prelude.pr",
+                       (out / "library.abi").read_text(), current)
+    (out / "library.migration").write_text(report)
+    for file in sorted(out.iterdir()):
+        print(file.name, sha256(file.read_bytes()).hexdigest())
+
+
+def stage_native(out, project, image):
+    """Consume only the fresh generator output. Do not copy historical groups."""
+    manifest = (seed.ROOT / "prism.pr").read_text()
+    lock = (out / "prism.lock").read_text().splitlines()
+    schema, root = (out / "library.index").read_text().splitlines()[0].split("\t")
+    if schema != "prism.checked-library/2" or lock[1].split()[-1] != root:
+        raise ValueError("library root differs from package lock")
+    expected = migration(project / "src/Semantic/Prelude.pr",
+                         (out / "library.abi").read_text(), root)
+    if expected != (out / "library.migration").read_text():
+        raise ValueError("library migration differs from checked signatures")
+    vendor = project / "vendor"
+    vendor.mkdir()
+    packages = image / "lib/packages"
+    packages.mkdir(parents=True)
+    hashes = {}
+    for row in lock[2:]:
+        name, scheme, pin, *_ = row.split()
+        pattern = r'(pinned_dependency\(\s*"' + re.escape(name) + r'",\s*")[^"]+(")'
+        manifest, count = re.subn(pattern, lambda m: m[1] + scheme + ":" + pin + m[2], manifest)
+        if count != 1 or name in hashes:
+            raise ValueError(f"invalid compiler dependency {name}")
+        bundle = out / (pin + ".bundle")
+        hashes[name] = sha256(bundle.read_bytes()).hexdigest()
+        shutil.copyfile(bundle, vendor / bundle.name)
+        with bundle.open("rb") as stream:
+            seed.unpack(stream, packages)
+    if hashes.keys() != seed.BUNDLES.keys():
+        raise ValueError("incomplete compiler dependencies")
+    (project / "prism.pr").write_text(manifest)
+    shutil.copyfile(out / "prism.lock", project / "prism.lock")
+    for name in ("library.abi", "library.index", "library.migration"):
+        shutil.copyfile(out / name, image / name)
+    return dict(library=schema, abi=root, packages=hashes,
+                migration=sha256(expected.encode()).hexdigest(),
+                lock=sha256((out / "prism.lock").read_bytes()).hexdigest(),
+                seed=sha256((out / "seed.tar.gz").read_bytes()).hexdigest())
+
+
+def verify(out):
+    seed.checked(out / "prism.lock", seed.LOCK)
+    pin = (seed.ROOT / "src/Semantic/Pin.pr").read_text()
+    if f'"{(out / "pin").read_text()}"' not in pin:
+        raise ValueError("ambient source pin differs")
+    for line in (out / "prism.lock").read_text().splitlines()[2:]:
+        name, _, digest, *_ = line.split()
+        seed.checked(out / (digest + ".bundle"), seed.BUNDLES[name])
+    # Compressed bytes can vary with zlib. Compare the normalized tar stream.
+    pinned = seed.checked(seed.ROOT / "vendor/seed.tar.gz", seed.SEED)
+    if gzip.decompress(pinned.read()) != gzip.decompress((out / "seed.tar.gz").read_bytes()):
+        raise ValueError("seed contents differ")
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("driver", type=Path)
+    parser.add_argument("source", type=Path)
+    parser.add_argument("output", type=Path)
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--check", action="store_true")
+    mode.add_argument("--independent", action="store_true",
+                      help="use the checked source closure instead of the historical v2 ABI")
+    args = parser.parse_args()
+    regenerate(args.driver.resolve(), args.source.resolve(), args.output.resolve(), independent=args.independent)
+    if args.check:
+        verify(args.output)

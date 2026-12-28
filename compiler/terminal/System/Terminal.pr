@@ -1,0 +1,18 @@
+-- | Interactive input with session-local history and whole-line tab
+-- completions. Redirected input reads one line without buffering ahead.
+import Data.String (str_join)
+
+-- | A blank line, EOF and a cancelled edit have different meanings.
+pub type Input
+  = Line(String)
+  | EndOfInput
+  | Interrupted
+  | InputError
+
+-- | Each completion is a full replacement line. History stays in memory.
+pub fn read_input(prompt : String, completions : List(String)) : Input ! {IO} =
+  match prim_terminal_read(prompt, str_join("\n", completions)) of
+    Ok(line) => Line(line)
+    Err(0) => EndOfInput
+    Err(1) => Interrupted
+    Err(_) => InputError

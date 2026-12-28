@@ -1,0 +1,17 @@
+effect Stop
+  never stop() : a
+
+fn run_action(action : () -> Int ! {IO, Stop}) = action()
+
+fn main() =
+  let action = \() ->
+    handle stop() with
+      return n => n + 1
+      finally => println("cleanup")
+  let result =
+    handle run_action(action) with
+      never stop() =>
+        println("abandon")
+        1
+      return n => n
+  println(result)

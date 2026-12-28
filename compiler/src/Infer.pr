@@ -1,0 +1,25 @@
+-- | Check source modules independently, or compare against exported artifacts.
+import Control.Fresh (run_fresh)
+import Data.List (append)
+import Infer.Coverage (Report, ReportMode)
+import Infer.Artifacts (run_artifacts)
+import Infer.Project (infer_program)
+import Runtime.Primitives (program_signatures, primitive_types)
+import Frontend.Resolve (Sources, intercepts_output)
+import Syntax.Ast (Item)
+
+-- | The native frontend supplies syntax and declared primitive types only.
+pub fn infer_sources(
+  items : List(Item),
+  deps : Sources,
+  prelude : List(Item),
+  mode : ReportMode
+) : Result(Report, String) =
+  let routed = intercepts_output(append(deps.library, deps.modules))
+  match primitive_types(program_signatures(routed)) of
+    Err(msg) => Err(msg)
+    Ok(types) =>
+      run_fresh(\() -> infer_program(items, deps, prelude, types, mode))
+
+-- The standalone entry point reads the reference compiler's artifact protocol.
+fn main() = run_artifacts()

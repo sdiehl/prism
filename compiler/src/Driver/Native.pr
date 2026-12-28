@@ -1,0 +1,187 @@
+-- | Apply the same checked Core policy for dumps, saved builds and native builds.
+import Control.Fresh (Fresh)
+import Core (CoreFn, DataDef, Operation)
+import Syntax.Source (Span)
+import Json (encode, Json)
+import Core.Wire (
+  Verified, verified_entries, checked_document, verify_module, reverify
+)
+import Lower (lower_module)
+import Lower.Handler (handlers)
+import Lower.Wire (document)
+import Optimize.Callbacks (callbacks_with)
+import Data.Foldable (elem)
+import Optimize.Constructor (constructors)
+import Optimize (run_pass, pipeline)
+import Data.List (foldl, reverse, map, filter_map)
+import Optimize.Probe (compare_transition)
+import Optimize.Evidence (snapshot, pass_label)
+import Optimize.Substitute (Simplify, Share, Specialize, Inline)
+import Driver.Policy (
+  Level, Raw, Standard, Full, Selected, Route, Fast, Stepwise, Bounded
+)
+import Machine.Lower (lower_program)
+import Machine.Verify (verify)
+import Machine.Wasm.Select (module_bytes)
+import Data.String (str_join)
+import Wire (bytes_of_buf)
+import Data.Bytes (base64_encode)
+import Common.Refusal (Refusal, or_reject, reject)
+import Lower.Lift (lift_terms)
+import Runtime.Layout (runtime_layout)
+import Ownership.Pipeline (own_selected, with_conventions)
+import Backend.Emit (emit_module)
+import LLVM.Print (render)
+
+-- | Even an unoptimized build checks the linked program.
+pub fn selected_core(
+  level : Level,
+  data : List(DataDef),
+  entries : List((CoreFn, Span))
+) : Verified ! {Fresh, Refusal} =
+  fst(fst(select_program(level, data, entries, false)))
+
+-- | The same optimized revision and trampoline constraints as a full build.
+pub fn optimized_program(data, entries : List((CoreFn, Span))) =
+  for_lowering(Full, Fast, fst(select_program(Full, data, entries, false)))
+
+fn early(name) =
+  match name of
+    _ if name == "simplify" => Some(Simplify)
+    _ if name == "inline" => Some(Inline)
+    _ if name == "specialize" => Some(Specialize)
+    _ if name == "cse" => Some(Share)
+    _ => None
+
+fn schedule(level) =
+  match level of
+    Selected(_, steps) =>
+      (
+          filter_map(early, steps),
+          elem("callbacks", steps),
+          elem("fusion", steps),
+        )
+    Full => (pipeline, true, true)
+    Standard => ([Simplify], true, true)
+    Raw => ([], false, false)
+
+-- | Same checked boundaries as select_program. Only an explicit dump retains
+-- all the intermediate documents. Ordinary compilation keeps the latest one.
+pub fn pass_documents(ops, data, entries, level, compare : Bool) =
+  let original = verify_module(data, entries)
+  let (passes, specialize, fusion) = schedule(level)
+  let row = \(name : String, checked) -> "{name}\t{checked_document(ops, data, checked)}"
+  let transition = \(name, before, after) -> let doc = row(name, after) in if compare then "{compare_transition(before, after, name)}\n{doc}" else doc
+  let step = \(state, pass) -> let next = reverify(original, run_pass(verified_entries(fst(state)), pass)) in (next, transition(pass_label(pass), fst(state), next) :: snd(state))
+  let (last, rows) = foldl(step, (original, [row("linked", original)]), passes)
+  let result =
+    if specialize then
+      let (checked, _) =
+        specialize_callbacks(original, verified_entries(last), fusion)
+      transition("callbacks", last, checked) :: rows
+    else
+      rows
+  str_join("\n", reverse(result))
+
+fn select_program(
+  level : Level,
+  data : List(DataDef),
+  entries : List((CoreFn, Span)),
+  audit : Bool
+) : ((Verified, List(String)), List(Json)) ! {Fresh, Refusal} =
+  let original = verify_module(data, entries)
+  let start = snapshot(audit, [], "linked", entries)
+  match level of
+    Raw => ((original, []), start)
+    _ =>
+      let (passes, specialize, fusion) = schedule(level)
+      let (selected, log) = foldl(
+          \(state, pass) -> checked_pass(original, audit, state, pass),
+          (entries, start),
+          passes,
+        )
+      let chosen =
+        if specialize then
+          specialize_callbacks(original, selected, fusion)
+        else
+          (reverify(original, selected), [])
+      let history = snapshot(
+          audit && specialize,
+          log,
+          "callbacks",
+          verified_entries(fst(chosen)),
+        )
+      (chosen, reverse(history))
+
+fn checked_pass(original, audit, state, pass) =
+  let next = verified_entries(reverify(original, run_pass(fst(state), pass)))
+  (next, snapshot(audit, snd(state), pass_label(pass), next))
+
+fn specialize_callbacks(original, entries : List((CoreFn, Span)), fusion) =
+  let (out, stepped) = callbacks_with(entries, fusion)
+  (reverify(original, out), stepped)
+
+-- Keep the saved Core independent of routing. Only the machine routes
+-- consume the specialized revision and its recomputed call graph.
+fn for_lowering(level, route, chosen) =
+  let late =
+    match level of
+      Selected(enabled, _) => enabled
+      _ => level == Full
+  if route /= Stepwise && late then
+    constructors(handlers(fst(chosen), snd(chosen)), snd(chosen))
+  else
+    chosen
+
+-- | Lower exactly the Core that a saved build records.
+pub fn native_module(
+  options : (Level, Route, Bool, Bool),
+  cells : List(String),
+  ops : List(Operation),
+  data : List(DataDef),
+  entries : List((CoreFn, Span))
+) : String ! {Fresh, Refusal} =
+  let (level, route, save, audit) = options
+  let (chosen, history) = select_program(level, data, entries, audit)
+  let core =
+    if save then
+      checked_document(ops, data, fst(chosen))
+    else
+      ""
+  let selected = for_lowering(level, route, chosen)
+  let lowered = document(lower_module(route, cells, ops, data, selected), level /= Raw, history, (
+      map(fst, verified_entries(fst(selected))),
+      snd(chosen),
+    ))
+  if save then
+    "{core}\n{encode(lowered)}"
+  else
+    encode(lowered)
+
+-- | Compile in memory. The worker carries the module over the text console.
+pub fn browser_module(cells, ops, data, entries) =
+  let (chosen, _) = select_program(Standard, data, entries, false)
+  let lowered = lower_module(Bounded, cells, ops, data, chosen)
+  let raw = lift_terms(runtime_layout(), fst(lowered))
+  let (checked, facts) = or_reject(with_conventions("reuse", raw, true))
+  let m = or_reject(lower_program(checked, facts))
+  match verify(m) of
+    [] => base64_encode(bytes_of_buf(module_bytes(m, ["prismfn_main"])))
+    problems => reject(str_join("\n", problems))
+
+-- | Native builds go directly from checked terms through verified ownership.
+-- Saved phase artifacts are side outputs and never become compiler inputs.
+pub fn machine_module(options, cells, ops, data, entries) =
+  let (level, route, save) = options
+  let (chosen, _) = select_program(level, data, entries, false)
+  let lowered =
+    lower_module(route, cells, ops, data, for_lowering(level, route, chosen))
+  let raw = lift_terms(runtime_layout(), fst(lowered))
+  let checked = or_reject(own_selected("reuse", raw, level /= Raw))
+  let ir = render(or_reject(emit_module(checked)))
+  if save then
+    let core = checked_document(ops, data, fst(chosen))
+    let capture = encode(document(lowered, level /= Raw, [], ([], [])))
+    "{core}\n{capture}\n{ir}"
+  else
+    ir

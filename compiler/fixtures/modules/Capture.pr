@@ -1,0 +1,7 @@
+fn capture(x : Int) =
+  let use_outer = \(y) -> x + y
+  let x = true
+  if x then
+    use_outer(1)
+  else
+    0

@@ -1,0 +1,224 @@
+-- | Reconstruct the structural layer of the implicit namespace, including
+-- instance heads and their links to definition objects, from library source.
+import Store.Object (identify_member)
+import Data.Bytes (hex_decode)
+import Syntax.Ast (..)
+import Syntax.Parse (parse_source)
+import Data.List (map, append, concat_map, filter_map, sort_by, foldl, filter)
+import Data.Foldable (length, elem)
+import Data.String (str_join, split, to_lower, str_slice, index_of_from)
+import Data.Map (map_from_list, map_lookup)
+import Common.Content (digest, framed)
+import Semantic.Group (group_scheme)
+
+let newline = 10
+
+let tab = 9
+
+let bang = 33
+
+fn invalid_abi(message : String) =
+  eprintln(message)
+  exit(1)
+
+fn param(ps : List(String), name : String, i : Int) : String =
+  match ps of
+    [] => "n{framed(name)}"
+    x :: xs =>
+      if x == name then
+        "p{i};"
+      else
+        param(xs, name, i + 1)
+
+fn joined(xs) = str_join("", xs)
+
+fn order_strings(xs : List(String)) = sort_by(\(a, b) -> cmp(a, b), xs)
+
+fn by_name(xs : List((String, a))) = sort_by(\(x, y) -> cmp(fst(x), fst(y)), xs)
+
+fn ty_list(ps, ts) = joined(map(\(t) -> ty_code(ps, t), ts))
+
+fn row_code(ps, r : Row) =
+  match (r.labels, r.tail) of
+    ([], None) => "re"
+    _ =>
+      let tail =
+        match r.tail of
+          None => "."
+          Some(v) => "|{param(ps, v, 0)}"
+      let ls = by_name(map(\(l) -> (l.name, l.args), r.labels))
+      let body = joined(map(\((n, ts)) -> "{framed(n)}[{ty_list(ps, ts)}]", ls))
+      "rc{body}{tail}"
+
+fn ty_code(ps : List(String), t : Ty) : String ! {IO} =
+  match t of
+    TyInt => "<i>"
+    TyI64 => "<j>"
+    TyU64 => "<u>"
+    TyFloat => "<f>"
+    TyChar => "<c>"
+    TyStr => "<s>"
+    TyUnit => "<1>"
+    TyBool => "<b>"
+    TyVar(n) => "<v>{param(ps, n, 0)}"
+    TyApp(n, ts) => "<A>{param(ps, n, 0)}[{ty_list(ps, ts)}]"
+    TyCon(n, ts) => "<C>{param(ps, n, 0)}[{ty_list(ps, ts)}]"
+    TyTuple(ts) => "<T>[{ty_list(ps, ts)}]"
+    TyFun(ts, r, out) =>
+      "<F>[{ty_list(ps, ts)}]{row_code(ps, r)}{ty_code(ps, out)}"
+    _ => invalid_abi("unsupported prelude type")
+
+fn ctor_code(ps, c : Ctor) =
+  let body =
+    match c.shape of
+      CPositional(ts) => "a{ty_list(ps, ts)}"
+      CRecord(fs) =>
+        "r{joined(map(\(f) -> "{framed(f.name)}{ty_code(ps, f.ty)}", fs))}"
+  "{framed(c.name)}{body};"
+
+fn row(kind : String, name : String, payload : String) =
+  "{kind} {name}\t{digest("{group_scheme}|{payload}")}"
+
+fn block(items) = "\{{joined(items)}\}"
+
+fn op_code(ps, op : EffOp) =
+  let tag =
+    match op.grade of
+      None => ""
+      Some(g) if g == "many" => ""
+      Some(g) => "!{g}"
+  "{framed(op.name)}{tag}({ty_list(ps, op.params)}){ty_code(ps, op.ret)}"
+
+fn free_head(t : Ty) : List(String) =
+  match t of
+    TyVar(n) => [n]
+    TyTuple(ts) => concat_map(free_head, ts)
+    TyCon(_, ts) => concat_map(free_head, ts)
+    _ => []
+
+fn instance_row(
+  defs : Map(String, String),
+  name : String,
+  cls : String,
+  head : Ty,
+  methods : List(String)
+) =
+  let vars = foldl(
+      \(vs : List(String), v : String) -> if elem(v, vs) then vs else append(vs, [v]),
+      [],
+      free_head(head),
+    )
+  let method = \(m : String) -> match map_lookup("def i@{name}@{m}", defs) of { Some(h) => "{framed(m)}{framed(h)}", None => invalid_abi("missing method {name}.{m}") }
+  let body = block(map(method, order_strings(methods)))
+  row("instance", name, "instance{framed(cls)}{ty_code(vars, head)}{body}")
+
+fn derived(defs, name, ps, d : Deriving) =
+  let method =
+    match d.name of
+      v if v == "Show" => "show"
+      v if v == "Eq" => "eq"
+      _ => invalid_abi("unknown derive")
+  instance_row(defs, concat(to_lower(d.name), name), d.name, TyCon(name, map(TyVar, ps)), [
+      method,
+    ])
+
+fn structural(defs, item : Item) =
+  match item of
+    IData {
+      name = name,
+      params = ps,
+      param_kinds = ks,
+      ctors = cs,
+      derivs = ds,
+      nt = false,
+      ..
+    } =>
+      let kinds = joined(
+          map(
+              \(k) -> match k of { KType => "kt", _ => invalid_abi("unexpected kind") },
+              ks,
+            ),
+        )
+      let body = block(map(\(c) -> ctor_code(ps, c), cs))
+      let h =
+        row("shape", name, "data{framed(name)}nt0;K{length(ps)};{kinds}{body}")
+      Cons(h, map(\(d) -> derived(defs, name, ps, d), ds))
+    IClass { name = name, supers = supers, param = p, methods = ms, .. } =>
+      let sup = joined(map(framed, order_strings(supers)))
+      let methods = by_name(map(\(m) -> (m.name, m.ty), ms))
+      let body =
+        block(map(\((n, t)) -> "{framed(n)}{ty_code([p], t)}", methods))
+      [row("class", name, "class{framed(name)}<{sup}>{body}")]
+    IEffect { name = name, params = ps, ops = ops, .. } =>
+      let body =
+        block(map(snd, by_name(map(\(op) -> (op.name, op_code(ps, op)), ops))))
+      [row("shape", name, "effect{framed(name)}{body}")]
+    IInstance { name = n, cls = cls, head = h, decls = ds, .. } =>
+      [instance_row(defs, n, cls, h, map(\(d) -> d.name, ds))]
+    _ => []
+
+fn control(name : String, op : String, params : String) =
+  let body = block(["{framed(op)}!never({params})<v>n{framed("a@throw")}"])
+  row("shape", name, "effect{framed(name)}{body}")
+
+fn signature(meta : String, pos : Int, last_pos : Int) : String =
+  let next = index_of_from(bang, meta, pos)
+  if next < 0 then
+    str_slice(meta, 0, last_pos - 1)
+  else
+    signature(meta, next + 1, next)
+
+fn definition(line : String) =
+  match split(tab, line) of
+    [n, given_, body] =>
+      let Some(bytes) = hex_decode(body) else invalid_abi(n)
+      let Ok((h, meta)) = identify_member(bytes) else invalid_abi(n)
+      let key = "def {n}\t{h}"
+      if given_ == "-" then
+        [key]
+      else
+        let ty = signature(meta, 0, 0)
+        if given_ == "" then
+          [key, "type {n}\t{ty}"]
+        else
+          [key, "type {n}\t{ty} given {given_}", "signature {n}\t{ty}"]
+    [n, _, sig, literal] =>
+      let ty = str_slice(sig, 1, byte_len(sig))
+      let meta = "{ty} ! \{\} fip: borrow:"
+      let component =
+        digest("{group_scheme}|meta{framed(meta)}fn0d0;<Return>{literal}")
+      ["def {n}\t{digest("{component}:0")}", "type {n}\t{ty}"]
+    _ => invalid_abi("invalid group")
+
+fn main() =
+  let [file, methods] = args() else invalid_abi("expected prelude and methods")
+  let Ok(items) = parse_source(read_file(file))
+  else
+    invalid_abi("invalid prelude")
+  let functions = concat_map(
+      definition,
+      filter(\(s) -> s /= "", split(newline, read_file(methods))),
+    )
+  let defs = map_from_list(
+      filter_map(
+          \(s) -> match split(tab, s) of { [k, v] => Some((k, v)), _ => None },
+          functions,
+        ),
+    )
+  let builtins = [
+      control("Break", "loop@break", ""),
+      control("Continue", "loop@continue", ""),
+      control("Fail", "fail", ""),
+      control("Return", "fn@return", "<v>p0;"),
+    ]
+  println(
+      str_join(
+          "\n",
+          order_strings(
+              append(
+                  append(functions, builtins),
+                  concat_map(\(i) -> structural(defs, i), items),
+                ),
+            ),
+        ),
+    )

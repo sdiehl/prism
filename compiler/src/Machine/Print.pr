@@ -1,0 +1,186 @@
+-- | Render a machine program in a notation close to LLVM assembly.
+-- lint: allow(L0106)
+import Machine.IR (..)
+import Data.Pretty (
+  Doc, text, cat, concat_docs, hardline, nest, render, join_docs, empty
+)
+import Data.List (map, append, zip_with)
+import Data.String (str_join)
+
+let page = 100
+
+let indent = 2
+
+fn words(parts : List(String)) : Doc = text(str_join(" ", parts))
+
+fn value(v : Value) : String =
+  match v of
+    Reg(n) => "%{n}"
+    Imm(n) => show(n)
+    Symbol(s) => "@{s}"
+
+fn kind(c : Class) : String =
+  match c of
+    Word => "word"
+    Double => "double"
+    Void => "void"
+
+fn binop(op : BinOp) : String =
+  match op of
+    Add => "add"
+    Sub => "sub"
+    BitAnd => "and"
+    BitOr => "or"
+    BitXor => "xor"
+    ShiftLeft => "shl"
+    ShiftRight => "ashr"
+    FloatAdd => "fadd"
+    FloatSub => "fsub"
+    FloatMul => "fmul"
+    FloatDiv => "fdiv"
+
+fn unop(op : UnOp) : String =
+  match op of
+    FloatNeg => "fneg"
+    FloatAbs => "fabs"
+    FloatSqrt => "sqrt"
+    FloatFloor => "floor"
+    FloatCeil => "ceil"
+    FloatRound => "round"
+    FloatTrunc => "trunc"
+    IntToFloat => "sitofp"
+    FloatToInt => "fptosi.sat"
+
+fn test(t : Test) : String =
+  match t of
+    Equal => "icmp eq"
+    NotEqual => "icmp ne"
+    Less => "icmp slt"
+    LessEqual => "icmp sle"
+    Greater => "icmp sgt"
+    GreaterEqual => "icmp sge"
+    FloatEqual => "fcmp oeq"
+    FloatNotEqual => "fcmp une"
+    FloatLess => "fcmp olt"
+    FloatLessEqual => "fcmp ole"
+    FloatGreater => "fcmp ogt"
+    FloatGreaterEqual => "fcmp oge"
+
+fn address(base : Value, offset : Int) : String =
+  if offset == 0 then
+    "[{value(base)}]"
+  else
+    "[{value(base)} + {offset}]"
+
+fn argument(pair : (Class, Value)) : String =
+  let (c, v) = pair
+  "{kind(c)} {value(v)}"
+
+fn target(l : String) : String = "label %{l}"
+
+fn assign(d : Int, rest : String) : String = "%{d} = {rest}"
+
+fn inst(i : Inst) : String =
+  match i of
+    Copy(d, a) => assign(d, "copy {value(a)}")
+    Binary(d, op, a, b) => assign(d, "{binop(op)} {value(a)}, {value(b)}")
+    Unary(d, op, a) => assign(d, "{unop(op)} {value(a)}")
+    Compare(d, t, a, b) => assign(d, "{test(t)} {value(a)}, {value(b)}")
+    Load(d, base, offset) => assign(d, "load {address(base, offset)}")
+    Store(a, base, offset) => "store {value(a)}, {address(base, offset)}"
+    Guard(name, a) => "guard void @{name}({value(a)})"
+    Call(d, callee, xs, result) =>
+      let name = callee_name(callee)
+      let prefix =
+        match callee of
+          KnownClosure(_, n) => "non-escaping[{n}] "
+          AllocateClosure(body) => "closure @{body} "
+          TakeStorage => "recycle "
+          ReuseStorage => "reuse "
+          _ => ""
+      let call = "{prefix}call {kind(result)} @{name}({str_join(", ", map(argument, xs))})"
+      match d of
+        Some(r) => assign(r, call)
+        None => call
+
+fn arm(pair : (Int, String)) : Doc =
+  let (n, l) = pair
+  words([show(n), "=>", target(l)])
+
+fn lines(docs : List(Doc)) : Doc = join_docs(hardline(), docs)
+
+fn term(t : Term) : Doc =
+  match t of
+    Return(a) => words(["ret", value(a)])
+    Jump(l) => words(["br", target(l)])
+    Branch(a, yes, no) => text("br {value(a)}, {target(yes)}, {target(no)}")
+    Switch(a, other, cases) =>
+      concat_docs([
+          text("switch {value(a)}, {target(other)} ["),
+          nest(indent, cat(hardline(), lines(map(arm, cases)))),
+          hardline(),
+          text("]"),
+        ])
+    Recur(xs) => text("recur({str_join(", ", map(value, xs))})")
+    TailCall(mode, name, xs) =>
+      text("{tail(mode)} call word @{name}({str_join(", ", map(value, xs))})")
+    Unreachable => text("unreachable")
+
+fn tail(mode : Tail) : String =
+  match mode of
+    MayTail => "tail"
+    MustTail => "musttail"
+
+fn block(b : Block) : Doc =
+  let body = append(map(\(i) -> text(inst(i)), b.body), [term(b.term)])
+  cat(text("{b.label}:"), nest(indent, cat(hardline(), lines(body))))
+
+fn parameter(r : Int, mode : Passing) =
+  match mode of
+    Loan => "borrow %{r}"
+    Transfer => value(Reg(r))
+
+-- | One function as a document.
+pub fn function_doc(f : Function) : Doc =
+  let params =
+    str_join(", ", zip_with(parameter, f.params, f.convention.passing))
+  let prefix =
+    if f.convention.suspension == NoSuspend then
+      "nosuspend "
+    else
+      ""
+  concat_docs([
+      text("define {prefix}word @{f.name}({params}) \{"),
+      hardline(),
+      lines(map(block, f.blocks)),
+      hardline(),
+      text("\}"),
+    ])
+
+fn datum(d : Datum) : String =
+  match d of
+    WordDatum(n) => "word {n}"
+    TextDatum(s) => "text {show(s)}"
+
+fn constant(d : Data) : Doc =
+  text("@{d.name} = constant \{ {str_join(", ", map(datum, d.items))} \}")
+
+fn declaration(e : Extern) : Doc =
+  text(
+      "declare {kind(e.result)} @{e.name}({str_join(", ", map(kind, e.params))})",
+    )
+
+-- | Constants and declarations first, then each function after a blank line.
+pub fn module_doc(m : Module) : Doc =
+  let spaced = map(\(f) -> cat(hardline(), function_doc(f)), m.functions)
+  let head =
+    match (append(map(constant, m.constants), map(declaration, m.externs))) of
+      [] => empty()
+      rows => cat(lines(rows), hardline())
+  cat(head, lines(spaced))
+
+-- | Render one function.
+pub fn show_function(f : Function) : String = render(page, function_doc(f))
+
+-- | Render a whole module.
+pub fn show_module(m : Module) : String = render(page, module_doc(m))

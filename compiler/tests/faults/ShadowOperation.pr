@@ -1,0 +1,14 @@
+effect Ask
+  ask() : Int
+
+fn request() =
+  let offset = 3
+  ask() + offset
+
+fn main() =
+  let ask = 42
+  let answer =
+    handle request() with
+      ask() resume k => k(ask)
+      return x => x
+  println(answer)

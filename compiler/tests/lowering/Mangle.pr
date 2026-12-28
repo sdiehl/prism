@@ -1,0 +1,12 @@
+-- The linker escapes punctuation and encodes non-ASCII names byte by byte.
+import Backend.Mangle (native_symbol)
+
+fn check(name, expected) =
+  if not(native_symbol(name) == expected) then
+    exit(1)
+
+fn main() =
+  check("", "prismfn_")
+  check("a9_Z.@$%#", "prismfn_a9_ZZZdZaZsZpZh")
+  check("λ-😀", "prismfn_ZxceZxbbZx2dZxf0Zx9fZx98Zx80")
+  check("Zxce", "prismfn_ZZxce")

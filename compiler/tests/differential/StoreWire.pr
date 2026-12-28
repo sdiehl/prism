@@ -1,0 +1,17 @@
+import Store.Object (reencode_definition)
+import Data.Bytes (read_bytes, write_bytes)
+
+fn main() =
+  match args() of
+    [address, input, output] =>
+      match reencode_definition(address, read_bytes(input)) of
+        Err(message) =>
+          eprintln(message)
+          exit(1)
+        Ok(encoded) =>
+          match write_bytes(output, encoded) of
+            Err(message) =>
+              eprintln(message)
+              exit(1)
+            Ok(_) => ()
+    _ => exit(2)

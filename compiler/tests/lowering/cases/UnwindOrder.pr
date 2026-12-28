@@ -1,0 +1,36 @@
+effect Ask
+  ask() : Int
+
+effect Stop
+  never stop() : a
+
+effect Again
+  ask_again() : Int
+
+fn abandoned() =
+  var value := 4
+  let prior =
+    handle (handle ask() + stop() with {
+        ask() resume k => k(7),
+        return n => n,
+        finally => value := 9
+      }) with
+      never stop() => value
+      return n => n
+  prior * 10 + value
+
+fn resumed() =
+  var value := 4
+  let answer =
+    handle (handle ask() + ask_again() with {
+        ask() resume k => k(7),
+        return n => n,
+        finally => value := 9
+      }) with
+      ask_again() resume k => k(value)
+      return n => n
+  answer * 10 + value
+
+fn main() =
+  println(abandoned())
+  println(resumed())

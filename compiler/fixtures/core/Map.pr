@@ -1,0 +1,16 @@
+type Chain(a) = End | Link(a, Chain(a))
+
+fn transform(f : (a) -> b, xs : Chain(a)) : Chain(b) =
+  match xs of
+    End => End
+    Link(x, tail) => Link(f(x), transform(f, tail))
+
+fn total_chain(xs : Chain(Int)) : Int =
+  match xs of
+    End => 0
+    Link(x, rest) => x + total_chain(rest)
+
+fn main() =
+  let offset = 5
+  let xs = Link(true, Link(false, End))
+  println(total_chain(transform(\(b) -> if b then offset else 1, xs)))

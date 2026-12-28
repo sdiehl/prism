@@ -1,0 +1,364 @@
+-- | The documentation graph identifies source bytes, compiler, generator
+-- and each emitted page. A file digest is distinct from a namespace root.
+import Data.Blake3 (digest_hex, hash_text)
+import Data.Sha256 (sha256_text)
+import Data.List (map, append, reverse)
+import Json (encode, Json, JObj, JStr, JArr, JInt, JNull)
+import Stage0 (compiler_version)
+import Tool.Package (folder)
+import Tool.Library (project_units, Source)
+import Driver.Policy (Policy, level_name)
+import Path (path, path_str, file_name)
+import Tool.Host (setting)
+import Tool.Sources (source_files)
+import Data.String (str_slice)
+
+fn inventory_row(file, prefix) =
+  let name = str_slice(file, prefix, byte_len(file))
+  "{byte_len(name)}:{name}{buf_hash(read_file_bytes(file))}"
+
+-- Hash a path-independent inventory. Each entry frames its relative name
+-- and uses the native BLAKE3 digest of the exact installed source bytes.
+fn installed_root() =
+  let lib = setting("PRISM_LIB", "{getenv("PRISM_HOME")}/lib")
+  let Ok(prelude) = path("{lib}/prelude.pr") else Err("invalid library path")
+  let entry = path_str(prelude)
+  let prefix = byte_len(entry) - byte_len("prelude.pr")
+  let files = source_files([entry, "{lib}/std"])?
+  let rows = map(\(file) -> inventory_row(file, prefix), files)
+  Ok(sha256_text("prism-library/1\n{concat_all(rows)}"))
+
+fn minted(text) = "sha256:{sha256_text(text)}"
+
+fn node(id, kind, payload) =
+  JObj([("id", JStr(id)), ("kind", JStr(kind)), ("payload", JObj(payload))])
+
+fn root(role : String, kind, digest : String) =
+  let id = "sha256:{digest}"
+  (
+      id,
+      "input",
+      node(id, "{role}-root", [
+          ("role", JStr(role)),
+          ("name", JNull),
+          ("origin", JNull),
+          ("artifact_kind", JStr(kind)),
+          ("scheme", JStr("sha256")),
+          ("root", JStr(digest)),
+        ]),
+    )
+
+fn page_node(page : (String, String)) =
+  let (name, text) = page
+  let hash = digest_hex(hash_text(text))
+  let id = "blake3:{hash}"
+  (
+      id,
+      "produced",
+      node(id, "artifact", [
+          ("kind", JStr("docs-page")),
+          ("path", JStr(name)),
+          ("digest_scheme", JStr("blake3")),
+          ("digest", JStr(hash)),
+          ("bytes", JInt(byte_len(text))),
+        ]),
+    )
+
+fn edge(request, row : (String, String, Json)) =
+  let (target, kind, _) = row
+  JObj([("from", JStr(request)), ("to", JStr(target)), ("kind", JStr(kind))])
+
+fn identity(info) =
+  let fingerprint = concat_all(map(\(p) -> "{fst(p)}={snd(p)};", info))
+  let compiler = minted(fingerprint)
+  let rows =
+    map(\(p) -> JObj([("key", JStr(fst(p))), ("value", JStr(snd(p)))]), info)
+  (
+      compiler,
+      "identified-by",
+      node(compiler, "compiler-identity", [
+          ("fingerprint", JStr(fingerprint)),
+          ("rows", JArr(rows)),
+        ]),
+    )
+
+fn document(variant, request, head, bindings) =
+  let nodes =
+    Cons(head, map(\(row) -> let (_, _, value) = row in value, bindings))
+  let edges = map(\(row) -> edge(request, row), bindings)
+  encode(JObj([
+      ("format", JStr("prism-lineage-graph-v1")),
+      ("variant", JStr(variant)),
+      ("nodes", JArr(nodes)),
+      ("edges", JArr(edges)),
+    ]))
+
+fn build_artifact(out : String, backend) =
+  let Ok(dest) = path(out) else Err("invalid output {out}")
+  let Some(name) = file_name(dest) else Err("missing output name")
+  Ok(
+      observation(
+          "artifact",
+          "produced",
+          append(
+              [
+                  (
+                      "kind",
+                      JStr(
+                          if backend == "wasm" then "wasm" else "native-binary",
+                        ),
+                    ),
+                  ("path", JStr(name)),
+                ],
+              fingerprint(read_file_bytes(out)),
+            ),
+        ),
+    )
+
+-- | Include the reachable project sources, manifest, lock and library.
+-- Keep artifact paths relative to the sidecar for offline verification.
+pub fn build_graph(
+  manifest : String,
+  target,
+  out : String,
+  opts : Policy,
+  machine : (String, String)
+) =
+  let (entry, roots) = target
+  let (backend, triple) = machine
+  let cross =
+    if triple == "" then
+      []
+    else
+      [("target", triple)]
+  let raw = read_file(entry)
+  let imports = project_units(entry, raw, roots)?
+  let modules =
+    map(\(m : Source) -> "{byte_len(m.name)}:{m.name}{blake3(m.raw)}", imports)
+  let source =
+    sha256_text("prism-sources/1\n{blake3(raw)}{concat_all(modules)}")
+  let lock = "{folder(manifest)}/prism.lock"
+  let pin =
+    if file_exists(lock) then
+      buf_hash(read_file_bytes(lock))
+    else
+      ""
+  let package =
+    sha256_text("prism-package/1\n{buf_hash(read_file_bytes(manifest))}{pin}")
+  let lib = installed_root()?
+  let request = minted("build\n{manifest}\n{entry}")
+  let head = node(request, "request", [
+      ("kind", JStr("build")),
+      ("path", JStr(manifest)),
+      ("entry", JStr(entry)),
+    ])
+  let artifact = build_artifact(out, backend)?
+  Ok(document("build", request, head, [
+      root("source", "project-sources", source),
+      root("package", "manifest-and-lock", package),
+      root("stdlib", "embedded-stdlib", lib),
+      identity(append(cross, [
+          ("compiler", compiler_version),
+          ("backend", backend),
+          ("opt", level_name(opts.level)),
+          ("backend-opt", opts.backend),
+          ("general", show(opts.general)),
+          ("stdlib-root", "sha256:{lib}"),
+          ("source-root", "sha256:{source}"),
+          ("package-root", "sha256:{package}"),
+        ])),
+      artifact,
+    ]))
+
+-- | One request with content identities for inputs and outputs.
+pub fn docs_graph(file : String, raw, pages) =
+  let library_pin = installed_root()?
+  let request = minted("docs\n{file}\n{file}")
+  let head = node(request, "request", [
+      ("kind", JStr("docs")),
+      ("path", JStr(file)),
+      ("entry", JStr(file)),
+    ])
+  let source = sha256_text(raw)
+  let format = "prism-docs-markdown-v1"
+  let generator = minted(format)
+  let info = [
+      ("compiler", compiler_version),
+      ("backend", "docs"),
+      ("source-root", "sha256:{source}"),
+      ("stdlib-root", "sha256:{library_pin}"),
+    ]
+  let bindings = append(
+      [
+          root("source", "source-file", source),
+          root("stdlib", "embedded-stdlib", library_pin),
+          identity(info),
+          (
+              generator,
+              "identified-by",
+              node(generator, "docs-generator", [("format", JStr(format))]),
+            ),
+        ],
+      map(page_node, pages),
+    )
+  Ok(document("docs", request, head, bindings))
+
+-- Frame layout and operation tags from Runtime/replay.c.
+let length_bytes = 8
+
+let high_word_offset = 4
+
+let digest_bytes = 64
+
+let env_read = 3
+
+let read_text = 5
+
+let read_bytes = 6
+
+let write_text = 7
+
+let append_text = 8
+
+let write_bytes = 9
+
+-- Decode only the native trace format. Keep secrets out of the public graph.
+fn segment(raw, at) =
+  if (at + length_bytes > buf_len(raw)
+      || buf_load_u32_le(raw, at + high_word_offset) /= 0) then
+    Err("invalid trace length")
+  else
+    let n = buf_load_u32_le(raw, at)
+    if n < 0 || at + length_bytes + n > buf_len(raw) then
+      Err("short trace frame")
+    else
+      Ok((buf_slice(raw, at + length_bytes, n), at + length_bytes + n))
+
+fn fingerprint(data) =
+  [
+      ("digest_scheme", JStr("blake3")),
+      ("digest", JStr(buf_hash(data))),
+      ("bytes", JInt(buf_len(data))),
+    ]
+
+fn observation(kind : String, edge_kind, fields) =
+  let id = minted("{kind}\n{encode(JObj(fields))}")
+  (id, edge_kind, node(id, kind, fields))
+
+fn event_rows(op, count, frame, position, acc) =
+  let (key, body, answer) = frame
+  let (raw, status) = position
+  let fields = [("event", JInt(count))]
+  if op == env_read then
+    observation("env-read", "input", append(fields, [("name", JStr(string_of_buf(key))), ("value_scheme", JStr("blake3")), ("value_digest", JStr(buf_hash(answer)))])) :: acc
+  elif ((op == read_text || op == read_bytes) && buf_get(raw, status) == 0) then
+    observation("input-file", "input", ("path", JStr(string_of_buf(key))) :: append(fields, fingerprint(answer))) :: acc
+  elif (op >= write_text && op <= write_bytes && buf_get(raw, status) == 0) then
+    let how =
+      if op == append_text then
+        "append"
+      else
+        "write"
+    observation("file-write", "produced", ("path", JStr(string_of_buf(key))) :: ("mode", JStr(how)) :: append(fields, fingerprint(body))) :: acc
+  else
+    acc
+
+fn observations(
+  raw : Buf,
+  at : Int,
+  count : Int,
+  acc : List((String, String, Json))
+) : Result((Int, List((String, String, Json))), String) =
+  if at == buf_len(raw) then
+    Ok((count, acc))
+  elif at > buf_len(raw) then
+    Err("short native trace")
+  else
+    let op = buf_get(raw, at)
+    let (key, second) = segment(raw, at + 1)?
+    let (body, status) = segment(raw, second)?
+    let (answer, next) = segment(raw, status + 1)?
+    let rows = event_rows(op, count, (key, body, answer), (raw, status), acc)
+    observations(raw, next, count + 1, rows)
+
+-- Sidecars can move with their trace. Never relax the verifier's containment
+-- check for a path referring outside the sidecar directory.
+fn trace_name(trace, lineage) =
+  if folder(trace) == folder(lineage) then
+    match path(trace) of
+      Ok(p) =>
+        match file_name(p) of
+          Some(name) => name
+          None => trace
+      Err(_) => trace
+  else
+    trace
+
+-- | Bind a sealed execution trace to its input library and observations.
+pub fn run_graph(file : String, trace : String, lineage, argv, out) =
+  let library_pin = installed_root()?
+  let raw = read_file_bytes(trace)
+  let magic = "prism.native.trace/1\n"
+  let start = byte_len(magic)
+  let end = buf_len(raw) - digest_bytes
+  if (end < start + digest_bytes
+      || not(buf_eq(buf_slice(raw, 0, start), buf_of_string(magic)))) then
+    Err("expected a native trace")
+  else
+    let data = buf_slice(raw, 0, end)
+    if (not(
+          buf_eq(
+              buf_of_string(buf_hash(data)),
+              buf_slice(raw, end, digest_bytes),
+            ),
+        )) then
+      Err("unsealed native trace")
+    else
+      let (count, backwards) = observations(data, start + digest_bytes, 0, [])?
+      let pin = string_of_buf(buf_slice(raw, start, digest_bytes))
+      let request = minted("run\n{file}\n{pin}")
+      let head = node(request, "request", [
+          ("kind", JStr("run")),
+          ("path", JStr(file)),
+          ("entry", JStr(file)),
+        ])
+      let rows = [
+          root("source", "typed-core-and-library", sha256_text(pin)),
+          root("stdlib", "embedded-stdlib", library_pin),
+          observation("compiler-identity", "identified-by", [
+              ("fingerprint", JStr(compiler_version)),
+              (
+                  "rows",
+                  JArr([
+                      JObj([
+                          ("key", JStr("compiler")),
+                          ("value", JStr(compiler_version)),
+                        ]),
+                    ]),
+                ),
+            ]),
+          observation("argv", "input", [("args", JArr(map(JStr, argv)))]),
+          observation(
+              "trace",
+              "produced",
+              append(
+                  [
+                      ("path", JStr(trace_name(trace, lineage))),
+                      ("scheme", JStr("blake3")),
+                      ("hash", JStr(buf_hash(raw))),
+                      ("events", JInt(count)),
+                    ],
+                  fingerprint(raw),
+                ),
+            ),
+          observation("stdout", "produced", fingerprint(out)),
+        ]
+      let bindings = append(rows, reverse(backwards))
+      let nodes =
+        head :: map(\(row) -> let (_,_,n) = row in n,bindings)
+      Ok(encode(JObj([
+          ("format", JStr("prism-lineage-graph-v1")),
+          ("variant", JStr("run")),
+          ("nodes", JArr(nodes)),
+          ("edges", JArr(map(\(row) -> edge(request, row), bindings))),
+        ])))

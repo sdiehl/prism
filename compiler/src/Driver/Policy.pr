@@ -1,0 +1,58 @@
+import Data.Foldable (all, elem)
+import Data.String (str_join, split)
+
+-- | Core selection, effect convention and native code generation are independent.
+pub type Level
+  = Raw
+  | Standard
+  | Full
+  | Selected(Bool, List(String))
+  deriving (Eq)
+
+-- | How a call returns. Stepwise calls all go through the driver. Fast calls
+-- return words wherever that is proved safe. Bounded calls do the same, and
+-- recursion that would exhaust a small native stack moves to the driver.
+pub type Route = Stepwise | Fast | Bounded deriving (Eq)
+
+-- | A policy crosses the frontend boundary as an explicit argument.
+pub type Policy = Policy { level: Level, general: Bool, backend: String }
+
+-- | A custom plan crosses the same worker boundary as a numbered level.
+-- The first field controls the late lowering passes. The remaining fields
+-- describe the exact early sequence, including repeated simplification.
+pub fn valid_pass(name) =
+  elem(name, ["simplify", "specialize", "inline", "cse", "callbacks", "fusion"])
+
+-- | The optimizer's levels. Reject unknown spellings in both executables.
+pub fn parse_level(s : String) =
+  match s of
+    _ if s == "0" => Some(Raw)
+    _ if s == "1" => Some(Standard)
+    _ if s == "2" => Some(Full)
+    _ =>
+      match split(ord(','), s) of
+        tag :: steps if (tag == "early" || tag == "full") && all(valid_pass, steps) =>
+          Some(Selected(tag == "full", steps))
+        _ => None
+
+-- | Stable spelling used by recursive builds.
+pub fn level_name(level : Level) =
+  match level of
+    Raw => "0"
+    Standard => "1"
+    Full => "2"
+    Selected(late, steps) =>
+      str_join(",", (if late then "full" else "early") :: steps)
+
+-- | Validate before reading the input or spawning a tool.
+pub fn policy(core, general, backend) =
+  let Some(level) = parse_level(core) else Err("expected -O 0, 1 or 2")
+  if (backend == "0"
+      || backend == "1"
+      || backend == "2"
+      || backend == "3"
+      || backend == "s"
+      || backend == "z") then
+    Ok(Policy { level = level, general = general, backend = backend })
+  else
+    Err("expected --backend-opt 0, 1, 2, 3, s or z")

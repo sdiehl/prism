@@ -1,0 +1,15 @@
+type Box = Empty | Full(Int)
+
+fn twice(n : Int) =
+  let box = Full(n)
+  let a =
+    match box of
+      Empty => 0
+      Full(x) => x + 1
+  let b =
+    match box of
+      Empty => 1
+      Full(x) => x + 2
+  a * b
+
+fn main() = println(twice(6))

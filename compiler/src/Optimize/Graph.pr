@@ -1,0 +1,122 @@
+-- | Direct execution dependencies for one immutable program revision.
+-- The collector decides which operations are local to its proof. A graph
+-- for suspension cannot be reused as evidence that a value is borrowed.
+import Data.Index (index_by)
+import Data.List (map, foldl, filter)
+import Data.Map (map_empty, map_lookup, map_member, map_insert)
+import Data.MultiMap (MultiMap, multi_empty, multi_lookup, multi_insert)
+import Data.Worklist (work_empty, work_push, work_pop)
+
+-- | Calls executed in this body, excluding suspended closure bodies.
+pub type Summary = Summary { local: Bool, calls: List(String) }
+
+-- | The index preserves the distinction between absent and leaf definitions.
+opaque type Graph = Graph(
+  Map(String, (String, Summary)),
+  MultiMap(String, String),
+  List(String)
+)
+
+fn link(users, row : (String, Summary)) =
+  foldl(\(m, name) -> multi_insert(name, fst(row), m), users, snd(row).calls)
+
+-- | Ambiguous input cannot justify any optimization.
+pub fn graph(rows : List((String, Summary))) =
+  match index_by(fst, rows) of
+    Err(_) => Graph(map_empty, multi_empty, [])
+    Ok(nodes) => Graph(nodes, foldl(link, multi_empty, rows), map(fst, rows))
+
+-- | Look up the facts for a direct callee.
+pub fn facts_at(g : Graph, name) =
+  match g of
+    Graph(nodes, _, _) =>
+      match map_lookup(name, nodes) of
+        Some(row) => Some(snd(row))
+        None => None
+
+-- | Direct users to revisit if this definition loses its proof.
+pub fn callers(g : Graph, name) =
+  match g of
+    Graph(_, users, _) => multi_lookup(name, users)
+
+-- | A negative answer retains one edge towards the original blocker.
+-- Edges always point to an earlier invalidation, even within recursion.
+pub type Decision
+  = Allowed
+  | LocalBarrier
+  | Missing
+  | Depends(String)
+  deriving (Eq, Show)
+
+opaque type Proof = Proof(Graph, Map(String, Decision))
+
+fn block(state, name : String, reason : Decision) =
+  let (bad, queue) = state
+  if map_member(name, bad) then
+    state
+  else
+    (map_insert(name, reason, bad), work_push(queue, name))
+
+fn invalidate(g, state) =
+  let (bad, queue) = state
+  match work_pop(queue) of
+    None => Proof(g, bad)
+    Some((name, rest)) =>
+      let next = foldl(
+          \(acc, caller) -> block(acc, caller, Depends(name)),
+          (bad, rest),
+          callers(g, name),
+        )
+      invalidate(g, next)
+
+fn seed(g, state, name) =
+  match facts_at(g, name) of
+    None => block(state, name, Missing)
+    Some(s) =>
+      if not(s.local) then
+        block(state, name, LocalBarrier)
+      else
+        foldl(
+            \(acc, x) -> match facts_at(g, x) of { None => block(acc, x, Missing), Some(_) => acc },
+            state,
+            s.calls,
+          )
+
+-- | Solve once per immutable revision. A recursive component loses
+-- eligibility when any member or any outgoing edge lacks a proof.
+pub fn solve_graph(g : Graph) =
+  match g of
+    Graph(_, _, names) =>
+      invalidate(
+          g,
+          foldl(\(q, n) -> seed(g, q, n), (map_empty, work_empty()), names),
+        )
+
+-- | The proof owns its input, so a caller cannot mix revisions.
+pub fn decision(p : Proof, name) =
+  match p of
+    Proof(g, bad) =>
+      match map_lookup(name, bad) of
+        Some(reason) => reason
+        None =>
+          match facts_at(g, name) of
+            Some(_) => Allowed
+            None => Missing
+
+-- | Return names in declaration order.
+pub fn accepted(p : Proof) =
+  let Proof(Graph(_, _, names), _) = p
+  filter(\(n) -> decision(p, n) == Allowed, names)
+
+-- | Convenience for consumers which only need the closed set.
+pub fn proven(g : Graph) = accepted(solve_graph(g))
+
+-- | Only defined vertices have an adjacency list. A missing destination
+-- must remain an external dependency when forming recursive components.
+pub fn adjacency(g : Graph) =
+  let Graph(_, _, names) = g
+  foldl(
+      \(m, n) -> match facts_at(g, n) of { Some(s) => map_insert(n, s.calls, m), None => m },
+      map_empty,
+      names,
+    )

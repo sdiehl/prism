@@ -1,0 +1,150 @@
+import Test (expect_equal)
+import Machine.X86 as X
+import Machine.IR (
+  ShiftRight, FloatAdd, Data, WordDatum, Function, Block, Return, Reg, ordinary
+)
+import Machine.Object (assemble, Mark, Octets, Rel32)
+import Machine.Select (collect, Asm, layout)
+import Machine.Scan (Bank, Hardware, Spill, home)
+import Machine.ELF (object_file, X86_64)
+import Common.Refusal (Refusal, attempt)
+import Data.List (map, range)
+
+fn at(buf : Buf, start : Int, n : Int) =
+  map(\(i) -> buf_get(buf, start + i), range(0, n))
+
+fn forms() : Unit ! {Asm, Refusal} =
+  X.mov(9, 13)
+  X.memory(true, 14, 4, 4096)
+  X.memory(false, 9, 5, 512)
+  X.to_double(7, 0)
+  X.binary(ShiftRight)
+  X.binary(FloatAdd)
+
+fn assembled() : List(Int) ! {Refusal} =
+  let o = assemble([("f", collect(forms))], [])
+  at(o.text, 0, buf_len(o.text))
+
+-- llvm-mc -triple=x86_64-linux -show-encoding
+test fn register_extensions_sib_and_sse_match_the_assembler() =
+  expect_equal(attempt(assembled), Ok([
+      0x4d,
+      0x89,
+      0xe9,
+      0x4c,
+      0x8b,
+      0xb4,
+      0x24,
+      0,
+      16,
+      0,
+      0,
+      0x4c,
+      0x89,
+      0x8d,
+      0,
+      2,
+      0,
+      0,
+      0x66,
+      0x48,
+      0x0f,
+      0x6e,
+      0xf8,
+      0x48,
+      0xd3,
+      0xf8,
+      0x66,
+      0x48,
+      0x0f,
+      0x6e,
+      0xc0,
+      0x66,
+      0x48,
+      0x0f,
+      0x6e,
+      0xc9,
+      0xf2,
+      0x0f,
+      0x58,
+      0xc1,
+      0x66,
+      0x48,
+      0x0f,
+      0x7e,
+      0xc0,
+    ]))
+
+test fn branches_measure_from_the_end_of_each_displacement() =
+  let items = [
+      Mark("a"),
+      Octets([0xe9]),
+      Rel32("b"),
+      Octets([0x0f, 0x85]),
+      Rel32("a"),
+      Mark("b"),
+    ]
+  let result = attempt(\() -> assemble([("f", items)], []))
+  let code =
+    match result of
+      Ok(o) => at(o.text, 0, buf_len(o.text))
+      Err(_) => []
+  expect_equal(code, [0xe9, 6, 0, 0, 0, 0x0f, 0x85, 245, 255, 255, 255])
+
+fn references() : Unit ! {Asm} =
+  X.address(8, "data")
+  X.transfer("call", false)
+  X.transfer("jump", true)
+
+fn little(buf : Buf, pos : Int) =
+  buf_get(buf, pos) + 256 * buf_get(buf, pos + 1)
+
+test fn elf_rela_offsets_types_and_negative_addends() =
+  let data = Data { name = "data", items = [WordDatum(1)] }
+  let result = attempt(\() -> assemble([("f", collect(references))], [data]))
+  let rows =
+    match result of
+      Err(_) => []
+      Ok(o) =>
+        let buf = object_file(X86_64, o)
+        let rela = little(buf, little(buf, 40) + 3 * 64 + 24)
+        [
+            little(buf, 18),
+            little(buf, rela),
+            little(buf, rela + 8),
+            little(buf, rela + 16),
+            little(buf, rela + 22),
+            little(buf, rela + 24),
+            little(buf, rela + 32),
+            little(buf, rela + 48),
+            little(buf, rela + 56),
+          ]
+  expect_equal(rows, [62, 3, 2, 65532, 65535, 8, 4, 13, 4])
+
+test fn arguments_after_r9_use_the_incoming_stack() =
+  let f =
+    Function {
+      name = "f",
+      params = range(0, 9),
+      convention = ordinary(9),
+      blocks = [Block { label = "entry", body = [], term = Return(Reg(8)) }]
+    }
+  let (frame, size) =
+    layout(f, true, 6, Bank { first = 12, last = 15, temporaries = [] })
+  expect_equal(frame.incoming, 3)
+  expect_equal(frame.plan.saved, 4)
+  expect_equal(home(frame.plan, 3), Hardware(15))
+  expect_equal(home(frame.plan, 8), Spill(4))
+  expect_equal(size, 80)
+
+test fn function_buffers_keep_section_offsets_and_local_labels() =
+  let prefix = [Mark("loop"), Octets([0x90, 0x90, 0xc3])]
+  let code = [Mark("loop"), Octets([0xe9]), Rel32("loop")]
+  let rows =
+    [("first", prefix), ("second", code), ("third", collect(references))]
+  let result = attempt(\() -> assemble(rows, []))
+  let actual =
+    match result of
+      Err(_) => ([], [])
+      Ok(o) => (at(o.text, 3, 5), map(\(r) -> r.offset, o.relocs))
+  expect_equal(actual, ([0xe9, 251, 255, 255, 255], [21, 16, 11]))

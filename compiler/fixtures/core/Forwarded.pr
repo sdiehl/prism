@@ -1,0 +1,22 @@
+fn two(f : (a, b) -> c, ma : m(a), mb : m(b)) : m(c) given Applicative(m) =
+  ap(fmap(\(x) -> \(y) -> f(x, y), ma), mb)
+
+fn three(
+  f : (a, b, c) -> d,
+  ma : m(a),
+  mb : m(b),
+  mc : m(c)
+) : m(d) given Applicative(m) =
+  ap(two(\(x, y) -> \(z) -> f(x, y, z), ma, mb), mc)
+
+fn gathered(ms : List(m(a))) : m(List(a)) given Applicative(m) =
+  match ms of
+    [] => pure(Nil)
+    m :: rest => two(\(x, xs) -> Cons(x, xs), m, gathered(rest))
+
+fn main() =
+  println(show(three(\(a, b, c) -> a + b + c, Some(1), Some(2), Some(3))))
+  println(show(gathered([Some(1), Some(2)])))
+  println(show(gathered([Some(1), None])))
+  println(show(gathered([[1, 2], [3]])))
+  println(show(join(Some(Some(3)))))

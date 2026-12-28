@@ -1,0 +1,47 @@
+-- | Native LLVM link policy. Query the selected C driver instead of
+-- assuming that the compiler's own platform determines the object format.
+import Reports.Process (failure)
+import Proc (command, run_proc, collect, check, text, Outcome)
+import Data.String (contains, trim)
+
+-- | Unknown triples retain the portable link command.
+pub type LinkTarget = DarwinLink | LinuxLink | PortableLink deriving (Eq)
+
+-- | Classify the default triple reported by the C driver.
+pub fn link_target(triple : String) =
+  if contains("-apple-", triple) then
+    DarwinLink
+  elif contains("-linux-", triple) then
+    LinuxLink
+  else
+    PortableLink
+
+-- | Discard unreferenced functions and runtime archive sections.
+pub fn section_flags(target : LinkTarget) =
+  match target of
+    DarwinLink => ["-Wl,-dead_strip"]
+    LinuxLink => ["-ffunction-sections", "-fdata-sections", "-Wl,--gc-sections"]
+    PortableLink => []
+
+-- | Keep unoptimized and development links unchanged. A wrapper may
+-- support compilation without supporting target discovery.
+pub fn release_flags(cc : String, opt : String) =
+  if opt == "-O0" || opt == "-O1" then
+    []
+  else
+    let output = run_proc(\() -> collect(command(cc, ["-dumpmachine"])))
+    match check(output) of
+      Err(_) => []
+      Ok(buf) =>
+        match text(buf) of
+          Some(s) => section_flags(link_target(trim(s)))
+          None => []
+
+-- | Report a failed link with the exit status and anything the linker printed.
+pub fn link_result(cc : String, output : Outcome) =
+  match check(output) of
+    Ok(_) => Ok(())
+    Err(status) =>
+      match text(output.err) of
+        Some(msg) => Err("{failure(cc, status)} {msg}")
+        None => Err(failure(cc, status))

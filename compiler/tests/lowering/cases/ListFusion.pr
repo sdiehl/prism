@@ -1,0 +1,34 @@
+import Data.List (map, foldl)
+
+fn bump(x : Int) = x + 1
+
+fn sum_pair(a : Int, b : Int) = a + b
+
+fn folded(xs : List(Int)) = foldl(sum_pair, 0, map(bump, xs))
+
+fn mapped(xs : List(Int), d : Int) = map(\(x) -> x * d, map(\(x) -> x + d, xs))
+
+fn trapped(xs : List(Int), d : Int) = foldl(sum_pair, 0, map(\(x) -> x / d, xs))
+
+fn shared(xs : List(Int)) =
+  let ys = map(bump, xs)
+  (foldl(sum_pair, 0, ys), ys)
+
+-- A fused execution would interleave the two traces.
+fn emit_inner(x : Int) =
+  println(x)
+  x + 1
+
+fn emit_outer(x : Int) =
+  println(-x)
+  x
+
+fn ordered(xs : List(Int)) = map(emit_outer, map(emit_inner, xs))
+
+fn main() =
+  println(folded([1, 2, 3]))
+  println(show(mapped([1, 2, 3], 2)))
+  println(show(mapped([], 2)))
+  println(trapped([2, 4], 2))
+  println(show(shared([1, 2])))
+  println(show(ordered([1, 2])))

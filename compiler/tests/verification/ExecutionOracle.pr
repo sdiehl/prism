@@ -1,0 +1,71 @@
+-- | Keep the expected observation independent of all optimization passes.
+import Control.Fresh (Fresh, run_fresh)
+import Core (..)
+import Core.Wire (verify_declarations)
+import Core.Evaluate (MUnit, TraceMismatch)
+import Execution.Machine (prepare, execute)
+import Execution.Trace (
+  LineInput, IntegerInput, NextLine, Unexpected, Consumed, Written
+)
+import Optimize (pipeline, run_pass)
+import Optimize.Substitute (Pass)
+import Common.Refusal (attempt)
+import Syntax.Source (Span)
+import Test (expect_equal)
+
+fn read_echo() : List((CoreFn, Span)) ! {Fresh} =
+  let line = local("line", TString)
+  let op =
+    BuiltinOp {
+      name = "ReadLine",
+      convention = Port,
+      types = [],
+      params = [],
+      result = TString
+    }
+  let read = Comp { result = TString, node = BuiltinCall(op, []) }
+  let write = Comp { result = TUnit, node = PrintText(use_local(line)) }
+  let body = Comp { result = TUnit, node = Bind(read, line, write) }
+  let f =
+    CoreFn {
+      name = "echo",
+      params = [],
+      variables = [],
+      rows = [],
+      row = [NamedEffect("IO", [])],
+      body = body
+    }
+  [(f, Span { lo = 0, hi = 0 })]
+
+fn agrees(entries : List((CoreFn, Span))) =
+  let Ok(module_) =
+    attempt(\() -> verify_declarations([], Some(["prim_read_line"]), entries))
+  else
+    false
+  let program = prepare(module_)
+  let wrong = IntegerInput(42)
+  let bad = execute(program, "echo", [wrong], 64)
+  let Err(TraceMismatch(Unexpected(NextLine, IntegerInput(42)))) = bad.result
+  else
+    false
+  let input = LineInput("hello")
+  let out = execute(program, "echo", [input, wrong], 64)
+  let Ok((MUnit, _)) = out.result else false
+  bad.remaining == [wrong]
+    && bad.events == []
+    && out.remaining == [wrong]
+    && out.events == [Consumed(input), Written("hello")]
+
+fn stages(
+  entries : List((CoreFn, Span)),
+  passes : List(Pass)
+) : Bool ! {Fresh} =
+  if not(agrees(entries)) then
+    false
+  else
+    match passes of
+      [] => true
+      p :: rest => stages(run_pass(entries, p), rest)
+
+test fn console_order_survives_every_pass() =
+  expect_equal(true, run_fresh(\() -> stages(read_echo(), pipeline)))

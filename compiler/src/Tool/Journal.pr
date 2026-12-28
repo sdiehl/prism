@@ -1,0 +1,170 @@
+-- | Import the committed portion of a Tinsel journal. The legacy writer's
+-- byte cursor is authoritative even when a torn append ends inside UTF-8.
+import Data.String (split, starts_with)
+import Data.Bytes (write_bytes)
+import Tool.Host (fresh, remove_tree, utility)
+import Tool.Evidence (field)
+import Json (JStr, JArr)
+import Wire (bytes_of_buf)
+
+let newline = 10
+
+-- | Read a stable UTF-8 prefix up to the committed byte offset.
+pub fn committed_text(file : String) =
+  if not(file_exists(file)) then
+    Err("E7501: missing journal")
+  elif not(file_exists("{file}.idx")) then
+    Ok(read_file(file))
+  else
+    let stamp = read_file("{file}.idx")
+    let [header, count, end] = split(newline, stamp)
+    else
+      Err("E7501: malformed journal index")
+    let Some(n) = parse_int(count) else Err("E7501: invalid committed length")
+    let data = read_file_bytes(file)
+    if (header /= "prism-replay-idx-v1"
+        || end /= ""
+        || n < 0
+        || show(n) /= count
+        || n > buf_len(data)
+        || read_file("{file}.idx") /= stamp) then
+      Err("E7501: invalid or changing journal index")
+    else
+      let prefix = buf_slice(data, 0, n)
+      let raw = string_of_buf(prefix)
+      if buf_eq(prefix, buf_of_string(raw)) then
+        Ok(raw)
+      else
+        Err("E7501: invalid UTF-8 journal")
+
+-- Little-endian words and operation numbers match Runtime/replay.c.
+let byte_base = 256
+
+let word_bytes = 8
+
+let tag_args_count = 1
+
+let tag_arg = 2
+
+let tag_getenv = 3
+
+let tag_file_exists = 4
+
+let tag_read_file = 5
+
+let tag_read_line = 11
+
+let tag_read_int = 12
+
+let tag_print = 13
+
+let tag_newline = 15
+
+let tag_eprint = 16
+
+let tag_wall_now = 19
+
+let tag_mono_now = 20
+
+let tag_entropy = 21
+
+let tag_rand = 22
+
+fn word(out : Buf, n : Int, left : Int) : Buf =
+  if left == 0 then
+    out
+  else
+    let low = mod(mod(n, byte_base) + byte_base, byte_base)
+    word(buf_push(out, low), (n - low) / byte_base, left - 1)
+
+fn sized(out, bytes) = buf_cat(word(out, buf_len(bytes), word_bytes), bytes)
+
+fn numeric(text) =
+  let Some(n) = parse_int(text) else Err("E7501: invalid integer observation")
+  Ok(word(buf_empty(), n, word_bytes))
+
+fn encoding(row) =
+  let JStr(op) = field(row, "op") else Err("E7501: missing operation")
+  let JStr(value) = field(row, "preview") else Err("E7501: missing value")
+  let arg =
+    match field(row, "arguments") of
+      JArr([JStr(s)]) => s
+      _ => ""
+  match op of
+    _ if op == "Env.args_count" =>
+      let n = numeric(value)?
+      Ok((tag_args_count, buf_empty(), n))
+    _ if op == "Env.arg" =>
+      let i = numeric(arg)?
+      Ok((tag_arg, i, buf_of_string(value)))
+    _ if op == "Env.getenv" =>
+      Ok((tag_getenv, buf_of_string(arg), buf_of_string(value)))
+    _ if op == "FileSystem.file_exists" =>
+      Ok((
+          tag_file_exists,
+          buf_of_string(arg),
+          word(buf_empty(), if value == "true" then 1 else 0, word_bytes),
+        ))
+    _ if op == "FileSystem.read_file" =>
+      Ok((tag_read_file, buf_of_string(arg), buf_of_string(value)))
+    _ if op == "Console.read_line" =>
+      Ok((tag_read_line, buf_empty(), buf_of_string(value)))
+    _ if op == "Console.read_int" =>
+      let n = numeric(value)?
+      Ok((tag_read_int, buf_empty(), n))
+    _ => encode_output(op, value)
+
+fn encode_output(op, value) =
+  match op of
+    _ if op == "Console.print" =>
+      Ok((tag_print, buf_of_string(value), buf_empty()))
+    _ if op == "Console.newline" => Ok((tag_newline, buf_empty(), buf_empty()))
+    _ if op == "Console.eprint" =>
+      Ok((tag_eprint, buf_of_string(value), buf_empty()))
+    _ if op == "Clock.wall_now" =>
+      let n = numeric(value)?
+      Ok((tag_wall_now, buf_empty(), n))
+    _ if op == "Clock.mono_now" =>
+      let n = numeric(value)?
+      Ok((tag_mono_now, buf_empty(), n))
+    _ if op == "Entropy.read" =>
+      let n = numeric(value)?
+      Ok((tag_entropy, buf_empty(), n))
+    _ if op == "Random.rand" =>
+      let n = numeric(value)?
+      Ok((tag_rand, buf_empty(), n))
+    _ => Err("E7501: unsupported journal operation {op}")
+
+fn frames(out : Buf, rows) =
+  match rows of
+    [] => Ok(out)
+    row :: rest =>
+      let (tag, a, result) = encoding(row)?
+      let header = sized(buf_push(buf_empty(), tag), a)
+      let body = sized(buf_push(word(header, 0, word_bytes), 0), result)
+      let n = buf_len(body)
+      let lengths = word(word(out, n, word_bytes), -1 - n, word_bytes)
+      frames(buf_append_str(buf_cat(lengths, body), buf_hash(body)), rest)
+
+fn install(dir : String, path : String, bytes : Buf) =
+  let file = "{dir}/journal"
+  write_bytes(file, bytes_of_buf(bytes))?
+  let _mode = utility("/bin/chmod", ["600", file])?
+  let _linked = utility("/bin/ln", [file, path])?
+  Ok(())
+
+-- | Write observation frames to a new, private journal file.
+pub fn publish_journal(dest : String, identity : String, rows) =
+  let data = frames(buf_of_string("prism.durable/1\n{identity}"), rows)?
+  let path =
+    if starts_with("/", dest) then
+      dest
+    else
+      "./{dest}"
+  if dest == "" || file_exists(path) || file_exists("{path}.idx") then
+    Err("E7501: expected a new journal path")
+  else
+    let dir = fresh("{path}.stage.")?
+    let result = install(dir, path, data)
+    remove_tree(dir)?
+    result

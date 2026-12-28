@@ -1,0 +1,226 @@
+-- | Whether a match holds an arm that no value can reach. Patterns are
+-- read against the type of the value they inspect, so a constructor is
+-- always judged beside the other constructors of its own type.
+import Syntax.Source (Span)
+import Core (..)
+import Data.List (map, filter, append, concat_map, replicate, foldl, is_nil)
+import Data.Foldable (length, any, elem)
+import Syntax.Ast (..)
+
+-- The outermost form a pattern demands. A constructor carries its field
+-- count and how many constructors its type has.
+type Head
+  = OfVariant(String, Int, Int)
+  | OfTuple(Int)
+  | OfBool(Bool)
+  | OfLiteral(String)
+  deriving (Eq)
+
+type Shape = Anything | Headed(Head, List(Shape))
+
+fn arity(h : Head) : Int @ noalloc =
+  match h of
+    OfVariant(_, n, _) | OfTuple(n) => n
+    OfBool(_) | OfLiteral(_) => 0
+
+let truth_values : Int = 2
+
+-- How many distinct heads cover every value, when that number is finite.
+fn family(h : Head) : Option(Int) =
+  match h of
+    OfVariant(_, _, n) => Some(n)
+    OfTuple(_) => Some(1)
+    OfBool(_) => Some(truth_values)
+    OfLiteral(_) => None
+
+fn complete(present : List(Head)) : Bool =
+  match present of
+    [] => false
+    h :: _ =>
+      match family(h) of
+        Some(n) => length(present) == n
+        None => false
+
+fn narrowed_row(row : List(Shape), h : Head) : List(List(Shape)) =
+  match row of
+    Headed(g, args) :: rest =>
+      if g == h then
+        [append(args, rest)]
+      else
+        []
+    Anything :: rest => [append(replicate(arity(h), Anything), rest)]
+    [] => []
+
+fn narrowed(m : List(List(Shape)), h : Head) : List(List(Shape)) =
+  concat_map(\(row) -> narrowed_row(row, h), m)
+
+fn remainder_row(row : List(Shape)) : List(List(Shape)) =
+  match row of
+    Anything :: rest => [rest]
+    _ => []
+
+fn noted(seen : List(Head), row : List(Shape)) : List(Head) =
+  match row of
+    Headed(h, _) :: _ if not(elem(h, seen)) => Cons(h, seen)
+    _ => seen
+
+-- The distinct heads the rows demand of their first column, in no order.
+fn heads_of(m : List(List(Shape))) : List(Head) = foldl(noted, [], m)
+
+-- Whether some value matches the row and none of the rows above it.
+fn reaches(m : List(List(Shape)), row : List(Shape)) : Bool =
+  match row of
+    [] => is_nil(m)
+    Headed(h, args) :: rest => reaches(narrowed(m, h), append(args, rest))
+    Anything :: rest =>
+      let present = heads_of(m)
+      if complete(present) then
+        any(\(h) -> reaches_under(m, h, rest), present)
+      else
+        reaches(concat_map(remainder_row, m), rest)
+
+fn reaches_under(m : List(List(Shape)), h : Head, rest : List(Shape)) : Bool =
+  reaches(narrowed(m, h), append(replicate(arity(h), Anything), rest))
+
+-- Every element, when none is missing.
+fn all_present(found : List(Option(a))) : Option(List(a)) =
+  match found of
+    [] => Some([])
+    Some(x) :: rest =>
+      match all_present(rest) of
+        Some(more) => Some(Cons(x, more))
+        None => None
+    None :: _ => None
+
+fn shaped_all(
+  data : List(DataDef),
+  types : List(CoreType),
+  pats : List(Pat)
+) : Option(List(Shape)) =
+  match (types, pats) of
+    ([], []) => Some([])
+    (t :: ts, p :: ps) =>
+      match (shaped(data, t, p), shaped_all(data, ts, ps)) of
+        (Some(s), Some(more)) => Some(Cons(s, more))
+        _ => None
+    _ => None
+
+fn headed(h : Head, fields : Option(List(Shape))) : Option(Shape) =
+  match fields of
+    Some(shapes) => Some(Headed(h, shapes))
+    None => None
+
+fn labelled(fs : List(PatField), partial : Bool, label : String) : Option(Pat) =
+  match filter(\(f : PatField) -> f.name == label, fs) of
+    [f] => Some(f.pat.node)
+    [] if partial => Some(PWild)
+    _ => None
+
+-- The constructor a pattern names in the type of the value it inspects.
+fn variant_in(
+  data : List(DataDef),
+  ty : CoreType,
+  key : String
+) : Option((Variant, List(CoreType), Int)) =
+  match ty of
+    TData(name, args) =>
+      match filter(\(d : DataDef) -> d.name == name, data) of
+        [d] =>
+          match (filter(
+                \(v : Variant) -> v.name == key || v.symbol == key,
+                d.variants,
+              )) of
+            [v] => Some((v, args, length(d.variants)))
+            _ => None
+        _ => None
+    _ => None
+
+fn built(
+  data : List(DataDef),
+  ty : CoreType,
+  key : String,
+  fields : (Variant) -> Option(List(Pat))
+) : Option(Shape) =
+  match variant_in(data, ty, key) of
+    Some((v, args, siblings)) =>
+      match fields(v) of
+        Some(pats) =>
+          headed(
+              OfVariant(v.symbol, length(v.fields), siblings),
+              shaped_all(data, field_types(v, args), pats),
+            )
+        None => None
+    None => None
+
+-- None means a pattern could not be read against its inferred type.
+fn shaped(data : List(DataDef), ty : CoreType, p : Pat) : Option(Shape) =
+  match p of
+    PWild | PVar(_) => Some(Anything)
+    PInt(text, _) => Some(Headed(OfLiteral("i{text}"), []))
+    PFloat(text) => Some(Headed(OfLiteral("f{text}"), []))
+    PChar(text) => Some(Headed(OfLiteral("c{text}"), []))
+    PBool(b) => Some(Headed(OfBool(b), []))
+    PTuple(ps) =>
+      match ty of
+        TTuple(ts) =>
+          headed(OfTuple(length(ps)), shaped_all(data, ts, map(node_of, ps)))
+        _ => None
+    PCtor(key, ps) => built(data, ty, key, \(_) -> Some(map(node_of, ps)))
+    PRecord(key, fs, partial) =>
+      built(data, ty, key) fn(v : Variant)
+        all_present(map(\(label) -> labelled(fs, partial, label), v.labels))
+    POr(_) => None
+
+fn alternatives_of(p : Pat) : List(Pat) =
+  match p of
+    POr(ps) => map(node_of, ps)
+    _ => [p]
+
+-- A guard that can fail covers nothing, so its arm shadows no later one.
+fn covering(guard : Option(Sp(Expr))) : Bool @ noalloc =
+  match guard of
+    None => true
+    Some(g) =>
+      match g.node of
+        EBool(true) => true
+        _ => false
+
+fn scan(
+  data : List(DataDef),
+  ty : CoreType,
+  span : Span,
+  arms : List(Arm),
+  above : List(List(Shape))
+) : Option((String, Span)) =
+  match arms of
+    [] =>
+      if reaches(above, [Anything]) then
+        Some(("E4001", span))
+      else
+        None
+    a :: rest =>
+      match (all_present(
+            map(\(p) -> shaped(data, ty, p), alternatives_of(a.pat.node)),
+          )) of
+        None => Some(("E1998", a.pat.span))
+        Some(shapes) =>
+          if not(any(\(s) -> reaches(above, [s]), shapes)) then
+            Some(("E4000", a.pat.span))
+          elif covering(a.guard) then
+            scan(data, ty, span, rest, append(above, map(\(s) -> [s], shapes)))
+          else
+            scan(data, ty, span, rest, above)
+
+-- | Whether an arm of a match over a value of this type is shadowed by
+-- the arms written above it.
+pub fn coverage_shadowed(
+  data : List(DataDef),
+  ty : CoreType,
+  arms : List(Arm)
+) : Bool =
+  match scan(data, ty, Span { lo = 0, hi = 0 }, arms, []) of
+    Some((code, _)) => code == "E4000"
+    None => false
+
+-- | Return the shadowed pattern or the whole incomplete match.
+pub fn match_gap(data, ty, span, arms) = scan(data, ty, span, arms, [])

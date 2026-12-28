@@ -1,0 +1,301 @@
+-- | Bounded expression generation and source-preserving hole replacement.
+import Syntax.Ast (..)
+import Syntax.Parse (parse_source)
+import Syntax.Source (line_col)
+import Syntax.Walk (expr_universe)
+import Syntax.Format (unparse_ty)
+import Tool.Atomic (publish_text)
+import Tool.Package (Target)
+import Frontend.Resolve (ModuleSource, Search, read_sources)
+import Data.Map (map_from_list, map_lookup)
+import Tool.Execution (scratch)
+import Driver.Worker (candidate_artifact)
+import Data.String (str_slice, str_join, starts_with)
+import Data.Foldable (length, elem)
+import Data.List (..)
+import Tool.OrderedJson (ordered)
+import Json (JObj, JArr, JStr, JInt, JBool)
+
+type Site = Site { name: String, lo: Int, hi: Int, decl: Decl }
+
+type Context = Context {
+  worker: String,
+  source: String,
+  file: String,
+  lib: String,
+  roots: List(String),
+  defs: List(Decl)
+}
+
+fn declaration(item) =
+  match item of
+    IDecl { decl = d, .. } => [d]
+    _ => []
+
+fn sites(d : Decl) =
+  concat_map(
+      \(e) -> match e.node of { EHole(n) => [Site { name = n, lo = e.span.lo, hi = e.span.hi, decl = d }], _ => [] },
+      expr_universe(d.body),
+    )
+
+fn literal(t : Ty) =
+  match t of
+    TyInt => ["0"]
+    TyBool => ["false", "true"]
+    TyUnit => ["()"]
+    TyStr => ["\"\""]
+    TyFloat => ["0.0"]
+    TyCon(n, [_]) if n == "List" => ["[]"]
+    TyCon(n, [_]) if n == "Option" => ["None"]
+    _ => []
+
+fn exact(ps : List(Param), t) =
+  map(\(p) -> p.name, filter(\(p) -> p.ty == Some(t) && p.name /= "_", ps))
+
+let max_combinations = 32
+
+let max_argument_choices = 8
+
+let max_definitions = 32
+
+let max_arity = 3
+
+let max_pool_size = 256
+
+let max_candidates = 100
+
+let max_depth = 6
+
+fn combinations(choices : List(List(String))) : List(List(String)) =
+  match choices of
+    [] => [[]]
+    xs :: rest =>
+      let suffix = combinations(rest)
+      take(
+          max_combinations,
+          concat_map(
+              \(x) -> map(\(ys) -> Cons(x, ys), suffix),
+              take(max_argument_choices, xs),
+            ),
+        )
+
+fn available(ps, pool : List((Ty, String)), t) =
+  let calls = map(snd, filter(\(pair) -> fst(pair) == t, pool))
+  append(exact(ps, t), append(literal(t), calls))
+
+fn applications(ps, pool, d : Decl) =
+  let Some(result) = d.ret else []
+  let choices = map(
+      \(p) -> match p.ty of { None => [], Some(t) => available(ps, pool, t) },
+      d.params,
+    )
+  map(
+      \(xs) -> (result, "{d.name}({str_join(", ", xs)})"),
+      combinations(choices),
+    )
+
+-- Build each layer once, including when declarations call each other.
+fn generate(ps, defs : List(Decl), wanted, depth) =
+  let simple =
+    take(max_definitions, filter(\(d) -> length(d.params) <= max_arity, defs))
+  let pool = foldl(
+      \(previous, _) -> take(max_pool_size, concat_map(\(d) -> applications(ps, previous, d), simple)),
+      [],
+      range(0, depth),
+    )
+  take(max_candidates, available(ps, pool, wanted))
+
+fn replaced(raw : String, site : Site, value : String) =
+  let left = str_slice(raw, 0, site.lo)
+  let right = str_slice(raw, site.hi, byte_len(raw))
+  "{left}{value}{right}"
+
+fn recheck(ctx : Context, temp, input) =
+  publish_text(temp, input)?
+  candidate_artifact(
+      ctx.worker,
+      (ctx.file, ctx.lib, ctx.roots),
+      temp,
+      "check-candidate",
+    )
+
+fn verified(
+  ctx : Context,
+  temp : String,
+  site : Site,
+  choices : List(String),
+  remaining : Int
+) : Result(List(String), String) ! {IO, FileSystem, Env} =
+  match choices of
+    [] => Ok([])
+    _ if remaining == 0 => Ok([])
+    x :: rest =>
+      match recheck(ctx, temp, replaced(ctx.source, site, x)) of
+        Ok(_) =>
+          let more = verified(ctx, temp, site, rest, remaining - 1)?
+          Ok(x :: more)
+        Err(reason) if starts_with("frontend ", reason) => Err(reason)
+        Err(_) => verified(ctx, temp, site, rest, remaining)
+
+fn binding(p : Param) =
+  let ty =
+    match p.ty of
+      Some(t) => unparse_ty(t)
+      None => "_"
+  JObj([("name", JStr(p.name)), ("ty", JStr(ty))])
+
+fn hole_report(ctx : Context, site : Site, coords, wanted, names) =
+  let ps = site.decl.params
+  let (line, col) = coords
+  let status =
+    match names of
+      [n] => ("fillable_with", JStr(n))
+      [] => ("unfillable_because", JStr("no exact match"))
+      _ => ("unfillable_because", JStr("ambiguous: {str_join(", ", names)}"))
+  let candidates = map(
+      \(n) -> JObj([("name", JStr(n)), ("ty", JStr(wanted)), ("exact", JBool(true))]),
+      names,
+    )
+  JObj([
+      ("name", JStr(site.name)),
+      ("file", JStr(ctx.file)),
+      ("line", JInt(line)),
+      ("col", JInt(col)),
+      ("start", JInt(site.lo)),
+      ("end", JInt(site.hi)),
+      ("in_prelude", JBool(false)),
+      ("expected", JStr(wanted)),
+      ("bindings", JArr(map(binding, ps))),
+      ("in_scope", JInt(length(ps))),
+      ("candidates", JArr(candidates)),
+      status,
+    ])
+
+fn fill_unique(ctx : Context, site, choices) =
+  match choices of
+    [value] =>
+      if ctx.source /= read_file(ctx.file) then
+        Err("source changed during hole filling")
+      else
+        publish_text(ctx.file, replaced(ctx.source, site, value))
+    _ => Ok(())
+
+fn hole_type(site : Site) =
+  let Some(t) = site.decl.ret
+  else
+    Err("hole ?{site.name} needs an annotated result")
+  let EHole(_) = site.decl.body.node
+  else
+    Err("expected a whole-body hole for type-directed filling")
+  Ok(t)
+
+fn report(ctx : Context, site : Site, options, temp) =
+  let (depth, limit, fill, json) = options
+  let (line, col) = line_col(ctx.source, site.lo)
+  let t = hole_type(site)?
+  let expected = unparse_ty(t)
+  let ps = site.decl.params
+  let defs = filter(\(d) -> d.name /= site.decl.name, ctx.defs)
+  let pool =
+    if depth < 0 then
+      exact(ps, t)
+    else
+      generate(ps, defs, t, depth)
+  let choices = verified(ctx, temp, site, pool, if depth < 0 then length(pool) else limit)?
+  if not(json) then
+    println("?{site.name} at {ctx.file}:{line}:{col} : {expected}")
+    let _display = map(\(x) -> println("  {x}"), choices)
+    if is_nil(choices) && depth >= 0 then
+      println("  no candidates within depth {depth}")
+  let saved =
+    if fill then
+      fill_unique(ctx, site, choices)
+    else
+      Ok(())
+  let _saved = saved?
+  let candidates = map(\(x) -> JObj([("expression", JStr(x))]), choices)
+  if depth < 0 then
+    Ok(hole_report(ctx, site, (line, col), expected, choices))
+  else
+    Ok(JObj([
+        ("hole", JStr(site.name)),
+        ("file", JStr(ctx.file)),
+        ("line", JInt(line)),
+        ("col", JInt(col)),
+        ("expected", JStr(expected)),
+        ("depth", JInt(depth)),
+        ("candidates", JArr(candidates)),
+      ]))
+
+fn check_sites(ctx : Context, found, options, temp) =
+  let (_, _, _, json) = options
+  let rows =
+    match found of
+      [] =>
+        let _checked = recheck(ctx, temp, ctx.source)?
+        Ok([])
+      site :: _ =>
+        let row = report(ctx, site, options, temp)?
+        Ok([row])
+  let values = rows?
+  if json then
+    println(ordered(JArr(values)))
+  Ok(())
+
+-- | Recheck each candidate at the original path, never by executing user code.
+pub fn query_holes(worker, lib, file, roots, query) =
+  let (requested, depth, limit, fill, json) = query
+  let raw = read_file(file)
+  let Ok(items) = parse_source(raw) else Err("cannot parse {file}")
+  let defs = concat_map(declaration, items)
+  let ctx =
+    Context {
+      worker = worker,
+      source = raw,
+      file = file,
+      lib = lib,
+      roots = roots,
+      defs = defs
+    }
+  let found = concat_map(sites, defs)
+  let name =
+    if starts_with("?", requested) then
+      str_slice(requested, 1, byte_len(requested))
+    else
+      requested
+  if (depth > max_depth
+      || depth < -1
+      || depth >= 0 && (limit < 1 || limit > max_candidates)) then
+    Err("invalid synthesis depth or limit")
+  elif (depth >= 0 && (name == "" || not(elem(name, map(\(s) -> s.name, found))))) then
+    Err("no typed hole '?{name}' found")
+  elif length(found) > 1 then
+    Err("independent candidate checking requires a single hole")
+  else
+    scratch() fn(dir)
+      check_sites(ctx, found, (depth, limit, fill, json), "{dir}/candidate.pr")
+
+fn warnings_for(file : String, items) =
+  let found = concat_map(sites, concat_map(declaration, items))
+  map(\(s : Site) -> "deferred hole ?{s.name} at {file} byte {s.lo}", found)
+
+-- | Report only reachable holes. The frontend retains the original source
+-- and types the hole in context when the driver opts into deferred execution.
+pub fn deferred_target(entry, roots, lib) =
+  let raw = read_file(entry)
+  let Ok(items) = parse_source(raw) else Err("cannot parse {entry}")
+  let graph = read_sources(
+      (entry, raw),
+      Search { library = lib, packages = roots },
+      items,
+      [],
+    )?
+  let files = map_from_list(map(\((key, file, _)) -> (key, file), graph.files))
+  let imported = concat_map(
+      \(m : ModuleSource) -> match map_lookup(m.path, files) of { Some(file) => warnings_for(file, m.items), None => [] },
+      graph.modules,
+    )
+  Ok((
+      Target { entry = entry, roots = roots },
+      append(warnings_for(entry, items), imported),
+    ))

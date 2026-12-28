@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Drift check for every committed generated artifact whose currency no ordinary
-# test asserts. Some have their own gate elsewhere (the stdlib reference in
-# Checks, the fixture manifest in the Lean job) and some had none anywhere, so a
+# test asserts. Some have their own gate elsewhere (the fixture manifest in
+# the Lean job) and some had none anywhere, so a
 # stale artifact could sit green in one validator and red in the other, or red
 # in neither; this is the one command that covers the set. Run via
 # `just artifacts-check`, which `just ci` depends on, and from the Checks job.
@@ -68,7 +68,7 @@ trap 'rm -rf "$tmp"' EXIT
 check "compiler dependencies" "keep command dependencies in prism-cli" compiler_dependencies
 
 check "stdlib reference (docs/src/stdlib)" \
-    "run 'just docs-gen', or 'just hash' if digests moved" \
+    "run 'just hash' to refresh the legacy Core hash fixtures" \
     "$PRISM" docs --stdlib --check --out docs/src/stdlib
 
 check "stdlib doctests" "run 'just bless --stdlib'" \

@@ -18,6 +18,6 @@ fn main() =
         |> println
 ```
 
-Use `render_report` with a Terminal mode for command-line tools. `json_report` preserves codes, paths, byte offsets and suggested replacements. Text reports mark the first line of each range and count four columns per tab and one per other Unicode scalar.
+Use `render_report` with a Terminal mode for command-line tools. `json_report` preserves codes, paths, byte offsets and suggested replacements. Text reports group labels by file and show both ends of multiline ranges. Columns use four-cell tab stops and approximate terminal widths for common combining marks and wide characters. JSON locations remain byte offsets.
 
 [API reference](docs/index.md)

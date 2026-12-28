@@ -1,0 +1,125 @@
+-- | Display inferred signatures using surface syntax. The caller supplies
+-- distinct internal names for distinct binders, including nested scopes.
+-- Keep a single naming context for the type, its effects and its constraints.
+import Syntax.Ast (..)
+import Syntax.Format.Type (fmt_ty)
+import Data.List (append, concat_map, filter, map, foldl, reverse)
+import Data.Foldable (elem, length)
+import Data.String (str_join, str_slice)
+
+fn row_vars(r : Row) : List((Bool, String)) =
+  let items = concat_map(\(l) -> concat_map(vars, l.args), r.labels)
+  match r.tail of
+    Some(name) => (true, name) :: items
+    None => items
+
+fn vars(t : Ty) : List((Bool, String)) =
+  match t of
+    TyVar(v) => [(false, v)]
+    TyApp(v, items) => (false, v) :: concat_map(vars, items)
+    TyCon(_, items) | TyTuple(items) | TyUnboxedTuple(items) =>
+      concat_map(vars, items)
+    TyForall(_, inner) | TyUsage(inner, _) => vars(inner)
+    TyFun(ps, r, result) =>
+      append(concat_map(vars, ps), append(vars(result), row_vars(r)))
+    TyShape(r) | TyRowLit(r) => row_vars(r)
+    TyUnboxedRecord(fields) => concat_map(\(f) -> vars(f.ty), fields)
+    _ => []
+
+-- Only an independent outer effect can be closed for display. A tail
+-- shared with a callback or constraint expresses an actual dependency.
+fn close_outer(t, occurrences) =
+  match t of
+    TyFun(ps, r, result) =>
+      match r.tail of
+        Some(v) if length(filter(\(p) -> p == (true, v), occurrences)) == 1 =>
+          TyFun(ps, { r | tail = None }, result)
+        _ => t
+    _ => t
+
+fn add_name(
+  acc : List((String, (Bool, String))),
+  p : (Bool, String)
+) : List((String, (Bool, String))) =
+  let (row, name) = p
+  match assoc_get(acc, name) of
+    Some(_) => acc
+    None =>
+      let i = length(filter(\(kv) -> fst(snd(kv)) == row, acc))
+      let alphabet = "abcdefghijklmnopqrstuvwxyz"
+      let label =
+        if row then
+          "e{i}"
+        elif i < str_len(alphabet) then
+          str_slice(alphabet, i, i + 1)
+        else
+          "t{i}"
+      (name, (row, label)) :: acc
+
+fn renamed(names : List((String, (Bool, String))), name : String) : String =
+  match assoc_get(names, name) of
+    Some((_, label)) => label
+    None => name
+
+fn rename_row(names : List((String, (Bool, String))), r : Row) : Row =
+  let labels = map(
+      \(l) -> EffLabel(l.name, map(\(a) -> rename(names, a), l.args)),
+      r.labels,
+    )
+  match r.tail of
+    None => Row(labels, None)
+    Some(v) => Row(labels, Some(renamed(names, v)))
+
+fn rename(names : List((String, (Bool, String))), t : Ty) : Ty =
+  let visit = \(a) -> rename(names, a)
+  match t of
+    TyVar(v) => TyVar(renamed(names, v))
+    TyApp(v, items) => TyApp(renamed(names, v), map(visit, items))
+    TyCon(n, items) => TyCon(n, map(visit, items))
+    TyTuple(items) => TyTuple(map(visit, items))
+    TyUnboxedTuple(items) => TyUnboxedTuple(map(visit, items))
+    TyUnboxedRecord(fields) =>
+      TyUnboxedRecord(map(\(f) -> CField(f.name, visit(f.ty)), fields))
+    TyForall(vs, inner) =>
+      TyForall(map(\(v) -> renamed(names, v), vs), visit(inner))
+    TyUsage(inner, facts) => TyUsage(visit(inner), facts)
+    TyFun(ps, r, result) =>
+      TyFun(map(visit, ps), rename_row(names, r), visit(result))
+    TyShape(r) => TyShape(rename_row(names, r))
+    TyRowLit(r) => TyRowLit(rename_row(names, r))
+    _ => t
+
+-- | Render an inferred type together with its generalized binders and
+-- class constraints. Source formatting keeps explicit names and rows.
+pub fn fmt_inferred(
+  binders : List(String),
+  ty : Ty,
+  goals : List((String, Ty))
+) : String =
+  let extra = concat_map(\(g) -> vars(snd(g)), goals)
+  let body = close_outer(ty, append(vars(ty), extra))
+  let names = foldl(add_name, [], append(vars(body), extra))
+  -- Generalization order can differ from the order a reader encounters
+  -- variables. Quantify rows first, then values in first-use order.
+  let bound = filter(\(p) -> elem(fst(p), binders), reverse(names))
+  let rows = filter(\(p) -> fst(snd(p)), bound)
+  let values = filter(\(p) -> not(fst(snd(p))), bound)
+  let used = map(fst, append(rows, values))
+  let signature =
+    match used of
+      [] => body
+      _ => TyForall(used, body)
+  let text = fmt_ty(rename(names, signature))
+  match goals of
+    [] => text
+    _ =>
+      let constraints =
+        map(\(g) -> "{fst(g)}({fmt_ty(rename(names, snd(g)))})", goals)
+      "{text} given {str_join(", ", constraints)}"
+
+-- | Show two types in one diagnostic. A variable shared between the
+-- sides keeps its spelling, while distinct variables stay distinct.
+pub fn fmt_mismatch(left : Ty, right : Ty) : (String, String) =
+  let occurrences = append(vars(left), vars(right))
+  let names = foldl(add_name, [], occurrences)
+  (fmt_ty(rename(names, left)), fmt_ty(rename(names, right)))

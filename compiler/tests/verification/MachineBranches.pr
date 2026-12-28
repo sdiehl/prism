@@ -1,0 +1,78 @@
+-- | An opaque arm cannot erase a contradiction on another reachable path.
+import Lower.Terms (
+  ModuleBody, entry, ref, number, unit, ret, bound, cond, closure, invoke,
+  select, alternative, IgnoreWord, BindWord
+)
+import Lower.Drive (layouts, done, jump)
+import Lower.Verify (verify)
+import Common.Refusal (attempt)
+import Quickcheck (gen_int)
+import Test (expect_equal)
+import Test.Generator (campaign, Complete, Stopped)
+import Test.Differential (Verdict, Agree, Different)
+import Test.Reduce (Strategy, reduce_case_by)
+
+fn verdict(body) =
+  let worker = entry("worker", ["test", "opaque"], body)
+  match attempt(\() -> verify(ModuleBody(layouts(), [worker]), [])) of
+    Err(msg) => msg
+    Ok(_) => "ok"
+
+let max_depth = 8
+
+let branch_count = 2
+
+-- The same outcome reaches the innermost arm at every depth.
+fn nested(n, t, left) =
+  if n <= 0 then
+    t
+  else
+    let other = ret(ref("opaque"))
+    let branch =
+      if left then
+        cond(ref("test"), other, t)
+      else
+        cond(ref("test"), t, other)
+    nested(n - 1, branch, left)
+
+fn wrap(n, t) = nested(n, t, n > max_depth / branch_count)
+
+fn law(depth : Int) : Verdict =
+  let action = \(t) -> bound(wrap(depth, t), "alias", jump(ret(ref("alias"))))
+  if verdict(action(done(unit))) /= "ok" then
+    Different("valid command rejected")
+  elif verdict(action(ret(number(1)))) /= "expected a driver command" then
+    Different("scalar escaped into driver")
+  else
+    Agree
+
+fn trial(i) = law(1 + abs(i % max_depth))
+
+test fn opaque_branches_preserve_evidence() =
+  match campaign(gen_int, 42u64, 32, 32, trial) of
+    Complete(n) => expect_equal(32, n)
+    Stopped(_, _, i, Different(reason)) =>
+      let strategy = Strategy {
+        key = \(n) -> "{n}",
+        size = \(n) -> n,
+        child = \(n, j) -> if n > 0 && j == 0 then Some(n - 1) else None
+      }
+      let r = reduce_case_by(1 + abs(i % max_depth), reason, 16, strategy, law)
+      expect_equal("ok", "{reason} at depth {r.value}")
+    _ => expect_equal(true, false)
+
+test fn opaque_aliases_keep_answer_and_arity_constraints() =
+  let hidden = select(ref("test"), [
+      alternative(BindWord("x"), done(unit)),
+      alternative(IgnoreWord, ret(ref("opaque"))),
+    ])
+  expect_equal(
+      "command used as a source answer",
+      verdict(bound(hidden, "s", done(ref("s")))),
+    )
+  let use = \(f) -> bound(wrap(2, f), "k", invoke(ref("k"), []))
+  expect_equal("ok", verdict(use(ret(closure([], done(unit))))))
+  expect_equal(
+      "expected a callback of arity 0",
+      verdict(use(ret(closure(["x"], done(unit))))),
+    )

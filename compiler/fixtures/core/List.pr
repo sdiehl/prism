@@ -1,0 +1,6 @@
+fn list_sum(xs : List(Int)) : Int =
+  match xs of
+    [] => 0
+    x :: tail => x + list_sum(tail)
+
+fn main() = println(list_sum([3, 7, 15]))

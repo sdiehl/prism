@@ -1,0 +1,42 @@
+import Backend.Link (link_target, section_flags)
+import Backend.Cross (Cross, cross_request, cross_driver)
+import Test (expect_equal)
+
+test fn link_policy_uses_the_driver_triple() =
+  expect_equal(
+      ["-Wl,-dead_strip"],
+      section_flags(link_target("arm64-apple-darwin25.0")),
+    )
+  expect_equal(
+      ["-ffunction-sections", "-fdata-sections", "-Wl,--gc-sections"],
+      section_flags(link_target("x86_64-unknown-linux-gnu")),
+    )
+  expect_equal([], section_flags(link_target("unknown")))
+
+fn refusal(answer) =
+  match answer of
+    Ok(_) => ""
+    Err(msg) => msg
+
+test fn cross_links_need_a_known_target_and_llvm() =
+  let linux = Cross { triple = "x86_64-linux-gnu", sysroot = "" }
+  expect_equal("", refusal(cross_request(linux, "llvm")))
+  expect_equal(
+      "--target requires the llvm backend, not native",
+      refusal(cross_request(linux, "native")),
+    )
+  expect_equal(
+      "--sysroot requires --target",
+      refusal(cross_request({ linux | triple = "", sysroot = "/sdk" }, "llvm")),
+    )
+
+test fn a_linux_sysroot_replaces_zig() =
+  let linux = Cross { triple = "aarch64-linux-gnu", sysroot = "" }
+  expect_equal(
+      (true, ["cc", "-target", "aarch64-linux-gnu.2.39"]),
+      cross_driver(linux),
+    )
+  expect_equal(
+      (false, ["--target=aarch64-linux-gnu", "--sysroot=/sdk", "-fuse-ld=lld"]),
+      cross_driver({ linux | sysroot = "/sdk" }),
+    )

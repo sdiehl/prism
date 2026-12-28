@@ -1,0 +1,229 @@
+-- | Native operations consume owned operands. Runtime arithmetic handles
+-- both immediate integers and promotion to heap integers.
+
+-- The emitter is written in the vocabulary of the IR builder.
+-- lint: allow-file(L0106)
+import LLVM.IR (..)
+import LLVM.Builder (..)
+import LLVM.Intrinsic (..)
+import LLVM.Vector (fcmp)
+import Backend.ABI (Context, word, invoke_name)
+import Runtime.Primitive (
+  select_primitive, CallWords, CallSmall, CallDouble, RandomWord, CountWord,
+  NegDouble, ToInteger, TowardZero, Downward, Upward, MathFunction, Unsupported
+)
+import Data.List (map, zip_with)
+import Data.Map (map_lookup)
+import Common.Refusal (or_reject)
+import Data.Foldable (length)
+import Lowered (PassWord, Untag, Unbox, Builtin, text_comparison)
+
+let retain_name = "prism_rc_inc"
+
+let release_name = "prism_rc_dec"
+
+fn guarded(name : String) = "{name}.word"
+
+-- An Int may promote to a heap cell. Inspect the physical word, keeping
+-- static cells, arena ownership and final releases in the runtime.
+fn guard_body(c, name) =
+  let x = param(0)
+  let tag = build(Binary(And, x, word(1)))
+  let immediate = icmp(INe, tag, word(0))
+  let zero = icmp(IEq, x, word(0))
+  branch(build(Binary(Or, immediate, zero)), "done", "cell")
+  start_block("cell")
+  invoke_name(c, name, [x])
+  jump("done")
+  start_block("done")
+  finish(ReturnVoid)
+
+let rc_signature = signature(Void, [i64])
+
+fn word_guard(c, name) =
+  or_reject(
+      define_with(
+          guarded(name),
+          Internal,
+          rc_signature,
+          [AlwaysInline],
+          \() -> guard_body(c, name),
+        ),
+    )
+
+-- | Keep one inlinable guard per runtime operation in the module.
+pub fn rc_guards(c) = [word_guard(c, retain_name), word_guard(c, release_name)]
+
+let tag_modulus = 2
+
+fn count_word(name, x) =
+  match x of
+    Integer(_, n) if n == 0 || not(n % tag_modulus == 0) => ()
+    _ =>
+      call_void(
+          Call {
+            mode = Normal,
+            sig = rc_signature,
+            callee = Global(guarded(name)),
+            args = [x]
+          },
+        )
+  word(0)
+
+-- | Release an owned word unless it is known to be immediate.
+pub fn release(x) =
+  count_word(release_name, x)
+  ()
+
+fn retag(x) = add(add(x, x), word(1))
+
+fn predicate(op : String) =
+  if op == "Eq" then
+    IEq
+  elif op == "Ne" then
+    INe
+  elif op == "Lt" then
+    ISlt
+  elif op == "Le" then
+    ISle
+  elif op == "Gt" then
+    ISgt
+  elif op == "Ge" then
+    ISge
+  else
+    invalid_ir("unknown binary operation {op}")
+
+fn float_in(c, x) =
+  build(Convert(BitCast, invoke_name(c, "prism_unbox", [x]), F64))
+
+fn float_out(c, x) =
+  invoke_name(c, "prism_box", [build(Convert(BitCast, x, i64))])
+
+let float_ops = [("Addf", FAdd), ("Subf", FSub), ("Mulf", FMul), ("Divf", FDiv)]
+
+let float_tests =
+  [
+      ("Eqf", Oeq),
+      ("Nef", Une),
+      ("Ltf", Olt),
+      ("Lef", Ole),
+      ("Gtf", Ogt),
+      ("Gef", Oge),
+    ]
+
+-- | Read both operands. The caller releases any owned words afterwards.
+pub fn binary_op(c : Context, op, x, y) =
+  if text_comparison(op) then
+    match map_lookup(op, c.layout.builtins) of
+      Some(spec) if not(spec.consumes) => invoke_builtin(c, spec, [x, y], false)
+      _ => invalid_ir("expected a read-only comparison {op}")
+  else
+    numeric_op(c, op, x, y)
+
+fn numeric_op(c, op, x, y) =
+  match assoc_get(float_ops, op) of
+    Some(bin) =>
+      float_out(c, build(Binary(bin, float_in(c, x), float_in(c, y))))
+    None =>
+      match assoc_get(float_tests, op) of
+        Some(pred) =>
+          let b = fcmp(pred, float_in(c, x), float_in(c, y))
+          retag(build(Convert(ZExt, b, i64)))
+        None => int_op(c, op, x, y)
+
+fn int_op(c, op, x, y) =
+  let args = [x, y]
+  if op == "Add" then
+    invoke_name(c, "prism_rt_int_add", args)
+  elif op == "Sub" then
+    invoke_name(c, "prism_rt_int_sub", args)
+  elif op == "Mul" then
+    invoke_name(c, "prism_rt_int_mul", args)
+  elif op == "Div" then
+    invoke_name(c, "prism_rt_int_div", args)
+  elif op == "Rem" then
+    invoke_name(c, "prism_rt_int_rem", args)
+  else
+    let order = invoke_name(c, "prism_rt_int_cmp", args)
+    let b = icmp(predicate(op), order, word(0))
+    retag(build(Convert(ZExt, b, i64)))
+
+let hardware =
+  [
+      ("AbsFloat", AbsF),
+      ("Sqrt", SqrtF),
+      ("Floor", FloorF),
+      ("Ceil", CeilF),
+      ("Round", RoundAway),
+      ("Trunc", TruncF),
+    ]
+
+fn declare_math(op) =
+  Declare(intrinsic_name(op), intrinsic_signature(op), [NoUnwind])
+
+-- | Use the LLVM package's signatures for both declarations and calls.
+pub fn math_declarations() =
+  map(declare_math, SaturateI64 :: map(\(pair) -> snd(pair), hardware))
+
+fn unary(op, value) =
+  call(intrinsic_signature(op), Global(intrinsic_name(op)), [value])
+
+-- | Emit the selected word operation before consuming its borrowed input.
+pub fn primitive(c : Context, op : String, xs : List(Value)) : Value ! {Build} =
+  let (step, consumed) = select_primitive(op, xs)
+  let result =
+    match step of
+      CallWords(name, args) => invoke_name(c, name, args)
+      CallSmall(name, n) =>
+        invoke_name(c, name, [build(Binary(AShr, n, word(1)))])
+      CallDouble(name, n) =>
+        invoke_name(c, name, [invoke_name(c, "prism_unbox", [n])])
+      RandomWord => retag(invoke_name(c, "prism_prim_rand", []))
+      CountWord(name, n) => count_word(name, n)
+      NegDouble(n) => float_out(c, build(NegFloat(float_in(c, n))))
+      ToInteger(mode, n) =>
+        let f = float_in(c, n)
+        let rounded =
+          match mode of
+            TowardZero => f
+            Downward => unary(FloorF, f)
+            Upward => unary(CeilF, f)
+        invoke_name(c, "prism_int_of_long", [unary(SaturateI64, rounded)])
+      MathFunction(key, n) =>
+        let f = float_in(c, n)
+        match assoc_get(hardware, key) of
+          Some(kind) => float_out(c, unary(kind, f))
+          None =>
+            match map_lookup(key, c.layout.math) of
+              None => invalid_ir("unsupported primitive {op}")
+              Some(symbol) => float_out(c, invoke_name(c, symbol, [f]))
+      Unsupported => invalid_ir("unsupported primitive {op}")
+  match consumed of
+    None => ()
+    Some(value) => release(value)
+  result
+
+fn adapt(c, mode, x) =
+  match mode of
+    PassWord => x
+    Untag => build(Binary(AShr, x, word(1)))
+    Unbox => invoke_name(c, "prism_unbox", [x])
+
+fn invoke_builtin(c, spec : Builtin, xs, owned) =
+  if not(length(xs) == length(spec.inputs)) then
+    invalid_ir("wrong arity for {spec.symbol}")
+  let args = zip_with(\(mode, x) -> adapt(c, mode, x), spec.inputs, xs)
+  let r = invoke_name(c, spec.symbol, args)
+  if owned && not(spec.consumes) then
+    map(release, xs)
+    ()
+  if spec.retag then
+    retag(r)
+  else
+    r
+
+-- | Adapt the arguments before the call and release original words after it.
+pub fn builtin_call(c : Context, op : String, xs : List(Value)) : Value ! {Build} =
+  match map_lookup(op, c.layout.builtins) of
+    Some(spec) => invoke_builtin(c, spec, xs, true)
+    None => invalid_ir("unsupported builtin {op}")

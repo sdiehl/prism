@@ -1,0 +1,93 @@
+-- | Plan closed instances from the original program. Never feed newly
+-- generated calls back into discovery, even for polymorphic recursion.
+import Core (..)
+import Control.Fresh (Fresh, fresh)
+import Data.Map (map_lookup, map_member)
+import Data.Foldable (all, length)
+import Data.List (..)
+import Optimize.Facts (Instance, Facts)
+import Syntax.Source (Span)
+
+-- | The source span belongs to the definition even after cloning.
+pub type Definition = Definition { fn_body: CoreFn, facts: Facts, span: Span }
+
+-- | A single worker for all uses at the same closed type and row vector.
+pub type Worker = Worker { key: Instance, name: String, source: Definition }
+
+type Budget = Budget { remaining: Int, workers: List(Worker) }
+
+-- Bound both code growth and linear searches in the small worker table.
+let max_workers = 64
+
+let max_body = 256
+
+let max_growth = 4096
+
+-- | A closed worker needs neither type variables nor open effect rows.
+pub fn closed(t : CoreType) = is_nil(type_parameters(t)) && is_nil(open_tails(t))
+
+-- | Match the full instantiation. Two different row arguments have
+-- distinct calling conventions even when the result types agree.
+pub fn worker_for(ws : List(Worker), key : Instance) : Option(Worker) =
+  match ws of
+    [] => None
+    w :: rest =>
+      if w.key == key then
+        Some(w)
+      else
+        worker_for(rest, key)
+
+fn unused_name(index : Map(String, Definition)) : String ! {Fresh} =
+  let name = "$worker.{fresh()}"
+  if map_member(name, index) then
+    unused_name(index)
+  else
+    name
+
+fn consider(
+  index : Map(String, Definition),
+  plan : Budget,
+  key : Instance,
+  required : Bool
+) : Budget ! {Fresh} =
+  if (is_nil(key.types) && is_nil(key.rows)
+      || not(required) && plan.remaining <= 0) then
+    plan
+  elif (not(all(closed, key.types)) || not(all(\(r) -> closed(TRow(r)), key.rows))) then
+    plan
+  elif not(required) && length(plan.workers) >= max_workers then
+    plan
+  else
+    match ((map_lookup(key.target, index), worker_for(plan.workers, key))) of
+      (Some(d), None) if required || not(d.facts.quantified) && d.facts.cost <= max_body && d.facts.cost <= plan.remaining =>
+        let w = Worker { key = key, source = d, name = unused_name(index) }
+        Budget {
+          workers = Cons(w, plan.workers),
+          remaining = plan.remaining - d.facts.cost
+        }
+      _ => plan
+
+-- | Give earlier calls first claim on the growth budget.
+pub fn discover(
+  ds : List(Definition),
+  index : Map(String, Definition)
+) : List(Worker) ! {Fresh} =
+  plan_instances(ds, index, false)
+
+-- | Required evidence must not depend on an optimization budget. Only
+-- instances already present in the input participate, never cloned calls.
+pub fn resolve_instances(ds : List(Definition), index : Map(String, Definition)) =
+  plan_instances(ds, index, true)
+
+fn plan_instances(
+  ds : List(Definition),
+  index : Map(String, Definition),
+  required : Bool
+) : List(Worker) ! {Fresh} =
+  let start = Budget { remaining = max_growth, workers = [] }
+  let plan = foldl(
+      \(acc, d) -> foldl(\(p, key) -> consider(index, p, key, required), acc, reverse(d.facts.calls)),
+      start,
+      ds,
+    )
+  reverse(plan.workers)

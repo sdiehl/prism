@@ -1,0 +1,33 @@
+name: Documentation compiler
+description: Build the self-hosted compiler and share checked examples across book builds
+runs:
+  using: composite
+  steps:
+    - id: compiler
+      shell: bash
+      working-directory: compiler
+      run: |
+        echo "revision=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+        echo "version=$(cat prism-version)" >> "$GITHUB_OUTPUT"
+        echo "PRISM_DOC_COMPILER=$PWD" >> "$GITHUB_ENV"
+    - id: image
+      uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25
+      with:
+        path: compiler/target/standalone
+        key: docs-compiler-linux-llvm22-${{ steps.compiler.outputs.revision }}
+    - uses: sdiehl/setup-prism@140f463ae4751a98b639fedfb547668d22c81a14
+      id: stage0
+      if: steps.image.outputs.cache-hit != 'true'
+      with:
+        version: ${{ steps.compiler.outputs.version }}
+    - shell: bash
+      if: steps.image.outputs.cache-hit != 'true'
+      working-directory: compiler
+      env:
+        PRISM: ${{ steps.stage0.outputs.path }}
+        PRISM_CC: /usr/lib/llvm-22/bin/clang
+      run: |
+        python3 scripts/successor.py stamp src/Stage0.pr
+        python3 scripts/distribution.py target/standalone
+    - shell: bash
+      run: echo "PRISM_DOC_REVISION=${{ steps.compiler.outputs.revision }}" >> "$GITHUB_ENV"

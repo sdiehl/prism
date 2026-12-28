@@ -1,0 +1,73 @@
+-- | Local reductions at the point where a driver frame is introduced.
+-- Leave the general route intact as an independent execution oracle.
+import Lower.Terms (
+  Term, SequenceTerm, Decide, BranchOn, Issue, Complete, RequestStep,
+  TailTransfer, WithConsumer, WithNext, WLambda, WLocal, bound, ret, ref,
+  closure
+)
+import Data.List (map)
+import Data.Foldable (all)
+import Lower.Drive (jump, chain, push)
+import Lower.Steps (continue_packet)
+
+-- A surrounding frame schedules its action in the driver loop. One
+-- transfer directly inside it would only schedule the same action again.
+fn scheduled(a : Term) =
+  match a of
+    Issue(TailTransfer(inner)) => inner
+    _ => a
+
+-- Without a surrounding frame an arbitrary call still needs a bounce.
+-- An instruction is already a return to the driver.
+fn tail(a : Term) =
+  match a of
+    Issue(_) => a
+    _ => jump(a)
+
+-- A strict prefix runs once, before delivery. Stop at any instruction
+-- which could give control back to the driver, including a tail bounce.
+-- In particular, never distribute the continuation into the branches.
+fn completes(t : Term) : Bool =
+  match t of
+    Issue(Complete(_)) => true
+    SequenceTerm(_, _, b) => completes(b)
+    Decide(_, y, n) => completes(y) && completes(n)
+    BranchOn(_, []) => false
+    BranchOn(_, arms) => all(\(arm) -> completes(snd(arm)), arms)
+    _ => false
+
+-- Strip only terminal completions. Keep each lexical scope inside the
+-- left operand of the new bind, even if it shadows a free name in body.
+fn answer(t : Term) : Term =
+  match t of
+    Issue(Complete(v)) => ret(v)
+    SequenceTerm(a, x, b) => bound(a, x, answer(b))
+    Decide(c, y, n) => Decide(c, answer(y), answer(n))
+    BranchOn(v, arms) =>
+      BranchOn(v, map(\(arm) -> (fst(arm), answer(snd(arm))), arms))
+    _ => t
+
+fn next(a, x, body) =
+  match body of
+    Issue(Complete(WLocal(y))) if x == y => tail(a)
+    _ =>
+      match a of
+        _ if completes(a) => bound(answer(a), x, body)
+        Issue(RequestStep(_)) =>
+          -- Deliver the packet directly to the existing queue helper.
+          -- The continuation binds x itself, so the temporary cannot
+          -- capture any of its free variables.
+          bound(a, x, continue_packet(ref(x), closure([x], body)))
+        _ => chain(scheduled(a), x, body)
+
+-- | Fold a single frame without crossing a call or prompt.
+pub fn reduce(t : Term) =
+  match t of
+    Issue(WithNext(a, x, body)) => next(a, x, body)
+    Issue(WithConsumer(a, f)) =>
+      match (a, f) of
+        (_, WLambda([x], body)) if completes(a) => bound(a, x, body)
+        (Issue(RequestStep(_)), WLambda([x], body)) => bound(a, x, body)
+        _ => push(scheduled(a), f)
+    Issue(TailTransfer(inner)) => tail(inner)
+    _ => t

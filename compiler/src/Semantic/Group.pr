@@ -1,0 +1,73 @@
+-- | Canonical component ordering shared by typed definitions and store reads.
+import Common.Content (framed, digest)
+import Data.List (map, sort_by)
+import Data.Map (map_lookup, map_insert, map_empty)
+import Data.Maybe (unwrap_or)
+import Data.Foldable (length)
+import Data.String (str_join)
+
+-- | Domain separator of both member and namespace folds.
+pub let group_scheme = "prism-core-hash-v2"
+
+-- | The encoder substitutes the current equivalence classes for peer calls.
+pub type GroupMember = GroupMember {
+  slot: Int,
+  meta: String,
+  encode_body: (Map(Int, Int)) -> String
+}
+
+type Key = Key { slot: Int, rank: Int, text: String, meta: String }
+
+fn order(a : Key, b : Key) =
+  if a.rank /= b.rank then
+    cmp(a.rank, b.rank)
+  elif a.text /= b.text then
+    cmp(a.text, b.text)
+  else
+    cmp(a.meta, b.meta)
+
+fn classify(
+  keys : List(Key),
+  previous : Option(Key),
+  current : Int,
+  ranks : Map(Int, Int)
+) : (Int, Map(Int, Int)) =
+  match keys of
+    [] => (current + 1, ranks)
+    x :: xs =>
+      let rank =
+        match previous of
+          Some(y) if order(x, y) == 0 => current
+          _ => current + 1
+      classify(xs, Some(x), rank, map_insert(x.slot, rank, ranks))
+
+fn rank_of(ranks : Map(Int, Int), slot : Int) =
+  unwrap_or(0, map_lookup(slot, ranks))
+
+-- The initial partition erases peer names. Split equal members by the
+-- classes of their references until no new class appears.
+fn refine(
+  ms : List(GroupMember),
+  ranks : Map(Int, Int),
+  count : Int
+) : Map(Int, Int) =
+  let keys = map(
+      \(m) -> Key { slot = m.slot, rank = rank_of(ranks, m.slot), text = (m.encode_body)(ranks), meta = if count == 0 then m.meta else "" },
+      ms,
+    )
+  let (n, next) = classify(sort_by(order, keys), None, -1, map_empty)
+  if n == count || n == length(ms) then
+    next
+  else
+    refine(ms, next, n)
+
+-- | Input slots are dense and in member order. A missing class denotes
+-- a peer placeholder in the first round.
+pub fn addresses(ms : List(GroupMember)) =
+  let ranks = refine(ms, map_empty, 0)
+  let ordered =
+    sort_by(\(a, b) -> cmp(rank_of(ranks, a.slot), rank_of(ranks, b.slot)), ms)
+  let contents =
+    map(\(m) -> "|meta{framed(m.meta)}{(m.encode_body)(ranks)}", ordered)
+  let component = digest(concat(group_scheme, str_join("", contents)))
+  map(\(m) -> digest("{component}:{rank_of(ranks, m.slot)}"), ms)

@@ -1,0 +1,13 @@
+import Json (decode, encode, JNull)
+import Wire (Serialize, Bytes)
+
+type Point = Point { x: Int, y: Int } deriving (Show, Eq, Serialize)
+
+type Shape = Dot(Point) | Line(Point, Point) deriving (Show, Eq, Serialize)
+
+fn main() =
+  println(encode(JNull))
+  match decode("[1, 2]") of
+    Ok(j) => println(encode(j))
+    Err(_) => println("bad")
+  println(Line(Point { x = 1, y = 2 }, Point { x = 3, y = 4 }))

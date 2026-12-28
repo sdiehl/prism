@@ -1,0 +1,11 @@
+effect Trace
+  emit(Int) : Int
+
+fn traced() : Int ! {Trace} = emit(1) + emit(20)
+
+fn total() : Int =
+  handle traced() with
+    emit(n) resume k => k(n * 2)
+    return r => r
+
+fn main() = println(total())

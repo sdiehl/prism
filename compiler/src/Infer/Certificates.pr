@@ -1,0 +1,366 @@
+-- | Check resource declarations on the source tree, including library entries
+-- that never reach executable Core. Unknown allocation costs fail closed.
+import Syntax.Ast (..)
+import Syntax.Walk (expr_children)
+import Infer.Scoped (pattern_binders)
+import Infer.Declaration (components)
+import Data.Foldable (any, elem, length)
+import Frontend.Resolve (ModuleSource, Names)
+import Infer.Environment (CtorInfo)
+import Reports.Problem (Problem, located)
+import Data.List (..)
+import Data.String (starts_with, str_slice)
+import Data.Map (map_from_list, map_lookup, map_to_list)
+import Data.Maybe (unwrap_or)
+
+type Claims = Claims {
+  defs: Map(String, Decl),
+  immediates: List(String),
+  erased: List(String),
+  constructors: List(String),
+  group: List(String),
+  locals: List(String),
+  callbacks: List(String)
+}
+
+fn graded(d : Decl) = d.fip_word /= None
+
+fn strict(d : Decl) = starts_with("fip", unwrap_or("", d.fip_word))
+
+fn stacked(d : Decl) = strict(d) || d.is_bounded_stack
+
+fn linear(d : Decl) = strict(d) || d.is_linear
+
+fn allowance(d : Decl) =
+  let word = unwrap_or("", d.fip_word)
+  let offset =
+    if strict(d) then
+      str_len("fip(")
+    else
+      str_len("fbip(")
+  if str_len(word) <= offset then
+    0
+  else
+    unwrap_or(0, parse_int(str_slice(word, offset, str_len(word) - 1)))
+
+fn certified(d : Decl) = d.is_no_alloc || graded(d)
+
+fn callback(p : Param) =
+  match p.ty of
+    Some(TyUsage(TyFun(_, _, _), row)) => elem("noalloc", row)
+    _ => false
+
+fn misplaced(p : Param) =
+  match p.ty of
+    Some(TyUsage(_, row)) =>
+      elem("linear", row)
+        || elem("bounded_stack", row)
+        || elem("noalloc", row) && not(callback(p))
+    _ => false
+
+fn scalar(p : Param) =
+  match p.ty of
+    Some(TyInt) | Some(TyBool) | Some(TyChar) | Some(TyUnit) => true
+    _ => false
+
+fn relevant(d : Decl) =
+  certified(d)
+    || stacked(d)
+    || linear(d)
+    || any(callback, d.params)
+    || any(misplaced, d.params)
+
+fn hide(c : Claims, names : List(String)) =
+  { c
+  | locals = append(names, c.locals)
+  , callbacks = filter(\(n) -> not(elem(n, names)), c.callbacks)
+  }
+
+fn global_decl(c : Claims, name : String) =
+  if elem(name, c.locals) then
+    None
+  else
+    map_lookup(name, c.defs)
+
+fn sum_costs(xs : List(Int)) = foldl(\(a, b) -> a + b, 0, xs)
+
+fn peak(xs : List(Int)) = foldl(\(a, b) -> if a > b then a else b, 0, xs)
+
+-- Sequential uses add. Exclusive alternatives share their incoming allowance.
+fn usage(name : String, e : Sp(Expr)) : Int =
+  match e.node of
+    EVar(n) =>
+      if name == n then
+        1
+      else
+        0
+    ELet(n, v, body) | EVarDecl(n, v, body) =>
+      usage(name, v) + (if n == name then 0 else usage(name, body))
+    ELam(ps, body) =>
+      if any(\(p) -> p.name == name, ps) then
+        0
+      else
+        usage(name, body)
+    EIf(test, yes, no) =>
+      usage(name, test) + peak([usage(name, yes), usage(name, no)])
+    EMatch(x, arms) =>
+      usage(name, x) + peak(map(\(a) -> arm_uses(name, a), arms))
+    _ => sum_costs(map(\(x) -> usage(name, x), expr_children(e)))
+
+fn arm_uses(name : String, a : Arm) =
+  if elem(name, pattern_binders(a.pat)) then
+    0
+  else
+    usage(name, a.body)
+      + (match a.guard of { Some(g) => usage(name, g), None => 0 })
+
+-- A cost above the declaration is enough to reject even an unbounded call.
+fn charge(c : Claims, n : String, limit : Int) =
+  if elem(n, c.callbacks) then
+    0
+  elif elem(n, c.locals) then
+    limit + 1
+  elif elem(n, c.erased) || n == "error" || n == "srand" then
+    0
+  elif elem(n, c.constructors) then
+    1
+  else
+    match global_decl(c, n) of
+      Some(d) if certified(d) => allowance(d)
+      _ => limit + 1
+
+fn immediate(e : Sp(Expr)) =
+  match e.node of
+    EUnit | EBool(_) | EChar(_) | EInt(_, SufNone) => true
+    _ => false
+
+fn allocation(c : Claims, limit : Int, e : Sp(Expr)) : Int =
+  let cost = \(x) -> allocation(c, limit, x)
+  match e.node of
+    EIf(test, yes, no) => cost(test) + peak([cost(yes), cost(no)])
+    EMatch(x, arms) => cost(x) + peak(map(\(a) -> arm_cost(c, limit, a), arms))
+    ELet(n, v, body) => cost(v) + allocation(hide(c, [n]), limit, body)
+    ECall(Sp { node = EVar(n), .. }, args) =>
+      charge(c, n, limit) + sum_costs(map(cost, args))
+    ETuple(xs) => 1 + sum_costs(map(cost, xs))
+    EList(xs) => length(xs) + sum_costs(map(cost, xs))
+    ECons(x, xs) => 1 + cost(x) + cost(xs)
+    ERecord(n, _) =>
+      charge(c, n, limit) + sum_costs(map(cost, expr_children(e)))
+    EBin(op, a, b) if elem(op, ["==", "/=", "<", ">", "<=", ">=", "&&", "||"]) =>
+      cost(a) + cost(b)
+    EVar(n) =>
+      match global_decl(c, n) of
+        None => 0
+        Some(_) =>
+          if elem(n, c.immediates) then
+            0
+          else
+            1
+    _ if immediate(e) => 0
+    EAnn(x, _) | EField(x, _) => cost(x)
+    _ => limit + 1
+
+fn arm_cost(c : Claims, limit : Int, a : Arm) =
+  let inner = hide(c, pattern_binders(a.pat))
+  let guard =
+    match a.guard of
+      Some(g) => allocation(inner, limit, g)
+      None => 0
+  guard + allocation(inner, limit, a.body)
+
+-- An unannotated closed first-order body can prove a zero summary too.
+-- Do not import the caller's local binders into the callee.
+fn callable_slot(p : Param) =
+  match p.ty of
+    Some(TyFun(_, _, _)) | Some(TyUsage(TyFun(_, _, _), _)) => true
+    _ => false
+
+fn summary_zero(c : Claims, d : Decl) =
+  let frame = { c | locals = map(\(p) -> p.name, d.params), callbacks = [] }
+  not(any(callable_slot, d.params)) && allocation(frame, 0, d.body) == 0
+
+fn callback_error(
+  c : Claims,
+  p : Param,
+  x : Sp(Expr)
+) : List((String, String)) =
+  if not(callback(p)) then
+    []
+  else
+    match x.node of
+      EVar(n) if elem(n, c.callbacks) => []
+      EVar(n) =>
+        match global_decl(c, n) of
+          Some(d) if certified(d) && allowance(d) == 0 || summary_zero(c, d) =>
+            []
+          Some(_) => [("E6086", "callee lacks a zero allocation certificate")]
+          None => [("E6087", "unproven callback")]
+      ELam(ps, Sp { node = ECall(f, xs), .. }) if map(\(a) -> a.name, ps) == concat_map(var_name, xs) && length(xs) == length(ps) =>
+        callback_error(hide(c, map(\(a) -> a.name, ps)), p, f)
+      _ => [("E6087", "unproven callback")]
+
+fn var_name(x : Sp(Expr)) : List(String) =
+  match x.node of
+    EVar(n) => [n]
+    _ => []
+
+fn call_errors(
+  c : Claims,
+  d : Decl,
+  tail : Bool,
+  n : String,
+  args : List(Sp(Expr))
+) =
+  match global_decl(c, n) of
+    Some(g) =>
+      let checks = concat_map(
+          \(pair) -> callback_error(c, fst(pair), snd(pair)),
+          zip(g.params, args),
+        )
+      if not(is_nil(checks)) then
+        checks
+      elif (linear(d) && not(linear(g)) && any(\(p) -> not(scalar(p)), g.params)) then
+        [("E6079", "uncertified linear callee")]
+      elif stacked(d) && elem(n, c.group) && not(stacked(g)) then
+        [("E6083", "incomplete recursive stack certificate")]
+      elif stacked(d) && not(stacked(g)) then
+        [("E6084", "uncertified stack callee")]
+      elif stacked(d) && elem(n, c.group) && not(tail) then
+        [("E6080", "non-tail recursion")]
+      else
+        []
+    None =>
+      if elem(n, c.locals) && linear(d) then
+        [("E6079", "indirect linear call")]
+      elif elem(n, c.locals) && stacked(d) then
+        [("E6084", "indirect stack call")]
+      else
+        []
+
+fn inspect(
+  c : Claims,
+  d : Decl,
+  tail : Bool,
+  e : Sp(Expr)
+) : List((String, String)) =
+  let nested = \(x) -> inspect(c, d, false, x)
+  match e.node of
+    ELet(n, v, body) | EVarDecl(n, v, body) =>
+      append(nested(v), inspect(hide(c, [n]), d, tail, body))
+    ELam(ps, body) => inspect(hide(c, map(\(p) -> p.name, ps)), d, false, body)
+    EIf(test, yes, no) =>
+      append(
+          nested(test),
+          append(inspect(c, d, tail, yes), inspect(c, d, tail, no)),
+        )
+    EMatch(x, arms) =>
+      append(nested(x), concat_map(\(a) -> inspect_arm(c, d, tail, a), arms))
+    EBin(op, left, right) if op == "&&" || op == "||" =>
+      append(nested(left), inspect(c, d, tail, right))
+    ECall(Sp { node = EVar(n), .. }, args) =>
+      let modulo = tail && not(elem(n, c.locals)) && elem(n, c.constructors)
+      let children =
+        if modulo then
+          constructor_args(c, d, args)
+        else
+          concat_map(nested, args)
+      append(call_errors(c, d, tail, n, args), children)
+    ECons(a, b) => append(nested(a), inspect(c, d, tail, b))
+    _ => concat_map(nested, expr_children(e))
+
+fn constructor_args(c : Claims, d : Decl, args : List(Sp(Expr))) =
+  match args of
+    [] => []
+    x :: xs => append(inspect(c, d, is_nil(xs), x), constructor_args(c, d, xs))
+
+fn inspect_arm(c : Claims, d : Decl, tail : Bool, a : Arm) =
+  let inner = hide(c, pattern_binders(a.pat))
+  let guard =
+    match a.guard of
+      Some(g) => inspect(inner, d, false, g)
+      None => []
+  append(guard, inspect(inner, d, tail, a.body))
+
+fn problems(world : Claims, d : Decl) =
+  let names = \(ps : List(Param)) -> map(\(p) -> p.name, ps)
+  let c = { world | locals = names(d.params), callbacks = names(filter(callback, d.params)) }
+  let limit = allowance(d)
+  if any(misplaced, d.params) then
+    [("E6053", "misplaced resource annotation")]
+  elif linear(d) && any(\(p) -> p.is_borrow, d.params) then
+    [("E6077", "borrowed linear parameter")]
+  elif (linear(d)
+      && any(\(p) -> not(scalar(p)) && usage(p.name, d.body) > 1, d.params)) then
+    [("E6078", "duplicated owned parameter")]
+  elif certified(d) && allocation(c, limit, d.body) > limit then
+    if graded(d) then
+      [("E6075", "allocation budget exceeded")]
+    else
+      [("E6076", "allocation in noalloc function")]
+  else
+    inspect(c, d, true, d.body)
+
+fn faults(world : Claims, group : List((Decl, Bool))) =
+  let ds = map(fst, group)
+  let c = { world | group = map(\(d) -> d.name, ds) }
+  concat_map(
+      \(d) -> map(\(pair) -> located(fst(pair), "{d.name}: {snd(pair)}", "", d.span), problems(c, d)),
+      ds,
+    )
+
+fn constructors(i : Item, erased : Bool) =
+  match i of
+    IData { nt = nt, ctors = cs, .. } if nt == erased => map(\(x) -> x.name, cs)
+    _ => []
+
+-- Use the same lexical names as the resolver. A qualified reference
+-- and an explicitly opened reference must see the same certificate.
+fn imported_decls(scope : Names, modules : List(ModuleSource)) =
+  let pairs = concat_map(
+      \(m : ModuleSource) -> concat_map(\(i) -> match i of { IDecl { decl = d, .. } => [("{m.path}.{d.name}", d)], _ => [] }, m.items),
+      modules,
+    )
+  let table = map_from_list(pairs)
+  let opened =
+    concat_map(\(p) -> opened_decl(table, p), map_to_list(scope.opened))
+  append(pairs, opened)
+
+fn opened_decl(table : Map(String, Decl), p : (String, Option(String))) =
+  match snd(p) of
+    Some(key) =>
+      match map_lookup(key, table) of
+        Some(d) => [(fst(p), d)]
+        None => []
+    None => []
+
+-- | Check each recursive group with lexical shadowing at every binder.
+pub fn certificate_faults(
+  items : List(Item),
+  ds : List((Decl, Bool)),
+  ctors : List(CtorInfo),
+  scope : Names,
+  modules : List(ModuleSource)
+) : List(Problem) =
+  if not(any(\(p) -> relevant(fst(p)), ds)) then
+    []
+  else
+    let world =
+      Claims {
+        defs = map_from_list(
+            append(
+                imported_decls(scope, modules),
+                map(\(p) -> (fst(p).name, fst(p)), ds),
+              ),
+          ),
+        immediates = concat_map(
+            \(p) -> if snd(p) && immediate(fst(p).body) then [fst(p).name] else [],
+            ds,
+          ),
+        erased = concat_map(\(i) -> constructors(i, true), items),
+        constructors = map(\(ctor) -> ctor.name, ctors),
+        group = [],
+        locals = [],
+        callbacks = []
+      }
+    concat_map(\(group) -> faults(world, group), components(ds))

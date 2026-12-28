@@ -1,0 +1,30 @@
+-- | Emit a checked document at each pass boundary for the differential harness.
+import Core (CoreFn, Operation, DataDef)
+import Core.Wire (document)
+import Control.Fresh (Fresh)
+import Data.List (foldl)
+import Optimize (pipeline, run_pass, optimize)
+import Common.Refusal (Refusal)
+import Syntax.Source (Span)
+
+-- | Keep the input as the first line so the two builds share the frontend.
+pub fn trace_documents(
+  ops : List(Operation),
+  data : List(DataDef),
+  entries : List((CoreFn, Span))
+) : String ! {Fresh, Refusal} =
+  let original = document(ops, data, entries)
+  let (_, text) = foldl(
+      \(state, pass) -> let next = run_pass(fst(state), pass) in (next, "{snd(state)}\n{document(ops, data, next)}"),
+      (entries, original),
+      pipeline,
+    )
+  text
+
+-- | A single serialization for large programs.
+pub fn optimized_document(
+  ops : List(Operation),
+  data : List(DataDef),
+  entries : List((CoreFn, Span))
+) : String ! {Fresh, Refusal} =
+  document(ops, data, optimize(entries))

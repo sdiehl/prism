@@ -1,0 +1,26 @@
+effect Slot
+  get() : Int
+  put(Int) : Unit
+
+fn write() =
+  put(31)
+  get()
+
+fn changed(initial) =
+  let apply =
+    handle write() with
+      get() resume k => \(s) -> k(s)(s)
+      put(x) resume k => \(_s) -> k(())(x + 1)
+      return r => \(_s) -> r
+  apply(initial)
+
+fn protected(value) =
+  handle get() with
+    get() resume k => k(value)
+    put(_) resume k => k(())
+    return x => x
+    finally => println("finished")
+
+fn main() =
+  println(changed(7))
+  println(protected(10))

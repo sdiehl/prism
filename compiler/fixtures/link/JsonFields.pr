@@ -1,0 +1,8 @@
+import Json (Json, JInt, JArr)
+
+fn get_int(x : Json) : Int =
+  match x of
+    JArr(JInt(n) :: _) => n
+    _ => 0
+
+fn main() = println(get_int(JArr([JInt(42)])))

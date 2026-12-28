@@ -1,0 +1,11 @@
+fn same(x : a, y : a) : Bool given Eq(a) = x == y
+
+fn rank(x : a, y : a) : Int given Ord(a), Show(a) =
+  if same(x, y) then
+    0
+  elif x < y then
+    str_len(show(x))
+  else
+    1
+
+fn main() = println(rank(345, 400) * 10 + rank(false, true) + rank(4, 4))

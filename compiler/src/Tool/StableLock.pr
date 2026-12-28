@@ -1,0 +1,218 @@
+-- | Lock the behavior of adjacent migrations and the routes that compose them.
+import Syntax.Lex (lex_raw)
+import Syntax.Token (Token)
+import Syntax.Format (format)
+import Tool.Pin (splice)
+import Common.Refusal (attempt, or_reject, reject)
+import Syntax.Ast (Rung, IStable, Migration, MAuto)
+import Desugar.Stable (StepInfo, lock_steps, converter_names)
+import Frontend.Parser (parse_written)
+import Driver.Worker (converter_identity)
+import Tool.Host (setting)
+import Tool.Atomic (publish_text)
+import Store.Object (sized_text, valid_digest)
+import Data.String (trim)
+import Data.List (reverse, zip, map, filter, foldl, last, sort_by)
+import Json (JObj, JArr, JStr, encode)
+import Tool.Evidence (packet)
+
+fn tagged(scheme, fields) =
+  buf_hash(foldl(sized_text, buf_append_str(buf_empty(), scheme), fields))
+
+fn mode(rows, lo, hi) =
+  match filter(\(m : Migration) -> m.from == lo && m.to == hi, rows) of
+    [] => "default"
+    m :: _ =>
+      match m.route of
+        MAuto => "auto"
+        _ => "manual"
+
+fn rung(t : StepInfo) = JObj([("ver", JStr(t.ver)), ("shape", JStr(t.shape))])
+
+fn component(context, name) =
+  let (file, roots) = context
+  let home = getenv("PRISM_HOME")
+  let raw = converter_identity(
+      setting("PRISM_FRONTEND", "{home}/bin/frontend"),
+      file,
+      setting("PRISM_LIB", "{home}/lib"),
+      roots,
+      name,
+    )?
+  let h = trim(raw)
+  if valid_digest(h) then
+    Ok(h)
+  else
+    Err("invalid converter identity {name}")
+
+fn segment(context, family, lo : StepInfo, hi : StepInfo) =
+  let (name, rows) = family
+  let (forward, back) = converter_names(name, lo.ver, hi.ver)
+  let up = component(context, forward)?
+  let down = component(context, back)?
+  let h = tagged("prism-stable-migration-edge-v1", [
+      name,
+      lo.shape,
+      hi.shape,
+      up,
+      down,
+    ])
+  let doc = JObj([
+      ("from", JStr(lo.ver)),
+      ("to", JStr(hi.ver)),
+      ("mode", JStr(mode(rows, lo.ver, hi.ver))),
+      ("upgrade", JStr(up)),
+      ("downgrade", JStr(down)),
+      ("edge", JStr(h)),
+      ("loss", JArr(map(JStr, hi.loss))),
+    ])
+  Ok((h, doc))
+
+fn steps(context, family, ts, newest : StepInfo) =
+  match ts of
+    lo :: hi :: rest =>
+      let (hashes, edges, routes) = steps(context, family, Cons(hi, rest), newest)?
+      let (h, doc) = segment(context, family, lo, hi)?
+      let chain = Cons(h, hashes)
+      let (name, rows) = family
+      let how = mode(rows, lo.ver, newest.ver)
+      let longer =
+        if hi.ver == newest.ver || how == "default" then
+          routes
+        else
+          let digest = tagged(
+              "prism-stable-migration-route-v1",
+              Cons(name, Cons(lo.shape, Cons(newest.shape, chain))),
+            )
+          Cons(
+              JObj([
+                  ("from", JStr(lo.ver)),
+                  ("to", JStr(newest.ver)),
+                  ("mode", JStr(how)),
+                  ("edges", JArr(map(JStr, chain))),
+                  ("route", JStr(digest)),
+                ]),
+              routes,
+            )
+      Ok((chain, Cons(doc, edges), longer))
+    _ => Ok(([], [], []))
+
+fn families(context, items) =
+  match items of
+    [] => Ok([])
+    IStable { name = name, rungs = rs, migrations = ms, .. } :: rest =>
+      let more = families(context, rest)?
+      match ms of
+        [] => Ok(more)
+        _ =>
+          let ts = lock_steps(name, rs)?
+          let Some(newest) = last(ts) else Err("empty stable family")
+          let (_, edges, routes) = steps(context, (name, ms), ts, newest)?
+          Ok(
+              Cons(
+                  (
+                      name,
+                      JObj([
+                          ("rungs", JArr(map(rung, ts))),
+                          ("edges", JArr(edges)),
+                          ("routes", JArr(routes)),
+                        ]),
+                    ),
+                  more,
+                ),
+            )
+    _ :: rest => families(context, rest)
+
+fn compared(doc) =
+  match doc of
+    JObj(rows) =>
+      let fields = map(
+          \((k, v)) -> (k, compared(v)),
+          filter(\((k, _)) -> k /= "mode" && k /= "loss", rows),
+        )
+      JObj(sort_by(\(a, b) -> cmp(fst(a), fst(b)), fields))
+    JArr(xs) => JArr(map(compared, xs))
+    _ => doc
+
+-- | Preview a new lock, verify a committed one, or accept an explicit update.
+pub fn stable_lock(file, roots, accept) =
+  let Ok(items) = parse_written(read_file(file)) else Err("cannot parse {file}")
+  let rows = families((file, roots), items)?
+  let dest = "{file}.stable-lock"
+  let doc = JObj([
+      ("format", JStr("prism-stable-lock-manifest-v1")),
+      ("families", JObj(rows)),
+    ])
+  if file_exists(dest) && not(accept) then
+    let old = packet(read_file(dest))?
+    if encode(compared(old)) /= encode(compared(doc)) then
+      Err("stable migration lock drift in {file}")
+    else
+      println("{file}: locked families verified")
+      Ok(())
+  else
+    match rows of
+      [] =>
+        println("{file}: no stable migrations to lock")
+        Ok(())
+      _ =>
+        let text = "{encode(doc)}\n"
+        if accept then
+          publish_text(dest, text)
+        else
+          print(text)
+          Ok(())
+
+fn badge_at(tokens, r : Rung) =
+  let inside = filter(
+      \(t : Token) -> t.span.lo >= r.span.lo && t.span.hi <= r.span.hi,
+      tokens,
+    )
+  match (r.frozen, reverse(inside)) of
+    (Some(_), _ :: marker :: _) => marker.span.lo
+    (None, _) => r.span.hi
+    _ => reject("missing frozen badge")
+
+fn reseat(tokens, text, item) =
+  match item of
+    IStable { name = name, rungs = rs, .. } =>
+      let ts = or_reject(lock_steps(name, rs))
+      let Some(current) = last(ts) else reject("empty stable family")
+      foldl(
+          \(s, pair) -> mark(tokens, s, current.ver, pair),
+          text,
+          reverse(zip(rs, ts)),
+        )
+    _ => text
+
+fn mark(tokens, text, current, pair : (Rung, StepInfo)) =
+  let (r, t) = pair
+  let badge =
+    if t.ver == current then
+      ""
+    else
+      " frozen \"{t.shape}\""
+  splice(text, badge_at(tokens, r), r.span.hi, badge)
+
+-- | Only explicit acceptance can reseat shipped rungs. Keep current rungs open.
+pub fn wire_goldens(file, accept) =
+  if not(file_exists(file)) then
+    Err("missing source {file}")
+  elif not(accept) then
+    println("wire: pass --accept to reseat the goldens in {file}")
+    Ok(())
+  else
+    update_badges(file)
+
+fn update_badges(file) =
+  let text = read_file(file)
+  let Ok(items) = parse_written(text) else Err("invalid stable source")
+  let Ok(raw) = lex_raw(text) else Err("invalid stable tokens")
+  let edited = attempt(
+      \() -> foldl(\(s, i) -> reseat(raw.tokens, s, i), text, reverse(items)),
+    )?
+  let Ok(out) = format(edited) else Err("could not reseat stable badges")
+  if out == text then
+    Ok(())
+  else
+    publish_text(file, out)

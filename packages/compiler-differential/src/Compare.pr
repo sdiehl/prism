@@ -2,13 +2,13 @@
 import Routes (Route)
 import Interpret (observation, recording)
 import Data.List (append, reverse)
-import Data.String (str_join)
+import Data.String (str_join, index_of)
 import Variants (group_literal)
 import Test.Metamorphic (check_law)
 import Test.Observation (observe, compare_output, completed, first_byte)
 import Test.Differential (Verdict, Agree, Different, Inconclusive, compare_case)
 import Path (path_str, join, relative, path)
-import Proc (Outcome, Exited, Clean, SetVar, command)
+import Proc (NoInput, Outcome, Exited, Clean, SetVar, command, text)
 import Temp (with_temp_dir)
 import Filesystem (run_filesystem, explain, write_text)
 
@@ -38,6 +38,7 @@ type Action
   = Inspect(List(String))
   | Build(List(String))
   | Interpret(List(String))
+  | Evaluate(List(String))
 
 let kibibyte = 1024
 
@@ -47,9 +48,15 @@ let output_limit = output_mib * kibibyte * kibibyte
 
 let compile_ms = 30000
 
+-- Large recursive programs run in the Core machine, including trace replay.
+let evaluation_ms = 180000
+
 let execution_ms = 3000
 
 fn invoke(dir, search, program, argv, timeout) =
+  invoke_with(dir, search, program, argv, timeout, NoInput)
+
+fn invoke_with(dir, search, program, argv, timeout, stream) =
   let cmd = command(program, argv)
   let home = path_str(dir)
   let vars = [
@@ -62,7 +69,7 @@ fn invoke(dir, search, program, argv, timeout) =
       SetVar("TZ", "UTC"),
     ]
   observe(
-      { cmd | directory = Some(dir), base_env = Clean, env_edits = vars },
+      { cmd | input = stream, directory = Some(dir), base_env = Clean, env_edits = vars },
       timeout,
       output_limit,
     )
@@ -81,15 +88,44 @@ fn rejection(o : Outcome) =
   else
     Failed("build {show(o.status)}")
 
-fn run_one(t : Tools, compiler, dir, task) =
+fn run_one(t : Tools, compiler, dir, task, stream) =
   match task of
     Inspect(argv) => Finished(invoke(dir, t.search, compiler, argv, compile_ms))
     Build(argv) =>
       let built = invoke(dir, t.search, compiler, argv, compile_ms)
       if built.status == Exited(0) then
-        Finished(invoke(dir, t.search, "./program", [], execution_ms))
+        Finished(
+            invoke_with(dir, t.search, "./program", [], execution_ms, stream),
+          )
       else
         rejection(built)
+    Evaluate(flags) =>
+      let checked =
+        invoke(dir, t.search, compiler, ["check", "Input.pr"], compile_ms)
+      if checked.status /= Exited(0) then
+        rejection(checked)
+      else
+        let argv =
+          "exec" :: "interpret" :: "--live" :: append(flags, ["Input.pr"])
+        let ran =
+          invoke_with(dir, t.search, compiler, argv, evaluation_ms, stream)
+        if ran.status == Exited(0) then
+          Finished(ran)
+        else
+          let detail =
+            match text(ran.err) of
+              Some(message) => message
+              None => "invalid diagnostic"
+          -- A guest may exit nonzero. Timeouts and evaluator refusals
+          -- remain inconclusive rather than satisfying a guest exit oracle.
+          let guest_exit =
+            match ran.status of
+              Exited(_) => index_of("Input.pr: error[", detail) < 0
+              _ => false
+          if guest_exit then
+            Finished(ran)
+          else
+            Failed("Core evaluator stopped {show(ran.status)}: {detail}")
     Interpret(flags) =>
       let checked =
         invoke(dir, t.search, compiler, ["check", "Input.pr"], compile_ms)
@@ -98,7 +134,7 @@ fn run_one(t : Tools, compiler, dir, task) =
       else
         let argv =
           "run" :: "--record" :: recording :: append(flags, ["Input.pr"])
-        let ran = invoke(dir, t.search, compiler, argv, compile_ms)
+        let ran = invoke_with(dir, t.search, compiler, argv, compile_ms, stream)
         match observation(checked, ran) of
           Ok(o) => Finished(o)
           Err(e) => Failed(e)
@@ -146,21 +182,21 @@ fn compare_ir(a : Outcome, b : Outcome) =
   else
     Different("LLVM")
 
-fn run_in(t : Tools, compiler, dir, input, task) =
+fn run_in(t : Tools, compiler, dir, input, task, stream) =
   let file = join(dir, relative(["Input.pr"]))
   match write_text(file, input) of
     Err(e) => Failed(explain(e))
-    Ok(_) => run_one(t, compiler, dir, task)
+    Ok(_) => run_one(t, compiler, dir, task, stream)
 
 fn isolated(t, compiler, input, reference) =
-  trial(t, compiler, input, action(t.mode, reference))
+  trial(t, compiler, input, action(t.mode, reference), NoInput)
 
-fn trial(t, compiler, input, task) =
+fn trial(t, compiler, input, task, stream) =
   match path("/tmp") of
     Err(_) => Failed("temporary root")
     Ok(parent) =>
       let attempt = run_filesystem(
-          \() -> with_temp_dir(parent, "diff", \(dir) -> run_in(t, compiler, dir, input, task)),
+          \() -> with_temp_dir(parent, "diff", \(dir) -> run_in(t, compiler, dir, input, task, stream)),
         )
       match attempt of
         Ok(v) => v
@@ -181,9 +217,11 @@ fn judge(mode, x, y) =
     (Rejected(a), Finished(o)) => build_difference("left", a, o)
     (Finished(o), Rejected(b)) => build_difference("right", b, o)
 
-fn run_route(t : Tools, input, r : Route) =
+fn run_route(t : Tools, input, r : Route, stream) =
   if r.name == "interpreter" then
-    trial(t, t.left, input, Interpret(r.flags))
+    trial(t, t.left, input, Interpret(r.flags), stream)
+  elif r.name == "evaluator" then
+    trial(t, t.right, input, Evaluate(r.flags), stream)
   else
     -- Keep the stack allocator for the native route in recorded cases.
     let backend =
@@ -192,7 +230,15 @@ fn run_route(t : Tools, input, r : Route) =
       else
         r.name
     let argv = "build" :: "--backend" :: backend :: append(r.flags, ["Input.pr", "-o", "program"])
-    trial(t, t.right, input, Build(argv))
+    trial(t, t.right, input, Build(argv), stream)
+
+-- | A frozen observation catches a shared miscompilation. A build refusal
+-- cannot stand in for an expected nonzero exit from the guest.
+pub fn compare_expected(t, input, route, stream, expected) =
+  match run_route(t, input, route, stream) of
+    Finished(o) => compare_pair(Execute, expected, o)
+    Rejected(status) => Different("build rejected {status}")
+    Failed(reason) => Inconclusive(reason)
 
 -- Compare the first successful execution with each other route. Retain
 -- the pair as well as the observed byte or exit status during reduction.
@@ -226,7 +272,7 @@ fn matrix(t, input, routes : List(Route), runs, rejected) =
   match routes of
     [] => verdict(runs, rejected)
     r :: rest =>
-      match run_route(t, input, r) of
+      match run_route(t, input, r, NoInput) of
         Finished(o) =>
           if completed(o) then
             matrix(t, input, rest, (r.name, o) :: runs, rejected)

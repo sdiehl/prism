@@ -1,0 +1,6 @@
+$ compiler check Good.pr
+status Proc.Exited(0)
+balance clean
+stdout:
+
+stderr:

@@ -1,0 +1,21 @@
+effect Ask
+  ask() : Int
+
+fn left(x) = x + 1
+
+fn right(x) = x - 1
+
+fn choose(x : Int) =
+  let y =
+    if x > 0 then
+      left(x)
+    else
+      right(x)
+  ask() + y
+
+fn main() =
+  let n =
+    handle choose(3) with
+      ask() resume k => k(38)
+      return x => x
+  println(n)

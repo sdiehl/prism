@@ -1,0 +1,692 @@
+-- | Seed, check and generalize mutually recursive declarations.
+
+import Control.Fresh (Fresh)
+import Control.Writer (run_writer)
+import Control.Solve (Solve)
+import Data.Map (map_empty, map_lookup, map_insert, map_member)
+import Data.Maybe (unwrap_or)
+import Data.Graph (graph_scc, graph_from_edges)
+import Data.Foldable (length, any, elem)
+import Data.List (..)
+import Data.Name (bound_name, name_id)
+import Data.String (starts_with)
+import Syntax.Walk (expr_universe)
+import Syntax.Ast (..)
+import Solve (..)
+import Json (Json, JInt, JNull, JArr, JObj, JStr, encode)
+import Infer.Environment (
+  CtorInfo, Constructors, index_ctors, Global, EnvEntry, BValue, BGiven,
+  BClosed, env_put, mono, scope_classes, Inputs, InferScope, string_member,
+  int_member, Goal, indexed_globals, type_scope
+)
+import Infer.Annotation (
+  AnnotationNames, param_rowvars, nominal_name, annot_ty_of, declared_row_of,
+  annotation_names, used_binders, written_row_residuals
+)
+import Infer.Mobility (mobility_check)
+import Infer.Eligibility (
+  param_ty_list, variable_names, without_params, can_check
+)
+import Infer.Instance (
+  Evidence, Performed, NodeType, CellOps, Aliased, LetScheme, evidence_use,
+  evidence_rule, default_int, Inferred, goal_of, constraint_key, publish,
+  insert_use, prove
+)
+import Infer.Expression (remove_layer, in_context, infer_annot_params)
+
+-- Named universals must survive solving as distinct, unconstrained tails.
+-- Inference holes may share or close, and never consume a rigid identity.
+fn rigid_site(decl : Decl, name) =
+  let params = filter(\(p) -> elem(name, param_rowvars(p)), decl.params)
+  let names = map(\(p) -> p.name, params)
+  let sites = concat_map(
+      \(e) -> match e.node of { ECall(Sp { node = EVar(n), .. }, _) if elem(n, names) => [e.span], EVar(n) if elem(n, names) => [e.span], _ => [] },
+      expr_universe(decl.body),
+    )
+  unwrap_or(decl.span, head(sites))
+
+fn check_rigid_rows(
+  decl : Decl,
+  rows : List((String, Tail)),
+  seen : List(Int)
+) : Unit ! {Solve(Sol), TcFail} =
+  match rows of
+    [] => ()
+    (name, seed) :: rest =>
+      if starts_with("_", name) then
+        check_rigid_rows(decl, rest, seen)
+      else
+        let solved = zonk_row(row_open([], seed))
+        match (solved.labels, solved.tail) of
+          ([], TailMeta(id)) =>
+            if int_member(id, seen) then
+              fail_at(
+                  "E1998",
+                  rigid_site(decl, name),
+                  "aliased signature row {name}",
+                )
+            else
+              check_rigid_rows(decl, rest, Cons(id, seen))
+          _ =>
+            fail_at(
+                "E1998",
+                rigid_site(decl, name),
+                "constrained signature row {name}",
+              )
+
+-- | Infer a declaration in its surrounding environment.
+pub fn infer_decl(
+  decl : Decl,
+  constant : Bool,
+  env : List(EnvEntry),
+  ctors : List(CtorInfo)
+) : Result(Inferred, TcError) ! {Fresh} =
+  run_tc(\() -> infer_decl_action(decl, constant, env, ctors))
+
+fn infer_decl_action(
+  decl : Decl,
+  constant : Bool,
+  env : List(EnvEntry),
+  ctors : List(CtorInfo)
+) : Inferred ! {Solve(Sol), TcFail, Fresh} =
+  let seed = seed_decl(decl, constant, env)
+  let scope = Cons(seed_binding(seed), env)
+  finish_decl(seed, check_seed(seed, scope, ctors), env, ctors)
+
+-- The parameters, result and latent row stay live until all bodies in the
+-- component have constrained them. Only then can a member be generalized.
+type Seed = Seed {
+  decl: Decl,
+  annotation: AnnotationNames,
+  goals: List(Goal),
+  params: List(VTy),
+  locals: List(EnvEntry),
+  result: VTy,
+  ambient: Solve.Row,
+  signature: VTy
+}
+
+fn seed_decl(
+  decl : Decl,
+  constant : Bool,
+  env : List(EnvEntry)
+) : Seed ! {Solve(Sol), TcFail, Fresh} =
+  let raw = annotation_names(decl)
+  let annotation = { raw | tys = append(raw.tys, type_scope(env)) }
+  let assumptions = map(\(c) -> goal_of(c, annotation.tys), decl.constraints)
+  annotated_seed(decl, constant, annotation, assumptions)
+
+-- | Prepare a declaration for checking against its written signature.
+pub fn annotated_seed(
+  decl : Decl,
+  constant : Bool,
+  annotation : AnnotationNames,
+  assumptions : List(Goal)
+) : Seed ! {Solve(Sol), TcFail, Fresh} =
+  let (params, local) =
+    infer_annot_params(decl.params, [], annotation.tys, annotation.rows)
+  let result =
+    match decl.ret of
+      Some(ty) => annot_ty_of(ty, annotation.tys, annotation.rows)
+      None => fresh_ty_meta()
+  let ambient = row_open([], fresh_row_meta())
+  let self_ty =
+    if constant then
+      result
+    else
+      v_fun(params, c_ret(result, ambient))
+  Seed {
+    decl = decl,
+    annotation = annotation,
+    goals = assumptions,
+    params = params,
+    locals = local,
+    result = result,
+    ambient = ambient,
+    signature = self_ty
+  }
+
+fn seed_binding(seed : Seed) : EnvEntry =
+  let d = seed.decl
+  let annotated = length(concat_map(param_ty_list, d.params))
+    == length(d.params)
+    && (match d.ret of { Some(_) => true, None => false })
+  let variables =
+    if annotated then
+      seed.annotation.tyvars
+    else
+      []
+  let visible =
+    Scheme { tyvars = variables, rowvars = [], body = seed.signature }
+  BValue(d.name, visible, Global(d.name), seed.goals)
+
+-- | Check a seeded declaration and collect its evidence.
+pub fn check_seed(
+  seed : Seed,
+  env : List(EnvEntry),
+  ctors : List(CtorInfo)
+) : List(Evidence) ! {Solve(Sol), TcFail, Fresh} =
+  check_body(seed, env, index_ctors(ctors), false)
+
+-- | Check the body against the result and effects of its seed.
+pub fn check_body(
+  seed : Seed,
+  env : List(EnvEntry),
+  ctors : Constructors,
+  record : Bool
+) : List(Evidence) ! {Solve(Sol), TcFail, Fresh} =
+  let decl = seed.decl
+  let result = seed.result
+  let ambient = seed.ambient
+  let annotation = seed.annotation
+  let self_env = append(seed.locals, env)
+  let context =
+    match decl.ret of
+      Some(_) => Some(result)
+      None => None
+  let declared =
+    match decl.eff of
+      Some(row) => declared_row_of(row, annotation.tys, annotation.rows).labels
+      None => []
+  let scope =
+    InferScope {
+      record_types = record,
+      inputs = Inputs {
+        params = seed.params,
+        result = result,
+        rows = annotation.rows,
+        ambient = ambient.tail,
+        declared = declared
+      },
+      env = Cons(BGiven(seed.goals), self_env),
+      constructors = ctors,
+      names = annotation.tys
+    }
+  let (body_ty, evidence) =
+    run_writer(\() -> in_context(decl.body, context, ambient, scope))
+  unify_v(body_ty, result)
+  check_contract(seed, scope)
+  evidence
+
+-- Contracts have their own pure scope. Their witnesses are never consumed
+-- by the runtime body. Proving the propositions belongs to the verifier.
+fn check_contract(seed : Seed, scope : InferScope) =
+  let d = seed.decl
+  -- Ranking measures are verified separately from runtime contracts.
+  match (d.reqs, d.enss) of
+    ([], []) => ()
+    _ =>
+      let local = { scope | env = seed.locals, record_types = false }
+      let _pre = map(\(e) -> obligation(e, VBool, local), d.reqs)
+      let _post = map(
+          \(c : Ensure) -> obligation(c.expr, VBool, { local | env = env_put(c.binder, mono(seed.result), seed.locals) }),
+          d.enss,
+        )
+      ()
+
+fn obligation(e, ty, scope) =
+  let _checked =
+    run_writer(\() -> in_context(e, Some(ty), row_closed([]), scope))
+  ()
+
+-- A scheme follows the final node of its right-hand side. Or-pattern
+-- expansion can repeat both the same spelling and the same source span.
+fn record_scheme(acc : (Int, Map(Int, Scheme)), event : Evidence) =
+  let (count, index) = acc
+  match event of
+    NodeType(_, _) => (count + 1, index)
+    LetScheme(_, scheme) => (count, map_insert(count, scheme, index))
+    _ => acc
+
+fn typed_node(e : Evidence) : List((Sp(Expr), VTy)) =
+  match e of
+    NodeType(sp, t) => [(sp, t)]
+    _ => []
+
+-- | Solve the remaining obligations and generalize the declaration.
+pub fn finish_decl(
+  seed : Seed,
+  evidence : List(Evidence),
+  env : List(EnvEntry),
+  ctors : List(CtorInfo)
+) : Inferred ! {Solve(Sol), TcFail, Fresh} =
+  finish_body(seed, evidence, env, false, ctors)
+
+fn effect_site(events : List(Evidence), residual : List(Label)) =
+  head(
+      concat_map(
+          \(event) -> match event of { Performed(at, labels) if any(\(l) -> elem(l, residual), labels) => [at], _ => [] },
+          events,
+        ),
+    )
+
+-- | Finalize inference, optionally retaining expression evidence.
+pub fn finish_body(
+  seed : Seed,
+  evidence : List(Evidence),
+  env : List(EnvEntry),
+  record : Bool,
+  ctors : List(CtorInfo)
+) : Inferred ! {Solve(Sol), TcFail, Fresh} =
+  let _defaults = map(default_int, evidence)
+  finish_defaulted(seed, evidence, env, record, ctors)
+
+fn finish_defaulted(
+  seed : Seed,
+  evidence : List(Evidence),
+  env : List(EnvEntry),
+  record : Bool,
+  ctors : List(CtorInfo)
+) : Inferred ! {Solve(Sol), TcFail, Fresh} =
+  let decl = seed.decl
+  let annotation = seed.annotation
+  let ambient = seed.ambient
+  let self_ty = seed.signature
+  let params = seed.params
+  let assumptions = seed.goals
+  check_declared_row(decl, annotation.tys, annotation.rows, ambient, evidence)
+  check_rigid_rows(decl, annotation.rows, [])
+  if decl.is_replayable then
+    let allowed = [
+        "Console",
+        "FileSystem",
+        "Random",
+        "Env",
+        "Clock",
+        "Output",
+        "Exn",
+        "Fail",
+      ]
+    match (filter(
+          \(l : Label) -> not(elem(l.name, allowed)),
+          zonk_row(ambient).labels,
+        )) of
+      [] => ()
+      bad :: _ => fail_at("E1998", decl.span, "unrecordable effect {bad.name}")
+  check_lent(decl, zonk_row(ambient), zonk_v(VTuple(Cons(seed.result, params))))
+  mobility_check(decl, evidence, ctors, env, annotation.tys)
+  let written = written_row_residuals(annotation.rows)
+  let callbacks = free_row_metas_v(zonk_v(VTuple(params)))
+  -- Keep the latent row even when it will be hidden in the report.
+  let latent = free_row_metas_row(zonk_row(ambient))
+  let keep = append(written, append(callbacks, latent))
+  let nodes =
+    if record then
+      concat_map(typed_node, evidence)
+    else
+      []
+  let (inferred, witnesses) =
+    generalize_with_nodes(close_rows_v_except(keep, self_ty), map(snd, nodes))
+  let vars =
+    append(inferred.tyvars, used_binders(annotation.tyvars, inferred.body))
+  let qualified =
+    map(\(g) -> { g | cls = nominal_name(g.cls, annotation.tys) }, assumptions)
+  Inferred {
+    cells = if record
+      then concat_map(
+          \(event) -> match event of { CellOps(c) => [c], _ => [] },
+          evidence,
+        )
+      else [],
+    aliases = if record
+      then concat_map(
+          \(event) -> match event of { Aliased(a) => [a], _ => [] },
+          evidence,
+        )
+      else [],
+    lets = if record
+      then snd(foldl(record_scheme, (0, map_empty), evidence))
+      else map_empty,
+    nodes = zip(map(fst, nodes), witnesses),
+    qualified = qualified,
+    scheme = { inferred | tyvars = vars },
+    predicates = assumptions,
+    constraints = map(\(g) -> constraint_key(g, annotation.tyvars), qualified),
+    rules = concat_map(evidence_rule, evidence),
+    proofs = prove(
+        foldr(insert_use, [], concat_map(evidence_use, evidence)),
+        assumptions,
+        scope_classes(env),
+        [],
+      )
+  }
+
+-- The caller keeps ownership of a borrowed argument across the call, so a
+-- function taking one must be provably pure. A row whose tail is shared
+-- with a parameter or the result forwards effects that can suspend.
+fn check_lent(decl : Decl, row : Solve.Row, interface : VTy) : Unit ! {TcFail} =
+  if any(\(p : Param) -> p.is_borrow, decl.params) then
+    let shared =
+      match row.tail of
+        TailMeta(id) => int_member(id, free_row_metas_v(interface))
+        _ => false
+    if not(length(row.labels) == 0) then
+      fail_at(
+          "E5003",
+          decl.span,
+          "effects beside a borrowed parameter: {show_row(row)}",
+        )
+    elif shared then
+      fail_at(
+          "E5012",
+          decl.span,
+          "forwarded effects beside a borrowed parameter",
+        )
+
+-- An effect-row annotation is an upper bound, not the reported row: what a
+-- declaration performs is read off its body, and the annotation only says the
+-- body may not perform more than this. So the row is inferred open, settled
+-- closed, and then checked for admission, never used as the answer.
+fn check_declared_row(
+  decl : Decl,
+  names : List((String, VTy)),
+  rows : List((String, Tail)),
+  ambient : Solve.Row,
+  evidence : List(Evidence)
+) : Unit ! {Fresh, Solve(Sol), TcFail} =
+  match decl.eff of
+    None => ()
+    Some(row) =>
+      let actual = zonk_row(ambient)
+      let allowed = declared_row_of(row, names, rows)
+      match row.tail of
+        Some(name) if name == "_" => ()
+        Some(name) if starts_with("_", name) =>
+          match assoc_get(rows, name) of
+            None => ()
+            Some(seed) =>
+              let residual = foldl(
+                  \(r, label) -> remove_layer(r, label.name),
+                  actual,
+                  allowed.labels,
+                )
+              unify_row(row_open([], seed), residual)
+        promised =>
+          handle row_absorb(allowed, row_closed(actual.labels)) with
+            never tc_abort(err) =>
+              match err of
+                RowMismatch(a, b) if promised /= None =>
+                  let allowed_names = map(\(l) -> l.name, allowed.labels)
+                  let extra = filter(
+                      \(l) -> not(elem(l.name, allowed_names)),
+                      actual.labels,
+                    )
+                  match effect_site(evidence, extra) of
+                    Some(at) => tc_fail(RowMismatchAt(at.lo, at.hi, a, b))
+                    None => tc_fail(err)
+                _ => tc_fail(err)
+            return _ => ()
+          check_forwarded_tail(actual.tail, rows, promised, decl)
+
+-- An ambient tail reachable from a named callback must be the tail
+-- promised by the declaration. A fresh residual can still default closed.
+fn check_forwarded_tail(
+  actual : Tail,
+  rows : List((String, Tail)),
+  promised : Option(String),
+  decl : Decl
+) : Unit ! {Solve(Sol), TcFail} =
+  match rows of
+    [] => ()
+    (name, seed) :: rest =>
+      let tail = zonk_row(row_open([], seed)).tail
+      if (not(starts_with("_", name))
+          && tail == actual
+          && not(promised == Some(name))) then
+        fail_at("E1998", decl.span, "undeclared forwarded row {name}")
+      else
+        check_forwarded_tail(actual, rest, promised, decl)
+
+-- | Preserve every binder, including a latent tail omitted by the printer.
+pub fn wire_scheme(s : Scheme) : String = encode_scheme(s, map_empty)
+
+-- | Alpha-normalize quantified names without changing the solver supply.
+-- Negative indices cannot collide with nested binders from Fresh.
+pub fn interface_packet(info : Inferred) =
+  let s = info.scheme
+  let goals = map(\(g) -> VCon(g.cls, [g.arg]), info.predicates)
+  let keys = append(
+      map(\(b) -> name_id(bound_name(b)), s.tyvars),
+      map(\(b) -> name_id(bound_name(b)), s.rowvars),
+    )
+  let (_, ids) = foldl(
+      \(state, key) -> (fst(state) - 1, map_insert(key, fst(state), snd(state))),
+      (-1, map_empty),
+      keys,
+    )
+  encode_scheme({ s | body = VTuple(Cons(s.body, goals)) }, ids)
+
+fn wire_id(ids, key) = JInt(unwrap_or(key, map_lookup(key, ids)))
+
+fn encode_scheme(s : Scheme, ids : Map(Int, Int)) : String =
+  encode(JArr([
+      JArr(map(\(b) -> wire_id(ids, name_id(bound_name(b))), s.tyvars)),
+      JArr(map(\(b) -> wire_id(ids, name_id(bound_name(b))), s.rowvars)),
+      wire_type(ids, s.body),
+    ]))
+
+fn wire_type(ids : Map(Int, Int), t : VTy) : Json =
+  match t of
+    VInt => JStr("Int")
+    VNat(n) => JObj([("Nat", JInt(n))])
+    VFloat => JStr("Float")
+    VBool => JStr("Bool")
+    VUnit => JStr("Unit")
+    VString => JStr("Str")
+    VCon(name, args) =>
+      JObj([
+          (
+              "Con",
+              JArr([JStr(name), JArr(map(\(x) -> wire_type(ids, x), args))]),
+            ),
+        ])
+    VApp(head, args) =>
+      JObj([
+          (
+              "App",
+              JArr([
+                  wire_type(ids, head),
+                  JArr(map(\(x) -> wire_type(ids, x), args)),
+                ]),
+            ),
+        ])
+    VUsage(body, facts) =>
+      JObj([("Usage", JArr([wire_type(ids, body), JArr(map(JStr, facts))]))])
+    VTuple(items) =>
+      JObj([("Tuple", JArr(map(\(x) -> wire_type(ids, x), items)))])
+    VRowForall(b, body) =>
+      JObj([
+          (
+              "ForallRow",
+              JArr([
+                  wire_id(ids, name_id(bound_name(b))),
+                  wire_type(ids, body),
+                ]),
+            ),
+        ])
+    VForall(b, body) =>
+      JObj([
+          (
+              "Forall",
+              JArr([
+                  wire_id(ids, name_id(bound_name(b))),
+                  wire_type(ids, body),
+                ]),
+            ),
+        ])
+    VVar(v) => JObj([("Var", wire_id(ids, name_id(v)))])
+    VRow(r) => JObj([("Row", JArr(wire_row(ids, r)))])
+    VThunk(CFun(params, CRet(result, row))) =>
+      JObj([
+          (
+              "Fun",
+              JArr(Cons(JArr(map(\(x) -> wire_type(ids, x), params)), append(wire_row(ids, row), [
+                  wire_type(ids, result),
+                ]))),
+            ),
+        ])
+    VThunk(_) => JStr("unsupported computation")
+    VMeta(_) => JStr("unsolved type")
+
+fn wire_row(ids : Map(Int, Int), row : Solve.Row) : List(Json) =
+  let tail =
+    match row.tail of
+      TailClosed => JNull
+      TailVar(v) => wire_id(ids, name_id(v))
+      TailMeta(_) => JStr("unsolved row")
+  let labels = map(
+      \(l) -> JArr([JStr(l.name), JArr(map(\(x) -> wire_type(ids, x), l.args))]),
+      row.labels,
+    )
+  [JArr(labels), tail]
+
+-- | Version of the structural scheme encoding.
+pub fn scheme_contract() : String = "prism-scheme-structural-v6"
+
+fn edges_of(
+  d : Decl,
+  index : Map(String, List((Decl, Bool)))
+) : List((String, String)) =
+  let refs = without_params(d.params, variable_names(d.body))
+  let edges = filter(\(n) -> map_member(n, index), refs)
+  map(\(n) -> (d.name, n), Cons(d.name, edges))
+
+-- Keep duplicate declarations in source order until diagnostics have run.
+fn index_decl(
+  index : Map(String, List((Decl, Bool))),
+  entry : (Decl, Bool)
+) : Map(String, List((Decl, Bool))) =
+  let name = fst(entry).name
+  let existing = unwrap_or([], map_lookup(name, index))
+  map_insert(name, Cons(entry, existing), index)
+
+-- | Group declarations by mutual dependency.
+pub fn components(ds : List((Decl, Bool))) : List(List((Decl, Bool))) =
+  let index = foldl(index_decl, map_empty, reverse(ds))
+  let edges = concat_map(\(p) -> edges_of(fst(p), index), ds)
+  let groups = graph_scc(graph_from_edges(edges))
+  -- Most groups are singletons. Only a mutual group needs to recover
+  -- declaration order from the graph's alphabetically sorted names.
+  map(\(group) -> group_decls(group, index, ds), groups)
+
+fn group_decls(
+  group : List(String),
+  index : Map(String, List((Decl, Bool))),
+  ds : List((Decl, Bool))
+) : List((Decl, Bool)) =
+  match group of
+    [name] => unwrap_or([], map_lookup(name, index))
+    _ => filter(\(p) -> string_member(fst(p).name, group), ds)
+
+fn infer_component(
+  group : List((Decl, Bool)),
+  env : List(EnvEntry),
+  ctors : Constructors,
+  record : Bool
+) : List((String, Inferred)) ! {Solve(Sol), TcFail, Fresh} =
+  infer_group_nodes(
+      map(
+          \(p) -> SourceDecl { decl = fst(p), constant = snd(p), scope = env, ctors = ctors, display = None },
+          group,
+        ),
+      record,
+    )
+
+-- | Infer mutually recursive declarations together.
+pub fn infer_group(inputs : List(SourceDecl)) : List((String, Inferred)) ! {Solve(Sol), TcFail, Fresh} =
+  infer_group_nodes(inputs, false)
+
+-- | Infer a recursive group with optional per-expression evidence.
+pub fn infer_group_nodes(
+  inputs : List(SourceDecl),
+  record : Bool
+) : List((String, Inferred)) ! {Solve(Sol), TcFail, Fresh} =
+  let seeds = map(\(d) -> seed_decl(d.decl, d.constant, d.scope), inputs)
+  let recursive = map(seed_binding, seeds)
+  let pairs = zip(seeds, inputs)
+  let checked = map(
+      \(p) -> check_body(fst(p), append(recursive, Cons(BClosed, snd(p).scope)), snd(p).ctors, record),
+      pairs,
+    )
+  -- A numeric use in a sibling can still constrain a shared parameter.
+  -- Commit every default before quantifying any member of this component.
+  let _defaults = map(\(events) -> map(default_int, events), checked)
+  map(
+      \(p) -> finish_input(fst(fst(p)), snd(fst(p)), snd(p), record),
+      zip(pairs, checked),
+    )
+
+fn finish_input(
+  seed : Seed,
+  input : SourceDecl,
+  evidence : List(Evidence),
+  record : Bool
+) : (String, Inferred) ! {Solve(Sol), TcFail, Fresh} =
+  (
+      seed.decl.name,
+      finish_defaulted(
+          seed,
+          evidence,
+          input.scope,
+          record,
+          input.ctors.ordered,
+        ),
+    )
+
+-- | Check declaration groups in dependency order.
+pub fn check_components(groups, env, ctors) =
+  check_groups(groups, env, index_ctors(ctors), false)
+
+fn check_groups(
+  groups : List(List((Decl, Bool))),
+  env : List(EnvEntry),
+  ctors : Constructors,
+  record : Bool
+) : List((String, Result(Inferred, TcError))) ! {Fresh} =
+  match groups of
+    [] => []
+    group :: rest =>
+      let eligible = filter(can_check, group)
+      match (run_tc(\() -> infer_component(eligible, env, ctors, record))) of
+        Err(err) =>
+          let failures = map(\(p) -> (fst(p).name, Err(err)), eligible)
+          append(failures, check_groups(rest, env, ctors, record))
+        Ok(done) =>
+          let next = foldl(\(acc, p) -> publish(fst(p), snd(p), acc), env, done)
+          let entries = map(\(p) -> (fst(p), Ok(snd(p))), done)
+          append(entries, check_groups(rest, next, ctors, record))
+
+-- | A declaration paired with the scope in which to check it.
+pub type SourceDecl = SourceDecl {
+  decl: Decl,
+  constant: Bool,
+  scope: List(EnvEntry),
+  ctors: Constructors,
+  display: Option(String)
+}
+
+-- | Infer supporting declarations needed to seed the prelude.
+pub fn support_solutions(
+  decls : List((Decl, Bool)),
+  ctors : List(CtorInfo),
+  base : List(EnvEntry)
+) : List((String, Result(Inferred, TcError))) ! {Fresh} =
+  support_nodes(decls, ctors, base, false)
+
+-- | Retain expression types only when requested by the library reference.
+pub fn support_nodes(decls, ctors, base, record) =
+  check_groups(
+      components(decls),
+      indexed_globals(base),
+      index_ctors(ctors),
+      record,
+    )
+
+-- | Extend the environment with a successfully inferred scheme.
+pub fn publish_solution(
+  env : List(EnvEntry),
+  p : (String, Result(Inferred, TcError))
+) : List(EnvEntry) =
+  match p of
+    (name, Ok(info)) => publish(name, info, env)
+    _ => env

@@ -8,13 +8,8 @@ name: Release
 # Homebrew tap. A `gate` job asserts ci.yml already passed for the tagged commit, so the
 # release only builds + smokes (no full test re-run) and stays fast.
 #
-# The macOS binary loads only dylibs that ship with macOS, so `--version`,
-# `check`, and `run` work on a bare machine; native codegen (`-o`) still shells
-# out to the clang from `brew install llvm@22`. A step below asserts that
-# self-containment holds, because the failure is invisible on a runner that has
-# Homebrew. The Linux binary links the libs from the apt llvm-22 packages and
-# likewise shells out to clang, so it needs llvm-22 installed
-# (`apt-get install llvm-22 clang-22`).
+# After the compiler import, promote the exact qualified CI tarballs. The
+# pinned Rust compiler toolchain applies only to historical source trees.
 on:
   push:
     tags: ['v*']
@@ -26,6 +21,7 @@ concurrency:
   cancel-in-progress: false
 
 permissions:
+  actions: read       # download the qualified build for this exact commit
   contents: write      # create the release and upload assets
   id-token: write      # provenance attestation (OIDC)
   attestations: write  # provenance attestation
@@ -38,20 +34,48 @@ jobs:
   # this commit. Nothing here re-runs the test suite (ci.yml owns correctness); the
   # release only builds + smokes, so tags are fast. Skipped on workflow_dispatch.
   gate:
-    name: main is green
-    if: startsWith(github.ref, 'refs/tags/v')
+    name: Select the release build
+    outputs:
+      run: ${{ steps.compiler.outputs.run }}
+      version: ${{ steps.compiler.outputs.version }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-      - env:
+      - name: Check main before publication
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
           GH_TOKEN: ${{ github.token }}
         run: ./scripts/require-green-ci.sh "${{ github.sha }}"
 
+      - name: Select compiler and check the release version
+        id: compiler
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          if [[ -f compiler/compiler-version ]]; then
+            version=$(cat compiler/compiler-version)
+            # Never promote fork or pull request artifacts. A missing or
+            # expired qualification requires another run on this commit.
+            run=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs?head_sha=$GITHUB_SHA&event=workflow_dispatch&status=success&per_page=100" \
+              --jq '.workflow_runs | map(select(.head_branch == "main" and .head_repository.full_name == .repository.full_name)) | .[0].id // empty')
+            [[ "$run" =~ ^[0-9]+$ ]] || { echo "Dispatch CI on main for $GITHUB_SHA first"; exit 1; }
+            echo "run=$run" >> "$GITHUB_OUTPUT"
+          else
+            version=$(awk -F'"' '/^version *=/ {print $2; exit}' Cargo.toml)
+          fi
+          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
+            test "$GITHUB_REF_NAME" = "v$version"
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
   build:
+    env:
+      VERSION: ${{ needs.gate.outputs.version }}
+      PKG: prism-${{ needs.gate.outputs.version }}-${{ matrix.target }}
     name: ${{ matrix.target }}
     needs: gate
-    # Run on a dispatch (gate skipped) or a tag whose gate passed.
-    if: ${{ always() && (!startsWith(github.ref, 'refs/tags/v') || needs.gate.result == 'success') }}
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -66,39 +90,38 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
-      # The tag must name the version the manifest will ship. Catches a stray
-      # `git tag v0.5.0` while Cargo.toml still says 0.4.0 before anything builds.
-      - name: Tag matches Cargo.toml version
-        if: startsWith(github.ref, 'refs/tags/v')
-        run: |
-          tag="${GITHUB_REF_NAME#v}"
-          manifest="$(grep -m1 '^version' Cargo.toml | sed -E 's/version *= *"(.*)"/\1/')"
-          if [ "$tag" != "$manifest" ]; then
-            echo "tag v$tag does not match Cargo.toml version $manifest"; exit 1
-          fi
-          echo "VERSION=$manifest" >> "$GITHUB_ENV"
+      - name: Restore the qualified compiler archive
+        if: needs.gate.outputs.run != ''
+        uses: actions/download-artifact@v8
+        with:
+          github-token: ${{ github.token }}
+          run-id: ${{ needs.gate.outputs.run }}
+          name: qualified-${{ matrix.os }}
+          path: qualified
 
-      # On a manual dispatch (no tag) take the version straight from the manifest
-      # so the package still names itself correctly.
-      - name: Version from manifest (dispatch)
-        if: ${{ !startsWith(github.ref, 'refs/tags/v') }}
+      - name: Verify the archive and stage its executable for native packages
+        if: needs.gate.outputs.run != ''
         run: |
-          manifest="$(grep -m1 '^version' Cargo.toml | sed -E 's/version *= *"(.*)"/\1/')"
-          echo "VERSION=$manifest" >> "$GITHUB_ENV"
+          python3 compiler/scripts/verify_archive.py qualified --version "$VERSION" \
+            --target "${{ matrix.target }}" --stage target/release
+          cp "qualified/$PKG.tar.gz" "qualified/$PKG.tar.gz.sha256" .
+          python3 compiler/tests/archive.py qualified scripts/install.sh
+          cp target/release/stdlib-merkle-root.txt .
 
-      # Toolchain version + components come from rust-toolchain.toml, so the
-      # release builds with the same pinned rustc as CI.
+      # Only the separate installer requires Cargo after the import.
       - name: Setup Rust toolchain
         run: rustup show
 
       - name: Cache dependencies
         uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: tools/prismup
 
       # macOS: llvm@22 pins the major inkwell links against (llvm22-1); the bare
       # `llvm` formula would drift to 23+ and break the build. It also provides
       # the clang the binary compiles with.
       - name: Install LLVM 22 (macOS)
-        if: runner.os == 'macOS'
+        if: runner.os == 'macOS' && needs.gate.outputs.run == ''
         # Silence the runner's preinstalled aws/tap trust warning (unrelated to us).
         env:
           HOMEBREW_NO_REQUIRE_TAP_TRUST: "1"
@@ -110,7 +133,7 @@ jobs:
 
       # Linux: the same LLVM 22 from the apt.llvm.org snapshot CI builds against.
       - name: Install LLVM 22 (Linux)
-        if: runner.os == 'Linux'
+        if: runner.os == 'Linux' && needs.gate.outputs.run == ''
         run: |
           bash .github/actions/setup-llvm/apt.sh
           sudo apt-get install -y llvm-22-dev libpolly-22-dev clang-22
@@ -120,7 +143,8 @@ jobs:
       # No test run here: the `gate` job already confirmed ci.yml passed for this
       # commit, and the parity oracle is platform-independent, so re-running the
       # full suite per platform is redundant. Just build + smoke.
-      - name: Build release
+      - name: Build the legacy compiler
+        if: needs.gate.outputs.run == ''
         run: cargo build --release
 
       # The standard library's content-addressed Merkle root is platform
@@ -131,7 +155,7 @@ jobs:
       # file argument is an ignored CLI placeholder (`dump stdlib-hash` reads the
       # embedded stdlib, not the file), so any readable `.pr` serves.
       - name: Record stdlib Merkle root
-        if: matrix.target == 'x86_64-unknown-linux-gnu'
+        if: matrix.target == 'x86_64-unknown-linux-gnu' && needs.gate.outputs.run == ''
         run: |
           set -euo pipefail
           root="$(target/release/prism dump stdlib-hash examples/accum.pr | awk '/^root/{print $2}')"
@@ -170,7 +194,8 @@ jobs:
             exit 1
           fi
 
-      - name: Package tarball
+      - name: Package the legacy compiler
+        if: needs.gate.outputs.run == ''
         run: |
           set -euo pipefail
           pkg="prism-${VERSION}-${{ matrix.target }}"
@@ -189,7 +214,8 @@ jobs:
       # run a program end to end, so a broken artifact fails here, not later.
       # main returns Unit so the process exits 0 (a program whose main returns an
       # Int would exit with that value); assert the printed output instead.
-      - name: Smoke test packaged binary
+      - name: Smoke test packaged legacy binary
+        if: needs.gate.outputs.run == ''
         run: |
           printf 'fn main() : Unit ! {IO} =\n  println(42)\n' > /tmp/hello.pr
           "./${PKG}/prism" /tmp/hello.pr -o /tmp/hello
@@ -252,18 +278,16 @@ jobs:
           fi
           echo "PKGUP=$pkgup" >> "$GITHUB_ENV"
 
-      # Linux: also emit deb/rpm via the same `just pkg` used locally. No apk: the
+      # Package the staged compiler without rebuilding it. No apk: the
       # glibc binary can't run on musl; Alpine uses the container image instead.
-      - name: Install nfpm + just (Linux)
+      - name: Install nfpm (Linux)
         if: runner.os == 'Linux'
         run: |
           go install github.com/goreleaser/nfpm/v2/cmd/nfpm@v2.47.0
           echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
-      - uses: extractions/setup-just@v4
-        if: runner.os == 'Linux'
       - name: Build deb/rpm
         if: runner.os == 'Linux'
-        run: just pkg "$VERSION"
+        run: python3 scripts/package.py native "$VERSION"
 
       # Hand the tarball + checksum (and Linux packages) to the single publish job,
       # which uploads every platform to one release.
@@ -382,14 +406,31 @@ jobs:
   # emits amd64 only; it has no per-architecture runners or manifest assembly.
   docker:
     name: Docker image
-    needs: gate
-    if: ${{ always() && (!startsWith(github.ref, 'refs/tags/v') || needs.gate.result == 'success') }}
+    needs: [gate, build]
     runs-on: ubuntu-latest
     permissions:
+      actions: read
       contents: read
       packages: write
     steps:
       - uses: actions/checkout@v7
+      - name: Restore the verified Linux archive
+        if: needs.gate.outputs.run != ''
+        uses: actions/download-artifact@v8
+        with:
+          name: x86_64-unknown-linux-gnu
+          path: packages-linux
+      - name: Stage the same executable for the container
+        if: needs.gate.outputs.run != ''
+        env:
+          VERSION: ${{ needs.gate.outputs.version }}
+        run: |
+          pkg="prism-$VERSION-x86_64-unknown-linux-gnu"
+          mkdir container
+          cp packaging/Dockerfile container/
+          cd packages-linux
+          sha256sum -c "$pkg.tar.gz.sha256"
+          tar -xzf "$pkg.tar.gz" --strip-components=1 -C ../container "$pkg/prism"
       - uses: docker/setup-buildx-action@v4
       - uses: docker/login-action@v4
         if: startsWith(github.ref, 'refs/tags/v')
@@ -411,7 +452,7 @@ jobs:
           DOCKER_BUILD_RECORD_UPLOAD: "false"
           DOCKER_BUILD_SUMMARY: "false"
         with:
-          context: .
+          context: ${{ needs.gate.outputs.run != '' && './container' || '.' }}
           load: ${{ !startsWith(github.ref, 'refs/tags/v') }}
           push: ${{ startsWith(github.ref, 'refs/tags/v') }}
           tags: ${{ steps.meta.outputs.tags }}

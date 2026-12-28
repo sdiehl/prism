@@ -1,0 +1,8 @@
+fn choose(x : Int) =
+  match x of
+    1 | 2 =>
+      let f = \(n) -> n + 1
+      f(x)
+    _ => 0
+
+fn main() = println(choose(1) + choose(2))

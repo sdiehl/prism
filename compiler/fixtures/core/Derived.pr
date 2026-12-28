@@ -1,0 +1,9 @@
+type Tree(a) = Leaf(a) | Fork(Tree(a), Tree(a)) deriving (Eq, Ord, Show)
+
+fn test(x : a, y : a) : Int given Ord(a), Show(a) =
+  if x < y && x == x then
+    str_len(show(x))
+  else
+    0
+
+fn main() = println(test(Fork(Leaf(1), Leaf(2)), Fork(Leaf(2), Leaf(1))))

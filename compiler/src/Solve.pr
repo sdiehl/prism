@@ -1,0 +1,1162 @@
+-- | The type-and-row core of a Prism typechecker, written in Prism.
+--
+-- This library is the Prism-written type-and-row heart of the shadow checker:
+-- the type, row, scheme, and error ADTs, the free-variable collectors, rigid
+-- substitution with composition, metavariable zonking, row normalization, type
+-- and row unification with occurs checks, and generalization and
+-- instantiation. The grammar mirrors the statics sketch: value types and
+-- computation types are split in the call-by-push-value style, a computation
+-- is a returned value with an effect row or a function into a computation, and
+-- rows are unordered multisets of labels over a closed, rigid, or
+-- metavariable tail.
+--
+-- Identities follow the front end's discipline: rigid type and row variables
+-- are branded `Data.Name` identities minted by resolution, never spellings,
+-- and metavariable classes live in a payload-carrying union-find, so solving a
+-- class solves every alias of it. The solver is written in the effects style:
+-- `Control.Solve` carries fresh-meta allocation, substitution lookup, and
+-- class joining as one effect, discharged once at `run_tc` together with the
+-- aborting refusal, so every rule below reads as direct style and the
+-- structural operations stay pure.
+--
+-- ```prism
+-- # import Control.Solve (..)
+-- fn demo() : String ! {Solve(Sol), TcFail} =
+--   let m = fresh_ty_meta()
+--   unify_v(v_fun([VInt], c_ret(m, row_closed([label0("IO")]))), v_fun([VInt], c_ret(VBool, row_closed([label0("IO")]))))
+--   show_vty(zonk_v(m))
+--
+-- fn main() =
+--   match run_tc(\() -> demo()) of
+--     Ok(shown) => println(shown)
+--     Err(_e) => println("no")
+-- ```
+-- ```output
+-- Bool
+-- ```
+
+import Syntax.Source (Span)
+import Control.Solve (
+  Solve, eval_solve, sv_assign, sv_equiv, sv_find, sv_fresh, sv_root, sv_union
+)
+import Control.Fresh (Fresh)
+import Syntax.Ast as A
+import Syntax.Format.Type (fmt_ty)
+import Syntax.Format.Inferred (fmt_inferred, fmt_mismatch)
+import Data.Char (is_lower)
+import Data.Name (Name, Binder, fresh_binder, bound_name, name_id)
+import Data.Foldable (length)
+import Data.List (is_nil, map, reverse, foldl, append, filter, split_at)
+import Data.Map (map_empty, map_delete, map_lookup, map_insert, map_to_list)
+import Data.Set (set_insert, set_member)
+
+-- The two rigid-variable namespaces, branded so a type identity can never
+-- stand where a row identity belongs.
+
+-- | The brand for rigid type-variable identities. A marker type carries no
+-- instances of its own. The payload's instances do the work.
+-- lint: allow(L0203)
+pub type TyVarSpace = TyVarTag
+
+-- | The brand for rigid row-variable identities, distinct from the type-
+-- variable brand so the two can never be confused.
+-- lint: allow(L0203)
+pub type RowVarSpace = RowVarTag
+
+-- Value types, computation types, and rows, in the statics sketch's grammar.
+
+-- | A value type: the primitives, a saturated constructor application, a
+-- tuple, a thunked computation, a rigid variable, or a metavariable class.
+pub type VTy
+  = VInt
+  | VFloat
+  | VBool
+  | VUnit
+  | VString
+  | VNat(Int)
+  | VCon(String, List(VTy))
+  | VRow(Row)
+  | VApp(VTy, List(VTy))
+  | VTuple(List(VTy))
+  | VUsage(VTy, List(String))
+  | VThunk(CTy)
+  | VForall(Binder(TyVarSpace), VTy)
+  | VRowForall(Binder(RowVarSpace), VTy)
+  | VVar(Name(TyVarSpace))
+  | VMeta(Int)
+  deriving (Eq, Show, Traverse)
+
+-- | A computation type: a value returned against an effect row, or a
+-- function from value types into a further computation.
+pub type CTy = CRet(VTy, Row) | CFun(List(VTy), CTy) deriving (Eq, Show)
+
+-- | An effect label: a name applied to value-type arguments.
+pub type Label = Label { name: String, args: List(VTy) } deriving (Eq, Show)
+
+-- | A row tail: closed, a rigid row variable, or a row metavariable.
+pub type Tail
+  = TailClosed
+  | TailVar(Name(RowVarSpace))
+  | TailMeta(Int)
+  deriving (Eq, Show)
+
+-- | An effect row: labels over a tail. Unification pairs repeated labels in
+-- order. Use `row_normalize` when the caller requires distinct labels.
+pub type Row = Row { labels: List(Label), tail: Tail } deriving (Eq, Show)
+
+-- | A polymorphic scheme: rigid type and row binders over a value type.
+pub type Scheme = Scheme {
+  tyvars: List(Binder(TyVarSpace)),
+  rowvars: List(Binder(RowVarSpace)),
+  body: VTy
+} deriving (Eq, Show)
+
+-- | Why checking refused.
+pub type TcError
+  = Mismatch(String, String)
+  | DimensionMismatch(Int, Int)
+  | GoalAt(String, Int, String)
+  | FaultAt(String, Int, Int, String)
+  | MissingOperator(Int, Int, String, String)
+  | MismatchAt(Int, Int, String, String)
+  | RowMismatch(String, String)
+  | RowMismatchAt(Int, Int, String, String)
+  | OccursV(Int, String)
+  | OccursRow(Int, String)
+  | DuplicateLabel(String)
+  deriving (Eq, Show)
+
+-- | The aborting refusal effect: `tc_fail` abandons the current check with a
+-- structured `TcError`, and `run_tc` turns the abandonment into an `Err`.
+pub effect TcFail
+  never tc_abort(TcError) : a
+
+-- | Abandon the current check with a structured error.
+pub fn tc_fail(e : TcError) : a @ bounded_stack ! {TcFail} = tc_abort(e)
+
+-- | Attach a diagnostic at the check that knows the offending expression.
+pub fn fail_at(code : String, span : Span, detail : String) : a ! {TcFail} =
+  tc_fail(FaultAt(code, span.lo, span.hi, detail))
+
+-- | The signed 64-bit integer type.
+pub let long_vty : VTy = VCon("I64", [])
+
+-- | The unsigned 64-bit integer type.
+pub let word_vty : VTy = VCon("U64", [])
+
+-- | The Unicode scalar type.
+pub let char_vty : VTy = VCon("Char", [])
+
+-- Constructor conveniences the rules read naturally through.
+
+-- | The thunked function type taking `params` to the computation `body`.
+pub fn v_fun(params : List(VTy), body : CTy) : VTy = VThunk(CFun(params, body))
+
+-- | The computation returning `v` while performing the effects in `r`.
+pub fn c_ret(v : VTy, r : Row) : CTy = CRet(v, r)
+
+-- | An effect label with no type arguments.
+pub fn label0(name : String) : Label = Label { name = name, args = [] }
+
+-- | The row of exactly `labels`, admitting no further effects.
+pub fn row_closed(labels : List(Label)) : Row =
+  Row { labels = labels, tail = TailClosed }
+
+-- | The row of `labels` over `tail`, open to whatever the tail admits.
+pub fn row_open(labels : List(Label), tail : Tail) : Row =
+  Row { labels = labels, tail = tail }
+
+-- The solver: type and row metavariable classes in one forest behind the
+-- `Solve` effect, sharing one key supply. Every class root owns its solution
+-- knowledge. `run_tc` installs the join policy once, at the checking region's
+-- edge, so no rule below ever names the forest.
+
+-- | What a metavariable class knows: nothing yet, or its solution.
+pub type Sol
+  = TyUnsolved
+  | TySolved(VTy)
+  | RowUnsolved
+  | RowSolved(Row)
+  deriving (Eq, Show)
+
+-- | Run a checking computation against a fresh solver, catching refusals.
+pub fn run_tc(action : () -> a ! {Solve(Sol), TcFail | _}) : Result(a, TcError) ! {| _} =
+  run_tc_with(merge_sol, action)
+
+-- | `run_tc` with an explicit join policy: the solver strategy is the
+-- handler, so a different `combine` swaps the strategy without touching a
+-- single rule.
+pub fn run_tc_with(
+  combine : (Sol, Sol) -> Sol,
+  action : () -> a ! {Solve(Sol), TcFail | _}
+) : Result(a, TcError) ! {| _} =
+  handle eval_solve(combine, action) with
+    never tc_abort(err) => Err(err)
+    return v => Ok(v)
+
+-- | The default join policy: keep whichever side knows a solution. Type and
+-- row classes never meet, because unions are only ever taken within one kind.
+pub fn merge_sol(kept : Sol, lost : Sol) : Sol =
+  match (kept, lost) of
+    (TyUnsolved, other) => other
+    (RowUnsolved, other) => other
+    (k, _lost) => k
+
+-- | Allocate an unsolved type metavariable.
+pub fn fresh_ty_meta() : VTy @ bounded_stack ! {Solve(Sol)} =
+  VMeta(sv_fresh(TyUnsolved))
+
+-- | Allocate an unsolved row metavariable, ready to stand as a row tail.
+pub fn fresh_row_meta() : Tail @ bounded_stack ! {Solve(Sol)} =
+  TailMeta(sv_fresh(RowUnsolved))
+
+-- Zonking: chase every solved metavariable to its current knowledge. Zonking
+-- twice is the same as zonking once, because a zonked term contains only
+-- unsolved roots.
+
+-- A solved constructor head and its arguments have the same normal form
+-- as a nominal annotation written directly.
+fn applied(head : VTy, args : List(VTy)) : VTy =
+  match head of
+    VCon(name, prefix) => VCon(name, append(prefix, args))
+    _ => VApp(head, args)
+
+-- | Expose the outer constructor for dispatch. Quantified bodies must
+-- be fully solved before capture checks and rigid substitution.
+pub fn zonk_head(ty : VTy) : VTy ! {Solve(Sol)} =
+  match ty of
+    VMeta(a) =>
+      match sv_find(a) of
+        Some((_, TySolved(t))) => zonk_head(t)
+        Some((root, _)) => VMeta(root)
+        None => ty
+    VApp(h, args) => applied(zonk_head(h), args)
+    VForall(_, _) | VRowForall(_, _) => zonk_v(ty)
+    _ => ty
+
+-- | Chase every solved metavariable in a value type to its solution.
+pub fn zonk_v(ty : VTy) : VTy ! {Solve(Sol)} =
+  match ty of
+    VMeta(a) =>
+      match sv_find(a) of
+        Some((_, TySolved(t))) => zonk_v(t)
+        Some((root, _)) => VMeta(root)
+        None => ty
+    VApp(h, args) => applied(zonk_v(h), zonk_each(args))
+    -- Reuse the direct list traversal for the frequent variadic cases.
+    -- Avoid building a callback for leaves with no recursive children.
+    VCon(_, []) => ty
+    VCon(name, args) => VCon(name, zonk_each(args))
+    VTuple(items) => VTuple(zonk_each(items))
+    VRow(r) => VRow(zonk_row(r))
+    VThunk(c) => VThunk(zonk_c(c))
+    VInt | VFloat | VBool | VUnit | VString | VNat(_) | VVar(_) => ty
+    other => traverse_children(other, zonk_v)
+
+fn zonk_each(tys : List(VTy)) : List(VTy) ! {Solve(Sol)} =
+  match tys of
+    [] => Nil
+    t :: rest => Cons(zonk_v(t), zonk_each(rest))
+
+-- | Chase every solved metavariable in a computation type to its solution.
+pub fn zonk_c(c : CTy) : CTy ! {Solve(Sol)} =
+  match c of
+    CRet(v, r) => CRet(zonk_v(v), zonk_row(r))
+    CFun(params, body) => CFun(zonk_each(params), zonk_c(body))
+
+-- | Chase every solved metavariable in a row to its solution, splicing the
+-- labels a solved tail carries into the row.
+pub fn zonk_row(r : Row) : Row ! {Solve(Sol)} =
+  match r.tail of
+    TailMeta(a) =>
+      match sv_find(a) of
+        Some((_, RowSolved(solved))) =>
+          match r.labels of
+            [] => zonk_row(solved)
+            labels =>
+              let deeper = zonk_row(solved)
+              Row {
+                labels = append(zonk_labels(labels), deeper.labels),
+                tail = deeper.tail
+              }
+        Some((root, _)) =>
+          Row { labels = zonk_labels(r.labels), tail = TailMeta(root) }
+        None => Row { labels = zonk_labels(r.labels), tail = r.tail }
+    _ => Row { labels = zonk_labels(r.labels), tail = r.tail }
+
+fn zonk_labels(ls : List(Label)) : List(Label) ! {Solve(Sol)} =
+  match ls of
+    [] => Nil
+    l :: rest =>
+      Cons(Label { name = l.name, args = zonk_each(l.args) }, zonk_labels(rest))
+
+-- Rigid substitution: finite maps from rigid identities to types and rows,
+-- with application and composition. This is the instrument of instantiation.
+-- Metavariable solving goes through the forests above instead.
+
+-- | A rigid substitution: finite maps from rigid type and row identities to
+-- the types and rows they stand for.
+pub type Subst = Subst {
+  tys: Map(Name(TyVarSpace), VTy),
+  rows: Map(Name(RowVarSpace), Row)
+}
+
+-- | The substitution that maps nothing.
+pub let subst_empty : Subst = Subst { tys = map_empty, rows = map_empty }
+
+-- | Extend a substitution so the rigid type variable `v` stands for `t`.
+pub fn subst_ty(s : Subst, v : Name(TyVarSpace), t : VTy) : Subst =
+  { s | tys = map_insert(v, t, s.tys) }
+
+-- | Extend a substitution so the rigid row variable `v` stands for `r`.
+pub fn subst_row(s : Subst, v : Name(RowVarSpace), r : Row) : Subst =
+  { s | rows = map_insert(v, r, s.rows) }
+
+-- | Apply a substitution to a value type.
+pub fn apply_v(s : Subst, ty : VTy) : VTy =
+  match ty of
+    VVar(v) =>
+      match map_lookup(v, s.tys) of
+        Some(t) => t
+        None => ty
+    VApp(h, args) => applied(apply_v(s, h), map(\(t) -> apply_v(s, t), args))
+    VRowForall(b, body) =>
+      VRowForall(
+          b,
+          apply_v({ s | rows = map_delete(bound_name(b), s.rows) }, body),
+        )
+    VForall(b, body) =>
+      VForall(b, apply_v({ s | tys = map_delete(bound_name(b), s.tys) }, body))
+    VRow(r) => VRow(apply_row(s, r))
+    VThunk(c) => VThunk(apply_c(s, c))
+    VInt | VFloat | VBool | VUnit | VString | VNat(_) | VMeta(_) | VCon(_, []) =>
+      ty
+    other => traverse_children(other, \(child) -> apply_v(s, child))
+
+-- | Apply a substitution to a computation type.
+pub fn apply_c(s : Subst, c : CTy) : CTy =
+  match c of
+    CRet(v, r) => CRet(apply_v(s, v), apply_row(s, r))
+    CFun(params, body) =>
+      CFun(map(\(t) -> apply_v(s, t), params), apply_c(s, body))
+
+-- | Apply a substitution to a row, growing it with whatever labels a mapped
+-- tail brings.
+pub fn apply_row(s : Subst, r : Row) : Row =
+  let labels =
+    map(\(l) -> { l | args = map(\(t) -> apply_v(s, t), l.args) }, r.labels)
+  match r.tail of
+    TailVar(v) =>
+      match map_lookup(v, s.rows) of
+        Some(grown) => { grown | labels = append(labels, grown.labels) }
+        None => { r | labels = labels }
+    _ => { r | labels = labels }
+
+-- | The substitution equal to applying `first` and then `second`.
+pub fn subst_compose(second : Subst, first : Subst) : Subst =
+  Subst {
+    tys = compose_bindings(\(t) -> apply_v(second, t), first.tys, second.tys),
+    rows = compose_bindings(\(r) -> apply_row(second, r), first.rows, second.rows)
+  }
+
+-- The first substitution owns overlapping keys. Rewrite its values exactly
+-- once and overlay them on the unchanged second substitution.
+fn compose_bindings(
+  rewrite : (v) -> v,
+  first : Map(k, v),
+  second : Map(k, v)
+) : Map(k, v) given Ord(k) =
+  foldl(
+      \(acc, p) -> map_insert(fst(p), rewrite(snd(p)), acc),
+      second,
+      map_to_list(first),
+    )
+
+-- Free variables: rigid identities and metavariable ids, collected in
+-- first-occurrence order without duplicates.
+
+-- The collector answers membership from an ordered set and keeps the ids it
+-- has admitted in reverse first-occurrence order beside it. A bare list would
+-- answer membership by scanning and admit a new id by copying every cell
+-- already collected, which is quadratic in the metas one type mentions.
+--
+-- The set's brand is written rather than left open. A set's representation
+-- depends on the ordering it was built under, and this one is stored in a
+-- named carrier instead of flowing through a signature, so the ordering is
+-- fixed once here rather than chosen afresh at each use.
+type Seen = Seen { member: Map(Int, Unit, Canonical), order: List(Int) }
+
+fn seen_empty() : Seen = Seen { member = map_empty, order = [] }
+
+fn add_int(seen : Seen, x : Int) : Seen =
+  if set_member(x, seen.member) then
+    seen
+  else
+    Seen { member = set_insert(x, seen.member), order = Cons(x, seen.order) }
+
+-- | The ids admitted, restored to first-occurrence order.
+fn seen_ids(seen : Seen) : List(Int) = reverse(seen.order)
+
+fn elem_int(xs : List(Int), x : Int) : Bool =
+  match xs of
+    [] => false
+    y :: rest => y == x || elem_int(rest, x)
+
+-- Type and row classes share one solver id space, but their syntax positions
+-- determine their kinds. Keep separate first-seen indexes for kind-safe
+-- generalization and a third index for the legacy combined-order API.
+type FreeMetas = FreeMetas { all: Seen, tys: Seen, rows: Seen }
+
+fn free_empty() : FreeMetas =
+  FreeMetas { all = seen_empty(), tys = seen_empty(), rows = seen_empty() }
+
+fn add_ty_meta(free : FreeMetas, x : Int) : FreeMetas =
+  FreeMetas {
+    all = add_int(free.all, x),
+    tys = add_int(free.tys, x),
+    rows = free.rows
+  }
+
+fn add_row_meta(free : FreeMetas, x : Int) : FreeMetas =
+  FreeMetas {
+    all = add_int(free.all, x),
+    tys = free.tys,
+    rows = add_int(free.rows, x)
+  }
+
+-- | Every metavariable class occurring in a value type, in first-seen order
+-- and without repeats. New code should prefer the kind-separated collectors.
+pub fn free_metas_v(ty : VTy) : List(Int) = seen_ids(fm_v(ty, free_empty()).all)
+
+-- | Type metavariable classes occurring in a value type, in first-seen order.
+pub fn free_ty_metas_v(ty : VTy) : List(Int) = seen_ids(fm_v(ty, free_empty()).tys)
+
+-- | Row metavariable classes occurring in a value type, in first-seen order.
+pub fn free_row_metas_v(ty : VTy) : List(Int) =
+  seen_ids(fm_v(ty, free_empty()).rows)
+
+-- | Type metavariable classes occurring in a row's label arguments, in
+-- first-seen order.
+pub fn free_ty_metas_row(r : Row) : List(Int) =
+  seen_ids(fm_row(r, free_empty()).tys)
+
+-- | Row metavariable classes occurring in a row, in first-seen order.
+pub fn free_row_metas_row(r : Row) : List(Int) =
+  seen_ids(fm_row(r, free_empty()).rows)
+
+fn fm_v(ty : VTy, acc : FreeMetas) : FreeMetas =
+  match ty of
+    VMeta(a) => add_ty_meta(acc, a)
+    VApp(h, args) => fm_each(Cons(h, args), acc)
+    VCon(_name, args) => fm_each(args, acc)
+    VUsage(body, _) => fm_v(body, acc)
+    VForall(_, body) | VRowForall(_, body) => fm_v(body, acc)
+    VTuple(items) => fm_each(items, acc)
+    VRow(r) => fm_row(r, acc)
+    VThunk(c) => fm_c(c, acc)
+    _ => acc
+
+fn fm_each(tys : List(VTy), acc : FreeMetas) : FreeMetas =
+  match tys of
+    [] => acc
+    t :: rest => fm_each(rest, fm_v(t, acc))
+
+fn fm_c(c : CTy, acc : FreeMetas) : FreeMetas =
+  match c of
+    CRet(v, r) => fm_row(r, fm_v(v, acc))
+    CFun(params, body) => fm_c(body, fm_each(params, acc))
+
+fn fm_row(r : Row, acc : FreeMetas) : FreeMetas =
+  let with_labels = fm_labels(r.labels, acc)
+  match r.tail of
+    TailMeta(a) => add_row_meta(with_labels, a)
+    _ => with_labels
+
+fn fm_labels(ls : List(Label), acc : FreeMetas) : FreeMetas =
+  match ls of
+    [] => acc
+    l :: rest => fm_labels(rest, fm_each(l.args, acc))
+
+-- Row normalization: sort the labels by name, refuse duplicates. Two
+-- normalized rows are equal exactly when the rows are equivalent, which is
+-- what makes the canonical form a decision procedure for the sketch's row
+-- equivalence.
+
+fn label_lt(a : Label, b : Label) : Bool = cmp(a.name, b.name) < 0
+
+fn insert_label(l : Label, ls : List(Label)) : List(Label) =
+  match ls of
+    [] => [l]
+    h :: rest =>
+      if label_lt(l, h) then
+        Cons(l, ls)
+      else
+        Cons(h, insert_label(l, rest))
+
+fn sort_labels(ls : List(Label)) : List(Label) =
+  foldl(\(acc, l) -> insert_label(l, acc), Nil, ls)
+
+fn has_dup(ls : List(Label)) : Option(String) @ bounded_stack =
+  match ls of
+    [] => None
+    [_l] => None
+    a :: b :: rest =>
+      if a.name == b.name then
+        Some(a.name)
+      else
+        has_dup(Cons(b, rest))
+
+-- | The label ordering half of normalization, without the duplicate refusal:
+-- labels sorted by name over the same tail. Rows that differ only in the order
+-- their labels were written have one sorted form, so a renderer that must stay
+-- pure can still print the canonical spelling.
+pub fn row_sorted(r : Row) : Row =
+  Row { labels = sort_labels(r.labels), tail = r.tail }
+
+-- | The canonical form of a row: labels sorted by name, refusing a duplicate.
+pub fn row_normalize(r : Row) : Row ! {TcFail} =
+  let sorted = row_sorted(r)
+  match has_dup(sorted.labels) of
+    Some(name) => tc_fail(DuplicateLabel(name))
+    None => sorted
+
+-- unify_v has zonked both operands in the same solver state. Every
+-- remaining metavariable is a root, including those under nested binders.
+fn occurs_v(a : Int, ty : VTy) : Bool @ noalloc =
+  match ty of
+    VMeta(b) => a == b
+    VApp(h, args) => occurs_v(a, h) || occurs_each(a, args)
+    VCon(_name, args) => occurs_each(a, args)
+    VUsage(body, _) => occurs_v(a, body)
+    VForall(_, body) | VRowForall(_, body) => occurs_v(a, body)
+    VTuple(items) => occurs_each(a, items)
+    VRow(r) => occurs_labels(a, r.labels)
+    VThunk(c) => occurs_c(a, c)
+    _ => false
+
+fn occurs_each(a : Int, tys : List(VTy)) : Bool @ noalloc =
+  match tys of
+    [] => false
+    t :: rest => occurs_v(a, t) || occurs_each(a, rest)
+
+fn occurs_c(a : Int, c : CTy) : Bool @ noalloc =
+  match c of
+    CRet(v, r) => occurs_v(a, v) || occurs_labels(a, r.labels)
+    CFun(params, body) => occurs_each(a, params) || occurs_c(a, body)
+
+fn occurs_labels(a : Int, ls : List(Label)) : Bool @ noalloc =
+  match ls of
+    [] => false
+    l :: rest => occurs_each(a, l.args) || occurs_labels(a, rest)
+
+-- A row class can hide in a label argument as well as in the tail, for
+-- example under a thunk carried by a parametric effect.
+fn row_occurs(a : Int, r : Row) : Bool ! {Solve(Sol)} =
+  elem_int(free_row_metas_row(zonk_row(r)), sv_root(a))
+
+-- | Check whether a solved type mentions a given binder.
+pub fn v_has_name(ty : VTy, wanted : Int) : Bool =
+  match ty of
+    VApp(h, args) => any_v_has_name(Cons(h, args), wanted)
+    VCon(_name, args) => any_v_has_name(args, wanted)
+    VUsage(body, _) => v_has_name(body, wanted)
+    VTuple(items) => any_v_has_name(items, wanted)
+    VRowForall(b, body) =>
+      name_id(bound_name(b)) /= wanted && v_has_name(body, wanted)
+    VForall(b, body) =>
+      name_id(bound_name(b)) /= wanted && v_has_name(body, wanted)
+    VRow(r) => row_has_name(r, wanted)
+    VThunk(c) => c_has_name(c, wanted)
+    VVar(name) => name_id(name) == wanted
+    _ => false
+
+fn any_v_has_name(tys : List(VTy), wanted : Int) : Bool =
+  match tys of
+    [] => false
+    ty :: rest => v_has_name(ty, wanted) || any_v_has_name(rest, wanted)
+
+fn c_has_name(ty : CTy, wanted : Int) : Bool =
+  match ty of
+    CRet(value, row) => v_has_name(value, wanted) || row_has_name(row, wanted)
+    CFun(params, body) =>
+      any_v_has_name(params, wanted) || c_has_name(body, wanted)
+
+-- | Check the arguments of effect labels for a given binder.
+pub fn row_has_name(row : Row, wanted : Int) : Bool =
+  match row.tail of
+    TailVar(n) if name_id(n) == wanted => true
+    _ => any_label_has_name(row.labels, wanted)
+
+fn any_label_has_name(labels : List(Label), wanted : Int) : Bool =
+  match labels of
+    [] => false
+    label :: rest =>
+      any_v_has_name(label.args, wanted) || any_label_has_name(rest, wanted)
+
+-- | Reject solutions that take a local rigid name outside its scope.
+pub fn check_escape(
+  tys : List(Int),
+  rows : List(Int),
+  scope : Int
+) : Unit ! {Solve(Sol), TcFail} =
+  match (tys, rows) of
+    (x :: rest, _) =>
+      if v_has_name(zonk_v(VMeta(x)), scope) then
+        tc_fail(Mismatch("scoped variable", "escaping type"))
+      else
+        check_escape(rest, rows, scope)
+    ([], r :: rest) =>
+      if row_has_name(zonk_row(row_open([], TailMeta(r))), scope) then
+        tc_fail(Mismatch("scoped variable", "escaping effect"))
+      else
+        check_escape([], rest, scope)
+    ([], []) => ()
+
+-- Both bodies are zonked on entry. Remember their unsolved classes before
+-- unifying, since afterwards they may contain the opened binder.
+fn unify_under(
+  lhs : VTy,
+  rhs : VTy,
+  scope : Int
+) : Unit ! {Solve(Sol), TcFail} =
+  let free = fm_v(lhs, fm_v(rhs, free_empty()))
+  unify_v(lhs, rhs)
+  check_escape(free.tys.order, free.rows.order, scope)
+
+-- Unification.
+
+fn solve_ty(a : Int, t : VTy) : Unit ! {Solve(Sol), TcFail} =
+  if occurs_v(a, t) then
+    tc_fail(OccursV(a, show_vty(t)))
+  else
+    sv_assign(a, TySolved(t))
+
+-- | Unify two value types, solving metavariable classes as it goes.
+pub fn unify_v(left : VTy, right : VTy) : Unit ! {Solve(Sol), TcFail} =
+  let a = zonk_head(left)
+  let b = zonk_head(right)
+  match (a, b) of
+    (VMeta(x), VMeta(y)) =>
+      if x == y then
+        ()
+      else
+        sv_union(x, y)
+    (VMeta(x), t) => solve_ty(x, zonk_v(t))
+    (t, VMeta(x)) => solve_ty(x, zonk_v(t))
+    (VInt, VInt) => ()
+    (VNat(x), VNat(y)) =>
+      if x == y then
+        ()
+      else
+        tc_fail(DimensionMismatch(x, y))
+    (VFloat, VFloat) => ()
+    (VBool, VBool) => ()
+    (VUnit, VUnit) => ()
+    (VString, VString) => ()
+    (VRowForall(x, lhs), VRowForall(y, rhs)) =>
+      let rename = subst_row(
+          subst_empty,
+          bound_name(y),
+          row_open([], TailVar(bound_name(x))),
+        )
+      unify_under(lhs, apply_v(rename, rhs), name_id(bound_name(x)))
+    (VForall(x, lhs), VForall(y, rhs)) =>
+      let rename = subst_ty(subst_empty, bound_name(y), VVar(bound_name(x)))
+      unify_under(lhs, apply_v(rename, rhs), name_id(bound_name(x)))
+    (VVar(x), VVar(y)) =>
+      if x == y then
+        ()
+      else
+        mismatch(a, b)
+    (VApp(h, xs), VApp(k, ys)) =>
+      unify_v(h, k)
+      unify_each(a, b, xs, ys)
+    (VApp(h, xs), VCon(name, ys)) | (VCon(name, ys), VApp(h, xs)) =>
+      -- A unary class may fix part of a constructor, as in Functor(Res(e)).
+      let fixed = length(ys) - length(xs)
+      if fixed < 0 then
+        mismatch(a, b)
+      else
+        let (prefix, suffix) = split_at(fixed, ys)
+        unify_v(h, VCon(name, prefix))
+        unify_each(a, b, xs, suffix)
+    (VCon(n1, args1), VCon(n2, args2)) =>
+      if n1 == n2 then
+        unify_each(a, b, args1, args2)
+      else
+        mismatch(a, b)
+    (VUsage(x, xs), VUsage(y, ys)) =>
+      if xs == ys then
+        unify_v(x, y)
+      else
+        mismatch(a, b)
+    (VTuple(items1), VTuple(items2)) => unify_each(a, b, items1, items2)
+    (VRow(r), VRow(s)) => unify_row(r, s)
+    (VThunk(c1), VThunk(c2)) => unify_c(c1, c2)
+    _ => mismatch(a, b)
+
+fn mismatch(a : VTy, b : VTy) : Unit ! {Solve(Sol), TcFail} =
+  let (x, y) = fmt_mismatch(surface_type(zonk_v(a)), surface_type(zonk_v(b)))
+  tc_fail(Mismatch(x, y))
+
+fn unify_each(
+  ctx_a : VTy,
+  ctx_b : VTy,
+  xs : List(VTy),
+  ys : List(VTy)
+) : Unit ! {Solve(Sol), TcFail} =
+  match (xs, ys) of
+    ([], []) => ()
+    (x :: xrest, y :: yrest) =>
+      unify_v(x, y)
+      unify_each(ctx_a, ctx_b, xrest, yrest)
+    _ => mismatch(ctx_a, ctx_b)
+
+-- | Unify two computation types: results, rows, and parameters pairwise.
+pub fn unify_c(left : CTy, right : CTy) : Unit ! {Solve(Sol), TcFail} =
+  match (left, right) of
+    (CRet(v1, r1), CRet(v2, r2)) =>
+      unify_v(v1, v2)
+      unify_row(r1, r2)
+    (CFun(p1, b1), CFun(p2, b2)) =>
+      unify_each(VThunk(left), VThunk(right), p1, p2)
+      unify_c(b1, b2)
+    _ => mismatch(VThunk(left), VThunk(right))
+
+-- Row unification: after zonking and normalizing, unify the shared labels'
+-- arguments pairwise, then reconcile each side's leftover labels with the
+-- other side's tail. Only two nonempty differences need a fresh middle
+-- tail. A closed tail admits no leftovers.
+
+fn split_common(
+  xs : List(Label),
+  ys : List(Label)
+) : (List((Label, Label)), List(Label), List(Label)) =
+  match (xs, ys) of
+    ([], _rest) => ([], [], ys)
+    (_rest, []) => ([], xs, [])
+    (x :: xrest, y :: yrest) =>
+      if x.name == y.name then
+        match split_common(xrest, yrest) of
+          (both, lx, ly) => (Cons((x, y), both), lx, ly)
+      elif cmp(x.name, y.name) < 0 then
+        match split_common(xrest, ys) of
+          (both, lx, ly) => (both, Cons(x, lx), ly)
+      else
+        match split_common(xs, yrest) of
+          (both, lx, ly) => (both, lx, Cons(y, ly))
+
+fn unify_label_args(pairs : List((Label, Label))) : Unit ! {Solve(Sol), TcFail} =
+  match pairs of
+    [] => ()
+    (x, y) :: rest =>
+      unify_each(VCon(x.name, x.args), VCon(y.name, y.args), x.args, y.args)
+      unify_label_args(rest)
+
+fn row_mismatch(a : Row, b : Row) : a ! {TcFail} =
+  let (x, y) = fmt_mismatch(surface_type(VRow(a)), surface_type(VRow(b)))
+  tc_fail(RowMismatch(x, y))
+
+fn solve_row_tail(
+  a : Int,
+  leftover : List(Label),
+  tail : Tail
+) : Unit ! {Solve(Sol), TcFail} =
+  let target = Row { labels = leftover, tail = tail }
+  if row_occurs(a, target) then
+    tc_fail(OccursRow(a, show_row(target)))
+  else
+    sv_assign(a, RowSolved(target))
+
+-- | Unify two rows: shared labels pairwise, then each side's leftovers
+-- against the other side's tail.
+pub fn unify_row(left : Row, right : Row) : Unit ! {Solve(Sol), TcFail} =
+  let a = row_sorted(zonk_row(left))
+  let b = row_sorted(zonk_row(right))
+  let (both, extra_a, extra_b) = split_common(a.labels, b.labels)
+  unify_label_args(both)
+  -- A label argument can solve either tail. Split the newly exposed
+  -- labels again before assigning a previously open tail.
+  if (not(is_nil(both)) && (solved_tail(a.tail) || solved_tail(b.tail))) then
+    unify_row(a, b)
+  else
+    reconcile_tails(a, b, extra_a, extra_b)
+
+fn solved_tail(t : Tail) : Bool ! {Solve(Sol)} =
+  match t of
+    TailMeta(i) =>
+      match sv_find(i) of
+        Some((_, RowSolved(_))) => true
+        _ => false
+    _ => false
+
+fn reconcile_tails(
+  a : Row,
+  b : Row,
+  extra_a,
+  extra_b
+) : Unit ! {Solve(Sol), TcFail} =
+  match (a.tail, b.tail) of
+    (TailMeta(x), TailMeta(y)) =>
+      if sv_equiv(x, y) then
+        require_no_extras(a, b, extra_a, extra_b)
+      else
+        reconcile_open(x, y, extra_a, extra_b)
+    (TailMeta(x), fixed) if is_nil(extra_a) => solve_row_tail(x, extra_b, fixed)
+    (fixed, TailMeta(y)) if is_nil(extra_b) => solve_row_tail(y, extra_a, fixed)
+    (TailClosed, TailClosed) => require_no_extras(a, b, extra_a, extra_b)
+    (TailVar(x), TailVar(y)) if x == y =>
+      require_no_extras(a, b, extra_a, extra_b)
+    _ => row_mismatch(a, b)
+
+-- Equal tails cannot absorb a difference between the two prefixes.
+fn require_no_extras(
+  a : Row,
+  b : Row,
+  left : List(Label),
+  right : List(Label)
+) : Unit ! {TcFail} =
+  match (left, right) of
+    ([], []) => ()
+    _ => row_mismatch(a, b)
+
+-- Distinct flexible tails each absorb the opposite prefix. Share a fresh
+-- residual only when both prefixes contribute labels.
+fn reconcile_open(
+  x : Int,
+  y : Int,
+  left : List(Label),
+  right : List(Label)
+) : Unit ! {Solve(Sol), TcFail} =
+  match (left, right) of
+    ([], []) => sv_union(x, y)
+    ([], _) => solve_row_tail(x, right, TailMeta(y))
+    (_, []) => solve_row_tail(y, left, TailMeta(x))
+    _ =>
+      let middle = fresh_row_meta()
+      solve_row_tail(x, right, middle)
+      solve_row_tail(y, left, middle)
+
+-- | Absorb `used` into the ambient row `have`: everything `used` performs must
+-- already be admitted by `have`, while `have` stays free to admit more. This is
+-- containment, not equality, which is what lets a pure callee stand in an
+-- effectful caller. A closed `used` is reconciled over a fresh residual tail
+-- that soaks up whatever `have` admits beyond it. An open `used` has no fixed
+-- extent to contain and unifies outright, growing both sides to their union.
+pub fn row_absorb(have : Row, used : Row) : Unit ! {Solve(Sol), TcFail} =
+  match zonk_row(used) of
+    Row { labels = [], tail = TailClosed } => ()
+    u =>
+      -- Only a common residual is recursive. Keep the written prefix for
+      -- independent open calls so they still share previously inferred effects.
+      match u.tail of
+        TailMeta(y) =>
+          let current = zonk_row(have)
+          match current.tail of
+            TailMeta(x) if x == y => absorb_nonempty(current, u)
+            _ => absorb_nonempty(have, u)
+        _ => absorb_nonempty(have, u)
+
+fn absorb_nonempty(have : Row, u : Row) : Unit ! {Solve(Sol), TcFail} =
+  match split_common(sort_labels(have.labels), sort_labels(u.labels)) of
+    (shared, _, needed) =>
+      -- Fixed prefix labels constrain the arguments of the corresponding
+      -- operations whether or not the tail is reopened below.
+      unify_label_args(shared)
+      if (not(is_nil(shared)) && (solved_tail(have.tail) || solved_tail(u.tail))) then
+        row_absorb(zonk_row(have), u)
+      else
+        let tail = row_open([], have.tail)
+        match (have.tail, u.tail) of
+          (TailMeta(x), TailMeta(y)) if sv_equiv(x, y) =>
+            -- A recursive call shares our residual. Extend it once with
+            -- uncovered labels, never with a reference to itself.
+            if is_nil(needed) then
+              ()
+            else
+              solve_row_tail(x, needed, fresh_row_meta())
+          (TailClosed, TailClosed) => unify_row(tail, row_closed(needed))
+          (_, TailClosed) => unify_row(tail, row_open(needed, fresh_row_meta()))
+          _ => unify_row(tail, row_open(needed, u.tail))
+
+-- | The pure part of handling: drop every label whose effect name is in
+-- `handled`, keeping the tail, so an open row stays open to whatever its tail
+-- admits. A handler's residual row is this subtraction. Folding the residual
+-- back into the ambient row is ordinary unification at the use site.
+pub fn row_discharge(r : Row, handled : List(String)) : Row =
+  Row {
+    labels = filter(\(l) -> not(handled_name(handled, l.name)), r.labels),
+    tail = r.tail
+  }
+
+fn handled_name(handled : List(String), name : String) : Bool =
+  match handled of
+    [] => false
+    h :: rest => h == name || handled_name(rest, name)
+
+-- Row defaulting. A row metavariable that survives checking unconstrained
+-- stands for "nothing more is performed here", so its principal reading is the
+-- closed row. Defaulting is a rewrite of the type rather than a solver
+-- assignment, so one reading of a shared class never forecloses another.
+
+-- | Zonk `ty` and read every surviving row metavariable tail as closed. Rigid
+-- row tails are left alone: those are quantified, not unconstrained.
+--
+-- Top-level declaration inference uses this before `generalize` to default
+-- unwritten residual rows. Local generalization may instead quantify a row
+-- class explicitly. The kind-separated collectors keep that operation safe.
+pub fn close_rows_v(ty : VTy) : VTy ! {Solve(Sol)} =
+  close_tails_except_v([], zonk_v(ty))
+
+-- | Zonk `ty` and close every surviving row metavariable except the listed
+-- classes. The keep set is normalized to current solver roots, so callers may
+-- retain evidence captured before same-kind classes were joined.
+--
+-- Declaration inference uses this to preserve only the residual classes
+-- reached from written open rows. With an empty keep set this is exactly
+-- `close_rows_v`, so unwritten top-level tails keep their existing default.
+pub fn close_rows_v_except(keep : List(Int), ty : VTy) : VTy ! {Solve(Sol)} =
+  close_tails_except_v(root_ids(keep), zonk_v(ty))
+
+fn close_tails_except_v(keep : List(Int), ty : VTy) : VTy =
+  match ty of
+    VApp(h, args) =>
+      VApp(
+          close_tails_except_v(keep, h),
+          map(\(arg) -> close_tails_except_v(keep, arg), args),
+        )
+    VCon(name, args) =>
+      VCon(name, map(\(arg) -> close_tails_except_v(keep, arg), args))
+    VUsage(body, facts) => VUsage(close_tails_except_v(keep, body), facts)
+    VRowForall(b, body) => VRowForall(b, close_tails_except_v(keep, body))
+    VForall(b, body) => VForall(b, close_tails_except_v(keep, body))
+    VTuple(items) =>
+      VTuple(map(\(item) -> close_tails_except_v(keep, item), items))
+    VRow(r) => VRow(close_tails_except_row(keep, r))
+    VThunk(c) => VThunk(close_tails_except_c(keep, c))
+    other => other
+
+fn close_tails_except_c(keep : List(Int), c : CTy) : CTy =
+  match c of
+    CRet(v, r) =>
+      CRet(close_tails_except_v(keep, v), close_tails_except_row(keep, r))
+    CFun(params, body) =>
+      CFun(
+          map(\(param) -> close_tails_except_v(keep, param), params),
+          close_tails_except_c(keep, body),
+        )
+
+fn close_tails_except_row(keep : List(Int), r : Row) : Row =
+  let labels = map(\(label) -> close_tails_except_label(keep, label), r.labels)
+  match r.tail of
+    TailMeta(a) =>
+      Row {
+        labels = labels,
+        tail = if elem_int(keep, a) then r.tail else TailClosed
+      }
+    _ => Row { labels = labels, tail = r.tail }
+
+fn close_tails_except_label(keep : List(Int), l : Label) : Label =
+  Label {
+    name = l.name,
+    args = map(\(arg) -> close_tails_except_v(keep, arg), l.args)
+  }
+
+-- Generalization and instantiation. Generalizing promotes every metavariable
+-- free in the zonked type but not in the held sets to a fresh rigid binder of
+-- the same kind. Instantiating opens rows before types.
+
+-- | Generalize a value type over every type and row metavariable free in it
+-- and not held by the surrounding environment or ambient effect row.
+pub fn generalize(
+  held_ty : List(Int),
+  held_row : List(Int),
+  ty : VTy
+) : Scheme ! {Solve(Sol), Fresh} =
+  generalize_with(ty, \() -> (held_ty, held_row))
+
+-- | Compute the surrounding roots only when the solved type has a
+-- candidate for generalization. Collect both kinds in one traversal.
+pub fn generalize_with(
+  ty : VTy,
+  held : () -> (List(Int), List(Int)) ! {Solve(Sol)}
+) : Scheme ! {Solve(Sol), Fresh} =
+  let z = zonk_v(ty)
+  let free = fm_v(z, free_empty())
+  match free.all.order of
+    [] => Scheme { tyvars = [], rowvars = [], body = z }
+    _ =>
+      let (held_ty, held_row) = held()
+      let held_ty_roots = root_ids(held_ty)
+      let held_row_roots = root_ids(held_row)
+      let tys =
+        filter(\(m) -> not(elem_int(held_ty_roots, m)), seen_ids(free.tys))
+      let rows =
+        filter(\(m) -> not(elem_int(held_row_roots, m)), seen_ids(free.rows))
+      gen_rows(rows, [], tys, z)
+
+-- | Quantify only roots visible in the signature. Reify uses while those
+-- same rigid variables are installed, before restoring the recursive group.
+pub fn generalize_with_nodes(
+  ty : VTy,
+  nodes : List(VTy)
+) : (Scheme, List(VTy)) ! {Solve(Sol), Fresh} =
+  let body = zonk_v(ty)
+  let free = fm_v(body, free_empty())
+  let rows = seen_ids(free.rows)
+  let values = seen_ids(free.tys)
+  let result = gen_rows(rows, [], values, body)
+  let witnesses = map(zonk_v, nodes)
+  restore_roots(rows, RowUnsolved)
+  restore_roots(values, TyUnsolved)
+  (result, witnesses)
+
+fn restore_roots(
+  ids : List(Int),
+  unsolved : Sol
+) : Unit @ bounded_stack ! {Solve(Sol)} =
+  match ids of
+    [] => ()
+    id :: rest =>
+      sv_assign(id, unsolved)
+      restore_roots(rest, unsolved)
+
+fn root_ids(ids : List(Int)) : List(Int) ! {Solve(Sol)} =
+  match ids of
+    [] => []
+    id :: rest => Cons(sv_root(id), root_ids(rest))
+
+-- The binders are minted in candidate order and the accumulator is reversed
+-- once at the end, which keeps the scheme's quantifier order stable.
+-- Candidates are distinct unsolved roots. Install every rigid solution
+-- before walking the body once, while all solutions are still in scope.
+-- lint: allow(L0105)
+fn gen_rows(
+  metas : List(Int),
+  binders : List(Binder(RowVarSpace)),
+  ty_metas : List(Int),
+  body : VTy
+) : Scheme ! {Solve(Sol), Fresh} =
+  match metas of
+    [] => gen_tys(ty_metas, [], reverse(binders), body)
+    m :: rest =>
+      let binder = fresh_binder("r")
+      let solution = Row { labels = [], tail = TailVar(bound_name(binder)) }
+      sv_assign(m, RowSolved(solution))
+      gen_rows(rest, Cons(binder, binders), ty_metas, body)
+
+-- lint: allow(L0105)
+fn gen_tys(
+  metas : List(Int),
+  binders : List(Binder(TyVarSpace)),
+  row_binders : List(Binder(RowVarSpace)),
+  body : VTy
+) : Scheme ! {Solve(Sol), Fresh} =
+  match metas of
+    [] =>
+      let solved =
+        match (binders, row_binders) of
+          ([], []) => body
+          _ => zonk_v(body)
+      Scheme { tyvars = reverse(binders), rowvars = row_binders, body = solved }
+    m :: rest =>
+      let binder = fresh_binder("t")
+      sv_assign(m, TySolved(VVar(bound_name(binder))))
+      gen_tys(rest, Cons(binder, binders), row_binders, body)
+
+-- | Instantiate a scheme, opening row binders before type binders.
+pub fn instantiate(scheme : Scheme) : VTy ! {Solve(Sol)} =
+  inst_rows(scheme.rowvars, subst_empty, scheme.tyvars, scheme.body)
+
+fn inst_rows(
+  binders : List(Binder(RowVarSpace)),
+  s : Subst,
+  ty_binders : List(Binder(TyVarSpace)),
+  body : VTy
+) : VTy ! {Solve(Sol)} =
+  match binders of
+    [] => inst_tys(ty_binders, s, body)
+    b :: rest =>
+      let r = row_open([], fresh_row_meta())
+      inst_rows(rest, subst_row(s, bound_name(b), r), ty_binders, body)
+
+fn inst_tys(
+  binders : List(Binder(TyVarSpace)),
+  s : Subst,
+  body : VTy
+) : VTy ! {Solve(Sol)} =
+  match binders of
+    [] => apply_v(s, body)
+    b :: rest =>
+      let m = fresh_ty_meta()
+      inst_tys(rest, subst_ty(s, bound_name(b), m), body)
+
+-- Translate solver identities once. Formatting and residual effect policy
+-- live in Syntax.Format.Inferred, shared by signatures and expression types.
+fn surface_row(r : Row) : A.Row =
+  let labels =
+    map(\(l) -> A.EffLabel(l.name, map(surface_type, l.args)), r.labels)
+  let residual =
+    match r.tail of
+      TailClosed => None
+      TailVar(v) => Some("r{name_id(v)}")
+      TailMeta(i) => Some("m{i}")
+  A.Row(labels, residual)
+
+fn surface_comp(c : CTy) : A.Ty =
+  match c of
+    CFun(ps, CRet(t, r)) =>
+      A.TyFun(map(surface_type, ps), surface_row(r), surface_type(t))
+    CFun(ps, next) =>
+      A.TyFun(map(surface_type, ps), A.Row([], None), surface_comp(next))
+    CRet(t, r) => A.TyFun([], surface_row(r), surface_type(t))
+
+fn surface_type(ty : VTy) : A.Ty =
+  match ty of
+    VInt => A.TyInt
+    VNat(n) => A.TyNat(n)
+    VFloat => A.TyFloat
+    VBool => A.TyBool
+    VUnit => A.TyUnit
+    VString => A.TyStr
+    VApp(h, ts) =>
+      match surface_type(h) of
+        A.TyVar(v) => A.TyApp(v, map(surface_type, ts))
+        other => A.TyCon(fmt_ty(other), map(surface_type, ts))
+    VCon(name, ts) => A.TyCon(name, map(surface_type, ts))
+    VUsage(body, facts) => A.TyUsage(surface_type(body), facts)
+    VRowForall(b, body) =>
+      A.TyForall(["r{name_id(bound_name(b))}"], surface_type(body))
+    VForall(b, body) =>
+      A.TyForall(["a{name_id(bound_name(b))}"], surface_type(body))
+    VTuple(items) => A.TyTuple(map(surface_type, items))
+    VRow(r) =>
+      match r.labels of
+        l :: _ if is_lower(char_at(l.name, 0)) || char_at(l.name, 0) == char_at("_", 0) =>
+          A.TyShape(surface_row(r))
+        _ => A.TyRowLit(surface_row(r))
+    VThunk(c) => surface_comp(c)
+    VVar(v) => A.TyVar("a{name_id(v)}")
+    VMeta(i) => A.TyVar("t{i}")
+
+-- | Render a value type using local variable names.
+pub fn show_vty(ty : VTy) : String = fmt_inferred([], surface_type(ty), [])
+
+-- | Render a computation type.
+pub fn show_cty(c : CTy) : String = fmt_inferred([], surface_comp(c), [])
+
+-- | Render an effect row without closing its free tail.
+pub fn show_row(r : Row) : String = show_vty(VRow(r))
+
+-- | Predicates share their type variables with the declaration.
+pub fn show_signature(s : Scheme, goals : List((String, VTy))) : String =
+  let rows = map(\(b) -> "r{name_id(bound_name(b))}", s.rowvars)
+  let values = map(\(b) -> "a{name_id(bound_name(b))}", s.tyvars)
+  fmt_inferred(
+      append(rows, values),
+      surface_type(s.body),
+      map(\(g) -> (fst(g), surface_type(snd(g))), goals),
+    )
+
+-- | Render a scheme, quantifiers first.
+pub fn show_scheme(s : Scheme) : String = show_signature(s, [])

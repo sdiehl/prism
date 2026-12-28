@@ -43,10 +43,44 @@
     // (prism was unknown then), so its textContent is the raw source.
     var paint = hljs.highlightElement || hljs.highlightBlock;
     document.querySelectorAll("code.language-prism").forEach(function (el) {
-      // Successfully checked blocks were already tokenized by the compiler and carry
-      // nested type ranges. Re-highlighting would replace that checked HTML.
-      if (el.classList.contains("prism-typed")) return;
-      paint.call(hljs, el);
+      if (!el.classList.contains("prism-typed")) {
+        paint.call(hljs, el);
+        return;
+      }
+      if (el.querySelector('[class^="hljs-"]')) return;
+      // Tokenize the whole block once (strings and comments cross node
+      // boundaries). Split its tokens across the compiler's existing ranges.
+      var mirror = document.createElement("code");
+      mirror.className = "language-prism";
+      mirror.textContent = el.textContent;
+      paint.call(hljs, mirror);
+      if (mirror.textContent !== el.textContent) return;
+      var tokens = document.createTreeWalker(mirror, NodeFilter.SHOW_TEXT);
+      var token = tokens.nextNode(), offset = 0;
+      var walker = document.createTreeWalker(el, NodeFilter.SHOW_TEXT);
+      var nodes = [], node;
+      while ((node = walker.nextNode())) nodes.push(node);
+      nodes.forEach(function (leaf) {
+        var part = document.createDocumentFragment();
+        var left = leaf.length;
+        while (left && token) {
+          var n = Math.min(left, token.length - offset);
+          var fragment = document.createTextNode(token.data.slice(offset, offset + n));
+          for (var parent = token.parentNode; parent !== mirror; parent = parent.parentNode) {
+            var wrapper = parent.cloneNode(false);
+            wrapper.appendChild(fragment);
+            fragment = wrapper;
+          }
+          part.appendChild(fragment);
+          left -= n;
+          offset += n;
+          if (offset === token.length) {
+            token = tokens.nextNode();
+            offset = 0;
+          }
+        }
+        leaf.replaceWith(part);
+      });
     });
   }
 

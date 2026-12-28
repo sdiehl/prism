@@ -1,0 +1,213 @@
+-- | The kinds a written signature demands of its type variables, and of
+-- the arguments it gives the data types and effects declared in the same
+-- file. Every occurrence of a variable demands one kind from its position;
+-- two occurrences that disagree reject the signature.
+import Reports.Problem (Problem, located)
+import Syntax.Ast (..)
+import Data.List (
+  map, filter, concat_map, append, foldl, zip, reverse, partition
+)
+import Data.Foldable (elem, find, length)
+
+type Known = Known {
+  slots: List((String, List(Kind))),
+  effects: List((String, Int))
+}
+
+type Demand = Demand {
+  seen: List((String, String)),
+  faults: List((String, String))
+}
+
+let plain_kind : String = "Type"
+
+let row_kind : String = "Row"
+
+let shape_kind : String = "Shape"
+
+let nat_kind : String = "Nat"
+
+fn kind_word(k : Kind) : String =
+  match k of
+    KType => plain_kind
+    KShape => shape_kind
+    KRow => row_kind
+    KNat => nat_kind
+    KFun(_, _) => "a type constructor"
+
+fn faulted(d : Demand, code, fault : String) : Demand =
+  { d | faults = Cons((code, fault), d.faults) }
+
+fn demanded(d : Demand, v : String, kind : String) : Demand =
+  match find(\(p) -> fst(p) == v, d.seen) of
+    None => { d | seen = Cons((v, kind), d.seen) }
+    Some((_, prev)) =>
+      if prev == kind then
+        d
+      else
+        faulted(
+            d,
+            "E1020",
+            "kind conflict: type variable `{v}` is used at kind `{prev}` and at kind `{kind}` in the same signature",
+          )
+
+fn demand_tys(k : Known, d : Demand, ts : List(Ty)) : Demand =
+  foldl(\(acc, t) -> demand_ty(k, acc, t), d, ts)
+
+fn demand_ty(k : Known, d : Demand, t : Ty) : Demand =
+  match t of
+    TyVar(v) => demanded(d, v, plain_kind)
+    TyApp(head, args) =>
+      let supplied = length(args)
+      demand_tys(k, demanded(d, head, "a constructor of {supplied}"), args)
+    TyCon(n, args) => demand_con(k, d, n, args)
+    TyFun(ps, row, ret) =>
+      demand_ty(k, demand_row(k, demand_tys(k, d, ps), row), ret)
+    TyForall(vs, body) => demand_bound(k, d, vs, body)
+    TyTuple(ts) | TyUnboxedTuple(ts) => demand_tys(k, d, ts)
+    TyUnboxedRecord(fs) => demand_tys(k, d, map(\(f : CField) -> f.ty, fs))
+    TyUsage(body, _) => demand_ty(k, d, body)
+    TyShape(row) => demand_shape(d, row)
+    TyRowLit(row) => demand_row(k, d, row)
+    _ => d
+
+-- A quantifier scopes its names to its body: what the body demands of
+-- them says nothing about the same spelling outside.
+fn demand_bound(k : Known, d : Demand, vs : List(String), body : Ty) : Demand =
+  let (shadowed, kept) = partition(\(p) -> elem(fst(p), vs), d.seen)
+  let inner = demand_ty(k, { d | seen = kept }, body)
+  let outside = filter(\(p) -> not(elem(fst(p), vs)), inner.seen)
+  { inner | seen = append(shadowed, outside) }
+
+fn demand_row(k : Known, d : Demand, row : Row) : Demand =
+  let labelled = foldl(\(acc, l) -> demand_label(k, acc, l), d, row.labels)
+  match row.tail of
+    Some(v) => demanded(labelled, v, row_kind)
+    None => labelled
+
+fn demand_label(k : Known, d : Demand, l : EffLabel) : Demand =
+  let supplied = length(l.args)
+  let name = l.name
+  let inner = demand_tys(k, d, l.args)
+  match find(\(p) -> fst(p) == name, k.effects) of
+    Some((_, want)) if supplied > 0 && not(supplied == want) =>
+      faulted(
+          inner,
+          "E5000",
+          "effect `{name}` expects {want} type argument(s), got {supplied}",
+        )
+    _ => inner
+
+fn demand_axis(d : Demand, axis : EffLabel) : Demand =
+  match axis.args of
+    [TyVar(v)] => demanded(d, v, nat_kind)
+    _ => d
+
+fn demand_shape(d : Demand, row : Row) : Demand =
+  let axes = foldl(demand_axis, d, row.labels)
+  match row.tail of
+    Some(v) => demanded(axes, v, shape_kind)
+    None => axes
+
+fn bare_variable(t : Ty) : Bool @ noalloc =
+  match t of
+    TyVar(_) => true
+    _ => false
+
+-- A data type declared elsewhere has kinds this file cannot see, so a bare
+-- variable among its arguments demands nothing.
+fn demand_con(k : Known, d : Demand, n : String, args : List(Ty)) : Demand =
+  match find(\(p) -> fst(p) == n, k.slots) of
+    None => demand_tys(k, d, filter(\(a) -> not(bare_variable(a)), args))
+    Some((_, kinds)) =>
+      let takes = length(kinds)
+      let supplied = length(args)
+      if supplied > takes then
+        faulted(
+            d,
+            "E1002",
+            "`{n}` takes {takes} type argument(s), got {supplied}",
+          )
+      else
+        foldl(\(acc, slot) -> demand_arg(k, acc, n, slot), d, zip(kinds, args))
+
+-- Whether an argument has a form its position has no meaning for.
+fn misplaced(kind : Kind, a : Ty) : Bool =
+  match (kind, a) of
+    (KShape, _) | (KRow, _) | (KNat, _) => true
+    (_, TyRowLit(_)) | (_, TyShape(_)) | (_, TyNat(_)) => true
+    _ => false
+
+fn demand_arg(k : Known, d : Demand, n : String, slot : (Kind, Ty)) : Demand =
+  match slot of
+    (KShape, TyVar(v)) => demanded(d, v, shape_kind)
+    (KRow, TyVar(v)) => demanded(d, v, row_kind)
+    (KNat, TyVar(v)) => demanded(d, v, nat_kind)
+    (KRow, TyRowLit(r)) => demand_row(k, d, r)
+    (KShape, TyShape(r)) => demand_shape(d, r)
+    (KNat, TyNat(_)) => d
+    (kind, a) =>
+      if misplaced(kind, a) then
+        let wanted = kind_word(kind)
+        faulted(
+            d,
+            "E1003",
+            "kind mismatch: a parameter of `{n}` has kind `{wanted}`, but the argument supplied has another",
+          )
+      else
+        demand_ty(k, d, a)
+
+fn written(t : Option(Ty)) : List(Ty) @ bounded_stack =
+  match t of
+    Some(ty) => [ty]
+    None => []
+
+fn slots_of(i : Item) : List((String, List(Kind))) =
+  match i of
+    IData { name = name, params = params, param_kinds = kinds, .. } =>
+      if length(kinds) == length(params) then
+        [(name, kinds)]
+      else
+        [(name, map(\(_) -> KType, params))]
+    _ => []
+
+fn effect_of(i : Item) : List((String, Int)) =
+  match i of
+    IEffect { name = name, params = params, .. } => [(name, length(params))]
+    _ => []
+
+fn signature_faults(k : Known, decl : Decl) : List(Problem) =
+  let params = concat_map(\(p : Param) -> written(p.ty), decl.params)
+  let start = Demand { seen = [], faults = [] }
+  let typed = demand_tys(k, start, append(params, written(decl.ret)))
+  let labels =
+    match decl.eff of
+      Some(row) => row.labels
+      None => []
+  let done =
+    foldl(\(acc, l) -> demand_label(k, { acc | seen = [] }, l), typed, labels)
+  let name = decl.name
+  map(
+      \(f) -> located(fst(f), "in `{name}`: {snd(f)}", "", decl.span),
+      reverse(done.faults),
+    )
+
+fn item_faults(k : Known, i : Item) : List(Problem) =
+  match i of
+    IDecl { decl = decl, .. } => signature_faults(k, decl)
+    IInstance { decls = decls, .. } =>
+      concat_map(\(d) -> signature_faults(k, d), decls)
+    _ => []
+
+-- | Every signature of a file that asks two kinds of one variable, or
+-- gives a local data type or effect an argument its parameter cannot take.
+pub fn kind_problems(items : List(Item)) : List(Problem) =
+  let k = Known {
+    slots = concat_map(slots_of, items),
+    effects = concat_map(effect_of, items)
+  }
+  concat_map(\(i) -> item_faults(k, i), items)
+
+-- | Render local kind checks for the coverage report.
+pub fn kind_faults(items : List(Item)) : List(String) =
+  map(\(p) -> p.message, kind_problems(items))

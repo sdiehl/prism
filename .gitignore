@@ -25,6 +25,8 @@
 /models/semantics/*.pdf
 /docs/src/semantics.pdf
 /docs/src/pkg
+/docs/src/play
+/docs/src/viewer
 /public
 /result
 /result-*

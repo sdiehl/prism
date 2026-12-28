@@ -1,0 +1,624 @@
+import Syntax.Ast (..)
+import Syntax.Source (Span)
+import Syntax.Walk (expr_children, expr_rebuild, expr_layer)
+import Control.Rewrite (rw_everywhere)
+import Frontend.Deriving (derive_items)
+import Desugar.Place (minted_param, redeclared)
+import Desugar.Paths (clear_paths)
+import Desugar.Views (clear_views)
+import Desugar.Synonyms (clear_synonyms)
+import Desugar.Stable (clear_stable)
+import Data.List (
+  reverse, foldl, foldr, map, filter, append, concat_map, drop, take, zip
+)
+import Data.Foldable (any, length, elem)
+
+fn lower_expr(e : Sp(Expr)) : Sp(Expr) =
+  rw_everywhere(expr_layer(), lower_pipe, e)
+
+fn lower_pipe(e : Sp(Expr)) : Option(Sp(Expr)) =
+  match e.node of
+    EPipe(value, callee) =>
+      Some(Sp { node = ECall(callee, [value]), span = e.span, synth = true })
+    _ => None
+
+-- A name the source cannot spell, so the binder cannot capture.
+fn sugar_binder(role : String) : String = "@{role}"
+
+fn sugar_call(name : String, args : List(Sp(Expr)), at : Span) : Sp(Expr) =
+  let callee = Sp { node = EVar(name), span = at, synth = true }
+  Sp { node = ECall(callee, args), span = at, synth = true }
+
+fn sugar_node(node : Expr, at : Span) : Sp(Expr) =
+  Sp { node = node, span = at, synth = true }
+
+-- A fallback is a handler that abandons the failed computation.
+fn fallback(a : Sp(Expr), b : Sp(Expr), at : Span) : Expr =
+  let value = sugar_binder("value")
+  EHandle(
+      a,
+      [HNever("fail", [], b), HReturn(value, sugar_node(EVar(value), at))],
+      false,
+    )
+
+fn composition(outer : Sp(Expr), inner : Sp(Expr), at : Span) : Expr =
+  let x = sugar_binder("compose")
+  let first = sugar_node(ECall(inner, [sugar_node(EVar(x), at)]), at)
+  ELam([minted_param(x)], sugar_node(ECall(outer, [first]), at))
+
+-- A guard keeps the element when its condition both succeeds and holds.
+-- A binding scopes over the qualifiers after it and the body.
+fn qualified(q : Qual, rest : Sp(Expr), at : Span) : Sp(Expr) =
+  match q of
+    QBind(name, value) => sugar_node(ELet(name, value, rest), at)
+    QGuard(g) =>
+      let attempt = sugar_node(ELam([], sugar_call("guard", [g], at)), at)
+      sugar_node(
+          EIf(
+              sugar_call("succeeds", [attempt], at),
+              rest,
+              sugar_node(EUnit, at),
+            ),
+          at,
+        )
+
+fn qualified_loop(
+  parts : (String, Sp(Expr), Sp(Expr)),
+  quals : List(Qual),
+  at : Span
+) : Expr =
+  let (x, s, body) = parts
+  EFor(x, s, [], foldr(\(q, rest) -> qualified(q, rest, at), body, quals))
+
+-- A comprehension without qualifiers is a mapped stream. With them it is
+-- a loop that emits each surviving head.
+fn comprehension(
+  parts : (Sp(Expr), String, Sp(Expr)),
+  quals : List(Qual),
+  at : Span
+) : Expr =
+  let (head, x, s) = parts
+  let stream =
+    match quals of
+      [] =>
+        sugar_call(
+            "smap",
+            [s, sugar_node(ELam([minted_param(x)], head), at)],
+            at,
+          )
+      _ =>
+        let emitted = sugar_call("emit", [head], at)
+        let body = sugar_node(qualified_loop((x, s, emitted), quals, at), at)
+        sugar_node(ELam([minted_param(sugar_binder("unit"))], body), at)
+  ECall(sugar_node(EVar("scollect"), at), [stream])
+
+-- The operation an error declaration stands for.
+fn raise_operation(declared : String) : String = "throw@{declared}"
+
+-- Each catch arm abandons the body at its error, the first arm innermost.
+fn caught(body : Sp(Expr), arm : CatchArm, at : Span) : Sp(Expr) =
+  let value = sugar_binder("value")
+  sugar_node(
+      EHandle(
+          body,
+          [
+              HNever(raise_operation(arm.name), arm.binders, arm.body),
+              HReturn(value, sugar_node(EVar(value), at)),
+            ],
+          false,
+        ),
+      at,
+    )
+
+-- The operation a `return` performs, handled around its function's body.
+let leave_operation : String = "fn@return"
+
+fn leaves(e : Sp(Expr)) : Bool =
+  match e.node of
+    EReturn(_) => true
+    ELam(_, _) => false
+    _ => any(leaves, expr_children(e))
+
+-- A body that returns early runs under a handler yielding the carried value.
+fn leaving(written : Sp(Expr), body : Sp(Expr), at : Span) : Sp(Expr) =
+  if not(leaves(written)) then
+    body
+  else
+    let carried = sugar_binder("carried")
+    let value = sugar_binder("value")
+    sugar_node(
+        EHandle(
+            body,
+            [
+                HNever(
+                    leave_operation,
+                    [carried],
+                    sugar_node(EVar(carried), at),
+                  ),
+                HReturn(value, sugar_node(EVar(value), at)),
+              ],
+            false,
+          ),
+        at,
+      )
+
+-- The effect a `return` performs, carrying the function's result.
+fn leave_effect(at : Span) : Item =
+  let carried = "a@retval"
+  let leave =
+    EffOp {
+      name = leave_operation,
+      params = [TyVar(carried)],
+      ret = TyVar("a@throw"),
+      grade = Some("never"),
+      span = at
+    }
+  IEffect {
+    name = "Return",
+    params = [carried],
+    ops = [leave],
+    span = at,
+    vis = None,
+    dep = None
+  }
+
+fn snapshot(cell : String) : String = "@snapshot:{cell}"
+
+-- Put one cell back to what it held when the attempt began.
+fn restored_cell(cell : String, rest : Sp(Expr), at : Span) : Sp(Expr) =
+  let saved = sugar_node(EVar(snapshot(cell)), at)
+  let put = sugar_node(EAssign(cell, saved), at)
+  sugar_node(ELet(sugar_binder("unit"), put, rest), at)
+
+-- A failed attempt puts every live cell back before its fallback runs.
+fn attempt(
+  parts : (Sp(Expr), Sp(Expr)),
+  cells : List(String),
+  at : Span
+) : Expr =
+  let (body, otherwise) = parts
+  let restored =
+    foldr(\(cell, rest) -> restored_cell(cell, rest, at), otherwise, cells)
+  let guarded = sugar_node(fallback(body, restored, at), at)
+  foldr(\(cell, rest) -> sugar_node(ELet(snapshot(cell), sugar_node(EVar(cell), at), rest), at), guarded, cells).node
+
+-- The variable an indexed target is rooted at, and the keys that reach the
+-- written slot from it, outermost first.
+fn index_route(
+  target : Sp(Expr),
+  keys : List(Sp(Expr))
+) : (Sp(Expr), List(Sp(Expr))) @ bounded_stack =
+  match target.node of
+    EIndex(inner, key) => index_route(inner, Cons(key, keys))
+    _ => (target, keys)
+
+-- A compound assignment reads the slot it writes. The parser spells that
+-- read as a synthesized index on the left of the operator.
+fn reads_slot(value : Sp(Expr)) : Bool @ noalloc =
+  match value.node of
+    EBin(_, Sp { node = EIndex(_, _), synth = true, .. }, _) => value.synth
+    _ => false
+
+fn with_read(value : Sp(Expr), read : Sp(Expr)) : Sp(Expr) =
+  match value.node of
+    EBin(op, _, rhs) => { value | node = EBin(op, read, rhs) }
+    _ => value
+
+-- Write through a chain of containers from the outside in. A container that
+-- is read as well as written, and its key, are evaluated once.
+fn index_updates(
+  base : Sp(Expr),
+  keys : List(Sp(Expr)),
+  value : Sp(Expr),
+  at : Span,
+  depth : Int
+) : Sp(Expr) =
+  let held = "index@{show(at.lo)}@{show(depth)}"
+  let slot = "key@{show(at.lo)}@{show(depth)}"
+  let container = sugar_node(EVar(held), at)
+  let position = sugar_node(EVar(slot), at)
+  let read = sugar_node(EIndex(container, position), at)
+  let stored =
+    \(inner : Sp(Expr)) -> sugar_node(EIndexSet(container, position, inner), at)
+  let keyed = \(inner : Sp(Expr), key : Sp(Expr)) -> sugar_node(ELet(slot, key, stored(inner)), at)
+  let once = \(inner : Sp(Expr), key : Sp(Expr)) -> sugar_node(ELet(held, base, keyed(inner, key)), at)
+  match keys of
+    [] => value
+    [key] =>
+      if reads_slot(value) then
+        once(with_read(value, read), key)
+      else
+        sugar_node(EIndexSet(base, key, value), at)
+    key :: rest => once(index_updates(read, rest, value, at, depth + 1), key)
+
+fn index_assign(
+  target : Sp(Expr),
+  key : Sp(Expr),
+  value : Sp(Expr),
+  at : Span
+) : Expr =
+  match index_route(target, [key]) of
+    (Sp { node = EVar(name), span = s, synth = y }, keys) =>
+      let root = Sp { node = EVar(name), span = s, synth = y }
+      EAssign(name, index_updates(root, keys, value, at, 0))
+    _ => EIndexAssign(target, key, value)
+
+fn expand_node(e : Expr, at : Span) : Expr =
+  match e of
+    EIndexAssign(target, key, value) => index_assign(target, key, value, at)
+    EReturn(value) => ECall(sugar_node(EVar(leave_operation), at), [value])
+    EThrow(declared, args) =>
+      ECall(sugar_node(EVar(raise_operation(declared)), at), args)
+    ETryCatch(body, arms) =>
+      foldl(\(acc, arm) -> caught(acc, arm, at), body, arms).node
+    EDefault(a, b) => fallback(a, b, at)
+    EOptChain(a, field) => EField(sugar_call("force", [a], at), field)
+    EPathJoin(a, b) => ECall(sugar_node(EVar("path_append"), at), [a, b])
+    ERange([lo], hi) => ECall(sugar_node(EVar("enum_from_to"), at), [lo, hi])
+    ERange(lo :: next :: _, hi) =>
+      ECall(sugar_node(EVar("enum_from_then_to"), at), [lo, next, hi])
+    ECompose(dir, f, g) =>
+      if dir == "forward" then
+        composition(g, f, at)
+      else
+        composition(f, g, at)
+    EProbe(name, body) =>
+      EIf(
+          sugar_call("probe_enabled", [sugar_node(EStr(name), at)], at),
+          body,
+          sugar_node(EUnit, at),
+        )
+    EComp(head, x, s, quals) => comprehension((head, x, s), quals, at)
+    EFor(x, s, q :: quals, body) =>
+      qualified_loop((x, s, body), Cons(q, quals), at)
+    other => other
+
+-- Sugar whose meaning is a fixed rewrite over prelude names. It expands
+-- before resolution, so those names resolve as the source's own would.
+-- A parameter written as a pattern is named for its position and matched
+-- around the body, the leftmost outermost.
+fn positional(params : List(Param), i : Int) : List(Param) =
+  match params of
+    [] => []
+    p :: rest =>
+      let named =
+        match p.pat of
+          Some(_) => Param { ..p, name = "arg@{i}" }
+          None => p
+      Cons(named, positional(rest, i + 1))
+
+fn destructured(params : List(Param), body : Sp(Expr)) : Sp(Expr) =
+  foldr(destructure, body, params)
+
+fn destructure(p : Param, rest : Sp(Expr)) : Sp(Expr) =
+  match p.pat of
+    None => rest
+    Some(pat) =>
+      let subject = Sp { node = EVar(p.name), span = pat.span, synth = true }
+      let arm = Arm { pat = pat, guard = None, body = rest }
+      Sp { node = EMatch(subject, [arm]), span = pat.span, synth = true }
+
+fn plain(params : List(Param)) : List(Param) =
+  map(\(p : Param) -> Param { ..p, pat = None, dflt = None }, params)
+
+-- The functions of a file whose parameters declare a default, by name.
+fn defaulted(items : List(Item)) : List((String, List(Param))) =
+  concat_map(defaulted_item, items)
+
+fn defaulted_item(item : Item) : List((String, List(Param))) =
+  match item of
+    IDecl { decl = d, .. } =>
+      if any(has_default, d.params) then
+        [(d.name, d.params)]
+      else
+        []
+    _ => []
+
+fn has_default(p : Param) : Bool @ noalloc =
+  match p.dflt of
+    Some(_) => true
+    None => false
+
+fn shadowed(
+  name : String,
+  known : List((String, List(Param)))
+) : List((String, List(Param))) =
+  filter(\(s) -> not(fst(s) == name), known)
+
+-- | A named argument is parsed as an assignment at the call site.
+pub fn is_named(arg : Sp(Expr)) : Bool @ noalloc =
+  match arg.node of
+    EAssign(_, _) => true
+    _ => false
+
+fn written(
+  name : String,
+  named : List(Sp(Expr))
+) : Option(Sp(Expr)) @ bounded_stack =
+  match named of
+    [] => None
+    Sp { node = EAssign(key, value), .. } :: rest =>
+      if key == name then
+        Some(value)
+      else
+        written(name, rest)
+    _ :: rest => written(name, rest)
+
+-- One argument for each parameter: the positional arguments in order, then
+-- the one written by name, then the declared default. A parameter with none
+-- of these leaves the call as it was written.
+fn arranged(
+  params : List(Param),
+  leading : List(Sp(Expr)),
+  named : List(Sp(Expr)),
+  known : List((String, List(Param)))
+) : Option(List(Sp(Expr))) =
+  match (params, leading) of
+    ([], []) => Some([])
+    ([], _) => None
+    (_ :: ps, a :: rest) => following(a, arranged(ps, rest, named, known))
+    (p :: ps, []) =>
+      match (written(p.name, named), p.dflt) of
+        (Some(v), _) => following(v, arranged(ps, [], named, known))
+        (None, Some(d)) =>
+          following(supplied(d, known), arranged(ps, [], named, known))
+        (None, None) => None
+
+-- Whether the arguments written by name can be placed: each names a
+-- parameter no earlier argument fills, and none is followed by a positional
+-- argument. A call that fails this stays as written, for the checker to
+-- reject.
+fn keyed(params : List(Param), args : List(Sp(Expr)), leading : Int) : Bool =
+  let free = map(\(p : Param) -> p.name, drop(leading, params))
+  leading <= length(params) && keyed_from(args, free, false)
+
+fn keyed_from(args : List(Sp(Expr)), free : List(String), named : Bool) : Bool =
+  match args of
+    [] => true
+    Sp { node = EAssign(key, _), .. } :: rest =>
+      elem(key, free)
+        && keyed_from(rest, filter(\(n) -> not(n == key), free), true)
+    _ :: rest => not(named) && keyed_from(rest, free, false)
+
+fn following(
+  a : Sp(Expr),
+  rest : Option(List(Sp(Expr)))
+) : Option(List(Sp(Expr))) =
+  match rest of
+    Some(xs) => Some(Cons(a, xs))
+    None => None
+
+fn completed(tree : Sp(Expr), known : List((String, List(Param)))) : Sp(Expr) =
+  match tree.node of
+    ECall(Sp { node = EVar(name), span = at, synth = s }, args) =>
+      match filter(\(k) -> fst(k) == name, known) of
+        (_, params) :: _ =>
+          let short = length(args) < length(params) || any(is_named, args)
+          let leading = filter(\(a) -> not(is_named(a)), args)
+          let named = filter(is_named, args)
+          let hidden = shadowed(name, known)
+          let filled = short && keyed(params, args, length(leading))
+          match (filled, arranged(params, leading, named, hidden)) of
+            (true, Some(full)) =>
+              let head = Sp { node = EVar(name), span = at, synth = s }
+              { tree | node = ECall(head, full) }
+            _ => tree
+        [] => tree
+    _ => tree
+
+-- Fill the arguments a call leaves to the defaults of its callee, and put
+-- the ones it names in the order the callee declares.
+fn supplied(e : Sp(Expr), known : List((String, List(Param)))) : Sp(Expr) =
+  let inner = map(
+      \(pair) -> supplied(fst(pair), foldr(shadowed, known, snd(pair))),
+      zip(expr_children(e), bound(e)),
+    )
+  completed(expr_rebuild(e, inner), known)
+
+fn pat_binders(p : Sp(Pat)) : List(String) =
+  match p.node of
+    PVar(n) => [n]
+    PCtor(_, ps) | PTuple(ps) | POr(ps) => concat_map(pat_binders, ps)
+    PRecord(_, fs, _) => concat_map(\(f : PatField) -> pat_binders(f.pat), fs)
+    _ => []
+
+fn arm_bound(a : Arm) : List(List(String)) =
+  let names = pat_binders(a.pat)
+  match a.guard of
+    Some(_) => [names, names]
+    None => [names]
+
+fn handler_bound(a : HandlerArm) : List(String) =
+  match a of
+    HReturn(n, _) => [n]
+    HOp(_, ns, k, _) => Cons(k, ns)
+    HOnce(_, ns, _) | HNever(_, ns, _) => ns
+    HVal(_, _) | HFinally(_) => []
+
+-- The names in scope for each qualifier, and for whatever follows the last.
+fn qual_bound(qs : List(Qual), seen : List(String)) : List(List(String)) =
+  match qs of
+    [] => [seen]
+    QGuard(_) :: rest => Cons(seen, qual_bound(rest, seen))
+    QBind(n, _) :: rest => Cons(seen, qual_bound(rest, Cons(n, seen)))
+
+-- The names an expression binds over each of its children, in the order
+-- expr_children lists them. A name bound here hides a function of the same
+-- name for that child.
+-- | Names bound in each child, in expression traversal order.
+pub fn bound(e : Sp(Expr)) : List(List(String)) =
+  match e.node of
+    ELet(n, _, _) | EVarDecl(n, _, _) => [[], [n]]
+    ELam(ps, _) =>
+      let names = concat_map(
+          \(p : Param) -> match p.pat of { Some(pat) => pat_binders(pat), None => [p.name] },
+          ps,
+        )
+      map(\(_) -> names, expr_children(e))
+    EMatch(_, arms) => Cons([], concat_map(arm_bound, arms))
+    EHandle(_, arms, _) => Cons([], map(handler_bound, arms))
+    ENamedHandle(n, _, arms) => Cons([n], map(handler_bound, arms))
+    ETryCatch(_, arms) => Cons([], map(\(a : CatchArm) -> a.binders, arms))
+    EFor(n, _, qs, _) => Cons([], qual_bound(qs, [n]))
+    EComp(_, n, _, qs) =>
+      let scopes = qual_bound(qs, [n])
+      append(drop(length(qs), scopes), Cons([], take(length(qs), scopes)))
+    _ => map(\(_) -> [], expr_children(e))
+
+-- Lift nested alternatives into the existing arm-level representation.
+-- Leave excessive products to the eligibility diagnostic, without truncating
+-- a match or expanding a short input into an unbounded syntax tree.
+let alternative_limit = 256
+
+fn choices(ps : List(Sp(Pat))) : List(List(Sp(Pat))) =
+  match ps of
+    [] => [[]]
+    p :: rest =>
+      let heads = alternatives(p)
+      let tails = choices(rest)
+      if length(heads) * length(tails) > alternative_limit then
+        []
+      else
+        concat_map(\(x) -> map(\(xs) -> x :: xs, tails), heads)
+
+fn alternatives(p : Sp(Pat)) : List(Sp(Pat)) =
+  match p.node of
+    POr(ps) =>
+      let groups = map(alternatives, ps)
+      if any(\(g) -> length(g) == 0, groups) then
+        []
+      else
+        concat_map(\(g) -> g, groups)
+    PCtor(name, ps) => map(\(xs) -> { p | node = PCtor(name, xs) }, choices(ps))
+    PTuple(ps) => map(\(xs) -> { p | node = PTuple(xs) }, choices(ps))
+    PRecord(name, fields, rest) =>
+      let rebuild = \(ps) -> map(\((field, part)) -> { field | pat = part }, zip(fields, ps))
+      map(
+          \(xs) -> { p | node = PRecord(name, rebuild(xs), rest) },
+          choices(map(\(f) -> f.pat, fields)),
+        )
+    _ => [p]
+
+fn lift_alternatives(arm : Arm) =
+  let p = arm.pat
+  match alternatives(p) of
+    [] | [_] => arm
+    ps => { arm | pat = { p | node = POr(ps) } }
+
+fn expand_expr(e : Sp(Expr), cells : List(String)) : Sp(Expr) =
+  let inner =
+    match e.node of
+      EVarDecl(name, value, rest) =>
+        [
+            expand_expr(value, cells),
+            expand_expr(
+                rest,
+                Cons(name, filter(\(c) -> not(c == name), cells)),
+              ),
+          ]
+      _ =>
+        match cells of
+          [] => map(\(child) -> expand_expr(child, []), expr_children(e))
+          _ =>
+            map(
+                \(p) -> expand_expr(fst(p), filter(\(c) -> not(elem(c, snd(p))), cells)),
+                zip(expr_children(e), bound(e)),
+              )
+  let tree = expr_rebuild(e, inner)
+  let at = Span { lo = e.span.lo, hi = e.span.lo }
+  match (e.node, tree.node) of
+    (ELam(_, written), ELam(params, body)) =>
+      let named = positional(params, 0)
+      let matched = destructured(named, leaving(written, body, at))
+      -- Keep defaults visible until the resolver can reject them. Only
+      -- named declarations have call sites that can fill omitted arguments.
+      let ps = map(\(p : Param) -> Param { ..p, pat = None }, named)
+      { tree | node = ELam(ps, matched) }
+    (_, EMatch(value, arms)) =>
+      { tree | node = EMatch(value, map(lift_alternatives, arms)) }
+    (_, ETransact(body, otherwise)) =>
+      { tree | node = attempt((body, otherwise), cells, at) }
+    (_, node) => { tree | node = expand_node(node, at) }
+
+fn expand_decl(d : Decl, known : List((String, List(Param)))) : Decl =
+  let at = Span { lo = d.body.span.lo, hi = d.body.span.lo }
+  let named = positional(d.params, 0)
+  let visible = foldr(\(p : Param, ks) -> shadowed(p.name, ks), known, d.params)
+  let body = expand_expr(supplied(d.body, visible), [])
+  Decl {
+    ..d,
+    params = plain(named),
+    body = destructured(named, leaving(d.body, body, at)),
+    wheres = map(
+        \(w) -> NamedExpr { ..w, value = expand_expr(supplied(w.value, visible), []) },
+        d.wheres,
+      )
+  }
+
+fn returning(item : Item) : Bool =
+  match item of
+    IDecl { decl = d, .. } => declaration_leaves(d)
+    IInstance { decls = ds, .. } => any(declaration_leaves, ds)
+    _ => false
+
+fn declaration_leaves(d : Decl) : Bool =
+  leaves_anywhere(d.body) || any(\(w) -> leaves_anywhere(w.value), d.wheres)
+
+fn leaves_anywhere(e : Sp(Expr)) : Bool =
+  match e.node of
+    EReturn(_) => true
+    _ => any(leaves_anywhere, expr_children(e))
+
+-- | Expand the fixed sugar of a parsed file, declaring the effect behind
+-- `return` when a function in it returns early.
+pub fn expand_items(written : List(Item)) : List(Item) =
+  let items = clear_views(
+      clear_paths(derive_items(clear_synonyms(clear_stable(written)))),
+    )
+  let known = defaulted(items)
+  let expanded = map(\(item) -> expand_item(item, known), items)
+  if any(returning, items) then
+    append(expanded, [leave_effect(Span { lo = 0, hi = 0 })])
+  else
+    expanded
+
+fn expand_item(item : Item, known : List((String, List(Param)))) : Item =
+  match item of
+    IError { name = n, arg_types = ts, span = sp, vis = v, dep = p } =>
+      let raise =
+        EffOp {
+          name = raise_operation(n),
+          params = ts,
+          ret = TyVar("a@throw"),
+          grade = Some("never"),
+          span = sp
+        }
+      IEffect {
+        name = n,
+        params = [],
+        ops = [raise],
+        span = sp,
+        vis = v,
+        dep = p
+      }
+    other => redeclared(\(d) -> expand_decl(d, known), other)
+
+-- | Expand surface syntax before checking a declaration.
+pub fn desugar_decl(d : Decl) : Decl =
+  let lowered = lower_helpers(d)
+  { lowered | body = lower_expr(lowered.body) }
+
+-- | Lower trailing helpers in lexical order. The helper values keep their
+-- original positions so the use comparison can distinguish repeated names.
+pub fn lower_helpers(d : Decl) : Decl =
+  match d.wheres of
+    [] => d
+    bindings =>
+      let at = d.body.span.lo
+      let anchor = Span { lo = at, hi = at }
+      let body = foldl(
+          \(rest, binding) -> Sp { node = ELet(binding.name, binding.value, rest), span = anchor, synth = true },
+          d.body,
+          reverse(bindings),
+        )
+      Decl { ..d, body = body, wheres = [] }

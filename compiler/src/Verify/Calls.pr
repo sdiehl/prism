@@ -1,0 +1,170 @@
+-- | A call is checked in the caller's path condition, but requirements
+-- and the next measure use the callee's formals bound to actual arguments.
+import Syntax.Ast (..)
+import Syntax.Walk (expr_any, expr_children)
+import Verify.Logic (Scope, checked, actuals, predicates, term, bind_term)
+import Data.Map (map_member, map_lookup)
+import Data.List (append, map)
+import Data.Foldable (elem, length, all)
+
+-- | A proof goal under branch assumptions, before adding entry requirements.
+pub type Goal = Goal {
+  label: String,
+  path: List(String),
+  claim: String,
+  ranking: Bool
+}
+
+-- | Only direct self recursion can use the current ranking argument.
+pub type Context = Context {
+  caller: String,
+  functions: Map(String, Decl),
+  scope: Scope,
+  path: List(String),
+  ranking: Option((Sp(Expr), String))
+}
+
+fn mentions(functions : Map(String, Decl), e : Sp(Expr)) =
+  match e.node of
+    EVar(name) =>
+      match map_lookup(name, functions) of
+        Some(d) => length(d.reqs) > 0
+        _ => false
+    _ => false
+
+-- | Ignore unrelated functions before requiring scalar parameter sorts.
+pub fn needs_calls(functions, e) = expr_any(\(part) -> mentions(functions, part), e)
+
+fn relevant(ctx : Context, e : Sp(Expr)) =
+  match ctx.ranking of
+    Some(_) => true
+    None => needs_calls(ctx.functions, e)
+
+fn goal(ctx : Context, label : String, claim, ranking) =
+  Goal {
+    label = "{ctx.caller} {label}",
+    path = ctx.path,
+    claim = claim,
+    ranking = ranking
+  }
+
+fn total_operator(op) =
+  elem(op, ["+", "-", "*", "==", "/=", "<", "<=", ">", ">=", "&&", "||"])
+
+fn unsafe_node(functions, seen, locals : List(String), part : Sp(Expr)) : Bool =
+  match part.node of
+    ECall(Sp { node = EVar(f), .. }, _) =>
+      elem(f, locals) || not(safe_helper(functions, f, seen))
+    EBin(op, _, _) => not(total_operator(op))
+    EInt(_, _) | EBool(_) | EVar(_) | EIf(_, _, _) | EAnn(_, _) | ENeg(_) =>
+      false
+    _ => true
+
+fn safe_helper(
+  functions : Map(String, Decl),
+  name : String,
+  seen : List(String)
+) : Bool =
+  if elem(name, seen) then
+    false
+  else
+    match map_lookup(name, functions) of
+      Some(d) if d.totality == Some("assume") => true
+      Some(d) =>
+        let locals = map(\(p) -> p.name, d.params)
+        let unsafe_part =
+          \(x) -> unsafe_node(functions, name :: seen, locals, x)
+        let plain = \(p : Param) -> match (p.pat, p.dflt) of { (None, None) => true, _ => false }
+        length(d.wheres) == 0
+          && all(plain, d.params)
+          && not(expr_any(unsafe_part, d.body))
+      None => false
+
+fn next_measure(ctx : Context, name, inner) =
+  match ctx.ranking of
+    Some((expr, before)) if name == ctx.caller =>
+      let next = checked(expr, inner, "Int")?
+      Ok([
+          goal(ctx, "ranking nonnegative", "(>= {next.code} 0)", true),
+          goal(ctx, "ranking decrease", "(< {next.code} {before})", true),
+        ])
+    _ => Ok([])
+
+fn edge(ctx : Context, name : String, operands) =
+  let ranked =
+    match ctx.ranking of
+      Some(_) => true
+      None => false
+  if map_member(name, ctx.scope.locals) then
+    Err("indirect or shadowed call to {name}")
+  elif (ranked
+      && name /= ctx.caller
+      && not(safe_helper(ctx.functions, name, [ctx.caller]))) then
+    Err("call to {name} has no independent termination proof")
+  else
+    match map_lookup(name, ctx.functions) of
+      Some(d) if length(d.reqs) > 0 || ranked && name == ctx.caller =>
+        let inner = actuals(d.params, operands, ctx.scope)?
+        let claims = predicates(d.reqs, inner)?
+        let checks = map(
+            \(claim) -> goal(ctx, "(call preconditions)", claim, false),
+            claims,
+          )
+        let measures = next_measure(ctx, name, inner)?
+        Ok(append(checks, measures))
+      _ => Ok([])
+
+fn under(ctx : Context, condition, e) =
+  if relevant(ctx, e) then
+    let test = checked(fst(condition), ctx.scope, "Bool")?
+    let condition_code =
+      if snd(condition) then
+        test.code
+      else
+        "(not {test.code})"
+    calls({ ctx | path = condition_code :: ctx.path }, e)
+  else
+    Ok([])
+
+fn scan_calls(ctx, es) : Result(List(Goal), String) =
+  match es of
+    [] => Ok([])
+    x :: xs =>
+      let first = calls(ctx, x)?
+      let more = scan_calls(ctx, xs)?
+      Ok(append(first, more))
+
+-- | Enumerate every edge, including calls in guards and arguments. Refuse
+-- forms whose binding or evaluation order we cannot account for.
+pub fn calls(ctx : Context, e : Sp(Expr)) : Result(List(Goal), String) =
+  if not(relevant(ctx, e)) then
+    Ok([])
+  else
+    match e.node of
+      ECall(Sp { node = EVar(name), .. }, operands) =>
+        let nested = scan_calls(ctx, operands)?
+        let here = edge(ctx, name, operands)?
+        Ok(append(nested, here))
+      EIf(c, a, b) =>
+        let tests = calls(ctx, c)?
+        let yes = under(ctx, (c, true), a)?
+        let no = under(ctx, (c, false), b)?
+        Ok(append(tests, append(yes, no)))
+      ELet(name, rhs, body) =>
+        let before = calls(ctx, rhs)?
+        if relevant(ctx, body) then
+          let v = term(rhs, ctx.scope)?
+          let rest = calls({ ctx | scope = bind_term(ctx.scope, name, v) }, body)?
+          Ok(append(before, rest))
+        else
+          Ok(before)
+      EVar(name) =>
+        if map_member(name, ctx.scope.locals) then
+          Ok([])
+        else
+          Err("function {name} escapes direct verification")
+      EBin(op, _, _) if not(total_operator(op)) =>
+        Err("partial operation {op} needs a definedness proof")
+      EBin(_, _, _) | ENeg(_) | EAnn(_, _) => scan_calls(ctx, expr_children(e))
+      EBool(_) | EInt(_, _) => Ok([])
+      _ => Err("unsupported call context at byte {e.span.lo}")

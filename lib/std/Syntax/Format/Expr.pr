@@ -1096,7 +1096,7 @@ fn seq_items(cx : Cx, elems : List(Sp(Expr)), base : Int) : Option(List(Doc)) =
 
 fn tuple_docs(items : List(Doc)) : List(Doc) @ bounded_stack =
   match items of
-    [one] => [one, LAlt(ltext(","), LNil)]
+    [one] => [LCat([one, LAlt(ltext(","), LNil)])]
     _ => items
 
 fn inline_doc(cx : Cx, e : Sp(Expr)) : Option(Doc) =

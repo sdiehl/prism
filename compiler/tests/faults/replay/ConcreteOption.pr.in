@@ -1,0 +1,20 @@
+fn fitting(o : Option(String), col : Int) : Option(String) =
+  match o of
+    Some(s) =>
+      if col > 3 then
+        o
+      else
+        None
+    None => None
+
+fn go(blocked : Bool) : String =
+  let direct =
+    if blocked then
+      None
+    else
+      fitting(Some("x"), 4)
+  match direct of
+    Some(s) => s
+    None => "none"
+
+fn main() : Unit ! {IO} = println(go(false))

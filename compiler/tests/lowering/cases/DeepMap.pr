@@ -1,0 +1,15 @@
+import Control.Fresh (Fresh, fresh, run_fresh)
+import Data.List (map, range, foldl)
+
+let map_depth = 10000
+
+fn draw(i : Int) : Int ! {Fresh} =
+  let n = fresh()
+  if n == i then
+    n
+  else
+    map_depth
+
+fn main() =
+  let xs = run_fresh(\() -> map(draw, range(0, map_depth)))
+  println(foldl(\(n, x) -> if n == x then n + 1 else -1, 0, xs))

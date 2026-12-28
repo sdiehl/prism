@@ -1,0 +1,9 @@
+type Leaf = Leaf(Int) deriving (Traverse)
+
+fn touch(x : Leaf) =
+  println(99)
+  x
+
+fn main() =
+  let Leaf(n) = traverse_children(Leaf(42), touch)
+  println(n)

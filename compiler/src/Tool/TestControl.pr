@@ -1,0 +1,166 @@
+-- | Selection metadata and the guest protocol shared with Test.property.
+import Data.String (
+  str_slice, split, starts_with, ends_with, trim, chars, str_join
+)
+import Data.List (append, map, is_nil)
+import Data.Char (is_alnum, is_digit)
+import Data.Foldable (all, any, elem)
+
+-- | Tag selection, property replay options and the per-test step budget.
+pub type Controls = Controls {
+  tags: List(String),
+  seed: String,
+  index: String,
+  path: String,
+  steps: Int
+}
+
+-- | Cli reads single-valued options. Collect repeated tags before parsing.
+pub fn tag_arguments(words : List(String)) : (List(String), List(String)) =
+  match words of
+    [] => ([], [])
+    flag :: _ if flag == "--" => (words, [])
+    flag :: value :: rest if flag == "--tag" =>
+      let (words_left, tags) = tag_arguments(rest)
+      (words_left, value :: tags)
+    flag :: rest =>
+      let (words_left, tags) = tag_arguments(rest)
+      if starts_with("--tag=", flag) then
+        (
+            words_left,
+            str_slice(flag, byte_len("--tag="), byte_len(flag)) :: tags,
+          )
+      else
+        (flag :: words_left, tags)
+
+fn valid_tag(s) =
+  s /= "" && all(\(c) -> is_alnum(ord(c)) || c == '_' || c == '-', chars(s))
+
+fn comments(
+  lines : List(String),
+  tags,
+  skip : String
+) : Result((List(String), String), String) =
+  match lines of
+    line :: rest if starts_with("--", trim(line)) =>
+      let comment =
+        trim(str_slice(trim(line), byte_len("--"), byte_len(trim(line))))
+      if not(starts_with("test:", comment)) then
+        comments(rest, tags, skip)
+      else
+        let p = trim(str_slice(comment, byte_len("test:"), byte_len(comment)))
+        if starts_with("tags(", p) && ends_with(")", p) then
+          let more = map(
+              trim,
+              split(ord(','), str_slice(p, byte_len("tags("), byte_len(p) - 1)),
+            )
+          if all(valid_tag, more) then
+            comments(rest, append(more, tags), skip)
+          else
+            Err("invalid test tag in {p}")
+        elif (starts_with("skip(", p) && ends_with(")", p) && skip == "") then
+          let reason = trim(str_slice(p, byte_len("skip("), byte_len(p) - 1))
+          if reason == "" then
+            Err("skip needs a reason")
+          else
+            comments(rest, tags, reason)
+        else
+          Err("invalid test pragma: {p}")
+    _ => Ok((tags, skip))
+
+-- Only scan the contiguous block above a declaration. Splitting each
+-- complete prefix would make discovery quadratic in a large test file.
+fn line_start(raw : String, i : Int) : Int =
+  if i == 0 || byte_at(raw, i - 1) == ord('\n') then
+    i
+  else
+    line_start(raw, i - 1)
+
+fn preceding(raw : String, start : Int) : List(String) =
+  if start == 0 then
+    []
+  else
+    let lo = line_start(raw, start - 1)
+    let line = trim(str_slice(raw, lo, start - 1))
+    if starts_with("--", line) then
+      line :: preceding(raw, lo)
+    else
+      []
+
+-- | Return whether the declaration matches and any reason to skip it.
+pub fn selected_tag(raw, start, wanted) =
+  let lines = preceding(raw, line_start(raw, start))
+  let (tags, reason) = comments(lines, [], "")?
+  Ok((is_nil(wanted) || any(\(tag) -> elem(tag, tags), wanted), reason))
+
+let modulus = 18446744073709551616
+
+fn unsigned(s, bound) =
+  s /= ""
+    && all(\(c) -> is_digit(ord(c)), chars(s))
+    && (match parse_int(s) of { Some(n) => n >= 0 && n < bound, None => false })
+
+fn child(s) = unsigned(s, modulus) && (s == "0" || not(starts_with("0", s)))
+
+let case_limit = 4294967296
+
+let sign_bit = 9223372036854775808
+
+-- | Validate test options and encode the guest property replay arguments.
+pub fn replay_args(c : Controls, single) =
+  if not(all(valid_tag, c.tags)) then
+    Err("invalid --tag")
+  elif c.steps < 1 || c.steps >= modulus then
+    Err("expected a positive --max-steps budget")
+  elif (c.path /= ""
+      && (c.index == ""
+        || c.path /= "root" && not(all(child, split(ord('.'), c.path))))) then
+    Err("use --case with a shrink path of root or dot-separated child indices")
+  else
+    replay_case(c, single)
+
+fn replay_case(c : Controls, single) =
+  if c.index /= "" && c.seed == "" then
+    Err("property case replay requires --seed")
+  elif c.index /= "" && not(unsigned(c.index, case_limit)) then
+    Err("invalid --case")
+  elif c.index /= "" && not(single) then
+    Err("select one runnable test to replay a property case")
+  else
+    replay_seed(c)
+
+fn replay_seed(c : Controls) =
+  if c.seed == "" then
+    Ok([])
+  elif not(unsigned(c.seed, modulus)) then
+    Err("invalid --seed")
+  else
+    let Some(n) = parse_int(c.seed) else Err("invalid --seed")
+    let bits =
+      if n >= sign_bit then
+        n - modulus
+      else
+        n
+    Ok(["prism-property-v1", show(bits), c.index, c.path])
+
+-- Charge native control transfers, including loop backedges. Insert before
+-- branches and at entry, never between a musttail and its return or a phi
+-- and its predecessors. The counter belongs to one fresh test process.
+fn meter(line) =
+  if (starts_with("  br ", line)
+      || starts_with("  switch ", line)
+      || line == "entry:") then
+    if line == "entry:" then
+      "{line}\n  call void @test.tick()"
+    else
+      "  call void @test.tick()\n{line}"
+  else
+    line
+
+-- | Exit status emitted by the guest when its step budget runs out.
+pub let exhausted_status : Int = 124
+
+-- | Instrument test IR with a per-process control transfer budget.
+pub fn bounded(ir, steps : Int) =
+  let body = str_join("\n", map(meter, split(ord('\n'), ir)))
+  "{body}\n@test.left = internal global i64 {steps}\ndeclare void @_Exit(i32)\ndefine internal void @test.tick() alwaysinline \{\n  %n = load i64, ptr @test.left\n  %empty = icmp eq i64 %n, 0\n  br i1 %empty, label %stop, label %more\nstop:\n  call void @_Exit(i32 {exhausted_status})\n  unreachable\nmore:\n  %next = sub i64 %n, 1\n  store i64 %next, ptr @test.left\n  ret void\n\}\n"

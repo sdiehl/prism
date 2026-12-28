@@ -1,0 +1,24 @@
+effect Stop
+  never stop() : a
+
+effect Ask
+  ask() : Int
+
+fn request() =
+  handle ask() with
+    return x => x
+    finally => println("cleanup")
+
+fn run_request() =
+  handle request() with
+    ask() resume k => k(stop())
+    return x => x
+
+fn main() =
+  let answer =
+    handle run_request() with
+      never stop() =>
+        println("abandon")
+        1
+      return x => x
+  println(answer)

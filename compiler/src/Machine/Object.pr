@@ -1,0 +1,356 @@
+-- | Turn selected code into section bytes, symbols and relocations.
+-- Offsets count bytes. Branches between blocks of one
+-- function resolve here. References to symbols are left to the linker.
+import Machine.Arm64 (field, pow2, b)
+import Machine.IR (Data, Datum, WordDatum, TextDatum)
+import Common.Refusal (Refusal, reject)
+import Data.List (reverse, foldl)
+import Data.Foldable (length)
+import Data.Map (map_empty, map_insert, map_lookup, map_member)
+import Data.Set (set_insert)
+
+-- | What the linker patches into an instruction.
+pub type Fixup
+  = CallSite
+  | JumpSite
+  | AddressSite
+  | PageOffset12
+  | LoadOffset64
+  deriving (Eq, Show)
+
+-- | ARM branches count words from the instruction. A Rel32 counts bytes
+-- from the end of the displacement field, following the x86 opcode.
+pub type Item
+  = Plain(Int)
+  | Octets(List(Int))
+  | Rel32(String)
+  | TableEntry(Int, String)
+  | Mark(String)
+  | Far(Int, String)
+  | Near(Int, Int, String)
+  | Linked(Int, Fixup, String)
+
+-- | A reference from the text section to a symbol.
+pub type Reloc = Reloc { offset: Int, symbol: String, kind: Fixup }
+
+-- | Section contents with symbol offsets relative to their own section.
+-- Relocations are in descending address order.
+pub type Object = Object {
+  text: Buf,
+  functions: List((String, Int)),
+  relocs: List(Reloc),
+  constants: Buf,
+  data: List((String, Int))
+}
+
+let byte = 256
+
+let word_bytes = 8
+
+let instruction_bytes = 4
+
+let far_bits = 26
+
+let near_bits = 19
+
+let displacement_scale = 32
+
+-- A short conditional carries its inverted skip instruction too. If the
+-- entire function fits the signed reach, every local target is in range.
+-- Otherwise expand before assigning labels, so offsets never go stale.
+fn widen(acc, item : Item) =
+  match item of
+    Near(_, skip, l) => Far(b(0), l) :: Plain(skip) :: acc
+    _ => item :: acc
+
+let relative_bits = 32
+
+fn put(out : Buf, value : Int, n : Int) : Buf =
+  if n == 0 then
+    out
+  else
+    put(buf_push(out, value % byte), value / byte, n - 1)
+
+-- | Append a little endian 32 bit value.
+pub fn put32(out : Buf, value : Int) : Buf = put(out, value, instruction_bytes)
+
+-- | Append a little endian 64 bit value.
+pub fn put64(out : Buf, value : Int) : Buf = put(out, value, word_bytes)
+
+-- | Pad with zero bytes to a multiple of `n`.
+pub fn pad(out : Buf, n : Int) : Buf =
+  if buf_len(out) % n == 0 then
+    out
+  else
+    pad(buf_push(out, 0), n)
+
+fn marks(
+  items : List(Item),
+  index : Int,
+  table : Map(String, Int)
+) : Map(String, Int) =
+  match items of
+    [] => table
+    Mark(l) :: rest => marks(rest, index, map_insert(l, index, table))
+    Octets(bs) :: rest => marks(rest, index + length(bs), table)
+    _ :: rest => marks(rest, index + instruction_bytes, table)
+
+-- One function's name and where each of its labels landed.
+type Scope = Scope { name: String, table: Map(String, Int) }
+
+-- What the encoder collects beside the bytes. The walk stays free of
+-- effects so the text buffer has one owner and every append is in place.
+type Notes = Notes { relocs: List(Reloc), faults: List(String) }
+
+fn distance(
+  scope : Scope,
+  l : String,
+  index : Int,
+  scale : Int,
+  bits : Int
+) : Result(Int, String) =
+  match map_lookup(l, scope.table) of
+    None => Err("{scope.name}: no block {l}")
+    Some(target) =>
+      let d = (target - index) / scale
+      let reach = pow2(bits - 1)
+      if d >= reach || d < 0 - reach then
+        Err("{scope.name}: branch to {l} is out of range")
+      else
+        Ok(field(d, bits))
+
+fn octets(out : Buf, bs : List(Int)) : Buf =
+  match bs of
+    [] => out
+    b :: rest => octets(buf_push(out, b), rest)
+
+-- Resolving labels may capture the continuation, which shares its
+-- accumulator. Keep the growing buffer out of this pass. Otherwise
+-- appending one word can copy a multi-megabyte dispatch function.
+type Encoded = Instruction(Int) | Bytes(List(Int))
+
+fn write_code(text : Buf, code : List(Encoded)) : Buf =
+  match code of
+    [] => text
+    Instruction(w) :: rest => write_code(put32(text, w), rest)
+    Bytes(bs) :: rest => write_code(octets(text, bs), rest)
+
+fn encode_instructions(
+  scope : Scope,
+  items : List(Item),
+  index : Int,
+  text : List(Encoded),
+  notes : Notes
+) : (List(Encoded), Notes) =
+  match items of
+    [] => (text, notes)
+    Mark(_) :: rest => encode_instructions(scope, rest, index, text, notes)
+    Plain(w) :: rest =>
+      encode_instructions(
+          scope,
+          rest,
+          index + instruction_bytes,
+          Instruction(w) :: text,
+          notes,
+        )
+    Octets(bs) :: rest =>
+      encode_instructions(
+          scope,
+          rest,
+          index + length(bs),
+          Bytes(bs) :: text,
+          notes,
+        )
+    TableEntry(slot, l) :: rest =>
+      -- Entries are signed byte displacements from the start of this
+      -- table. Compute the base after conditional branches have widened.
+      let base = index - slot * instruction_bytes
+      let (delta, found) =
+        branch(distance(scope, l, base, 1, relative_bits), notes, 0, 1)
+      encode_instructions(
+          scope,
+          rest,
+          index + instruction_bytes,
+          Instruction(delta) :: text,
+          found,
+        )
+    Rel32(l) :: rest =>
+      let after = index + instruction_bytes
+      match distance(scope, l, after, 1, relative_bits) of
+        Ok(d) =>
+          encode_instructions(scope, rest, after, Instruction(d) :: text, notes)
+        Err(fault) =>
+          let noted =
+            Notes { relocs = notes.relocs, faults = fault :: notes.faults }
+          encode_instructions(scope, rest, after, Instruction(0) :: text, noted)
+    Near(w, _, l) :: rest =>
+      let (op, found) = branch(
+          distance(scope, l, index, instruction_bytes, near_bits),
+          notes,
+          w,
+          displacement_scale,
+        )
+      encode_instructions(
+          scope,
+          rest,
+          index + instruction_bytes,
+          Instruction(op) :: text,
+          found,
+        )
+    Far(w, l) :: rest =>
+      let (op, found) = branch(
+          distance(scope, l, index, instruction_bytes, far_bits),
+          notes,
+          w,
+          1,
+        )
+      encode_instructions(
+          scope,
+          rest,
+          index + instruction_bytes,
+          Instruction(op) :: text,
+          found,
+        )
+    Linked(w, kind, symbol) :: rest =>
+      let r = Reloc { offset = index, symbol = symbol, kind = kind }
+      let noted = Notes { relocs = r :: notes.relocs, faults = notes.faults }
+      encode_instructions(
+          scope,
+          rest,
+          index + instruction_bytes,
+          Instruction(w) :: text,
+          noted,
+        )
+
+fn branch(delta, notes : Notes, w, scale) : (Int, Notes) =
+  match delta of
+    Ok(d) => (w + d * scale, notes)
+    Err(fault) => (w, { notes | faults = fault :: notes.faults })
+
+fn relax(raw) =
+  if count(raw, 0) >= pow2(near_bits - 1) then
+    reverse(foldl(widen, [], raw))
+  else
+    raw
+
+-- The continuation for a function can keep its input alive. Encode into a
+-- fresh buffer so it cannot retain the growing text section. Join once in
+-- a pure loop, where the destination stays uniquely owned.
+fn join_text(out : Buf, chunks : List(Buf)) : Buf =
+  match chunks of
+    [] => out
+    chunk :: rest => join_text(copy(out, chunk, 0), rest)
+
+-- lint: allow(L0105)
+fn functions(
+  fs : List((String, List(Item))),
+  start : Int,
+  chunks : List(Buf),
+  starts : List((String, Int)),
+  notes : Notes
+) : (Buf, List((String, Int)), Notes) =
+  match fs of
+    [] => (join_text(buf_empty(), reverse(chunks)), starts, notes)
+    (name, raw) :: rest =>
+      let items = relax(raw)
+      let scope = Scope { name = name, table = marks(items, start, map_empty) }
+      let (code, found) = encode_instructions(scope, items, start, [], notes)
+      let chunk = write_code(buf_empty(), reverse(code))
+      functions(
+          rest,
+          start + buf_len(chunk),
+          chunk :: chunks,
+          (name, start) :: starts,
+          found,
+        )
+
+fn datum(out : Buf, d : Datum) : Buf =
+  match d of
+    WordDatum(n) => put64(out, field(n, word_bytes * word_bytes))
+    TextDatum(s) => buf_push(buf_append_str(out, s), 0)
+
+fn datums(out : Buf, items : List(Datum)) : Buf =
+  match items of
+    [] => out
+    d :: rest => datums(datum(out, d), rest)
+
+fn constants(
+  cs : List(Data),
+  out : Buf,
+  starts : List((String, Int))
+) : (Buf, List((String, Int))) =
+  match cs of
+    [] => (out, starts)
+    c :: rest =>
+      let aligned = pad(out, word_bytes)
+      let start = buf_len(aligned)
+      constants(rest, datums(aligned, c.items), (c.name, start) :: starts)
+
+fn refuse(faults : List(String)) : Unit ! {Refusal} =
+  match faults of
+    [] => ()
+    fault :: _ => reject(fault)
+
+-- | Lay out the functions in order, then the word aligned constants.
+pub fn assemble(
+  fs : List((String, List(Item))),
+  cs : List(Data)
+) : Object ! {Refusal} =
+  let clean = Notes { relocs = [], faults = [] }
+  let (text, starts, notes) = functions(fs, 0, [], [], clean)
+  refuse(reverse(notes.faults))
+  let (bytes, data) = constants(cs, buf_empty(), [])
+  Object {
+    text = text,
+    functions = starts,
+    relocs = notes.relocs,
+    constants = bytes,
+    data = data
+  }
+
+-- | Append zero bytes.
+pub fn zeros(out : Buf, n : Int) : Buf =
+  if n == 0 then
+    out
+  else
+    zeros(buf_push(out, 0), n - 1)
+
+-- | Append the bytes of a buffer starting at an offset.
+pub fn copy(out : Buf, src : Buf, i : Int) : Buf =
+  if i == buf_len(src) then
+    out
+  else
+    copy(buf_push(out, buf_get(src, i)), src, i + 1)
+
+-- | Index the symbol rows from a format-specific starting number.
+pub fn number(
+  rows : List((String, Int, Int, Int)),
+  i : Int,
+  acc : List((String, Int))
+) : List((String, Int)) =
+  match rows of
+    [] => acc
+    (name, _, _, _) :: rest => number(rest, i + 1, (name, i) :: acc)
+
+-- | Collect referenced symbols without a definition in this unit.
+pub fn undefined(
+  defined : Map(String, Int),
+  rs : List(Reloc),
+  acc : Map(String, Unit)
+) : Map(String, Unit) =
+  match rs of
+    [] => acc
+    r :: rest =>
+      if map_member(r.symbol, defined) then
+        undefined(defined, rest, acc)
+      else
+        undefined(defined, rest, set_insert(r.symbol, acc))
+
+-- | Count a potentially long table without growing the stack.
+pub fn count(xs : List(a), n : Int) : Int =
+  match xs of
+    [] => n
+    _ :: rest => count(rest, n + 1)
+
+-- | Round an offset up to a multiple of the alignment.
+pub fn align(n : Int, to : Int) : Int = (n + to - 1) / to * to

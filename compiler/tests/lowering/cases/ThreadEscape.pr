@@ -1,0 +1,16 @@
+effect Register
+  fetch() : Int
+  replace(Int) : Unit
+
+fn action() =
+  replace(fetch() + 1)
+  fetch()
+
+fn main() =
+  let transform =
+    handle action() with
+      fetch() resume k => \(s) -> k(s)(s)
+      replace(x) resume k => \(_s) -> k(())(x)
+      return n => \(_s) -> n
+  println(transform(4))
+  println(transform(8))

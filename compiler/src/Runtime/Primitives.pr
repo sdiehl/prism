@@ -1,0 +1,321 @@
+-- The independent frontend parses its own declarations. The differential
+-- harness checks them against the installed compiler's public index.
+import Data.List (concat_map, map)
+import Common.Refusal (Refusal, attempt, reject)
+import Syntax.Ast (Ty)
+import Syntax.Lex (lex_raw)
+import Syntax.Cursor (cursor_of, cursor_at_end)
+import Syntax.Parse.Type (parse_type)
+import Syntax.Parse.Support (PTook, depth_budget)
+
+-- | Array and the qualified arena cell occur in signatures but have no
+-- standalone entry in the public type index.
+pub fn primitive_names() : List(String) =
+  [
+      "Arena.Cell",
+      "Array",
+      "Bool",
+      "Buf",
+      "Char",
+      "Exn",
+      "F32x4",
+      "F64x2",
+      "Fail",
+      "Float",
+      "FloatBuf",
+      "I32x4",
+      "I64",
+      "I64x2",
+      "IO",
+      "Int",
+      "IntBuf",
+      "OrNull",
+      "String",
+      "U64",
+      "Unit",
+    ]
+
+-- | fail is installed as an operation by Infer.with_failure. The internal
+-- interpolation helper __display is callable but absent from the index.
+-- | The primitive signatures of one program. Linked with a driver that
+-- intercepts console output, the printers perform the Output effect.
+pub fn program_signatures(intercepted : Bool) : List((String, String)) =
+  if intercepted then
+    map(output_printer, primitive_signatures())
+  else
+    primitive_signatures()
+
+fn output_printer(p : (String, String)) : (String, String) =
+  if fst(p) == "print" || fst(p) == "println" then
+    (fst(p), "forall a. (a) -> Unit ! \{Output\}")
+  else
+    p
+
+-- | The name and scheme of every primitive the frontend knows.
+pub fn primitive_signatures() : List((String, String)) =
+  concat_map(\(xs) -> xs, [
+      arrays(),
+      buffers(),
+      float_buffers(),
+      floats(),
+      integer_buffers(),
+      integers(),
+      runtime(),
+      scalars(),
+      strings(),
+      vectors(),
+    ])
+
+fn arrays() : List((String, String)) =
+  [
+      ("array_empty", "forall a. () -> Array(a)"),
+      ("array_get", "forall a. (Array(a), Int) -> a"),
+      ("array_len", "forall a. (Array(a)) -> Int"),
+      ("array_new", "forall a. (Int, a) -> Array(a)"),
+      ("array_pop", "forall a. (Array(a)) -> Array(a)"),
+      ("array_push", "forall a. (Array(a), a) -> Array(a)"),
+      ("array_set", "forall a. (Array(a), Int, a) -> Array(a)"),
+    ]
+
+fn buffers() : List((String, String)) =
+  [
+      ("buf_append_str", "(Buf, String) -> Buf"),
+      ("buf_cat", "(Buf, Buf) -> Buf"),
+      ("buf_cmp", "(Buf, Buf) -> Int"),
+      ("buf_empty", "() -> Buf"),
+      ("buf_eq", "(Buf, Buf) -> Bool"),
+      ("buf_get", "(Buf, Int) -> Int"),
+      ("buf_hash", "(Buf) -> String"),
+      ("buf_len", "(Buf) -> Int"),
+      ("buf_load_u32_le", "(Buf, Int) -> Int"),
+      ("buf_new", "(Int, Int) -> Buf"),
+      ("buf_of_string", "(String) -> Buf"),
+      ("buf_push", "(Buf, Int) -> Buf"),
+      ("buf_set", "(Buf, Int, Int) -> Buf"),
+      ("buf_slice", "(Buf, Int, Int) -> Buf"),
+      ("buf_utf8_valid", "(Buf) -> Bool"),
+    ]
+
+fn float_buffers() : List((String, String)) =
+  [
+      ("tbuf_blit", "(FloatBuf, Int, FloatBuf, Int, Int) -> FloatBuf"),
+      ("tbuf_get", "(FloatBuf, Int) -> Float"),
+      ("tbuf_len", "(FloatBuf) -> Int"),
+      ("tbuf_load2", "(FloatBuf, Int) -> F64x2"),
+      ("tbuf_matmul", "(FloatBuf, FloatBuf, Int, Int, Int) -> FloatBuf"),
+      ("tbuf_max_abs_diff", "(FloatBuf, FloatBuf) -> Float"),
+      ("tbuf_new", "(Int, Float) -> FloatBuf"),
+      ("tbuf_prefix_sum", "(FloatBuf) -> FloatBuf"),
+      ("tbuf_set", "(FloatBuf, Int, Float) -> FloatBuf"),
+      ("tbuf_store2", "(FloatBuf, Int, F64x2) -> FloatBuf"),
+      ("tbuf_sum", "(FloatBuf) -> Float"),
+      (
+          "tbuf_sum_mul_add",
+          "(FloatBuf, FloatBuf, FloatBuf, Int, Int, Int) -> Float",
+        ),
+    ]
+
+fn floats() : List((String, String)) =
+  [
+      ("abs_float", "(Float) -> Float"),
+      ("acos", "(Float) -> Float"),
+      ("asin", "(Float) -> Float"),
+      ("atan", "(Float) -> Float"),
+      ("atan2", "(Float, Float) -> Float"),
+      ("cbrt", "(Float) -> Float"),
+      ("ceil", "(Float) -> Float"),
+      ("ceil_to_int", "(Float) -> Int"),
+      ("cos", "(Float) -> Float"),
+      ("cosh", "(Float) -> Float"),
+      ("exp", "(Float) -> Float"),
+      ("exp2", "(Float) -> Float"),
+      ("expm1", "(Float) -> Float"),
+      ("floor", "(Float) -> Float"),
+      ("floor_to_int", "(Float) -> Int"),
+      ("fmod", "(Float, Float) -> Float"),
+      ("hypot", "(Float, Float) -> Float"),
+      ("ln", "(Float) -> Float"),
+      ("log10", "(Float) -> Float"),
+      ("log1p", "(Float) -> Float"),
+      ("log2", "(Float) -> Float"),
+      ("pow_float", "(Float, Float) -> Float"),
+      ("round", "(Float) -> Float"),
+      ("show_float", "(Float) -> String"),
+      ("sin", "(Float) -> Float"),
+      ("sinh", "(Float) -> Float"),
+      ("sqrt", "(Float) -> Float"),
+      ("tan", "(Float) -> Float"),
+      ("tanh", "(Float) -> Float"),
+      ("trunc", "(Float) -> Float"),
+      ("truncate", "(Float) -> Int"),
+    ]
+
+fn integer_buffers() : List((String, String)) =
+  [
+      ("ibuf_blit", "(IntBuf, Int, IntBuf, Int, Int) -> IntBuf"),
+      ("ibuf_get", "(IntBuf, Int) -> I64"),
+      ("ibuf_len", "(IntBuf) -> Int"),
+      ("ibuf_load2", "(IntBuf, Int) -> I64x2"),
+      ("ibuf_new", "(Int, I64) -> IntBuf"),
+      ("ibuf_set", "(IntBuf, Int, I64) -> IntBuf"),
+      ("ibuf_store2", "(IntBuf, Int, I64x2) -> IntBuf"),
+    ]
+
+fn integers() : List((String, String)) =
+  [
+      ("i64_and", "(I64, I64) -> I64"),
+      ("i64_cmp", "(I64, I64) -> Int"),
+      ("i64_or", "(I64, I64) -> I64"),
+      ("i64_shl", "(I64, I64) -> I64"),
+      ("i64_shr", "(I64, I64) -> I64"),
+      ("i64_xor", "(I64, I64) -> I64"),
+      ("u64_and", "(U64, U64) -> U64"),
+      ("u64_cmp", "(U64, U64) -> Int"),
+      ("u64_or", "(U64, U64) -> U64"),
+      ("u64_shl", "(U64, U64) -> U64"),
+      ("u64_shr", "(U64, U64) -> U64"),
+      ("u64_xor", "(U64, U64) -> U64"),
+    ]
+
+fn runtime() : List((String, String)) =
+  [
+      ("prim_arena_bump", "(Int) -> Arena.Cell"),
+      ("prim_arg", "(Int) -> String ! \{IO\}"),
+      ("prim_args_count", "() -> Int ! \{IO\}"),
+      ("prim_entropy", "() -> Int ! \{IO\}"),
+      ("prim_file_exists", "(String) -> Bool ! \{IO\}"),
+      ("prim_fs_call", "(Buf) -> Buf ! \{IO\}"),
+      ("prim_getenv", "(String) -> String ! \{IO\}"),
+      (
+          "prim_kont_encode",
+          "forall a. ((() -> a ! \{IO\}) @ \{once, portable\}) -> Result(Buf, Int) ! \{IO\}",
+        ),
+      ("prim_kont_resume", "(Buf) -> Result(Unit, Int) ! \{IO\}"),
+      ("prim_mono_now", "() -> Int ! \{IO\}"),
+      ("prim_net_accept", "(Int) -> Result(Int, Int) ! \{IO\}"),
+      ("prim_net_close", "(Int) -> Result(Unit, Int) ! \{IO\}"),
+      ("prim_net_connect", "(String, Int) -> Result(Int, Int) ! \{IO\}"),
+      ("prim_net_listen", "(String, Int, Int) -> Result(Int, Int) ! \{IO\}"),
+      ("prim_net_local_addr", "(Int) -> Result(String, Int) ! \{IO\}"),
+      ("prim_net_peer_addr", "(Int) -> Result(String, Int) ! \{IO\}"),
+      ("prim_net_poll", "(Buf, Int) -> Result(Buf, Int) ! \{IO\}"),
+      ("prim_net_recv", "(Int, Int) -> Result(Buf, Int) ! \{IO\}"),
+      ("prim_net_send", "(Int, Buf, Int) -> Result(Int, Int) ! \{IO\}"),
+      ("prim_print", "forall a. (a) -> Unit ! \{IO\}"),
+      ("prim_println", "forall a. (a) -> Unit ! \{IO\}"),
+      ("prim_proc_collect", "(Buf) -> Buf ! \{IO\}"),
+      ("prim_proc_pipeline", "(Buf) -> Buf ! \{IO\}"),
+      ("prim_rand", "() -> Int ! \{IO\}"),
+      ("prim_read_bytes", "(String) -> Buf ! \{IO\}"),
+      ("prim_read_file", "(String) -> String ! \{IO\}"),
+      ("prim_read_int", "() -> Int ! \{IO\}"),
+      ("prim_read_line", "() -> String ! \{IO\}"),
+      ("prim_store_get", "(String, String) -> String ! \{IO\}"),
+      ("prim_store_has", "(String, String) -> Bool ! \{IO\}"),
+      ("prim_store_put", "(String, String, String) -> Unit ! \{IO\}"),
+      ("prim_str_slice", "(String, Int, Int) -> String"),
+      ("prim_terminal_begin", "(String, String) -> Int ! \{IO\}"),
+      ("prim_terminal_finish", "(Int) -> Result(String, Int) ! \{IO\}"),
+      (
+          "prim_terminal_read",
+          "(String, String) -> Result(String, Int) ! \{IO\}",
+        ),
+      ("prim_wall_now", "() -> Int ! \{IO\}"),
+      ("prim_write_bytes", "(String, Buf) -> Result(Unit, String) ! \{IO\}"),
+    ]
+
+fn scalars() : List((String, String)) =
+  [
+      ("chr", "(Int) -> Char"),
+      ("error", "forall a. (Int) -> a ! \{Exn\}"),
+      ("exit", "forall a. (Int) -> a"),
+      ("int_of_i64", "(I64) -> Int"),
+      ("int_of_u64", "(U64) -> Int"),
+      ("ord", "(Char) -> Int"),
+      ("print", "forall a. (a) -> Unit ! \{IO\}"),
+      ("println", "forall a. (a) -> Unit ! \{IO\}"),
+      ("srand", "(Int) -> Unit ! \{IO\}"),
+      ("to_float", "(Int) -> Float"),
+      ("to_i64", "(Int) -> I64"),
+      ("to_u64", "(Int) -> U64"),
+    ]
+
+fn strings() : List((String, String)) =
+  [
+      ("__display", "forall a. (a) -> String"),
+      ("append_file", "(String, String) -> Result(Unit, String) ! \{IO\}"),
+      ("blake3", "(String) -> String"),
+      ("byte_at", "(String, Int) -> Int"),
+      ("byte_len", "(String) -> Int"),
+      ("char_at", "(String, Int) -> Int"),
+      ("concat", "(String, String) -> String"),
+      ("eprint", "(String) -> Unit ! \{IO\}"),
+      ("fatal", "forall a. (String) -> a ! \{Exn\}"),
+      ("parse_float", "(String) -> Float"),
+      ("parse_int", "(String) -> Option(Int)"),
+      ("probe_enabled", "(String) -> Bool ! \{IO\}"),
+      ("remove_file", "(String) -> Unit ! \{IO\}"),
+      ("show_bool", "(Bool) -> String"),
+      ("show_char", "(Char) -> String"),
+      ("show_float_prec", "(Float, Int) -> String"),
+      ("show_i64", "(I64) -> String"),
+      ("show_int", "(Int) -> String"),
+      ("show_u64", "(U64) -> String"),
+      ("str_cmp", "(String, String) -> Int"),
+      ("str_eq", "(String, String) -> Bool"),
+      ("str_len", "(String) -> Int"),
+      ("string_of_array", "(Array(String)) -> String"),
+      ("string_of_buf", "(Buf) -> String"),
+      ("substring", "(String, Int, Int) -> String"),
+      ("system", "(String) -> Int ! \{IO\}"),
+      ("write_file", "(String, String) -> Result(Unit, String) ! \{IO\}"),
+    ]
+
+fn vectors() : List((String, String)) =
+  [
+      ("simd_fadd", "(F64x2, F64x2) -> F64x2"),
+      ("simd_fadd4", "(F32x4, F32x4) -> F32x4"),
+      ("simd_fextract", "(F64x2, Int) -> Float"),
+      ("simd_fextract4", "(F32x4, Int) -> Float"),
+      ("simd_fmax", "(F64x2, F64x2) -> F64x2"),
+      ("simd_fmax4", "(F32x4, F32x4) -> F32x4"),
+      ("simd_fmin", "(F64x2, F64x2) -> F64x2"),
+      ("simd_fmin4", "(F32x4, F32x4) -> F32x4"),
+      ("simd_fmul", "(F64x2, F64x2) -> F64x2"),
+      ("simd_fmul4", "(F32x4, F32x4) -> F32x4"),
+      ("simd_fsplat", "(Float) -> F64x2"),
+      ("simd_fsplat4", "(Float) -> F32x4"),
+      ("simd_fsub", "(F64x2, F64x2) -> F64x2"),
+      ("simd_fsub4", "(F32x4, F32x4) -> F32x4"),
+      ("simd_iadd", "(I64x2, I64x2) -> I64x2"),
+      ("simd_iadd4", "(I32x4, I32x4) -> I32x4"),
+      ("simd_iand", "(I64x2, I64x2) -> I64x2"),
+      ("simd_iand4", "(I32x4, I32x4) -> I32x4"),
+      ("simd_iextract", "(I64x2, Int) -> I64"),
+      ("simd_iextract4", "(I32x4, Int) -> I64"),
+      ("simd_ior", "(I64x2, I64x2) -> I64x2"),
+      ("simd_ior4", "(I32x4, I32x4) -> I32x4"),
+      ("simd_isplat", "(I64) -> I64x2"),
+      ("simd_isplat4", "(I64) -> I32x4"),
+      ("simd_isub", "(I64x2, I64x2) -> I64x2"),
+      ("simd_isub4", "(I32x4, I32x4) -> I32x4"),
+      ("simd_ixor", "(I64x2, I64x2) -> I64x2"),
+      ("simd_ixor4", "(I32x4, I32x4) -> I32x4"),
+    ]
+
+-- | Read the compiler's declared primitive interfaces with the Prism parser.
+-- No inferred bindings or checked expression types enter this environment.
+pub fn primitive_types(entries : List((String, String))) : Result(List((String, Ty)), String) =
+  attempt(\() -> map(parse_signature, entries))
+
+fn parse_signature(entry : (String, String)) : (String, Ty) ! {Refusal} =
+  let (name, text) = entry
+  let message = "invalid primitive signature for {name}"
+  let raw =
+    match lex_raw(text) of
+      Ok(tokens) => tokens
+      Err(_) => reject(message)
+  let cursor = cursor_of(raw.tokens, byte_len(text))
+  match parse_type(cursor, depth_budget()) of
+    PTook(ty, rest) if cursor_at_end(rest) => (name, ty)
+    _ => reject(message)

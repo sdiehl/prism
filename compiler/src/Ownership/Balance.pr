@@ -1,0 +1,211 @@
+-- | Check emitted credits forwards, independently of backwards liveness.
+-- Every loan has one protected credit that must still exist at scope exit.
+import Lowered (..)
+import Ownership.Borrow (Loans, arguments)
+import Ownership.Names (bindings)
+import Data.List (append, filter)
+import Data.Map (map_lookup)
+import Data.Foldable (length)
+import Data.Set (set_member)
+import Common.Refusal (Refusal, reject)
+
+-- Field counts come from the dominating match. A token carries that
+-- bound even when its consumers are in mutually exclusive branches.
+type Context = Context {
+  calls: Loans,
+  shells: List((String, Int)),
+  tokens: List((String, Int))
+}
+
+fn matched(info : Context, a, pat) =
+  match (a, pat) of
+    (NamedLocal(x), Fields(_, slots)) =>
+      { info | shells = (x, length(slots)) :: info.shells }
+    _ => info
+
+fn contains(s : List(String), x : String) : Bool =
+  match s of
+    [] => false
+    y :: rest => x == y || contains(rest, x)
+
+fn require_live(s, x) =
+  if not(contains(s, x)) then
+    reject("use after release of {x}")
+  ()
+
+fn remove(s : List(String), x : String) : List(String) ! {Refusal} =
+  match s of
+    [] => reject("use after release of {x}")
+    y :: rest =>
+      if x == y then
+        rest
+      else
+        y :: remove(rest, x)
+
+fn spend(loans, s, x) =
+  let rest = remove(s, x)
+  if contains(loans, x) && not(contains(rest, x)) then
+    reject("consumed loan {x}")
+  rest
+
+fn read(s, a) =
+  match a of
+    NamedLocal(x) =>
+      require_live(s, x)
+      s
+    _ =>
+      if permanent(a) then
+        s
+      else
+        reject("loan on temporary")
+
+fn consume(
+  loans : List(String),
+  s : List(String),
+  a : Atom
+) : List(String) ! {Refusal} =
+  match a of
+    NamedLocal(x) => spend(loans, s, x)
+    Product(_, _, xs) => consume_all(loans, s, xs)
+    Closure(_, names) => capture_all(loans, s, names)
+    _ => s
+
+-- Both reads precede the releases, including when the operands alias.
+fn check_operand(s, input) =
+  match input of
+    Borrowed(x) => require_live(s, x)
+    Owned(_) => ()
+
+fn release_operand(loans, s, input) =
+  match input of
+    Borrowed(_) => s
+    Owned(a) => consume(loans, s, a)
+
+fn capture_all(loans, s, names) =
+  match names of
+    [] => s
+    x :: rest => capture_all(loans, spend(loans, s, x), rest)
+
+fn consume_all(loans, s, xs) =
+  match xs of
+    [] => s
+    a :: rest => consume_all(loans, consume(loans, s, a), rest)
+
+-- Check loan coverage after all owned argument transfers, including aliases.
+fn direct(loans, s, pairs) =
+  match pairs of
+    [] => s
+    (a, false) :: rest => direct(loans, consume(loans, s, a), rest)
+    (a, true) :: rest => read(direct(loans, s, rest), a)
+
+fn agree(xs : List(String), ys : List(String)) : Unit ! {Refusal} =
+  match xs of
+    [] =>
+      match ys of
+        [] => ()
+        _ => reject("ownership imbalance")
+    x :: rest => agree(rest, remove(ys, x))
+
+fn same(left, right) =
+  agree(left, right)
+  left
+
+fn closed(s, x) =
+  if contains(s, x) then
+    reject("unspent credit for {x}")
+  s
+
+-- At entry fields are valid through the parent. Only leading retains
+-- can promote them to independent owners before the parent is released.
+fn promote(fields, s, b) =
+  match b of
+    Bind(Primitive(op, [NamedLocal(x)]), _, rest) if op == "Dup" && contains(fields, x) =>
+      promote(fields, x :: s, rest)
+    _ => (s, b)
+
+fn leave(loans, s, names) =
+  match names of
+    [] => s
+    x :: rest => leave(loans, closed(spend(loans, s, x), x), rest)
+
+fn check_arm(info, loans, s, a, arm) =
+  let (pat, b) = arm
+  let names = bindings(pat)
+  let borrowed =
+    match a of
+      NamedLocal(x) => contains(loans, x)
+      _ => false
+  if borrowed then
+    let out = check(info, append(names, loans), append(names, s), b)
+    leave(loans, out, names)
+  else
+    let (start, body) = promote(names, s, b)
+    let out = check(matched(info, a, pat), loans, start, body)
+    no_fields(out, names)
+
+fn no_fields(s, names) =
+  match names of
+    [] => s
+    x :: rest => no_fields(closed(s, x), rest)
+
+fn branches(info, loans, s, a, arms) =
+  match arms of
+    [] => reject("empty match")
+    [arm] => check_arm(info, loans, s, a, arm)
+    arm :: rest =>
+      same(check_arm(info, loans, s, a, arm), branches(info, loans, s, a, rest))
+
+fn check(
+  info : Context,
+  loans : List(String),
+  s : List(String),
+  b : Action
+) : List(String) ! {Refusal} =
+  match b of
+    Yield(a) => consume(loans, s, a)
+    Bind(Primitive(op, [NamedLocal(x)]), _, rest) if op == "Dup" =>
+      require_live(s, x)
+      check(info, loans, x :: s, rest)
+    Bind(Primitive(op, [NamedLocal(x)]), _, rest) if op == "Drop" =>
+      check(info, loans, spend(loans, s, x), rest)
+    Bind(first, x, rest) =>
+      let next = x :: check(info, loans, s, first)
+      closed(check(info, loans, next, rest), x)
+    Primitive(_, xs) | BuiltinCall(_, xs) => consume_all(loans, s, xs)
+    Initialize(a, z) => consume_all(loans, s, [a, z])
+    BinaryOp(_, a, z) =>
+      check_operand(s, a)
+      check_operand(s, z)
+      release_operand(loans, release_operand(loans, s, a), z)
+    Direct(name, xs) =>
+      match map_lookup(name, info.calls.formals) of
+        Some(params) if not(length(xs) == length(params)) =>
+          reject("wrong arity for {name}")
+        _ => direct(loans, s, arguments(info.calls, name, xs))
+    Apply(f, xs) => consume_all(loans, check(info, loans, s, f), xs)
+    Inspect(a, arms) => branches(info, loans, read(s, a), a, arms)
+    Choose(a, y, n) =>
+      let start = read(s, a)
+      same(check(info, loans, start, y), check(info, loans, start, n))
+    Recycle(token, NamedLocal(x), rest) =>
+      match assoc_get(info.shells, x) of
+        Some(n) if not(contains(s, token)) =>
+          let inner = { info | tokens = (token, n) :: info.tokens }
+          let next = token :: spend(loans, s, x)
+          closed(check(inner, loans, next, rest), token)
+        _ => reject("invalid reuse source {x}")
+    Recycle(_, _, _) => reject("expected a matched local")
+    Rebuild(token, Product(_, _, fields)) =>
+      match assoc_get(info.tokens, token) of
+        Some(n) if length(fields) <= n =>
+          consume_all(loans, spend(loans, s, token), fields)
+        _ => reject("missing or undersized reuse token {token}")
+    Rebuild(_, _) => reject("expected a product for reuse")
+
+-- | Require the return path to preserve exactly the caller's loans.
+pub fn balanced(info : Loans, params, captures, body) =
+  let loans =
+    append(captures, filter(\(x) -> set_member(x, info.borrowed), params))
+  let ctx = Context { calls = info, shells = [], tokens = [] }
+  agree(check(ctx, loans, append(params, captures), body), loans)
+  body

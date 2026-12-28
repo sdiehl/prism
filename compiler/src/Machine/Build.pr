@@ -1,0 +1,123 @@
+-- | Write one function an instruction at a time.
+-- lint: allow(L0106)
+import Machine.IR (..)
+import Data.List (reverse, range)
+
+-- | Registers and labels are fresh within the function under construction.
+-- Closing ends the current block and opening names the next one.
+pub effect Code
+  reg() : Int
+  label(String) : String
+  inst(Inst) : Unit
+  close(Term) : Unit
+  open(String) : Unit
+
+-- | Collect the blocks an action writes. The parameters are the first
+-- registers. Code written after a block closes and before the next one
+-- opens can never run, so it is dropped.
+pub fn function(
+  name : String,
+  arity : Int,
+  action : () -> Unit ! {Code | e}
+) : Function ! { | e} =
+  var next := arity
+  var labels := 0
+  var done := []
+  var current := "entry"
+  var body := []
+  var live := true
+  handle action() with
+    reg() resume k =>
+      let r = next
+      next := next + 1
+      k(r)
+    label(hint) resume k =>
+      labels := labels + 1
+      k("{hint}.{labels}")
+    inst(i) resume k =>
+      if live then
+        body := i :: body
+      k(())
+    close(t) resume k =>
+      if live then
+        done := Block { label = current, body = reverse(body), term = t } :: done
+      body := []
+      live := false
+      k(())
+    open(l) resume k =>
+      current := l
+      live := true
+      k(())
+    return _ =>
+      Function {
+        name = name,
+        convention = ordinary(arity),
+        params = range(0, arity),
+        blocks = reverse(done)
+      }
+
+-- | The register holding parameter `i`.
+pub fn param(i : Int) : Value = Reg(i)
+
+-- | Compute a word from two words.
+pub fn binary(op : BinOp, a : Value, b : Value) : Value ! {Code} =
+  let d = reg()
+  inst(Binary(d, op, a, b))
+  Reg(d)
+
+-- | Compute a word from one word.
+pub fn unary(op : UnOp, a : Value) : Value ! {Code} =
+  let d = reg()
+  inst(Unary(d, op, a))
+  Reg(d)
+
+-- | One when the test holds and zero otherwise.
+pub fn compare(t : Test, a : Value, b : Value) : Value ! {Code} =
+  let d = reg()
+  inst(Compare(d, t, a, b))
+  Reg(d)
+
+-- | Read the word at a byte offset from a base.
+pub fn load(base : Value, offset : Int) : Value ! {Code} =
+  let d = reg()
+  inst(Load(d, base, offset))
+  Reg(d)
+
+-- | Write a word at a byte offset from a base.
+pub fn store(a : Value, base : Value, offset : Int) : Unit ! {Code} =
+  inst(Store(a, base, offset))
+
+-- | Call a function. A void call yields a zero word.
+pub fn call(
+  name : Callee,
+  xs : List((Class, Value)),
+  result : Class
+) : Value ! {Code} =
+  match result of
+    Void =>
+      inst(Call(None, name, xs, Void))
+      Imm(0)
+    _ =>
+      let d = reg()
+      inst(Call(Some(d), name, xs, result))
+      Reg(d)
+
+-- | Run one of two branches and merge their results in one register.
+pub fn choose(
+  cond : Value,
+  yes : () -> Value ! {Code | e},
+  no : () -> Value ! {Code | e}
+) : Value ! {Code | e} =
+  let a = label("then")
+  let b = label("else")
+  let join = label("join")
+  let d = reg()
+  close(Branch(cond, a, b))
+  open(a)
+  inst(Copy(d, yes()))
+  close(Jump(join))
+  open(b)
+  inst(Copy(d, no()))
+  close(Jump(join))
+  open(join)
+  Reg(d)

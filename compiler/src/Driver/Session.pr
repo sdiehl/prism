@@ -1,0 +1,11 @@
+-- | The split bootstrap image runs its separately linked terminal.
+import Tool.Execution (launch)
+
+-- | Launch the installed interactive session.
+pub fn interactive(quiet) =
+  let home = getenv("PRISM_HOME")
+  let status = launch("{home}/bin/repl", if quiet then ["--no-banner"] else [])?
+  if status == 0 then
+    Ok(())
+  else
+    Err("terminal exited {status}")

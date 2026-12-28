@@ -1,0 +1,257 @@
+import Execution.Protocol (..)
+import Data.Blake3 (digest_hex, hash_text)
+import Data.Bytes (Bytes, bytes_eq, bytes_push, string_to_bytes)
+import Data.List (map)
+import Data.String (contains, index_of, str_join, str_slice)
+import Test (expect_equal)
+
+fn workload(program : String) : Identity =
+  Identity {
+    program = hash_text(program),
+    library = hash_text("library"),
+    inputs = hash_text("inputs")
+  }
+
+-- Not valid UTF-8.
+fn raw() : Bytes = bytes_push(string_to_bytes("a"), 255)
+
+fn session() : List((Request, Reply)) =
+  [
+      (CountArguments, Number(1)),
+      (ReadArgument(0), Text("naïve.txt")),
+      (ReadVariable("TOKEN"), Text("s3cret:9\n")),
+      (ReadLine, Text("")),
+      (ReadInteger, Number(-7)),
+      (ProbeFile("a"), Flag(true)),
+      (ReadText("a"), Text("漢字 🙂")),
+      (ReadBinary("b"), Binary(raw())),
+      (WriteText("out", "x"), Done),
+      (WriteBinary("out", raw()), Refused("denied")),
+      (AppendText("out", "y"), Done),
+      (RemoveFile("out"), Done),
+      (PrintOutput("same"), Done),
+      (PrintError("same"), Done),
+      (ExitProgram(3), Done),
+    ]
+
+fn recorded(events : List((Request, Reply))) : Result(String, RecordFault) =
+  let recording = extended(begin_recording(workload("main")), events)?
+  Ok(seal_recording(recording))
+
+fn extended(
+  recording : Recording,
+  events : List((Request, Reply))
+) : Result(Recording, RecordFault) =
+  match events of
+    [] => Ok(recording)
+    (request, reply) :: rest =>
+      let next = record_reply(recording, request, reply)?
+      extended(next, rest)
+
+fn trace_of(events : List((Request, Reply))) : String =
+  let Ok(text) = recorded(events) else ""
+  text
+
+fn started(events : List((Request, Reply))) : Cursor ! {Fail} =
+  let Ok(trace) = open_trace(trace_of(events)) else fail()
+  let Ok(cursor) = begin_replay(trace, workload("main")) else fail()
+  cursor
+
+fn same(a : Reply, b : Reply) : Bool =
+  match (a, b) of
+    (Done, Done) => true
+    (Number(x), Number(y)) => x == y
+    (Flag(x), Flag(y)) => x == y
+    (Text(x), Text(y)) => x == y
+    (Refused(x), Refused(y)) => x == y
+    (Fatal(x), Fatal(y)) => x == y
+    (Binary(x), Binary(y)) => bytes_eq(x, y)
+    _ => false
+
+fn leftover(cursor : Cursor) : Option(Divergence) =
+  match finish_replay(cursor) of
+    Ok(_) => None
+    Err(why) => Some(why)
+
+-- True when every request gets its recorded reply and nothing is left over.
+fn reproduces(cursor : Cursor, events : List((Request, Reply))) : Bool =
+  match events of
+    [] => leftover(cursor) == None
+    (request, reply) :: rest =>
+      match replay_reply(cursor, request) of
+        Ok((got, next)) => same(got, reply) && reproduces(next, rest)
+        Err(_) => false
+
+fn departure(events, requests : List(Request)) : Option(Divergence) ! {Fail} =
+  departs(started(events), requests)
+
+fn departs(cursor : Cursor, requests : List(Request)) : Option(Divergence) =
+  match requests of
+    [] => leftover(cursor)
+    request :: rest =>
+      match replay_reply(cursor, request) of
+        Ok((_, next)) => departs(next, rest)
+        Err(why) => Some(why)
+
+-- Reseal an edited body, as a faulty recorder would.
+fn resealed(body : String) : String = "{body}64:{digest_hex(hash_text(body))}"
+
+fn fault(text : String) : Option(TraceFault) =
+  match open_trace(text) of
+    Ok(_) => None
+    Err(why) => Some(why)
+
+fn replaced(text : String, old : String, new : String) : String =
+  let at = index_of(old, text)
+  let tail = str_slice(text, at + byte_len(old), byte_len(text))
+  "{str_slice(text, 0, at)}{new}{tail}"
+
+fn body_of(text : String) : String = str_slice(text, 0, byte_len(text) - 67)
+
+test fn every_reply_is_served_in_order() =
+  expect_equal(true, reproduces(started(session()), session()))
+
+test fn a_failed_read_ends_the_recording() =
+  let missing = (ReadText("gone"), Fatal("no such file"))
+  expect_equal(true, reproduces(started([missing]), [missing]))
+  expect_equal(Err(AfterEnd(1, Line)), recorded([
+      missing,
+      (ReadLine, Text("")),
+    ]))
+
+test fn nothing_is_recorded_after_exit() =
+  expect_equal(Err(AfterEnd(1, StandardOutput)), recorded([
+      (ExitProgram(0), Done),
+      (PrintOutput("x"), Done),
+    ]))
+
+test fn a_reply_must_fit_its_request() =
+  let expected = [
+      Err(WrongReply(0, ArgumentCount)),
+      Err(WrongReply(0, Line)),
+      Err(WrongReply(0, StandardOutput)),
+    ]
+  let cases = [
+      [(CountArguments, Text("1"))],
+      [(ReadLine, Fatal("no"))],
+      [(PrintOutput("x"), Refused("no"))],
+    ]
+  expect_equal(expected, map(recorded, cases))
+
+test fn the_first_departure_is_reported() =
+  let events = [(ReadText("a"), Text("1")), (PrintOutput("1"), Done)]
+  let expected = [
+      None,
+      Some(WrongArguments(0, FileText)),
+      Some(WrongOperation(1, StandardOutput, StandardError)),
+      Some(WrongArguments(1, StandardOutput)),
+      Some(Unreached(1, StandardOutput)),
+      Some(PastEnd(2, Line)),
+    ]
+  let cases = [
+      [ReadText("a"), PrintOutput("1")],
+      [ReadText("b"), PrintOutput("1")],
+      [ReadText("a"), PrintError("1")],
+      [ReadText("a"), PrintOutput("2")],
+      [ReadText("a")],
+      [ReadText("a"), PrintOutput("1"), ReadLine],
+    ]
+  expect_equal(expected, map(\(requests) -> departure(events, requests), cases))
+
+test fn a_continuation_resumed_twice_shares_no_reply() =
+  let cursor = started([(ReadLine, Text("one")), (ReadLine, Text("two"))])
+  let Ok((Text(first), next)) = replay_reply(cursor, ReadLine) else fail()
+  let Ok((Text(second), last)) = replay_reply(next, ReadLine) else fail()
+  expect_equal(("one", "two"), (first, second))
+  expect_equal(None, leftover(last))
+
+test fn arguments_cannot_run_together() =
+  let digest = \(r) -> digest_hex(request_digest(r))
+  expect_equal(
+      false,
+      digest(WriteText("a", "bc")) == digest(WriteText("ab", "c")),
+    )
+  expect_equal(
+      false,
+      digest(WriteText("a", "b")) == digest(AppendText("a", "b")),
+    )
+
+test fn another_workload_is_refused() =
+  let Ok(trace) = open_trace(trace_of(session())) else fail()
+  let here = workload("main")
+  let moved = { here | library = hash_text("newer") }
+  let fed = { here | inputs = hash_text("other") }
+  let refusal = \(identity) -> match begin_replay(trace, identity) of { Ok(_) => None, Err(why) => Some(why) }
+  let expected =
+    [None, Some(OtherProgram), Some(OtherLibrary), Some(OtherInputs)]
+  let cases = [here, workload("other"), moved, fed]
+  expect_equal(expected, map(refusal, cases))
+
+test fn damaged_traces_are_refused() =
+  let text = trace_of(session())
+  let expected = [
+      None,
+      Some(NotATrace),
+      Some(NotATrace),
+      Some(UnsupportedVersion),
+      Some(Unsealed),
+      Some(Unsealed),
+      Some(Unsealed),
+      Some(Unsealed),
+    ]
+  let cases = [
+      text,
+      "",
+      "I1:0",
+      replaced(text, "prism-trace 1", "prism-trace 2"),
+      str_slice(text, 0, byte_len(text) - 1),
+      body_of(text),
+      replaced(text, "s3cret", "secret"),
+      "{text}\n",
+    ]
+  expect_equal(expected, map(fault, cases))
+
+-- A valid seal does not excuse a malformed event.
+test fn sealed_nonsense_is_refused() =
+  let body = body_of(trace_of([(ReadLine, Text("é")), (ReadLine, Text("b"))]))
+  let start = index_of("1:04:line", body)
+  let second = index_of("1:14:line", body)
+  let expected = [
+      None,
+      Some(Malformed(second)),
+      Some(Malformed(start)),
+      Some(Malformed(start)),
+      Some(Malformed(index_of("2:é", body))),
+      Some(Malformed(index_of("2:é", body))),
+      Some(Malformed(byte_len(body))),
+      Some(Malformed(byte_len(body) - 5)),
+    ]
+  let cases = [
+      body,
+      replaced(body, "1:14:line", "1:04:line"),
+      replaced(body, "1:04:line", "1:04:lime"),
+      replaced(body, "4:text2:é", "4:done2:é"),
+      replaced(body, "2:é", "02:é"),
+      replaced(body, "2:é", "1:é"),
+      "{body}1:x",
+      replaced(body, "3:end", ""),
+    ]
+  expect_equal(expected, map(\(b) -> fault(resealed(b)), cases))
+
+test fn diagnostics_and_requests_hide_values() =
+  let events = [(ReadVariable("TOKEN"), Text("s3cret"))]
+  let Some(why) = departure(events, [ReadVariable("PASSWORD")]) else fail()
+  expect_equal(
+      "event 0: env was called with different arguments",
+      explain_divergence(why),
+    )
+  expect_equal(false, contains("TOKEN", trace_of(events)))
+
+-- The published layout. Changing it needs a new version.
+test fn the_layout_is_fixed() =
+  let hex = \(s) -> digest_hex(hash_text(s))
+  let pins = map(\(s) -> "64:{hex(s)}", ["main", "library", "inputs"])
+  let request = hex("prism-trace request 1\n6:stdout3:é!")
+  let body =
+    "prism-trace 1\n{str_join("", pins)}1:06:stdout64:{request}4:done0:3:end"
+  expect_equal(resealed(body), trace_of([(PrintOutput("é!"), Done)]))

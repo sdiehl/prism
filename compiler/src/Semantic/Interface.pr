@@ -1,0 +1,98 @@
+-- | Public interface evidence. The contract hash commits to checked
+-- signatures, including private dependencies, separately from body hashes.
+import Semantic.Namespace (Project, Artifact, ambient)
+import Wire (Bytes)
+import Data.Bytes (string_to_bytes, bytes_push, bytes_concat)
+import Data.Blake3 (hash_bytes, digest_hex)
+import Data.List (map, concat_map, foldl, append, sort_by)
+import Data.Map (map_from_list, map_lookup_default)
+import Data.Foldable (elem)
+import Data.String (str_slice, starts_with, split)
+import Common.Refusal (reject)
+
+let word_bytes = 8
+
+let byte_base = 256
+
+let space = 32
+
+fn length_prefix(n : Int, k : Int, acc : Bytes) : Bytes =
+  if k == 0 then
+    acc
+  else
+    length_prefix(n / byte_base, k - 1, bytes_push(acc, mod(n, byte_base)))
+
+-- | Append one length-prefixed interface or patch field.
+pub fn framed_field(acc : Bytes, s : String) : Bytes =
+  bytes_concat(length_prefix(byte_len(s), word_bytes, acc), string_to_bytes(s))
+
+let version = "prism-module-interface-v5"
+
+fn suffix(prefix : String, key : String) =
+  str_slice(key, byte_len(prefix), byte_len(key))
+
+fn override_row(row : List(String)) =
+  match row of
+    [key, sig] if starts_with("signature ", key) =>
+      [(suffix("signature ", key), sig)]
+    _ => []
+
+fn implicit_row(overrides : Map(String, String), row : List(String)) =
+  match row of
+    [key, sig] if starts_with("type ", key) =>
+      let name = suffix("type ", key)
+      [("dependency-value", name, map_lookup_default(name, sig, overrides))]
+    [key, sig] if starts_with("class ", key) =>
+      [("dependency-class", suffix("class ", key), sig)]
+    [key, sig] if starts_with("shape ", key) =>
+      [("dependency-shape", suffix("shape ", key), sig)]
+    _ => []
+
+-- | Decode the checked row, discipline and borrow mask from the hashed contract.
+pub fn contract_parts(a : Artifact) =
+  let tail = suffix("{a.signature} ! ", a.contract)
+  match split(space, tail) of
+    [row, discipline, borrow_] if starts_with("fip:", discipline) && starts_with("borrow:", borrow_) =>
+      (row, suffix("fip:", discipline), suffix("borrow:", borrow_))
+    _ => reject("unsupported semantic contract")
+
+fn function_rows(exports : List(String), a : Artifact) =
+  if elem(a.name, exports) then
+    let (_, discipline, loans) = contract_parts(a)
+    let usage =
+      if loans == "" && discipline == "" then
+        []
+      else
+        [("usage", a.name, "borrow={loans}|fip={discipline}")]
+    Cons(("value", a.name, a.signature), usage)
+  else
+    [("dependency-value", a.name, a.signature)]
+
+fn row_bytes(acc : Bytes, row : (String, String, String)) =
+  let (kind, name, signature) = row
+  let fields = [kind, name, signature]
+  let h =
+    digest_hex(hash_bytes(foldl(framed_field, string_to_bytes(""), fields)))
+  framed_field(foldl(framed_field, acc, fields), h)
+
+fn compare_rows(a : (String, String, String), b : (String, String, String)) =
+  let (ka, na, _) = a
+  let (kb, nb, _) = b
+  if ka == kb then
+    cmp(na, nb)
+  else
+    cmp(ka, kb)
+
+-- | Reproduce the reference module interface independently of definition hashes.
+pub fn interface_digest(p : Project) =
+  let seed = ambient()
+  let overrides = map_from_list(concat_map(override_row, seed))
+  let base = concat_map(\(r) -> implicit_row(overrides, r), seed)
+  let definitions =
+    concat_map(\(a) -> function_rows(p.exports, a), p.definitions)
+  let shapes = map(
+      \((n, h, vis)) -> (if vis == "public" then "shape" else "dependency-shape", n, h),
+      p.shapes,
+    )
+  let rows = sort_by(compare_rows, append(base, append(definitions, shapes)))
+  digest_hex(hash_bytes(foldl(row_bytes, string_to_bytes(version), rows)))

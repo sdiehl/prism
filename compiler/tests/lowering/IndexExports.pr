@@ -1,0 +1,21 @@
+import Infer.Eligibility (index_private)
+
+fn check(path, member, expected) =
+  if index_private(path, member) /= expected then
+    exit(1)
+
+fn main() =
+  check("Data.Grid", "Extent", true)
+  check("Data.Grid", "at_grid", true)
+  check("Data.Grid", "grid_set", true)
+  check("Data.Grid", "entry", true)
+  check("Data.Grid", "put_entry", true)
+  check("Data.StaticTensor", "at_static", true)
+  check("Data.StaticTensor", "static_set", true)
+  check("Data.StaticTensor", "Extent", false)
+  check("Data.Grid", "static_set", false)
+  check("Data.StaticTensor", "entry", false)
+  check("Data.List", "entry", false)
+  check("Data.Grid", "at_byte", false)
+  check("Grid", "Extent", false)
+  println("private indexing exports agree")

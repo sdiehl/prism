@@ -1,0 +1,7 @@
+$ compiler check Absent.pr
+status Proc.Exited(1)
+balance leaked
+stdout:
+
+stderr:
+Absent.pr: file not found

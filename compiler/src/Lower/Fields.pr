@@ -1,0 +1,38 @@
+-- | Shared vocabulary of saved actions and structural allocation reports.
+import Json (JNull, Json, JStr, JArr, JInt, JObj)
+
+-- | Wrap one payload in a tagged object.
+pub fn node(kind : String, payload : Json) = JObj([(kind, payload)])
+
+-- | Write a node whose payload is a positional vector.
+pub fn term(kind : String, fields : List(Json)) = node(kind, JArr(fields))
+
+-- | Read an already evaluated local.
+pub fn ref(x : String) = node("Var", JStr(x))
+
+-- | The backend tags this integer at the ABI boundary.
+pub fn number(n : Int) = node("Int", JInt(n))
+
+-- | Return an operand without evaluating it again.
+pub fn ret(v : Json) = node("Return", v)
+
+-- | Pack a positional product.
+pub fn tuple(xs : List(Json)) = term("Tuple", xs)
+
+-- | Call a top-level entry.
+pub fn call(f : String, xs : List(Json)) = term("Call", [JStr(f), JArr(xs)])
+
+-- | Evaluate exactly one branch.
+pub fn cond(v : Json, a : Json, b : Json) = term("If", [v, a, b])
+
+-- | Select a primitive binary operation.
+pub fn binary(op : String, x : Json, y : Json) = term("Prim", [JStr(op), x, y])
+
+-- | Dispatch in source arm order.
+pub fn select(v : Json, arms : List(Json)) = term("Case", [v, JArr(arms)])
+
+-- | Encode an optional pattern binder.
+pub fn slot(v : Option(String)) =
+  match v of
+    None => JNull
+    Some(x) => JStr(x)

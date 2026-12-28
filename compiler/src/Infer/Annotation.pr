@@ -1,0 +1,994 @@
+-- | Translate written signatures, aliases and constructor fields into solver types.
+
+import Frontend.Desugar (lower_helpers)
+import Common.Distinct (distinct)
+import Control.Fresh (Fresh)
+import Control.Solve (Solve)
+import Data.Char (is_upper)
+import Data.Foldable (length, elem)
+import Data.List (..)
+import Data.Name (Binder, fresh_binder, bound_name, name_id)
+import Syntax.Ast (..)
+import Syntax.Walk (expr_children)
+import Solve (..)
+import Core.Unboxed (unboxed_tuple, unboxed_record)
+import Infer.Environment (
+  want_annotation_row, CtorInfo, EnvEntry, mono, env_put, env_put_operation,
+  string_member, int_member, type_scope
+)
+
+-- | A declaration's type variables are rigid while its written row names stay
+-- flexible until the inferred scheme boundary. The two namespaces are
+-- separate: one spelling may legally occur at both kinds.
+pub type AnnotationNames = AnnotationNames {
+  tys: List((String, VTy)),
+  tyvars: List(Binder(TyVarSpace)),
+  rows: List((String, Tail))
+}
+
+-- One handler owns one argument vector per parameterized effect. Frames are
+-- lexical evidence rather than source bindings, so they live in the same
+-- immutable environment without occupying a source name.
+
+-- A variable in a Row slot denotes a row tail. Resolve it before
+-- collecting signature binders so it can never become a value variable.
+fn kinded_arg(t : Ty, kind : Kind) : Ty =
+  match (t, kind) of
+    (TyVar(n), KShape) => TyShape(Ast.Row([], Some(n)))
+    (TyVar(n), KRow) => TyRowLit(Ast.Row([], Some(n)))
+    _ => t
+
+type AnnotationScope = AnnotationScope {
+  kinds: List((String, List(Kind))),
+  aliases: List((String, List(EffLabel))),
+  synonyms: List(Item),
+  substitutions: List((String, Ty))
+}
+
+fn synonym(item : Item) : Bool @ noalloc =
+  match item of
+    ISynonym { .. } => true
+    _ => false
+
+-- | Collect the variables in scope for a written signature.
+pub fn annotation_scope(items : List(Item)) : AnnotationScope =
+  AnnotationScope {
+    kinds = concat_map(row_slots, items),
+    aliases = concat_map(effect_alias, items),
+    synonyms = filter(synonym, items),
+    substitutions = []
+  }
+
+fn substitute(name : String, data : AnnotationScope) : Ty =
+  match filter(\(pair) -> fst(pair) == name, data.substitutions) of
+    [(_, actual)] => actual
+    _ => TyVar(name)
+
+-- Expand before collecting row and type variables. A synonym parameter
+-- used as a row tail must never acquire a value-type binder.
+fn synonym_named(n : String, item : Item) : Bool =
+  match item of
+    ISynonym { name = name, .. } => name == n
+    _ => false
+
+fn expand_synonym(n : String, args : List(Ty), data : AnnotationScope) : Ty =
+  let (found, rest) =
+    partition(\(item) -> synonym_named(n, item), data.synonyms)
+  match found of
+    [ISynonym { params = vs, ty = body, .. }] if length(vs) == length(args) =>
+      kinded_type(
+          body,
+          { data | substitutions = zip(vs, args), synonyms = rest },
+        )
+    _ => TyCon(n, args)
+
+fn effect_alias(item : Item) : List((String, List(EffLabel))) =
+  match item of
+    IEffAlias { name = name, labels = labels, .. } => [(name, labels)]
+    _ => []
+
+-- Expanding an alias removes it from the current path. Preserve first
+-- occurrence order and compare the complete label, including type arguments.
+fn expand_label(
+  label : EffLabel,
+  aliases : List((String, List(EffLabel)))
+) : List(EffLabel) =
+  match label.args of
+    [] =>
+      let (found, rest) = partition(\(p) -> fst(p) == label.name, aliases)
+      match found of
+        [(_, labels)] => concat_map(\(l) -> expand_label(l, rest), labels)
+        _ => [label]
+    _ => [label]
+
+fn expand_labels(
+  labels : List(EffLabel),
+  scope : AnnotationScope
+) : List(EffLabel) =
+  match scope.aliases of
+    [] => labels
+    aliases =>
+      let expanded = concat_map(\(l) -> expand_label(l, aliases), labels)
+      distinct(expanded)
+
+fn kinded_type(t : Ty, data : AnnotationScope) : Ty =
+  let visit = \(a) -> kinded_type(a, data)
+  match t of
+    TyVar(n) => substitute(n, data)
+    TyCon(n, args) =>
+      let actual = map(visit, args)
+      match filter(\(p) -> fst(p) == n, data.kinds) of
+        [(_, kinds)] if length(actual) == length(kinds) =>
+          TyCon(n, zip_with(kinded_arg, actual, kinds))
+        _ => expand_synonym(n, actual, data)
+    TyApp(n, args) => TyApp(n, map(visit, args))
+    TyTuple(ts) => TyTuple(map(visit, ts))
+    TyUsage(body, facts) => TyUsage(visit(body), facts)
+    TyFun(ps, r, ret) => TyFun(map(visit, ps), kinded_row(r, data), visit(ret))
+    TyForall(vs, body) =>
+      TyForall(
+          vs,
+          kinded_type(
+              body,
+              { data | substitutions = filter(\(pair) -> not(string_member(fst(pair), vs)), data.substitutions) },
+            ),
+        )
+    TyShape(r) =>
+      TyShape(
+          { r | labels = map(\(axis) -> { axis | args = map(visit, axis.args) }, r.labels) },
+        )
+    TyRowLit(r) => TyRowLit(kinded_row(r, data))
+    _ => t
+
+-- The single lower-case label spelling is the shorthand for an open tail.
+fn explicit_tail(r : Syntax.Ast.Row) : Syntax.Ast.Row =
+  match (r.labels, r.tail) of
+    ([l], None) if not(is_upper(char_at(l.name, 0))) && is_nil(l.args) =>
+      { r | labels = [], tail = Some(l.name) }
+    _ => r
+
+fn kinded_row(r : Syntax.Ast.Row, data : AnnotationScope) : Syntax.Ast.Row =
+  let row = explicit_tail(r)
+  let labels = map(
+      \(l) -> EffLabel { name = l.name, args = map(\(t) -> kinded_type(t, data), l.args) },
+      expand_labels(row.labels, data),
+    )
+  match row.tail of
+    None => Ast.Row(labels, None)
+    Some(n) =>
+      match substitute(n, data) of
+        TyVar(name) => Ast.Row(labels, Some(name))
+        TyRowLit(extra) => Ast.Row(append(labels, extra.labels), extra.tail)
+        _ => Ast.Row(labels, row.tail)
+
+fn kinded_decl(d : Decl, data : AnnotationScope) : Decl =
+  match (data.kinds, data.aliases, data.synonyms) of
+    ([], [], []) => d
+    _ =>
+      let visit = \(t) -> kinded_type(t, data)
+      let params = map(\(p) -> { p | ty = opt_visit(p.ty, visit) }, d.params)
+      { d
+      | params = params
+      , ret = opt_visit(d.ret, visit)
+      , eff = opt_visit(d.eff, \(r) -> kinded_row(r, data))
+      }
+
+fn opt_visit(value : Option(a), visit : (a) -> b) : Option(b) =
+  match value of
+    None => None
+    Some(x) => Some(visit(x))
+
+fn row_slots(item : Item) : List((String, List(Kind))) =
+  match item of
+    IData { name = name, param_kinds = kinds, .. } if has_row_kind(kinds) =>
+      [(name, kinds)]
+    _ => []
+
+-- | Extract declarations with their constant flags.
+pub fn item_decls(items : List(Item)) : List((Decl, Bool)) =
+  let data = annotation_scope(items)
+  concat_map(\(item) -> decl_entry(item, data), items)
+
+fn decl_entry(item : Item, data : AnnotationScope) : List((Decl, Bool)) =
+  match item of
+    IDecl { decl = decl, declkind = kind, .. } =>
+      [(kinded_decl(lower_helpers(decl), data), kind == "const")]
+    _ => []
+
+-- | Extract data declarations from the module items.
+pub fn item_data(items : List(Item)) : List(Item) = filter(is_data_item, items)
+
+fn is_data_item(item : Item) : Bool @ noalloc =
+  match item of
+    IData { .. } => true
+    _ => false
+
+fn has_row_kind(kinds : List(Kind)) : Bool @ {bounded_stack, noalloc} =
+  match kinds of
+    [] => false
+    KShape :: _rest => true
+    KRow :: _rest => true
+    _kind :: rest => has_row_kind(rest)
+
+-- | Collect names introduced by type parameters.
+pub fn names_of_params(params : List(String)) : (List((String, VTy)), List(Binder(TyVarSpace))) ! {Fresh} =
+  names_of_params_go(params, [], [])
+
+-- Both accumulators are built in reverse and turned once at the end, so the
+-- parameter order matches the source order.
+-- lint: allow(L0105)
+fn names_of_params_go(
+  params : List(String),
+  names : List((String, VTy)),
+  binders : List(Binder(TyVarSpace))
+) : (List((String, VTy)), List(Binder(TyVarSpace))) ! {Fresh} =
+  match params of
+    [] => (reverse(names), reverse(binders))
+    name :: rest =>
+      let binder = fresh_binder(name)
+      names_of_params_go(
+          rest,
+          Cons((name, VVar(bound_name(binder))), names),
+          Cons(binder, binders),
+        )
+
+-- | Resolve a nominal type name in the current scope.
+pub fn nominal_name(name : String, names : List((String, VTy))) : String =
+  match assoc_get(names, name) of
+    Some(VCon(qualified, [])) => qualified
+    _ => name
+
+-- | Translate a surface type for inference.
+pub fn ty_of(ty : Ty, names : List((String, VTy))) : VTy ! {Fresh} =
+  match ty of
+    TyInt => VInt
+    TyI64 => long_vty
+    TyU64 => word_vty
+    TyBool => VBool
+    TyUnit => VUnit
+    TyFloat => VFloat
+    TyChar => char_vty
+    TyStr => VString
+    TyVar(name) =>
+      match assoc_get(names, name) of
+        Some(found) => found
+        None => VCon(name, [])
+    TyApp(name, args) =>
+      VApp(ty_of(TyVar(name), names), map(\(t) -> ty_of(t, names), args))
+    TyCon(name, args) =>
+      VCon(nominal_name(name, names), map(\(t) -> ty_of(t, names), args))
+    TyTuple(items) => VTuple(map(\(t) -> ty_of(t, names), items))
+    TyFun(params, row, ret) =>
+      v_fun(
+          map(\(t) -> ty_of(t, names), params),
+          c_ret(ty_of(ret, names), row_of(row, names)),
+        )
+    TyForall(vars, body) =>
+      let (local, bs) = names_of_params(vars)
+      foldr(VForall, ty_of(body, append(local, names)), bs)
+    TyUsage(body, facts) => VUsage(ty_of(body, names), facts)
+    TyState(n) => VCon("State", [VCon("{n}", [])])
+    TyNat(n) => VNat(n)
+    TyShape(row) => VRow(row_of(row, names))
+    TyRowLit(row) => VRow(row_of(row, names))
+    TyUnboxedTuple(items) =>
+      VCon(unboxed_tuple, map(\(t) -> ty_of(t, names), items))
+    TyUnboxedRecord(fields) =>
+      VCon(
+          unboxed_record(map(\(field) -> field.name, fields)),
+          map(\(field) -> ty_of(field.ty, names), fields),
+        )
+
+fn row_of(
+  row : Syntax.Ast.Row,
+  names : List((String, VTy))
+) : Solve.Row ! {Fresh} =
+  let labels = map(
+      \(label) -> Label { name = nominal_name(label.name, names), args = map(\(t) -> ty_of(t, names), label.args) },
+      row.labels,
+    )
+  match row.tail of
+    Some(n) =>
+      match assoc_get(names, n) of
+        Some(VRow(r)) => row_open(labels, r.tail)
+        _ => row_closed(labels)
+    None => row_closed(labels)
+
+-- | Declaration signatures alone may name an open row. Each occurrence uses
+-- the flexible seed minted for that spelling. A missing seed is an internal
+-- admission mismatch, never permission to erase the tail.
+pub fn annot_ty_of(
+  ty : Ty,
+  names : List((String, VTy)),
+  rows : List((String, Tail))
+) : VTy ! {Fresh, Solve(Sol), TcFail} =
+  match ty of
+    TyInt => VInt
+    TyI64 => long_vty
+    TyU64 => word_vty
+    TyBool => VBool
+    TyUnit => VUnit
+    TyFloat => VFloat
+    TyChar => char_vty
+    TyStr => VString
+    TyVar(name) =>
+      match assoc_get(names, name) of
+        Some(found) => found
+        None => VCon(name, [])
+    TyApp(name, args) =>
+      VApp(
+          ty_of(TyVar(name), names),
+          map(\(t) -> annot_ty_of(t, names, rows), args),
+        )
+    TyCon(name, args) =>
+      let head = nominal_name(name, names)
+      let params = map(\(t) -> annot_ty_of(t, names, rows), args)
+      -- Signatures can quantify omitted ordering brands, including maps
+      -- nested in callback domains and product results.
+      match (head == "Map", params) of
+        (true, [k, v]) => VCon(head, [k, v, fresh_ty_meta()])
+        _ => VCon(head, params)
+    TyTuple(items) => VTuple(map(\(t) -> annot_ty_of(t, names, rows), items))
+    TyFun(params, row, ret) =>
+      v_fun(
+          map(\(t) -> annot_ty_of(t, names, rows), params),
+          c_ret(annot_ty_of(ret, names, rows), annot_row_of(row, names, rows)),
+        )
+    TyForall(vars, body) =>
+      let tails = rowvars_of(body)
+      let (effects, values) = partition(\(n) -> string_member(n, tails), vars)
+      let (local, bs) = names_of_params(values)
+      let rs = map(\(n) -> fresh_binder(n), effects)
+      let slots = map(\(b) -> (b.hint, TailVar(bound_name(b))), rs)
+      let t = annot_ty_of(body, append(local, names), append(slots, rows))
+      foldr(VRowForall, foldr(VForall, t, bs), rs)
+    TyUsage(body, facts) => VUsage(annot_ty_of(body, names, rows), facts)
+    TyState(n) => VCon("State", [VCon("{n}", [])])
+    TyNat(n) => VNat(n)
+    TyShape(row) => VRow(annot_row_of(row, names, rows))
+    TyRowLit(row) => VRow(annot_row_of(row, names, rows))
+    TyUnboxedTuple(items) =>
+      VCon(unboxed_tuple, map(\(t) -> annot_ty_of(t, names, rows), items))
+    TyUnboxedRecord(fields) =>
+      VCon(
+          unboxed_record(map(\(field) -> field.name, fields)),
+          map(\(field) -> annot_ty_of(field.ty, names, rows), fields),
+        )
+
+fn annotation_labels(
+  row : Syntax.Ast.Row,
+  names : List((String, VTy)),
+  rows : List((String, Tail))
+) : List(Label) ! {Fresh, Solve(Sol), TcFail} =
+  map(
+      \(label) -> Label { name = nominal_name(label.name, names), args = map(\(t) -> annot_ty_of(t, names, rows), label.args) },
+      row.labels,
+    )
+
+fn annot_row_of(
+  row : Syntax.Ast.Row,
+  names : List((String, VTy)),
+  rows : List((String, Tail))
+) : Solve.Row ! {Fresh, Solve(Sol), TcFail} =
+  let labels = annotation_labels(row, names, rows)
+  match row.tail of
+    None => row_closed(labels)
+    Some(name) =>
+      if name == "_" then
+        row_open(labels, fresh_row_meta())
+      else
+        match assoc_get(rows, name) of
+          Some(tail) => row_open(labels, tail)
+          None => tc_fail(Mismatch(want_annotation_row, name))
+
+-- | A declaration's own effect annotation checks a closed set of concrete
+-- labels. Its syntactic tail is forwarding documentation, not a binder, while
+-- open rows nested in label argument types still share declaration seeds.
+pub fn declared_row_of(
+  row : Syntax.Ast.Row,
+  names : List((String, VTy)),
+  rows : List((String, Tail))
+) : Solve.Row ! {Fresh, Solve(Sol), TcFail} =
+  row_closed(annotation_labels(row, names, rows))
+
+-- | An omitted trailing phantom in a stored field cannot be generalized
+-- over the enclosing datatype. Pin it to the same default as the prelude.
+pub type FieldScope = FieldScope {
+  declarations: List(Item),
+  annotations: AnnotationScope
+}
+
+fn field_defaults(n : Int) : List(Ty) =
+  if n <= 0 then
+    []
+  else
+    Cons(TyCon("Canonical", []), field_defaults(n - 1))
+
+fn field_suffix(name : String, supplied : Int, items : List(Item)) : List(Ty) =
+  match items of
+    [] => []
+    IData { name = n, params = params, .. } :: rest =>
+      if n == name then
+        field_defaults(length(params) - supplied)
+      else
+        field_suffix(name, supplied, rest)
+    _ :: rest => field_suffix(name, supplied, rest)
+
+fn field_annotation(t : Ty, scope : FieldScope) : Ty =
+  let actual =
+    if is_nil(scope.annotations.synonyms) then
+      t
+    else
+      kinded_type(t, scope.annotations)
+  saturate_field(actual, scope)
+
+fn saturate_field(t : Ty, scope : FieldScope) : Ty =
+  let visit = \(arg) -> saturate_field(arg, scope)
+  match t of
+    TyCon(name, args) =>
+      match args of
+        [] => t
+        _ =>
+          TyCon(
+              name,
+              append(
+                  map(visit, args),
+                  field_suffix(name, length(args), scope.declarations),
+                ),
+            )
+    TyApp(name, args) => TyApp(name, map(visit, args))
+    TyTuple(items) => TyTuple(map(visit, items))
+    TyFun(params, row, ret) =>
+      TyFun(map(visit, params), explicit_tail(row), visit(ret))
+    TyForall(vars, body) => TyForall(vars, visit(body))
+    TyUsage(body, facts) => TyUsage(visit(body), facts)
+    _ => t
+
+-- | Collect field and result types for each constructor.
+pub fn ctor_infos(
+  items : List(Item),
+  data : FieldScope,
+  imported : List((String, VTy))
+) : List(CtorInfo) ! {Fresh} =
+  ctor_infos_go(item_data(items), data, imported)
+
+-- Spelled out rather than routed through `concat_map`: the shared combinator's
+-- function slot is a single calling convention for the whole program, so a
+-- performing element function handed to it would settle that slot for every
+-- pure caller too.
+fn ctor_infos_go(
+  items : List(Item),
+  data : FieldScope,
+  imported : List((String, VTy))
+) : List(CtorInfo) ! {Fresh} =
+  match items of
+    [] => []
+    item :: rest =>
+      append(
+          ctors_of_item(item, data, imported),
+          ctor_infos_go(rest, data, imported),
+        )
+
+fn ctors_of_item(
+  item : Item,
+  data : FieldScope,
+  imported : List((String, VTy))
+) : List(CtorInfo) ! {Fresh} =
+  match item of
+    IData {
+      name = name,
+      params = params,
+      param_kinds = kinds,
+      ctors = ctors,
+      ..
+    } =>
+      let row_params =
+        map(fst, filter(\(pair) -> is_row_kind(snd(pair)), zip(params, kinds)))
+      let rows = map(\(n) -> fresh_binder(n), row_params)
+      let slots =
+        map(\(b) -> (b.hint, VRow(row_open([], TailVar(bound_name(b))))), rows)
+      let (values, binders) = names_of_params(
+          filter(\(n) -> not(string_member(n, row_params)), params),
+        )
+      let names = append(slots, values)
+      let parent = nominal_name(name, imported)
+      let result = VCon(parent, map(\(n) -> ty_of(TyVar(n), names), params))
+      let cs = ctor_infos_of(
+          parent,
+          append(names, imported),
+          binders,
+          result,
+          ctors,
+          data,
+        )
+      map(\(c) -> bind_ctor_rows(c, rows), cs)
+    _ => []
+
+fn is_row_kind(k : Kind) : Bool @ noalloc =
+  match k of
+    KShape => true
+    KRow => true
+    _ => false
+
+fn bind_ctor_rows(
+  info : CtorInfo,
+  rows : List(Binder(RowVarSpace))
+) : CtorInfo =
+  { info | scheme = { info.scheme | rowvars = rows } }
+
+-- The per-constructor traversal is spelled out for the same reason as
+-- `ctor_infos_go`, and additionally because the names and binders it carries
+-- are produced by a performing call: a closure capturing them would have to be
+-- copied verbatim into direct code, where those bindings no longer stand at
+-- their source type. Passing them as ordinary arguments keeps every mention a
+-- plain reference.
+-- lint: allow(L0103)
+fn ctor_infos_of(
+  parent : String,
+  names : List((String, VTy)),
+  binders : List(Binder(TyVarSpace)),
+  result : VTy,
+  ctors : List(Ctor),
+  data : FieldScope
+) : List(CtorInfo) ! {Fresh} =
+  match ctors of
+    [] => []
+    ctor :: rest =>
+      Cons(
+          ctor_info(parent, names, binders, result, ctor, data),
+          ctor_infos_of(parent, names, binders, result, rest, data),
+        )
+
+-- lint: allow(L0103)
+fn ctor_info(
+  parent : String,
+  names : List((String, VTy)),
+  binders : List(Binder(TyVarSpace)),
+  result : VTy,
+  ctor : Ctor,
+  data : FieldScope
+) : CtorInfo ! {Fresh} =
+  let (labels, args) =
+    match ctor.shape of
+      CPositional(tys) => ([], tys)
+      CRecord(fields) =>
+        (map(\(f) -> f.name, fields), map(\(f) -> f.ty, fields))
+  let annotations = map(\(t) -> field_annotation(t, data), args)
+  let refusal = decl_tys_refusal(annotations)
+  let scheme =
+    match refusal of
+      Some(_) => mono(VUnit)
+      None =>
+        let params = map(\(t) -> ty_of(t, names), annotations)
+        let body =
+          match params of
+            [] => result
+            _ => v_fun(params, c_ret(result, row_closed([])))
+        Scheme { tyvars = binders, rowvars = [], body = body }
+  CtorInfo {
+    symbol = ctor.name,
+    name = ctor.name,
+    parent = parent,
+    fields = labels,
+    scheme = scheme,
+    refusal = refusal
+  }
+
+-- | Extend the environment with constructor schemes.
+pub fn ctor_env(
+  ctors : List(CtorInfo),
+  env : List(EnvEntry)
+) : List(EnvEntry) @ bounded_stack =
+  match ctors of
+    [] => env
+    info :: rest =>
+      match info.refusal of
+        Some(_) => ctor_env(rest, env)
+        None => ctor_env(rest, env_put(info.name, info.scheme, env))
+
+-- | Effect operations enter the environment the way constructors do. An
+-- operation of `effect E` is a function into a computation whose row is
+-- exactly `{E}`, which is the whole of how performing shows up in a type: a
+-- call site absorbs that row into the ambient one, and nothing else is needed
+-- to infer where an effect came from.
+-- Spelled out rather than folded through `concat_map` for the reason
+-- `ctor_infos_go` gives: minting an effect's binders performs, and the shared
+-- combinator's function slot is one calling convention for the whole program.
+pub fn op_env(items : List(Item), env : List(EnvEntry)) : List(EnvEntry) ! {Fresh} =
+  match items of
+    [] => env
+    item :: rest =>
+      op_env(rest, put_entries(ops_of_item(item, type_scope(env)), env))
+
+fn put_entries(
+  entries : List((String, Scheme)),
+  env : List(EnvEntry)
+) : List(EnvEntry) =
+  foldl(
+      \(out, entry) -> env_put_operation(fst(entry), snd(entry), out),
+      env,
+      entries,
+    )
+
+-- An effect's parameters are its own quantifiers, so an operation of
+-- `effect Cell(a)` is a scheme over `a` performing `{Cell(a)}`. Instantiating
+-- that scheme at a call mints one class shared by the row and the operation's
+-- own types, which is how `read()` used at `Int` and the row `{Cell(Int)}` come
+-- to agree without either being written down.
+fn ops_of_item(
+  item : Item,
+  scope : List((String, VTy))
+) : List((String, Scheme)) ! {Fresh} =
+  match item of
+    IEffect { name = name, params = params, ops = ops, .. } =>
+      let (names, binders) = names_of_params(params)
+      let performed =
+        Label { name = nominal_name(name, scope), args = map(snd, names) }
+      op_entries(performed, append(names, scope), binders, ops)
+    _ => []
+
+-- The names and binders are passed rather than captured, for the reason
+-- `ctor_infos_of` gives: they come out of a performing call, so a closure over
+-- them would not stand at its source type once copied into direct code.
+fn op_entries(
+  performed : Label,
+  names : List((String, VTy)),
+  binders : List(Binder(TyVarSpace)),
+  ops : List(EffOp)
+) : List((String, Scheme)) ! {Fresh} =
+  match ops of
+    [] => []
+    op :: rest =>
+      append(
+          op_entry(performed, names, binders, op),
+          op_entries(performed, names, binders, rest),
+        )
+
+-- Quantify effect parameters first so a handler can pin just those
+-- arguments while each invocation freshens operation-local types and rows.
+fn op_entry(
+  performed : Label,
+  names : List((String, VTy)),
+  binders : List(Binder(TyVarSpace)),
+  op : EffOp
+) : List((String, Scheme)) ! {Fresh} =
+  let tys = Cons(op.ret, op.params)
+  if ((op.grade == None || op.grade == Some("never") || op.grade == Some("once"))
+      && decl_tys_refusal(tys) == None) then
+    let vars = unique_strings(concat_map(tyvars_of, tys))
+    let extra = filter(\(v) -> assoc_get(names, v) == None, vars)
+    let (locals, more) = names_of_params(extra)
+    match (run_tc(\() -> operation_scheme(op, performed, append(locals, names)))) of
+      Err(_) => []
+      Ok(scheme) =>
+        [
+            (
+                op.name,
+                { scheme | tyvars = append(binders, append(more, scheme.tyvars)) },
+              ),
+          ]
+  else
+    []
+
+fn operation_scheme(
+  op : EffOp,
+  performed : Label,
+  names : List((String, VTy))
+) : Scheme ! {Solve(Sol), TcFail, Fresh} =
+  let tys = Cons(op.ret, op.params)
+  let rows = row_names_of_params(unique_strings(concat_map(rowvars_of, tys)))
+  let params = map(\(t) -> annot_ty_of(t, names, rows), op.params)
+  let ret = annot_ty_of(op.ret, names, rows)
+  -- Operation-local row parameters share the caller's ambient tail.
+  let tail =
+    match rows of
+      [] => TailClosed
+      (_, first) :: rest =>
+        map(
+            \(pair) -> unify_row(row_open([], first), row_open([], snd(pair))),
+            rest,
+          )
+        first
+  generalize([], [], v_fun(params, c_ret(ret, row_open([performed], tail))))
+
+-- | Keep every effect/operation association even when its scheme is outside T1.
+-- A use of one is then reported as an unsupported operation rather than as an
+-- unrelated missing binding, and later partial-handler coverage can ask which
+-- other operations belong to the same effect without reconstructing the AST.
+pub fn operation_table(items : List(Item)) : List((String, String)) =
+  match items of
+    [] => []
+    item :: rest =>
+      match item of
+        IEffect { name = effect_name, ops = ops, .. } =>
+          append(
+              map(\(op) -> (effect_name, op.name), ops),
+              operation_table(rest),
+            )
+        _ => operation_table(rest)
+
+-- | Check whether a name denotes a declared operation.
+pub fn operation_declared(
+  name : String,
+  operations : List((String, String))
+) : Bool =
+  match operations of
+    [] => false
+    (_effect, op) :: rest => op == name || operation_declared(name, rest)
+
+-- | Return the first available result in order.
+pub fn first_some(x : Option(a), y : Option(a)) : Option(a) @ noalloc =
+  match x of
+    Some(_) => x
+    None => y
+
+-- | Declaration and local annotations carry their own row-variable scope.
+pub fn decl_row_refusal(row : Syntax.Ast.Row) : Option((String, String)) =
+  decl_label_refusal(row.labels)
+
+fn decl_label_refusal(labels : List(EffLabel)) : Option((String, String)) =
+  match labels of
+    [] => None
+    label :: rest =>
+      if not(is_upper(char_at(label.name, 0))) then
+        Some(("effect-row-open", "effect row variables are not T1"))
+      else
+        first_some(decl_tys_refusal(label.args), decl_label_refusal(rest))
+
+fn constructor_refusal(args) =
+  match args of
+    [] => None
+    TyForall(_, _) :: _ =>
+      Some(("impredicative", "type constructor arguments must be monotypes"))
+    ty :: rest => first_some(decl_ty_refusal(ty), constructor_refusal(rest))
+
+-- | Explain why a written type cannot be checked.
+pub fn decl_ty_refusal(ty : Ty) : Option((String, String)) =
+  match ty of
+    TyApp(_, args) => constructor_refusal(args)
+    TyCon(_, args) => constructor_refusal(args)
+    TyTuple(args) => decl_tys_refusal(args)
+    TyForall(vars, body) =>
+      -- Only the ambient tail may be instantiated at the empty row.
+      let nested =
+        match body of
+          TyFun(params, row, ret) => TyFun(params, { row | tail = None }, ret)
+          _ => body
+      match filter(\(n) -> string_member(n, vars), rowvars_of(nested)) of
+        [] => decl_ty_refusal(body)
+        _ => Some(("nested-row", "quantified row escapes its ambient tail"))
+    TyState(_) =>
+      Some(("internal-state-type", "internal state types are not T1"))
+    TyShape(_row) => None
+    TyRowLit(row) => decl_row_refusal(row)
+    TyUnboxedTuple(args) => decl_tys_refusal(args)
+    TyUnboxedRecord(fields) =>
+      decl_tys_refusal(map(\(field) -> field.ty, fields))
+    TyUsage(body, facts) =>
+      first_some(usage_refusal(facts), decl_ty_refusal(body))
+    TyFun(params, row, ret) =>
+      first_some(
+          decl_row_refusal(row),
+          first_some(decl_tys_refusal(params), decl_ty_refusal(ret)),
+        )
+    _ => None
+
+-- | Find the first unsupported type in a signature.
+pub fn decl_tys_refusal(tys : List(Ty)) : Option((String, String)) =
+  match tys of
+    [] => None
+    ty :: rest => first_some(decl_ty_refusal(ty), decl_tys_refusal(rest))
+
+-- | Written rows receive solver seeds. Before generalization, check_rigid_rows
+-- proves named universals are still distinct and unconstrained.
+pub fn annotation_names(decl : Decl) : AnnotationNames ! {Fresh, Solve(Sol)} =
+  let ty_names = unique_strings(
+      append(
+          concat_map(param_tyvars, decl.params),
+          append(
+              option_tyvars(decl.ret),
+              append(option_row_tyvars(decl.eff), body_tyvars(decl.body)),
+            ),
+        ),
+    )
+  let row_names = unique_strings(
+      append(
+          concat_map(param_rowvars, decl.params),
+          append(option_rowvars(decl.ret), option_row_arg_rowvars(decl.eff)),
+        ),
+    )
+  let (tys, tyvars) = names_of_params(ty_names)
+  AnnotationNames {
+    tys = tys,
+    tyvars = tyvars,
+    rows = row_names_of_params(row_names)
+  }
+
+-- | Collect the parameters of row kind.
+pub fn row_names_of_params(params : List(String)) : List((String, Tail)) ! {Solve(Sol)} =
+  match params of
+    [] => []
+    name :: rest => Cons((name, fresh_row_meta()), row_names_of_params(rest))
+
+-- A variable written only in the body, on an ascription or a lambda
+-- parameter, is a variable of the declaration like one in its signature.
+fn body_tyvars(e : Sp(Expr)) : List(String) =
+  let here =
+    match e.node of
+      EAnn(_, ty) => tyvars_of(ty)
+      ELam(params, _) => concat_map(param_tyvars, params)
+      _ => []
+  append(here, concat_map(body_tyvars, expr_children(e)))
+
+fn param_tyvars(param : Param) : List(String) =
+  match param.ty of
+    None => []
+    Some(ty) => tyvars_of(ty)
+
+-- | Identify row variables introduced by parameters.
+pub fn param_rowvars(param : Param) : List(String) =
+  match param.ty of
+    None => []
+    Some(ty) => rowvars_of(ty)
+
+fn option_tyvars(ty : Option(Ty)) : List(String) =
+  match ty of
+    None => []
+    Some(t) => tyvars_of(t)
+
+fn option_rowvars(ty : Option(Ty)) : List(String) =
+  match ty of
+    None => []
+    Some(t) => rowvars_of(t)
+
+fn option_row_tyvars(row : Option(Syntax.Ast.Row)) : List(String) =
+  match row of
+    None => []
+    Some(r) =>
+      concat_map(\(label) -> concat_map(tyvars_of, label.args), r.labels)
+
+-- The declaration row's own tail is deliberately absent: Rust checks its
+-- concrete label set as closed. Tails inside those labels' argument types are
+-- ordinary declaration annotations and share the same row-name map.
+fn option_row_arg_rowvars(row : Option(Syntax.Ast.Row)) : List(String) =
+  match row of
+    None => []
+    Some(r) =>
+      concat_map(\(label) -> concat_map(rowvars_of, label.args), r.labels)
+
+-- | Collect type variables referenced by an annotation.
+pub fn tyvars_of(ty : Ty) : List(String) = tyvars_free(ty, [])
+
+-- | Collect row variables referenced by an annotation.
+pub fn rowvars_of(ty : Ty) : List(String) = rowvars_free(ty, [])
+
+-- Free variables only: a nested binder shadows the same spelling in its body.
+fn tyvars_free(ty : Ty, bound : List(String)) : List(String) =
+  match ty of
+    TyVar(name) =>
+      if string_member(name, bound) then
+        []
+      else
+        [name]
+    TyApp(name, args) =>
+      append(
+          if string_member(name, bound) then [] else [name],
+          concat_map(\(t) -> tyvars_free(t, bound), args),
+        )
+    TyCon(_, args) | TyTuple(args) | TyUnboxedTuple(args) =>
+      concat_map(\(t) -> tyvars_free(t, bound), args)
+    TyForall(vars, body) => tyvars_free(body, append(vars, bound))
+    TyShape(row) | TyRowLit(row) => label_tyvars(row, bound)
+    TyFun(params, row, ret) =>
+      append(
+          concat_map(\(t) -> tyvars_free(t, bound), params),
+          append(label_tyvars(row, bound), tyvars_free(ret, bound)),
+        )
+    TyUsage(body, _) => tyvars_free(body, bound)
+    TyUnboxedRecord(fields) =>
+      concat_map(\(field) -> tyvars_free(field.ty, bound), fields)
+    _ => []
+
+fn label_tyvars(row : Syntax.Ast.Row, bound : List(String)) : List(String) =
+  concat_map(
+      \(l) -> concat_map(\(t) -> tyvars_free(t, bound), l.args),
+      row.labels,
+    )
+
+fn rowvars_free(ty : Ty, bound : List(String)) : List(String) =
+  match ty of
+    TyApp(_, args) | TyCon(_, args) | TyTuple(args) | TyUnboxedTuple(args) =>
+      concat_map(\(t) -> rowvars_free(t, bound), args)
+    TyForall(vars, body) => rowvars_free(body, append(vars, bound))
+    TyFun(params, row, ret) =>
+      append(
+          concat_map(\(t) -> rowvars_free(t, bound), params),
+          append(rowvars_free_row(row, bound), rowvars_free(ret, bound)),
+        )
+    TyUsage(body, _) => rowvars_free(body, bound)
+    TyUnboxedRecord(fields) =>
+      concat_map(\(field) -> rowvars_free(field.ty, bound), fields)
+    TyShape(row) => rowvars_free_row(row, bound)
+    TyRowLit(row) => rowvars_free_row(row, bound)
+    _ => []
+
+fn rowvars_free_row(row : Syntax.Ast.Row, bound : List(String)) : List(String) =
+  let tail =
+    match row.tail of
+      None => []
+      Some(name) =>
+        if string_member(name, bound) then
+          []
+        else
+          [name]
+  append(
+      concat_map(
+          \(label) -> concat_map(\(t) -> rowvars_free(t, bound), label.args),
+          row.labels,
+        ),
+      tail,
+    )
+
+-- | Remove duplicate names.
+pub fn unique_strings(xs : List(String)) : List(String) = distinct(xs)
+
+-- | A written variable is quantified only if it survives in the inferred type.
+-- In particular, a declared effect row is an upper bound: a variable that
+-- appears only in an unperformed label must disappear with that label rather
+-- than becoming a vacuous top-level quantifier.
+pub fn used_binders(
+  binders : List(Binder(TyVarSpace)),
+  ty : VTy
+) : List(Binder(TyVarSpace)) =
+  filter(\(binder) -> v_has_name(ty, name_id(bound_name(binder))), binders)
+
+-- | A written seed can solve to labels over a newer residual. Preserve that
+-- terminal residual, not the obsolete seed ID, and deduplicate converged names
+-- in first-spelling order.
+pub fn written_row_residuals(rows : List((String, Tail))) : List(Int) ! {Solve(Sol)} =
+  written_row_residuals_go(rows, [])
+
+-- lint: allow(L0105)
+fn written_row_residuals_go(
+  rows : List((String, Tail)),
+  seen : List(Int)
+) : List(Int) ! {Solve(Sol)} =
+  match rows of
+    [] => reverse(seen)
+    (_, seed) :: rest =>
+      let solved = zonk_row(row_open([], seed))
+      match solved.tail of
+        TailMeta(residual) =>
+          if int_member(residual, seen) then
+            written_row_residuals_go(rest, seen)
+          else
+            written_row_residuals_go(rest, Cons(residual, seen))
+        _ => written_row_residuals_go(rest, seen)
+
+-- | Find a type binder’s position starting at the supplied offset.
+pub fn binder_index(
+  name : Int,
+  binders : List(Binder(TyVarSpace)),
+  i : Int
+) : Option(Int) =
+  match binders of
+    [] => None
+    b :: rest =>
+      if name_id(bound_name(b)) == name then
+        Some(i)
+      else
+        binder_index(name, rest, i + 1)
+
+-- The usage facts a checker stands behind. Any other is a reserved name.
+let checked_facts : List(String) =
+  ["noalloc", "once", "many", "portable", "noescape", "bounded_stack", "linear"]
+
+-- | The refusal for a usage row naming a fact no checker gives a meaning.
+pub fn usage_refusal(facts : List(String)) : Option((String, String)) =
+  match filter(\(f) -> not(elem(f, checked_facts)), facts) of
+    [] => None
+    fact :: _ =>
+      Some((
+          "reserved-usage-fact",
+          "usage fact `{fact}` is reserved but not implemented",
+        ))

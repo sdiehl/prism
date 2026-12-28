@@ -1,0 +1,4 @@
+{"file":"tests/runtime/Console.pr","change":{"stdout":"wrong\n"},"difference":"stdout"}
+{"file":"tests/runtime/Console.pr","change":{"stderr":""},"difference":"stderr"}
+{"file":"tests/runtime/Console.pr","change":{"status":0},"difference":"exit"}
+{"file":"tests/fixtures/programs/unformatted/regressions/instance_capture.pr","change":{"stdout":"","status":1},"difference":"build rejected"}

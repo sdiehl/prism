@@ -1,0 +1,46 @@
+import Lower.Terms (
+  ModuleBody, Definition, Give, WConstructor, WInt, WLocal, WLambda, WText,
+  WTuple, NamedCall, Decide, WBool
+)
+import Lower.Lift (lift_terms)
+import Lowered.Verify (verify)
+import Lower.Verify as Machine
+import Lower.Drive (done, layouts)
+import Common.Refusal (attempt)
+import Runtime.Layout (runtime_layout)
+import Test (expect_equal)
+
+fn checked(body) =
+  let input =
+    ModuleBody(("Box", 3, 1) :: layouts(), [Definition("main", [], body)])
+  let p = attempt(\() -> lift_terms(runtime_layout(), Machine.verify(input, [])))?
+  verify(p)?
+  Ok(true)
+
+test fn constructor_inventory() =
+  let box = \(n, xs, loc) -> Give(WConstructor("Box", n, xs, loc))
+  expect_equal(Ok(true), checked(box(3, [WInt(0)], Some(("f", 1, 2)))))
+  expect_equal(Err("incorrect tag for Box"), checked(box(4, [WInt(0)], None)))
+  expect_equal(Err("invalid layout of Box"), checked(box(3, [], None)))
+  expect_equal(Err("invalid constructor origin"), checked(box(3, [WInt(0)], Some((
+      "f",
+      2,
+      1,
+    )))))
+
+test fn closed_entries() =
+  let inner = WLambda([], done(WLocal("x")))
+  let outer = WLambda(["x"], done(WTuple([WText("x"), inner, WText("x")])))
+  expect_equal(Ok(true), checked(Give(outer)))
+  expect_equal(Err("unbound machine local x"), checked(Give(inner)))
+  expect_equal(
+      Err("invalid machine call to absent"),
+      checked(NamedCall("absent", [])),
+    )
+
+test fn opaque_value_is_not_a_command() =
+  let body = Decide(WBool(true), Give(WLocal("x")), done(WInt(1)))
+  expect_equal(
+      Err("incompatible machine branches"),
+      checked(Give(WLambda(["x"], body))),
+    )

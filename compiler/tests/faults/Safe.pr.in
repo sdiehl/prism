@@ -1,0 +1,2 @@
+pub fn down(n : Int) : Int @ bounded_stack =
+  if n == 0 then 0 else down(n - 1)

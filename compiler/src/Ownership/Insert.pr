@@ -1,0 +1,176 @@
+-- | Backwards last-use analysis. Every owned local live at entry contributes
+-- one credit. Branches agree on entry credits and the continuation owns exit credits.
+import Lowered (..)
+import Ownership.Fold (reduce)
+import Ownership.Borrow (Loans, lent, arguments, param_loans)
+import Ownership.Names (bindings)
+import Data.List (map, foldr, filter, concat_map)
+import Data.Set (
+  set_from_list, set_insert, set_member, set_delete, set_union, set_empty,
+  set_difference, set_to_list
+)
+
+-- | Keep the conservative convention available for differential checks.
+pub type Policy = Policy { calls: Loans, arithmetic: Bool }
+
+type Flow = Flow { code: Action, live: Map(String, Unit) }
+
+fn prefix(op, x, b) = Bind(Primitive(op, [NamedLocal(x)]), "_", b)
+
+fn discard(xs, b) = foldr(\(x, rest) -> prefix("Drop", x, rest), b, xs)
+
+fn take_name(loans, flow : Flow, x) =
+  let again = set_member(x, flow.live) || set_member(x, loans)
+  Flow {
+    code = if again then prefix("Dup", x, flow.code) else flow.code,
+    live = set_insert(x, flow.live)
+  }
+
+fn take_atom(loans : Map(String, Unit), flow : Flow, a : Atom) : Flow =
+  match a of
+    NamedLocal(x) => take_name(loans, flow, x)
+    Product(_, _, xs) => take_args(loans, flow, xs)
+    Closure(_, xs) => reduce(\(s, x) -> take_name(loans, s, x), flow, xs)
+    _ => flow
+
+fn take_args(loans, flow, xs) =
+  reduce(\(s, a) -> take_atom(loans, s, a), flow, xs)
+
+-- Walk right to left so the last occurrence of an owned local pays
+-- for its release. Earlier aliases only read it, as do protected loans.
+fn read_operand(loans, live, input) =
+  match input of
+    Owned(NamedLocal(x)) if set_member(x, live) || set_member(x, loans) =>
+      Borrowed(x)
+    _ => input
+
+fn take_operand(loans, flow : Flow, input) =
+  match input of
+    Borrowed(x) => { flow | live = set_insert(x, flow.live) }
+    Owned(a) => take_atom(loans, flow, a)
+
+fn loan_name(pair) =
+  match pair of
+    (NamedLocal(x), true) => [x]
+    _ => []
+
+fn owned_arg(pair) =
+  match pair of
+    (a, false) => [a]
+    _ => []
+
+fn call_flow(info, loans, after, name, xs) =
+  let b = Direct(name, xs)
+  let pairs = arguments(info, name, xs)
+  let held = set_from_list(concat_map(loan_name, pairs))
+  let dead = set_to_list(set_difference(set_difference(held, after), loans))
+  let code =
+    match dead of
+      [] => b
+      _ => Bind(b, "result", discard(dead, Yield(NamedLocal("result"))))
+  let flow = Flow { code = code, live = set_union(after, held) }
+  take_args(loans, flow, concat_map(owned_arg, pairs))
+
+fn observed(a, live) =
+  match a of
+    NamedLocal(x) => set_insert(x, live)
+    _ => live
+
+fn balance(loans, needed, f : Flow) =
+  let dead = set_difference(set_difference(needed, f.live), loans)
+  discard(set_to_list(dead), f.code)
+
+fn branch(info, loans, after, a, arm) =
+  let (pat, b) = arm
+  let names = bindings(pat)
+  let borrowed = lent(loans, a)
+  let inner =
+    if borrowed then
+      set_union(loans, set_from_list(names))
+    else
+      loans
+  let f = insert(info, inner, after, b)
+  let outer = reduce(\(s, x) -> set_delete(x, s), f.live, names)
+  let retain =
+    if borrowed then
+      []
+    else
+      filter(\(x) -> set_member(x, f.live), names)
+  (pat, retain, Flow { code = f.code, live = outer })
+
+fn merge_arm(needed, arm : (Pattern, List(String), Flow)) =
+  let (_, _, f) = arm
+  set_union(needed, f.live)
+
+fn finish_arm(loans, needed, arm) =
+  let (pat, retain, f) = arm
+  let code = balance(loans, needed, f)
+  (pat, foldr(\(x, rest) -> prefix("Dup", x, rest), code, retain))
+
+fn insert(
+  info : Policy,
+  loans : Map(String, Unit),
+  after : Map(String, Unit),
+  b : Action
+) : Flow =
+  let flow = Flow { code = b, live = after }
+  match b of
+    Yield(a) => take_atom(loans, flow, a)
+    Primitive(_, xs) => take_args(loans, flow, xs)
+    BuiltinCall(_, xs) => take_args(loans, flow, xs)
+    Initialize(a, z) => take_args(loans, flow, [a, z])
+    BinaryOp(op, a, z) if info.arithmetic =>
+      let right = read_operand(loans, after, z)
+      let left = read_operand(loans, observed(operand_atom(z), after), a)
+      let op_flow = { flow | code = BinaryOp(op, left, right) }
+      take_operand(loans, take_operand(loans, op_flow, right), left)
+    BinaryOp(_, a, z) =>
+      take_args(loans, flow, [operand_atom(a), operand_atom(z)])
+    Direct(name, xs) => call_flow(info.calls, loans, after, name, xs)
+    Apply(f, xs) =>
+      let args = take_args(loans, flow, xs)
+      let fun = insert(info, loans, args.live, f)
+      let call =
+        take_args(loans, Flow { code = Apply(fun.code, xs), live = after }, xs)
+      Flow { code = call.code, live = fun.live }
+    Bind(first, x, rest) =>
+      let next = insert(info, loans, after, rest)
+      let live = set_member(x, next.live)
+      match first of
+        Yield(_) if not(live) => next
+        _ =>
+          let code =
+            if live then
+              next.code
+            else
+              prefix("Drop", x, next.code)
+          let head = insert(info, loans, set_delete(x, next.live), first)
+          Flow { code = Bind(head.code, x, code), live = head.live }
+    Choose(a, y, n) =>
+      let yes = insert(info, loans, after, y)
+      let no = insert(info, loans, after, n)
+      let needed = observed(a, set_union(yes.live, no.live))
+      Flow {
+        code = Choose(a, balance(loans, needed, yes), balance(loans, needed, no)),
+        live = needed
+      }
+    Inspect(a, arms) =>
+      let paths = map(\(arm) -> branch(info, loans, after, a, arm), arms)
+      let needed = reduce(merge_arm, observed(a, after), paths)
+      Flow {
+        code = Inspect(a, map(\(arm) -> finish_arm(loans, needed, arm), paths)),
+        live = needed
+      }
+    _ => flow
+
+fn finish(info, params, loans, body) =
+  let f = insert(info, loans, set_empty, body)
+  balance(loans, set_from_list(params), f)
+
+-- | Captures remain live in the closure across the entire invocation.
+pub fn own_lambda(info, f : Lifted) =
+  finish(info, f.params, set_from_list(f.captures), f.body)
+
+-- | Direct entries agree with every caller on the parameter convention.
+pub fn own_entry(info : Policy, f : Entry) =
+  finish(info, f.params, param_loans(info.calls, f.params), f.body)

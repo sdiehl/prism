@@ -1,0 +1,7 @@
+import Data.Foldable (length, any, all, elem)
+
+fn main() =
+  let xs = [1, 2, 3]
+  println(
+      if any(\(x) -> x == 1, xs) && all(\(x) -> x > 0, xs) && elem(2, xs) then length(xs) + 39 else 0,
+    )

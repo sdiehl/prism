@@ -1,0 +1,9 @@
+fn fill(n : Int) : Float =
+  var a := tbuf_new(n, 0.0)
+  var k := 0
+  while k < n do
+    a := tbuf_set(a, k, 1.0)
+    k += 1
+  tbuf_get(a, 0)
+
+fn main() = println(fill(1000))

@@ -1,0 +1,506 @@
+-- | Definition addresses from verified, pre-optimization Core. Decline
+-- missing source contracts and unsupported calling conventions explicitly.
+import Core (..)
+import Common.Distinct (distinct)
+import Semantic.Shape (constructor_names)
+import Store.Tags (builtin_tags, float_tags)
+import Store.Object (
+  unary_tag, perform_tag, handler_tag, mask_tag, builtin_tag, finally_tag,
+  seal_group, integer_field, text_field, prims, neg_tags, io_tags, external_ref,
+  zigzag_base, tuple_pattern, variable_tag, integer_tag, boolean_tag, unit_tag,
+  text_tag, thunk_tag, tuple_tag, return_tag, bind_tag, force_tag, lambda_tag,
+  apply_tag, conditional_tag, primitive_tag, call_tag, io_tag, error_tag,
+  case_tag, negate_tag, ctor_pattern, constructor_tag
+)
+import Data.HashCons (Arena, arena_empty, hash_cons, arena_node, arena_size)
+import Control.State (State, get, put, run_state)
+import Data.Bytes (hex_encode)
+import Wire (bytes_of_buf)
+import Data.Maybe (unwrap_or, option_to_list, is_some)
+import Data.List (..)
+import Data.Map (
+  map_lookup_default, map_lookup, map_map_values, map_from_list, map_empty,
+  map_insert, map_to_list, map_member
+)
+import Data.Graph (graph_scc, graph_from_edges, graph_reachable)
+import Data.Name (bound_name)
+import Data.Foldable (length, any)
+import Data.String (str_join, str_slice)
+import Data.Set (set_from_list, set_member)
+import Data.Index (index_by)
+import Elaborate.Calls (direct_calls)
+import Common.Refusal (Refusal, reject)
+import Syntax.Ast (
+  Decl, Param, Sp, Expr, EMatch, EHandle, HReturn, PTuple, PVar, PBool, PCtor
+)
+import Syntax.Walk (expr_any)
+import Optimize.Facts (inspect, uses)
+
+type NodePool = NodePool { keys: Arena(String), data: Buf, deps: Arena(String) }
+
+type Entry = Entry {
+  address: String,
+  payload: Buf,
+  signature: String,
+  calls: List(String)
+}
+
+type Links = Links {
+  implicit_return: Bool,
+  symbols: Map(String, String),
+  peers: Map(String, Int),
+  resolved: Map(String, Entry)
+}
+
+fn atom(vars : Map(Int, String), ty : CoreType) : String ! {Refusal} =
+  match ty of
+    TInt => "Int"
+    TFloat => "Float"
+    TBool => "Bool"
+    TString => "String"
+    TUnit => "Unit"
+    TParam(id) =>
+      let Some(name) = map_lookup(id, vars)
+      else
+        reject("unbound semantic variable")
+      name
+    TData(n, []) => n
+    TData(n, ts) => "{n}({str_join(", ", map(\(t) -> atom(vars, t), ts))})"
+    TTuple(ts) => "({str_join(", ", map(\(t) -> atom(vars, t), ts))})"
+    TFunction([], args, result, []) =>
+      "({str_join(", ", map(\(t) -> atom(vars, t), args))}) -> {atom(vars, result)}"
+    TThunk(TFunction([], args, result, [])) =>
+      atom(vars, TFunction([], args, result, []))
+    _ => reject("unsupported semantic type")
+
+-- The decision tree can erase a variable-only case or introduce binders
+-- for wildcard fields. Neither can be inferred from the final tree.
+fn loses_pattern(e : Sp(Expr)) =
+  match e.node of
+    EMatch(_, arms) =>
+      any(
+          \(a) -> match a.pat.node of { PBool(_) => false, PTuple(ps) | PCtor(_, ps) => any(\(p) -> match p.node of { PVar(_) => false, _ => true }, ps), _ => true },
+          arms,
+        )
+    _ => false
+
+-- Core inserts an identity return where the surface omitted it. The v2
+-- object distinguishes omission from an explicit identity. Without per-node
+-- source origins, decline mixed forms rather than infer origin from the body.
+fn handler_form(explicit : Bool, e : Sp(Expr)) =
+  match e.node of
+    EHandle(_, arms, _) =>
+      explicit
+        == any(
+            \(arm) -> match arm of { HReturn(_, _) => true, _ => false },
+            arms,
+          )
+    _ => false
+
+fn contract(f : CoreFn, source : Decl) =
+  if (not(is_nil(f.rows))
+      || not(is_nil(source.constraints))
+      || expr_any(loses_pattern, source.body)
+      || any(
+          \(x : Param) -> match x.pat of { Some(_) => true, _ => false },
+          source.params,
+        )
+      || length(source.params) /= length(f.params)) then
+    reject("unsupported semantic contract for {f.name}")
+  let row =
+    match f.row of
+      [] => ""
+      [NamedEffect(label, [])] => " ! \{{label}\}"
+      _ => reject("unsupported semantic effects")
+  let types = append(map(\(x : Local) -> x.ty, f.params), [f.body.result])
+  let ids = distinct(concat_map(type_parameters, types))
+  let alphabet = "abcdefghijklmnopqrstuvwxyz"
+  if (length(ids) /= length(f.variables) || length(ids) > byte_len(alphabet)) then
+    reject("unsupported quantifiers")
+  let names = map(\(i) -> str_slice(alphabet, i, i + 1), range(0, length(ids)))
+  let vars = map_from_list(zip(ids, names))
+  let prefix =
+    if is_nil(names) then
+      ""
+    else
+      "forall {str_join(" ", names)}. "
+  let args = str_join(", ", map(\(x : Local) -> atom(vars, x.ty), f.params))
+  let result = atom(vars, f.body.result)
+  let borrow_mask =
+    if any(\(x : Param) -> x.is_borrow, source.params) then
+      str_join(
+          "",
+          map(\(x : Param) -> if x.is_borrow then "b" else ".", source.params),
+        )
+    else
+      ""
+  let sig = "{prefix}({args}) -> {result}{row}"
+  let effects =
+    if row == "" then
+      " ! \{\}"
+    else
+      row
+  (
+      sig,
+      "{sig}{effects} fip:{unwrap_or("", source.fip_word)} borrow:{borrow_mask}",
+    )
+
+fn relative_slot(name, env : List(Local), depth : Int) : Int ! {Refusal} =
+  match env of
+    [] => reject("unbound identity operand")
+    x :: rest =>
+      if bound_name(x.binder) == name then
+        depth
+      else
+        relative_slot(name, rest, depth + 1)
+
+fn fields(xs : List(Buf)) = foldl(buf_cat, buf_empty(), xs)
+
+fn numbers(ns) = fields(map(integer_field, ns))
+
+fn vector(ids) = numbers(Cons(length(ids), ids))
+
+-- Intern only complete nodes, after all children have been assigned slots.
+fn intern_node(data : Buf) : Int ! {State(NodePool)} =
+  let pool = get()
+  let (keys, i) = hash_cons(pool.keys, hex_encode(bytes_of_buf(data)))
+  if i == arena_size(pool.keys) then
+    put({ pool | keys = keys, data = buf_cat(pool.data, data) })
+  i
+
+fn opcode(name : String, tags : List(String)) : Int ! {Refusal} =
+  match tags of
+    [] => reject("unsupported opcode {name}")
+    h :: rest =>
+      if name == h then
+        0
+      else
+        1 + opcode(name, rest)
+
+fn reference(links : Links, name : String) : Buf ! {State(NodePool), Refusal} =
+  match map_lookup(name, links.peers) of
+    Some(i) => numbers([1, i])
+    None =>
+      let Some(entry) = map_lookup(name, links.resolved)
+      else
+        reject("missing semantic dependency {name}")
+      let pool = get()
+      let (deps, i) = hash_cons(pool.deps, entry.address)
+      put({ pool | deps = deps })
+      numbers([external_ref, i])
+
+fn value(
+  links : Links,
+  env : List(Local),
+  v : Value
+) : Int ! {Refusal, State(NodePool)} =
+  let data =
+    match v of
+      Var(k, _, []) => numbers([variable_tag, 0, relative_slot(k, env, 0)])
+      IntVal(n) =>
+        let bits =
+          if n < 0 then
+            -(n + 1) * zigzag_base + 1
+          else
+            n * zigzag_base
+        if bits < 0 then
+          reject("large semantic integer")
+        numbers([integer_tag, bits])
+      BoolVal(b) => numbers([boolean_tag, if b then 1 else 0])
+      UnitVal => integer_field(unit_tag)
+      TextVal(s) => buf_cat(integer_field(text_tag), text_field(s))
+      Thunk(c) => numbers([thunk_tag, computation(links, env, c)])
+      Packed(vt, _, xs) =>
+        let refs = map(\(x) -> value(links, env, x), xs)
+        fields([
+            integer_field(constructor_tag),
+            text_field(map_lookup_default(vt.symbol, vt.symbol, links.symbols)),
+            integer_field(vt.tag),
+            vector(refs),
+          ])
+      Product(_, xs) =>
+        buf_cat(
+            integer_field(tuple_tag),
+            vector(map(\(x) -> value(links, env, x), xs)),
+          )
+      _ => reject("unsupported semantic operand")
+  intern_node(data)
+
+-- Last parameter occupies the nearest de Bruijn slot.
+fn extend_env(xs : List(Local), env : List(Local)) =
+  foldl(\(outer, x) -> Cons(x, outer), env, xs)
+
+fn primitive_fields(
+  op : BuiltinOp,
+  args : List(Value),
+  operand : (Value) -> Int ! {Refusal, State(NodePool)}
+) : Buf ! {Refusal, State(NodePool)} =
+  match (op.convention, args) of
+    (Unary, [v]) =>
+      numbers([unary_tag, opcode(op.name, float_tags), operand(v)])
+    (Call, _) | (Effect, _) =>
+      buf_cat(
+          numbers([builtin_tag, opcode(op.name, builtin_tags)]),
+          vector(map(operand, args)),
+        )
+    (Port, _) =>
+      buf_cat(
+          numbers([io_tag, opcode(op.name, io_tags)]),
+          vector(map(operand, args)),
+        )
+    _ => reject("unsupported semantic primitive")
+
+fn computation(
+  links : Links,
+  env : List(Local),
+  c : Comp
+) : Int ! {Refusal, State(NodePool)} =
+  let operand = \(v) -> value(links, env, v)
+  let child = \(x) -> computation(links, env, x)
+  let data =
+    match c.node of
+      Perform(r, args) =>
+        fields([
+            integer_field(perform_tag),
+            text_field(r.op.name),
+            vector(map(operand, args)),
+          ])
+      Mask(ops, body) =>
+        let labels = fields(map(\(op : Operation) -> text_field(op.name), ops))
+        fields([
+            numbers([mask_tag, length(ops)]),
+            labels,
+            integer_field(child(body)),
+          ])
+      Handle(action, x, ret, cleanup, clauses, [], _) =>
+        let tag =
+          if is_some(cleanup) then
+            finally_tag
+          else
+            handler_tag
+        let action_id = child(action)
+        let result =
+          if links.implicit_return then
+            [0, 0]
+          else
+            [1, 1, computation(links, Cons(x, env), ret)]
+        let head =
+          numbers(append([tag, action_id], append(result, [length(clauses)])))
+        let cases = map(
+            \(a : ClauseBody) -> let scope = Cons(a.resume, extend_env(a.params, env)) in fields([text_field(a.request.op.name), numbers([length(a.params), computation(links, scope, a.body)])]),
+            clauses,
+          )
+        fields([
+            head,
+            fields(cases),
+            numbers(map(child, option_to_list(cleanup))),
+          ])
+      BuiltinCall(op, args) => primitive_fields(op, args, operand)
+      Return(v) => numbers([return_tag, operand(v)])
+      Bind(head, x, rest) =>
+        let left = child(head)
+        numbers([bind_tag, left, computation(links, Cons(x, env), rest)])
+      Force(v) => numbers([force_tag, operand(v)])
+      Lam([], xs, body) =>
+        numbers([
+            lambda_tag,
+            length(xs),
+            computation(links, extend_env(xs, env), body),
+          ])
+      App(head, args) =>
+        buf_cat(numbers([apply_tag, child(head)]), vector(map(operand, args)))
+      IfThenElse(v, yes, no) =>
+        numbers([conditional_tag, operand(v), child(yes), child(no)])
+      IntPrim(op, a, b) =>
+        numbers([
+            primitive_tag,
+            opcode(op_tag(op), prims),
+            operand(a),
+            operand(b),
+          ])
+      Direct(name, _, [], args, _) =>
+        let target = reference(links, name)
+        fields([integer_field(call_tag), target, vector(map(operand, args))])
+      PrintInt(v) => numbers([io_tag, opcode("Print", io_tags), 1, operand(v)])
+      PrintText(v) =>
+        numbers([io_tag, opcode("PrintS", io_tags), 1, operand(v)])
+      Newline => numbers([io_tag, opcode("PrintNl", io_tags), 0])
+      Trap(v) => numbers([error_tag, operand(v)])
+      Switch(v, arms) =>
+        let head = numbers([case_tag, operand(v), length(arms)])
+        let rest = map(\((pat, rhs)) -> arm(links, env, pat, rhs), arms)
+        fields(Cons(head, rest))
+      Negate(v) if c.result == TInt =>
+        numbers([
+            negate_tag,
+            opcode(atom(map_empty, c.result), neg_tags),
+            operand(v),
+          ])
+      _ => reject("unsupported semantic computation")
+  intern_node(data)
+
+fn arm(
+  links : Links,
+  env : List(Local),
+  pat : Branch,
+  rhs : Comp
+) : Buf ! {Refusal, State(NodePool)} =
+  match pat of
+    Otherwise => numbers([0, computation(links, env, rhs)])
+    Whole(x) => numbers([1, computation(links, Cons(x, env), rhs)])
+    Split(xs) =>
+      let facts = inspect(rhs)
+      if any(\(x) -> uses(facts, bound_name(x.binder)) == 0, xs) then
+        reject("ambiguous tuple pattern")
+      let body = computation(links, extend_env(xs, env), rhs)
+      fields([
+          integer_field(tuple_pattern),
+          vector(map(\(_) -> 1, xs)),
+          integer_field(body),
+        ])
+    Unpack(vt, _, slots) =>
+      let locals = concat_map(option_to_list, slots)
+      let bits = map(\(x) -> if is_some(x) then 1 else 0, slots)
+      let body = computation(links, extend_env(locals, env), rhs)
+      fields([
+          integer_field(ctor_pattern),
+          text_field(map_lookup_default(vt.symbol, vt.symbol, links.symbols)),
+          vector(bits),
+          integer_field(body),
+        ])
+
+type IdentityScope = IdentityScope {
+  symbols: Map(String, String),
+  functions: Map(String, CoreFn),
+  sources: Map(String, Decl),
+  signatures: FunctionIndex
+}
+
+fn member_for(m : IdentityScope, links : Links, key : (String, Int)) =
+  let (name, _) = key
+  let Some(f) = map_lookup(name, m.functions)
+  else
+    reject("missing function {name}")
+  let Some(d) = map_lookup(name, m.sources)
+  else
+    reject("missing contract {name}")
+  let Ok(_) = verify_indexed(m.signatures, f)
+  else
+    reject("invalid typed Core for {name}")
+  let (signature, meta) = contract(f, d)
+  let omitted = expr_any(\(e) -> handler_form(false, e), d.body)
+  if omitted && expr_any(\(e) -> handler_form(true, e), d.body) then
+    reject("mixed implicit and explicit handler returns")
+  let root = computation(
+      { links | implicit_return = omitted },
+      reverse(f.params),
+      f.body,
+    )
+  let wire = fields([
+      numbers([length(f.params), 0]),
+      text_field(meta),
+      integer_field(root),
+    ])
+  (wire, (name, signature, direct_calls(f.body)))
+
+fn dep(pool : NodePool, i : Int) =
+  let Some(h) = arena_node(pool.deps, i) else reject("missing dependency slot")
+  text_field(h)
+
+fn publish(m : IdentityScope, done : Map(String, Entry), names : List(String)) =
+  let slots = zip(names, range(0, length(names)))
+  let links = Links {
+    implicit_return = false,
+    symbols = m.symbols,
+    peers = map_from_list(slots),
+    resolved = done
+  }
+  let initial =
+    NodePool { keys = arena_empty(), data = buf_empty(), deps = arena_empty() }
+  let (members, pool) =
+    run_state(initial, \() -> map(\(pair) -> member_for(m, links, pair), slots))
+  let n = arena_size(pool.deps)
+  let payload = fields([
+      integer_field(n),
+      fields(map(\(i) -> dep(pool, i), range(0, n))),
+      integer_field(arena_size(pool.keys)),
+      pool.data,
+      fields(map(fst, members)),
+    ])
+  let objects = seal_group(length(names), payload)
+  foldl(
+      \(acc, pair) -> add_entry(acc, pair),
+      done,
+      zip(map(snd, members), objects),
+    )
+
+fn add_entry(acc : Map(String, Entry), pair) =
+  let ((name, sig, calls), (h, payload)) = pair
+  map_insert(
+      name,
+      Entry { address = h, payload = payload, signature = sig, calls = calls },
+      acc,
+    )
+
+fn edges(f : CoreFn) =
+  Cons((f.name, f.name), map(\(n) -> (f.name, n), direct_calls(f.body)))
+
+-- | Restrict unsupported-node checks to the requested dependency closure.
+fn collect_entries(
+  name : String,
+  fs : List(CoreFn),
+  declarations : List((String, Decl)),
+  items
+) =
+  let Ok(signatures) = function_index(fs) else reject("invalid function table")
+  let Ok(functions) = index_by(\(f : CoreFn) -> f.name, fs)
+  else
+    reject("duplicate function")
+  let Ok(sources) = index_by(fst, declarations)
+  else
+    reject("ambiguous contract")
+  let m = IdentityScope {
+    symbols = constructor_names(items),
+    functions = functions,
+    sources = map_map_values(snd, sources),
+    signatures = signatures
+  }
+  let graph = graph_from_edges(concat_map(edges, fs))
+  let live = set_from_list(graph_reachable(graph, name))
+  let groups = graph_scc(graph)
+  let hashes = foldl(
+      \(done, names) -> if name == "" || any(\(n) -> set_member(n, live), names) then publish(m, done, names) else done,
+      map_empty,
+      groups,
+    )
+  hashes
+
+-- | Hash the requested definition and its transitive dependencies.
+pub fn definition_address(name, fs, declarations, items) =
+  let Some(h) = map_lookup(name, collect_entries(name, fs, declarations, items))
+  else
+    reject("unknown definition {name}")
+  h.address
+
+fn entry_line(aliases : Map(String, String), pair : (String, Entry)) =
+  let (local, e) = pair
+  let resolve = \(n) -> match map_lookup(n, aliases) of { Some(k) => k, None => reject("unbound semantic name {n}") }
+  let name = resolve(local)
+  let calls = map(resolve, e.calls)
+  "{name}\t{e.address}\t{hex_encode(bytes_of_buf(e.payload))}\t{e.signature}\t{str_join(" ", calls)}"
+
+-- | Emit the complete project only when every source declaration survived.
+pub fn semantic_bundle(
+  fs,
+  declarations,
+  names : List((String, String)),
+  metadata : List(String),
+  items
+) =
+  let entries = collect_entries("", fs, declarations, items)
+  let rows = map_to_list(entries)
+  if (length(names) /= length(rows)
+      || any(\(n) -> not(map_member(fst(n), entries)), names)) then
+    reject("semantic bundle requires a closed module")
+  let aliases = map_from_list(names)
+  str_join("\n", append(metadata, map(\(r) -> entry_line(aliases, r), rows)))

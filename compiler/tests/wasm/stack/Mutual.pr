@@ -1,0 +1,14 @@
+-- expect: 50000000
+fn ping(n : Int, a : Int) : Int =
+  if n == 0 then
+    a
+  else
+    pong(n - 1, a + 1, 1)
+
+fn pong(n : Int, a : Int, k : Int) : Int =
+  if n == 0 then
+    a
+  else
+    ping(n - 1, a + k)
+
+fn main() = println(show(ping(50000000, 0)))

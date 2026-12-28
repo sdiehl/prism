@@ -1,0 +1,95 @@
+-- | Require engagement and check the machine on both sides of each rewrite.
+import Lower.Terms (
+  Issue, WithNext, WithConsumer, SequenceTerm, Give, WLocal, WInt, Decide,
+  ModuleBody, entry, ref, number, unit, ret, bound, cond, closure, invoke,
+  select, alternative, IgnoreWord, BindWord, tuple, flag
+)
+import Lower.Drive (layouts, done, chain, pending, push, jump)
+import Lower.Reduce (reduce)
+import Lower.Verify (verify)
+import Lower.Steps (helpers, continue_packet, queue_layout)
+import Common.Refusal (attempt)
+import Test (expect_equal)
+
+fn check(t) =
+  let worker = entry("worker", ["test", "f", "outer"], t)
+  let program = ModuleBody(queue_layout :: layouts(), worker :: helpers(true))
+  match attempt(\() -> verify(program, [])) of
+    Err(msg) => msg
+    Ok(_) => "ok"
+
+fn both(t) =
+  expect_equal("ok", check(t))
+  let u = reduce(t)
+  expect_equal("ok", check(u))
+  u
+
+fn bind_result(t) = chain(t, "x", done(tuple([ref("x"), ref("outer")])))
+
+test fn strict_branch_keeps_lexical_scope() =
+  let left = bound(ret(number(2)), "outer", done(ref("outer")))
+  let right = done(number(3))
+  let t = cond(ref("test"), left, right)
+  match both(bind_result(t)) of
+    SequenceTerm(
+      Decide(_, SequenceTerm(_, _, Give(WLocal(x))), Give(WInt(n))),
+      y,
+      _
+    ) =>
+      expect_equal(("outer", 3, "x"), (x, n, y))
+    _ => expect_equal(true, false)
+  let arms =
+    [alternative(BindWord("z"), done(ref("z"))), alternative(IgnoreWord, right)]
+  match both(bind_result(select(ref("test"), arms))) of
+    SequenceTerm(_, _, _) => ()
+    _ => expect_equal(true, false)
+  match both(push(t, closure(["s"], ret(ref("s"))))) of
+    SequenceTerm(_, _, _) => ()
+    _ => expect_equal(true, false)
+
+test fn stop_at_driver_boundaries() =
+  let request = pending(number(0), tuple([unit]), number(0), unit, unit)
+  let call = invoke(ref("f"), [])
+  keep(request)
+  keep(call)
+  keep(jump(call))
+
+test fn packet_and_consumer_roles() =
+  let n = number(0)
+  let args = tuple([unit])
+  expect_equal("ok", check(pending(n, args, n, unit, unit)))
+  expect_equal(
+      "invalid operation number",
+      check(pending(flag(true), args, n, unit, unit)),
+    )
+  expect_equal(
+      "missing packet padding",
+      check(pending(n, tuple([n]), n, unit, unit)),
+    )
+  expect_equal(
+      "invalid skip count",
+      check(pending(n, args, number(-1), unit, unit)),
+    )
+  expect_equal(
+      "invalid continuation queue",
+      check(bound(ret(n), "q", pending(n, args, n, ref("q"), unit))),
+    )
+  let deliver = \(k) -> bound(done(unit), "s", continue_packet(ref("s"), k))
+  expect_equal("ok", check(deliver(closure(["x"], done(unit)))))
+  expect_equal(
+      "expected a callback of arity 1",
+      check(deliver(closure([], done(unit)))),
+    )
+  expect_equal(
+      "expected a driver command",
+      check(continue_packet(unit, ref("f"))),
+    )
+
+fn keep(a) =
+  let t = cond(ref("test"), done(unit), a)
+  match both(bind_result(t)) of
+    Issue(WithNext(_, _, _)) => ()
+    _ => expect_equal(true, false)
+  match both(push(t, closure(["s"], ret(ref("s"))))) of
+    Issue(WithConsumer(_, _)) => ()
+    _ => expect_equal(true, false)

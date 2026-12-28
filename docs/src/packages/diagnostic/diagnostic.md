@@ -76,7 +76,7 @@ Suggest replacing a byte range. A zero-width span is an insertion.
 render_report : (Terminal.Mode, Report) -> String
 ```
 
-Print the first line of each label with a continuation mark when the range spans multiple lines. Locations use one-based byte columns.
+Group labels by file and show the endpoints of multiline ranges. Terminal locations count display cells. Tabs advance to four-column stops.
 
 ### `plain_report`
 

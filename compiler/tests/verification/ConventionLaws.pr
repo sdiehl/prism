@@ -1,0 +1,57 @@
+import Core (CoreFn, Comp, TUnit, Return, UnitVal)
+import Lower.Analysis (analyze_with, unknown)
+import Lower.Convention (..)
+import Common.Refusal (attempt)
+import Test (expect_equal)
+import Data.List (map)
+
+fn entry(name) =
+  CoreFn {
+    name = name,
+    rows = [],
+    variables = [],
+    params = [],
+    row = [],
+    body = Comp { result = TUnit, node = Return(UnitVal) }
+  }
+
+fn permitted(facts, callee, dest, plan) =
+  match attempt(\() -> validate(facts, callee, dest, plan)) of
+    Ok(_) => true
+    Err(_) => false
+
+fn choices(facts, callee, dest) =
+  map(\(p) -> permitted(facts, callee, dest, p), [
+      Keep,
+      WrapDone,
+      Transfer,
+      RunDriver,
+    ])
+
+test fn check_all_adaptations() =
+  let facts = analyze_with([entry("main"), entry("worker")], ["worker"])
+  let main_fn = Named("main")
+  let worker = Named("worker")
+  let none = [false, false, false, false]
+  let keep = [true, false, false, false]
+  let wrap = [false, true, false, false]
+  let jump = [false, false, true, false]
+  let enter = [false, false, false, true]
+  expect_equal(keep, choices(facts, main_fn, TailOf(WordResult)))
+  expect_equal(wrap, choices(facts, main_fn, TailOf(StepResult)))
+  expect_equal(wrap, choices(facts, main_fn, Scheduled))
+  expect_equal(keep, choices(facts, main_fn, ProgramEntry))
+  expect_equal(enter, choices(unknown(), main_fn, ProgramEntry))
+  expect_equal(none, choices(facts, Named("missing"), Scheduled))
+  let _checks = map(\(callee) -> check_stepped(facts, callee, (none, keep, jump)), [
+      worker,
+      Indirect,
+    ])
+  ()
+
+fn check_stepped(facts, callee, expected) =
+  let (none, keep, jump) = expected
+  expect_equal(none, choices(facts, callee, TailOf(WordResult)))
+  expect_equal(jump, choices(facts, callee, TailOf(StepResult)))
+  expect_equal(keep, choices(facts, callee, Scheduled))
+  expect_equal(none, choices(facts, callee, ProgramEntry))

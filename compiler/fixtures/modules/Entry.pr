@@ -1,0 +1,9 @@
+import Middle as M
+import Base (step)
+
+fn demo(x : Int) =
+  let x = M.twice(x)
+  let run = \(x) -> step(x)
+  match (x, true) of
+    (x, flag) if flag => run(x)
+    _ => x

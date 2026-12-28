@@ -1,0 +1,167 @@
+-- Benchmark-only instrumentation over typed LLVM instructions. No changes
+-- to the production driver or to the runtime ABI.
+-- lint: allow(L0106)
+import LLVM.IR (..)
+import Json (JStr, JInt, JBool, JArr, encode)
+import LLVM.Print (render)
+import Compiler.Explain (
+  Report, Site, Attempt, SelfHosted, explain, query, report_json, with_profile,
+  rank_misses
+)
+import Lowered.AllocationBody (action_body)
+import Backend.Mangle (native_symbol)
+import Backend.Pipeline (verified_program)
+import Backend.Emit (emit_module)
+import Lowered (Entry)
+import Lowered.Wire (read_lowered, read_post_effect)
+import Ownership.Pipeline (own)
+import Data.Foldable (find)
+import Data.String (trim)
+import Data.List (map, concat_map, map_accum)
+import Data.Bytes (string_to_bytes, write_bytes)
+import Common.Refusal (attempt, reject, or_reject)
+
+let observer = "prism_observe_cell"
+
+let observer_sig = signature(Void, [i64, i64])
+
+-- Allocation operands are emitted before the containing product. The query
+-- walks in that same order. Refuse a drift in arity, kind or site count.
+effect Locate
+  next_site(Bool, Int) : Int
+
+fn mark(inst, token, reuse, n) =
+  let i = next_site(reuse, n)
+  let call = Call {
+    mode = Normal,
+    sig = observer_sig,
+    callee = Global(observer),
+    args = [Integer(i64, i), token]
+  }
+  [inst, CallVoid(call)]
+
+fn instruction(inst) =
+  match inst of
+    Assign(_, CallExpr(c)) =>
+      match (c.callee, c.args) of
+        (Global(sym), [Integer(_, n)]) if sym == "prism_alloc" =>
+          mark(inst, Integer(i64, 0), false, n)
+        (Global(sym), [token, Integer(_, n)]) if sym == "prism_reuse_alloc" =>
+          mark(inst, token, true, n)
+        _ => [inst]
+    _ => [inst]
+
+fn block(b) =
+  match b of
+    Block(label, xs, end) => Block(label, concat_map(instruction, xs), end)
+
+fn site_matches(s : Site, n, reuse) =
+  s.words == n && (s.outcome == Attempt) == reuse
+
+fn annotate(blocks, sites : List(Site)) =
+  var todo := sites
+  var index := 0
+  handle map(block, blocks) with
+    next_site(reuse, n) resume k =>
+      match todo of
+        s :: rest if site_matches(s, n, reuse) =>
+          let i = index
+          todo := rest
+          index := i + 1
+          k(i)
+        _ => Err("allocator does not match decision site")
+    return result =>
+      match todo of
+        [] => Ok(result)
+        _ => Err("missing emitted allocation")
+
+fn instrument(m : Module, r : Report) =
+  if r.truncated then
+    reject("cannot profile a truncated trace")
+  let symbol = native_symbol(r.function)
+  let items = map(\(item) -> instrument_item(item, symbol, r.sites), m.items)
+  { m | items = Declare(observer, observer_sig, []) :: items }
+
+fn instrument_item(item, symbol, sites) =
+  match item of
+    Define(name, link, sig, params, attrs, blocks) if name == symbol =>
+      Define(name, link, sig, params, attrs, or_reject(annotate(blocks, sites)))
+    _ => item
+
+fn load(mode, name, text) =
+  if mode == "rust" then
+    (or_reject(read_lowered(text)), or_reject(query(name, "capture", text)))
+  else
+    let p =
+      if mode == "installed" then
+        or_reject(verified_program("reuse", text))
+      else
+        let (raw, pure) = or_reject(read_post_effect(text))
+        or_reject(own("reuse", raw, pure))
+    match find(\(f : Entry) -> f.name == name, p.entries) of
+      Some(f) =>
+        (
+            p,
+            explain(
+                SelfHosted,
+                name,
+                "capture",
+                action_body(f.body),
+                blake3(trim(text)),
+              ),
+          )
+      None => reject("missing lowered entry {name}")
+
+fn save(path, m) = or_reject(write_bytes(path, string_to_bytes(render(m))))
+
+-- Rank first, then query an individual function for ownership evidence.
+-- These ordinals belong only to this exact LLVM module.
+fn census_item(start, item) =
+  match item of
+    Define(name, link, sig, params, attrs, blocks) =>
+      var index := start
+      handle map(block, blocks) with
+        next_site(reuse, n) resume k =>
+          let i = index
+          index := i + 1
+          println(encode(JArr([
+              JStr(name),
+              JInt(i - start),
+              JBool(reuse),
+              JInt(n),
+            ])))
+          k(i)
+        return marked => (index, Define(name, link, sig, params, attrs, marked))
+    _ => (start, item)
+
+fn census(m : Module) =
+  let (_, items) = map_accum(census_item, 0, m.items)
+  { m | items = Declare(observer, observer_sig, []) :: items }
+
+fn process(argv) =
+  match argv of
+    [cmd, input, plain, measured] if cmd == "census" =>
+      let (raw, pure) = or_reject(read_post_effect(read_file(input)))
+      let p = or_reject(own("reuse", raw, pure))
+      let llvm = or_reject(emit_module(p))
+      save(plain, llvm)
+      save(measured, census(llvm))
+    [mode, name, input, plain, measured] =>
+      let (p, r) = load(mode, name, read_file(input))
+      let llvm = or_reject(emit_module(p))
+      save(plain, llvm)
+      save(measured, instrument(llvm, r))
+      println(report_json(r))
+    [mode, name, input, profile] =>
+      let (_, r) = load(mode, name, read_file(input))
+      let observed = or_reject(with_profile(r, read_file(profile)))
+      println(report_json({ observed | sites = rank_misses(observed) }))
+    _ => reject("expected backend, function, capture and output paths")
+
+fn main() =
+  let argv = args()
+  match attempt(\() -> process(argv)) of
+    Err(msg) =>
+      eprintln(msg)
+      exit(1)
+    Ok(_) => ()

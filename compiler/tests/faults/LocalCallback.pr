@@ -1,0 +1,3 @@
+fn main() =
+  let apply = \(f, x) -> f(x)
+  println(apply(\(a) -> a + 1, 5))

@@ -1,0 +1,21 @@
+import Tool.Atomic (write_text_atomic)
+import Filesystem (with_fake_fs)
+import Path (relative)
+import Test (expect_equal)
+
+test fn replace_and_clean_stage() =
+  let dest = relative(["work", "refs"])
+  let (result, files) =
+    with_fake_fs([(dest, "before")], \() -> write_text_atomic(dest, "after"))
+  match result of
+    Ok(_) => expect_equal([(dest, "after")], files)
+    Err(_) => expect_equal(true, false)
+
+test fn failed_install_preserves_tree() =
+  let dest = relative(["work", "refs"])
+  let original = [(relative(["work", "refs", "child"]), "kept")]
+  let (result, files) =
+    with_fake_fs(original, \() -> write_text_atomic(dest, "after"))
+  match result of
+    Err(_) => expect_equal(original, files)
+    Ok(_) => expect_equal(true, false)

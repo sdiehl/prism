@@ -1,0 +1,16 @@
+effect Tick
+  tick(Int) : Int
+
+type Term = N(Int) | Both(Term, Term) deriving (Traverse)
+
+fn step(x : Term) : Term ! {Tick} =
+  match x of
+    N(i) => N(tick(i))
+    other => other
+
+fn main() =
+  let t =
+    handle traverse_children(Both(N(8), N(32)), step) with
+      tick(i) resume k => k(i + 1)
+      return x => x
+  println(match t of { Both(N(x), N(y)) => x + y, _ => 0 })

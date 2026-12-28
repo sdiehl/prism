@@ -1,0 +1,17 @@
+import Trees (Tree, Marked)
+
+type Brand = Brand
+
+fn equal_trees(x : Tree(Int), y : Tree(Int)) = x == y
+
+fn describe(x : Tree(Int)) = show(x)
+
+fn edges(x : Tree(Int)) = children(x)
+
+fn visit(x : Tree(Int)) = traverse_children(x, \(child) -> child)
+
+fn compare_marks(x : Marked(Brand), y : Marked(Brand)) = x < y
+
+fn hash_mark(x : Marked(Brand)) = hash(x)
+
+fn eq_mark(x : Marked(Brand), y : Marked(Brand)) = x == y

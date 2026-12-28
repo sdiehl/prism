@@ -1,0 +1,3 @@
+fn print(n : Int) : Int = n + 100
+
+fn main() = println(print(1))

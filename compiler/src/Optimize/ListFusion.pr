@@ -1,0 +1,157 @@
+-- | Fuse two private list workers by feeding the producer's value to
+-- the consumer in place of its head. Recognize the recursion, not a name.
+import Core (..)
+import Data.List (..)
+import Data.Foldable (all, length)
+import Data.Name (bound_name)
+import Data.Map (map_lookup)
+import Optimize.Facts (refers, discardable, inspect, uses)
+import Optimize.Specialize (Definition)
+
+-- An empty row alone permits divergence or traps. Allow only straight-line
+-- total operations, looking through one eta-expanded named callback.
+fn total(index : Map(String, Definition), c : Comp, follow : Bool) =
+  match c.node of
+    Bind(a, _, b) => total(index, a, follow) && total(index, b, follow)
+    Direct(name, _, _, _, []) if follow =>
+      match map_lookup(name, index) of
+        Some(d) => total(index, d.fn_body.body, false)
+        None => false
+    _ => discardable(c)
+
+type Walk = Walk {
+  env: List(Local),
+  head: Local,
+  tail: Local,
+  step: Comp,
+  result: Local,
+  rest: Comp,
+  empty: (Branch, Comp),
+  tag: Variant,
+  types: List(CoreType)
+}
+
+fn base(arm : (Branch, Comp)) =
+  match arm of
+    (Unpack(_, _, []), c) =>
+      match c.node of
+        Return(_) => true
+        _ => false
+    _ => false
+
+fn walk(f : CoreFn, cb : CoreFn) =
+  let Switch(v, [empty, (Unpack(tag, ts, [Some(h), Some(t)]), body)]) =
+    f.body.node
+  else
+    None
+  let Bind(step, y, rest) = body.node else None
+  let Direct(target, [], [], _, []) = step.node else None
+  let input :: env = reverse(f.params) else None
+  if (base(empty)
+      && target == cb.name
+      && refers(v, input)
+      && uses(inspect(body), bound_name(t.binder)) == 1
+      && uses(inspect(f.body), bound_name(input.binder)) == 1) then
+    Some(
+        Walk {
+          env = reverse(env),
+          head = h,
+          tail = t,
+          step = step,
+          result = y,
+          rest = rest,
+          empty = empty,
+          tag = tag,
+          types = ts
+        },
+      )
+  else
+    None
+
+fn forwards(xs, operands) =
+  length(xs) == length(operands)
+    && all(\(pair) -> refers(snd(pair), fst(pair)), zip(xs, operands))
+
+-- The empty arm returns the same constructor. The nonempty arm must
+-- rebuild exactly one node and recur on the tail with unchanged captures.
+fn producer(f : CoreFn, w : Walk) =
+  let Unpack(nil, _, _) = fst(w.empty) else false
+  let Return(Packed(z, _, [])) = snd(w.empty).node else false
+  let Bind(recur, ys, done) = w.rest.node else false
+  let Direct(name, [], [], operands, []) = recur.node else false
+  let Return(Packed(cons, _, [x, xs])) = done.node else false
+  let Direct(_, _, _, inputs, _) = w.step.node else false
+  name == f.name
+    && nil.parent == z.parent
+    && nil.tag == z.tag
+    && cons.parent == w.tag.parent
+    && cons.tag == w.tag.tag
+    && refers(x, w.result)
+    && refers(xs, ys)
+    && forwards(append(w.env, [w.tail]), operands)
+    && forwards(append(w.env, [w.head]), inputs)
+
+fn extend(name, extra, tail, c : Comp) =
+  let Direct(target, [], [], operands, []) = c.node else None
+  let Some(last_value) = last(operands) else None
+  if name == target && refers(last_value, tail) then
+    Some({ c | node = Direct(name, [], [], append(extra, operands), []) })
+  else
+    None
+
+-- Only the map and tail-fold continuations have a single recursive edge.
+fn continuation(name, extra, w : Walk) =
+  match w.rest.node of
+    Bind(recur, ys, done) =>
+      let Some(next) = extend(name, extra, w.tail, recur) else None
+      let Return(_) = done.node else None
+      Some({ w.rest | node = Bind(next, ys, done) })
+    _ => extend(name, extra, w.tail, w.rest)
+
+fn compose_worker(m : Walk, w : Walk, sink : CoreFn) =
+  let Some(rest) = continuation(sink.name, map(use_local, m.env), w) else None
+  let Switch(v, _) = sink.body.node else None
+  let body = { rest | node = Bind(w.step, w.result, rest) }
+  let arm = (
+      Unpack(w.tag, w.types, [Some(m.head), Some(w.tail)]),
+      { body | node = Bind(m.step, w.head, body) },
+    )
+  Some(
+      { sink | params = append(m.env, sink.params), body = { sink.body | node = Switch(v, [w.empty, arm]) } },
+    )
+
+fn pipeline(c : Comp) =
+  let Bind(a, x, b) = c.node else None
+  let Direct(_, [], [], vs, []) = a.node else None
+  let Direct(_, [], [], ws, []) = b.node else None
+  let input :: captures = reverse(vs) else None
+  let value :: operands = reverse(ws) else None
+  if (refers(value, x) && uses(inspect(b), bound_name(x.binder)) == 1) then
+    Some((x.ty, append(reverse(captures), reverse(input :: operands))))
+  else
+    None
+
+-- | Both workers have one external call. Retire the producer and thread
+-- its captures unchanged around the consumer's recursive edge.
+pub fn fuse_lists(
+  index,
+  source : CoreFn,
+  sink : CoreFn,
+  callbacks : (CoreFn, CoreFn),
+  c : Comp
+) =
+  let (mapper, step) = callbacks
+  let Some((ty, actuals)) = pipeline(c) else None
+  let Some(m) = walk(source, mapper) else None
+  let Some(w) = walk(sink, step) else None
+  if (m.tag.parent == w.tag.parent
+      && m.tag.tag == w.tag.tag
+      && m.head.ty == w.head.ty
+      && m.tail.ty == ty
+      && producer(source, m)
+      && total(index, mapper.body, true)
+      && total(index, step.body, true)) then
+    let Some(worker) = compose_worker(m, w, sink) else None
+    Some((worker, { c | node = Direct(sink.name, [], [], actuals, []) }))
+  else
+    None

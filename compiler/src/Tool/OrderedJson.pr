@@ -1,0 +1,15 @@
+-- | CLI records follow the public field order. Normal Json.encode sorts
+-- object keys, which would change both golden output and trace digests.
+import Json (Json, JStr, JObj, JArr, encode)
+import Data.List (map)
+import Data.String (str_join)
+
+-- | Encode JSON while preserving object field order at every depth.
+pub fn ordered(value : Json) : String =
+  match value of
+    JArr(xs) => "[{str_join(",", map(ordered, xs))}]"
+    JObj(fields) =>
+      let fields_text =
+        map(\(pair) -> "{encode(JStr(fst(pair)))}:{ordered(snd(pair))}", fields)
+      "\{{str_join(",", fields_text)}\}"
+    _ => encode(value)

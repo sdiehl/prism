@@ -1,0 +1,1 @@
+pub fn tare(s : String) : Int = 2

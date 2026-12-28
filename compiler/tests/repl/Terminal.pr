@@ -1,0 +1,17 @@
+-- The first completion intentionally begins with SOH. It is ordinary data.
+import Data.String (str_of_char)
+
+fn main() =
+  let candidates = concat(str_of_char(chr(1)), "example")
+  let Ok(line) = prim_terminal_read("first> ", candidates) else exit(1)
+  println(line)
+  let ticket = prim_terminal_begin("second> ", candidates)
+  if ticket == 0 then
+    exit(2)
+  if prim_terminal_begin("busy> ", "") /= 0 then
+    exit(3)
+  let Err(_) = prim_terminal_finish(ticket + 1) else exit(4)
+  let Err(_) = prim_terminal_read("busy> ", "") else exit(5)
+  let Ok(next) = prim_terminal_finish(ticket) else exit(6)
+  let Err(_) = prim_terminal_finish(ticket) else exit(7)
+  println(next)

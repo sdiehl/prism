@@ -1,0 +1,3 @@
+import Base (step)
+
+fn piped(x : Int) = x |> step

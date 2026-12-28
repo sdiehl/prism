@@ -1,0 +1,28 @@
+type Shape = Large(Int, Int) | Small(Int)
+
+fn shrink(x, flag) =
+  match x of
+    Large(a, b) =>
+      if flag then
+        Small(a)
+      else
+        Large(b, a)
+    Small(a) => Large(a, a)
+
+fn select(x, y) =
+  match x of
+    Large(a, b) =>
+      match y of
+        Small(c) => Small(a + c)
+        Large(c, d) => Large(c, b + d)
+    Small(a) => Small(a)
+
+fn main() =
+  let shared = Large(10, 20)
+  print(shrink(shared, true))
+  print(shrink(shared, false))
+  print(shared)
+  print(shrink(Large(5, 6), true))
+  print(shrink(Small(7), false))
+  print(select(Large(1, 2), Small(3)))
+  print(select(Large(4, 5), Large(6, 7)))

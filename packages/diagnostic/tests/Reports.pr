@@ -16,7 +16,7 @@ test fn mismatch() =
         |> help("convert")
         |> suggest(a, "1")
       expect_text(
-          "error[E1]: mismatch\n  --> Use.pr:2:2\n2 |     λ\n  |     ^ found\n  --> Def.pr:1:1\n1 | Int\n  | --- required\nnote: detail\nhelp: convert\nsuggestion at Use.pr:2:2: 1",
+          "error[E1]: mismatch\n  ╭─[ Use.pr:2:5 ]\n2 │     λ\n  │     ┬\n  │     ╰─ found\n──╯\n  ╭─[ Def.pr:1:1 ]\n1 │ Int\n  │ ─┬─\n  │  ╰─ required\n──╯\nnote: detail\nhelp: convert\nsuggestion at Use.pr:2:5: 1",
           plain_report(d),
         )
       expect(
@@ -46,7 +46,30 @@ test fn end_of_file() =
     Some(span) =>
       let d = report_warning("W", "empty") |> primary(span, "here")
       expect_text(
-          "warning[W]: empty\n  --> End:2:1\n2 | \n  | ^ here",
+          "warning[W]: empty\n  ╭─[ End:2:1 ]\n2 │ \n  │ ┬\n  │ ╰─ here\n──╯",
           plain_report(d),
         )
     None => expect(false, "EOF is valid")
+
+test fn overlapping_labels() =
+  let file = source_file("Test.pr", "x\t漢é!")
+  match (span_of(file, 2, 8), span_of(file, 5, 9)) of
+    (Some(a), Some(b)) =>
+      let d = report_warning("", "overlap")
+        |> primary(a, "one")
+        |> secondary(b, "two")
+      expect_text(
+          "warning: overlap\n  ╭─[ Test.pr:1:5 ]\n1 │ x   漢é!\n  │     ─┬─\n  │      ╰─ one\n  │       ─┬\n  │        ╰─ two\n──╯",
+          plain_report(d),
+        )
+    _ => expect(false, "invalid ranges")
+
+test fn multiline_span() =
+  match span_of(source_file("X", "abc\r\nhidden\r\nxy"), 1, 14) of
+    Some(span) =>
+      let d = report_error("E2", "lines") |> primary(span, "end")
+      expect_text(
+          "error[E2]: lines\n  ╭─[ X:1:2 ]\n1 │ abc\n  │  ──\n  ⋮\n3 │ xy\n  │ ┬\n  │ ╰─ end\n──╯",
+          plain_report(d),
+        )
+    None => expect(false, "invalid span")

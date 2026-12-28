@@ -1,0 +1,19 @@
+import Runtime.Primitives (primitive_types)
+import Solve (..)
+import Test (expect_equal)
+
+test fn primitive_signatures_stop_at_the_first_invalid_entry() =
+  let entries = [("valid", "Int"), ("trailing", "Bool )"), ("broken", "(")]
+  match primitive_types(entries) of
+    Err(message) =>
+      expect_equal("invalid primitive signature for trailing", message)
+    Ok(_) => fail()
+
+test fn a_shared_tail_cannot_absorb_a_prefix_difference() =
+  match run_tc(\() -> unify_shared_tail()) of
+    Err(RowMismatch(_, _)) => ()
+    _ => fail()
+
+fn unify_shared_tail() =
+  let tail = fresh_row_meta()
+  unify_row(row_open([label0("A")], tail), row_open([], tail))

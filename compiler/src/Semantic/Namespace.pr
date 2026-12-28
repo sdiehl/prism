@@ -1,0 +1,179 @@
+-- | The worker emits only closed project functions. Rebuild the complete
+-- kind-tagged namespace from those and the implicit library.
+import Semantic.Prelude (implicit_rows)
+import Common.Content (digest, framed)
+import Store.Object (decode_definition, scheme)
+import Data.Bytes (hex_decode)
+import Wire (bytes_buf)
+import Data.Graph (graph_reverse, graph_successors, graph_reachable)
+import Data.Map (map_from_list, map_to_list, map_keys, map_size)
+import Data.Set (set_from_list, set_to_list, set_member)
+import Data.List (map, append, filter, concat_map, nth, partition)
+import Data.Foldable (length)
+import Data.Char (is_alnum)
+import Data.String (starts_with, ends_with, str_slice, split, str_join)
+import Common.Refusal (reject, or_reject)
+
+let newline = 10
+
+let tab = 9
+
+let space = 32
+
+let underscore = 95
+
+-- | A checked member and the source names behind its dependency edges.
+pub type Artifact = Artifact {
+  name: String,
+  address: String,
+  payload: Buf,
+  signature: String,
+  contract: String,
+  calls: List(String),
+  outgoing: List(String)
+}
+
+fn names(s : String) = filter(\(x) -> x /= "", split(space, s))
+
+fn artifact(line : String) =
+  let [name, h, encoded, sig, calls] = split(tab, line)
+  else
+    reject("invalid definition row")
+  let Some(bytes) = hex_decode(encoded) else reject("invalid object bytes")
+  let checked = or_reject(decode_definition(h, bytes))
+  let Some(meta) = nth(checked.target, checked.contracts)
+  else
+    reject("missing contract")
+  if not(starts_with("{sig} ! ", meta)) then
+    reject("signature differs from object")
+  Artifact {
+    contract = meta,
+    name = name,
+    address = h,
+    payload = bytes_buf(bytes),
+    signature = sig,
+    calls = names(calls),
+    outgoing = checked.outgoing
+  }
+
+-- | Source facts and verified definitions of the same elaboration.
+pub type Project = Project {
+  definitions: List(Artifact),
+  shapes: List((String, String, String)),
+  exports: List(String)
+}
+
+fn shape_row(line : String) =
+  match split(tab, line) of
+    [_, name, h, visibility] => (name, h, visibility)
+    _ => reject("invalid shape row")
+
+fn exported(line : String) =
+  match split(tab, line) of
+    [_, name] => name
+    _ => reject("invalid export row")
+
+-- | Rehash the worker payload before it can reach a snapshot or patch.
+pub fn artifacts(text : String) =
+  let rows = filter(\(s) -> s /= "", split(newline, text))
+  if length(rows) == 0 then
+    reject("empty module")
+  let (shapes, rest) = partition(\(s) -> starts_with("@shape\t", s), rows)
+  let (exports, defs) = partition(\(s) -> starts_with("@export\t", s), rest)
+  if length(defs) == 0 then
+    reject("missing project definitions")
+  Project {
+    definitions = map(artifact, defs),
+    shapes = map(shape_row, shapes),
+    exports = map(exported, exports)
+  }
+
+-- | Pinned rows used by both the interface and namespace folds.
+pub fn ambient() = map(\(line) -> split(tab, line), split(newline, implicit_rows))
+
+fn entry(row : List(String)) =
+  match row of
+    key :: h :: _ =>
+      if (starts_with("type ", key) || starts_with("signature ", key)) then
+        []
+      else
+        [(key, h)]
+    _ => reject("invalid library identity")
+
+-- | The scheme covers all four layers in one byte-sorted sequence.
+pub fn namespace_root(project : Project) =
+  let entries = append(
+      concat_map(entry, ambient()),
+      append(
+          map(\(a) -> ("def {a.name}", a.address), project.definitions),
+          map(\((n, h, _)) -> ("shape {n}", h), project.shapes),
+        ),
+    )
+  let ordered = map_from_list(entries)
+  if map_size(ordered) /= length(entries) then
+    reject("duplicate namespace entry")
+  let parts = map(\((k, h)) -> "|{framed(k)}={h}", map_to_list(ordered))
+  digest("{scheme}{str_join("", parts)}")
+
+fn library_types(row : List(String)) =
+  match row of
+    [key, sig] if starts_with("type ", key) =>
+      [(str_slice(key, byte_len("type "), byte_len(key)), sig)]
+    _ => []
+
+fn mentions(s : String, term : String, lo : Int, i : Int) : Bool =
+  if (i < byte_len(s) && (is_alnum(byte_at(s, i)) || byte_at(s, i) == underscore)) then
+    mentions(s, term, lo, i + 1)
+  elif lo < i && str_slice(s, lo, i) == term then
+    true
+  elif i == byte_len(s) then
+    false
+  else
+    mentions(s, term, i + 1, i + 1)
+
+fn report(title : String, rows : List(String)) =
+  let sorted = set_to_list(set_from_list(rows))
+  let lines = map(\(r) -> "  {r}\n", sorted)
+  "{title} ({length(sorted)})\n{str_join("", lines)}"
+
+-- | Render a store query in deterministic name order.
+pub fn query(project : List(Artifact), kind : String, term : String) =
+  if kind == "uses-type" then
+    let types = append(
+        concat_map(library_types, ambient()),
+        map(\(a) -> (a.name, a.signature), project),
+      )
+    let hits = filter(\(pair) -> mentions(snd(pair), term, 0, 0), types)
+    let output =
+      report("uses-type {term}", map(\((name, sig)) -> "{name} : {sig}", hits))
+    if length(hits) == 0 then
+      "{output}\n"
+    else
+      output
+  else
+    let local =
+      map(\(a) -> (a.name, filter(\(n) -> n /= a.name, a.calls)), project)
+    -- Graph queries use the linked entry closure. Type queries above see
+    -- all checked declarations, including unused ones and the prelude.
+    let live = set_from_list(graph_reachable(map_from_list(local), "main"))
+    let graph =
+      map_from_list(filter(\(row) -> set_member(fst(row), live), local))
+    let matches = filter(
+        \(n) -> n == term || ends_with(".{term}", n) || ends_with("@{term}", n),
+        map_keys(graph),
+      )
+    let name =
+      match matches of
+        [n] => n
+        [] => reject("no definition named `{term}`")
+        _ => reject("ambiguous definition {term}")
+    let hits =
+      if kind == "deps" then
+        graph_reachable(graph, name)
+      elif kind == "dependents" then
+        graph_reachable(graph_reverse(graph), name)
+      elif kind == "callers" then
+        graph_successors(graph_reverse(graph), name)
+      else
+        reject("unknown store query {kind}")
+    report("{kind} of {name}", filter(\(n) -> n /= name, hits))

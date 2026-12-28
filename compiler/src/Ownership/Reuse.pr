@@ -1,0 +1,152 @@
+import Data.Traversal (bottom_up)
+-- | Spend one dropped product exactly once on every returning path.
+import Lowered (..)
+import Data.Maybe (map_option)
+import Data.List (map)
+import Data.Foldable (length)
+
+fn straight_line(b : Action) : Bool =
+  match b of
+    Primitive(op, _) => op == "Drop" || op == "Dup"
+    -- Queue operations return locally and cannot capture the pending shell.
+    BuiltinCall(op, _) => op == "TaqSnoc" || op == "TaqConcat"
+    BinaryOp(_, _, _) => true
+    Yield(_) | Direct(_, _) => true
+    Bind(first, _, rest) => straight_line(first) && straight_line(rest)
+    _ => false
+
+fn extract(
+  tmp : String,
+  capacity : Int,
+  xs : List(Atom)
+) : Option((Atom, List(Atom))) =
+  match xs of
+    [] => None
+    Product(tag, origin, fields) :: rest if length(fields) <= capacity =>
+      Some((Product(tag, origin, fields), NamedLocal(tmp) :: rest))
+    x :: rest =>
+      match extract(tmp, capacity, rest) of
+        None => None
+        Some((product, args)) => Some((product, x :: args))
+
+fn spend(token : String, capacity : Int, b : Action) : Option(Action) =
+  match b of
+    Direct(name, xs) =>
+      let tmp = concat("built", token)
+      match extract(tmp, capacity, xs) of
+        None => None
+        Some((product, args)) =>
+          Some(Bind(Rebuild(token, product), tmp, Direct(name, args)))
+    Yield(Product(tag, origin, xs)) if length(xs) <= capacity =>
+      Some(Rebuild(token, Product(tag, origin, xs)))
+    Choose(a, y, n) =>
+      match spend(token, capacity, y) of
+        None => None
+        Some(yes) =>
+          map_option(\(no) -> Choose(a, yes, no), spend(token, capacity, n))
+    Inspect(a, arms) =>
+      map_option(
+          \(paths) -> Inspect(a, paths),
+          spend_arms(token, capacity, arms),
+        )
+    Bind(first, x, rest) =>
+      match spend(token, capacity, first) of
+        Some(head) => Some(Bind(head, x, rest))
+        None if straight_line(first) =>
+          map_option(
+              \(tail) -> Bind(first, x, tail),
+              spend(token, capacity, rest),
+            )
+        None => None
+    _ => None
+
+-- Failure in one arm discards every tentative rewrite. No token may escape
+-- the branch or require cleanup on the paths that did not use it.
+fn spend_arms(token, capacity, arms) : Option(List((Pattern, Action))) =
+  match arms of
+    [] => None
+    (pat, b) :: rest =>
+      match spend(token, capacity, b) of
+        None => None
+        Some(body) =>
+          match rest of
+            [] => Some([(pat, body)])
+            _ =>
+              map_option(
+                  \(tail) -> (pat, body) :: tail,
+                  spend_arms(token, capacity, rest),
+                )
+
+-- A filter consumes a shell only when the predicate succeeds. Delay
+-- the drop until the choice so no token exists along the skip path.
+fn conditional(parent, capacity, b : Action) : Option(Action) =
+  match b of
+    Bind(first, x, rest) if straight_line(first) =>
+      map_option(
+          \(body) -> Bind(first, x, body),
+          conditional(parent, capacity, rest),
+        )
+    Choose(a, y, n) =>
+      let token = concat("shell", parent)
+      let cell = NamedLocal(parent)
+      let release = \(arm) -> Bind(Primitive("Drop", [cell]), "_", arm)
+      match (spend(token, capacity, y), spend(token, capacity, n)) of
+        (Some(yes), None) =>
+          Some(Choose(a, Recycle(token, cell, yes), release(n)))
+        (None, Some(no)) =>
+          Some(Choose(a, release(y), Recycle(token, cell, no)))
+        _ => None
+    _ => None
+
+-- | Prefer ownership if a matching allocation can use the input cell.
+pub fn rebuilds(pat, body) =
+  match pat of
+    -- Reusing a terminal nullary constructor saves at most one empty
+    -- allocation. It does not justify owning every link in a search.
+    Fields(_, []) => false
+    Fields(_, slots) =>
+      match spend("", length(slots), body) of
+        Some(_) => true
+        None =>
+          match conditional("", length(slots), body) of
+            Some(_) => true
+            None => false
+    _ => false
+
+fn recycle(parent : String, capacity : Int, b : Action) : Action =
+  match b of
+    Bind(Primitive(op, [NamedLocal(x)]), _, rest) if op == "Drop" && parent == x =>
+      let token = concat("shell", x)
+      match spend(token, capacity, rest) of
+        Some(body) => Recycle(token, NamedLocal(x), body)
+        None =>
+          match conditional(x, capacity, rest) of
+            Some(path) => path
+            None => b
+    Bind(first, x, rest) if straight_line(first) =>
+      Bind(first, x, recycle(parent, capacity, rest))
+    Choose(a, y, n) =>
+      Choose(a, recycle(parent, capacity, y), recycle(parent, capacity, n))
+    -- The inner match already ran reuse_arm with its own field count.
+    -- An outer capacity must never override that more local evidence.
+    Inspect(NamedLocal(x), _) if x == parent => b
+    Inspect(a, arms) =>
+      Inspect(
+          a,
+          map(\(arm) -> (fst(arm), recycle(parent, capacity, snd(arm))), arms),
+        )
+    _ => b
+
+fn reuse_arm(a, arm) =
+  let (pat, b) = arm
+  match (a, pat) of
+    (NamedLocal(x), Fields(_, slots)) => (pat, recycle(x, length(slots), b))
+    _ => (pat, b)
+
+-- | The runtime tests uniqueness and falls back to a fresh cell for shared inputs.
+pub fn reuse(b : Action) : Action = bottom_up(reuse_node, b)
+
+fn reuse_node(b : Action) : Action =
+  match b of
+    Inspect(a, arms) => Inspect(a, map(\(arm) -> reuse_arm(a, arm), arms))
+    _ => b

@@ -1,0 +1,5 @@
+-- | Bootstrap adapter for compilers that only provide prim_terminal_read.
+import System.Terminal (read_input)
+
+-- | Delay a synchronous read until the caller is ready for the command.
+pub fn start_edit(prompt, completions) = \() -> read_input(prompt, completions)

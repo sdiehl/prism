@@ -1,0 +1,15 @@
+-- | Bounds shared by literal inference and the Core representation check.
+pub fn fits_signed(n : Int) : Bool =
+  let bound = 9223372036854775808
+  n >= 0 - bound && n < bound
+
+-- | Unsigned words include zero and exclude the next power of two.
+pub fn fits_unsigned(n : Int) : Bool =
+  let max_word = 18446744073709551615
+  n >= 0 && n <= max_word
+
+-- | The widest integer the backend stores unboxed.
+pub let max_immediate : Int = 4611686018427387903
+
+-- | The two's-complement payload has one extra negative value.
+pub fn fits_immediate(n : Int) = n >= 0 - max_immediate - 1 && n <= max_immediate

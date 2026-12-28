@@ -1,0 +1,108 @@
+-- | Isolate receipt publication from the checker's source reads.
+import Data.Bytes (bytes_hash, read_bytes)
+import Data.Blake3 (hash_text, digest_hex)
+import Data.List (append, map, filter)
+import Data.String (split, str_join, starts_with)
+import Json (JArr, JStr, encode, decode)
+import Tool.Host (utility)
+import Filesystem (run_filesystem)
+import Tool.Atomic (write_text_atomic)
+import Path (path)
+import Driver.Worker (cached_artifact, artifact_within)
+
+let newline_byte = 10
+
+fn publish(file : String, packet : String) =
+  match path(file) of
+    Err(_) => false
+    Ok(dest) =>
+      match run_filesystem(\() -> write_text_atomic(dest, packet)) of
+        Ok(_) => true
+        Err(_) => false
+
+-- | One check request fingerprints the installed pair once, even when
+-- resolving several manifests and the entry.
+opaque type Cache = Cache(String, List(String))
+
+-- | Avoid writing receipts into the source tree. An unavailable private
+-- cache falls back to the ordinary checker.
+pub fn check_cache(lib : String) =
+  let home = getenv("PRISM_HOME")
+  let compiler = "{home}/bin/compiler"
+  let worker = "{home}/bin/frontend"
+  let user = getenv("HOME")
+  let custom = getenv("PRISM_CHECK_CACHE")
+  let dir =
+    if custom == "" then
+      "{user}/.cache/prism/check"
+    else
+      custom
+  if (user == ""
+      || home == ""
+      || getenv("PRISM_FRONTEND") /= ""
+      || not(starts_with("/", dir))
+      || not(file_exists(compiler))
+      || not(file_exists(worker))) then
+    None
+  else
+    match utility("/bin/pwd", ["-P"]) of
+      Err(_) => None
+      Ok(cwd) =>
+        let identity = bytes_hash(read_bytes(compiler))
+        let parts =
+          if lib == getenv("PRISM_EMBEDDED_LIB") && lib /= "" then
+            [cwd, "embedded", identity]
+          else
+            [cwd, lib, identity, bytes_hash(read_bytes(worker))]
+        match utility("/bin/mkdir", ["-p", "-m", "700", dir]) of
+          Err(_) => None
+          Ok(_) => Some(Cache(dir, parts))
+
+fn cache_file(cache, kind, file, roots) =
+  match cache of
+    None => None
+    Some(Cache(dir, parts)) =>
+      let fields = append(parts, Cons(kind, Cons(file, roots)))
+      let key = digest_hex(hash_text(encode(JArr(map(JStr, fields)))))
+      Some("{dir}/{key}")
+
+-- | Cache only the pure projection. Package roots, locks and bundles
+-- are still resolved from disk for every check.
+pub fn config_document(cache, worker, file, lib) =
+  match cache_file(cache, "config", file, []) of
+    None => artifact_within(worker, "config", file, lib, [])
+    Some(place) =>
+      let result = cached_artifact(worker, "config-cached", (file, lib, []), place)?
+      match decode(result) of
+        Ok(JArr([JStr(document)])) => Ok(document)
+        Ok(JArr([JStr(document), JStr(receipt)])) =>
+          let _saved = publish(place, receipt)
+          Ok(document)
+        _ => Err("invalid configuration receipt")
+
+-- | Only a successful worker can replace the last good receipt.
+pub fn check_cached(cache, worker, source, lib, roots) =
+  match cache_file(cache, "check", source, roots) of
+    None => artifact_within(worker, "check", source, lib, roots)
+    Some(place) =>
+      let response = cached_artifact(worker, "check-cached", (source, lib, roots), place)?
+      match split(newline_byte, response) of
+        status :: _ if status == "hit" => Ok(response)
+        reason :: checksum :: rest =>
+          let messages = filter(\(s) -> starts_with("warning: ", s), rest)
+          let label =
+            if publish(place, str_join("\n", Cons(checksum, rest))) then
+              reason
+            else
+              "{reason} (uncached)"
+          Ok(str_join("\n", Cons(label, messages)))
+        _ => Err("invalid check receipt")
+
+-- | Compare against the last successful check without publishing a receipt.
+pub fn explain_check(worker, mode, source, lib, roots) =
+  match cache_file(check_cache(lib), "check", source, roots) of
+    None => Err("check cache unavailable")
+    Some(place) => cached_artifact(worker, mode, (source, lib, roots), place)
+
+-- | A private directory dedicated to one compiler process and library.
+pub fn session_cache(dir : String) = Some(Cache(dir, []))

@@ -1,0 +1,20 @@
+import Reports.Problem (Problem, located)
+import Syntax.Source (Span)
+import Syntax.Layout (layout)
+import Syntax.Lex (lex_code, lex_offset, lex_message)
+import Syntax.Token (Token)
+
+-- | Read source text into the token stream consumed by the parser.
+pub fn tokenize(text : String) : Result(List(Token), Problem) =
+  match layout(text) of
+    Err(e) =>
+      let offset = lex_offset(e)
+      Err(
+          located(
+              lex_code(e),
+              lex_message(e),
+              "",
+              Span { lo = offset, hi = offset },
+            ),
+        )
+    Ok(tokens) => Ok(tokens)

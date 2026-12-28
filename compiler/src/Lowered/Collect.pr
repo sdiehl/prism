@@ -1,0 +1,119 @@
+-- | Share deterministic closure and literal numbering across live and replayed programs.
+import Lowered (..)
+import Common.Refusal (Refusal)
+import Data.Map (
+  map_from_list, map_lookup, map_insert, map_empty, map_to_list, map_values,
+  map_lookup_default
+)
+import Data.List (reverse, flatten, map)
+import Data.Index (group_by)
+import Data.Foldable (length)
+import Data.String (str_join)
+
+-- | Record entries in encounter order, lifting children before parents.
+pub effect Collect
+  lift_body(List(String), Action) : Atom
+  literal(String) : Atom
+  application(Int) : Unit
+  registry() : Atom
+  certify(Int, String) : Unit
+
+-- | Capture names have their final lexical order only after lifting.
+pub fn lift_mobile(kinds, body) =
+  let work = lift_body([], body)
+  match work of
+    Closure(key, xs) =>
+      let types = map_from_list(kinds)
+      let shape =
+        str_join("", map(\(x) -> map_lookup_default(x, "?", types), xs))
+      certify(key, shape)
+    _ => ()
+  work
+
+-- Keep exactly the dispatch order shared by the two emitters. A missing
+-- entry never grants permission to invoke another zero-argument lambda.
+fn table(fs, schemas) =
+  let groups = group_by(\(f : Lifted) -> length(f.params), fs)
+  let ordered = flatten(map_values(groups))
+  str_join(
+      "",
+      map(\(f) -> concat(map_lookup_default(f.id, "-", schemas), ";"), ordered),
+    )
+
+-- | Add the mobility ABI only to programs using the new operations.
+pub fn runtime_call(op : String, values : List(Atom)) : Action ! {Collect} =
+  if op == "MobileSeal" || op == "MobileDecode" then
+    BuiltinCall(op, registry() :: values)
+  else
+    BuiltinCall(op, values)
+
+fn mobility_layout(abi : Layout) =
+  let seal = "prism_mobile_seal"
+  let decode = "prism_mobile_decode"
+  let spec = Builtin {
+    symbol = seal,
+    inputs = [PassWord, PassWord, PassWord],
+    retag = false,
+    consumes = false
+  }
+  let ops = map_insert("MobileSeal", spec, abi.builtins)
+  { abi
+  | builtins = map_insert("MobileDecode", { spec | symbol = decode }, ops)
+  , runtime = (seal, "Word", ["Word", "Word", "Word"]) :: (decode, "Word", ["Word", "Word", "Word"]) :: abi.runtime
+  }
+
+-- | Handle one module with fresh tables and a shared identifier supply.
+pub fn collect_program(
+  abi : Layout,
+  build : () -> List(Entry) ! {Collect, Refusal}
+) : Program ! {Refusal} =
+  var functions := []
+  var applications := []
+  var strings := map_empty
+  var next := 0
+  var mobile := None
+  var schemas := map_empty
+  let entries =
+    handle build() with
+      lift_body(params, body) resume k =>
+        let id = next
+        next := id + 1
+        let xs = captures(params, body)
+        functions := Lifted { id = id, captures = xs, params = params, body = body } :: functions
+        k(Closure(id, xs))
+      registry() resume k =>
+        match mobile of
+          Some(key) => k(TextLiteral(key))
+          None =>
+            let key = next
+            next := key + 1
+            mobile := Some(key)
+            k(TextLiteral(key))
+      certify(key, shape) resume k =>
+        schemas := map_insert(key, shape, schemas)
+        k(())
+      application(n) resume k =>
+        applications := n :: applications
+        k(())
+      literal(s) resume k =>
+        match map_lookup(s, strings) of
+          Some(id) => k(TextLiteral(id))
+          None =>
+            let id = next
+            next := id + 1
+            strings := map_insert(s, id, strings)
+            k(TextLiteral(id))
+      return r => r
+  let fs = reverse(functions)
+  let literals = map_to_list(strings)
+  let (layout, pool) =
+    match mobile of
+      None => (abi, literals)
+      Some(key) => (mobility_layout(abi), (table(fs, schemas), key) :: literals)
+  Program {
+    layout = layout,
+    entries = entries,
+    lambdas = fs,
+    applications = applications,
+    strings = pool
+  }

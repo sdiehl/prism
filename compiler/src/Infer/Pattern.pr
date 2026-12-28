@@ -1,0 +1,202 @@
+-- | Bind pattern variables against the expected type and validate field layouts.
+
+import Control.Fresh (Fresh)
+import Control.Solve (Solve)
+import Data.List (..)
+import Data.Foldable (elem, find)
+import Syntax.Ast (..)
+import Syntax.Source (Span)
+import Solve (..)
+import Infer.Environment (
+  want_constructor, want_record_constructor, CtorInfo, EnvEntry, mono,
+  local_put, visible_ctor, InferScope, with_bindings
+)
+
+-- | Check a pattern and collect the bindings introduced by it.
+pub fn infer_pat(
+  sp : Sp(Pat),
+  expected : VTy,
+  scope : InferScope
+) : List(EnvEntry) ! {Solve(Sol), TcFail, Fresh} =
+  match sp.node of
+    PWild => scope.env
+    PVar(name) => local_put(name, mono(expected), scope.env)
+    PInt(_, _) =>
+      unify_v(expected, VInt)
+      scope.env
+    PFloat(_) =>
+      unify_v(expected, VFloat)
+      scope.env
+    PChar(_) =>
+      unify_v(expected, char_vty)
+      scope.env
+    PBool(_) =>
+      unify_v(expected, VBool)
+      scope.env
+    PTuple(items) =>
+      let tys = fresh_ty_metas(items)
+      unify_v(expected, VTuple(tys))
+      infer_pats(items, tys, scope)
+    PCtor(name, args) => infer_ctor_pat(name, args, expected, scope)
+    PRecord(name, fields, rest) =>
+      infer_record_pat(name, fields, rest, (sp.span, expected), scope)
+    POr(_) => tc_fail(Mismatch("expanded pattern", "alternatives"))
+
+-- One metavariable per tuple component, in component order. Spelled out for
+-- the same reason as `infer_exprs`.
+fn fresh_ty_metas(pats : List(Sp(Pat))) : List(VTy) ! {Solve(Sol)} =
+  match pats of
+    [] => []
+    _pat :: rest => Cons(fresh_ty_meta(), fresh_ty_metas(rest))
+
+fn infer_pats(
+  pats : List(Sp(Pat)),
+  tys : List(VTy),
+  scope : InferScope
+) : List(EnvEntry) ! {Solve(Sol), TcFail, Fresh} =
+  match (pats, tys) of
+    ([], []) => scope.env
+    (pat :: prest, ty :: trest) =>
+      infer_pats(prest, trest, with_bindings(scope, infer_pat(pat, ty, scope)))
+    _ => tc_fail(Mismatch("pattern arity", "constructor arity"))
+
+-- | Instantiate a record once so the projection shares its receiver's
+-- arguments, including any row variables inside the selected field.
+pub fn field_type(
+  receiver : VTy,
+  field : String,
+  ctors : List(CtorInfo)
+) : VTy ! {Solve(Sol), TcFail} =
+  match (receiver, ctors) of
+    (
+      VCon(name, _),
+      CtorInfo {
+        parent = parent,
+        fields = fields,
+        scheme = scheme,
+        refusal = None,
+        ..
+      } :: rest
+    ) =>
+      if parent == name then
+        match position(\(label) -> label == field, fields) of
+          Some(i) =>
+            let (params, result) = split_ctor(instantiate(scheme))
+            unify_v(receiver, result)
+            match nth(i, params) of
+              Some(t) => t
+              None => tc_fail(Mismatch("record fields", "constructor layout"))
+          None => field_type(receiver, field, rest)
+      else
+        field_type(receiver, field, rest)
+    (_, _ :: rest) => field_type(receiver, field, rest)
+    _ => tc_fail(Mismatch(want_record_constructor, show_vty(receiver)))
+
+-- | Separate constructor arguments from the constructed type.
+pub fn split_ctor(ty : VTy) : (List(VTy), VTy) ! {Solve(Sol), TcFail} =
+  match ty of
+    VThunk(CFun(params, CRet(result, row))) =>
+      unify_row(row, row_closed([]))
+      (params, result)
+    value => ([], value)
+
+-- Instantiate a visible constructor at the matched type.
+fn opened_ctor(
+  name : String,
+  wanted : String,
+  expected : VTy,
+  scope : InferScope
+) : (CtorInfo, List(VTy)) ! {Solve(Sol), TcFail} =
+  match visible_ctor(name, scope.constructors) of
+    None => tc_fail(Mismatch(wanted, name))
+    Some(info) =>
+      let instantiated = instantiate(info.scheme)
+      let (params, result) = split_ctor(instantiated)
+      unify_v(expected, result)
+      (info, params)
+
+-- The inference context is three parallel environments the rules read but
+-- never rebind wholesale. Bundling them would hide which one a rule uses.
+fn infer_ctor_pat(
+  name : String,
+  args : List(Sp(Pat)),
+  expected : VTy,
+  scope : InferScope
+) : List(EnvEntry) ! {Solve(Sol), TcFail, Fresh} =
+  let (_, params) = opened_ctor(name, want_constructor, expected, scope)
+  infer_pats(args, params, scope)
+
+-- The inference context is three parallel environments the rules read but
+-- never rebind wholesale. Bundling them would hide which one a rule uses.
+fn infer_record_pat(
+  name : String,
+  fields : List(PatField),
+  rest : Bool,
+  target : (Span, VTy),
+  scope : InferScope
+) : List(EnvEntry) ! {Solve(Sol), TcFail, Fresh} =
+  let (at, expected) = target
+  let (info, params) =
+    opened_ctor(name, want_record_constructor, expected, scope)
+  match (find(\(f : PatField) -> not(elem(f.name, info.fields)), fields)) of
+    Some(f) => fail_at("E4004", f.pat.span, "unknown field {f.name} on {name}")
+    None =>
+      validate_fields(name, fields, [])
+      if not(rest) then
+        let supplied = map(\(f : PatField) -> f.name, fields)
+        match find(\(n) -> not(elem(n, supplied)), info.fields) of
+          Some(n) =>
+            fail_at(
+                "E4009",
+                at,
+                "record pattern for {name} omits {n}. Add the field or use ..",
+              )
+          None => ()
+      infer_record_pat_fields(info.fields, params, fields, scope)
+
+fn validate_fields(
+  name : String,
+  fields : List(PatField),
+  seen : List(String)
+) : Unit ! {TcFail} =
+  match fields of
+    [] => ()
+    f :: rest =>
+      if elem(f.name, seen) then
+        fail_at("E6000", f.pat.span, "duplicate field {f.name} on {name}")
+      else
+        validate_fields(name, rest, f.name :: seen)
+
+fn pat_field_get(
+  name : String,
+  fields : List(PatField)
+) : Option(Sp(Pat)) @ bounded_stack =
+  match fields of
+    [] => None
+    field :: rest =>
+      if field.name == name then
+        Some(field.pat)
+      else
+        pat_field_get(name, rest)
+
+-- The inference context is three parallel environments the rules read but
+-- never rebind wholesale. Bundling them would hide which one a rule uses.
+fn infer_record_pat_fields(
+  labels : List(String),
+  tys : List(VTy),
+  fields : List(PatField),
+  scope : InferScope
+) : List(EnvEntry) ! {Solve(Sol), TcFail, Fresh} =
+  match (labels, tys) of
+    ([], []) => scope.env
+    (label :: lrest, ty :: trest) =>
+      match pat_field_get(label, fields) of
+        None => infer_record_pat_fields(lrest, trest, fields, scope)
+        Some(pat) =>
+          infer_record_pat_fields(
+              lrest,
+              trest,
+              fields,
+              with_bindings(scope, infer_pat(pat, ty, scope)),
+            )
+    _ => tc_fail(Mismatch("record pattern", "constructor layout"))

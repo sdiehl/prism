@@ -1,0 +1,7 @@
+:set backend llvm
+:set
+1 + 2
+:set backend interpreter
+:set
+2 + 2
+:q

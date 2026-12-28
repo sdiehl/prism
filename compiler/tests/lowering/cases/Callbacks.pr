@@ -1,0 +1,40 @@
+effect Read
+  read() : Int
+
+fn closed(xs : List(Int)) = map(\(x) -> x + 1, xs)
+
+fn captured(xs : List(Int), delta : Int) = map(\(x) -> x + delta, xs)
+
+fn from_pattern(xs : List(Int), pair : (Int, Int)) =
+  match pair of
+    (factor, delta) => map(\(x) -> x * factor + delta, xs)
+
+fn captured_read(xs : List(Int), delta : Int) =
+  map(\(x) -> x + delta + read(), xs)
+
+fn suspended(xs : List(Int)) = map(\(x) -> x + read(), xs)
+
+fn changing(f, xs) =
+  match xs of
+    [] => 0
+    x :: rest => f(x) + changing(\(y) -> y + y, rest)
+
+fn changed(xs : List(Int)) = changing(\(x) -> x + 1, xs)
+
+fn both(xs, delta) =
+  println(show(suspended(xs)))
+  println(show(captured_read(xs, delta)))
+
+fn main() =
+  let delta = 3
+  let answer = 4
+  let xs = [1, 0, delta]
+  println(show(closed(xs)))
+  println(show(captured(xs, delta)))
+  println(show(from_pattern(xs, (7, delta))))
+  println(changed(xs))
+  handle both(xs, delta) with
+    read() resume k =>
+      println("read")
+      k(answer)
+    return r => r

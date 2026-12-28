@@ -1,0 +1,52 @@
+-- | A checked frontend sends only closed obligations and pending reasons.
+-- Solver processes are owned by the installed driver.
+import Json (Json, encode, decode, JArr, JStr, JBool)
+import Data.List (map)
+
+-- | One independent query with a source label.
+pub type Obligation = Obligation { label: String, script: String, ranking: Bool }
+
+let schema = "prism.obligations/1"
+
+fn encode_batch(batch : Result(List(Obligation), String)) =
+  match batch of
+    Err(why) => JStr(why)
+    Ok(qs) =>
+      JArr(
+          map(
+              \(q) -> JArr([JStr(q.label), JStr(q.script), JBool(q.ranking)]),
+              qs,
+            ),
+        )
+
+-- | Preserve source order and the boundary between independent checks.
+pub fn encode_queries(batches) =
+  encode(JArr([JStr(schema), JArr(map(encode_batch, batches))]))
+
+fn queries(rows : List(Json)) =
+  match rows of
+    [] => Ok([])
+    JArr([JStr(label), JStr(script), JBool(ranking)]) :: rest =>
+      let more = queries(rest)?
+      Ok(
+          Obligation { label = label, script = script, ranking = ranking } :: more,
+        )
+    _ => Err("invalid solver query")
+
+fn decode_batches(rows : List(Json)) =
+  match rows of
+    [] => Ok([])
+    JStr(reason) :: rest =>
+      let more = decode_batches(rest)?
+      Ok(Err(reason) :: more)
+    JArr(xs) :: rest =>
+      let qs = queries(xs)?
+      let more = decode_batches(rest)?
+      Ok(Ok(qs) :: more)
+    _ => Err("invalid obligation group")
+
+-- | Unknown versions and malformed queries are never evidence of success.
+pub fn decode_queries(text) =
+  match decode(text) of
+    Ok(JArr([JStr(tag), JArr(rows)])) if tag == schema => decode_batches(rows)
+    _ => Err("invalid verification response")

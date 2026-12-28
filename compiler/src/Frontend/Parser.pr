@@ -1,0 +1,99 @@
+import Frontend.Desugar (expand_items)
+import Desugar.Reflect (splice_quotes)
+import Reports.Problem (Problem, located)
+import Reports.Render (render_problem)
+import Stage0 (compiler_version)
+import Frontend.Lexer (tokenize)
+import Syntax.Parse (parse_program_tokens)
+import Syntax.Source (..)
+import Syntax.Codec (..)
+import Syntax.Ast (Item)
+import Syntax.Token (Token, TFixed)
+import Data.List (filter)
+import Data.String (starts_with, str_slice)
+import Data.Foldable (elem)
+
+fn repeated_axis(tokens : List(Token), seen, fallback : Span) =
+  match tokens of
+    item :: sep :: tail =>
+      match (item.value, sep.kind) of
+        (Some(name), TFixed(s)) if s == ":" =>
+          if elem(name, seen) then
+            item.span
+          else
+            repeated_axis(tail, Cons(name, seen), fallback)
+        _ => repeated_axis(Cons(sep, tail), seen, fallback)
+    _ => fallback
+
+-- | Parsed items before derived and desugared declarations replace their origins.
+pub fn parse_written(text : String) : Result(List(Item), Problem) =
+  match tokenize(text) of
+    Err(message) => Err(message)
+    Ok(tokens) =>
+      match parse_program_tokens(tokens, byte_len(text)) of
+        Err(e) =>
+          let within = filter(
+              \(t) -> t.span.lo >= e.span.lo && t.span.hi <= e.span.hi,
+              tokens,
+            )
+          let range =
+            if starts_with("duplicate shape axis", e.message) then
+              repeated_axis(within, [], e.span)
+            else
+              e.span
+          -- The expression grammar has dozens of valid starting tokens.
+          -- Name the construct instead of printing the entire token set.
+          let message =
+            if (elem("if", e.expected)
+                && elem("match", e.expected)
+                && elem("int", e.expected)) then
+              if range.lo == range.hi then
+                "expected an expression here"
+              else
+                "expected an expression, found `{str_slice(text, range.lo, range.hi)}`"
+            else
+              e.message
+          Err(located(e.code, message, "", range))
+        Ok(items) => Ok(items)
+
+-- | Render a parse error against the original bytes before discarding the input.
+pub fn parse_file_items(file, text, json) =
+  match parse_checked(text) of
+    Err(fault) => Err(render_problem(fault, [("", file, text)], json))
+    Ok(items) => Ok(items)
+
+-- | Parse a source file into the top-level items the checker reads.
+pub fn parse_source_items(text : String) : Result(List(Item), String) =
+  match parse_checked(text) of
+    Err(fault) => Err(fault.message)
+    Ok(items) => Ok(items)
+
+-- | Preserve the parser's exact byte range for structured reports.
+pub fn parse_checked(text : String) =
+  match parse_written(text) of
+    -- The checked language groups lexing failures under the parse diagnostic.
+    Err(fault) if starts_with("E70", fault.code) =>
+      Err({ fault | code = "E7100" })
+    Err(fault) => Err(fault)
+    Ok(items) => Ok(expand_items(splice_quotes(text, items)))
+
+-- | Encode a parsed source file as a surface document.
+pub fn parse_surface(text : String) : Result(String, String) =
+  match parse_written(text) of
+    Err(fault) =>
+      -- The surface interchange uses offsets even without a file name.
+      match fault.primary of
+        Some(at) => Err("{fault.code} at bytes {at.range.lo}..{at.range.hi}")
+        None => Err(fault.message)
+    Ok(items) =>
+      let source = SourceFile { text = text, digest = blake3(text) }
+      Ok(
+          encode_surface(
+              SurfaceDoc {
+                schema = surface_schema(),
+                compiler = compiler_version,
+                source = source,
+                items = items
+              },
+            ),
+        )

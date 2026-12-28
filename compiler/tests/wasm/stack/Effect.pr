@@ -1,0 +1,17 @@
+-- expect: 50000000
+effect Tick
+  tick() : Int
+
+fn ticks(n : Int, a : Int) : Int ! {Tick} =
+  if n == 0 then
+    a
+  else
+    let t = tick()
+    ticks(n - 1, a + t)
+
+fn main() =
+  let r =
+    handle ticks(50000000, 0) with
+      tick() resume k => k(1)
+      return x => x
+  println(show(r))

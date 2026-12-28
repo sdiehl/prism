@@ -1,0 +1,134 @@
+-- | Old .replay frames have no program pin. Require the request digest
+-- and the typed answer at every observation before displaying any output.
+import Execution.LegacyTrace (
+  BooleanFrame, IntegerFrame, TextFrame, OutputFrame, bound_result, decode_trace
+)
+import Data.Sha256 (sha256_text)
+import Data.List (reverse, take)
+import Data.Foldable (length)
+import Tool.Journal (committed_text, publish_journal)
+import Tool.Checkpoint (Target, inspect_run)
+import Tool.Console (emit)
+import Tool.Debugger (debug_rows)
+import Tool.Evidence (field)
+import Json (JStr, JInt, JArr)
+
+fn request_key(op : String, arguments : String) =
+  let body = "{op}\n{arguments}\nunit:"
+  "sha256:{sha256_text(body)}"
+
+fn host_answer(value) = JArr([JStr(value)])
+
+fn recorded_values(frames, acc) =
+  match frames of
+    [] => Ok(acc)
+    frame :: rest =>
+      match bound_result(frame) of
+        Some((key, TextFrame(s))) =>
+          let value =
+            if key == request_key("Console.read_line", "0") then
+              JStr(s)
+            else
+              host_answer(s)
+          recorded_values(rest, value :: acc)
+        Some((key, IntegerFrame(n))) =>
+          let value =
+            if key == request_key("Console.read_int", "0") then
+              JInt(n)
+            else
+              host_answer(show(n))
+          recorded_values(rest, value :: acc)
+        Some((_, BooleanFrame(b))) =>
+          recorded_values(rest, host_answer(show(b)) :: acc)
+        Some((_, OutputFrame)) => recorded_values(rest, acc)
+        _ => Err("E7501: unsupported or unbound legacy input")
+
+fn agrees(reply, op, text) =
+  match reply of
+    TextFrame(s) =>
+      s == text
+        && (op == "Console.read_line"
+          || op == "Env.getenv"
+          || op == "Env.arg"
+          || op == "FileSystem.read_file")
+    BooleanFrame(b) => op == "FileSystem.file_exists" && show(b) == text
+    IntegerFrame(n) =>
+      show(n) == text
+        && (op == "Console.read_int"
+          || op == "Env.args_count"
+          || op == "Random.rand"
+          || op == "Clock.wall_now"
+          || op == "Clock.mono_now"
+          || op == "Entropy.read")
+    OutputFrame =>
+      op == "Console.print" || op == "Console.newline" || op == "Console.eprint"
+    _ => false
+
+fn matches_trace(rows, frames) =
+  match (rows, frames) of
+    ([], []) => true
+    (row :: rest, frame :: more) =>
+      let Some((key, reply)) = bound_result(frame) else false
+      let JStr(op) = field(row, "op") else false
+      let JStr(s) = field(row, "preview") else false
+      let arguments =
+        match field(row, "arguments") of
+          JArr([JStr(i)]) if op == "Env.arg" => "1\nint:{i}"
+          JArr([JStr(arg_text)]) => "1\nstr:{sha256_text(arg_text)}"
+          JArr([]) => "0"
+          JArr(_) => "unsupported"
+          _ if reply == OutputFrame => "1\nstr:{sha256_text(s)}"
+          _ => "0"
+      key == request_key(op, arguments)
+        && agrees(reply, op, s)
+        && matches_trace(rest, more)
+    _ => false
+
+-- | Never consult stdin for missing trace inputs.
+pub fn replay_legacy(session, file, debug) =
+  let raw = committed_text(file)?
+  let Ok(frames) = decode_trace(raw) else Err("E7501: invalid legacy trace")
+  let backwards = recorded_values(frames, [])?
+  let inputs = reverse(backwards)
+  let doc = inspect_run(session, Target("end", "", 0), inputs)?
+  present(doc, frames, debug)
+
+fn present(doc, frames, debug) =
+  let JArr(rows) = field(doc, "rows") else Err("E7501: missing timeline")
+  let JStr(state) = field(doc, "state") else Err("E7501: missing state")
+  if state /= "done" || not(matches_trace(rows, frames)) then
+    Err("E7501: legacy replay mismatch")
+  elif debug then
+    debug_rows(rows)
+    Ok(())
+  else
+    emit(rows, false)
+
+let capability_tag = 67
+
+-- | A bound legacy recording starts with C. Empty recordings have no frames.
+pub fn legacy_file(file) =
+  let bytes = read_file_bytes(file)
+  buf_len(bytes) == 0 || buf_get(bytes, 0) == capability_tag
+
+fn transfer_prefix(file, raw, frames, doc, output) =
+  let (dest, identity) = output
+  let JArr(rows) = field(doc, "rows") else Err("E7501: missing timeline")
+  let prefix = take(length(frames), rows)
+  let latest = committed_text(file)?
+  if raw /= latest || not(matches_trace(prefix, frames)) then
+    Err("E7501: changing journal or request mismatch")
+  else
+    publish_journal(dest, identity, prefix)
+
+-- | A durable prefix can stop between any two observations. Evaluate with
+-- pinned answers only, then transfer exactly the acknowledged requests.
+pub fn migrate_legacy(session, file : String, dest, identity) =
+  if not(file_exists("{file}.idx")) then
+    Err("E7501: migration requires the original journal index")
+  else
+    let raw = committed_text(file)?
+    let Ok(frames) = decode_trace(raw) else Err("E7501: corrupt journal")
+    let backwards = recorded_values(frames, [])?
+    let doc = inspect_run(session, Target("end", "", 0), reverse(backwards))?
+    transfer_prefix(file, raw, frames, doc, (dest, identity))

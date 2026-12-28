@@ -1,0 +1,13 @@
+type Ticket = Ticket(Int)
+
+class Fare(a)
+  fare : (a) -> Int
+
+instance ticketFare : Fare(Ticket)
+  fn fare(t) =
+    match t of
+      Ticket(n) => n * 2
+
+fn charge(t : a) : Int given Fare(a) = fare(t)
+
+fn main() = println(charge(Ticket(21)))

@@ -1,0 +1,37 @@
+-- Generate syntax without consulting a symbol table or a type environment.
+import Quickcheck (gen_at, gen_map2, gen_one_of)
+import Json (encode, JArr, JStr)
+
+let size = 5
+
+fn definitions() =
+  let name = gen_one_of("f", ["g", "x"])
+  let body = gen_one_of("x", ["x(1)", "absent(x)", "x + 1"])
+  gen_map2(\(n, b) -> "fn {n}(x : Int) = {b}\n", name, body)
+
+fn modules(pair : (String, String), choices : (String, String)) =
+  let (a, b) = pair
+  let (op, arm) = choices
+  let library =
+    "pub fn inc(x : Int) = x + 1\npub effect Step\n  {op}(Int) : Int\n"
+  let header = "import Lib (inc, Step, {op})\n"
+  let main = "fn main() =\n  let x = inc(2)\n  let x = x + 1\n  let y =\n    handle {op}(x) with\n      {op}(x) resume k => {arm}\n      return x => x\n  println(y)\n"
+  JArr([JStr(library), JStr("{header}{a}{b}{main}")])
+
+fn generate(seed, count) =
+  if count > 0 then
+    let defs = gen_map2(\(a, b) -> (a, b), definitions(), definitions())
+    let ops = gen_one_of("step", ["ask"])
+    let arms =
+      gen_one_of("x", ["k(x + 1)", "k(x) + k(x + 1)", "let x = x + 1 in k(x)"])
+    let choices = gen_map2(\(a, b) -> (a, b), ops, arms)
+    println(encode(gen_at(gen_map2(modules, defs, choices), seed, size)))
+    generate(seed + 1u64, count - 1)
+
+fn main() =
+  match args() of
+    [a, b] =>
+      match (parse_int(a), parse_int(b)) of
+        (Some(seed), Some(count)) => generate(to_u64(seed), count)
+        _ => exit(1)
+    _ => exit(1)

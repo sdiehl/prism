@@ -1,0 +1,7 @@
+type Wrapped = Pair(Int)
+
+fn helper(x : Int) = x * 2
+
+pub fn twice_right(x : Int) =
+  match Pair(x) of
+    Pair(n) => helper(n)

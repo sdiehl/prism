@@ -21,6 +21,6 @@ contents:
 
 overrides:
   deb:
-    depends: [llvm-22, clang-22, lld-22]
+    depends: [clang]
   rpm:
-    depends: [llvm, clang, lld]
+    depends: [clang]

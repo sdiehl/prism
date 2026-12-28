@@ -1,0 +1,11 @@
+fn swap_pair(x : a, y : b) : (b, a) = (y, x)
+
+fn same_first(x : a, y : a, z : b) : Bool given Eq(a) = x == y
+
+fn less_pair(x : a, y : a, u : b, v : b) : Bool given Ord(a), Eq(b) =
+  x < y && u == v
+
+fn forward(g : (a) -> b ! {| e}, x : a) : b ! { | e} = g(x)
+
+fn separate(f : (a) -> b ! {| e}, g : (a) -> b ! {| r}, x : a) : b ! { | e} =
+  f(x)

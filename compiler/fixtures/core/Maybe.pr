@@ -1,0 +1,6 @@
+fn unwrap_or(x : Option(a), y : a) : a =
+  match x of
+    None => y
+    Some(v) => v
+
+fn main() = println(unwrap_or(Some(13), unwrap_or(None, 3)))

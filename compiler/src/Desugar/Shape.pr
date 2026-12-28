@@ -1,0 +1,128 @@
+-- | The shape digest of a data declaration: its format, with the spelling of
+-- | type parameters erased to their positions.
+import Common.Content (framed)
+import Syntax.Ast (..)
+import Data.List (map, foldr, append, position)
+import Data.String (str_join, str_slice)
+import Data.Foldable (length)
+
+-- The scheme the digest is taken under. A change of encoding changes it.
+let shape_scheme : String = "prism-core-hash-v2"
+
+-- How many leading hex digits of the hash a frame and a frozen rung carry.
+let shape_width : Int = 16
+
+fn shape_all(parts : List(String)) : String = str_join("", parts)
+
+-- A bound parameter by position, any other name as a leaf.
+fn shape_name(s : String, bound : List(String)) : String =
+  match position(\(p) -> p == s, bound) of
+    Some(i) => "p{i};"
+    None => "n{framed(s)}"
+
+fn shape_types(ts : List(Ty), bound : List(String)) : String =
+  "[{shape_all(map(\(t) -> shape_type(t, bound), ts))}]"
+
+fn shape_field(f : CField, bound : List(String)) : String =
+  "{framed(f.name)}{shape_type(f.ty, bound)}"
+
+fn shape_type(t : Ty, bound : List(String)) : String =
+  match t of
+    TyInt => "<i>"
+    TyI64 => "<j>"
+    TyU64 => "<u>"
+    TyBool => "<b>"
+    TyUnit => "<1>"
+    TyFloat => "<f>"
+    TyChar => "<c>"
+    TyStr => "<s>"
+    TyVar(x) => "<v>{shape_name(x, bound)}"
+    TyApp(head, args) =>
+      "<A>{shape_name(head, bound)}{shape_types(args, bound)}"
+    TyCon(name, args) =>
+      "<C>{shape_name(name, bound)}{shape_types(args, bound)}"
+    TyTuple(args) => "<T>{shape_types(args, bound)}"
+    TyUnboxedTuple(args) => "<UT>{shape_types(args, bound)}"
+    TyUnboxedRecord(fs) =>
+      "<UR>{shape_all(map(\(f) -> shape_field(f, bound), fs))}"
+    TyFun(params, row, ret) =>
+      "<F>{shape_types(params, bound)}{shape_row(row, bound)}{shape_type(ret, bound)}"
+    TyForall(vars, body) => "<Q>{shape_type(body, append(bound, vars))}"
+    TyShape(row) => "<A>{shape_row(row, bound)}"
+    TyRowLit(row) => "<R>{shape_row(row, bound)}"
+    TyState(n) => "<S>{n};"
+    TyNat(n) => "<N>{n};"
+    TyUsage(inner, facts) =>
+      "<U>{shape_all(map(shape_fact, facts))}{shape_type(inner, bound)}"
+
+fn shape_fact(f : String) : String = "{f};"
+
+-- The labels of a row are a set, so they are written in name order.
+fn shape_row(r : Row, bound : List(String)) : String =
+  match (r.labels, r.tail) of
+    ([], None) => "re"
+    (labels, tail) =>
+      let ordered = foldr(shape_ordered, [], labels)
+      let written = map(
+          \(l : EffLabel) -> "{framed(l.name)}{shape_types(l.args, bound)}",
+          ordered,
+        )
+      "rc{shape_all(written)}{shape_tail(tail, bound)}"
+
+fn shape_tail(tail : Option(String), bound : List(String)) : String =
+  match tail of
+    Some(v) => "|{shape_name(v, bound)}"
+    None => "."
+
+fn shape_ordered(l : EffLabel, rest : List(EffLabel)) : List(EffLabel) =
+  match rest of
+    [] => [l]
+    first :: others =>
+      if l.name <= first.name then
+        Cons(l, rest)
+      else
+        Cons(first, shape_ordered(l, others))
+
+-- | Kinds are spelled the same way in shape digests and published source facts.
+pub fn kind_code(k : Kind) : String =
+  match k of
+    KType => "kt"
+    KShape => "ks"
+    KRow => "kr"
+    KNat => "kn"
+    KFun(a, b) => "kf{kind_code(a)}{kind_code(b)}"
+
+-- The order of fields is part of the format, and so are their names.
+fn shape_ctor(c : Ctor, bound : List(String)) : String =
+  let body =
+    match c.shape of
+      CRecord(fields) =>
+        "r{shape_all(map(\(f) -> shape_field(f, bound), fields))}"
+      CPositional(args) =>
+        "a{shape_all(map(\(t) -> shape_type(t, bound), args))}"
+  "{framed(c.name)}{body};"
+
+fn shape_flag(b : Bool) : String =
+  if b then
+    "1"
+  else
+    "0"
+
+-- | The digest a wire frame of this type carries. The declaration must be an
+-- `IData`; a constructor's position is its tag, so their order is kept.
+pub fn shape_digest(item : Item) : Option(String) =
+  match item of
+    IData {
+      nt = nt,
+      name = name,
+      params = params,
+      param_kinds = kinds,
+      ctors = ctors,
+      ..
+    } =>
+      let head =
+        "{shape_scheme}|data{framed(name)}nt{shape_flag(nt)};K{length(params)};"
+      let body = shape_all(map(\(c) -> shape_ctor(c, params), ctors))
+      let written = "{head}{shape_all(map(kind_code, kinds))}\{{body}\}"
+      Some(str_slice(blake3(written), 0, shape_width))
+    _ => None

@@ -1,0 +1,11 @@
+effect Choice
+  choose() : Bool
+
+fn pair() = (choose(), choose())
+
+fn main() =
+  let answers =
+    handle [pair()] with
+      choose() resume k => append(k(true), k(false))
+      return xs => xs
+  println(answers)

@@ -1,0 +1,11 @@
+-- One promoted integer aliases both inputs. A later use keeps it live.
+fn combine(x : Int) = x + x - x
+
+fn twice(x : Int) = x + x
+
+fn main() =
+  let edge = 4611686018427387903
+  let large = edge + 1
+  println(combine(large))
+  println(twice(large))
+  println(twice(-7))

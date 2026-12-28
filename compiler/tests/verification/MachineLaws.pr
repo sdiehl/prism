@@ -1,0 +1,99 @@
+-- | Single-fault mutations at the last boundary where machine instructions
+-- and closure arities are visible together.
+import Lower.Terms (
+  WStack, WConstructor, SuffixFrame, StopFrame, ModuleBody, ref, number, flag,
+  unit, ret, tuple, bound, invoke, closure, call, cond, entry
+)
+import Lower.Drive (done, jump, chain, pending, push, layouts)
+import Lower.Verify (verify)
+import Common.Refusal (attempt)
+import Test (expect_equal)
+
+fn verdict(body, direct_names) =
+  match attempt(\() -> verify(body, direct_names)) of
+    Ok(_) => "ok"
+    Err(msg) => msg
+
+fn check(action) =
+  verdict(ModuleBody(layouts(), [entry("worker", [], action)]), [])
+
+test fn reject_wrapped_steps_through_aliases() =
+  let step = done(number(42))
+  expect_equal("ok", check(bound(step, "s", ret(ref("s")))))
+  let duplicate =
+    bound(step, "s", bound(ret(ref("s")), "alias", done(ref("alias"))))
+  expect_equal("command used as a source answer", check(duplicate))
+  expect_equal("expected a driver command", check(jump(ret(number(42)))))
+  expect_equal("ok", check(jump(step)))
+  expect_equal(
+      "expected a driver command",
+      check(chain(step, "x", ret(number(1)))),
+    )
+  expect_equal("ok", check(chain(step, "x", done(ref("x")))))
+
+test fn check_calls_before_closure_lifting() =
+  let f = entry("f", ["x"], ret(ref("x")))
+  let called = call("f", [number(1)])
+  let g = entry("g", [], bound(called, "a", done(ref("a"))))
+  expect_equal("ok", verdict(ModuleBody(layouts(), [f, g]), ["f"]))
+  let stepped = entry("f", ["x"], done(ref("x")))
+  expect_equal(
+      "command used as a source answer",
+      verdict(ModuleBody(layouts(), [stepped, g]), []),
+    )
+  expect_equal("invalid machine call to f", check(called))
+  let k = closure(["answer"], done(ref("answer")))
+  expect_equal("ok", check(push(done(unit), k)))
+  expect_equal("expected a callback of arity 0", check(invoke(k, [])))
+  expect_equal(
+      "expected a callback of arity 1",
+      check(push(done(unit), closure([], done(unit)))),
+    )
+
+test fn pending_cleanup_and_stack_are_distinct() =
+  let request =
+    \(abort) -> pending(number(0), tuple([unit]), number(0), unit, abort)
+  expect_equal("ok", check(request(unit)))
+  expect_equal("ok", check(request(closure([], done(unit)))))
+  expect_equal(
+      "expected a callback of arity 0",
+      check(request(closure(["x"], done(unit)))),
+    )
+  expect_equal("stack used as a source answer", check(done(WStack(StopFrame))))
+  expect_equal(
+      "invalid driver stack",
+      check(done(WStack(SuffixFrame(unit, number(0))))),
+    )
+
+test fn lexical_and_layout_mutations() =
+  expect_equal(
+      "unbound machine local x",
+      check(bound(ret(ref("x")), "x", done(unit))),
+    )
+  expect_equal(
+      "duplicate machine binder",
+      check(done(closure(["x", "x"], done(unit)))),
+    )
+  expect_equal(
+      "incompatible machine branches",
+      check(cond(flag(true), done(unit), ret(unit))),
+    )
+  let block = \(tag) -> WConstructor("Pair", tag, [unit, unit], None)
+  let program = \(tag) -> ModuleBody(("Pair", 7, 2) :: layouts(), [entry("worker", [], done(block(tag)))])
+  expect_equal("ok", verdict(program(7), []))
+  expect_equal("incorrect tag for Pair", verdict(program(8), []))
+
+test fn require_machine_layouts() =
+  let defs = [entry("worker", [], done(unit))]
+  let first :: rest = layouts() else expect_equal(true, false)
+  let (name, tag, arity) = first
+  let invalid = "invalid machine layout for {name}"
+  expect_equal(invalid, verdict(ModuleBody(rest, defs), []))
+  expect_equal(
+      invalid,
+      verdict(ModuleBody((name, tag + 1, arity) :: rest, defs), []),
+    )
+  expect_equal(
+      invalid,
+      verdict(ModuleBody((name, tag, arity + 1) :: rest, defs), []),
+    )

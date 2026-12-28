@@ -1,0 +1,52 @@
+-- | Native execution shares the build path. Keep inherited streams and the
+-- child's status, including when stdin is a terminal or a pipe.
+import Data.String (str_join, split, str_slice)
+import Data.List (map)
+import Tool.Host (fresh, remove_tree, utility)
+
+let apostrophe = 39
+
+-- system is the seed's only process primitive with inherited streams.
+-- Quote every word, including the absolute executable path.
+fn quoted(word : String) =
+  let escaped = str_join("'\\''", split(apostrophe, word))
+  "'{escaped}'"
+
+-- | Run the action under a private directory and clean up both results.
+pub fn scratch(action) =
+  -- The seed loses Env when a polymorphic callback mixes it with IO.
+  -- Read just TMPDIR through the process capability and keep spaces intact.
+  let root =
+    match utility("/usr/bin/printenv", ["TMPDIR"]) of
+      Ok(s) if byte_len(s) > 1 => str_slice(s, 0, byte_len(s) - 1)
+      _ => "/tmp"
+  let dir = fresh("{root}/prism-session.")?
+  let result = action(dir)
+  remove_tree(dir)?
+  result
+
+-- | Keep the status until after the executable has been removed.
+pub fn launch(binary : String, arguments : List(String)) =
+  let line = str_join(" ", map(quoted, Cons(binary, arguments)))
+  let status = system("exec {line}")
+  if status < 0 then
+    Err("native program interrupted")
+  else
+    Ok(status)
+
+-- | Example runs always get an explicit input stream.
+pub fn launch_example(binary, fixture) =
+  let code = system("exec {quoted(binary)} < {quoted(fixture)}")
+  if code == 0 then
+    Ok(())
+  else
+    Err("example exited {code}")
+
+-- | The seed's read_line cannot distinguish an empty line from EOF.
+pub fn stdin_text() =
+  scratch() fn(dir)
+    let target = "{dir}/input"
+    if system("/bin/cat > {quoted(target)}") == 0 then
+      Ok(read_file(target))
+    else
+      Err("cannot read stdin")

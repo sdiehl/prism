@@ -1,0 +1,8 @@
+-- The known tail belongs to the outer xs.
+fn prepend(xs : List(Int)) =
+  let xs = Cons(7, xs)
+  match xs of
+    a :: t => a * 1000 + length(t)
+    [] => 0
+
+fn main() = println(prepend([1, 2]))

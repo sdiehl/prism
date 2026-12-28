@@ -1,0 +1,522 @@
+-- | Specialize closed reader and state handlers before choosing call
+-- conventions. Recognize operation semantics by binder identity and the
+-- shape of the verified clauses, independent of effect and operation names.
+import Core (..)
+import Core.Wire (Verified, verified_entries, reverify)
+import Control.Fresh (Fresh, fresh)
+import Control.State (State, get, put, run_state)
+import Data.Name (bound_name)
+import Data.List (..)
+import Data.Map (map_from_list, map_lookup, map_empty, map_member)
+import Data.Foldable (elem, any)
+import Lower.Resume (invokes)
+import Optimize (describe)
+import Optimize.Facts (cheap, refers, inspect, uses, immediate_node)
+import Optimize.Specialize (closed)
+import Optimize.Substitute (scope, Simplify)
+import Optimize.Traverse (rewrite_fn)
+import Common.Refusal (Refusal)
+import Syntax.Source (Span)
+
+type OpKey = OpKey(String, String, List(CoreType)) deriving (Eq)
+
+fn key_of(r : Request) = OpKey(r.op.owner, r.op.name, r.types)
+
+type Handler = Handler {
+  read: OpKey,
+  write: Option(OpKey),
+  payload: CoreType,
+  pair: Bool
+} deriving (Eq)
+
+fn transformer(c : Comp) =
+  match c.node of
+    Return(Thunk(Comp { node = Lam([], [s], b), .. })) => Some((s, b))
+    _ => None
+
+-- The two clauses must do exactly k(s)(s) and k(())(value).
+fn transition(arm : ClauseBody, payload : CoreType) =
+  let Some((s, b)) = transformer(arm.body) else None
+  let Bind(first, next, rest) = b.node else None
+  let App(k, [operand]) = first.node else None
+  let App(f, [after]) = rest.node else None
+  if (s.ty /= payload
+      || not(invokes(bound_name(arm.resume.binder), k))
+      || not(invokes(bound_name(next.binder), f))) then
+    None
+  else
+    match (arm.params, operand) of
+      ([], _) if refers(operand, s) && refers(after, s) => Some(true)
+      ([x], _) if x.ty == TUnit && refers(operand, s) && refers(after, s) =>
+        Some(true)
+      ([x], UnitVal) if x.ty == payload && refers(after, x) => Some(false)
+      _ => None
+
+fn state_handler(x : Local, ret : Comp, arms : List(ClauseBody)) =
+  let [a, b] = arms else None
+  let Some((s, body)) = transformer(ret) else None
+  let Return(v) = body.node else None
+  let pair =
+    match v of
+      Product(_, [first, final]) => refers(first, x) && refers(final, s)
+      _ => false
+  if pair || refers(v, x) then
+    rules(a, b, s.ty, pair)
+  else
+    None
+
+fn rules(a : ClauseBody, b : ClauseBody, t, pair) =
+  match (transition(a, t), transition(b, t)) of
+    (Some(left), Some(right)) if left /= right && a.request.op.name /= b.request.op.name =>
+      let (r, w) =
+        if left then
+          (a, b)
+        else
+          (b, a)
+      Some(
+          Handler {
+            read = key_of(r.request),
+            write = Some(key_of(w.request)),
+            payload = t,
+            pair = pair
+          },
+        )
+    _ => None
+
+fn reader(x : Local, ret : Comp, arm : ClauseBody) =
+  let Return(v) = ret.node else None
+  let App(k, [env]) = arm.body.node else None
+  if (is_nil(arm.params)
+      && refers(v, x)
+      && cheap(env)
+      && not(refers(env, arm.resume))
+      && invokes(bound_name(arm.resume.binder), k)) then
+    let t = request_result(arm.request)
+    Some((
+        Handler {
+          read = key_of(arm.request),
+          write = None,
+          payload = t,
+          pair = false
+        },
+        env,
+      ))
+  else
+    None
+
+type Loop = Loop { source: String, worker: String }
+
+type Path = Path { plan: Handler, loop_target: Option(Loop), output: CoreType }
+
+fn returned(ty, v) = Comp { result = ty, node = Return(v) }
+
+fn sequence(a, x, b : Comp) = Comp { result = b.result, node = Bind(a, x, b) }
+
+fn call(ty, name, vs, state) =
+  Comp { result = ty, node = Direct(name, [], [], append(vs, [state]), []) }
+
+-- Carry a value along the strict spine, never a mutable cell. A pending
+-- bind cannot be copied into branches or moved past a recursive edge.
+fn thread(
+  p : Path,
+  c : Comp,
+  state : Value,
+  pending : List((Local, Comp))
+) : Option(Comp) ! {Fresh} =
+  match c.node of
+    Bind(a, x, b) => thread(p, a, state, (x, b) :: pending)
+    IfThenElse(test, yes, no) if is_nil(pending) =>
+      let Some(y) = thread(p, yes, state, []) else None
+      let Some(n) = thread(p, no, state, []) else None
+      Some(Comp { result = p.output, node = IfThenElse(test, y, n) })
+    Direct(name, [], [], vs, _) if is_nil(pending) =>
+      let Some(loop_info) = p.loop_target else None
+      if name == loop_info.source then
+        Some(call(p.output, loop_info.worker, vs, state))
+      else
+        None
+    Perform(r, []) | Perform(r, [UnitVal]) if key_of(r) == p.plan.read =>
+      deliver(p, returned(c.result, state), state, pending)
+    -- A suspension captures the current immutable state. On each replay
+    -- the suffix starts from that snapshot. A pure worker cannot forward.
+    Perform(r, _) if forward(p, r) => deliver(p, c, state, pending)
+    Perform(r, [v]) if cheap(v) =>
+      let Some(write) = p.plan.write else None
+      if key_of(r) == write then
+        deliver(p, returned(TUnit, UnitVal), v, pending)
+      else
+        None
+    Handle(_, _, _, _, _, _, _) =>
+      let Some(body) = unwind(p, c) else None
+      thread(p, body, state, pending)
+    _ if immediate_node(c.node) && (inline_path(p) || is_nil(effects_of(c))) =>
+      deliver(p, c, state, pending)
+    _ => None
+
+fn inline_path(p : Path) =
+  match p.loop_target of
+    None => true
+    _ => false
+
+fn foreign_op(key, r : Request) =
+  let OpKey(owner, name, _) = key
+  owner /= r.op.owner && name /= r.op.name
+
+fn forward(p : Path, r) =
+  if inline_path(p) && foreign_op(p.plan.read, r) then
+    match p.plan.write of
+      None => true
+      Some(write) => foreign_op(write, r)
+  else
+    false
+
+-- A non-resuming clause runs before the abandoned prompt's finalizer.
+-- Only discharge a straight path to that operation. If the clause itself
+-- can suspend, the driver must retain the outstanding cleanup obligation.
+fn unwind(p : Path, c : Comp) : Option(Comp) ! {Fresh} =
+  let Handle(inner, _, _, None, [abort], [], _) = c.node else None
+  let Handle(action, x, ret, Some(fin), [arm], [], _) = inner.node else None
+  let Some((h, env)) = reader(x, ret, arm) else None
+  if (not(inline_path(p))
+      || not(is_nil(abort.params))
+      || not(foreign_op(h.read, abort.request))
+      || uses(inspect(abort.body), bound_name(abort.resume.binder)) /= 0
+      || not(completes(p.plan, abort.body.node))) then
+    None
+  else
+    let answer = local("answer", c.result)
+    let ignored = local("cleanup", fin.result)
+    let finish = sequence(fin, ignored, returned(c.result, use_local(answer)))
+    until_abort(
+        action,
+        h.read,
+        env,
+        abort.request,
+        sequence(abort.body, answer, finish),
+      )
+
+fn completes(h : Handler, node) =
+  match node of
+    Perform(r, []) | Perform(r, [UnitVal]) => key_of(r) == h.read
+    _ => immediate_node(node)
+
+fn until_abort(
+  c : Comp,
+  read,
+  env,
+  stop : Request,
+  finish : Comp
+) : Option(Comp) =
+  match c.node of
+    Bind(a, x, b) =>
+      match a.node of
+        Perform(r, []) if key_of(r) == read =>
+          let Some(rest) = until_abort(b, read, env, stop, finish) else None
+          Some(sequence(returned(a.result, env), x, rest))
+        Perform(_, []) => until_abort(a, read, env, stop, finish)
+        _ if immediate_node(a.node) =>
+          let Some(rest) = until_abort(b, read, env, stop, finish) else None
+          Some(sequence(a, x, rest))
+        _ => None
+    Perform(r, []) if r.op.name == stop.op.name && request_label(r) == request_label(stop) =>
+      Some(finish)
+    _ => None
+
+fn deliver(
+  p : Path,
+  a : Comp,
+  state : Value,
+  pending : List((Local, Comp))
+) : Option(Comp) ! {Fresh} =
+  match pending of
+    (x, b) :: rest =>
+      let Some(next) = thread(p, b, state, rest) else None
+      Some(sequence(a, x, next))
+    [] if p.plan.pair =>
+      let x = local("answer", a.result)
+      let pair = Product([a.result, p.plan.payload], [use_local(x), state])
+      Some(sequence(a, x, returned(p.output, pair)))
+    [] => Some(a)
+
+type Index = Index {
+  functions: Map(String, (CoreFn, Span)),
+  stepped: List(String)
+}
+
+type Copies = Copies {
+  added: List((CoreFn, Span)),
+  remaining: Int,
+  edits: Int,
+  workers: List((String, Handler, String))
+}
+
+let growth_limit = 2048
+
+-- Freshen every binder of a private worker and simplify the new aliases.
+fn simplify(f : CoreFn, span : Span) =
+  rewrite_fn(scope(Simplify, describe((f, span)), map_empty, []), f)
+
+fn specialize(
+  index : Index,
+  h : Handler,
+  initial : Value,
+  action : Comp,
+  output : CoreType
+) : Option(Comp) ! {Fresh, State(Copies)} =
+  let p = Path { plan = h, loop_target = None, output = output }
+  match action.node of
+    Direct(name, [], [], vs, _) =>
+      let copies = get()
+      match previous(copies.workers, name, h) of
+        Some(w) => Some(call(output, w, vs, initial))
+        None =>
+          let Some(worker) = clone_worker(index, p, name, copies) else None
+          Some(call(output, worker, vs, initial))
+    _ => thread(p, action, initial, [])
+
+-- The environment is passed at each call, never baked into a worker.
+fn previous(workers : List((String, Handler, String)), name, h) =
+  match workers of
+    [] => None
+    (n, plan, worker) :: rest =>
+      if n == name && plan == h then
+        Some(worker)
+      else
+        previous(rest, name, h)
+
+fn clone_worker(
+  index : Index,
+  p : Path,
+  name,
+  budget : Copies
+) : Option(String) ! {Fresh, State(Copies)} =
+  let Some((f, span)) = map_lookup(name, index.functions) else None
+  let h = p.plan
+  if (elem(name, index.stepped)
+      || not(closed(h.payload))
+      || not(closed(p.output))
+      || is_nil(f.row)
+      || budget.remaining <= 0) then
+    None
+  else
+    let cost = inspect(f.body).cost
+    let worker = "$handler.{fresh()}"
+    if (cost > budget.remaining || map_member(worker, index.functions)) then
+      None
+    else
+      let extra = local("environment", h.payload)
+      let loop_info = Loop { source = name, worker = worker }
+      let Some(b) = thread(
+          { p | loop_target = Some(loop_info) },
+          f.body,
+          use_local(extra),
+          [],
+        )
+      else
+        None
+      let copy = { f | name = worker, row = [], params = append(f.params, [extra]), body = b }
+      let added = (simplify(copy, span), span) :: budget.added
+      put(
+          { budget | added = added, remaining = budget.remaining - cost, workers = (name, h, worker) :: budget.workers },
+        )
+      Some(worker)
+
+-- State transformers must be consumed immediately and exactly once.
+fn candidate(index : Index, c : Comp) : Option(Comp) ! {Fresh, State(Copies)} =
+  match c.node of
+    Handle(action, x, ret, None, [arm], [], _) =>
+      let Some((h, env)) = reader(x, ret, arm) else None
+      specialize(index, h, env, action, c.result)
+    Bind(first, f, rest) =>
+      let Handle(action, x, ret, None, arms, [], _) = first.node else None
+      let Some(h) = state_handler(x, ret, arms) else None
+      apply_state(index, action, h, f, rest)
+    _ => None
+
+fn apply_state(
+  index,
+  action,
+  h,
+  f : Local,
+  rest : Comp
+) : Option(Comp) ! {Fresh, State(Copies)} =
+  let key = bound_name(f.binder)
+  let use =
+    match rest.node of
+      Bind(a, _, _) => a
+      _ => rest
+  let App(g, [initial]) = use.node else None
+  if (not(invokes(key, g)) || not(cheap(initial)) || uses(inspect(rest), key) /= 1) then
+    None
+  else
+    let Some(out) = specialize(index, h, initial, action, use.result) else None
+    match rest.node of
+      Bind(_, y, b) => Some(sequence(out, y, b))
+      _ => Some(out)
+
+fn visit(index : Index, c : Comp) : Comp ! {Fresh, State(Copies)} =
+  match candidate(index, c) of
+    Some(out) =>
+      let copies = get()
+      put({ copies | edits = copies.edits + 1 })
+      out
+    None =>
+      match c.node of
+        Bind(a, x, b) => sequence(visit(index, a), x, visit(index, b))
+        IfThenElse(v, y, n) =>
+          { c | node = IfThenElse(v, visit(index, y), visit(index, n)) }
+        Switch(v, arms) =>
+          { c
+          | node = Switch(v, map(\(a) -> (fst(a), visit(index, snd(a))), arms))
+          }
+        _ => c
+
+-- A uniform chain of exact Int additions needs only one immutable offset.
+-- Keep the original test and descent (which may diverge). Only the
+-- nullary request suspends. Its continuation adds the offset on every
+-- replay, and discarding it skips the addition altogether.
+type Descent = Descent {
+  test: Comp,
+  flag: Local,
+  request: Comp,
+  step: Comp,
+  next: Local,
+  term: Value
+}
+
+fn descent(f : CoreFn) =
+  let [n] = f.params else None
+  let Bind(test, flag, branch) = f.body.node else None
+  let IntPrim(_, _, _) = test.node else None
+  let IfThenElse(cond, base, more) = branch.node else None
+  let Perform(_, []) = base.node else None
+  match recursive_arm(f.name, n, more) of
+    Some((step, next, term)) if n.ty == TInt && refers(cond, flag) =>
+      Some(
+          Descent {
+            test = test,
+            flag = flag,
+            request = base,
+            step = step,
+            next = next,
+            term = term
+          },
+        )
+    _ => None
+
+fn recursive_arm(target, n, more : Comp) =
+  let Bind(prefix, answer, suffix) = more.node else None
+  let Bind(step, next, recur) = prefix.node else None
+  let IntPrim(_, _, _) = step.node else None
+  let Direct(name, [], [], [operand], _) = recur.node else None
+  let Some(term) = offset(suffix.node, answer, n) else None
+  if name == target && refers(operand, next) then
+    Some((step, next, term))
+  else
+    None
+
+fn offset(node, answer, n) =
+  match node of
+    IntPrim(IntAdd, x, y) if refers(x, answer) && offset_term(y, n) => Some(y)
+    IntPrim(IntAdd, x, y) if refers(y, answer) && offset_term(x, n) => Some(x)
+    _ => None
+
+fn offset_term(v, n) =
+  match v of
+    IntVal(_) => true
+    _ => refers(v, n)
+
+fn add(x, y) = Comp { result = TInt, node = IntPrim(IntAdd, x, y) }
+
+fn accumulate(
+  index : Index,
+  f : CoreFn,
+  span : Span
+) : Option(CoreFn) ! {Fresh, State(Copies)} =
+  let Some(d) = descent(f) else None
+  let budget = get()
+  let cost = inspect(f.body).cost
+  let worker = "$offset.{fresh()}"
+  if (cost > budget.remaining
+      || map_member(worker, index.functions)
+      || elem(f.name, index.stepped)) then
+    None
+  else
+    let acc = local("offset", TInt)
+    let total = local("sum", TInt)
+    let again = call(TInt, worker, [use_local(d.next)], use_local(total))
+    let step = sequence(
+        d.step,
+        d.next,
+        sequence(add(use_local(acc), d.term), total, again),
+      )
+    let done = returned(TInt, use_local(acc))
+    let branch =
+      Comp { result = TInt, node = IfThenElse(use_local(d.flag), done, step) }
+    let body = sequence(d.test, d.flag, branch)
+    let loop_fn = { f | name = worker, row = [], params = append(f.params, [acc]), body = body }
+    let added = (simplify(loop_fn, span), span) :: budget.added
+    put(
+        { budget | added = added, remaining = budget.remaining - cost, edits = budget.edits + 1 },
+      )
+    let offset = local("offset", TInt)
+    let result = local("result", TInt)
+    let start = call(TInt, worker, map(use_local, f.params), IntVal(0))
+    let resume_body = add(use_local(result), use_local(offset))
+    Some(
+        { f | body = sequence(start, offset, sequence(d.request, result, resume_body)) },
+      )
+
+-- | Recheck the transformed revision before deriving direct-call proofs.
+pub fn handlers(
+  program : Verified,
+  stepped : List(String)
+) : Verified ! {Fresh, Refusal} =
+  let entries = verified_entries(program)
+  let index = Index {
+    functions = map_from_list(map(\(p) -> (fst(p).name, p), entries)),
+    stepped = stepped
+  }
+  let start =
+    Copies { added = [], remaining = growth_limit, edits = 0, workers = [] }
+  let (out, copies) = run_state(
+      start,
+      \() -> map(\(p) -> (rewrite(index, fst(p), snd(p)), snd(p)), entries),
+    )
+  if copies.edits > 0 then
+    reverify(program, append(out, reverse(copies.added)))
+  else
+    program
+
+fn rewrite(
+  index : Index,
+  f : CoreFn,
+  span : Span
+) : CoreFn ! {Fresh, State(Copies)} =
+  if possible(f.body) then
+    let old = get()
+    let body = visit(index, f.body)
+    let after = get()
+    if after.edits > old.edits then
+      simplify({ f | body = body }, span)
+    else
+      f
+  elif (f.body.result == TInt
+      && not(is_nil(f.row))
+      && is_nil(f.rows)
+      && is_nil(f.variables)) then
+    match accumulate(index, f, span) of
+      Some(out) => out
+      None => f
+  else
+    f
+
+-- Avoid an effectful traversal of definitions without a candidate prompt.
+fn possible(c : Comp) : Bool =
+  match c.node of
+    Handle(_, _, _, None, [_], [], _) => true
+    Bind(Comp { node = Handle(_, _, _, None, [_, _], [], _), .. }, _, _) => true
+    Bind(a, _, b) => possible(a) || possible(b)
+    IfThenElse(_, y, n) => possible(y) || possible(n)
+    Switch(_, arms) => any(\(a) -> possible(snd(a)), arms)
+    _ => false

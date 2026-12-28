@@ -1,0 +1,1 @@
+fn main() = println((\(x) -> x + x)("a"))

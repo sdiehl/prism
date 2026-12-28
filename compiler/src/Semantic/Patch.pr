@@ -1,0 +1,840 @@
+-- | Semantic proposals can be authored from checked project identities.
+-- Apply and commit both require judgment against the live semantic namespace.
+import Semantic.Namespace (Artifact, Project, artifacts, namespace_root)
+import Store.Project (refresh)
+import Tool.Candidate (candidate)
+import Data.Graph (graph_reachable, graph_reverse)
+import Store.Index (Index, open_index)
+import Store.Object (scheme, valid_digest)
+import Store.Transaction (
+  within, put, set_ref, remove_ref, get_ref, get_object, replace_durable,
+  forget_journal, flush_generation
+)
+import Common.Refusal (Refusal, reject, or_reject)
+import Json (Json, JObj, JStr, JArr, JNull, encode, decode)
+import Syntax.Ast (..)
+import Syntax.Format (format)
+import Syntax.Lex (lex_raw)
+import Syntax.Token (Token)
+import Syntax.Parse (parse_source)
+import Data.Blake3 (hash_bytes, digest_hex)
+import Semantic.Interface (framed_field, interface_digest, contract_parts)
+import Data.Bytes (string_to_bytes)
+import Data.Foldable (elem)
+import Data.List (map, filter, foldl, reverse, append)
+import Data.Map (
+  map_empty, map_from_list, map_insert, map_lookup, map_lookup_default,
+  map_to_list
+)
+import Data.String (str_slice, str_join, starts_with, trim)
+import Filesystem (Fs, FsError, read_text, explain)
+import Path (path)
+
+let newline = 10
+
+let term_format = "prism-surface-term-v1"
+
+let term_domain = "prism-surface-term-address-v1"
+
+let patch_format = "prism-patch-v1"
+
+let patch_domain = "prism-patch-address-v1"
+
+let source_domain = "prism-patch-source-v1"
+
+let stage_ref_domain = "prism-patch-stage-ref-v1"
+
+let commit_format = "prism-patch-commit-v1"
+
+let discard_format = "prism-patch-discard-v1"
+
+let names_scheme = "prism-store-names-v1"
+
+let fetch_format = "prism-patch-store-fetch-v1"
+
+let impact_format = "prism-patch-store-impact-v1"
+
+let head_ref_domain = "prism-patch-store-head-ref-v1"
+
+fn refuse(code : String, message : String) : a ! {Refusal} =
+  reject("{code}: {message}")
+
+fn sure(r : Result(a, FsError)) : a ! {Refusal} =
+  match r of
+    Ok(v) => v
+    Err(e) => refuse("io", explain(e))
+
+-- | Hash a payload under a domain, each framed by its length.
+pub fn address(domain : String, payload : String) : String =
+  digest_hex(
+      hash_bytes(
+          framed_field(framed_field(string_to_bytes(""), domain), payload),
+        ),
+    )
+
+fn tagged(tag : String, body : List((String, Json))) : List((String, Json)) =
+  Cons(("format", JStr(tag)), body)
+
+-- Address a document by everything except its own digest field. The
+-- encoder orders keys, so field order here does not reach the digest.
+fn sealed(tag : String, domain : String, body : List((String, Json))) : Json =
+  let digest = address(domain, encode(JObj(tagged(tag, body))))
+  JObj(Cons(("digest", JStr(digest)), tagged(tag, body)))
+
+fn verified(tag : String, domain : String, j : Json) : Json ! {Refusal} =
+  match j of
+    JObj(fields) =>
+      let body = filter(\((k, _)) -> k /= "digest", fields)
+      checked(tag, address(domain, encode(JObj(body))), j)
+    _ => refuse("foreign-artifact", "expected a {tag} document")
+
+fn checked(tag : String, digest : String, j : Json) : Json ! {Refusal} =
+  if text_at(j, "format") /= tag then
+    refuse("foreign-artifact", "expected a {tag} document")
+  elif text_at(j, "digest") /= digest then
+    refuse("corrupt-artifact", "a {tag} digest does not match its payload")
+  else
+    j
+
+fn member(j : Json, key : String) : Json ! {Refusal} =
+  match j of
+    JObj(fields) =>
+      match filter(\((k, _)) -> k == key, fields) of
+        [(_, v)] => v
+        _ => refuse("invalid-artifact", "missing field {key}")
+    _ => refuse("invalid-artifact", "expected an object holding {key}")
+
+fn text_at(j : Json, key : String) : String ! {Refusal} =
+  match member(j, key) of
+    JStr(s) => s
+    _ => refuse("invalid-artifact", "field {key} is not text")
+
+fn parsed_json(s : String) : Json ! {Refusal} =
+  match decode(s) of
+    Ok(j) => j
+    Err(_) => refuse("invalid-artifact", "malformed JSON")
+
+fn pin(tag : String, digest : String) : Json =
+  JObj([("scheme", JStr(tag)), ("digest", JStr(digest))])
+
+-- The reference addresses a patch by its fields in declared order, which
+-- the key-ordering encoder cannot produce.
+fn ordered(fields : List((String, String))) : String =
+  "\{{str_join(",", map(keyed, fields))}\}"
+
+fn keyed(field : (String, String)) : String =
+  match field of
+    (k, v) => "{encode(JStr(k))}:{v}"
+
+fn quoted(j : Json, key : String) : String ! {Refusal} =
+  encode(JStr(text_at(j, key)))
+
+fn pin_text(j : Json) : String ! {Refusal} =
+  ordered([("scheme", quoted(j, "scheme")), ("digest", quoted(j, "digest"))])
+
+fn term_text(t : Json) : String ! {Refusal} =
+  ordered([
+      ("format", quoted(t, "format")),
+      ("digest", quoted(t, "digest")),
+      ("kind", quoted(t, "kind")),
+      ("name", quoted(t, "name")),
+      ("tokens", encode(member(t, "tokens"))),
+      ("trailing", quoted(t, "trailing")),
+    ])
+
+fn patch_digest(
+  base : Json,
+  target : Json,
+  term : Json,
+  claimed : Json
+) : String ! {Refusal} =
+  address(patch_domain, ordered([
+      ("format", encode(JStr(patch_format))),
+      ("base_namespace", pin_text(base)),
+      ("target", pin_text(target)),
+      ("replacement", term_text(term)),
+      ("claimed_delta", encode(claimed)),
+    ]))
+
+fn patch_of(
+  base : Json,
+  target : Json,
+  term : Json,
+  claimed : Json
+) : Json ! {Refusal} =
+  JObj(tagged(patch_format, [
+      ("digest", JStr(patch_digest(base, target, term, claimed))),
+      ("base_namespace", base),
+      ("target", target),
+      ("replacement", term),
+      ("claimed_delta", claimed),
+    ]))
+
+fn checked_patch(j : Json) : Json ! {Refusal} =
+  let digest = patch_digest(
+      member(j, "base_namespace"),
+      member(j, "target"),
+      member(j, "replacement"),
+      member(j, "claimed_delta"),
+    )
+  checked(patch_format, digest, j)
+
+fn formatted(source : String) : String ! {Refusal} =
+  match format(source) of
+    Ok(s) => s
+    Err(_) => refuse("invalid-term", "the source does not parse")
+
+-- Where each top-level item starts, and the kind and name of a definition.
+fn locate(it : Item) : (Int, Option((String, String))) =
+  match it of
+    IImport {
+      path = _,
+      mod_alias = _,
+      names = _,
+      glob = _,
+      reexport = _,
+      span = span,
+    } =>
+      (span.lo, None)
+    IData {
+      nt = _,
+      name = name,
+      params = _,
+      param_kinds = _,
+      ctors = _,
+      derivs = _,
+      span = span,
+      vis = _,
+      dep = _,
+    } =>
+      (span.lo, Some(("data", name)))
+    IEffect { name = name, params = _, ops = _, span = span, vis = _, dep = _ } =>
+      (span.lo, Some(("effect", name)))
+    IError { name = name, arg_types = _, span = span, vis = _, dep = _ } =>
+      (span.lo, Some(("error", name)))
+    IEffAlias { name = name, labels = _, span = span, vis = _, dep = _ } =>
+      (span.lo, Some(("alias", name)))
+    ISynonym { name = name, params = _, ty = _, span = span, vis = _, dep = _ } =>
+      (span.lo, Some(("alias", name)))
+    IClass {
+      name = name,
+      param = _,
+      supers = _,
+      methods = _,
+      span = span,
+      vis = _,
+      dep = _,
+    } =>
+      (span.lo, Some(("class", name)))
+    IInstance {
+      name = name,
+      cls = _,
+      head = _,
+      context = _,
+      decls = _,
+      span = span,
+    } =>
+      (span.lo, Some(("instance", name)))
+    ICanonical { cls = _, head = _, name = _, span = span } => (span.lo, None)
+    IPattern {
+      name = name,
+      params = _,
+      forty = _,
+      viewfn = _,
+      makefn = _,
+      span = span,
+      vis = _,
+      dep = _,
+    } =>
+      (span.lo, Some(("pattern", name)))
+    IStable {
+      name = name,
+      rungs = _,
+      converters = _,
+      migrations = _,
+      span = span,
+      vis = _,
+      dep = _,
+    } =>
+      (span.lo, Some(("stable", name)))
+    IDecl { decl = decl, declkind = _, vis = _, dep = _ } =>
+      (decl.span.lo, Some(("value", decl.name)))
+
+fn layout(canon : String) : List((Int, Option((String, String)))) ! {Refusal} =
+  match parse_source(canon) of
+    Ok(items) => map(locate, items)
+    Err(_) => refuse("invalid-term", "the source does not parse")
+
+fn line_start(src : String, offset : Int) : Int =
+  if offset == 0 || byte_at(src, offset - 1) == newline then
+    offset
+  else
+    line_start(src, offset - 1)
+
+-- A definition owns the comment and deprecation lines directly above it.
+fn item_start(src : String, offset : Int) : Int =
+  climb(src, line_start(src, offset))
+
+fn climb(src : String, start : Int) : Int =
+  if start == 0 then
+    0
+  else
+    let above = line_start(src, start - 1)
+    let line = trim(str_slice(src, above, start - 1))
+    if starts_with("--", line) || starts_with("deprecated ", line) then
+      climb(src, above)
+    else
+      start
+
+fn named(tag : Option((String, String)), name : String) : Bool =
+  match tag of
+    Some((_, found)) => found == name
+    None => false
+
+-- The byte range of one definition, bounded by the next top-level item.
+fn extent(canon : String, name : String) : (String, Int, Int) ! {Refusal} =
+  let items = layout(canon)
+  match filter(\((_, tag)) -> named(tag, name), items) of
+    [(lo, Some((kind, _)))] =>
+      let stop =
+        match filter(\((b, _)) -> b > lo, items) of
+          [] => byte_len(canon)
+          (b, _) :: _ => item_start(canon, b)
+      (kind, item_start(canon, lo), stop)
+    _ => refuse("invalid-term", "definition `{name}` was not found uniquely")
+
+fn slices(
+  src : String,
+  tokens : List(Token),
+  from : Int,
+  acc : List(Json)
+) : (List(Json), Int) ! {Refusal} =
+  match tokens of
+    [] => (acc, from)
+    t :: rest =>
+      if (t.span.lo < from || t.span.hi < t.span.lo || t.span.hi > byte_len(src)) then
+        refuse("invalid-term", "overlapping surface token ranges")
+      else
+        let node = JObj([
+            ("leading", JStr(str_slice(src, from, t.span.lo))),
+            ("lexeme", JStr(str_slice(src, t.span.lo, t.span.hi))),
+          ])
+        slices(src, rest, t.span.hi, Cons(node, acc))
+
+-- | Encode source holding exactly one definition as an addressed term.
+pub fn term_of(text : String) : Json ! {Refusal} =
+  let canon = formatted(text)
+  match layout(canon) of
+    [(_, Some((kind, name)))] =>
+      match lex_raw(canon) of
+        Err(_) => refuse("invalid-term", "the source does not lex")
+        Ok(raw) =>
+          let (reversed, stop) = slices(canon, raw.tokens, 0, [])
+          sealed(term_format, term_domain, [
+              ("kind", JStr(kind)),
+              ("name", JStr(name)),
+              ("tokens", JArr(reverse(reversed))),
+              ("trailing", JStr(str_slice(canon, stop, byte_len(canon)))),
+            ])
+    _ => refuse("invalid-term", "expected exactly one definition")
+
+fn spelling(token : Json) : String ! {Refusal} =
+  "{text_at(token, "leading")}{text_at(token, "lexeme")}"
+
+-- | Canonical text of a term. Refuses one whose digest, spelling or identity
+-- does not survive being encoded again.
+pub fn render(term : Json) : String ! {Refusal} =
+  let sound = verified(term_format, term_domain, term)
+  let tokens =
+    match member(sound, "tokens") of
+      JArr(nodes) => nodes
+      _ => refuse("invalid-term", "tokens are not a list")
+  let text = "{str_join("", map(spelling, tokens))}{text_at(sound, "trailing")}"
+  if text_at(term_of(text), "digest") == text_at(sound, "digest") then
+    text
+  else
+    refuse("invalid-term", "the term is not canonical")
+
+-- | The named definition of a source file as a term.
+pub fn extract_term(source : String, name : String) : Json ! {Refusal} =
+  let canon = formatted(source)
+  let (_, lo, hi) = extent(canon, name)
+  term_of(str_slice(canon, lo, hi))
+
+-- | Splice a term over the definition it names and format the result.
+pub fn replace_term(source : String, term : Json) : String ! {Refusal} =
+  let rendered = render(term)
+  let name = text_at(term, "name")
+  let canon = formatted(source)
+  let (kind, lo, hi) = extent(canon, name)
+  if kind /= text_at(term, "kind") then
+    refuse("invalid-term", "the replacement is not a {kind} definition")
+  else
+    formatted(
+        "{str_slice(canon, 0, lo)}{rendered}{str_slice(canon, hi, byte_len(canon))}",
+      )
+
+fn read_source(entry : String) : String ! {Refusal, Fs} =
+  match path(entry) of
+    Ok(p) => sure(read_text(p))
+    Err(_) => refuse("io", "invalid path {entry}")
+
+fn names_digest(root : String) : String ! {Refusal, Fs} =
+  address(names_scheme, read_source("{root}/index/names"))
+
+fn bound(index : Index, name : String) : String ! {Refusal} =
+  match map_lookup(name, index.names) of
+    Some(h) => h
+    None => refuse("target-not-found", "no definition matches `{name}`")
+
+fn add_label(
+  m : Map(String, String),
+  binding : (String, String)
+) : Map(String, String) =
+  match binding of
+    (name, h) => map_insert(h, name, m)
+
+-- Every definition that reaches the target through recorded reverse edges.
+fn cone(
+  index : Index,
+  frontier : List(String),
+  seen : List(String)
+) : List(String) =
+  match frontier of
+    [] => seen
+    h :: rest =>
+      let fresh = filter(
+          \(d) -> not(elem(d, seen)),
+          map_lookup_default(h, [], index.reverse_edges),
+        )
+      cone(index, append(rest, fresh), append(seen, fresh))
+
+fn importers(index : Index, target : String) : Json =
+  let labels = foldl(add_label, map_empty, map_to_list(index.names))
+  let row = \(h) -> JObj([("name", match map_lookup(h, labels) of { Some(n) => JStr(n), None => JNull }), ("digest", JStr(h))])
+  JArr(map(row, filter(\(h) -> h /= target, cone(index, [target], [target]))))
+
+-- | The term, store identity and importers of one definition.
+pub fn fetch(root : String, entry : String, name : String) =
+  let index = or_reject(open_index(root))
+  let term = extract_term(read_source(entry), name)
+  let target = bound(index, name)
+  encode(JObj(tagged(fetch_format, [
+      ("namespace", pin(names_scheme, names_digest(root))),
+      ("target", pin(scheme, target)),
+      ("name", JStr(name)),
+      ("rendered", JStr(render(term))),
+      ("term", term),
+      ("importers", importers(index, target)),
+    ])))
+
+-- | Every indexed definition that depends on the named one.
+pub fn impact(root : String, name : String) =
+  let index = or_reject(open_index(root))
+  let target = bound(index, name)
+  encode(JObj(tagged(impact_format, [
+      ("target", pin(scheme, target)),
+      ("name", JStr(name)),
+      ("importers", importers(index, target)),
+    ])))
+
+-- | A name lookup is a hint only. Require a matching checked target.
+pub fn create(root : String, entry : String, name : String, replacement : String) =
+  let index = or_reject(open_index(root))
+  let project = artifacts(or_reject(candidate(entry, read_source(entry))))
+  let target = selected(project, name)
+  if target.address /= bound(index, name) then
+    refuse("stale-target", name)
+  semantic_proposal(name, replacement, namespace_root(project), target.address)
+
+-- | Author against a semantic namespace supplied by a reference fetch.
+-- Check the local identity and source term independently. The receiving
+-- compiler still has to recompute and judge the entire namespace.
+pub fn create_from(
+  root : String,
+  entry : String,
+  fetched : String,
+  replacement : String
+) =
+  let doc = parsed_json(read_source(fetched))
+  let name = text_at(doc, "name")
+  let namespace = member(doc, "namespace")
+  let target = member(doc, "target")
+  let base = text_at(namespace, "digest")
+  let h = text_at(target, "digest")
+  let index = or_reject(open_index(root))
+  let term = member(doc, "term")
+  if (text_at(doc, "format") /= "prism-patch-fetch-v1"
+      || text_at(namespace, "scheme") /= scheme
+      || text_at(target, "scheme") /= scheme
+      || not(valid_digest(base))) then
+    refuse("foreign-artifact", "expected a semantic fetch")
+  elif h /= bound(index, name) || h /= text_at(doc, "core_hash") then
+    refuse("stale-target", "the fetched definition differs from the store")
+  elif render(term) /= render(extract_term(read_source(entry), name)) then
+    refuse("stale-source", "the fetched definition differs from the source")
+  else
+    proposal(name, read_source(replacement), pin(scheme, base), pin(scheme, h))
+
+-- | Pin the independently computed namespace and selected member.
+pub fn semantic_proposal(name, replacement, base, target) =
+  proposal(name, replacement, pin(scheme, base), pin(scheme, target))
+
+fn proposal(name, replacement, base, target) =
+  let term = term_of(replacement)
+  if text_at(term, "name") /= name then
+    refuse(
+        "replacement-name",
+        "the replacement defines `{text_at(term, "name")}`",
+      )
+  else
+    encode(patch_of(base, target, term, JNull))
+
+fn stage_ref(key : String) : String =
+  "patch-stage-{address(stage_ref_domain, key)}"
+
+fn head_ref(key : String) : String =
+  "patch-head-{address(head_ref_domain, key)}"
+
+-- | Judge a patch against the file at `entry` and stage the result. `key`
+-- is the file's canonical path. Nothing outside the store changes.
+pub fn apply(root : String, entry : String, key : String, artifact : String) =
+  if file_exists(journal(root, key)) then
+    refuse("pending-commit", "retry commit or discard the interrupted stage")
+  let patch = checked_patch(parsed_json(artifact))
+  let tag = text_at(member(patch, "base_namespace"), "scheme")
+  if tag == scheme then
+    let source = read_source(entry)
+    let judgment = semantic_judgment(source, patch, entry)
+    if read_source(entry) /= source then
+      refuse("stale-source", "source changed during judgment")
+    stage_judgment(root, key, judgment)
+  else
+    refuse(
+        "foreign-artifact",
+        "recreate this patch against a semantic namespace",
+      )
+
+-- Rust's addressed records use declaration order for the hash and the
+-- stored bytes. The CLI's JSON view sorts keys independently.
+let delta_format = "prism-patch-delta-v1"
+
+let delta_domain = "prism-patch-delta-address-v1"
+
+let semantic_stage = "prism-patch-stage-v1"
+
+let semantic_stage_domain = "prism-patch-stage-address-v1"
+
+let shape_domain = "prism-definition-shape-v1"
+
+let changed_level = 2
+
+type RecordBytes = RecordBytes { digest: String, wire: String }
+
+type Judgment = Judgment {
+  stage: RecordBytes,
+  report: RecordBytes,
+  result: String,
+  project: Project,
+  namespace: String
+}
+
+fn string_json(s : String) = encode(JStr(s))
+
+fn record_bytes(tag : String, domain : String, body : List((String, String))) =
+  let header = ("format", string_json(tag))
+  let h = address(domain, ordered(Cons(header, body)))
+  let wire = ordered(header :: ("digest", string_json(h)) :: body)
+  RecordBytes { digest = h, wire = wire }
+
+fn patch_wire(p : Json) =
+  ordered([
+      ("format", string_json(patch_format)),
+      ("digest", quoted(p, "digest")),
+      ("base_namespace", pin_text(member(p, "base_namespace"))),
+      ("target", pin_text(member(p, "target"))),
+      ("replacement", term_text(member(p, "replacement"))),
+      ("claimed_delta", encode(member(p, "claimed_delta"))),
+    ])
+
+fn selected(project : Project, name : String) =
+  let [a] = filter(\(item) -> item.name == name, project.definitions)
+  else
+    refuse("target-not-found", name)
+  a
+
+fn semantic_importers(project : Project, name : String) =
+  let graph = map_from_list(map(\(a) -> (a.name, a.calls), project.definitions))
+  let affected = graph_reachable(graph_reverse(graph), name)
+  let relevant = filter(
+      \(a) -> a.name /= name && elem(a.name, affected),
+      project.definitions,
+    )
+  let rows = map(
+      \(a) -> ordered([("name", string_json(a.name)), ("digest", string_json(a.address))]),
+      relevant,
+    )
+  "[{str_join(",", rows)}]"
+
+fn tier(before : Artifact, after : Artifact, same_term : Bool) =
+  let (level, claim) =
+    if same_term then
+      (0, "digest-identical")
+    elif before.address == after.address then
+      (1, "core-equivalent")
+    else
+      (changed_level, "interface-preserved-core-changed")
+  ordered([("level", show(level)), ("claim", string_json(claim))])
+
+fn interface_delta(before : Project, after : Project) =
+  let old = interface_digest(before)
+  let new = interface_digest(after)
+  if old /= new then
+    refuse("interface-changed", "the module interface moved")
+  ordered([
+      ("before", string_json(old)),
+      ("after", string_json(new)),
+      ("changed", "false"),
+      ("rows", "[]"),
+    ])
+
+fn semantic_delta(
+  patch : Json,
+  current : Json,
+  projects : (Project, Project),
+  result_root : String
+) =
+  let (before, after) = projects
+  let term = member(patch, "replacement")
+  let name = text_at(term, "name")
+  let a = selected(before, name)
+  let b = selected(after, name)
+  if a.contract /= b.contract then
+    refuse("interface-changed", "the target contract moved")
+  let (effects, discipline, _) = contract_parts(a)
+  let grade =
+    if discipline == "" then
+      "unrestricted"
+    else
+      discipline
+  let shape = string_json(address(shape_domain, a.contract))
+  let old = quoted(current, "digest")
+  let new = quoted(term, "digest")
+  record_bytes(delta_format, delta_domain, [
+      ("patch", quoted(patch, "digest")),
+      ("base_namespace", pin_text(member(patch, "base_namespace"))),
+      ("result_namespace", pin_text(pin(scheme, result_root))),
+      ("target", pin_text(member(patch, "target"))),
+      ("name", string_json(name)),
+      ("tier", tier(a, b, old == new)),
+      ("term_digest_before", old),
+      ("term_digest_after", new),
+      ("core_hash_before", string_json(a.address)),
+      ("core_hash_after", string_json(b.address)),
+      ("shape_digest_before", shape),
+      ("shape_digest_after", shape),
+      ("effect_row_before", string_json(effects)),
+      ("effect_row_after", string_json(effects)),
+      ("grade_before", string_json(grade)),
+      ("grade_after", string_json(grade)),
+      ("interface", interface_delta(before, after)),
+      ("importer_cone", semantic_importers(before, name)),
+      ("claimed_delta", encode(member(patch, "claimed_delta"))),
+      ("claimed_delta_status", string_json("reserved-unjudged")),
+    ])
+
+fn semantic_judgment(source : String, patch : Json, entry : String) =
+  let term = member(patch, "replacement")
+  let name = text_at(term, "name")
+  let target = member(patch, "target")
+  let base = member(patch, "base_namespace")
+  if (text_at(base, "scheme") /= scheme || text_at(target, "scheme") /= scheme) then
+    refuse("foreign-artifact", "expected semantic pins")
+  let before = artifacts(or_reject(candidate(entry, source)))
+  if namespace_root(before) /= text_at(base, "digest") then
+    refuse("stale-namespace", "the checked project moved after authoring")
+  let binding = selected(before, name)
+  if binding.address /= text_at(target, "digest") then
+    refuse("stale-target", name)
+  let current = extract_term(source, name)
+  let result = replace_term(source, term)
+  let after = artifacts(or_reject(candidate(entry, result)))
+  let root = namespace_root(after)
+  let report = semantic_delta(patch, current, (before, after), root)
+  let stage = record_bytes(semantic_stage, semantic_stage_domain, [
+      ("source_digest", string_json(address(source_domain, source))),
+      ("patch", patch_wire(patch)),
+      ("result_source", string_json(result)),
+      ("report", report.wire),
+    ])
+  Judgment {
+    report = report,
+    stage = stage,
+    project = after,
+    result = result,
+    namespace = root
+  }
+
+fn stage_judgment(root, key, j : Judgment) =
+  within(root) fn(txn)
+    let held = put(txn, j.report.digest, buf_of_string(j.report.wire))
+    let full = put(held, j.stage.digest, buf_of_string(j.stage.wire))
+    match get_ref(root, stage_ref(key)) of
+      Some(current) if current /= j.stage.digest =>
+        refuse("pending-stage", "commit or discard the existing stage first")
+      _ => set_ref(full, stage_ref(key), j.stage.digest)
+  encode(parsed_json(j.report.wire))
+
+-- The record contains no destination paths. Always derive them from the
+-- command and check its original bytes against the recomputed stage.
+fn journal(root : String, key : String) =
+  "{root}/index/pending-{stage_ref(key)}"
+
+fn replace_file(name, text) =
+  let Ok(p) = path(name) else refuse("io", "invalid source path")
+  replace_durable(p, text)
+
+fn pending(root, key) =
+  let file = journal(root, key)
+  if not(file_exists(file)) then
+    None
+  else
+    let record = parsed_json(read_source(file))
+    if text_at(record, "format") /= "prism.patch-recovery/1" then
+      refuse("invalid-journal", "unknown recovery format")
+    Some((text_at(record, "stage"), text_at(record, "original")))
+
+fn read_stage(root, digest) =
+  let raw = parsed_json(string_of_buf(get_object(root, digest)))
+  if text_at(raw, "format") /= semantic_stage then
+    refuse("foreign-artifact", "discard this stage and apply a semantic patch")
+  raw
+
+fn checked_judgment(entry, h, stage, source) =
+  if (address(source_domain, source) /= text_at(stage, "source_digest")) then
+    refuse("stale-source", "source changed after judgment")
+  let patch = checked_patch(member(stage, "patch"))
+  let j = semantic_judgment(source, patch, entry)
+  if (j.stage.digest /= h || encode(parsed_json(j.stage.wire)) /= encode(stage)) then
+    refuse(
+        "non-deterministic-judgment",
+        "the stage and recomputed evidence differ",
+      )
+  j
+
+fn commit_judgment(
+  root : String,
+  entry : String,
+  key : String,
+  recovery : Option((String, String))
+) =
+  let (h, source, recovering) =
+    match recovery of
+      None => (staged(root, key), read_source(entry), false)
+      Some((digest, original)) => (digest, original, true)
+  let stage = read_stage(root, h)
+  let live = read_source(entry)
+  let j = checked_judgment(entry, h, stage, source)
+  if live /= source && (not(recovering) || live /= j.result) then
+    refuse("stale-source", "source changed during recovery")
+  let file = journal(root, key)
+  match get_ref(root, stage_ref(key)) of
+    None =>
+      if (not(recovering)
+          || get_ref(root, head_ref(key)) /= Some(h)
+          || live /= j.result) then
+        refuse("stale-stage", "head does not match interrupted publication")
+    Some(current) =>
+      if current /= h then
+        refuse("stale-stage", "another stage is pending")
+      let dir =
+        refresh("{root}/generations", j.project.definitions, j.namespace)
+      flush_generation(dir)
+      if not(recovering) then
+        replace_file(file, encode(JObj(tagged("prism.patch-recovery/1", [
+            ("stage", JStr(h)),
+            ("original", JStr(source)),
+          ]))))
+      if read_source(entry) /= live || staged(root, key) /= h then
+        refuse("stale-source", "source or stage changed during judgment")
+      if live /= j.result then
+        replace_file(key, j.result)
+      within(root) fn(txn)
+        remove_ref(set_ref(txn, head_ref(key), h), stage_ref(key))
+  forget_journal(file)
+  encode(JObj(tagged(commit_format, [
+      ("stage", JStr(h)),
+      ("path", JStr(entry)),
+      ("report", parsed_json(j.report.wire)),
+    ])))
+
+fn staged(root : String, key : String) =
+  match get_ref(root, stage_ref(key)) of
+    Some(h) => h
+    None => refuse("no-staged-patch", "this source has no staged patch")
+
+-- | Retrying a commit rechecks both programs even after source replacement.
+pub fn commit(root : String, entry : String, key : String) =
+  commit_judgment(root, entry, key, pending(root, key))
+
+-- | Roll back an interrupted replacement only while its stage still owns
+-- the source. A committed head and subsequent user edits are never undone.
+pub fn discard(root : String, entry : String, key : String) =
+  let digest = staged(root, key)
+  match pending(root, key) of
+    None => ()
+    Some((h, original)) =>
+      if h /= digest then
+        refuse("stale-stage", "another stage is pending")
+      if read_source(entry) /= original then
+        let j = checked_judgment(entry, h, read_stage(root, h), original)
+        if read_source(entry) /= j.result then
+          refuse("stale-source", "cannot discard over an edited file")
+        replace_file(key, original)
+      forget_journal(journal(root, key))
+  within(root, \(txn) -> remove_ref(txn, stage_ref(key)))
+  encode(JObj(tagged(discard_format, [("discarded", JStr(digest))])))
+
+-- | Resolve the requested binding from the checked source generation.
+pub fn live_query(text, source, name : String, fetch_term : Bool) =
+  let project = artifacts(text)
+  let a = selected(project, name)
+  let common = [("target", pin(scheme, a.address)), ("name", JStr(name))]
+  if fetch_term then
+    let term = extract_term(source, name)
+    let (effects, discipline, _) = contract_parts(a)
+    let grade =
+      if discipline == "" then
+        "unrestricted"
+      else
+        discipline
+    let links = filter(\(b) -> elem(b.name, a.calls), project.definitions)
+    let deps = map(
+        \(b) -> JObj([("name", JStr(b.name)), ("digest", JStr(b.address))]),
+        links,
+      )
+    encode(JObj(tagged("prism-patch-fetch-v1", append(common, [
+        ("namespace", pin(scheme, namespace_root(project))),
+        ("term", term),
+        ("rendered", JStr(render(term))),
+        ("core_hash", JStr(a.address)),
+        ("shape_digest", JStr(address(shape_domain, a.contract))),
+        ("ty", JStr(a.signature)),
+        ("effect_row", JStr(effects)),
+        ("grade", JStr(grade)),
+        ("dependencies", JArr(deps)),
+      ]))))
+  else
+    let importers = parsed_json(semantic_importers(project, name))
+    encode(
+        JObj(
+            tagged("prism-patch-impact-v1", ("importers", importers) :: common),
+          ),
+      )
+
+-- | Run the normal stale-target and contract checks without touching stage refs.
+pub fn preview(entry, artifact) =
+  let patch = checked_patch(parsed_json(artifact))
+  let original = read_source(entry)
+  let judgment = semantic_judgment(original, patch, entry)
+  (original, judgment.result, parsed_json(judgment.report.wire))

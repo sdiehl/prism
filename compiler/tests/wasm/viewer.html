@@ -1,0 +1,29 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Prism viewer integration</title>
+<body>
+<script type="module">
+const report = body => fetch("/", {method: "POST", body: JSON.stringify(body)});
+const frame = document.body.appendChild(document.createElement("iframe"));
+async function until(selector) {
+  const end = performance.now() + 20000;
+  while (!frame.contentDocument.querySelector(selector)) {
+    if (performance.now() > end) throw new Error("Missing " + selector);
+    await new Promise(resolve => setTimeout(resolve, 40));
+  }
+  return frame.contentDocument.querySelector(selector);
+}
+try {
+  frame.src = "viewer/#Data.List.map";
+  const map = await until('[data-card="Data.List.map"]');
+  if (!map.textContent.includes("fn map(")) throw new Error("Missing definition source");
+  const link = await until('[data-card="Data.List.map"] [data-goto="List"]');
+  link.click();
+  await until('[data-card="List"] [data-member="Cons"]');
+  await report({name: "viewer navigation", code: 0});
+} catch (e) {
+  await report({name: String(e), code: 1});
+} finally {
+  await report(null);
+}
+</script>

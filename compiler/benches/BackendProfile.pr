@@ -1,0 +1,66 @@
+-- Replay a frozen lowered capture through the same passes as Driver.
+import Lowered.Wire (lift_program)
+import Runtime.Layout (runtime_layout)
+import Common.Refusal (attempt, or_reject, reject)
+import Ownership.Pipeline (prepare, insert_program, reuse_program, verify_program)
+import Ownership.Calls (eligible)
+import Ownership.Borrow (infer, infer_rounds)
+import Json (decode, json_error_message)
+import Data.Set (set_to_list, set_size)
+import Data.Foldable (length)
+import Backend.Emit (emit_module)
+import LLVM.Print (render)
+import Data.Bytes (write_bytes, string_to_bytes)
+
+fn replay(mode, path, out) =
+  let document = read_file(path)
+  eprintln("phase input")
+  let tree =
+    match decode(document) of
+      Err(e) => reject(json_error_message(e))
+      Ok(value) => value
+  eprintln("phase decode")
+  let raw = lift_program(runtime_layout(), tree)
+  eprintln("phase lift")
+  let p = prepare(raw)
+  eprintln("phase unique")
+  let names =
+    if mode == "conservative" then
+      []
+    else
+      eligible(p)
+  eprintln("phase eligibility")
+  let info = infer(p, names)
+  eprintln("phase borrow")
+  let reference = infer_rounds(p, names)
+  eprintln("phase rounds")
+  if (not(set_to_list(info.borrowed) == set_to_list(reference.borrowed))) then
+    reject("borrow solver disagreement")
+  eprintln("candidates {length(names)} loans {set_size(info.borrowed)}")
+  eprintln("phase compare")
+  let owned = insert_program(info, p)
+  eprintln("phase insert")
+  let result =
+    if mode == "reuse" then
+      reuse_program(owned)
+    else
+      owned
+  eprintln("phase reuse")
+  let verified = verify_program(info, result)
+  eprintln("phase balance")
+  let llvm = or_reject(emit_module(verified))
+  eprintln("phase emit")
+  let text = render(llvm)
+  eprintln("phase render")
+  or_reject(write_bytes(out, string_to_bytes(text)))
+  eprintln("phase write")
+
+fn main() =
+  match args() of
+    [mode, path, out] =>
+      match attempt(\() -> replay(mode, path, out)) of
+        Ok(_) => ()
+        Err(msg) =>
+          eprintln(msg)
+          exit(1)
+    _ => exit(2)

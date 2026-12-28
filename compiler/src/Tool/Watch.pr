@@ -1,0 +1,58 @@
+-- | Watch source bytes, including additions and deletions. A bad edit
+-- must leave the session available for the next save.
+import Tool.Host (matching, utility)
+import Tool.Package (folder)
+import Data.List (map, append, sort_by, filter)
+import Data.String (str_join, ends_with, contains)
+
+fn changed_file(path : String) =
+  if file_exists(path) then
+    "{byte_len(path)}:{path}:{buf_hash(read_file_bytes(path))}"
+  else
+    "{byte_len(path)}:{path}:absent"
+
+fn snapshot(root : String) =
+  let scan =
+    match matching(root, "**/*.pr") of
+      Ok(found) => Ok(found)
+      Err(why) => Err("cannot scan {root}: {why}")
+  let paths = scan?
+  let sources = filter(\(s) -> not(contains("/target/", "/{s}")), paths)
+  let metadata =
+    ["{root}/prism.lock", "{root}/prism.toml", "{root}/stable.lock"]
+  let digest = blake3(
+      str_join(
+          "\n",
+          map(changed_file, append(metadata, sort_by(cmp, sources))),
+        ),
+    )
+  Ok(digest)
+
+fn wait_for_save(
+  root : String,
+  last : String
+) : Result(String, String) ! {IO, FileSystem, Env} =
+  let _pause = utility("/bin/sleep", ["1"])?
+  let next = snapshot(root)?
+  if last == next then
+    wait_for_save(root, last)
+  else
+    Ok(next)
+
+-- | Probe before compiling so saves made during the build are retained.
+pub fn initial_watch(path : String) =
+  let dir =
+    if path == "" then
+      "."
+    elif ends_with(".pr", path) then
+      folder(path)
+    else
+      path
+  let first = snapshot(dir)?
+  Ok((dir, first))
+
+-- | Errors are reported once per change, even if a manifest is malformed.
+pub fn next_edit(state) =
+  let (root, last) = state
+  let next = wait_for_save(root, last)?
+  Ok((root, next))

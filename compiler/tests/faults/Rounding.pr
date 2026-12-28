@@ -1,0 +1,5 @@
+fn main() =
+  let x = -3.75
+  println(truncate(x))
+  println(floor_to_int(x))
+  println(ceil_to_int(x))
